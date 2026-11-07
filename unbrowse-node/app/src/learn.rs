@@ -620,6 +620,8 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
 /// sent the browser to instead of `root`, naming `root` to come back to (a sign-in, a wall), is never kept.
 fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) -> Result<Route, String> {
     let picked = trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
+    // The walk before its assets are set aside: a page's scripts are where the values its own code makes come from.
+    let walked = trace;
     // An asset is never where a value comes from, and a page's scripts can run to megabytes: the graph is built
     // without them.
     let lean = Trace { exchanges: trace.exchanges.iter().filter(|e| !e.is_asset() || (e.method == picked.method && e.url == picked.url)).cloned().collect(), inputs: trace.inputs.clone() };
@@ -668,6 +670,9 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     let offered = offered_by(&target, &readings, &mut graph);
     let mut route = Route::from_graph(id, what, root.to_string(), graph).ok_or_else(|| "the route has no target step".to_string())?;
     route.paging = offered.paging;
+    // A header the page's own code writes is a value with a producer the walk recorded, not one only a browser can
+    // make: the walk's scripts name it, and replay asks the transport to run it (`Class::Script`).
+    unbrowse_learn::signing::discover(&mut route.graph, walked);
     for i in &mut route.inputs {
         i.options = offered.keys.get(&i.name).cloned().unwrap_or_default();
     }

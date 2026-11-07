@@ -496,6 +496,30 @@ impl Drop for Answering {
     }
 }
 
+/// A body answer being made, on the same terms as [`Answering`]: however it ends, the slot is given back and the asker
+/// is told. A `Bodies` that panics would otherwise take a slot with it, and a few of them leave none.
+struct ServingBody {
+    itx: mpsc::UnboundedSender<Inner>,
+    channel: Option<ResponseChannel<BodyAnswer>>,
+    slot: Slot,
+}
+
+impl ServingBody {
+    fn answer(mut self, answer: BodyAnswer) {
+        if let Some(c) = self.channel.take() {
+            let _ = self.itx.send(Inner::Body(c, self.slot, answer));
+        }
+    }
+}
+
+impl Drop for ServingBody {
+    fn drop(&mut self) {
+        if let Some(c) = self.channel.take() {
+            let _ = self.itx.send(Inner::Body(c, self.slot, BodyAnswer::of(Err("the node failed making this answer".into()))));
+        }
+    }
+}
+
 /// The node's handle on its network.
 #[derive(Clone)]
 pub struct Net {
@@ -1782,11 +1806,8 @@ fn said_goodbye(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId) {
     st.probing.remove(&peer);
     st.last_seen.remove(&peer);
     st.routable.remove(&peer);
-    let kad = &mut swarm.behaviour_mut().kad;
-    kad.remove_peer(&peer);
-    for key in st.recorded.remove(&peer).unwrap_or_default() {
-        kad.store_mut().remove_provider(&key, &peer);
-    }
+    swarm.behaviour_mut().kad.remove_peer(&peer);
+    drop_records(swarm, st, &peer);
     st.tell(&peer, Standing::Unreachable);
     st.reached(&peer, Reached::No);
     relay_through(swarm, st);
@@ -1822,15 +1843,33 @@ fn check_table(swarm: &mut Swarm<Behaviour>, st: &mut State) {
             let _ = swarm.dial(DialOpts::peer_id(peer).condition(PeerCondition::DisconnectedAndNotDialing).allocate_new_port().build());
         }
     }
+    let connected: HashSet<PeerId> = swarm.connected_peers().copied().collect();
+    forget_standing(&mut st.refused, &mut st.unlisted, &mut st.unread, &connected, now);
     let ttl = st.provider_ttl;
     st.left.retain(|_, at| now.saturating_duration_since(*at) < ttl);
-    let connected: HashSet<PeerId> = swarm.connected_peers().copied().collect();
     st.last_seen.retain(|p, at| connected.contains(p) || now.saturating_duration_since(*at) < ttl);
     let kad = &mut swarm.behaviour_mut().kad;
     st.recorded.retain(|peer, keys| {
         keys.retain(|k| kad.store_mut().providers(k).iter().any(|r| r.provider == *peer && !r.is_expired(now)));
         !keys.is_empty()
     });
+}
+
+/// Forgets what no longer says anything of a peer: a refusal past its own wait reads as no refusal already, and what is
+/// counted while a peer is connected (`unlisted`, `unread`) is counted afresh when it comes back. A node meets peers for
+/// as long as it runs, so kept for good these only grow.
+fn forget_standing(refused: &mut HashMap<PeerId, (Instant, Duration)>, unlisted: &mut HashMap<PeerId, u32>, unread: &mut HashMap<PeerId, u32>, connected: &HashSet<PeerId>, now: Instant) {
+    refused.retain(|_, (at, wait)| now.saturating_duration_since(*at) < *wait);
+    unlisted.retain(|p, _| connected.contains(p));
+    unread.retain(|p, _| connected.contains(p));
+}
+
+/// Takes every provider record this node holds for `peer` out of its store.
+fn drop_records(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: &PeerId) {
+    let kad = &mut swarm.behaviour_mut().kad;
+    for key in st.recorded.remove(peer).unwrap_or_default() {
+        kad.store_mut().remove_provider(&key, peer);
+    }
 }
 
 /// A peer in the table that didn't answer a ping: out of the table and its admission, its connection, if any, closed.
@@ -1906,6 +1945,8 @@ fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::UnboundedSen
             st.held.remove(&peer);
             recount(swarm, st, &peer);
             swarm.behaviour_mut().kad.remove_peer(&peer);
+            // A refused peer's provider records are dropped: it may have counted when it announced them.
+            drop_records(swarm, st, &peer);
             st.tell(&peer, Standing::Refused);
         }
     }
@@ -1980,12 +2021,12 @@ fn answer_listings<L: Listings>(itx: &mpsc::UnboundedSender<Inner>, listings: &A
 
 /// Makes a body answer in `slot`, from what the node's store says of the ask.
 fn answer_body<B: Bodies>(itx: &mpsc::UnboundedSender<Inner>, bodies: &Arc<B>, slot: Slot, channel: ResponseChannel<BodyAnswer>, ask: BodyAsk) {
-    let (bodies, itx) = (bodies.clone(), itx.clone());
+    let (bodies, serving) = (bodies.clone(), ServingBody { itx: itx.clone(), channel: Some(channel), slot });
     tokio::spawn(async move {
         let served = tokio::time::timeout(SERVE_TIMEOUT, bodies.serve(slot.peer, &ask.content_id, &ask.payment))
             .await
             .unwrap_or_else(|_| Err("the node didn't find the body in time".into()));
-        let _ = itx.send(Inner::Body(channel, slot, BodyAnswer::of(served)));
+        serving.answer(BodyAnswer::of(served));
     });
 }
 
@@ -2122,6 +2163,7 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 st.refused.insert(peer_id, (Instant::now(), st.refusal_ttl));
                 st.routable.remove(&peer_id);
                 swarm.behaviour_mut().kad.remove_peer(&peer_id);
+                drop_records(swarm, st, &peer_id);
                 st.tell(&peer_id, Standing::Refused);
                 let _ = swarm.disconnect_peer_id(peer_id);
             } else {
@@ -2385,6 +2427,20 @@ mod tests {
         assert!(!needs_relay(Nat::Unknown, false, false), "no answer yet and nothing held: none is taken");
         assert!(!needs_relay(Nat::Public, true, true), "reachable by itself");
         assert!(!needs_relay(Nat::Private, true, true), "an address the owner named");
+    }
+
+    /// A node meets peers for as long as it runs: what it counts of each ends with the refusal or the connection.
+    #[test]
+    fn standing_that_ran_out_is_forgotten() {
+        let (here, gone) = (PeerId::random(), PeerId::random());
+        let at = Instant::now();
+        let now = at + Duration::from_secs(100);
+        let mut refused = HashMap::from([(gone, (at, Duration::from_secs(10))), (here, (at, Duration::from_secs(1000)))]);
+        let mut unlisted = HashMap::from([(gone, 3), (here, 1)]);
+        let mut unread = unlisted.clone();
+        forget_standing(&mut refused, &mut unlisted, &mut unread, &HashSet::from([here]), now);
+        assert!(refused.contains_key(&here) && !refused.contains_key(&gone), "a refusal lasts its wait");
+        assert_eq!((unlisted.len(), unread.len()), (1, 1), "tries end with the connection");
     }
 
     fn listing(id: &str, site: &str) -> Listing {

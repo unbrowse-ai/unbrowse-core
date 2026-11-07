@@ -35,7 +35,17 @@ does not infer the visitor's location or the site's legal domicile.
 - `run_bank.py`, `test_run_bank.py`, `search-cases.json`: the public route test as a
   repeatable batch runner against a scratch node, its offline tests, and the sites it
   has a search URL and values for. It draws samples by seed, reads answers against
-  each other, checks `unbrowse://` links, and refuses the owner's port.
+  each other, checks `unbrowse://` links, and refuses the owner's port. It also times
+  every ask and keeps a warm call's milliseconds beside a browser's for the same URL
+  (`--browser-program auto|none`), records whether each stored route is the walked
+  page or a data call (path shape and query keys), counts the browsers left running
+  under the run's folders before and after each site, and varies a second parameter
+  on the replay ask when a case declares one in `vary`, so a route that wrote a
+  one-character value in as a constant relearns instead of calling and the replay
+  check says so. The 2026-11-06 cases for booking.com, airbnb.com, google.com,
+  trip.com and lazada.com came from the Eden report of that date and check its
+  findings: the adults/group_adults constant, the route stored with no inputs, the
+  SSE flight list, and the ajax parameter the stored route lost.
 - `MCP_TEST_PLAN.md`, `mcp-runs/`: a Claude Code prompt and result location for
   separate fresh, replay, and site-specific authenticated route tests. The
   [reviewed five-site public batch](mcp-runs/2026-10-28-public-batch-1.md) records

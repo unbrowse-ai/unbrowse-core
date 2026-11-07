@@ -9,7 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PROMOTE_AFTER, canonical, main, signedBy, testKey } from "../updates.mjs";
+import { PROMOTE_AFTER, ROOT_WARN, canonical, main, rootNotice, signedBy, testKey } from "../updates.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const fixture = join(repo, "unbrowse-node", "app", "tests", "fixtures", "updates");
@@ -136,6 +136,25 @@ test("a halt stops both channels until it is lifted, and promotion and the share
   assert.deepEqual(t.channels, { stable: "13.6.0", canary: null });
   assert.deepEqual(Object.keys(t.releases), ["13.6.0"], "only the releases a channel names are kept");
   assert.ok(signedBy(read(at, "targets.json"), { keys: [targetsKey.id], threshold: 1 }));
+});
+
+test("a halt and a release signed from the same metadata take the same version, and signing again keeps the halt", async () => {
+  const { dir, opts, empty } = await world();
+  const sign = async (name, from, ...args) => {
+    await main([...args, "--from", from, "--out", join(dir, name), ...opts]);
+    return join(dir, name);
+  };
+  const first = await sign("a", empty, "release", "13.5.0", dist(dir, "13.5.0"));
+  const now = await sign("b", first, "release", "13.6.0", dist(dir, "13.6.0"));
+  // Out of the release's queue a halt can be signed while a release is between signing and publishing. npm takes one
+  // version once, so the two can't both land: that is what makes the separate queue safe.
+  const release = await sign("c", now, "release", "13.7.0", dist(dir, "13.7.0"));
+  const halt = await sign("d", now, "halt", "13.6.0 loses calls");
+  assert.equal(read(release, "package.json").version, read(halt, "package.json").version);
+  // The halt published first: the release, signed again on what npm has, can't lift it.
+  const again = await sign("e", halt, "release", "13.7.0", dist(dir, "13.7.0"));
+  assert.equal(read(again, "targets.json").signed.halt, "13.6.0 loses calls");
+  assert.notEqual(read(again, "package.json").version, read(halt, "package.json").version);
 });
 
 test("the daily refresh signs a new timestamp, and promotes canary once it has run unhalted long enough", async () => {
@@ -322,4 +341,27 @@ test("a minimum above what stable runs holds until stable runs it", async () => 
 test("the minimum never stands above stable, a first release that asks for more included", async () => {
   const { dir, step } = await rollout();
   assert.equal((await step(NOW, "release", "13.5.0", dist(dir, "13.5.0", "13.6.0"))).min_version, "13.5.0");
+});
+
+test("the root check stays quiet until a root's last month, then fails and says what to sign", async () => {
+  const { at: clock } = await world();
+  const check = (when) => main(["root-check", ...clock(when)]);
+  const expires = NOW + 365 * 86400;
+  await check(NOW);
+  await check(expires - ROOT_WARN);
+  await assert.rejects(check(expires - ROOT_WARN + 1), /root 2 expires in 30 days: sign root 3 offline/);
+  await assert.rejects(check(expires + 1), /root 2 has expired/, "and a root already gone says that, where every other command only stops");
+});
+
+test("the root built in never expires, so nothing is said of it", async () => {
+  const { dir } = await world();
+  const none = join(dir, "no-roots");
+  mkdirSync(none);
+  await main(["root-check", "--roots", none, "--release-key", release.id, "--now", String(NOW + 100 * 365 * 86400)]);
+});
+
+test("a root's notice is a rule of its expiry and the clock alone", () => {
+  assert.equal(rootNotice({ version: 1 }, NOW), null);
+  assert.equal(rootNotice({ version: 4, expires: NOW + ROOT_WARN }, NOW), null);
+  assert.match(rootNotice({ version: 4, expires: NOW + 86400 }, NOW), /^root 4 expires in 1 days?:/);
 });

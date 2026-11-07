@@ -813,16 +813,18 @@ fn write_synced(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// How long past its settle time a walk waits for the page's data calls already sent to answer.
+const IN_FLIGHT_GRACE: std::time::Duration = std::time::Duration::from_millis(5_000);
+
 /// Mint a session: walk one URL in a real browser and hand back everything the
 /// walk issued — cookies and widget tokens — for plain HTTP to carry.
 ///
 /// This is the whole browser dependency in one call: launch, navigate, wait,
 /// harvest. An unresolved challenge returns an error, never a partial jar.
-/// Headed browsers remain open for a human handoff until closed by the user;
-/// attached browsers are always left under their original owner's control.
-/// How long past its settle time a walk waits for the page's data calls already sent to answer.
-const IN_FLIGHT_GRACE: std::time::Duration = std::time::Duration::from_millis(5_000);
-
+/// Headed browsers remain open for a human handoff until closed by the user or
+/// the handoff times out ([`crate::cdp::chrome::HANDOFF_TTL`]), so a walk nobody
+/// finishes never keeps a browser running forever; attached browsers are always
+/// left under their original owner's control.
 pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     use crate::cdp::chrome::{launch_chrome, LaunchOptions};
     use crate::cdp::client::CdpClient;

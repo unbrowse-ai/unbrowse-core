@@ -20,9 +20,13 @@ on:
         type: string
         default: ""
 
-# One change to the metadata at a time, the release's among them.
+# One change to the metadata at a time, the release's among them, but for a halt. In the shared queue a halt would wait
+# out a release's whole build, and GitHub keeps only the newest pending run of a group, so the next merge could cancel
+# it. A halt stays safe outside the queue because each change's version is the timestamp npm had plus one and npm takes
+# a version once: of a halt and a change signed from the same metadata, whichever publishes second fails
+# (npm-publish.sh) and signs again on top of the first, so neither overwrites the other.
 concurrency:
-  group: release
+  group: ${{ inputs.action == 'halt' && 'halt' || 'release' }}
   cancel-in-progress: false
 
 permissions:
@@ -67,6 +71,26 @@ jobs:
           name: updates
           path: updates/*.tgz
           if-no-files-found: error
+
+  # The root's expiry, read every day: an expired root fails every node's check, and nothing else says it is near. A job
+  # of its own that reads no key, so going red here, from a month before, stops no timestamp being signed. On the
+  # schedule only: a halt run by hand isn't turned red by it.
+  root:
+    name: The root isn't about to expire
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/updates.mjs
+            unbrowse-node/app/src/update.rs
+            unbrowse-node/updates
+          sparse-checkout-cone-mode: false
+      - run: node .github/scripts/updates.mjs root-check
 
   # Publishes what `sign` made, by npm's trusted publishing, which names this workflow and the `release` environment.
   # It reads no signing key.
