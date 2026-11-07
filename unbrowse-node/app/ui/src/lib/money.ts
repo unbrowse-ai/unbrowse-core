@@ -58,3 +58,8 @@ export function duration(secs: number) {
 export function short(addr: string) {
   return addr.length > 12 ? `${addr.slice(0, 6)}…${addr.slice(-4)}` : addr;
 }
+
+/** What a cash-out did. The node answers an empty transaction when nothing had vested yet: nothing was sent. */
+export function cashedOut(tx: string): string {
+  return tx ? "Sent." : "Nothing was ready to cash out yet.";
+}
