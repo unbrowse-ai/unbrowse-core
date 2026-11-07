@@ -231,9 +231,11 @@ It says started only once the dashboard is listening, and clears its files if it
 A no-profile Chrome launch uses a fixed runtime dir, `~/.agent-browser/chrome-runtime-{headless,headed}`, instead of a random temp dir (`AGENT_BROWSER_RUNTIME_DIR` overrides). When a daemon dies without cleanup — a crash, exactly what orphaned the SISTIC purchase sessions to a manufactured `about:blank` — the Chrome it launched survives with its pages, cookies and capture, and the next daemon reattaches through the `DevToolsActivePort` file that lives in the runtime dir, instead of launching a fresh Chrome and manufacturing a blank page. A deliberate `close --all` still shuts the browser down.
 
 Consequences worth knowing:
-- the runtime Chrome outlives any one daemon; `agent-browser close --all` is the explicit cleanup;
+- the runtime Chrome outlives a daemon that crashes, and a `close` or the idle timer ends it from whichever daemon is using it, the one that launched it or one that reattached (`BrowserProcess::Reattached`). A reattached Chrome that answers `Browser.close` and stays is killed; one that doesn't answer is left, since its pid proves nothing by then;
+- several daemons can use the runtime Chrome at once. Each holds a shared lock on `agent-browser-chrome.holders` in the runtime dir (`BrowserHold`), and the last one out closes it, holding the lock alone until it has gone. A crash lets go of the lock, so nobody has to clear a list of who is attached;
 - launch flags apply when the runtime Chrome first starts — a later daemon reusing it inherits those flags (isolate with `AGENT_BROWSER_RUNTIME_DIR`);
-- profile launches (`--profile`) are unchanged: copied to a temp dir as before;
+- a browser a daemon launched in a profile given by path comes back the same way: the daemon records it (`remember_chrome`, with its mode, since a profile holds either) and the next daemon reattaches, shares and closes it like a runtime Chrome, inheriting its launch flags. A walk's browser, or a person's, has no record and is left alone. A profile given by name is a temp copy and is not found again;
+- a launch accepts `DevToolsActivePort` only at the port it gave its browser: anywhere else the file is another launch's;
 - the launch records the runtime Chrome's process id in the runtime dir (`agent-browser-chrome.pid`, owner-only). A later daemon reattaches only while that process is alive and the endpoint names it as its browser (`SystemInfo.getProcessInfo`), so a stale `DevToolsActivePort` never hands the session to another process that took the port. A runtime Chrome started before this record existed is not reattached; `close --all` once clears it.
 
 ## A trace keeps every event (`native/tracing.rs`)
