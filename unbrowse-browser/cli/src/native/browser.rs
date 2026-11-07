@@ -611,23 +611,22 @@ impl BrowserManager {
                 // runtime dir: reattach instead of launching, so a daemon
                 // restart keeps the pages, cookies and capture a random temp
                 // dir would have orphaned (the manufactured about:blank bug).
-                if options.profile.is_none() {
-                    if let Some((ws, chrome)) = super::cdp::chrome::reattach_runtime_chrome(
-                        options.effectively_headless(),
-                    )
-                    .await
-                    {
+                // A browser left in a profile comes back the same way: the launch that would follow finds the
+                // profile held, and without this nobody could use it until a person killed that browser.
+                let found_again = super::cdp::chrome::reattachable_dir(&options);
+                if let Some(ref dir) = found_again {
+                    if let Some((ws, chrome)) = super::cdp::chrome::reattach_chrome(dir).await {
                         return Self::connect_runtime_chrome(ws, chrome, &options, download_path, ignore_https_errors).await;
                     }
                 }
-                let runtime_dir = options
-                    .profile
-                    .is_none()
-                    .then(|| super::cdp::chrome::runtime_dir_for_mode(options.effectively_headless()));
+                let in_a_profile = options.profile.is_some();
                 let mut chrome = tokio::task::spawn_blocking(move || launch_chrome(&options))
                     .await
                     .map_err(|e| format!("Chrome launch task failed: {}", e))??;
-                if let Some(dir) = runtime_dir {
+                if let Some(dir) = found_again {
+                    if in_a_profile {
+                        super::cdp::chrome::remember_chrome(&dir, chrome.id(), headless);
+                    }
                     chrome.share(BrowserHold::take(&dir));
                 }
                 let url = chrome.ws_url.clone();
@@ -746,6 +745,7 @@ impl BrowserManager {
         ignore_https_errors: bool,
     ) -> Result<Self, String> {
         let client = Arc::new(CdpClient::connect(&ws).await?);
+        let headless = chrome.headless().unwrap_or(options.effectively_headless());
         let mut manager = Self {
             client,
             browser_process: Some(BrowserProcess::Reattached(chrome)),
@@ -761,7 +761,7 @@ impl BrowserManager {
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
-            headless: options.effectively_headless(),
+            headless,
         };
         if let Err(error) = manager.discover_and_attach_targets().await {
             let _ = manager
@@ -3970,6 +3970,84 @@ mod tests {
         manager.close().await.unwrap();
     }
 
+    /// A daemon that dies leaves its browser holding the profile. The next one finds it, where a launch could only be
+    /// told the profile is open, and until now nobody could get it back but a person killing the process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_browser_left_in_a_profile_is_found_by_the_next_daemon() {
+        let profile = tempfile::tempdir().unwrap();
+        let (port, commands) = shared_browser(profile.path().join("pid"), false).await;
+        let chrome = survivor_in(profile.path(), port);
+        let options = LaunchOptions {
+            headless: true,
+            executable_path: Some("/usr/bin/false".to_string()),
+            profile: Some(profile.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let mut manager = BrowserManager::launch(options, None).await.unwrap();
+        assert!(!manager.blocks_default_idle_shutdown());
+        manager.close().await.unwrap();
+        assert!(commands.lock().unwrap().iter().any(|c| c == "Browser.close"));
+        assert!(gone_soon(chrome));
+    }
+
+    /// Only a browser a daemon recorded is reattached: the one in a profile may be a walk's, or a person's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_browser_with_no_record_in_a_profile_is_left_alone() {
+        let profile = tempfile::tempdir().unwrap();
+        let (port, commands) = shared_browser(profile.path().join("pid"), false).await;
+        let chrome = survivor_in(profile.path(), port);
+        std::fs::remove_file(profile.path().join("agent-browser-chrome.pid")).unwrap();
+        let options = LaunchOptions {
+            headless: true,
+            executable_path: Some("/usr/bin/false".to_string()),
+            profile: Some(profile.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        assert!(BrowserManager::launch(options, None).await.is_err());
+        assert!(commands.lock().unwrap().is_empty(), "nothing is said to a browser nobody here launched");
+        unsafe { libc::kill(chrome as i32, libc::SIGKILL) };
+    }
+
+    /// What a launch in a profile leaves is what the next daemon needs, the mode with it: a window stays exempt from
+    /// the idle timer whatever the daemon that finds it was asked for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemons_browser_in_a_profile_is_found_again_in_its_own_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let profile = fixture.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        let pid_file = fixture.path().join("pid");
+        let (port, _) = shared_browser(pid_file.clone(), false).await;
+        let executable = fixture.path().join("chrome");
+        std::fs::write(&executable, format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nprintf 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/test\\n' >&2\nexec sleep 60\n",
+            pid_file.display()
+        )).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let options = LaunchOptions {
+            headless: false,
+            no_xvfb: true,
+            executable_path: Some(executable.to_string_lossy().into_owned()),
+            profile: Some(profile.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let mut first = BrowserManager::launch(options.clone(), None).await.unwrap();
+        let launched = std::fs::read_to_string(&pid_file).unwrap();
+        let mut second = BrowserManager::launch(LaunchOptions { headless: true, ..options }, None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), launched, "a second browser was started");
+        assert!(second.blocks_default_idle_shutdown(), "it has a window, whatever this daemon was asked for");
+
+        first.close().await.unwrap();
+        second.close().await.unwrap();
+        assert!(gone_soon(launched.trim().parse().unwrap()));
+    }
+
     /// Two daemons on one runtime browser: whichever leaves first leaves the other its browser, and the last one out
     /// closes it, whichever of them launched it.
     #[cfg(unix)]
@@ -4014,13 +4092,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("chrome");
         let port = url::Url::parse(url).unwrap().port().unwrap();
+        // Says where it listens the way Chrome does: this fake's server has a port of its own, not the one it was given.
         std::fs::write(&executable, format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\ncase \"$arg\" in\n--user-data-dir=*) profile=${{arg#*=}} ;;\nesac\ndone\nprintf '%s\\n' {port} /devtools/browser/test > \"$profile/DevToolsActivePort\"\nprintf '%s\\n' \"$$\" > '{}/pid'\nexec sleep 60\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}/pid'\nprintf 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/test\\n' >&2\nexec sleep 60\n",
             dir.path().display()
         )).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let options = LaunchOptions {
             executable_path: Some(executable.to_string_lossy().into_owned()),
+            // A profile of its own: with none, this would write into the machine's real runtime dir.
+            profile: Some(dir.path().join("profile").to_string_lossy().into_owned()),
             ..Default::default()
         };
         (dir, options)
