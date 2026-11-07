@@ -36,15 +36,54 @@ pub(crate) fn keep_fixed(settlement: Address, name: &'static str, at: Address) {
 /// from the epoch close after this wallet's next check of the route (R6.27): a paid line on another identity's entry
 /// there at its price, or a line its own entry served for another payer. The route is named as the node names it.
 pub async fn stake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, amount: f64) -> Result<String, String> {
+    stake_for(chain, keys, route_id, amount, None).await
+}
+
+/// What a stake on `route_id` is kept under while it is out (`inflight`): one a route, whatever the route was called.
+pub fn stake_key(route_id: &str) -> Result<String, String> {
+    Ok(format!("{STAKE_KEY}{:#x}", route_key(route_id)?))
+}
+
+/// What every kept stake's key starts with; the route's key follows.
+pub const STAKE_KEY: &str = "stake ";
+
+/// `stake_route` for a book that counts the stake (`book` says how, `autostake`): its record stays until that book is
+/// kept, and whoever asked lets it go (`inflight::done`). The chain takes a second stake as a second, and undoing one
+/// takes `claims.unbond` epochs, so nothing is sent while an earlier stake on the route may still land.
+pub async fn stake_for(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, amount: f64, book: Option<String>) -> Result<String, String> {
+    use crate::inflight::{self, Settled};
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
     let me = signer.address();
     let p = as_signer(signer).await?;
     let st = stakes_of(&p, &d).await?;
+    let key = stake_key(route_id)?;
+    match inflight::settle(&p, &key).await? {
+        Settled::Clear => {}
+        Settled::Waiting(s) => return Err(format!("an earlier stake of {} UNB on this route ({:#x}) isn't mined yet, so nothing more was sent: the node looks at it again each pass", s.amount, s.tx)),
+        // The stake pass counts it, and the route is clear after that.
+        Settled::Landed(s, _) if s.book.is_some() => return Err(format!("an earlier stake of {} UNB on this route ({:#x}) landed and isn't counted yet, so nothing more was sent: the next pass counts it", s.amount, s.tx)),
+        Settled::Landed(s, r) => {
+            let tx = tx_hash(&r);
+            staked(route_id, &tx)?;
+            inflight::done(&key)?;
+            // Asked again for what already went on, this is that stake.
+            if s.amount == amount && book.is_none() {
+                return Ok(tx);
+            }
+        }
+    }
     approve(&p, d.settlement, d.unb, me, unb_units(amount)).await?;
-    let tx = send!(RouteStakes::new(st, &p).stakeOn(route_key(route_id)?, unb_units(amount)), "staking on the route");
-    store::remember_stake(route_id);
-    log("Staked UNB on a route", "bond", None, &tx, Some("Stake counts from the epoch after this node checks or uses the route (ongoing checks come from frequent/recent users)".into()));
+    let receipt = crate::rpc::once!(RouteStakes::new(st, &p).stakeOn(route_key(route_id)?, unb_units(amount)), &key, amount, book.clone(), "staking on the route");
+    if !receipt.status() {
+        return Err("staking on the route was reverted".into());
+    }
+    let tx = tx_hash(&receipt);
+    // A list that can't be kept leaves the record, so the next pass adds the route: the verifier reads only this list.
+    staked(route_id, &tx).map_err(|e| format!("the stake went on ({tx}), and the route can't be added to the staked list yet: {e}"))?;
+    if book.is_none() {
+        inflight::done(&key)?;
+    }
     Ok(tx)
 }
 
@@ -59,6 +98,13 @@ async fn freeze_first<P: Provider + WalletProvider<Wallet = crate::rpc::NodeWall
     }
     send!(st.register(r, me, k), "freezing stake a fraud proof reaches");
     Ok(true)
+}
+
+/// What follows a stake that landed: the route joins the list the verifier checks, and the owner sees it.
+pub(crate) fn staked(route_id: &str, tx: &str) -> Result<(), String> {
+    store::remember_stake(route_id)?;
+    log("Staked UNB on a route", "bond", None, tx, Some("Stake counts from the epoch after this node checks or uses the route (ongoing checks come from frequent/recent users)".into()));
+    Ok(())
 }
 
 /// Takes `amount` UNB of stake off a route at once (R6.24): it stops counting now and cools for the unbonding delay,
