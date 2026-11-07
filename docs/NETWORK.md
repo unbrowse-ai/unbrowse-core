@@ -446,7 +446,9 @@ next. A body served clears it. An entry is dark only when none of its providers 
 nothing, every provider of its body is already set aside (perhaps for serving nothing under another entry with the same
 body), or the lookups answered with no provider at all (`share::no_provider_left`). The caller's own failure (no chain,
 not on the network, its keys, a provider lookup that errored and left it knowing nobody) doesn't mark it
-(`NoBody::dark`). Both sets are kept under the node's home and survive a restart (§4a).
+(`NoBody::dark`). A key the chain wouldn't pay for, revoked or run out, is told so before any entry is tried
+(`api::call::call_entry`): every provider would refuse it, and that says nothing about the entry. Both sets are kept
+under the node's home and survive a restart (§4a).
 
 ---
 
