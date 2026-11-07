@@ -11,8 +11,8 @@
 //!   it in a bounded store, `MAX_LINES` lines in all and `MAX_LINES_PER_PAYER` for any one payer; a node in light
 //!   mode watches for no one.
 //! - **claim**: a tower does nothing until the last stretch of a line's window (`due`, `TOWER_LEAD` before it closes),
-//!   after the payer's own claim (the first pass of epoch e + 1) and the serving node's (half way through it). Then it
-//!   claims whatever is still unclaimed, from its own gas, and only when the gas is no more than the lines pay out.
+//!   after the serving node's claim (once its lines are worth its gas) and the payer's backstop (half way through epoch
+//!   e + 1, `chain::backstop_due`). Then it claims whatever is still unclaimed, from its own gas, and only when the gas is no more than the lines pay out.
 //!   A line already claimed is seen spent and dropped without a transaction.
 //!
 //! A tower can only cause a claim to be made. It can't redirect a payment or change a line: the contract checks the
@@ -44,8 +44,7 @@ pub const MAX_LINES_PER_PAYER: usize = 512;
 /// Lines in one hand-over: well inside `unbrowse_net::MAX_HANDED_BYTES`, at about a kilobyte a line.
 pub const PART: usize = 128;
 /// How long before a line's window closes its towers claim it: the last quarter of the window's last epoch, which
-/// leaves the payer's claim (as the epoch after the voucher's starts) and the serving node's (half way through it)
-/// to go first.
+/// leaves the serving node's claim and the payer's backstop (half way through that epoch) to go first.
 pub const TOWER_LEAD: u64 = EPOCH / 4;
 
 /// Whether a line of voucher epoch `epoch` is a tower's to claim at chain time `at`: in the last `TOWER_LEAD` of its
