@@ -596,14 +596,17 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
       </Dialog>
     );
   }
+  // The node may be waiting on the owner's yes in its own dialog. Left now, the key could still be made, and its setup,
+  // shown once, would have nowhere to go.
+  const making = act.busy === "create";
   return (
     <Dialog
       open
-      onOpenChange={(o) => !o && onClose()}
+      onOpenChange={(o) => !o && !making && onClose()}
       title="Add an agent"
       footer={
         <>
-          <Button variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button variant="secondary" disabled={making} onClick={onClose}>Cancel</Button>
           <Button disabled={!name.trim()} pending={act.busy === "create"} onClick={create}>Add agent</Button>
         </>
       }
