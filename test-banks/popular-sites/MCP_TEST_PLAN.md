@@ -47,6 +47,14 @@ was read from the code, and the first three reach the owner's machine:
   rule (spec §32); the bank's is that it never passes a challenge. Set `UNBROWSE_BROWSER`
   to a wrapper that refuses `--headed`, and `click` in a `learn_` session, which is only
   that path. Log every refusal: with `headless_only` on, a run should log none.
+- **Checking a door that refuses headless.** `ALLOW_HEADED=1 sh scratch-node.sh <folder>` lifts both
+  guards and runs the node with windows allowed (`UNBROWSE_HEADLESS=0`), so the mint's own retry in a
+  window is exercised. That is a check by a person, not the bank's run: the bank stays headless and
+  still never passes a challenge. Measured 2026-11-07: eBay answers a headless browser with its error
+  page and a headed one with a challenge that clears itself in about ten seconds; OpenTable refuses
+  Akamai at the door headless and serves results headed. Neither changes with
+  `--disable-blink-features=AutomationControlled` or a different user agent: plain Chrome, headless,
+  with no flags at all, is refused the same way.
 - **Write settings before the first start.** `settings.json` needs `api_port`, and
   `UNBROWSE_PORT` must stay unset: it rewrites the file to the default. Also set
   `peer_network`, `auto_update`, `fetch_browser`, `passkeys` to false, `headless_only`
