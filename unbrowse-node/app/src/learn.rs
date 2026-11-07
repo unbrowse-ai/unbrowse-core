@@ -1985,6 +1985,10 @@ fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Si
             Err(_) if patient && since.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(100)),
             Err(_) => {
                 eprintln!("   [learn] {site}: another learn is running; this one is skipped");
+                // A flow that ended here still ended: what comes next isn't read together with it.
+                if let Some(end) = until {
+                    Marks::ended(&site_of(site), end).write(&site_of(site));
+                }
                 return None;
             }
         }
@@ -2114,8 +2118,19 @@ impl Marks {
         Marks { flow, sent, at: n.next().map(|a| a as u64).unwrap_or(0) }
     }
 
+    /// Keeps these marks, moved on from what is on disk and never back: a learn reads the marks, works for a while, and
+    /// writes them, and in between the owner may have taken the page (`end_flow`). Written back as read, that cut would be
+    /// undone and the owner's typing read into the next route. Written whole, since a learn reading half of it starts over.
     fn write(&self, site: &str) {
-        let _ = std::fs::write(Self::path(site), format!("{} {} {}", self.flow, self.sent, self.at));
+        let was = Self::read(site);
+        let path = Self::path(site);
+        let part = path.with_extension("flow.part");
+        // `at` is a place in the log, which a secret taken out of it can shorten: it goes with the flow it marks.
+        let at = if self.flow < was.flow { was.at } else { self.at };
+        let text = format!("{} {} {at}", self.flow.max(was.flow), self.sent.max(was.sent));
+        if std::fs::write(&part, text).is_ok() {
+            let _ = std::fs::rename(&part, &path);
+        }
     }
 
     /// The flow ends at `end`: the next one starts there, and its reading starts where the log is now.
@@ -2824,6 +2839,23 @@ mod tests {
         let fresh = Route { tried_page: false, page_tries: store::PageTries::default(), ..route.clone() };
         let (again, _) = store::keep_learned(fresh).unwrap();
         assert!(!page_try_due(&again, start + 100 * PAGE_TRY_GAP));
+    }
+
+    /// A learn reads the marks, works, and writes them. The owner taking the page meanwhile moved them on, and that cut
+    /// stands: nothing typed by hand is read into a flow by the learn that started before it.
+    #[test]
+    fn a_learn_never_takes_back_the_owners_cut() {
+        let _home = store::scratch_home("flow-cut");
+        std::fs::create_dir_all(crate::browse::capture_dir()).unwrap();
+        let site = "cut.example";
+        Marks { flow: 10.0, sent: 10.0, at: 5 }.write(site);
+        let read_by_the_learn = Marks::read(site);
+        Marks { flow: 90.0, sent: 90.0, at: 50 }.write(site);
+        read_by_the_learn.write(site);
+        let now = Marks::read(site);
+        assert_eq!((now.flow, now.sent, now.at), (90.0, 90.0, 50));
+        Marks { sent: 95.0, ..now }.write(site);
+        assert_eq!(Marks::read(site).sent, 95.0, "and marks still move on");
     }
 
     use super::*;
