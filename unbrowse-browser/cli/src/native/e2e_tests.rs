@@ -10001,6 +10001,73 @@ async fn e2e_recording_honors_requested_fps() {
 
 /// Verify that an output path without an extension is rejected before the
 /// recording context exists: no new tab, no file, nothing to stop.
+/// A stand-in for ffmpeg, so the take's lifecycle can run where ffmpeg isn't installed: it saves what it's piped.
+fn fake_ffmpeg_on_path(guard: &EnvGuard<'static>) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("ffmpeg");
+    std::fs::write(&fake, "#!/bin/sh\n[ \"$1\" = -version ] && exit 0\nfor a; do out=$a; done\ncat > \"$out\"\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    guard.set("PATH", &format!("{}:/usr/bin:/bin", dir.path().display()));
+    dir
+}
+
+/// `record restart` is told to go to a page that can't load: the take it would have ended is still recording.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_restart_that_cannot_navigate_keeps_the_take() {
+    let guard = EnvGuard::new(&["PATH"]);
+    let files = fake_ffmpeg_on_path(&guard);
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true, "args": ["--no-sandbox", "--disable-dev-shm-usage"] }),
+            &mut state,
+        )
+        .await,
+    );
+    let first = files.path().join("first.webm").to_string_lossy().into_owned();
+    let second = files.path().join("second.webm").to_string_lossy().into_owned();
+    assert_success(&execute_command(&json!({ "id": "2", "action": "recording_start", "path": first }), &mut state).await);
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "recording_restart", "path": second, "url": "http://127.0.0.1:1/" }),
+        &mut state,
+    )
+    .await;
+
+    assert_eq!(resp["success"], false, "got: {resp}");
+    assert!(state.recording_state.active, "the take being kept must not stop for a restart that failed");
+    assert_eq!(state.recording_state.output_path, first);
+    let take = execute_command(&json!({ "id": "4", "action": "recording_stop" }), &mut state).await;
+    assert_success(&take);
+    assert_eq!(get_data(&take)["path"], first);
+    let _ = execute_command(&json!({ "id": "5", "action": "close" }), &mut state).await;
+}
+
+/// `close` finishes a take and says where it went; the next `record start` isn't told one is active.
+#[tokio::test]
+#[ignore]
+async fn e2e_close_finishes_a_take() {
+    let guard = EnvGuard::new(&["PATH"]);
+    let files = fake_ffmpeg_on_path(&guard);
+    let mut state = DaemonState::new();
+    let launch = json!({ "id": "1", "action": "launch", "headless": true, "args": ["--no-sandbox", "--disable-dev-shm-usage"] });
+    assert_success(&execute_command(&launch, &mut state).await);
+    let path = files.path().join("take.webm").to_string_lossy().into_owned();
+    assert_success(&execute_command(&json!({ "id": "2", "action": "recording_start", "path": path }), &mut state).await);
+
+    let closed = execute_command(&json!({ "id": "3", "action": "close" }), &mut state).await;
+
+    assert_success(&closed);
+    assert!(closed["warning"].as_str().unwrap_or_default().contains(&path), "got: {closed}");
+    assert!(!std::fs::read(&path).unwrap().is_empty(), "the file must be finished");
+    assert_success(&execute_command(&launch, &mut state).await);
+    let next = files.path().join("next.webm").to_string_lossy().into_owned();
+    assert_success(&execute_command(&json!({ "id": "4", "action": "recording_start", "path": next }), &mut state).await);
+    let _ = execute_command(&json!({ "id": "5", "action": "close" }), &mut state).await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_recording_rejects_extensionless_path_before_context() {

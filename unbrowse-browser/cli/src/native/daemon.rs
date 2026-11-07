@@ -537,6 +537,7 @@ fn spawn_background_tick_if_idle(
             } else {
                 maybe_autosave_restore_state(&mut state, autosave_interval_ms).await;
             }
+            state.notice_ended_take().await;
             let while_busy = state.while_busy.clone();
             while_busy.publish(&state);
         }
