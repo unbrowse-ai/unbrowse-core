@@ -165,9 +165,22 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
         asked.iter().filter(|v| v.trim().chars().count() >= 3 && !crate::slots::is_flag(v)).any(|v| crate::trace::carries_text(&state, v) && !says_most_of(&said, v))
     };
     match embedded {
-        Some(state) if like_it(&state) || holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => (state, false),
+        Some(state) if like_it(&state) => (state, false),
+        // A reader sees the page's prices. A state that holds the page's words and none of the prices its text shows is
+        // the frame the page drew them in, and the text answers.
+        Some(state) if prices_only_in_text(&state, page["text"].as_str().unwrap_or_default()) => (page, true),
+        Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => (state, false),
         _ => (page, true),
     }
+}
+
+/// The fewest lines with a price that make a page's text a price list.
+const FEWEST_PRICES: usize = 3;
+
+/// Whether the page's text shows prices (`FEWEST_PRICES` lines that read as one) and its state holds no value that does.
+fn prices_only_in_text(state: &Value, text: &str) -> bool {
+    let shown = text.lines().filter(|l| crate::goal::money(l)).take(FEWEST_PRICES).count() >= FEWEST_PRICES;
+    shown && !crate::slots::json_leaves(state).iter().any(|(_, v)| crate::goal::money(v))
 }
 
 /// Whether `text` says `value`, or most of its words when it is several: a page asked a sentence (`flights from SIN
@@ -371,6 +384,21 @@ fn squash(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page whose text lists prices, embedding a state with the same words and its prices as bare numbers, answers
+    /// with its text: what a reader sees. A state that writes its prices as prices is the answer, as before.
+    #[test]
+    fn a_state_without_the_prices_the_text_shows_is_its_frame() {
+        let base = url::Url::parse("https://air.example/flights?q=sin+bkk").unwrap();
+        let rows = (0..4).map(|i| format!("<li>SIN to BKK nonstop SGD {}</li>", 200 + i)).collect::<String>();
+        let frame = (0..4).map(|i| format!(r#"{{"route":"SIN to BKK nonstop","fare":{}}}"#, 200 + i)).collect::<Vec<_>>().join(",");
+        let html = format!(r#"<html><body><ul>{rows}</ul><script>window.__STATE__ = {{"results":[{frame}]}};</script></body></html>"#);
+        let (v, is_read) = answer(&html, &base);
+        assert!(is_read && v["text"].as_str().unwrap().contains("SGD 201"), "{v}");
+        let text = v["text"].as_str().unwrap();
+        assert!(prices_only_in_text(&serde_json::json!({"results": [{"fare": 201}, {"fare": 202}]}), text));
+        assert!(!prices_only_in_text(&serde_json::json!({"results": [{"fare": "SGD 201"}]}), text), "a state that says its prices answers");
+    }
 
     /// A page asked a sentence answers in the parts its site read out of it. Its text saying most of the sentence's
     /// words is the page answering, so the state that carries the sentence back whole is not taken over it.

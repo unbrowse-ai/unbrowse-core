@@ -173,7 +173,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // A route is kept for what it does with a value it wasn't learned on: one that answers a second value as it answered
     // the first takes nothing from it, and would answer every later ask with the walk's. The page is handed over.
     let learned = match learned {
-        Ok((route, by)) if unbrowse_learn::goal::only_reads(&goal) && !route.write => match deaf_to(node, a, &route, &inputs_for(&route, &url, body.inputs.clone())).await {
+        Ok((route, by)) if unbrowse_learn::goal::only_reads(&goal) && !route.write => match deaf_to(node, a, &route, &inputs_for(&route, &url, body.inputs.clone()), &url).await {
             Some(name) => {
                 let _ = store::drop_learned(&route.id);
                 Err(format!("the call the page makes answers the same whatever {name} is, so it can't do another value: drive the page").into())
@@ -584,23 +584,56 @@ pub(super) fn own_records(mut r: Value, subject: &[String], fields: &[String]) -
     r
 }
 
+/// The values a page's address asks for that say something by themselves: its query's values and its path's pieces,
+/// decoded, of three characters or more with a letter in them, never a flag, a date or a number.
+pub(super) fn page_values(url: &str) -> Vec<String> {
+    let Ok(u) = url::Url::parse(url) else { return Vec::new() };
+    let said = |v: &str| v.chars().count() >= 3 && v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().filter(char::is_ascii_digit).count() * 2 < v.chars().count();
+    let mut out: Vec<String> = u.query_pairs().map(|(_, v)| v.into_owned()).filter(|v| said(v)).collect();
+    let site = u.host_str().unwrap_or_default().to_lowercase();
+    for p in u.path_segments().into_iter().flatten() {
+        let p = percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned();
+        // A piece the site names every page by (`search`, `homes`, `s`) is the site's own word, not the ask: only one a
+        // query value or the goal could have chosen, with a space or a digit-free word not in the host.
+        if said(&p) && (p.contains(' ') || p.contains('+')) && !site.contains(&p.to_lowercase()) {
+            out.push(p.replace('+', " "));
+        }
+    }
+    out.dedup();
+    out
+}
+
 /// A word for a value no route was learned on: any list or search answers it with something else, or says it found nothing.
 const SECOND_VALUE: [&str; 2] = ["coffee", "london"];
 
-/// The input a route takes its caller's value by, and a value to try it with: the longest that isn't a flag, a date or a
-/// number, and that reaches the answer. A value the page itself offers comes first.
-fn second_value(route: &store::Route, given: &HashMap<String, String>) -> Option<(String, String)> {
+/// The inputs a route takes its caller's values by, each with a value to try it with: those holding one of the page's own
+/// values, plain (not a flag, a date or a number) and reaching the answer, the longest first, at most two. A value the
+/// page itself offers comes first.
+fn second_values(route: &store::Route, given: &HashMap<String, String>, asked: &[String]) -> Vec<(String, String)> {
     let plain = |v: &str| !unbrowse_learn::slots::bound_by_key(v) && v.chars().filter(char::is_ascii_digit).count() * 2 < v.chars().count();
-    let input = route
+    let of_the_page = |v: &String| asked.is_empty() || asked.iter().any(|a| a.eq_ignore_ascii_case(v));
+    let mut inputs: Vec<(&store::RouteInput, &String)> = route
         .inputs
         .iter()
         .filter(|i| !i.secret && !i.optional && unbrowse_learn::reaches_the_answer(&route.graph, &i.name))
-        .filter_map(|i| given.get(&i.name).or(i.default.as_ref()).filter(|v| plain(v)).map(|v| (i, v)))
-        .max_by_key(|(_, v)| v.chars().count())?;
-    let (i, was) = input;
-    let offered = i.options.iter().map(|o| o.value.clone()).find(|o| o != was && !o.to_lowercase().contains(&was.to_lowercase()));
-    let word = SECOND_VALUE.iter().find(|w| !was.to_lowercase().contains(**w)).map(|w| w.to_string());
-    offered.or(word).map(|v| (i.name.clone(), v))
+        .filter_map(|i| given.get(&i.name).or(i.default.as_ref()).filter(|v| plain(v) && of_the_page(v)).map(|v| (i, v)))
+        .collect();
+    inputs.sort_by_key(|(_, v)| std::cmp::Reverse(v.chars().count()));
+    let mut seen: Vec<String> = Vec::new();
+    inputs
+        .into_iter()
+        .filter(|(_, v)| {
+            let new = !seen.iter().any(|s| s.eq_ignore_ascii_case(v));
+            seen.push(v.to_string());
+            new
+        })
+        .take(2)
+        .filter_map(|(i, was)| {
+            let offered = i.options.iter().map(|o| o.value.clone()).find(|o| o != was && !o.to_lowercase().contains(&was.to_lowercase()));
+            let word = SECOND_VALUE.iter().find(|w| !was.to_lowercase().contains(**w)).map(|w| w.to_string());
+            offered.or(word).map(|v| (i.name.clone(), v))
+        })
+        .collect()
 }
 
 /// Whether two answers say the same thing, the words of the values asked for aside.
@@ -617,23 +650,33 @@ pub(super) fn same_answer(a: &Value, b: &Value, asked: &[&str]) -> bool {
 }
 
 /// The input of `route` a second value changes nothing of, when a call with one answers as the first did and never says
-/// it. A call that fails says nothing either way: a site may refuse a value that isn't one of its own.
-async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &HashMap<String, String>) -> Option<String> {
-    let (name, value) = second_value(route, given)?;
+/// it. The page's own values are tried, the longest first, up to two: a route is deaf only when it is deaf to each, since
+/// a value the site reads as a setting (a locale) changes nothing either way. A call that fails says nothing: a site may
+/// refuse a value that isn't one of its own.
+async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &HashMap<String, String>, url: &str) -> Option<String> {
+    let tries = second_values(route, given, &page_values(url));
+    if tries.is_empty() {
+        return None;
+    }
     let first = do_call_fields(node, a, route.id.clone(), given.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
     let was_of = |n: &str| given.get(n).or(route.inputs.iter().find(|i| i.name == n).and_then(|i| i.default.as_ref())).cloned();
-    let was = was_of(&name).unwrap_or_default();
-    // The same value the page was asked for may ride in more than one place (a path piece and a query key): each moves.
-    let mut other = given.clone();
-    for i in &route.inputs {
-        if i.name == name || was_of(&i.name).is_some_and(|v| v.eq_ignore_ascii_case(&was)) {
-            other.insert(i.name.clone(), value.clone());
+    for (name, value) in &tries {
+        let was = was_of(name).unwrap_or_default();
+        // The same value the page was asked for may ride in more than one place (a path piece and a query key): each moves.
+        let mut other = given.clone();
+        for i in &route.inputs {
+            if i.name == *name || was_of(&i.name).is_some_and(|v| v.eq_ignore_ascii_case(&was)) {
+                other.insert(i.name.clone(), value.clone());
+            }
+        }
+        let Some(second) = do_call_fields(node, a, route.id.clone(), other.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true)) else { return None };
+        let says_it = second["data"].to_string().to_lowercase().contains(&value.to_lowercase());
+        let stale = answers_the_walk(route, &other, &second["data"]);
+        if !(stale || (!says_it && same_answer(&first["data"], &second["data"], &[&was, value]))) {
+            return None;
         }
     }
-    let second = do_call_fields(node, a, route.id.clone(), other.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
-    let says_it = second["data"].to_string().to_lowercase().contains(&value.to_lowercase());
-    let stale = answers_the_walk(route, &other, &second["data"]);
-    (stale || (!says_it && same_answer(&first["data"], &second["data"], &[&was, &value]))).then_some(name)
+    tries.into_iter().next().map(|(name, _)| name)
 }
 
 /// Whether `data` answers the walk rather than this call: an input was given a new value, the answer says the old one,
