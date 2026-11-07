@@ -308,6 +308,25 @@ fn extract_zip(bytes: Vec<u8>, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Puts the browser in `bytes` at `dest` in one step. The binary is among the first files out of the archive, and its
+/// presence is what says Chrome is installed, so an install killed part way must not leave its tree at that name: it is
+/// built beside it, under a name nothing looks for a browser in, and takes the name once it is whole.
+fn install_tree(bytes: Vec<u8>, dest: &Path) -> Result<(), String> {
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let partial = dest.with_file_name(format!(".{name}.partial"));
+    // What a killed install left.
+    let _ = fs::remove_dir_all(&partial);
+    if let Err(e) = extract_zip(bytes, &partial) {
+        let _ = fs::remove_dir_all(&partial);
+        return Err(e);
+    }
+    let _ = fs::remove_dir_all(dest);
+    fs::rename(&partial, dest).map_err(|e| {
+        let _ = fs::remove_dir_all(&partial);
+        format!("Failed to move Chrome into {}: {}", dest.display(), e)
+    })
+}
+
 pub fn run_install(with_deps: bool) {
     if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         eprintln!(
@@ -382,7 +401,7 @@ pub fn run_install(with_deps: bool) {
         }
     };
 
-    match extract_zip(bytes, &dest) {
+    match install_tree(bytes, &dest) {
         Ok(()) => {
             println!(
                 "{} Chrome {} installed successfully",
@@ -401,7 +420,6 @@ pub fn run_install(with_deps: bool) {
             }
         }
         Err(e) => {
-            let _ = fs::remove_dir_all(&dest);
             eprintln!("{} {}", color::error_indicator(), e);
             exit(1);
         }
@@ -734,6 +752,40 @@ fn package_exists_apt(pkg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn archive(files: &[&str]) -> Vec<u8> {
+        let mut bytes = io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut bytes);
+        for file in files {
+            zip.start_file(*file, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"x").unwrap();
+        }
+        zip.finish().unwrap();
+        bytes.into_inner()
+    }
+
+    /// While a tree is being built nothing stands at the browser's name, and a killed install's leftovers are replaced.
+    #[test]
+    fn an_install_appears_at_its_name_only_when_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("chrome-1");
+        let partial = dir.path().join(".chrome-1.partial");
+        std::fs::create_dir_all(partial.join("left")).unwrap();
+
+        install_tree(archive(&["chrome-x/one", "chrome-x/two"]), &dest).unwrap();
+
+        assert!(dest.join("one").exists() && dest.join("two").exists());
+        assert!(!partial.exists(), "the leftovers of a killed install go");
+    }
+
+    /// An archive that won't unpack leaves nothing at the name, and nothing beside it.
+    #[test]
+    fn an_install_that_fails_leaves_nothing_that_reads_as_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("chrome-1");
+        assert!(install_tree(b"not an archive".to_vec(), &dest).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

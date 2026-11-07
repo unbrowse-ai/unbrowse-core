@@ -144,6 +144,10 @@ A dialog pauses its own page, active or not, so the daemon tracks one per page o
 
 A ref carries the loader of the document a snapshot numbered it in, and is refused as stale once another document is loaded, however that happened: a click that navigated, a form sent, a page's own script. Upstream fell back to role and name, so an old `@e3` pressed the next page's same-named control and reported success. The fallback still serves a node re-rendered in the same document. `setcontent` replaces every node under one loader, so it drops the refs itself. A frame selection goes with its document too (`Page.frameNavigated`, `Page.frameDetached`). `back`, `forward` and `reload` wait for the page to get there instead of a fixed pause, and a navigation or new tab that fails leaves the caller's refs and frame alone. Ref numbers carry on across a session's pages rather than restarting at `e1`.
 
+## A Chrome install takes its name when whole (`cli/src/install.rs` `install_tree`)
+
+The tree is built at `.chrome-<version>.partial` and renamed into place, so a killed install doesn't read as installed.
+
 ## A plugin can be taken back out (`cli/src/plugins.rs` `remove_plugin_config`)
 
 `plugin remove <name>` takes a plugin out of the project's config, or `--global`'s. Upstream had no way but editing the JSON by hand.
