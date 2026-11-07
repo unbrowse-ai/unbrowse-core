@@ -377,7 +377,9 @@ pub const App = struct {
                 return std.mem.eql(u8, x, y);
             }
         }.f;
-        if (is(name, "activity")) {
+        if (is(name, "closed")) {
+            a.eye.lineDropped();
+        } else if (is(name, "activity")) {
             a.refresh();
         } else if (is(name, "call")) {
             a.calls.apply(scratch, data);

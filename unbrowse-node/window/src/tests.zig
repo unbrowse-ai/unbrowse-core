@@ -249,6 +249,30 @@ test "a field follows the node until the owner types in it" {
     try std.testing.expectEqualStrings("0.7", field.text());
 }
 
+test "a walk under way when the line drops stops saying Walking, until it is heard from again" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
+    defer t.deinit();
+    a.event("eye", "{\"kind\":\"started\",\"walk\":\"w1\",\"url\":\"https://shop.example/\",\"goal\":\"Search\",\"agent\":\"Claude Code\"}", s);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Walking"));
+    a.event("closed", "", s);
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Walking"));
+    try std.testing.expect(t.hasText("Lost sight of this walk"));
+    a.event("eye", "{\"kind\":\"seen\",\"walk\":\"w1\",\"n\":1,\"method\":\"GET\",\"host\":\"shop.example\",\"path\":\"/\",\"status\":200,\"bytes\":100,\"sort\":\"page\"}", s);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Walking"));
+}
+
 test "a late answer is for the dialog that asked, never the one that took its place" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
