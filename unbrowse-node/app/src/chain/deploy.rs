@@ -135,6 +135,7 @@ pub(super) async fn deploy_as(
     test_usdc_decimals: u8,
     seed: Option<PoolSeed>,
     escrow_wait: u64,
+    epoch_blocks: u64,
     open: &OpenValues,
     verifier: LeakVerifier,
     mut so_far: Progress,
@@ -312,7 +313,7 @@ pub(super) async fn deploy_as(
         None => {
             let a = made(
                 "the route stakes",
-                &crate::rpc::mined!(RouteStakes::deploy_builder(&p, next, EPOCH, verifier, program, juror_stake), "deploy the route stakes"),
+                &crate::rpc::mined!(RouteStakes::deploy_builder(&p, next, epoch_blocks, verifier, program, juror_stake), "deploy the route stakes"),
             )?;
             so_far.stakes = Some(a);
             keep(&so_far)?;
@@ -325,7 +326,7 @@ pub(super) async fn deploy_as(
             let a = made(
                 "the domain proofs",
                 &crate::rpc::mined!(
-                    Domains::deploy_builder(&p, next, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, EPOCH, domain_deposit, witness_fee, minority_loss),
+                    Domains::deploy_builder(&p, next, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, epoch_blocks, domain_deposit, witness_fee, minority_loss),
                     "deploy the domain proofs"
                 ),
             )?;
@@ -350,7 +351,7 @@ pub(super) async fn deploy_as(
             &p,
             usdc,
             token,
-            EPOCH,
+            epoch_blocks,
             UNBOND,
             platform,
             pool,
@@ -366,7 +367,7 @@ pub(super) async fn deploy_as(
     let dnssec = LeanSettlement::new(settlement, &p).dnssec().call().await.map_err(|e| format!("reading Settlement's DNSSEC verifier: {e}"))?;
     // Settlement's logs start in the block that made it.
     let block = receipt.block_number.ok_or("deploy Settlement: no block")?;
-    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, domains, escrow_wait, bounties: Some(bounties), chain_id, block, code: code_hash() })
+    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, domains, escrow_wait, epoch_blocks, bounties: Some(bounties), chain_id, block, code: code_hash() })
 }
 
 /// The contracts a network names, checked before anything is sent: each is a contract, a named pool's pair fills in
@@ -459,6 +460,14 @@ pub(super) fn v4_guard(net: &arc::Network, existing: &Existing, v4: &V4Pool, see
     Ok((usdc, unb))
 }
 
+/// The epoch a live network's deploy fixes, from its file (R1.28). It has no default: it is the chain's own pace, fixed
+/// for good by the deploy, and a wrong one makes every delay, cap and vesting period run long or short.
+pub(super) fn epoch_blocks(net: &arc::Network, file: Option<u64>) -> Result<u64, String> {
+    file.filter(|b| *b != 0).ok_or_else(|| {
+        format!("{} has no `epoch_blocks` in its network file: set it to the blocks this chain makes in 24 hours, measured, before deploying", net.name)
+    })
+}
+
 /// Deploys the contracts every node on a live network shares, signed by the owner's key: Settlement, paying the platform
 /// share to who `existing` names, else the owner (`platform_of`), on the USDC, UNB and pool the network's file names under `existing`, and a
 /// stand-in for each it doesn't (test tokens whose faucets the owner then holds, a pool seeded with `seed`). Only the owner runs this, by
@@ -481,6 +490,7 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     }
     let verifier = shared_leak_verifier(leak_mock_asked())?;
     let escrow = escrow_wait(file.escrow_wait)?;
+    let epoch_blocks = epoch_blocks(l.net, file.epoch_blocks)?;
     let signer = owner_signer(keys)?;
     let me = signer.address();
     let read = ProviderBuilder::new().connect_http(l.rpc.clone());
@@ -488,7 +498,7 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     let pending = read.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
     key_is_quiet(me, mined, pending)?;
     // What an earlier run of this deploy made, by this key on this chain; one of another key or chain is no use here.
-    let asked = asked_of(&file.existing, v4.as_ref(), seed, escrow, open, verifier);
+    let asked = asked_of(&file.existing, v4.as_ref(), seed, escrow, epoch_blocks, open, verifier);
     let progress_at = deploying_path(l.net);
     let kept: Progress = store::read_json_strict(&progress_at, &unbrowse_files::DEPLOYING)?;
     let so_far = if kept.by == me && kept.chain_id == l.net.chain_id {
@@ -504,7 +514,7 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
         Progress { by: me, chain_id: l.net.chain_id, asked, ..Default::default() }
     };
     let keep = |p: &Progress| store::write_json(&progress_at, &unbrowse_files::DEPLOYING, p);
-    let d = deploy_as(signer, DEPLOY_GAS, &file.existing, v4.as_ref(), 18, seed, escrow, open, verifier, so_far, &keep).await?;
+    let d = deploy_as(signer, DEPLOY_GAS, &file.existing, v4.as_ref(), 18, seed, escrow, epoch_blocks, open, verifier, so_far, &keep).await?;
     file.network = l.net.name.into();
     file.chain_id = l.net.chain_id;
     file.deployment = Some(d);
@@ -515,9 +525,10 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     Ok((path, file))
 }
 
-/// A deploy as `Progress::asked` records it: everything the contracts are made with that the owner chooses.
-pub(super) fn asked_of(existing: &Existing, v4: Option<&V4Pool>, seed: Option<PoolSeed>, escrow: u64, open: &OpenValues, verifier: LeakVerifier) -> String {
-    format!("{existing:?} {v4:?} {seed:?} {escrow} {open:?} {verifier:?}")
+/// A deploy as `Progress::asked` records it: everything the contracts are made with that the owner chooses. The epoch's
+/// length goes in too: books kept from a run that counted another one would refuse the Settlement this run makes.
+pub(super) fn asked_of(existing: &Existing, v4: Option<&V4Pool>, seed: Option<PoolSeed>, escrow: u64, epoch_blocks: u64, open: &OpenValues, verifier: LeakVerifier) -> String {
+    format!("{existing:?} {v4:?} {seed:?} {escrow} {epoch_blocks} {open:?} {verifier:?}")
 }
 
 /// Whether `me` is free for a deploy: no write of its still pending (`pending` past `mined`). A deploy's contracts go

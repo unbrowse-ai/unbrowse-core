@@ -510,10 +510,10 @@ pub(crate) struct Refused {
 
 /// Whether a refusal holds in epoch `now`, with `paid` whether the line it names has been spent. A server stops waiting
 /// on an overdue backstop before the line's window closes, and a watchtower claims in the last quarter of it
-/// (`watchtower::TOWER_LEAD`): once the line is paid the server has lost nothing, so nothing is left to refuse the
+/// (`watchtower::tower_lead`): once the line is paid the server has lost nothing, so nothing is left to refuse the
 /// payer for. Spec §76.2 item 9 stops a payer that skips its backstop, and one whose lines all get paid hasn't.
 pub(crate) fn stands(r: &Refused, now: u64, paid: bool) -> bool {
-    now < r.until && !(paid && r.line.is_some())
+    refusal_stands(r.until, now) && !(paid && r.line.is_some())
 }
 
 fn refused_path() -> PathBuf {
@@ -535,7 +535,7 @@ fn refuse_until_paid(payer: Address, why: &str, now: u64, line: FixedBytes<32>) 
 fn keep_refusal(payer: Address, why: &str, now: u64, line: Option<FixedBytes<32>>) {
     let _one = REFUSED.locked();
     let mut all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
-    all.retain(|_, r| now < r.until);
+    all.retain(|_, r| refusal_stands(r.until, now));
     all.insert(format!("{payer:#x}"), Refused { why: why.into(), until: now + REFUSED_FOR, line });
     let _ = store::write_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS, &all);
     store::log_activity(&store::Activity {
@@ -552,10 +552,16 @@ fn keep_refusal(payer: Address, why: &str, now: u64, line: Option<FixedBytes<32>
     });
 }
 
+/// Whether a refusal until epoch `until` stands at `now`. One ending further off than `REFUSED_FOR` was counted on another
+/// deployment's epochs (`chain::claimable`), and must not stand for years on this one.
+fn refusal_stands(until: u64, now: u64) -> bool {
+    now < until && until <= now + REFUSED_FOR
+}
+
 /// This server's refusal of `payer` in epoch `now`, while one runs.
 fn refusal(payer: Address, now: u64) -> Option<Refused> {
     let all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
-    all.get(&format!("{payer:#x}")).filter(|r| now < r.until).cloned()
+    all.get(&format!("{payer:#x}")).filter(|r| refusal_stands(r.until, now)).cloned()
 }
 
 /// Ends the refusal of `payer`, whose line was paid after all.
@@ -680,6 +686,15 @@ mod tests {
         assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(8), BODY, fee(&d, 0.5)).unwrap_err().contains("another entry"));
         let other = format!("sha256:{}", "22".repeat(32));
         assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), &other, fee(&d, 0.5)).unwrap_err().contains("another body"));
+    }
+
+    /// A refusal counted on another deployment's epochs (`chain::claimable`) doesn't stand for years on this one.
+    #[test]
+    fn a_refusal_from_another_deployments_epochs_lapses() {
+        let until = 20_764 + REFUSED_FOR;
+        assert!(refusal_stands(until, 20_765), "it stands on its own count");
+        assert!(!refusal_stands(until, until), "and ends");
+        assert!(!refusal_stands(until, 418), "and not on a lower one");
     }
 
     #[test]

@@ -92,9 +92,11 @@ fn move_payer(a: &agents::Agent, want: Option<Address>, now: u64, note: impl FnO
 /// What `nodes` says on a node with no linked wallet: it isn't missing anything, since it pays from its own (§86).
 pub const NO_LINK: &str = "no linked wallet: this node pays from its own wallet, and needs none. To have several of your nodes pay from one deposit, link your wallet to each (`unbrowse-node sign-in`)";
 
-/// Whether `want` (cap, expiry) is granted by `have`: the same cap, and an expiry at least as late (0 is none).
+/// Whether `want` (cap, expiry) is granted by `have`: the same cap, and an expiry as late (0 is none), to within an
+/// epoch: the chain keeps a grant's expiry in blocks (R1.28), and as a date it moves with the chain's pace, which must
+/// not read as a grant running short and ask the owner to sign it again.
 fn covers(have: Option<(f64, u64)>, cap: f64, expires: u64) -> bool {
-    have.is_some_and(|(c, e)| (c - cap).abs() < 1e-9 && (e == 0 || e >= expires))
+    have.is_some_and(|(c, e)| (c - cap).abs() < 1e-9 && (e == 0 || e.saturating_add(chain::EPOCH) >= expires))
 }
 
 /// The calls the owner's wallet sends to grant this node's live keys against its own deposit, at the cap and expiry
@@ -112,7 +114,7 @@ pub async fn grant(node: St<'_>) -> Result<Grant, String> {
         if covers(chain::grant_of(&node.chain, w, agent).await?, a.cap_usdc, a.expires) {
             continue;
         }
-        let (to, data) = chain::authorize_call(&node.chain, agent, a.cap_usdc, a.expires)?;
+        let (to, data) = chain::authorize_call(&node.chain, agent, a.cap_usdc, a.expires).await?;
         calls.push(Call { to: format!("{to:#x}"), data: format!("{data}"), what: format!("Lets {} on this node pay up to {} USDC an epoch from your wallet's deposit", a.name, a.cap_usdc) });
     }
     let deposit_usdc = chain::spendable_usdc(&node.chain, w).await?;
@@ -136,7 +138,9 @@ pub async fn page_grants(node: St<'_>, wallet: Option<Address>) -> Vec<link::Pag
                 continue;
             }
         }
-        out.push(link::PageGrant { chain_id: d.chain_id, settlement: format!("{:#x}", d.settlement), agent: agent.to_checksum(None), cap_units: d.usdc_units(a.cap_usdc).to_string(), expiry: a.expires });
+        // The page sends the grant as it stands here: the expiry goes as the chain keeps it, a block.
+        let Ok(expiry) = chain::expiry_block(&node.chain, a.expires).await else { continue };
+        out.push(link::PageGrant { chain_id: d.chain_id, settlement: format!("{:#x}", d.settlement), agent: agent.to_checksum(None), cap_units: d.usdc_units(a.cap_usdc).to_string(), expiry });
     }
     out
 }
@@ -308,13 +312,15 @@ mod tests {
         assert_eq!(named(Some(w)), [3], "the confirmed wallet keeps its keys");
     }
 
-    /// A grant covers what the node asks only at the same cap and an expiry as late or later.
+    /// A grant covers what the node asks only at the same cap and an expiry as late or later, to within an epoch.
     #[test]
     fn a_grant_covers_the_cap_and_expiry_the_node_asks() {
         assert!(!covers(None, 5.0, 100));
         assert!(covers(Some((5.0, 100)), 5.0, 100));
         assert!(covers(Some((5.0, 0)), 5.0, 100), "no expiry");
-        assert!(!covers(Some((5.0, 99)), 5.0, 100), "an earlier expiry");
+        let (want, day) = (100 * chain::EPOCH, chain::EPOCH);
+        assert!(covers(Some((5.0, want - 60)), 5.0, want), "a date a minute out: the chain's pace, not a shorter grant");
+        assert!(!covers(Some((5.0, want - day - 1)), 5.0, want), "an earlier expiry");
         assert!(!covers(Some((20.0, 100)), 5.0, 100), "another cap");
     }
 
@@ -372,7 +378,7 @@ mod tests {
         chain::faucet(&n.chain, &attacker_keys, 20.0).await.unwrap();
         chain::deposit(&n.chain, &attacker_keys, 10.0).await.unwrap();
         let key = agents::ensure_first(n.keys.as_ref(), 0).unwrap().unwrap();
-        let (to, data) = chain::authorize_call(&n.chain, key.address.parse().unwrap(), key.cap_usdc, key.expires).unwrap();
+        let (to, data) = chain::authorize_call(&n.chain, key.address.parse().unwrap(), key.cap_usdc, key.expires).await.unwrap();
         let p = chain::as_signer(attacker.clone()).await.unwrap();
         let tx = alloy::rpc::types::TransactionRequest::default().to(to).input(data.into());
         assert!(p.send_transaction(tx).await.unwrap().get_receipt().await.unwrap().status(), "the wallet's grant");
@@ -484,14 +490,18 @@ mod tests {
         let p = chain::as_signer(owner.clone()).await.unwrap();
         let d = b.chain.deployed().unwrap();
         let soon = store::now() + 2 * 86_400;
-        let short = chain::LeanSettlement::new(d.settlement, &p).authorizeAgent(kb.address.parse().unwrap(), d.usdc_units(agents::AUTO_CAP_USDC), soon).send().await.unwrap().get_receipt().await.unwrap();
+        let block = chain::expiry_block(&b.chain, soon).await.unwrap();
+        let short = chain::LeanSettlement::new(d.settlement, &p).authorizeAgent(kb.address.parse().unwrap(), d.usdc_units(agents::AUTO_CAP_USDC), block).send().await.unwrap().get_receipt().await.unwrap();
         assert!(short.status());
-        assert_eq!(list(&b).await.unwrap().renew_by, Some(soon), "asked to renew before it runs out");
+        let by = list(&b).await.unwrap().renew_by;
+        assert!(by.is_some_and(|e| e.abs_diff(soon) < 600), "asked to renew before it runs out: {by:?}, {soon}");
         let again = page_grants(&b, Some(owner.address())).await;
-        assert_eq!(again.iter().map(|g| (g.agent.to_lowercase(), g.expiry)).collect::<Vec<_>>(), [(kb.address.to_lowercase(), kb.expires)], "the renewal runs to the key's expiry");
+        let want = chain::expiry_block(&b.chain, kb.expires).await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert!(again[0].agent.eq_ignore_ascii_case(&kb.address) && again[0].expiry.abs_diff(want) < 100, "the renewal runs to the key's expiry: {}, {want}", again[0].expiry);
         send_from_wallet(grant(&b).await.unwrap()).await;
         assert_eq!(list(&b).await.unwrap().renew_by, None, "renewed in one step");
-        assert!(chain::authorize_call(&b.chain, kb.address.parse().unwrap(), 5.0, 0).is_err(), "never a grant that doesn't expire");
+        assert!(chain::authorize_call(&b.chain, kb.address.parse().unwrap(), 5.0, 0).await.is_err(), "never a grant that doesn't expire");
 
         // The wallet revokes a's key: a's stream begun this epoch keeps the wallet; the next is a's own again.
         let d = a.chain.deployed().unwrap();

@@ -119,18 +119,22 @@ pub async fn check_stream(chain: &Chain, lines: &[PaidLine]) -> Result<(), Strin
 }
 
 /// How long into the last epoch of a line's window its payer waits for the payees to claim before claiming what they
-/// left itself: half of it, which leaves the other half before the window closes.
-pub(super) const BACKSTOP_WAIT: u64 = EPOCH / 2;
+/// left itself, in blocks of an epoch of `length`: half of it, which leaves the other half before the window closes.
+pub(super) fn backstop_wait(length: u64) -> u64 {
+    length / 2
+}
 
-/// Whether a payer's line of `epoch` is the payer's to claim at chain time `at`: once its window's last epoch is
-/// `BACKSTOP_WAIT` old. Before then the line is its payees' to claim (R3.22).
-pub(crate) fn backstop_due(epoch: u64, at: u64) -> bool {
-    at >= epoch.saturating_add(1).saturating_mul(EPOCH).saturating_add(BACKSTOP_WAIT)
+/// Whether a payer's line of `epoch` is the payer's to claim at block `at`, on epochs of `length` blocks: once its
+/// window's last epoch is `backstop_wait` old. Before then the line is its payees' to claim (R3.22).
+pub(crate) fn backstop_due(epoch: u64, at: u64, length: u64) -> bool {
+    at >= epoch.saturating_add(1).saturating_mul(length).saturating_add(backstop_wait(length))
 }
 
 /// How long past a line's backstop its server waits before it takes the payer's claim as overdue (R3.22): an eighth of
 /// an epoch, room for a claim pass and its block.
-pub const BACKSTOP_GRACE: u64 = EPOCH / 8;
+pub fn backstop_grace(length: u64) -> u64 {
+    length / 8
+}
 
 /// The lines this node served that `payer` signed and that are still owed (unclaimed, as far as this node has seen).
 pub fn owed_of(payer: Address) -> Vec<PaidLine> {
@@ -146,12 +150,12 @@ pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<(S
     if owed.is_empty() {
         return Ok(None);
     }
-    let at = chain_time(chain).await?;
     let d = chain.deployed()?;
+    let (at, length) = (chain_block(chain).await?, d.blocks_per_epoch());
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
     // Passed lines only: a failed one within the cap is never claimable, and one past it is the payee's to charge.
-    for o in owed.iter().filter(|o| o.passed && backstop_due(o.epoch, at.saturating_sub(BACKSTOP_GRACE))) {
+    for o in owed.iter().filter(|o| o.passed && backstop_due(o.epoch, at.saturating_sub(backstop_grace(length)), length)) {
         let key = spent_key(&o.voucher(), line_leaf(&o.line()));
         if !s.spentLine(key).call().await.map_err(|e| e.to_string())? {
             return Ok(Some((format!("its line {} of epoch {} is unclaimed past its backstop", o.index, o.epoch), key)));
@@ -251,10 +255,9 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
 }
 
 /// The chain's time now: the latest block's timestamp, which the contract's epochs are counted in.
-pub async fn chain_time(chain: &Chain) -> Result<u64, String> {
+pub async fn chain_block(chain: &Chain) -> Result<u64, String> {
     chain.deployed()?;
-    let p = ProviderBuilder::new().connect_http(url());
-    Ok(p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0))
+    ProviderBuilder::new().connect_http(url()).get_block_number().await.map_err(|e| e.to_string())
 }
 
 /// Claims lines this node holds as a watchtower for other nodes' payers (`watchtower`), one claim pass at a time with
