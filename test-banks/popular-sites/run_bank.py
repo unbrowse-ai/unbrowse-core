@@ -19,7 +19,10 @@ It runs against a scratch node only: it refuses the owner's port, and any addres
 import argparse
 import hashlib
 import json
+import os
 import re
+import statistics
+import subprocess
 import sys
 import time
 import unicodedata
@@ -446,9 +449,16 @@ class Node:
         return self.ask("GET", "/v1/open?q=" + urllib.parse.quote(link, safe=""))
 
 
-def url_for(case, value):
+def url_for(case, value, vary=None):
+    """The address the ask goes to. `vary` (a case's `vary` field) is the replay ask's value of a second parameter the
+    URL carries: a route that wrote that parameter in as a constant cannot be reused for it, and relearns instead."""
     text = value.replace(" ", case["space"]) if case.get("space") else value
-    return case["url"].replace("{q}", urllib.parse.quote(text, safe=case.get("space", "")))
+    url = case["url"].replace("{q}", urllib.parse.quote(text, safe=case.get("space", "")))
+    for param, other in (vary or {}).items():
+        url, n = re.subn(rf"([?&]){re.escape(param)}=[^&#]*", lambda m: f"{m.group(1)}{param}={urllib.parse.quote(str(other))}", url)
+        if not n:
+            url += ("&" if "?" in url else "?") + f"{param}={urllib.parse.quote(str(other))}"
+    return url
 
 
 def as_sent(case, value):
@@ -457,6 +467,56 @@ def as_sent(case, value):
         return value
     after = re.search(r"\{q\}([^/?]*)", case["url"])
     return value.replace(" ", case["space"]) + (after.group(1) if after else "")
+
+
+def median(values):
+    return int(statistics.median(values)) if values else None
+
+
+def beats_browser(warm_ms, browser_ms):
+    """Whether the warm calls beat opening the same page in a browser. None when either side wasn't measured: a
+    missing measurement says nothing, it is not a pass."""
+    if not warm_ms or browser_ms is None:
+        return None
+    return median(warm_ms) < browser_ms
+
+
+def browser_seconds(program, url, timeout=90):
+    """What opening the page in a real browser costs here: `open` plus `snapshot -i -c`, timed, the same two calls the
+    Eden report baselined against. None when the program is missing or either call fails."""
+    if not program:
+        return None
+    started = time.monotonic()
+    try:
+        for args in ([program, "open", url], [program, "snapshot", "-i", "-c"]):
+            done = subprocess.run(args, capture_output=True, timeout=timeout, text=True)
+            if done.returncode != 0:
+                return None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return int((time.monotonic() - started) * 1000)
+
+
+def default_browser_program():
+    """The agent-browser the bank can time against: the one the shell names, else the build the scratch node uses."""
+    found = os.environ.get("BROWSER_PROGRAM")
+    if found:
+        return found
+    root = HERE.parent.parent
+    built = Path(os.environ.get("CARGO_TARGET_DIR", root / "unbrowse-browser" / "cli" / "target")) / "debug" / "agent-browser"
+    return str(built) if built.exists() else None
+
+
+def chrome_count(ps_text, roots):
+    """How many running processes hold a browser profile under one of this run's folders. The scratch node's walks get
+    their profiles from its home and its TMPDIR, so a browser still up with one of those profiles was left behind by a
+    walk. `roots` is a path or a list of paths."""
+    if not roots:
+        return None
+    if isinstance(roots, (str, Path)):
+        roots = [roots]
+    roots = [str(r) for r in roots]
+    return sum(1 for line in ps_text.splitlines() if "user-data-dir" in line and any(r in line for r in roots))
 
 
 def bound_input(route, *values):
@@ -498,6 +558,26 @@ def strip_query(url):
     return f"{parts.scheme}://{parts.netloc}{parts.path}"
 
 
+def same_page(route_path, walked_url, value):
+    """Whether a stored route asks for the walked page itself: the same path, once the route's `{placeholders}` and
+    the value the caller typed stand in for each other, and carrying no query key the walked page didn't. A data call
+    fails either way: its path is its own (`/aps/cf/1.0/...`) or it adds a key the page never sent (`pb`, `ajax`).
+    None when there is no route to compare."""
+    if not route_path:
+        return None
+    route = urllib.parse.urlsplit(route_path)
+    walked = urllib.parse.urlsplit(walked_url)
+    route_path_segs, walked_path_segs = route.path.split("/"), walked.path.split("/")
+    if len(route_path_segs) != len(walked_path_segs):
+        return False
+    for r, w in zip(route_path_segs, walked_path_segs):
+        if r != w and not (r.startswith("{") or w == value or value in w):
+            return False
+    page_keys = {k for k, _ in urllib.parse.parse_qsl(walked.query, keep_blank_values=True)}
+    route_keys = {k for k, _ in urllib.parse.parse_qsl(route.query, keep_blank_values=True)}
+    return route_keys <= page_keys
+
+
 class Files:
     """What the node leaves behind when it acts, to show that opening a link left nothing."""
 
@@ -506,6 +586,7 @@ class Files:
         self.node_log = Path(node_log) if node_log else None
         self.guard_log = Path(guard_log) if guard_log else None
         self.routes = Path(node_home) / "routes" if node_home else None
+        self.home = Path(node_home) if node_home else None
 
     def steps(self, route_id):
         """A route's steps, as a scratch node keeps them. The agent API shows only its last call."""
@@ -513,6 +594,22 @@ class Files:
         if not file or not file.exists():
             return []
         return (json.loads(file.read_text()).get("graph") or {}).get("steps") or []
+
+    def chrome_left(self):
+        """Live browsers holding a profile this run owns, now. A walk's browser goes with its walk, so one still up
+        after the walk that opened it was left behind: the Eden report's 88 processes. None when there is no run
+        folder to own a profile under, which says nothing rather than zero."""
+        if not self.home:
+            return None
+        roots = [str(self.home)]
+        tmp = self.home.parent.parent / "tmp"  # scratch-node.sh: <dir>/home/node and <dir>/tmp
+        if tmp.exists():
+            roots.append(str(tmp))
+        try:
+            done = subprocess.run(["ps", "-ww", "-Ao", "args="], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return chrome_count(done.stdout, roots)
 
     def counts(self):
         def lines(path, word=None):
@@ -594,8 +691,12 @@ def record_step(step, value, status, reply, route, kept):
     return check
 
 
-def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=GAP_SECS):
-    """The plan's steps for one site. It stops at a write, at a rate limit and at the call budget."""
+def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=GAP_SECS, browser_program=None):
+    """The plan's steps for one site. It stops at a write, at a rate limit and at the call budget.
+
+    Every ask is timed: a warm call (a call to the route the first ask stored) is the whole point of learning one, so
+    its seconds are kept beside its answer. `browser_program` times the same URL in a real browser once, which is what
+    a warm call has to beat to have been worth learning."""
     site, goal, values = case["site"], case["goal"], case["values"]
     prefix = "after_judge_" if after_judge else ""
     checks, kept, calls, errors = [], {}, [0], {}
@@ -604,15 +705,20 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
     def do(step, value):
         nonlocal retried
         refused = files.counts()["refused"]
-        status, reply = node.do(goal, url_for(case, value))
+        url = url_for(case, value, case.get("vary") if step == "replay" else None)
+        started = time.monotonic()
+        status, reply = node.do(goal, url)
         calls[0] += 1
         if status == 0:
             retried = True
             time.sleep(gap)
-            status, reply = node.do(goal, url_for(case, value))
+            started = time.monotonic()
+            status, reply = node.do(goal, url)
             calls[0] += 1
+        took = int((time.monotonic() - started) * 1000)
         route = reply.get("route") if isinstance(reply.get("route"), dict) else None
         check = record_step(step, value, status, reply, route, kept)
+        check["ms"] = took
         errors[step] = str((reply.get("result") or {}).get("error") or reply.get("error") or reply.get("why") or "")
         # The node asked for a window and the run's guard refused it: the site refused the walk twice, and what a
         # window would have done is unknown. The error it comes back with (Chrome exited) is the guard's, not the node's.
@@ -622,6 +728,7 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
         return status, reply, route, check
 
     preexisting = [r for r in node.routes() if first_party(r, site)]
+    chrome_before = files.chrome_left()
     site_result = {
         "site": site, "goal": goal, "url": strip_query(case["url"]), "values": values + [nonsense], "category": case.get("category"), "market": case.get("market"),
         "retest": bool(case.get("retest")), "url_source": case.get("url_source", "known"),
@@ -654,14 +761,19 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
     input_name = bound_input(route, values[0], values[1]) if route else None
     site_result["bound_input"] = input_name
     site_result["route_first_party"] = first_party(route, site) if route else None
+    # Whether the stored route is the walked page itself rather than a data call: the Eden report's reason warm calls
+    # bought nothing (8 of 9 routes were the results page). Recorded, not judged: a page route can still answer right.
+    site_result["route_is_page"] = same_page(route.get("path") if route else None, url_for(case, values[0]), values[0])
     if route and not stop and input_name:  # a site stopped at the door gets no more calls
         for step, value in (("call_unrelated", values[2]), ("no_results", nonsense), ("recheck", values[0])):
             if calls[0] >= MAX_CALLS_PER_SITE:
                 stop = "call_budget"
                 break
+            started = time.monotonic()
             status, reply = node.call(route["id"], {input_name: as_sent(case, value)})
             calls[0] += 1
             check = record_step(step, value, status, reply, route, kept)
+            check["ms"] = int((time.monotonic() - started) * 1000)
             errors[step] = str(reply.get("error") or "")
             checks.append(check)
             if status == 429 or error_category(status, reply) == "rate_limited":
@@ -740,7 +852,19 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
 
     for check in checks:
         check["step"] = prefix + check["step"]
-    site_result.update({"checks": checks, "calls": calls[0], "stopped": stop, "retried_timeout": retried, "paid_usdc": sum(c["paid_usdc"] or 0 for c in checks)})
+    # What a warm call cost, beside what the same page costs in a browser: the Eden report's whole first finding was
+    # that learned routes bought no time. Warm means a call of the stored route (a `do` that found it, or a `call`),
+    # never the learn that made it.
+    warm_checks = [c for c in checks if c["step"].removeprefix(prefix) in ("call_unrelated", "no_results", "recheck") or (c["step"].removeprefix(prefix) in ("first", "replay") and c.get("how") == "called")]
+    warm = [c["ms"] for c in warm_checks if isinstance(c.get("ms"), int)]
+    browser_ms = browser_seconds(browser_program, url_for(case, values[0])) if browser_program and warm else None
+    site_result.update({
+        "checks": checks, "calls": calls[0], "stopped": stop, "retried_timeout": retried, "paid_usdc": sum(c["paid_usdc"] or 0 for c in checks),
+        "vary": case.get("vary"),
+        "warm_steps": [c["step"] for c in warm_checks],
+        "warm_ms": warm, "warm_median_ms": median(warm), "browser_ms": browser_ms, "faster_than_browser": beats_browser(warm, browser_ms),
+        "chrome_before": chrome_before, "chrome_after": files.chrome_left(),
+    })
     if samples:
         keep_samples(samples, site, prefix, kept, compared)
     return site_result
@@ -771,9 +895,14 @@ def save(path, doc):
 def digest(site):
     """A site's checks, for the person reading the run."""
     print(f"\n== {site['site']} [{site['phase']}] input={site.get('bound_input')} first_party={site.get('route_first_party')} calls={site['calls']} stopped={site['stopped']}")
+    speed = f" warm={site.get('warm_median_ms')}ms browser={site.get('browser_ms')}ms faster={site.get('faster_than_browser')}" if site.get("warm_ms") is not None else ""
+    page = " page_route" if site.get("route_is_page") else " data_route" if site.get("route_is_page") is not None else ""
+    left = "" if site.get("chrome_before") is None else f" chrome={site.get('chrome_before')}->{site.get('chrome_after')}"
+    print(f"  route:{page}{speed}{left} vary={site.get('vary')}")
     for c in site["checks"]:
         e = c.get("evidence") or {}
-        print(f"  {c['step']:<14} {str(c.get('outcome')):<13} how={c['how']} ok={c['result_ok']} st={c['status']} {c.get('method')} {str(c.get('path'))[:60]} why={c.get('why')} err={c.get('error')}")
+        took = f" {c['ms']}ms" if isinstance(c.get("ms"), int) else ""
+        print(f"  {c['step']:<14} {str(c.get('outcome')):<13} how={c['how']} ok={c['result_ok']} st={c['status']} {c.get('method')} {str(c.get('path'))[:60]} why={c.get('why')} err={c.get('error')}{took}")
         print(f"      {e.get('kind')} count={e.get('count')} own={e.get('own_lines')} hits={e.get('hits')} none_words={e.get('no_results_words')} overlap={e.get('overlap_with_first')} titles={e.get('titles')}")
     links = site.get("links") or {}
     if links:
@@ -800,7 +929,7 @@ def command_run(args):
     if doc.get("odd_links") is None:
         doc["odd_links"] = check_odd_links(node)
     for n, name in enumerate(wanted):
-        site = run_site(node, cases[name], doc["nonsense"], files, args.samples, args.after_judge, args.gap)
+        site = run_site(node, cases[name], doc["nonsense"], files, args.samples, args.after_judge, args.gap, browser_program(args))
         doc["sites"].append(site)
         save(args.out, doc)
         site["links"] = check_links(node, cases[name].get("registrable", name), files)
@@ -808,6 +937,15 @@ def command_run(args):
         digest(site)
         if n + 1 < len(wanted):
             time.sleep(args.site_gap)
+
+
+def browser_program(args):
+    """The browser the run times warm calls against. `auto` (the default) is the agent-browser this repo builds, when
+    it is built; `none` skips the baseline, which records no comparison rather than a pass."""
+    value = getattr(args, "browser_program", None) or "auto"
+    if value == "auto":
+        return default_browser_program()
+    return None if value in ("none", "") else value
 
 
 def command_judge(args):
@@ -835,7 +973,7 @@ def final_site(entries, judgments, reads):
     retried = any(e["retried_timeout"] for e in entries)
     suggested = judge_site(last, retried, judgments)
     read = reads.get(entries[0]["site"], {})
-    head = {k: entries[0].get(k) for k in ("site", "goal", "url", "values", "category", "market", "retest", "url_source", "phase", "bound_input", "route_first_party")}
+    head = {k: entries[0].get(k) for k in ("site", "goal", "url", "values", "category", "market", "retest", "url_source", "phase", "bound_input", "route_first_party", "route_is_page", "vary", "warm_median_ms", "browser_ms", "faster_than_browser", "chrome_before", "chrome_after")}
     return dict(
         head,
         checks=checks,
@@ -857,6 +995,9 @@ def build_report(doc, reads):
     judged = Counter(j["site"] for j in doc["judgments"] if j.get("status") == 200 and (j["verdict"] == "wrong" or j.get("fields")))
     sites = [final_site(entries, judged[name], reads) for name, entries in by_site.items()]
     counts = Counter(s["classification"] for s in sites)
+    # What the Eden report asked for, counted across the run: do warm calls beat a browser, how many stored routes are
+    # the page rather than a data call, and how many browsers the run left running.
+    faster = [s for s in sites if s.get("faster_than_browser") is not None]
     return {
         "sites": sites,
         "judgments": doc["judgments"],
@@ -866,6 +1007,10 @@ def build_report(doc, reads):
         "calls_total": sum(s["calls"] for s in sites),
         "paid_usdc_total": sum(s["paid_usdc"] for s in sites),
         "read_differs": sum(s["read_differs"] for s in sites),
+        "speed": {"measured": len(faster), "faster": sum(1 for s in faster if s["faster_than_browser"]), "slower": sum(1 for s in faster if not s["faster_than_browser"])},
+        "page_routes": sum(1 for s in sites if s.get("route_is_page")),
+        "routes_stored": sum(1 for s in sites if s.get("route_is_page") is not None),
+        "browsers_left": sum(max(0, (s.get("chrome_after") or 0) - (s.get("chrome_before") or 0)) for s in sites if s.get("chrome_before") is not None),
     }
 
 
@@ -880,6 +1025,8 @@ def problems(report):
             found.append(f"{site['site']}: read as a pass against the rule with no reason given")
         if site["paid_usdc"]:
             found.append(f"{site['site']}: paid {site['paid_usdc']}")
+        if site.get("faster_than_browser") is not None and not site.get("browser_ms"):
+            found.append(f"{site['site']}: says faster than a browser with no browser time")
         for check in site["checks"]:
             if check.get("outcome") and check["outcome"] not in CHECK_OUTCOMES:
                 found.append(f"{site['site']}: check outcome {check['outcome']}")
@@ -903,7 +1050,9 @@ def command_report(args):
     if found:
         raise SystemExit("\n".join(found))
     save(args.result, report)
-    print(json.dumps({k: report[k] for k in ("counts", "checks_total", "calls_total", "paid_usdc_total", "read_differs")}, indent=1))
+    print(json.dumps({k: report[k] for k in ("counts", "checks_total", "calls_total", "paid_usdc_total", "read_differs", "speed", "page_routes", "routes_stored", "browsers_left")}, indent=1))
+    if report["browsers_left"]:
+        print(f"the run left {report['browsers_left']} browser process(es) running")
 
 
 def compare_to_baseline(baseline, entries):
@@ -974,6 +1123,7 @@ def main(argv=None):
     run.add_argument("--node-home")
     run.add_argument("--node-log")
     run.add_argument("--guard-log")
+    run.add_argument("--browser-program", default="auto", help="what warm calls are timed against: auto (the built agent-browser), a path, or none")
     run.add_argument("--gap", type=float, default=GAP_SECS)
     run.add_argument("--site-gap", type=float, default=SITE_GAP_SECS)
     run.set_defaults(func=command_run)
