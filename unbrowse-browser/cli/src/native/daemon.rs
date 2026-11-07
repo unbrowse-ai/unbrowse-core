@@ -159,20 +159,44 @@ pub async fn run_daemon(session: &str) {
 /// Stops writing to the CLI that started this daemon, once it is listening: the CLI drops its end of the pipe then.
 /// Cloud providers (AgentCore, Browserbase, etc.) may write to stderr during connection setup, and a broken pipe would
 /// kill the daemon. Not before the socket is bound: what stops a daemon starting is said here, and only the CLI that
-/// started it can tell the person. In debug mode stderr is a log file, and stays one.
+/// started it can tell the person. From here on the daemon's log hears it: a panic in a session is otherwise the one
+/// thing about it nobody can ever read. In debug mode stderr is a log file already, and stays one.
 #[cfg(unix)]
 fn stop_talking_to_the_cli() {
     use std::os::unix::io::IntoRawFd;
     if env::var("AGENT_BROWSER_DEBUG").is_ok() {
         return;
     }
-    if let Ok(devnull) = fs::File::create("/dev/null") {
-        let fd = devnull.into_raw_fd();
+    if let Ok(sink) = crate::open_daemon_log().or_else(|_| fs::File::create("/dev/null")) {
+        let fd = sink.into_raw_fd();
         unsafe {
             libc::dup2(fd, 2);
             libc::close(fd);
         }
     }
+}
+
+/// Whether a daemon can still be found: a CLI reaches it at its socket (a port on Windows), `close --all` lists it by its
+/// pid file, and a pid file naming another process isn't this daemon's.
+fn findable(pid_file: Option<&str>, address_there: bool, me: u32) -> bool {
+    address_there && pid_file.is_some_and(|pid| pid.trim().parse() == Ok(me))
+}
+
+fn can_be_found(session: &str) -> bool {
+    let dir = get_daemon_socket_dir();
+    let address = if cfg!(windows) { "port" } else { "sock" };
+    findable(
+        fs::read_to_string(dir.join(format!("{session}.pid"))).ok().as_deref(),
+        dir.join(format!("{session}.{address}")).exists(),
+        process::id(),
+    )
+}
+
+/// Whether the default idle timeout waits on for a browser it won't pull from under a person. A daemon whose files have
+/// gone is the exception: nothing can reach it to close it, so waiting for a person to finish makes it permanent,
+/// holding its session and its browser until the machine restarts. An hour without a command is the time it has had.
+fn idle_daemon_waits(default_timeout: bool, browser_blocks: bool, findable: bool) -> bool {
+    default_timeout && browser_blocks && findable
 }
 
 /// Idle timeout applied when AGENT_BROWSER_IDLE_TIMEOUT_MS is unset, so an
@@ -315,9 +339,11 @@ async fn run_socket_server(
                 // The default timeout is a leak backstop, not a lifecycle
                 // policy: never pull a headed, WebDriver, or attached browser
                 // out from under a human. Re-arm and keep waiting instead.
-                if idle_timeout.is_some_and(|t| t.is_default)
-                    && s.blocks_default_idle_shutdown()
-                {
+                if idle_daemon_waits(
+                    idle_timeout.is_some_and(|t| t.is_default),
+                    s.blocks_default_idle_shutdown(),
+                    can_be_found(session),
+                ) {
                     idle_sleep_pin = idle_timeout_ms
                         .map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
                     continue;
@@ -459,9 +485,11 @@ async fn run_socket_server(
                 // The default timeout is a leak backstop, not a lifecycle
                 // policy: never pull a headed, WebDriver, or attached browser
                 // out from under a human. Re-arm and keep waiting instead.
-                if idle_timeout.is_some_and(|t| t.is_default)
-                    && s.blocks_default_idle_shutdown()
-                {
+                if idle_daemon_waits(
+                    idle_timeout.is_some_and(|t| t.is_default),
+                    s.blocks_default_idle_shutdown(),
+                    can_be_found(session),
+                ) {
                     idle_sleep_pin = idle_timeout_ms
                         .map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
                     continue;
@@ -821,6 +849,51 @@ mod tests {
         assert_eq!(late["success"], false, "{late}");
         assert_eq!(late["code"], "session_closing", "{late}");
         assert_eq!(late["id"], "2", "{late}");
+    }
+
+    /// What a session daemon says once its CLI has stopped listening has to land somewhere. This test is its own
+    /// daemon: run again with `HOME` in a temp dir, it panics where a daemon would, and what it said is looked for.
+    #[cfg(unix)]
+    #[test]
+    fn a_panic_after_the_cli_has_gone_is_kept() {
+        const NAME: &str = "native::daemon::tests::a_panic_after_the_cli_has_gone_is_kept";
+        if env::var_os("A_DAEMON_THAT_PANICS").is_some() {
+            stop_talking_to_the_cli();
+            panic!("the daemon fell over");
+        }
+        let home = tempfile::tempdir().unwrap();
+        let ran = std::process::Command::new(env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("A_DAEMON_THAT_PANICS", "1")
+            .env("HOME", home.path())
+            .env_remove("AGENT_BROWSER_DEBUG")
+            .output()
+            .unwrap();
+        assert!(!ran.status.success());
+        let said: String = fs::read_dir(home.path().join(".agent-browser/logs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|log| fs::read_to_string(log.path()).ok())
+            .collect();
+        assert!(said.contains("the daemon fell over"), "kept: {said:?}");
+    }
+
+    #[test]
+    fn a_daemon_nobody_can_find_stops_waiting_for_a_person() {
+        assert!(idle_daemon_waits(true, true, true), "a window may be in use");
+        assert!(!idle_daemon_waits(true, true, false), "nothing can ever close it");
+        assert!(!idle_daemon_waits(true, false, true));
+        assert!(!idle_daemon_waits(false, true, true), "an explicit timeout applies regardless");
+    }
+
+    #[test]
+    fn a_daemon_is_found_by_its_address_and_its_own_pid_file() {
+        assert!(findable(Some("41\n"), true, 41));
+        assert!(!findable(None, true, 41), "close --all can't list it");
+        assert!(!findable(Some("41"), false, 41), "no CLI can reach it");
+        assert!(!findable(Some("42"), true, 41), "the files are another process's");
+        assert!(!findable(Some("garbage"), true, 41));
     }
 
     #[tokio::test]
