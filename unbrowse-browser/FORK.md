@@ -64,6 +64,10 @@ Each request is stamped with the daemon's own clock when first seen (`HarEntry::
 
 `check` and `uncheck` give a control up to 500 ms to show a click took before the script fallback clicks it again: upstream read it at once, so a control that follows its click by a moment was toggled twice and ended wrong. A control that can't be read after the click took it, so a tick that takes the page elsewhere is a success.
 
+## A page a page opens has the session's identity (`native/actions.rs` `ready_target_for_its_first_document`, `publish_session_setup`)
+
+The background task that resumes an auto-attached target is the one that readies it, so a popup or a frame has the session's user agent, time zone, locale, geolocation, headers and init scripts for its first document; upstream resumed it first and left that to a later tick. With any setup to carry, browser-level auto-attach goes on, since only that pauses a popup at birth. A tab this daemon opens has no opener and is set up by the command that opened it, so nothing runs twice. `window new` and pages found by event get the setup too, and `removeinitscript` reaches every copy. `prepare_domains` states the browser's own identity, so it says the session's user agent after it: every tab switch comes through there. A target that closes during setup is no longer a failure of the network controls, which closed the whole browser.
+
 ## Sessions share a browser, each in its own tab (`native/actions.rs` `enter_tab`, `main.rs` `attach_tab_to_command`)
 
 The node runs one browser per site, in the site's profile, and several agents may browse the same site at once. Each
