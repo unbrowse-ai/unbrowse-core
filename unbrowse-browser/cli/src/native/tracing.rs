@@ -23,6 +23,12 @@ const DEFAULT_PROFILER_CATEGORIES: &[&str] = &[
     "toplevel",
 ];
 
+/// What a stop waits for, delivered whole however fast it comes.
+const TRACE_EVENTS: &[&str] = &["Tracing.dataCollected", "Tracing.tracingComplete"];
+
+/// Said instead of saving what came so far as if it were the whole trace.
+const BROWSER_WENT_AWAY: &str = "The browser went away before the trace finished: nothing was saved";
+
 pub struct TracingState {
     pub active: bool,
     pub events: Vec<Value>,
@@ -84,8 +90,9 @@ pub async fn trace_stop(
         return Err("No tracing in progress".to_string());
     }
 
-    // Subscribe to events before stopping
-    let mut rx = client.subscribe();
+    // Subscribe to events before stopping. Every event, not the broadcast: a trace is the one reader that must not fall
+    // behind, and one that did read that as the trace being over.
+    let mut rx = client.subscribe_methods(TRACE_EVENTS);
 
     client
         .send_command_no_params("Tracing.end", Some(session_id))
@@ -93,15 +100,14 @@ pub async fn trace_stop(
 
     // Collect trace data with timeout
     let mut trace_events: Vec<Value> = Vec::new();
-    let mut stream_handle: Option<String> = None;
 
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
 
-    loop {
+    let stream_handle = loop {
         let result = tokio::time::timeout_at(deadline, rx.recv()).await;
 
         match result {
-            Ok(Ok(event)) => {
+            Ok(Some(event)) => {
                 if event.session_id.as_deref() != Some(session_id) {
                     continue;
                 }
@@ -112,22 +118,17 @@ pub async fn trace_stop(
                         }
                     }
                     "Tracing.tracingComplete" => {
-                        stream_handle = event
-                            .params
-                            .get("stream")
-                            .and_then(|v| v.as_str())
-                            .map(String::from);
-                        break;
+                        break event.params.get("stream").and_then(|v| v.as_str()).map(String::from);
                     }
                     _ => {}
                 }
             }
-            Ok(Err(_)) => break,
+            Ok(None) => return Err(BROWSER_WENT_AWAY.to_string()),
             Err(_) => {
                 return Err("Tracing stop timed out after 30s".to_string());
             }
         }
-    }
+    };
 
     // If ReturnAsStream mode was used, read trace data from the IO stream
     if let Some(handle) = stream_handle {
@@ -234,7 +235,7 @@ pub async fn profiler_stop(
         return Err("No profiling in progress".to_string());
     }
 
-    let mut rx = client.subscribe();
+    let mut rx = client.subscribe_methods(TRACE_EVENTS);
 
     client
         .send_command_no_params("Tracing.end", Some(session_id))
@@ -248,7 +249,7 @@ pub async fn profiler_stop(
         let result = tokio::time::timeout_at(deadline, rx.recv()).await;
 
         match result {
-            Ok(Ok(event)) => {
+            Ok(Some(event)) => {
                 if event.session_id.as_deref() != Some(session_id) {
                     continue;
                 }
@@ -268,7 +269,7 @@ pub async fn profiler_stop(
                     _ => {}
                 }
             }
-            Ok(Err(_)) => break,
+            Ok(None) => return Err(BROWSER_WENT_AWAY.to_string()),
             Err(_) => {
                 return Err("Profiler stop timed out after 30s".to_string());
             }
@@ -375,5 +376,52 @@ fn get_profiles_dir() -> PathBuf {
         home.join(".agent-browser").join("tmp").join("profiles")
     } else {
         std::env::temp_dir().join("agent-browser").join("profiles")
+    }
+}
+
+#[cfg(test)]
+mod lossless_collection {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    /// A browser that answers `Tracing.end` with more events at once than the broadcast channel holds, then completes.
+    async fn browser_flooding_trace_events(count: usize) -> (std::sync::Arc<CdpClient>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                let Ok(text) = message.to_text() else { continue };
+                let request: Value = serde_json::from_str(text).unwrap();
+                let _ = ws.send(Message::Text(json!({ "id": request["id"], "result": {} }).to_string())).await;
+                if request["method"] == "Tracing.end" {
+                    let event = |method: &str, params: Value| {
+                        Message::Text(json!({ "method": method, "params": params, "sessionId": "s" }).to_string())
+                    };
+                    for n in 0..count {
+                        let _ = ws.feed(event("Tracing.dataCollected", json!({ "value": [{ "n": n }] }))).await;
+                    }
+                    let _ = ws.feed(event("Tracing.tracingComplete", json!({}))).await;
+                    let _ = ws.flush().await;
+                }
+            }
+        });
+        (std::sync::Arc::new(CdpClient::connect(&url).await.unwrap()), server)
+    }
+
+    /// Falling behind the event stream read as the trace being over: a truncated file, saved as whole.
+    #[tokio::test]
+    async fn a_trace_keeps_every_event_however_fast_they_come() {
+        const EVENTS: usize = 20_000;
+        let (client, server) = browser_flooding_trace_events(EVENTS).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.json");
+        let mut state = TracingState::new();
+        state.active = true;
+        let answer = trace_stop(&client, "s", &mut state, path.to_str()).await.unwrap();
+        server.abort();
+        assert_eq!(answer["eventCount"], EVENTS, "{answer}");
     }
 }
