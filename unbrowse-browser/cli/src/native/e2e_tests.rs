@@ -7401,6 +7401,72 @@ async fn e2e_a_har_recording_leaves_the_walk_whole() {
     assert!(file.contains("/during") && !file.contains("answer"), "the recording asked for no bodies: {file}");
 }
 
+/// These fixtures take a form and keep showing it, so the login was sent and reads as not having worked.
+fn login_form_was_sent(login: &Value) -> bool {
+    login["success"] == true || login["error"].as_str().is_some_and(|e| e.contains("still showing"))
+}
+
+/// A site that signs in only with the right password, in the three ways a site answers: a new page, a new page asking
+/// for a code, and the form again.
+async fn start_site_that_checks_the_password() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let form = "<title>sign in</title><form method=post action=/login>\
+                    <input type=email name=email><input type=password name=password>\
+                    <button type=submit>Sign in</button></form>";
+                let body = if !request.starts_with("POST") {
+                    form
+                } else if request.contains("password=right") {
+                    "<title>home</title><h1>Welcome</h1>"
+                } else if request.contains("password=needs-code") {
+                    "<title>code</title><input autocomplete=one-time-code>"
+                } else {
+                    form
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (base_url, handle)
+}
+
+/// `loggedIn` was true whatever the page answered. A wrong password, or a page that wants a code, is not a login.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_login_reads_logged_in_only_when_the_page_stopped_asking() {
+    let (base_url, server) = start_site_that_checks_the_password().await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    let mut answers = Vec::new();
+    for password in ["right", "wrong", "needs-code"] {
+        let profile = unique_auth_profile_name(password);
+        let save = json!({ "id": "2", "action": "auth_save", "name": profile, "url": base_url,
+            "username": "user@example.test", "password": password });
+        assert_success(&execute_command(&save, &mut state).await);
+        answers.push(execute_command(&json!({ "id": "3", "action": "auth_login", "name": profile }), &mut state).await);
+        let _ = execute_command(&json!({ "id": "4", "action": "auth_delete", "name": profile }), &mut state).await;
+    }
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+    assert_success(&answers[0]);
+    assert_eq!(get_data(&answers[0])["loggedIn"], true);
+    assert_eq!(answers[1]["success"], false, "{}", answers[1]);
+    assert!(answers[1]["error"].as_str().unwrap_or_default().contains("still showing"), "{}", answers[1]);
+    assert_eq!(answers[2]["success"], false, "{}", answers[2]);
+    assert!(answers[2]["error"].as_str().unwrap_or_default().contains("one-time code"), "{}", answers[2]);
+}
+
 fn unique_auth_profile_name(suffix: &str) -> String {
     format!(
         "e2e-auth-login-{}-{}",
@@ -7538,7 +7604,7 @@ async fn e2e_auth_login_selects_usable_controls_and_preserves_credential_targets
             observed["visibleClicked"], normal,
             "{field}/{phase}: {observed}"
         );
-        assert_eq!(login["success"], normal, "{field}/{phase}: {login}");
+        assert_eq!(login_form_was_sent(&login), normal, "{field}/{phase}: {login}");
         assert_eq!(observed["submitted"], normal, "{field}/{phase}: {observed}");
         if phase == "selection" || phase == "focus-detach" || phase == "input-detach" {
             assert_eq!(observed["detached"], true, "{field}/{phase}: {observed}");
@@ -7633,8 +7699,7 @@ async fn e2e_auth_login_no_navigate_preserves_active_page_state() {
         &mut state,
     )
     .await;
-    assert_success(&login);
-    assert_eq!(get_data(&login)["loggedIn"], true);
+    assert!(login_form_was_sent(&login), "{login}");
     assert_eq!(
         document_requests.load(Ordering::SeqCst),
         request_count_before
@@ -7736,7 +7801,7 @@ printf '%s' '{{"protocol":"agent-browser.plugin.v1","success":true,"credential":
         &mut state,
     )
     .await;
-    assert_success(&login);
+    assert!(login_form_was_sent(&login), "{login}");
     let serialized_login = serde_json::to_string(&login).unwrap();
     assert!(!serialized_login.contains("provider-user@example.com"));
     assert!(!serialized_login.contains("provider-password-secret"));
@@ -7934,8 +7999,7 @@ async fn e2e_auth_login_waits_for_delayed_spa_form_render() {
         &mut state,
     )
     .await;
-    assert_success(&login);
-    assert_eq!(get_data(&login)["loggedIn"], true);
+    assert!(login_form_was_sent(&login), "{login}");
 
     let current_url = execute_command(&json!({ "id": "3b", "action": "url" }), &mut state).await;
     assert_success(&current_url);
