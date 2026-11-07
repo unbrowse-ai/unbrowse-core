@@ -3,16 +3,20 @@ import { Button } from "@/components/quartz/ui/button";
 import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { Login, Session, VaultImport } from "../core";
+import type { CardLimit, Login, Session, VaultImport } from "../core";
 import { call } from "../core";
 import { useAction, useLive } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
-import { ago, count } from "../lib/money";
+import { amount, ago, count } from "../lib/money";
+import { limitArgs, removeArgs, spentToday } from "../lib/cardLimits";
 
 export function Vault() {
   const sessions = useLive<Session[]>("sessions");
   const logins = useLive<Login[]>("vault_list");
+  const limits = useLive<CardLimit[]>("card_limits");
+  const [limiting, setLimiting] = useState<Partial<CardLimit> | null>(null);
+  const [unlimiting, setUnlimiting] = useState<CardLimit | null>(null);
   const act = useAction();
   const [leaving, setLeaving] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
@@ -83,6 +87,45 @@ export function Vault() {
         </TableBody>
       </Table>
 
+      <Table
+        title="Card limits"
+        count={count(limits.data?.length ?? 0)}
+        status={limits.error ? "fail" : undefined}
+        actions={<Button size="xs" variant="secondary" onClick={() => setLimiting({})}>Set a limit</Button>}
+      >
+        <TableHeader>
+          <TableRow>
+            <TableHead className="w-[24%]">Card</TableHead>
+            <TableHead>Site</TableHead>
+            <TableHead className="text-end">A payment</TableHead>
+            <TableHead className="text-end">A day</TableHead>
+            <TableHead className="text-end">Paid today</TableHead>
+            <TableHead className="text-end"><span className="sr-only">Actions</span></TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {(limits.data ?? []).length === 0 ? (
+            <TableRow><TableCell colSpan={6} className="type-body text-text-2">No limits: every card payment asks you first.</TableCell></TableRow>
+          ) : (
+            (limits.data ?? []).map((l) => (
+              <TableRow key={`${l.card}|${l.site}`}>
+                <TableCell className="type-label text-text-1">{l.card}</TableCell>
+                <TableCell className="type-label text-text-2">{l.site}</TableCell>
+                <TableCell className="text-end data">{amount(l.per_payment)}</TableCell>
+                <TableCell className="text-end data">{amount(l.per_day)}</TableCell>
+                <TableCell className="text-end data">{amount(spentToday(l))}</TableCell>
+                <TableCell className="text-end">
+                  <div className="flex justify-end gap-1.5">
+                    <Button size="xs" variant="ghost" aria-label={`Change the limit for ${l.card} on ${l.site}`} onClick={() => setLimiting(l)}>Change</Button>
+                    <Button size="xs" variant="ghost" aria-label={`Remove the limit for ${l.card} on ${l.site}`} onClick={() => setUnlimiting(l)}>Remove</Button>
+                  </div>
+                </TableCell>
+              </TableRow>
+            ))
+          )}
+        </TableBody>
+      </Table>
+
       <Table title="Live sessions on this node" count={count(sessions.data?.length ?? 0)} status={sessions.error ? "fail" : undefined}>
         <TableHeader>
           <TableRow>
@@ -114,6 +157,30 @@ export function Vault() {
       {adding && <AddLogin onClose={() => { setAdding(false); logins.reload(); }} />}
       {importing && <ImportLogins onClose={() => { setImporting(false); logins.reload(); }} />}
       {coding && <CodeKey login={coding} onClose={() => { setCoding(null); logins.reload(); }} />}
+      {limiting && <SetLimit from={limiting} onClose={() => { setLimiting(null); limits.reload(); }} />}
+      <Dialog
+        open={unlimiting != null}
+        onOpenChange={(o) => !o && setUnlimiting(null)}
+        title={`Remove the limit for ${unlimiting?.card} on ${unlimiting?.site}?`}
+        description="Every payment with this card on this site asks you first again."
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setUnlimiting(null)}>Keep the limit</Button>
+            <Button
+              variant="destructive"
+              pending={act.busy === "unlimit"}
+              onClick={async () => {
+                // A limit taken away answers null: there is nothing left to show.
+                await act.run("unlimit", "card_limit", removeArgs(unlimiting!));
+                setUnlimiting(null);
+                limits.reload();
+              }}
+            >
+              Remove limit
+            </Button>
+          </>
+        }
+      />
       <Dialog
         open={leaving != null}
         onOpenChange={(o) => !o && setLeaving(null)}
@@ -207,6 +274,53 @@ function AddLogin({ onClose }: { onClose: () => void }) {
       <Field label="Site" placeholder="github.com" value={site} onChange={(e) => setSite(e.target.value)} />
       <Field label="Account" placeholder="lewis@unbrowse.ai" value={account} onChange={(e) => setAccount(e.target.value)} />
       {kind === "stored" && <Field label="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />}
+      {error && <p className="type-body text-fail-text">{error}</p>}
+    </Dialog>
+  );
+}
+
+/**
+ * What agents may pay with a card on a site without asking. The node asks you in its own dialog before it keeps a limit,
+ * since a limit lets agents spend without asking; past either amount, or when an agent states none, the node asks again.
+ */
+function SetLimit({ from, onClose }: { from: Partial<CardLimit>; onClose: () => void }) {
+  const [card, setCard] = useState(from.card ?? "");
+  const [site, setSite] = useState(from.site ?? "");
+  const [perPayment, setPerPayment] = useState(from.per_payment != null ? String(from.per_payment) : "");
+  const [perDay, setPerDay] = useState(from.per_day != null ? String(from.per_day) : "");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  async function keep() {
+    const got = limitArgs({ card, site, perPayment, perDay });
+    if ("error" in got) return setError(got.error);
+    setBusy(true);
+    setError(null);
+    try {
+      await call("card_limit", got.args);
+      onClose();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={from.card ? `Limit for ${from.card} on ${from.site}` : "Set a card limit"}
+      description="Agents pay up to these amounts with this card on this site without asking you. Past either, or when an agent doesn't say the amount, the node asks. The node can't see what a checkout really charges, so it goes by the amount the agent states."
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button pending={busy} onClick={keep} disabled={!card.trim() || !site.trim() || !perPayment.trim()}>Keep limit</Button>
+        </>
+      }
+    >
+      <Field label="Card" placeholder="visa" hint="The card's label in the vault." value={card} disabled={!!from.card} onChange={(e) => setCard(e.target.value)} />
+      <Field label="Site" placeholder="shop.example" value={site} disabled={!!from.site} onChange={(e) => setSite(e.target.value)} />
+      <Field label="A payment" inputMode="decimal" placeholder="25.00" value={perPayment} onChange={(e) => setPerPayment(e.target.value)} />
+      <Field label="A day" inputMode="decimal" placeholder="Same as a payment" value={perDay} onChange={(e) => setPerDay(e.target.value)} />
       {error && <p className="type-body text-fail-text">{error}</p>}
     </Dialog>
   );
