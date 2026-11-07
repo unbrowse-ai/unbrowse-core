@@ -497,24 +497,36 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             uint256 most = p.reserveUsdc() * BURN_BATCH_BPS / Bond.BPS;
             if (most < usdcIn) usdcIn = most;
         }
-        unbOut = usdcIn == 0 ? 0 : p.quoteUnbOut(usdcIn);
+        unbOut = usdcIn == 0 ? 0 : _quote(p, usdcIn);
         if (unbOut == 0) revert Refused(NoSwap.NoLiquidity);
         // The sliver is at least one unit, so a swap of a few units of a USDC with few decimals is probed too, and the
         // two quotes are compared at their own sizes: rounding the sliver down never makes the probe more lenient.
         uint256 sliver = usdcIn / IMPACT_PROBE;
         if (sliver == 0) sliver = 1;
-        if (unbOut * sliver * Bond.BPS < p.quoteUnbOut(sliver) * usdcIn * (Bond.BPS - MAX_IMPACT_BPS)) {
+        if (unbOut * sliver * Bond.BPS < _quote(p, sliver) * usdcIn * (Bond.BPS - MAX_IMPACT_BPS)) {
             revert Refused(NoSwap.PriceImpact);
         }
-        uint256 usdcBefore = usdc.balanceOf(address(this));
-        uint256 unbBefore = unb.balanceOf(address(this));
+        uint256 usdcBefore = _balance(usdc);
+        uint256 unbBefore = _balance(unb);
         usdc.forceApprove(address(p), usdcIn);
         p.swapUsdcForUnb(usdcIn, unbOut, address(this));
         usdc.forceApprove(address(p), 0);
-        uint256 usdcAfter = usdc.balanceOf(address(this));
-        uint256 got = unb.balanceOf(address(this)) - unbBefore;
+        uint256 usdcAfter = _balance(usdc);
+        uint256 got = _balance(unb) - unbBefore;
         if (usdcAfter + usdcIn != usdcBefore || got < unbOut) revert Refused(NoSwap.PoolFailed);
         unbOut = got;
+    }
+
+    /// @dev The external calls made from more than one place are each made from one private function like this. The
+    ///      compiler writes a call's encoding, checks and decoding out again at every place it is made, so one place
+    ///      for each keeps the contract inside EIP-170's 24,576 bytes, with room for the fixes still to come.
+    function _quote(IUnbPool p, uint256 usdcIn) private view returns (uint256) {
+        return p.quoteUnbOut(usdcIn);
+    }
+
+    /// @dev This contract's balance of `t`: one place for the call (`_quote`).
+    function _balance(IERC20 t) private view returns (uint256) {
+        return t.balanceOf(address(this));
     }
 
     /// @dev Runs `poolBuy` so that its failure is an answer, not a revert: (0, 0, why) when no swap was made.
@@ -532,6 +544,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             }
             return (0, 0, false, why);
         }
+    }
+
+    /// @dev `poolBuy`, capped, called as a revert that unwinds the caller too (`stakeHeld`, `burnBatch`): one place for
+    ///      the call (`_quote`).
+    function _buyCapped(uint256 usdcMax) private returns (uint256, uint256) {
+        return this.poolBuy(usdcMax, true);
     }
 
     /// @notice The current epoch. A clock only: nothing is posted per epoch.
@@ -698,10 +716,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @dev Takes `amount` UNB from `from` into `who`'s own UNB held here, to be staked on a route at once.
     function _fill(address who, address from, uint256 amount) private {
-        uint256 filled = _bond[who].filled + amount;
-        _bond[who].filled = filled;
+        uint256 filled = _addFilled(who, amount);
         unb.safeTransferFrom(from, address(this), amount);
         emit BondFilled(who, amount, filled);
+    }
+
+    /// @dev Adds `amount` UNB, come in or coming in, to what `who` holds here, and returns the new total.
+    function _addFilled(address who, uint256 amount) private returns (uint256 filled) {
+        filled = _bond[who].filled + amount;
+        _bond[who].filled = filled;
     }
 
     /// @notice Only `stakes`: a top-up (R6.23). `amount` UNB comes in from `who`, which is staking it on a route it named
@@ -730,7 +753,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (amount == 0 || to == 0) return 0;
         _fill(who, msg.sender, amount);
         if (builder) {
-            stakes.stakeFor(who, to, amount);
+            _stakeFor(who, to, amount);
             return amount;
         }
         return stakes.bounty(who, 0, to, amount);
@@ -747,9 +770,19 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         emit Unbonded(msg.sender, amount);
     }
 
+    /// @dev `who`'s stake on routes, cooling included (`RouteStakes.assigned`): one place for the call (`_quote`).
+    function _assigned(address who) private view returns (uint256) {
+        return stakes.assigned(who);
+    }
+
+    /// @dev The part of `who`'s stake cooling off routes (`RouteStakes.cooling`): one place for the call (`_quote`).
+    function _cooling(address who) private view returns (uint256) {
+        return stakes.cooling(who);
+    }
+
     /// @dev `who`'s own UNB held here and out of its bond: `filled` less its stake.
     function _free(address who, uint256 filled) private view returns (uint256) {
-        uint256 on = stakes.assigned(who);
+        uint256 on = _assigned(who);
         return filled > on ? filled - on : 0;
     }
 
@@ -761,7 +794,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     function leave() external {
         BondState storage b = _bond[msg.sender];
         if (!b.joined) revert NotJoined();
-        if (stakes.assigned(msg.sender) != stakes.cooling(msg.sender)) revert StakeAssigned();
+        if (_assigned(msg.sender) != _cooling(msg.sender)) revert StakeAssigned();
         b.joined = false;
         b.left = true;
         b.tenure += 1;
@@ -778,7 +811,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         returns (uint256 bond, uint256 filled, uint256 cooling, bool joined, bool left)
     {
         BondState storage b = _bond[identity];
-        return (stakes.assigned(identity), b.filled, stakes.cooling(identity), b.joined, b.left);
+        return (_assigned(identity), b.filled, _cooling(identity), b.joined, b.left);
     }
 
     /// @notice `identity`'s UNB held here: its stake, and what has cooled out of the bond.
@@ -874,8 +907,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             (, uint256 got, bool ok, NoSwap why) = _tryBuy(w);
             // Swapped, the UNB is split over the routes; not, the USDC is.
             uint256 split = ok ? got : w;
-            uint256 filled = _bond[who].filled + got;
-            _bond[who].filled = filled;
+            uint256 filled = _addFilled(who, got);
             uint256 left = split;
             uint256 last = first;
             for (uint256 j = first; j < o.n; ++j) {
@@ -888,7 +920,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
                 bytes32 route = o.route[j];
                 if (part != 0) {
                     if (ok) {
-                        stakes.stakeFor(who, route, part);
+                        _stakeFor(who, route, part);
                     } else {
                         _heldOn[_heldKey(who, route)] += part;
                         emit WithholdHeld(who, route, part, why);
@@ -917,14 +949,19 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bytes32 k = _heldKey(msg.sender, route);
         uint256 h = _heldOn[k];
         if (h == 0) revert ZeroAmount();
-        (usdcIn, unbOut) = this.poolBuy(h, true);
+        (usdcIn, unbOut) = _buyCapped(h);
         _heldOn[k] = h - usdcIn;
         heldOf[msg.sender] -= usdcIn;
         heldBuffer -= usdcIn;
-        uint256 filled = _bond[msg.sender].filled + unbOut;
-        _bond[msg.sender].filled = filled;
-        stakes.stakeFor(msg.sender, route, unbOut);
+        uint256 filled = _addFilled(msg.sender, unbOut);
+        _stakeFor(msg.sender, route, unbOut);
         emit HeldStaked(msg.sender, route, usdcIn, unbOut, filled);
+    }
+
+    /// @dev Stakes `amount` of `who`'s UNB held here on `route` (`RouteStakes.stakeFor`): one place for the call
+    ///      (`_quote`).
+    function _stakeFor(address who, bytes32 route, uint256 amount) private {
+        stakes.stakeFor(who, route, amount);
     }
 
     /// @notice `wallet`'s withheld USDC waiting to be swapped and staked on `route`.
@@ -956,7 +993,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         reimbursed = block.basefee * (BATCH_GAS * (Bond.BPS + BATCH_MARGIN_BPS) / Bond.BPS) / _gasPerUsdcUnit;
         uint256 buffer = burnBuffer;
         if (reimbursed >= buffer) revert ZeroAmount();
-        (usdcIn, unbBurned) = this.poolBuy(buffer - reimbursed, true);
+        (usdcIn, unbBurned) = _buyCapped(buffer - reimbursed);
         unchecked {
             // The swap sold at most `buffer - reimbursed`, so this never underflows.
             buffer -= usdcIn + reimbursed;
@@ -1395,20 +1432,22 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @notice What `who` can withdraw now: claims that have vested.
     function vestedOf(address who) external view returns (uint256 total) {
-        Vest[VEST_EPOCHS] storage vs = _vesting[who];
-        uint64 nowEpoch = epoch();
-        total = _matured[who];
-        for (uint256 i; i < VEST_EPOCHS; ++i) {
-            if (vs[i].epoch + VEST_EPOCHS <= nowEpoch) total += vs[i].amount;
-        }
+        (total,) = _ring(who);
     }
 
     /// @notice What `who` has still vesting: not yet withdrawable, and clawable by a fraud proof.
     function vestingOf(address who) external view returns (uint256 total) {
+        (, total) = _ring(who);
+    }
+
+    /// @dev `who`'s claims, read from the ring: what has vested (with what matured out of it) and what is still vesting.
+    function _ring(address who) private view returns (uint256 vested, uint256 vesting) {
         Vest[VEST_EPOCHS] storage vs = _vesting[who];
         uint64 nowEpoch = epoch();
+        vested = _matured[who];
         for (uint256 i; i < VEST_EPOCHS; ++i) {
-            if (vs[i].epoch + VEST_EPOCHS > nowEpoch) total += vs[i].amount;
+            if (vs[i].epoch + VEST_EPOCHS <= nowEpoch) vested += vs[i].amount;
+            else vesting += vs[i].amount;
         }
     }
 }
