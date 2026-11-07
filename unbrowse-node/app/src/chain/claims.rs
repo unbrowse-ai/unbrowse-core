@@ -94,6 +94,9 @@ pub struct Receipt {
     /// from before did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounty: Option<[u64; 2]>,
+    /// Its window closed with the line unpaid, and the owner was told (`tell_lapsed`): nothing can claim it now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lapsed: bool,
 }
 
 pub(super) fn receipts_path(agent: u32, epoch: u64) -> PathBuf {
@@ -137,6 +140,16 @@ pub(super) fn edit_receipts<T>(agent: u32, epoch: u64, change: impl FnOnce(&mut 
     Ok(out)
 }
 
+/// Runs `change` with the voucher epoch a change of `agent`'s payer takes effect from, at epoch `now`: this one if its
+/// stream hasn't begun, else the next, since a stream keeps the payer its lines were checked against. A call in flight
+/// has begun it as a line has: it took its place against that payer's deposit. A file that doesn't read may hold lines.
+/// Under the lock `reserve` takes, so a place is either seen here or taken after the change, where the call sees it.
+pub fn moving_payer<T>(agent: u32, now: u64, change: impl FnOnce(u64) -> T) -> T {
+    let _one = ledger();
+    let empty = receipts(agent, now).is_ok_and(|r| r.is_empty()) && !held().contains_key(&(agent, now));
+    change(if empty { now } else { now + 1 })
+}
+
 /// A paid call's place under the agent key's cap and the payer's deposit, taken before the call fetches a body or
 /// reaches the site (`reserve`). Writing the call's line (`line`) spends it; dropped unspent, when the call ends
 /// without a line, it is given back.
@@ -163,7 +176,7 @@ pub fn reserve(agent: u32, epoch: u64, amount: f64, spent: f64, cap: f64, deposi
     let mut places = held();
     let in_flight = places.get(&(agent, epoch)).copied().unwrap_or(0.0);
     within_cap(&all, spent, cap, in_flight + amount)?;
-    covered_by(&dir().join("receipts"), epoch, amount, deposit, &places)?;
+    covered_by(&dir().join("receipts"), epoch, amount, deposit, &places, same_payer(agent, epoch))?;
     // Calls running at once each hold a place: the reservation is what keeps them from both taking the last room.
     sut_sometimes!(in_flight > 0.0, "a paid call took its place under the cap while another call held one", &serde_json::json!({ "agent": agent, "epoch": epoch }));
     *places.entry((agent, epoch)).or_default() += amount;
@@ -237,16 +250,27 @@ pub fn add_network_receipt(agent: u32, epoch: u64, entry: FixedBytes<32>, server
     reserve(agent, epoch, amount, spent, cap, deposit)?.network_line(entry, server, passed)
 }
 
-/// The voucher epoch a receipt file holds, from its name (`<agent>-<epoch>.json`).
-pub(super) fn file_epoch(name: &str) -> Option<u64> {
-    name.strip_suffix(".json").and_then(|n| n.rsplit_once('-')).and_then(|(_, e)| e.parse::<u64>().ok())
+/// The agent and voucher epoch a receipt file holds, from its name (`<agent>-<epoch>.json`).
+pub(super) fn file_stream(name: &str) -> Option<(u32, u64)> {
+    let (agent, epoch) = name.strip_suffix(".json")?.rsplit_once('-')?;
+    Some((agent.parse().ok()?, epoch.parse().ok()?))
+}
+
+/// Which streams draw on the deposit `agent`'s stream of `epoch` draws on: a key can pay from the node's deposit or from
+/// a wallet's that granted it, and by epoch (`Agent::payer_at`), so what one payer's keys signed is no claim on another's.
+fn same_payer(agent: u32, epoch: u64) -> impl Fn(u32, u64) -> bool {
+    let all = crate::agents::list();
+    let payer = move |a: u32, e: u64| all.iter().find(|x| x.index == a).and_then(|x| x.payer_at(e));
+    let mine = payer(agent, epoch);
+    move |a, e| payer(a, e) == mine
 }
 
 /// What this node's agents have signed for and not yet seen claimed, in every voucher epoch still claimable at
-/// `epoch`, from the receipts kept in `folder`: all of it can still be drawn from the payer's deposit. A failed line
-/// counts too: past the free-failure cap it is charged as a passed one (R4.22), and which failures are free is only
-/// settled when they are claimed. A file that doesn't read is an error: what it holds may be drawn too.
-pub(super) fn unclaimed(folder: &std::path::Path, epoch: u64) -> Result<f64, String> {
+/// `epoch`, from the receipts kept in `folder`, of the streams `counts` names: all of it can still be drawn from their
+/// payer's deposit. A failed line counts too: past the free-failure cap it is charged as a passed one (R4.22), and which
+/// failures are free is only settled when they are claimed. A file that doesn't read is an error: what it holds may be
+/// drawn too, whoever's it is.
+pub(super) fn unclaimed(folder: &std::path::Path, epoch: u64, counts: impl Fn(u32, u64) -> bool) -> Result<f64, String> {
     let files = match std::fs::read_dir(folder) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0.0),
@@ -255,7 +279,10 @@ pub(super) fn unclaimed(folder: &std::path::Path, epoch: u64) -> Result<f64, Str
     let mut owed = 0.0;
     for f in files {
         let f = f.map_err(|e| format!("{} doesn't read ({e})", folder.display()))?;
-        if !file_epoch(&f.file_name().to_string_lossy()).is_some_and(|e| e + 1 >= epoch) {
+        let name = f.file_name();
+        let stream = file_stream(&name.to_string_lossy());
+        if !stream.is_some_and(|(a, e)| e + 1 >= epoch && counts(a, e)) {
+            // A file by another name holds no stream, and one past its window can't be drawn.
             continue;
         }
         let lines: Vec<Receipt> = store::read_json_strict(&f.path(), &unbrowse_files::RECEIPTS)?;
@@ -267,9 +294,9 @@ pub(super) fn unclaimed(folder: &std::path::Path, epoch: u64) -> Result<f64, Str
 /// Whether the payer's deposit still covers one more line of `amount`, on top of every line its agents signed
 /// that can still be claimed (in `folder`) and every place a call in flight holds. A line past the deposit would make
 /// the claim carrying it revert.
-pub(super) fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, deposit: f64, places: &std::collections::BTreeMap<(u32, u64), f64>) -> Result<(), String> {
-    let held: f64 = places.iter().filter(|((_, e), _)| e + 1 >= epoch).map(|(_, h)| h).sum();
-    let owed = unclaimed(folder, epoch)? + held;
+pub(super) fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, deposit: f64, places: &std::collections::BTreeMap<(u32, u64), f64>, counts: impl Fn(u32, u64) -> bool) -> Result<(), String> {
+    let held: f64 = places.iter().filter(|((a, e), _)| e + 1 >= epoch && counts(*a, *e)).map(|(_, h)| h).sum();
+    let owed = unclaimed(folder, epoch, counts)? + held;
     if owed + amount > deposit + 1e-9 {
         return Err(format!(
             "the balance this agent pays from (${}) doesn't cover this call on top of the ${} it already used: the owner adds funds in the Unbrowse app, under Money",
@@ -312,7 +339,7 @@ pub(super) fn write_line(
     {
         let places = held();
         within_cap(&all, spent, cap, places.get(&(agent, epoch)).copied().unwrap_or(0.0) + amount)?;
-        covered_by(&dir().join("receipts"), epoch, amount, deposit, &places)?;
+        covered_by(&dir().join("receipts"), epoch, amount, deposit, &places, same_payer(agent, epoch))?;
     }
     let r = Receipt {
         index: all.len() as u64,
@@ -324,6 +351,7 @@ pub(super) fn write_line(
         entry: Some(entry),
         holders: Some(holders),
         bounty,
+        lapsed: false,
     };
     all.push(r.clone());
     // A line is written only within the cap as it stands now (an owner may have lowered the cap under lines signed
@@ -843,7 +871,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let s = LeanSettlement::new(d.settlement, &p);
-    let (mut todo, mut spent, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut todo, mut spent, mut refused, mut unlisted) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let picked: std::collections::BTreeSet<u64> = open.iter().map(|r| r.index).collect();
     // Passed lines first, then the failed ones past the cap: a batch takes the voucher's counts on its first line.
     let mut open: Vec<usize> = (0..lines.len()).filter(|&i| !lines[i].claimed && picked.contains(&lines[i].index)).collect();
@@ -871,6 +899,8 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
             under_cap -= l.amount;
             under_voucher -= l.amount;
             todo.push(i);
+        } else if l.passed && unshown(chain, &s, &run.lines[i]).await? {
+            unlisted.push(i);
         } else if l.passed {
             refused.push(i);
         }
@@ -888,7 +918,8 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         })
     };
     mark(&spent)?;
-    tell_unpayable(agent, epoch, &refused.iter().map(|&i| &lines[i]).collect::<Vec<_>>());
+    tell_unpayable(agent, epoch, &refused.iter().map(|&i| &lines[i]).collect::<Vec<_>>(), PAST_THE_CAP);
+    tell_unpayable(agent, epoch, &unlisted.iter().map(|&i| &lines[i]).collect::<Vec<_>>(), NO_LISTING);
     let (mut tx, mut claimed, mut total, mut failed) = (None, 0usize, 0.0, None);
     let batch_of = |part: &[usize]| {
         let mut c = Claim::default();
@@ -927,7 +958,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
                 }
                 // A claim that left the node and may still land says nothing about the line: the next pass reads it.
                 Err(e) if part.len() == 1 && !crate::rpc::unsettled(&e) => {
-                    tell_unpayable(agent, epoch, &[&lines[part[0]]]);
+                    tell_unpayable(agent, epoch, &[&lines[part[0]]], PAST_THE_CAP);
                     failed.get_or_insert(e);
                 }
                 Err(e) => {
@@ -956,9 +987,87 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     }
 }
 
-/// Tells the owner, once a line, that the chain won't pay a line this node signed: over the key's cap or the voucher,
-/// or refused for another reason. The other lines are paid without it.
-pub(super) fn tell_unpayable(agent: u32, epoch: u64, refused: &[&Receipt]) {
+/// What the owner is told of a line the chain refuses alone.
+const PAST_THE_CAP: &str = "Claiming it alone is refused (past the key's cap or the voucher), so it is left out and every other line is paid";
+/// What the owner is told of a line on an entry nothing has shown yet: the cap has nothing to do with it, and it can
+/// still be paid.
+const NO_LISTING: &str = "The chain has no entry for it yet and this node doesn't hold the signed listing that shows one, so it can't be claimed from here; every other line is paid, and the entry's own node can still show it";
+
+/// Whether line `l` pays an entry the chain doesn't hold, whose listing this node can't show for it (`Claim::showing`).
+async fn unshown(chain: &Chain, s: &LeanSettlement::LeanSettlementInstance<impl Provider>, l: &LeanSettlement::Line) -> Result<bool, String> {
+    let contributor = s.entry(l.entryId).call().await.map_err(|e| e.to_string())?.contributor;
+    Ok(contributor == Address::ZERO && crate::listing::held_listing(chain, l.entryId).is_none())
+}
+
+/// What a stream that closed still owes, in USDC: `lines` less what the chain paid under it (`paid`). A tower's claim
+/// pays a line this node never saw go, so its own marks alone would call that line lost.
+pub fn left_unpaid(lines: &[Receipt], paid: f64) -> f64 {
+    (lines.iter().filter(|r| r.passed).map(|r| r.amount).sum::<f64>() - paid).max(0.0)
+}
+
+/// Whether a line of voucher epoch `epoch` can no longer be claimed at epoch `now`: its window is `epoch` and `epoch + 1`.
+pub fn window_closed(epoch: u64, now: u64) -> bool {
+    epoch.saturating_add(1) < now
+}
+
+/// The chain's folder and the epoch `tell_lapsed` last looked in: at most once an epoch, as windows close by the epoch.
+static LAPSED_AT: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+
+/// Marks the passed lines whose window closed unclaimed, and tells the owner once a stream what they leave unpaid. The
+/// claim pass only visits the two epochs still open, so a node that was away through a window would otherwise say
+/// nothing of lines that can never be paid. What the chain paid under the stream decides it: a tower may have claimed
+/// them all, and then they are marked claimed.
+pub async fn tell_lapsed(chain: &Chain, keys: &(dyn KeyStore + Sync), now: u64) -> Result<(), String> {
+    let looked = (dir(), now);
+    if LAPSED_AT.locked().replace(looked.clone()).as_ref() == Some(&looked) {
+        return Ok(());
+    }
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let Ok(files) = std::fs::read_dir(dir().join("receipts")) else { return Ok(()) };
+    let agents = crate::agents::list();
+    for f in files.flatten() {
+        let Some((agent, epoch)) = file_stream(&f.file_name().to_string_lossy()).filter(|(_, e)| window_closed(*e, now)) else { continue };
+        let lines = receipts(agent, epoch)?;
+        if !lines.iter().any(|r| r.passed && !r.claimed && !r.lapsed) {
+            continue;
+        }
+        let Some(key) = agents.iter().find(|a| a.index == agent).and_then(|a| a.address.parse::<Address>().ok()) else { continue };
+        let payer = payer_of(keys, agent, epoch)?;
+        let paid = d.usdc_f(s.claimedOf(payer, key, epoch).call().await.map_err(|e| e.to_string())?);
+        let unpaid = left_unpaid(&lines, paid);
+        edit_receipts(agent, epoch, |all| {
+            for r in all.iter_mut().filter(|r| r.passed && !r.claimed) {
+                if unpaid <= 1e-12 {
+                    r.claimed = true;
+                } else {
+                    r.lapsed = true;
+                }
+            }
+            Ok(())
+        })?;
+        if unpaid > 1e-12 {
+            store::log_activity(&Activity {
+                at: store::now(),
+                who: "Node".into(),
+                site: "Settlement".into(),
+                what: format!("Receipt lines of epoch {epoch} were never claimed (agent {agent})"),
+                kind: "claim".into(),
+                result: "failed".into(),
+                ms: None,
+                unb: Some(unpaid),
+                tx: None,
+                note: Some("Their claim window closed with neither this node nor a watchtower claiming them, so what they owed the route's contributor, site and server can't be paid now. Nothing was drawn from your deposit for them".into()),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Tells the owner, once a line, that the chain won't pay a line this node signed, and `why`. The other lines are paid
+/// without it.
+pub(super) fn tell_unpayable(agent: u32, epoch: u64, refused: &[&Receipt], why: &str) {
     let mut told = UNPAYABLE.locked();
     for r in refused {
         if !told.insert((agent, epoch, r.index)) {
@@ -974,7 +1083,7 @@ pub(super) fn tell_unpayable(agent: u32, epoch: u64, refused: &[&Receipt]) {
             ms: None,
             unb: Some(r.amount),
             tx: None,
-            note: Some("Claiming it alone is refused (past the key's cap or the voucher), so it is left out and every other line is paid".into()),
+            note: Some(why.into()),
         });
     }
 }
