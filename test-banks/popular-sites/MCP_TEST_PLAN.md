@@ -75,7 +75,9 @@ the same goal proves nothing. A scratch node with no routes is a fresh state. Sa
 `url_source` how far each URL can be trusted: `known` is the tester's memory of the
 site, `previous_run` a past run's, `scouted` found with `unbrowse_browse`. `search-cases.json`
 holds them. A `known` URL that lands on no search is scouted before the site is
-called `not_applicable`.
+called `not_applicable`. A case may declare `vary`, a second query parameter and the
+value the replay ask gives it: a route that stored that parameter as a constant
+cannot answer the varied ask and relearns instead, which the replay check reports.
 
 For each site:
 

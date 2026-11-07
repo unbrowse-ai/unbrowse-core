@@ -13,16 +13,19 @@ from run_bank import (
     bound_input,
     build_report,
     check_links,
+    chrome_count,
     compare,
     compare_to_baseline,
     comparison_text,
     door_in,
+    beats_browser,
     first_party,
     judge_check,
     judge_site,
     keep_samples,
     looks_like_a_write,
     mentions,
+    median,
     no_results_in,
     nonsense_value,
     overlap,
@@ -31,6 +34,7 @@ from run_bank import (
     read_answer,
     record_title,
     run_site,
+    same_page,
     shorten,
     step_that_writes,
     tested_domains,
@@ -593,6 +597,162 @@ class LinkTests(unittest.TestCase):
                     return super().open_link(link)
 
             self.assertEqual(check_links(Calls(), "shop.test", Files(node_log=log), wait=0)["outcome"], "fail")
+
+
+class WarmCallTests(unittest.TestCase):
+    """The Eden report's first finding: a learned route must be faster than a browser, or learning it bought nothing."""
+
+    def test_every_ask_records_how_long_it_took(self):
+        site = run(FakeNode(GOOD, ROUTE))
+        for check in site["checks"]:
+            self.assertIsInstance(check.get("ms"), int)
+        self.assertTrue(site["warm_ms"], "the warm calls are timed")
+        self.assertEqual(site["warm_median_ms"], median(site["warm_ms"]))
+        self.assertTrue(all(m >= 0 for m in site["warm_ms"]))
+
+    def test_only_calls_of_the_stored_route_count_as_warm(self):
+        site = run(FakeNode(GOOD, ROUTE))
+        # The first ask learns (a walk, seconds), so its time must not sit among the warm calls it made possible.
+        self.assertNotIn("first", site["warm_steps"])
+        self.assertIn("call_unrelated", site["warm_steps"])
+
+    def test_a_warm_call_that_beats_the_browser_says_so(self):
+        self.assertTrue(beats_browser([400, 600], 3000))
+        self.assertFalse(beats_browser([4000, 6000], 3000))
+        self.assertEqual(median([4000, 6000, 14900]), 6000)
+
+    def test_no_browser_time_says_nothing_rather_than_a_pass(self):
+        self.assertIsNone(beats_browser([400], None))
+        self.assertIsNone(beats_browser([], 3000))
+        self.assertIsNone(median([]))
+
+    def test_a_run_without_a_browser_program_records_no_comparison(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = run_site(FakeNode(GOOD, ROUTE), CASE, "zqnonsense", Files(), gap=0, browser_program=None)
+        self.assertIsNone(site["browser_ms"])
+        self.assertIsNone(site["faster_than_browser"])
+
+    def test_a_report_cannot_claim_to_beat_a_browser_it_never_timed(self):
+        site = {"site": "a.test", "checks": [{"step": "first", "outcome": "pass"}], "calls": 1, "paid_usdc": 0, "retried_timeout": False, "links": None, "faster_than_browser": True}
+        report = build_report({"sites": [site], "judgments": [], "odd_links": []}, {})
+        self.assertTrue(any("no browser time" in p for p in problems(report)))
+
+    def test_the_report_counts_speed_across_sites(self):
+        def site(name, faster):
+            return {"site": name, "checks": [{"step": "first", "outcome": "pass"}], "calls": 1, "paid_usdc": 0, "retried_timeout": False, "links": None,
+                    "faster_than_browser": faster, "browser_ms": 100 if faster is not None else None}
+        report = build_report({"sites": [site("a.test", True), site("b.test", False), site("c.test", None)], "judgments": [], "odd_links": []}, {})
+        self.assertEqual(report["speed"], {"measured": 2, "faster": 1, "slower": 1})
+
+
+class RouteShapeTests(unittest.TestCase):
+    """The report's diagnosis of the slowness: 8 of 9 stored routes were the results page itself."""
+
+    def test_the_walked_page_with_a_typed_value_is_the_page(self):
+        self.assertTrue(same_page("/s?q={q}", "https://shop.test/s?q=kettle", "kettle"))
+        self.assertTrue(same_page("/search/{q}/", "https://shop.test/search/kettle/", "kettle"))
+
+    def test_a_data_call_path_is_not_the_page(self):
+        self.assertFalse(same_page("/aps/cf/1.0/certified-search/", "https://shop.test/s?q=kettle", "kettle"))
+        self.assertFalse(same_page("/restapi/soa2/27015/FlightListSearchSSE", "https://trip.test/flights", "flights"))
+
+    def test_a_data_call_that_kept_the_pages_path_is_not_the_page_when_it_adds_a_key(self):
+        # Lazada's search API answers the same path as the page with `ajax` the page never sent.
+        self.assertFalse(same_page("/tag/{q}/?q={q}&ajax=true", "https://shop.test/tag/kettle/?q=kettle", "kettle"))
+        # Google Maps' tbm=map call adds `pb`; the report called it the one route that was not the page.
+        self.assertFalse(same_page("/search?tbm=map&q={q}&pb={pb}", "https://shop.test/search?tbm=map&q=kettle", "kettle"))
+        # The page's own keys, and none the page didn't carry, is the page.
+        self.assertTrue(same_page("/s?q={q}&lang=en", "https://shop.test/s?q=kettle&lang=en", "kettle"))
+
+    def test_no_route_is_no_answer(self):
+        self.assertIsNone(same_page(None, "https://shop.test/s?q=kettle", "kettle"))
+
+    def test_a_run_records_whether_the_route_is_the_page(self):
+        page = run(FakeNode(GOOD, dict(ROUTE, path="/s?q={q}")))
+        self.assertTrue(page["route_is_page"])
+        data = run(FakeNode(GOOD, dict(ROUTE, path="/api/search?q={q}")))
+        self.assertFalse(data["route_is_page"])
+        data["site"] = "api.shop.test"  # the report holds one record per site
+        report = build_report({"sites": [page, data], "judgments": [], "odd_links": []}, {})
+        self.assertEqual((report["page_routes"], report["routes_stored"]), (1, 2))
+
+
+class VaryTests(unittest.TestCase):
+    """The report's finding 4: a one-character query value stored as a constant forces a relearn. A case's `vary`
+    changes that parameter on the replay ask; if the route held it as a constant, the replay relearns and fails."""
+
+    def test_url_for_swaps_the_varied_parameter_only(self):
+        case = {"url": "https://shop.test/s?q={q}&group_adults=2", "vary": {"group_adults": "1"}}
+        self.assertEqual(url_for(case, "kettle", case["vary"]), "https://shop.test/s?q=kettle&group_adults=1")
+        self.assertEqual(url_for(case, "kettle"), "https://shop.test/s?q=kettle&group_adults=2")
+
+    def test_url_for_adds_a_varied_parameter_the_url_lacks(self):
+        self.assertEqual(url_for(CASE, "kettle", {"page": "2"}), "https://shop.test/s?q=kettle&page=2")
+
+    def test_the_replay_ask_carries_the_vary_value(self):
+        node = FakeNode(GOOD, ROUTE)
+        case = dict(CASE, vary={"group_adults": "1"}, url="https://shop.test/s?q={q}&group_adults=2")
+        with tempfile.TemporaryDirectory() as tmp:
+            run_site(node, case, "zqnonsense", Files(), gap=0)
+        dos = [url for how, url in node.calls if how == "do"]
+        self.assertEqual(len(dos), 2)
+        self.assertIn("group_adults=2", dos[0], "the first ask uses the URL as written")
+        self.assertIn("group_adults=1", dos[1], "the replay ask varies it")
+        self.assertIn("q=teapot", dos[1], "and still varies the query")
+
+    def test_a_route_that_held_the_parameter_as_a_constant_relearns_and_fails(self):
+        class Constant(FakeNode):
+            def do(self, goal, url):
+                self.calls.append(("do", url))
+                if "group_adults=1" in url:  # the stored route matches only its own constant
+                    return 200, {"how": "learned", "route": dict(ROUTE, id="r2"), "result": {"ok": True, "data": GOOD["teapot"]}}
+                return self._for(url, how=None)
+
+        case = dict(CASE, vary={"group_adults": "1"}, url="https://shop.test/s?q={q}&group_adults=2")
+        with tempfile.TemporaryDirectory() as tmp:
+            site = run_site(Constant(GOOD, ROUTE), case, "zqnonsense", Files(), gap=0)
+        replay = next(c for c in site["checks"] if c["step"] == "replay")
+        self.assertEqual((replay["outcome"], replay["why"]), ("ok_but_wrong", "replay_was_not_a_call_of_the_same_route"))
+        self.assertEqual(judge_site(site["checks"]), "ok_but_wrong")
+
+    def test_a_case_that_varies_a_parameter_it_does_not_carry_is_refused(self):
+        """A vary value the URL never holds would be appended and change the page: that is a case bug, caught here."""
+        for case in json.loads((HERE / "search-cases.json").read_text())["cases"]:
+            for param in (case.get("vary") or {}):
+                self.assertIn(f"{param}=", case["url"], f"{case['site']}: vary names {param}, its URL lacks it")
+
+
+class LeftoverBrowserTests(unittest.TestCase):
+    """The report's resource finding: 88 processes at the end, browsers from failed learns never closed."""
+
+    def test_chrome_count_counts_only_this_runs_profiles(self):
+        ps = "\n".join([
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/run1/agent-browser-profile-aa --headless",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/run1/agent-browser-profile-bb --headless",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/me/Library/Application Support/Google",
+            "python3 run_bank.py run --node-home /tmp/run1/home/node",
+        ])
+        self.assertEqual(chrome_count(ps, "/tmp/run1"), 2)
+        self.assertEqual(chrome_count(ps, ["/tmp/run1", "/tmp/other"]), 2)
+
+    def test_a_line_without_a_profile_is_not_a_browser(self):
+        ps = "chrome --type=renderer --user-data-dir=/tmp/run1\nsh -c 'echo /tmp/run1'"
+        self.assertEqual(chrome_count(ps, "/tmp/run1"), 1)
+
+    def test_no_run_folder_says_nothing(self):
+        self.assertIsNone(chrome_count("chrome --user-data-dir=/tmp/run1", None))
+        self.assertIsNone(Files().chrome_left())
+
+    def test_a_run_counts_the_browsers_it_has_left(self):
+        ps = "chrome --user-data-dir=/tmp/run1/agent-browser-profile-aa\n" * 3
+        self.assertEqual(chrome_count(ps, "/tmp/run1"), 3)
+
+    def test_the_report_totals_browsers_left_behind(self):
+        def site(name, before, after):
+            return {"site": name, "checks": [{"step": "first", "outcome": "pass"}], "calls": 1, "paid_usdc": 0, "retried_timeout": False, "links": None,
+                    "chrome_before": before, "chrome_after": after}
+        report = build_report({"sites": [site("a.test", 1, 4), site("b.test", 2, 2), site("c.test", None, None)], "judgments": [], "odd_links": []}, {})
+        self.assertEqual(report["browsers_left"], 3)
 
 
 if __name__ == "__main__":

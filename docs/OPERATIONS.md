@@ -117,8 +117,17 @@ nothing is published.
 | `version` | `blacksmith-2vcpu-ubuntu-2404` | the next version and the commit, and that npm has every package a release publishes (`npm-preflight.mjs`), so a missing one stops the run before anything is built or tagged |
 | `programs` | darwin-arm64 `blacksmith-6vcpu-macos-latest`; darwin-x64 `macos-15-intel` (GitHub's, Blacksmith has no Intel Macs); linux-x64 `blacksmith-4vcpu-ubuntu-2204`; linux-arm64 `blacksmith-4vcpu-ubuntu-2204-arm`; win32-x64 `blacksmith-4vcpu-windows-2025` | `UNBROWSE_RELEASE=1 cargo build --release --locked --bin unbrowse-node --bin unb`, the UI (`bun run build`), the window (`zig build`), the Mac app and dmg, a smoke test |
 | `sdks` | `blacksmith-2vcpu-ubuntu-2404` | signs `manifest.json` (checked against `update.rs`'s key), packs the npm packages and Python wheels, and writes and signs the update metadata (`updates.mjs release`), checked against the root nodes trust |
-| `release` | `blacksmith-2vcpu-ubuntu-2404` | `gh release create v$VERSION --target $SHA --latest`, with `SHA256SUMS` and stable-named dmgs (`releases/latest/download/Unbrowse-macos-<arch>.dmg`) |
 | `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has with the same bytes is skipped, so a rerun finishes the job, and one it has with other bytes fails the run |
+| `release` | `blacksmith-2vcpu-ubuntu-2404` | last, once npm has everything: `gh release create v$VERSION --target $SHA --latest`, with `SHA256SUMS` and stable-named dmgs (`releases/latest/download/Unbrowse-macos-<arch>.dmg`) |
+
+**When a run stops part way.** The tag and the GitHub release are the last thing a run makes, so neither names a
+release npm doesn't have, and the run is red.
+
+| It stopped | What is left | Recover |
+|---|---|---|
+| before `npm` | nothing | nothing to do: no tag, so the next run takes the same version and these commits with it |
+| in `npm`, some packages published | those packages, no tag | rerun the failed jobs: the same bytes, so it finishes and tags. Or leave it: npm never takes a version twice, so the next run's `version` job moves to the next patch free on npm, says so in a warning, and carries these commits |
+| in `release`, after `npm` | everything on npm, nodes can take it, no tag or GitHub release | rerun the failed jobs. Or leave it: the next run moves on as above, and that version never gets a tag |
 
 **When `@unbrowse/updates` was taken.** Its version is the timestamp npm had plus one, so a release that fails after
 signing and a refresh that follows sign the same number. A rerun of the release's `npm` job then says `npm has
@@ -176,6 +185,12 @@ release would hold them off the network with nothing to update to. A release's `
 waits in the targets (`min_wanted`) and applies when stable reaches it, by the daily refresh or by `promote`. Until
 then nodes on canary still meet older nodes.
 
+A halt runs at once, in a queue of its own: every other change waits for a release to finish, and GitHub keeps only the
+newest pending run of a queue, so a halt behind a release could be replaced by the next merge. If a release is publishing
+at that moment, each signed the same metadata version and npm takes one. When the release loses, its `npm` job fails
+with `other bytes`: rerun its `Sign the update metadata` job, and it signs on top of the halt. When the halt loses, its
+run goes red with the same message: run it again straight away.
+
 **Rotating the root.** Root keys never touch CI. On an offline machine, with `openssl genpkey -algorithm ed25519 -out
 <name>.pem` for each new key (its public half is what `openssl pkey -in <name>.pem -pubout -outform DER | tail -c 32 |
 xxd -p -c 64` prints):
@@ -190,7 +205,9 @@ node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.jso
 
 Commit the file, set `UNBROWSE_TARGETS_KEY` and `UNBROWSE_TIMESTAMP_KEY` (PEM) in the `release` environment, and the
 next release or refresh publishes root 2 with metadata its new keys sign. Root 3 and after are signed by root N-1's
-root keys and their own, the same way. Before a root expires, sign the next.
+root keys and their own, the same way. Before a root expires, sign the next: an expired root fails every node's check
+until the next is published. From 30 days before, the `root` job of the daily Updates run goes red and says which to
+sign (`updates.mjs root-check`), without stopping the timestamps. The root built in never expires.
 
 ---
 

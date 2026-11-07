@@ -127,19 +127,26 @@ the claim moves the fee from the deposit. A claim is expensive because it buys U
 earner that lists, and stakes it on the claim's routes (§3). It does this once however many lines it carries, so a line in a
 batch costs a fifth of a claim of one. Its burn share joins the burn buffer without a swap (`burnBatch`, below); the
 figures above were measured when each claim also swapped its burn share, so they are now a little over what a claim
-takes. The payer's node sends the claims for its own agents' lines, so **the payer pays the claim's gas**.
+takes. **Whoever sends a claim pays its gas**: a line's payee first, the payer for what the payee left (below).
 
 **When the node claims.** The claim model is `chain::CLAIM_GAS`: 10,000 gas a claim, 60,500 a line and 122,000 for each
-wallet it pays (measured, §8). Each minute the node claims an agent's lines for an epoch once their gas, at the chain's
-gas price, is at most a tenth of what they pay (`claim_gas_share` in Settings, 0.1), once they fill a batch of 40, and
-whatever they pay on the first pass after their epoch ends (`chain::claim_due`). A finished epoch takes no more lines,
-so waiting can't make its claim cheaper; claiming then leaves a whole epoch before the window closes. At the default
-fee of 0.01 USDC a line never pays for its own claim, so a light day's lines go together just after the day ends. The
-owner's "Claim now" sends every line at once. A serving node holds the lines naming it as a backstop: the payer's
-claim pays them, and it claims them itself only once their window is half over (`chain::claim_owed`, `SERVED_WAIT`),
-dropping each one the payer's claim already paid. Its watchtowers hold the payer's lines too: the node hands each
-stream to them as it grows, and a tower claims what is still unclaimed in the last quarter of the window
-(`watchtower`, NETWORK.md §14), paying the gas itself, so lines are paid even when the payer's node is gone.
+wallet it pays (measured, §8). A line of epoch e can be claimed through epoch e + 1, and its claimers take turns (R3.22):
+
+1. **Its payee first.** A serving node claims the lines it served as soon as they are worth its gas (`chain::claim_owed`):
+   their gas, at the chain's gas price, is at most a tenth of what they pay (`claim_gas_share` in Settings, 0.1), they
+   fill a batch of 40, or their epoch has ended, whatever they pay (`chain::claim_due`). A finished epoch takes no more
+   lines, so waiting can't make its claim cheaper. At the default fee of 0.01 USDC a line never pays for its own claim,
+   so a light day's lines go together just after the day ends.
+2. **Then the payer, as the backstop.** The payer's node holds its own lines until the window's last epoch is half over,
+   e + 1.5 (`chain::backstop_due`, `BACKSTOP_WAIT`), and then claims, by the same test, whatever no payee claimed: lines
+   paying a wallet that only earns and has no gas, and lines whose receipt never reached their payee. A line a payee
+   already claimed is seen spent and dropped. A server takes a payer's claim as overdue an eighth of an epoch after that
+   (`chain::backstop_overdue`, `BACKSTOP_GRACE`) and stops serving it.
+3. **Then its watchtowers.** The node hands each stream to them as it grows, and a tower claims what is still unclaimed
+   in the last quarter of the window (`watchtower`, NETWORK.md §14), paying the gas itself, so lines are paid even when
+   the payer's node is gone.
+
+The owner's "Claim now" sends every line at once, whoever's turn it is.
 
 **When a claim counts.** A claim's lines are marked claimed once the block holding the claim is final, not when its
 receipt arrives (`rpc::finalized`). A claim whose block a reorg drops first fails, its lines stay open, and the next
@@ -157,8 +164,9 @@ write. A kept write is let go once it lands and is written down, or once its non
 that has held for three minutes. A write that sits unmined for five minutes holds back every write after it, so a no-op
 at its nonce, at twice the fee, takes its place (`rpc::unstick`), and whoever made the write makes it again.
 
-Earnings vest for 14 epochs from the claim. Waiting moves that: a line is claimed up to one epoch after it is signed
-(a served line the payer left, up to an epoch and a half), so it starts vesting and shows in its contributor's demand
+Earnings vest for 14 epochs from the claim. Waiting moves that: a line a payee claims goes in the epoch it is signed or
+just after, and one left to the payer's backstop as late as half way through the next epoch, so it starts vesting and
+shows in its contributor's demand
 for auto pricing (`paid_since` reads claims) that much later. Batching never withholds less.
 
 ### Earnings and the bond
@@ -482,6 +490,20 @@ Found while measuring.
   goes a little later than the share says; the write's own estimate still guards the gas (§2).
 - **A claim's batch is one agent's lines for one epoch.** Lines of several agents, or of two epochs, are claimed in
   separate transactions, each paying the call's part. `claimBatch` takes different vouchers, so they could share one.
+- **A payer's line counts are its own word, and a server can't bound them from above.** The free-failure cap reads
+  `lines` and `passedLines` from the vouchers (R4.21). One voucher of nothing saying a billion lines makes a quarter of
+  a billion failures free for 30 epochs, and a voucher with `passedLines` equal to `lines` says nothing failed. Either
+  way a failed line reverts `LineFailed`, so the servers and contributors behind it are paid nothing for a body they
+  served. A server holds only its own lines, so `network::contradicts` catches a count that is too low for them and
+  never one that is too high. What a server can lose this way is what it served on failed lines, within its payers'
+  windows; a passed line is untouched. Open: issue #180.
+- **A deposit pays the first claims made on it.** Lines are paid in the order they are claimed, so a payer holding a
+  server's unclaimed line can sign lines to an entry of its own and claim those first, leaving nothing in the deposit
+  or under the key's cap for the server's line. The contributor share of those lines comes back to the payer's own
+  wallet, about 55 to 60% of what they drew, and the rest goes to the platform, the site and the burn. A server's
+  exposure is its unclaimed lines: it claims them only late in the window (`chain::claim_owed`), and
+  `verify_body_voucher` checks the deposit against one fee, not against what the payer has outstanding. Open: issue
+  #181.
 
 ---
 

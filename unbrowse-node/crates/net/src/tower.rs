@@ -178,6 +178,26 @@ impl Desk {
     }
 }
 
+/// A hand-over being checked: however the check ends, its answer goes out and the place it holds among the checks
+/// running is given back. A `Towers` that panics would otherwise hold that place for good.
+struct Holding<F: FnOnce(ResponseChannel<TowerAnswer>, TowerAnswer)>(Option<(F, ResponseChannel<TowerAnswer>)>);
+
+impl<F: FnOnce(ResponseChannel<TowerAnswer>, TowerAnswer)> Holding<F> {
+    fn answer(mut self, answer: TowerAnswer) {
+        if let Some((tell, channel)) = self.0.take() {
+            tell(channel, answer);
+        }
+    }
+}
+
+impl<F: FnOnce(ResponseChannel<TowerAnswer>, TowerAnswer)> Drop for Holding<F> {
+    fn drop(&mut self) {
+        if let Some((tell, channel)) = self.0.take() {
+            tell(channel, TowerAnswer::refused("the tower failed checking the lines"));
+        }
+    }
+}
+
 /// One event of the protocol. A hand-over from a peer past its rate, or one past the checks running at once, is
 /// refused at once; any other is checked by `towers` off the swarm's loop, and its answer goes back through `answer`.
 pub(crate) fn event<T: Towers>(
@@ -201,10 +221,10 @@ pub(crate) fn event<T: Towers>(
                 return;
             }
             desk.holding += 1;
-            let towers = towers.clone();
+            let (towers, holding) = (towers.clone(), Holding(Some((answer, channel))));
             tokio::spawn(async move {
                 let held = tokio::time::timeout(HOLD_TIMEOUT, towers.hold(peer, &request)).await.unwrap_or_else(|_| Err("the tower didn't check the lines in time".into()));
-                answer(channel, TowerAnswer::of(held));
+                holding.answer(TowerAnswer::of(held));
             });
         }
         request_response::Event::Message { message: request_response::Message::Response { request_id, response }, .. } => {

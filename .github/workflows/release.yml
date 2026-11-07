@@ -41,7 +41,7 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
-      version: ${{ steps.next.outputs.version }}
+      version: ${{ steps.free.outputs.version }}
       sha: ${{ steps.next.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
@@ -63,10 +63,14 @@ jobs:
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       # Before anything is built or tagged: one message naming every package npm doesn't have, where the publish would
-      # stop at the first after the tag is made. No key and no token, it only reads.
+      # stop at the first. It also moves off a version a stopped run left on npm, which the tags can't show, since the
+      # tag comes last. No key and no token, it only reads.
       - name: Npm has every package
+        id: free
         if: steps.next.outputs.version != ''
-        run: node .github/scripts/npm-preflight.mjs
+        env:
+          VERSION: ${{ steps.next.outputs.version }}
+        run: node .github/scripts/npm-preflight.mjs "$VERSION"
 
   # The programs for each machine, built on it: the node, `unb`, the browser and the window. A Mac's are Unbrowse.app
   # (with the web window's build inside); Linux's and Windows' the four programs in one folder.
@@ -382,9 +386,12 @@ jobs:
           path: updates/*.tgz
           if-no-files-found: error
 
+  # The tag and the GitHub release come last, once npm has everything: a tag is what the next run reads the version
+  # from, and the notes tell people to `npm install -g unbrowse`. A run that stops before this leaves no tag, so its
+  # commits go out with the next run, and nothing says a release exists that npm doesn't have.
   release:
     name: Release
-    needs: [version, programs, sdks, sign-updates]
+    needs: [version, programs, sdks, sign-updates, npm]
     if: github.event_name != 'pull_request'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
@@ -465,7 +472,7 @@ jobs:
   # GitHub lets into that environment can publish.
   npm:
     name: Publish to npm
-    needs: [version, sdks, sign-updates, release]
+    needs: [version, sdks, sign-updates]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     environment: release

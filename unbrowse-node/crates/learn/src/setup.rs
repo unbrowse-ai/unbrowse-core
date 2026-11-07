@@ -240,14 +240,17 @@ pub fn read(session: &Session, site: &str) -> Vec<Setup> {
     out
 }
 
-/// `kept` with `fresh` in it: each replaces what it does the same as, and the newest stay.
+/// `kept` with `fresh` in it: each replaces what it does the same as, and the newest stay. Past the most kept the oldest
+/// choice goes first: a site keeps one sign-in, and it is the one setup a route can't do without.
 pub fn merge(mut kept: Vec<Setup>, fresh: Vec<Setup>) -> Vec<Setup> {
     for f in fresh {
         kept.retain(|k| !k.same_as(&f));
         kept.push(f);
     }
-    let over = kept.len().saturating_sub(MOST_KEPT);
-    kept.drain(..over);
+    while kept.len() > MOST_KEPT {
+        let oldest = kept.iter().position(|k| k.kind != Kind::SignIn).unwrap_or(0);
+        kept.remove(oldest);
+    }
     kept
 }
 
@@ -529,5 +532,10 @@ mod tests {
         assert_eq!(merged.iter().map(|s| s.page.as_str()).collect::<Vec<_>>(), ["/b", "/c"]);
         let many = (0..20).map(|i| setup("/x", Some(&format!("{i}")), Kind::Choice)).collect();
         assert_eq!(merge(Vec::new(), many).len(), MOST_KEPT);
+        // However many choices come after it, the sign-in stands.
+        let choices: Vec<Setup> = (0..MOST_KEPT + 3).map(|i| setup(&format!("/choice/{i}"), Some(&format!("asked {i}")), Kind::Choice)).collect();
+        let merged = merge(vec![setup("/signin", None, Kind::SignIn)], choices);
+        assert_eq!(merged.len(), MOST_KEPT);
+        assert!(merged.iter().any(|s| s.kind == Kind::SignIn), "{merged:?}");
     }
 }
