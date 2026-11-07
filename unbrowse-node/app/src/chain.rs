@@ -781,7 +781,7 @@ impl Chain {
             }
         }
         let verifier = if leak_mock() { LeakVerifier::Mock } else { LeakVerifier::Groth16 };
-        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN, verifier).await?;
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN, verifier, Progress::default(), &|_: &Progress| Ok(())).await?;
         store::write_json(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT, &d)?;
         *self.deployment.locked() = Some(d.clone());
         Ok(d)

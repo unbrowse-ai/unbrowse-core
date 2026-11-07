@@ -68,6 +68,7 @@ fn checks() -> Vec<Check> {
         // Fields a deployment gained later read as their defaults.
         Check { format: &f::DEPLOYMENT, at: "devnet/deployment.json", round: round::<crate::chain::Deployment>, found: |v| v["chain_id"] == 31337 && v["usdc_decimals"] == 18 },
         Check { format: &f::NETWORK, at: "networks/arc-testnet.json", round: round::<crate::chain::NetworkFile>, found: |v| v["registry_from"] == 7 && v["deployment"].is_null() },
+        Check { format: &f::DEPLOYING, at: "networks/arc-testnet.deploying.json", round: round::<crate::chain::Progress>, found: |v| v["seeded"] == true && v["usdc"] == "0x00000000000000000000000000000000000000a1" && v["stakes"].is_null() },
         Check { format: &f::RECEIPTS, at: "devnet/receipts/1-3.json", round: round::<Vec<crate::chain::Receipt>>, found: |v| v[0]["amount"] == 0.4 && v[0]["entry"].is_null() },
         Check { format: &f::REFUSED_PAYERS, at: "devnet/refused-payers.json", round: round::<BTreeMap<String, crate::network::Refused>>, found: |v| v["0x00000000000000000000000000000000000000aa"]["until"] == 40 },
         Check { format: &f::SPENT_VOUCHERS, at: "devnet/spent-vouchers.json", round: round::<Vec<crate::network::Spent>>, found: |v| v[0]["epoch"] == 3 },

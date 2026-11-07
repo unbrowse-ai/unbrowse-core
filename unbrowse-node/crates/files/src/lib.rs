@@ -326,6 +326,8 @@ pub const KEPT_MANIFEST: Format = fields("kept-manifest", "kept-manifest.json");
 pub const DEVNET_NETWORK: Format = fields("devnet-network", "devnet/network.json");
 pub const DEPLOYMENT: Format = fields("deployment", "<chain>/deployment.json");
 pub const NETWORK: Format = fields("network", "networks/<network>.json");
+/// What a `chain deploy` under way has made, so a rerun picks up where it stopped (`app/src/chain/deploy.rs`).
+pub const DEPLOYING: Format = fields("deploying", "networks/<network>.deploying.json");
 pub const RECEIPTS: Format = items("receipts", "<chain>/receipts/<agent>-<epoch>.json");
 pub const OWED: Format = items("owed", "<chain>/owed.json");
 /// The payers a server stopped serving, and why: signed failure counts that contradict its lines, or an overdue
@@ -390,6 +392,7 @@ pub const ALL: &[&Format] = &[
     &DEVNET_NETWORK,
     &DEPLOYMENT,
     &NETWORK,
+    &DEPLOYING,
     &RECEIPTS,
     &OWED,
     &REFUSED_PAYERS,
