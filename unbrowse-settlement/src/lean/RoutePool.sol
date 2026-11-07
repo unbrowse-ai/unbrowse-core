@@ -31,7 +31,8 @@ import {Bond} from "./Bond.sol";
 ///         **The juror's clock (R6.34).** Each record keeps the epoch its stake began counting (`run`) and the stake it
 ///         had then, lowered by whatever is taken off since (`runStake`): stake that has counted at no less than
 ///         `runStake` in every epoch from `run` on. Stake added while counting isn't credited until a run starts again,
-///         so the clock never credits stake that wasn't there throughout.
+///         so the clock never credits stake that wasn't there throughout. Taking all of it off ends the run and the
+///         counting: stake put back waits for its next check, and that check starts a run at what is staked then.
 ///
 ///         **Forfeits.** A fraud proof forfeits the fraudster's whole bond (R6.16): `forfeitWallet` moves it to a new
 ///         wallet generation, so every record of an older one is void and `clearVoid` takes it out of its route. What an
@@ -76,7 +77,6 @@ library RoutePool {
         uint128 amount; // stake past the warm-up: counted once `checked`
         uint128 warm; // stake counting from the close of `warmEpoch`
         uint64 warmEpoch;
-        uint64 firstCheck; // the epoch of its first check on the route, plus one (zero: never checked)
         uint64 lastCheck; // the epoch of its latest check on the route, plus one (zero: never)
         bool checked; // whether its stake on the route counts (R6.27); it stops only by being taken off or forfeited
         uint32 gen; // the wallet's generation this record belongs to
@@ -208,7 +208,6 @@ library RoutePool {
         uint64 u = now_ + 1;
         if (bk.checkedAt[r][who][via] == 0) bk.checkedAt[r][who][via] = u;
         s.lastCheck = u;
-        if (s.firstCheck == 0) s.firstCheck = u;
         if (s.checked) return; // already counting: a check keeps it counting and records itself
         _sync(bk, r, R, s, now_);
         uint256 x = uint256(s.amount) + s.warm;
@@ -286,6 +285,11 @@ library RoutePool {
         if (s.checked) {
             R.warming -= wFromWarm;
             R.total -= wRest;
+            // Taken off stops it counting (R6.27): with nothing left there is no stake for a run to go on with (R6.34).
+            if (left == 0) {
+                s.checked = false;
+                s.run = 0;
+            }
         }
         _release(bk, s, who, now_);
         if (coolUntil == 0) {

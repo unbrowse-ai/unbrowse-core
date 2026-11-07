@@ -48,13 +48,31 @@ pub async fn stake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: 
     Ok(tx)
 }
 
+/// Freezes this wallet's stake on `r` when the route's latest proof reaches it, and says so. Any write of the wallet's
+/// own on the route judges it first (`RoutePool._own`), so `unstakeFrom` would freeze the stake and then find none to
+/// take off: it reverts `OverStake`, the freeze goes with it, and the owner is told nothing that helps. Registering first
+/// makes the freeze stand. Answers whether it froze anything.
+async fn freeze_first<P: Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone>(st: &RouteStakes::RouteStakesInstance<&P>, r: FixedBytes<32>, me: Address) -> Result<bool, String> {
+    let k = st.proofsOn(r, FixedBytes::ZERO).call().await.map_err(|e| e.to_string())?.count;
+    if k == 0 || !st.frozenOf(r, k, me).call().await.map_err(|e| e.to_string())?.pending {
+        return Ok(false);
+    }
+    send!(st.register(r, me, k), "freezing stake a fraud proof reaches");
+    Ok(true)
+}
+
 /// Takes `amount` UNB of stake off a route at once (R6.24): it stops counting now and cools for the unbonding delay,
 /// still reachable by a fraud proof about the route, before it is free (`release_route`); what it earned stays.
 pub async fn unstake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
     let st = stakes_of(&p, &d).await?;
-    let tx = send!(RouteStakes::new(st, &p).unstakeFrom(route_key(route_id)?, unb_units(amount)), "taking stake off the route");
+    let r = route_key(route_id)?;
+    if freeze_first(&RouteStakes::new(st, &p), r, me).await? {
+        return Err("a fraud proof about this route reaches this stake: it is frozen until the vote decides it, and the node settles it then".into());
+    }
+    let tx = send!(RouteStakes::new(st, &p).unstakeFrom(r, unb_units(amount)), "taking stake off the route");
     log("Took stake off a route", "bond", None, &tx, Some("It cools for the unbonding delay, still your bond, then leaves it: the node frees it and pays it back to the wallet".into()));
     Ok(tx)
 }
@@ -347,6 +365,8 @@ pub async fn leave(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<(Strin
     let st_addr = stakes_of(&p, &d).await?;
     let st = RouteStakes::new(st_addr, &p);
     for route in staked_routes(&p, st_addr, d.block, me).await? {
+        // What a proof reaches is frozen, so it stays out of what comes off and the check below can name it.
+        freeze_first(&st, route, me).await?;
         let staked = st.stakeOf(route, me).call().await.map_err(|e| e.to_string())?.staked;
         if !staked.is_zero() {
             let _ = send!(st.unstakeFrom(route, staked), "taking stake off a route to leave");
