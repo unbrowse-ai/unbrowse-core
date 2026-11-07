@@ -14522,4 +14522,20 @@ async fn e2e_a_drag_that_fails_after_its_press_leaves_no_button_down() {
     assert_eq!(dragged["success"], json!(false), "the page went: {dragged}");
     assert_eq!(state.mouse_state.buttons, 0, "the button stayed down");
     let _ = execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await;
+
+/// `frame` says where commands act: a wait for text, or for a condition, is answered by the selected frame, whatever the
+/// top page holds.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_wait_for_text_or_a_condition_reads_the_selected_frame() {
+    let page = "data:text/html,<title>t</title><iframe id=f srcdoc=\"<script>window.ready=1;document.addEventListener('DOMContentLoaded',()=>document.body.append('only here'))</script>\"></iframe>";
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": page }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "3", "action": "frame", "selector": "#f" }), &mut state).await);
+    let text = json!({ "id": "4", "action": "wait", "text": "only here", "timeout": 2000 });
+    assert_success(&execute_command(&text, &mut state).await);
+    let condition = json!({ "id": "5", "action": "wait", "function": "window.ready === 1", "timeout": 2000 });
+    assert_success(&execute_command(&condition, &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await);
 }

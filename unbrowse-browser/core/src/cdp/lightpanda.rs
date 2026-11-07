@@ -20,6 +20,19 @@ pub struct LightpandaProcess {
 }
 
 impl LightpandaProcess {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(child: Child, ws_url: String) -> Self {
+        Self {
+            child,
+            ws_url,
+            _log_drainers: Vec::new(),
+        }
+    }
+
+    pub fn has_exited(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_some()
+    }
+
     pub fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

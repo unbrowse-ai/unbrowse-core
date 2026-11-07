@@ -78,6 +78,10 @@ own tabs is recorded, not only the active tab's: a session's page keeps loading 
   page they were numbered on closes; the tab that becomes active then gets back what its session parked. Parked refs
   carry the page they were made on and come back only to it.
 
+## A command acts where it was aimed
+
+`wait --text` and `wait --fn` read the frame `frame` selected, as `wait <selector>` does. On Appium, `tap <selector>` taps the element (upstream pressed (200, 200) whatever it was given) and a tap aimed nowhere is refused.
+
 ## The node's housekeeping never waits behind a long command (`native/actions.rs` `WhileBusy`, `native/daemon.rs` `handle_connection`)
 
 The daemon runs one command at a time under its state lock, and an agent's script may hold it for minutes. While it
