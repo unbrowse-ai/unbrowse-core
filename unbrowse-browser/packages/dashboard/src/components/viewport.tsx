@@ -35,12 +35,14 @@ import {
   viewportWidthAtom,
   viewportHeightAtom,
   browserConnectedAtom,
+  streamConnectedAtom,
   screencastingAtom,
   recordingAtom,
   streamEngineAtom,
   activeUrlAtom,
   sendInputAtom,
 } from "@/store/stream";
+import { viewportNotice } from "@/lib/stream-link";
 import { activeSessionNameAtom, activePortAtom } from "@/store/sessions";
 
 const SCREENCAST_ENGINES = new Set(["chrome"]);
@@ -126,6 +128,7 @@ export function Viewport() {
   const viewportWidth = useAtomValue(viewportWidthAtom);
   const viewportHeight = useAtomValue(viewportHeightAtom);
   const browserConnected = useAtomValue(browserConnectedAtom);
+  const streamOpen = useAtomValue(streamConnectedAtom);
   const screencasting = useAtomValue(screencastingAtom);
   const recording = useAtomValue(recordingAtom);
   const engine = useAtomValue(streamEngineAtom);
@@ -525,11 +528,12 @@ export function Viewport() {
           />
         ) : (
           <div className="text-center text-sm text-muted-foreground">
-            {browserConnected
-              ? SCREENCAST_ENGINES.has(engine)
-                ? "Waiting for frames..."
-                : `Screencast not available for ${engine}`
-              : "No browser connected"}
+            {viewportNotice({
+              streamOpen: streamOpen || streamPort <= 0,
+              browserConnected,
+              canCast: SCREENCAST_ENGINES.has(engine),
+              engine,
+            })}
           </div>
         )}
       </div>
