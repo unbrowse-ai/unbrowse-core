@@ -136,7 +136,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         held here: its stake on routes (`RouteStakes`), and, once stake has cooled off a route,
     ///         UNB out of the bond and free to withdraw or stake again (R6.24). The bond itself is the stake (spec §85).
     ///         `joined` says the wallet lists (R6.8: its claims are withheld); `left` says it left (R6.14) and hasn't
-    ///         listed since; `tenure` counts its leavings, and an entry listed in an earlier tenure is no longer live.
+    ///         listed since, and `leftAt` the epoch it did: it listed through that epoch, so a line signed by then is the
+    ///         line of a wallet that lists (`_lists`). `tenure` counts its leavings, and an entry listed in an earlier
+    ///         tenure is no longer live.
     ///      `frauds` counts the fraud proofs against it, which key its withheld USDC still waiting (`_heldKey`), so a
     ///      proof forfeits all of it at once.
     struct BondState {
@@ -145,6 +147,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bool left;
         uint32 tenure;
         uint32 frauds;
+        uint64 leftAt;
     }
 
 
@@ -156,6 +159,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         address contributor;
         bool live;
         uint32 tenure;
+        bool used; // a claim has paid a use of it: its credit's window is open (`Listings.creditPaid`)
         bytes32 domainHash;
         bytes32 route;
     }
@@ -163,13 +167,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @dev What one `claim` or `claimBatch` call owes, gathered over its lines and settled once at the end: each
     ///      earner's USDC per route its lines came from, withheld from in one swap per earner and staked on those routes
     ///      pro rata (R6.8 (b)), and the burn share, added to the burn buffer once. A route of zero is a claim with no
-    ///      route.
+    ///      route. `at` is the earliest epoch the call's lines were signed for, which says who listed then (`_lists`).
     struct Owed {
         address[] who;
         bytes32[] route;
         uint256[] usdc;
         uint256 n;
         uint256 burn;
+        uint64 at;
     }
 
     /// @notice Why a swap through the pool wasn't made.
@@ -380,6 +385,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event Unbonded(address indexed identity, uint256 amount);
     event FeeSet(address indexed contributor, uint256 fee);
     event EntryDelisted(bytes32 indexed entryId, address indexed contributor, uint64 releaseAt);
+    /// @notice `entryId` came back into the live set (`relistEntry`): the event that undoes an `EntryDelisted` or `Left`
+    ///         for readers of the record, who otherwise read the entry as ended for good.
+    event EntryRelisted(bytes32 indexed entryId, address indexed contributor);
     event Released(address indexed identity, bytes32 indexed id, uint256 amount);
     /// @notice A receipt line was claimed: `passed` says whether the use passed or is a failed line past the payer's
     ///         free-failure cap, which pays as a passed one but is no pass of the entry (R4.22, R5.2).
@@ -795,10 +803,26 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         BondState storage b = _bond[msg.sender];
         if (!b.joined) revert NotJoined();
         if (_assigned(msg.sender) != _cooling(msg.sender)) revert StakeAssigned();
+        _out(b);
+        emit Left(msg.sender);
+    }
+
+    /// @dev Ends a wallet's listing, by its own leaving or a fraud proof: its entries end with its tenure, and it listed
+    ///      through this epoch as far as lines signed for it are concerned (`_lists`).
+    function _out(BondState storage b) private {
         b.joined = false;
         b.left = true;
+        b.leftAt = epoch();
         b.tenure += 1;
-        emit Left(msg.sender);
+    }
+
+    /// @dev Whether a claim of `who`'s on lines signed from epoch `at` on is the claim of a wallet that lists (R6.8, R6.9):
+    ///      it lists now, or it had not left before the epoch the line was signed for. Reading only the present would let
+    ///      a wallet step out for the length of one claim: leave, have the claim made, list again, all in one transaction,
+    ///      with nothing withheld. What a line earned was earned when it was signed, so that is when the rule reads it.
+    function _lists(address who, uint64 at) private view returns (bool) {
+        BondState storage b = _bond[who];
+        return b.joined || (b.left && at <= b.leftAt);
     }
 
     /// @notice A wallet's bond (R6.3, spec §85): `bond` is `S_a`, its own stake on every route, cooling included;
@@ -862,7 +886,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @dev A ledger for one call with room for `earners` distinct earner and route pairs.
-    function _owed(uint256 earners) private pure returns (Owed memory o) {
+    function _owed(uint256 earners, uint64 at) private pure returns (Owed memory o) {
+        o.at = at;
         o.who = new address[](earners);
         o.route = new bytes32[](earners);
         o.usdc = new uint256[](earners);
@@ -899,10 +924,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///      USDC, split over the same routes in the same proportions (`heldOn`), until `stakeHeld` swaps it, and
     ///      `WithholdHeld` says why. So however a claimant batches its claims, exactly `⌊s·c⌋` is withheld. Summed over
     ///      a call's lines, this withholds at least what claiming them one by one would: the half of a sum is at least
-    ///      the sum of the halves.
+    ///      the sum of the halves, and a call is read at its earliest line.
     function _withhold(address who, uint256 c, uint256 first, Owed memory o) private {
         uint256 w;
-        if (_bond[who].joined && o.route[first] != 0 && address(pool) != address(0)) w = Bond.withheld(c);
+        if (_lists(who, o.at) && o.route[first] != 0 && address(pool) != address(0)) w = Bond.withheld(c);
         if (w != 0) {
             (, uint256 got, bool ok, NoSwap why) = _tryBuy(w);
             // Swapped, the UNB is split over the routes; not, the USDC is.
@@ -1011,9 +1036,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         earliest, and any listing shown outranks a `listEntry`. Moving an entry to another contributor makes it
     ///         live under that contributor, who joins the network here if it hasn't (R6.8: the chain first learns of its
     ///         listing now, and withholds its claims from then on). The contributor already holding it keeps its entry as it was, live or delisted, so showing
-    ///         one of its listings never undoes its own delisting.
+    ///         one of its listings never undoes its own delisting, and an earlier listing of its own naming no site never
+    ///         turns a route's entry into a skill's, whose lines pay no site (R4.9, R4.13).
     ///         `route` is the key of the route the listing names (`Listings.routeKeyOf`), whose pool the entry's lines feed;
-    ///         it is set when the entry moves to a new contributor.
+    ///         it is set when the entry moves to a new contributor, with `domainHash`.
     function creditEntry(bytes32 entryId, address contributor, bytes32 domainHash, bytes32 route) external {
         if (msg.sender != address(listings)) revert NotAuthorized();
         Entry storage e = _entries[entryId];
@@ -1021,9 +1047,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             if (_isLive(e)) _count(e.contributor, _routeOf(e, entryId), false);
             _list(e, contributor);
             e.route = route;
+            e.domainHash = domainHash;
             _count(contributor, route, true);
         }
-        e.domainHash = domainHash;
     }
 
     /// @dev Makes `who` an entry's contributor and the entry live under its tenure now, joining it if it hasn't. An entry
@@ -1051,6 +1077,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (_isLive(e)) revert EntryNotLive();
         _list(e, msg.sender);
         _count(msg.sender, _routeOf(e, entryId), true);
+        emit EntryRelisted(entryId, msg.sender);
     }
 
     /// @notice Takes the entry out of the live set. Its one bond stands behind every entry, so delisting unbonds
@@ -1069,13 +1096,19 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return e.live && e.tenure == _bond[e.contributor].tenure;
     }
 
+    /// @notice An entry as a client reads it. `live` is false for an entry no line can be paid on: its contributor may
+    ///         relist after a leak proof, but a takedown holds for good (R6.36), and a client that read it live would pay
+    ///         for a body whose every claim reverts, leaving its server unpaid. `RouteStakes.takenDown` keys by
+    ///         contributor and route; a node's own record of a takedown keys by body, so this is what it reads for the rest.
     function entry(bytes32 entryId)
         external
         view
         returns (address contributor, bytes32 domainHash, uint256 fee, bool live)
     {
         Entry storage e = _entries[entryId];
-        return (e.contributor, e.domainHash, feeOf[e.contributor], _isLive(e));
+        contributor = e.contributor;
+        live = _isLive(e) && !stakes.takenDown(keccak256(abi.encode(contributor, _routeOf(e, entryId))));
+        return (contributor, e.domainHash, feeOf[contributor], live);
     }
 
     /// @notice The route an entry serves, whose pool its lines feed and whose verifiers they check (R6.25, R6.27).
@@ -1100,7 +1133,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 burn;
         (amount, burn) = stakes.collect(route, msg.sender);
         burnBuffer += burn;
-        Owed memory o = _owed(1);
+        // No line to read: earnings are the wallet's as it stands in this epoch.
+        Owed memory o = _owed(1, epoch());
         _earn(msg.sender, route, amount, o);
         _withhold(msg.sender, amount, 0, o);
         emit PoolCollected(msg.sender, route, amount);
@@ -1117,9 +1151,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (msg.sender != address(stakes)) revert NotAuthorized();
         BondState storage b = _bond[who];
         if (reporter != address(0)) {
-            b.joined = false;
-            b.left = true;
-            b.tenure += 1;
+            _out(b);
             // Withheld USDC still waiting is forfeited like a claim still vesting.
             b.frauds += 1;
             uint256 h = heldOf[who];
@@ -1241,7 +1273,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             uint256 h = lines[i].holders.length;
             earners += h > MAX_SERVERS ? MAX_SERVERS : h;
         }
-        Owed memory o = _owed(earners);
+        Owed memory o = _owed(earners, type(uint64).max);
         bytes32 last;
         for (uint256 i; i < n; ++i) {
             bytes32 d = voucherDigest(vs[i]);
@@ -1249,6 +1281,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
                 _verify(vs[i], agentSigs[i]);
                 last = d;
             }
+            if (vs[i].epoch < o.at) o.at = vs[i].epoch;
             _claim(vs[i], lines[i], proofs[i], o);
         }
         _settle(o);
@@ -1309,6 +1342,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 pool; // the contributor share's pool part
         address checker = contributor; // whom the line checks the route for: nobody, unless another identity paid
         uint256 used; // the line's price when it counts (R4.33), for the route's paid use (R6.38)
+        // A line that pays nothing, or less than the contributor's fee, is no use of the entry: it checks nothing, renews
+        // no stake and counts no payer (`stakes.line`).
+        bool counts = line.passed && amount != 0 && amount >= feeOf[contributor];
         if (e.domainHash == 0) {
             // A skill: its listing names no site (`Listings`). Its author takes 90%, the platform 5%, and the burn the
             // rest (R4.9); nothing to a site's escrow (R4.13), a server or a route's pool (R4.10). The route stakes still
@@ -1330,12 +1366,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             // the books as the contributor's own.
             toContributor = amount * CONTRIB_PCT / 100;
             pool = Bond.poolPart(toContributor);
-            // A line that pays nothing, or less than the contributor's fee, is no use of the route: it checks nothing,
-            // renews no stake and counts no payer (`stakes.line`).
-            if (line.passed && amount != 0 && amount >= feeOf[contributor]) {
+            if (counts) {
                 checker = v.payer;
                 used = amount; // a counting line (R4.33): the route's paid use grows by it (R6.38)
             }
+        }
+        // Its first use by another identity, however it is claimed, opens its credit's window (R2.18).
+        if (counts && !e.used && v.payer != contributor) {
+            e.used = true;
+            listings.creditPaid(line.entryId);
         }
         uint256 pooled = stakes.line(route, pool, contributor, checker, line.entryId, used);
         if (toContributor > pooled) _earn(contributor, route, toContributor - pooled, o);

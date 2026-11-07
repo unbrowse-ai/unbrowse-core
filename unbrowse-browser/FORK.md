@@ -34,19 +34,19 @@ finishes one a process died in (`core/src/session.rs` `finish_replacing`).
 
 | Change | Where | Why |
 | --- | --- | --- |
+| HAR includes the headers actually sent and received, including `Cookie` and `Set-Cookie`, from Chrome's `Network.*ExtraInfo` events, whichever order they arrive in, and each redirect hop gets its own (`HarExtras`) | `native/actions.rs` | Route learning has to trace session state; the main network events leave cookies out |
+| Passive capture: with `UNBROWSE_CAPTURE_DIR` set, each session appends `<dir>/<session>.jsonl`: every finished request (a HAR entry, with cookies and text bodies) and every page-driving action with what was typed. A value typed into a password, one-time-code or card field is marked secret, whichever command typed it (`fill`, `type`, `keyboard` and `inserttext` into the focused field, `setvalue`, a locator's `fill`). A saved login's password (`auth login`) and any command's `password`, with the form HTTP Basic sends it in, are named too. A typed field also records its own identity (`name`, `id`, `aria-label`, label text, then placeholder, first non-empty), so learned routes name inputs the way the page does instead of by CSS selector. Chrome holds a blob's or file's body back (`hasPostData` without inline data, measured on Chrome 155; a string comes inline at any size); those are fetched with `Network.getRequestPostData` after the event drain, so a POST-heavy flow (a purchase) captures its bodies. A held-back body answered by a redirect stays bodyless, because Chrome has moved the id on by then, as do beacon requests Chrome itself discards (no `hasPostData` at all). | `native/capture.rs`, hooks in `native/actions.rs` | "Map while browsing": the node learns routes from what the agent already does, with no recording commands |
+| A compacted dashboard chat keeps its summary: the browser sends it back as a `system` message on every later turn, keeps every message the server kept, and compacting again changes nothing. Summarizing cuts a long message on a character's edge | `packages/dashboard/src/lib/chat-compaction.ts`, `components/chat-panel.tsx`, `native/stream/chat.rs` `cut_at_char` | The server holds nothing between turns, so the turn after a compaction had neither the old messages nor the summary while the chat said they were summarized. A message with a multi-byte character at byte 2000 panicked the request |
+| A state file that won't load stops an auto-launch as it stops `launch` | `native/actions.rs` `auto_launch_inner` | `--state` reaches a new daemon through the environment, and the auto-launch path dropped the error, so a session that asked for a login ran logged out with nothing said |
+| A WebMCP call belongs to the page it runs in: opening or switching tabs leaves it running, its answer is read from whichever tab it's on, and a cancel goes there. Only that page navigating or closing fails it. `webmcp result --timeout` running out says `pending` and leaves the tool running | `native/webmcp.rs` `InvocationRecord::page_session`, `native/actions.rs` `WebmcpDeadline` | Any tab change, in any session sharing the browser, failed every pending call, and polling a detached call for its result cancelled the tool it was asking about |
+| A click's cover check (`BLOCKER_AT_JS`) lets a cover that is part of the target's own control through: when the nearest element holding both the target and what sits over it holds no other control (and isn't the page's body), the click is the control's. A ripple over a styled checkbox's input, or the paragraph showing a select's value over its input, was refused as "covered" | `native/element.rs` | Component libraries draw their controls over the native input and take the click on the wrapper; refusing it left an agent no way to tick a box or open a select |
+| A page's one screencast has two owners, `screencast start` and the stream's viewers, and it stops only when neither wants it: the last viewer leaving or the stream turning off keeps a cast the command holds, and `screencast stop` keeps a cast viewers are watching. With no viewer the daemon acks the frames | `native/stream/cdp_loop.rs`, `native/stream/mod.rs` `hold_screencast`, `native/actions.rs` | Each side stopped the cast the other was using: the daemon went on saying active and refused a new start, and a viewer's picture froze |
 | The dashboard shows a device, colour scheme, offline switch or HAR recording only once its command took, says why when it didn't, and remembers each per session | `packages/dashboard/src/lib/session-settings.ts`, `store/session-settings.ts`, `components/viewport.tsx`, `components/network-panel.tsx` | A refused command still read as applied, and coming back to a session showed defaults while its browser stayed dark, offline or recording |
-| HAR includes the headers actually sent and received, including `Cookie` and `Set-Cookie`, from Chrome's `Network.*ExtraInfo` events, whichever order they arrive in | `native/actions.rs` | Route learning has to trace session state; the main network events leave cookies out |
-| Passive capture: with `UNBROWSE_CAPTURE_DIR` set, each session appends `<dir>/<session>.jsonl`: every finished request (a HAR entry, with cookies and text bodies) and every page-driving action with what was typed. A value typed into a password, one-time-code or card field is marked secret, whichever command typed it (`fill`, `type`, `keyboard` and `inserttext` into the focused field, `setvalue`, a locator's `fill`). A saved login's password (`auth login`) and any command's `password`, with the form HTTP Basic sends it in, are named too. A typed field also records its own identity (`name`, `id`, `aria-label`, label text, then placeholder, first non-empty), so learned routes name inputs the way the page does instead of by CSS selector. Chrome holds some POST bodies back (`hasPostData` without inline data); those are fetched with `Network.getRequestPostData` after the event drain, so a POST-heavy flow (a purchase) captures its bodies. Beacon requests Chrome itself discards (no `hasPostData` at all) stay bodyless. | `native/capture.rs`, hooks in `native/actions.rs` | "Map while browsing": the node learns routes from what the agent already does, with no recording commands |
 | A take that ended by itself is noticed: the next response warns, the stream stops showing it as recording, a new take can start and `record stop` still reports it. `close` finishes the take. An encoder that falls behind ends the take with the file finished (`cutShort`). `record restart` stops the old take only after its navigation worked | `native/recording.rs`, `native/actions.rs` `close_take`, `handle_recording_restart` | `active` only meant a take was started: a dead task was found at `record stop`, the stream flag stuck on a failed stop, one stall dropped ffmpeg and with it the whole file, and a closed browser left a take that never finished and blocked the next |
 | A Safari or iOS session keeps its WebDriver backend past the first command | `native/actions.rs` `execute_command` | With no CDP browser, every later command launched a local Chrome and ran there while the backend still said WebDriver |
 | `network requests` keeps the newest 5,000 requests | `native/actions.rs` `track_request` | Tracking never switches off once on, and a stream keeps it on for the daemon's life, so the list grew for as long as the daemon ran, each entry holding its headers and POST body |
 | `download` ends on its own file's completion, not another tab's, and puts the browser's download behaviour back as the launch set it | `native/actions.rs` `download_news`, `restore_download_behavior` | Any download finishing ended the wait, so the file could be renamed while Chrome was still writing it, and `allowAndName` stayed on: every later download landed in that folder named by a guid |
-| A compacted dashboard chat keeps its summary: the browser sends it back as a `system` message on every later turn, keeps every message the server kept, and compacting again changes nothing. Summarizing cuts a long message on a character's edge | `packages/dashboard/src/lib/chat-compaction.ts`, `components/chat-panel.tsx`, `native/stream/chat.rs` `cut_at_char` | The server holds nothing between turns, so the turn after a compaction had neither the old messages nor the summary while the chat said they were summarized. A message with a multi-byte character at byte 2000 panicked the request |
-| A state file that won't load stops an auto-launch as it stops `launch` | `native/actions.rs` `auto_launch_inner` | `--state` reaches a new daemon through the environment, and the auto-launch path dropped the error, so a session that asked for a login ran logged out with nothing said |
-| A WebMCP call belongs to the page it runs in: opening or switching tabs leaves it running, its answer is read from whichever tab it's on, and a cancel goes there. Only that page navigating or closing fails it. `webmcp result --timeout` running out says `pending` and leaves the tool running | `native/webmcp.rs` `InvocationRecord::page_session`, `native/actions.rs` `WebmcpDeadline` | Any tab change, in any session sharing the browser, failed every pending call, and polling a detached call for its result cancelled the tool it was asking about |
 | The dashboard's storage panel reads the answer inside the CLI's `--json` response (`data`), says why when a read failed instead of showing an empty store, and shows only the newest read | `packages/dashboard/src/lib/cli-output.ts`, `components/storage-panel.tsx` | Cookies read as empty and a storage dump listed `success`, `data`, `error` as the page's keys. The dashboard's rules are plain modules tested with `bun test src`; `tsconfig.json` leaves `*.test.ts` out of `next build`'s type-check, which has no `bun:test` types |
-| A click's cover check (`BLOCKER_AT_JS`) lets a cover that is part of the target's own control through: when the nearest element holding both the target and what sits over it holds no other control (and isn't the page's body), the click is the control's. A ripple over a styled checkbox's input, or the paragraph showing a select's value over its input, was refused as "covered" | `native/element.rs` | Component libraries draw their controls over the native input and take the click on the wrapper; refusing it left an agent no way to tick a box or open a select |
-| A page's one screencast has two owners, `screencast start` and the stream's viewers, and it stops only when neither wants it: the last viewer leaving or the stream turning off keeps a cast the command holds, and `screencast stop` keeps a cast viewers are watching. With no viewer the daemon acks the frames | `native/stream/cdp_loop.rs`, `native/stream/mod.rs` `hold_screencast`, `native/actions.rs` | Each side stopped the cast the other was using: the daemon went on saying active and refused a new start, and a viewer's picture froze |
 | What a page's worker asks for is recorded with the page's own traffic: `Network.enable` on the worker's session before it resumes, and its events kept for the HAR, `network requests` and capture (`is_recorded_worker_network_event`) | `native/actions.rs` | A worker reports on its own session, so a call a site makes from a worker reached none of them and the node never learned it |
 | A dashboard session's rows and chat follow what really happened: "Starting..." and "Closing..." end on the command's answer or on time, a refused close says why, a closed session's chat is gone, what is cached for a port is dropped when the port changes hands, and each session keeps one chat that finishes and saves its turn while another session or side tab is on screen | `packages/dashboard/src/lib/session-lifecycle.ts`, `lib/chat-history.ts`, `lib/exec.ts`, `store/sessions.ts`, `store/chat-book.ts`, `components/chat-panel.tsx` | A failed close left a row with no menu for good, a chat cleared from `sessionStorage` lived in `localStorage`, and switching away mid-turn lost the turn while the browser kept going |
 | A state save reads an origin's storage on a blank page it serves itself, and the site is never asked: the temp page keeps its Fetch pauses to itself (`CdpClient::subscribe_session`) and answers them while `Page.navigate` waits. `--headers` reach every tab, not only the one active the first time they were used | `native/state.rs`, `native/actions.rs` `handle_navigate` | Chrome answers `Page.navigate` only after the navigation commits, so the save sat waiting while the daemon's fetch handler let the pause go: every save and autosave really loaded every visited origin with the session's cookies. Fetch was enabled only on the first `--headers`, so a tab already open sent nothing |
@@ -54,7 +54,11 @@ finishes one a process died in (`core/src/session.rs` `finish_replacing`).
 | The dashboard's stream answers only to its own socket: a lost connection clears the status and the picture and says so, and a socket closing late can't mark the next session down or reopen the old port | `packages/dashboard/src/lib/stream-link.ts`, `store/stream.ts`, `components/viewport.tsx` | The viewport kept a green dot on a frozen frame after the connection went, and a retry from the old session could take input from the new one |
 | `--pin-tab` holds on a browser the daemon launched, not only on one it attached to, and a surviving runtime Chrome gets the session's tab back. A crashed renderer (`Inspector.targetCrashed`) refuses commands that need it with `tab_crashed` until it loads again | `native/actions.rs` `bind_launched_browser`, `crashed_page_refusal` | The tab rules ran only on attach, so a launched browser's pinned session moved to the neighbouring tab when its own closed. A crashed tab stays listed and its session stays open, so the next command waited 30 s and blamed the script |
 
-Each request is stamped with the daemon's own clock when first seen (`HarEntry::seen_at`), the same clock actions use, because engines differ in timestamp precision (Lightpanda reports whole seconds). A finished request is written about 0.75 s after it finishes, because Chrome can report the cookies a request sent after its response has finished. Everything left is written when the session closes.
+Each request is stamped with the daemon's own clock when first seen (`HarEntry::seen_at`), the same clock actions use, because engines differ in timestamp precision (Lightpanda reports whole seconds). A finished request is written about 0.75 s after it finishes, because Chrome can report the cookies a request sent after its response has finished. A request answered but never finished is written 8 s after its answer came. Everything left is written when the session closes.
+
+## A checkbox is clicked once (`native/interaction.rs` `click_took`)
+
+`check` and `uncheck` give a control up to 500 ms to show a click took before the script fallback clicks it again: upstream read it at once, so a control that follows its click by a moment was toggled twice and ended wrong. A control that can't be read after the click took it, so a tick that takes the page elsewhere is a success.
 
 ## A checkbox is clicked once (`native/interaction.rs` `click_took`)
 
@@ -103,7 +107,6 @@ launch deleted `DevToolsActivePort` first, which is the only way back to the liv
 profile's singleton socket and, if something listens there, starts nothing, touches nothing and says the profile is
 open. The runtime pid file is written before the port file.
 ## A daemon writes down what it was started with (`cli/src/connection.rs` `DAEMON_CONFIG_ENV`, `native/daemon.rs`)
-
 The CLI hands the fingerprint in `AGENT_BROWSER_DAEMON_CONFIG` and the daemon writes `<session>.config` before it listens,
 so a CLI dying right after a start can't make the next one stop a healthy daemon.
 
@@ -118,19 +121,14 @@ processes lock two files of one name. A daemon's stderr stays on its CLI's pipe 
 it starting is said; after that it goes to `~/.agent-browser/logs/daemon-<day>.log`, so a panic in a session can be read. A
 daemon whose socket or pid file has gone can't be reached or listed, so the default idle timeout closes it even with a
 window open (`idle_daemon_waits`). On Windows a session is ready only at the port its daemon wrote.
-
 ## Walks that start together share one identity (`core/src/fingerprint.rs` `asked_elsewhere`, `Asking`)
-
 What a build says about itself is asked once per process, and the mark that it is being asked is process-wide. A page
 that finds the mark waits up to 3 s for the answer instead of going out as `HeadlessChrome`. A dropped asking takes its
 mark back.
 ## Stopping a session from the dashboard (`native/stream/dashboard.rs` `kill_session`, `stop_daemon`)
-
 A daemon gets 10 s on SIGTERM to save the session and close its browser; upstream forced it after 500 ms, which lost the autosave and left Chrome running. Only a daemon answering on the session's socket is signalled: a stale pidfile can name any process by now. The session list uses the same test, and cleanup removes everything a daemon writes.
 ## An MCP timeout says the outcome is unknown (`cli/src/mcp.rs` `append_timeout_message`)
-
 The CLI dies at the timeout, the daemon doesn't, so the message says the command may have taken effect.
-
 `close --all` and `dashboard stop` go by the same proof (`kill_stale_daemon`, `is_dashboard`): a pid file on its own is
 never signalled. The dashboard holds a claim named `dashboard`, so no session may have that name.
 
@@ -140,9 +138,19 @@ never signalled. The dashboard holds a claim named `dashboard`, so no session ma
 out worked; a failed one is tried again at the next open. The rewrite's copy is this user's alone from its first byte. A
 value `forget` is told is secret is replaced however short it is, where it stands on its own. Another handle on the log follows a rewrite to the new file before its next line.
 
+## Walks that start together share one identity (`core/src/fingerprint.rs` `asked_elsewhere`, `Asking`)
+
+What a build says about itself is asked once per process, and the mark that it is being asked is process-wide. A page
+that finds the mark waits up to 3 s for the answer instead of going out as `HeadlessChrome`. A dropped asking takes its
+mark back.
+
 ## A session restores only its own state (`native/state.rs`, `native/actions.rs` `validate_restore_if_pending`)
 
 Saved state is found by its whole name, `<restore key>-<session id>`, never by prefix: upstream's prefix match gave the key `shop` the cookies saved under `shop-eu`. The cost is that a `--session-name` no longer picks up a file another `--session` saved. A save replaces the file in one rename, so a crash can't leave a session with no state, and a `.previous` from an older crash is still read. An encrypted save removes the plain copy from before the key was set. A restore check waits for a page the session opened: on a blank browser it stays pending, and an `auto` save is skipped as `skipped_restore_unchecked` until it has run.
+
+## A network-idle wait reads only its own page (`native/browser.rs` `poll_network_idle`)
+
+The quiet period is measured from the page's own last event, so another tab's traffic can't hold it off. A closed event stream is an error, not idle. Events lost to a full stream clear what was pending, since the finish of a pending request may be among them. A wait begun after a click still counts the call that click sent: the connection keeps what each page has in flight (`core/src/cdp/client.rs` `RequestsInFlight`), since CDP can't be asked. An `EventSource` and a call open past 10 s don't count: a page keeps those for as long as it lives, and a wait would never end.
 
 ## One browser's state is one value (`native/actions.rs` `PerBrowser`, `relaunch_browser`, `auth_challenge_answer`)
 
@@ -154,7 +162,6 @@ A browser that dies comes back from the `launch` command it came from, with its 
 
 The key file is made only when no key exists anywhere. A mistyped `AGENT_BROWSER_ENCRYPTION_KEY`, or a damaged or unreadable key file, is an error, where upstream wrote a new key over the good one and left every saved login sealed with a key that was gone. A new key is written owner-only beside the file and linked into place, so it is whole from its first byte and never replaces one another process placed first.
 ## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
-
 A plain refusal or a page that never answered closes the walk's tab: it shows a person nothing to do.
 
 ## A dialog belongs to the page it opened on (`native/actions.rs` `pending_dialogs`, `dialog_holds_page`)
@@ -175,7 +182,6 @@ A ref carries the loader of the document a snapshot numbered it in, and is refus
 
 The tree is built at `.chrome-<version>.partial` and renamed into place, so a killed install doesn't read as installed.
 ## A HAR recording and the capture log don't take from each other (`native/actions.rs` `har_body_mode`, `handle_har_start`, `handle_har_stop`)
-
 `network har start` and `stop` run beside capture on the same entries. `--content none` is about the recording's file: the capture log still gets every answer's text, and the mode ends with the recording. Starting or stopping a recording leaves the walk the requests still waiting for an answer, and stopping writes what the log hadn't had, each once. With capture on, a `har stop` nobody started is refused rather than emptying the walk's entries. A recording that went over its body budget says how many it left out (`bodiesLeftOut`).
 
 ## A plugin can be taken back out (`cli/src/plugins.rs` `remove_plugin_config`)
@@ -213,19 +219,17 @@ was not retried", and the daemon's exit then removes the socket and pid file a n
 the graceful shutdown before a restart, now wait up to 5 s until the socket refuses, the `.pid` file is gone and the
 process has exited.
 
-## An install is done when the binary runs (`scripts/postinstall.js`)
+## `diff snapshot` compares with something (`cli/src/native/actions.rs`)
 
+Upstream's help promises the last snapshot, but it kept none: with no `--baseline` it compared with nothing and every line read as added, and a mistyped `--baseline` was taken as the text to compare. The daemon now keeps each page session's last snapshot (`last_snapshots`, bounded at 32, a diff counting as one) and what it was taken with. A diff naming no options is taken the same way; one that can't be compared, or has nothing to compare with, is refused. A named baseline is a file that must exist, read through `file_root`, as `diff screenshot --baseline` is.
+## An install is done when the binary runs (`scripts/postinstall.js`)
 Upstream's postinstall read a file being there as done. A refused download left an empty file, a cut one left part of
 one, and the next install called either ready. It also repointed the global command at the binary after a failed
 download, and into a project's `node_modules` on any project install. Now a binary is ready when `--version` runs. A
 download is written beside it and moved into place only once all of it arrived and it runs, and the global command is
 touched only by the global package, after a download that worked. The download itself is still unverified: upstream's
 releases publish no checksums, and this script fetches from upstream, not from this fork's releases.
-## `diff snapshot` compares with something (`cli/src/native/actions.rs`)
-
-Upstream's help promises the last snapshot, but it kept none: with no `--baseline` it compared with nothing and every line read as added, and a mistyped `--baseline` was taken as the text to compare. The daemon now keeps each page session's last snapshot (`last_snapshots`, bounded at 32, a diff counting as one) and what it was taken with. A diff naming no options is taken the same way; one that can't be compared, or has nothing to compare with, is refused. A named baseline is a file that must exist, read through `file_root`, as `diff screenshot --baseline` is.
 ## The chat's right to a session ends with that session's daemon (`native/stream/chat.rs` `chat_grant`)
-
 A session the chat started stays the chat's only while it is that same daemon: a grant holds the daemon's pid, so the owner's later daemon under the same name is out of reach. A call the chat's timeout gives up on is killed, and an answer the gateway cut off is said to be, with any half-written tool call dropped.
 
 ## A command's files stay inside one root (`cli/src/native/file_root.rs`)

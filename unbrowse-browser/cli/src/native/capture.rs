@@ -49,7 +49,8 @@ pub fn apply_queued(state: &mut DaemonState) {
 }
 
 /// How long a request that has its answer waits to be called finished before it is written anyway. A body still arriving
-/// that long after its headers is rare, and writing it early would cost the walk that body.
+/// that long after its headers is rare, and writing it early would cost the walk that body. Counted from the answer: a
+/// slow call has told us nothing about its body when it was sent.
 const UNREAD_WAIT_SECS: f64 = 8.0;
 
 /// The requests answered but never finished. Chrome calls a request finished once the page has read its body, so a call
@@ -57,7 +58,7 @@ const UNREAD_WAIT_SECS: f64 = 8.0;
 /// call that changed something. Its answer and headers are all there is, and they are written once it has waited, or when
 /// the session closes.
 fn answered_but_unread<'a>(entries: impl Iterator<Item = (&'a str, Option<i64>, f64)>, now: f64, all: bool) -> Vec<String> {
-    entries.filter(|(_, status, seen_at)| status.is_some() && (all || now - seen_at >= UNREAD_WAIT_SECS)).map(|(id, _, _)| id.to_string()).collect()
+    entries.filter(|(_, status, answered_at)| status.is_some() && (all || now - answered_at >= UNREAD_WAIT_SECS)).map(|(id, _, _)| id.to_string()).collect()
 }
 
 /// Writes finished requests that have settled, or all of them when `all` (the session is
@@ -67,7 +68,7 @@ pub fn flush(state: &mut DaemonState, all: bool) {
     // A recording keeps its entries, so one it has written stays beside the rest: the final flush skips those by id.
     if !state.har_explicit || all {
         let waiting = state.har_entries.iter().filter(|e| !state.har_logged.contains(&e.request_id));
-        let unread = answered_but_unread(waiting.map(|e| (e.request_id.as_str(), e.status, e.seen_at)), now_secs(), all);
+        let unread = answered_but_unread(waiting.map(|e| (e.request_id.as_str(), e.status, e.answered_at())), now_secs(), all);
         if let Some(log) = state.capture.as_mut() {
             unread.iter().for_each(|id| log.queue(id));
         }

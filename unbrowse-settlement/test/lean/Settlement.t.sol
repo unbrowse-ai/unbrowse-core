@@ -2016,15 +2016,20 @@ contract LeanSettlementTest is Test {
         Signed memory x = _signed(); // signed while it was in
         vm.prank(contributor);
         s.leave();
-        // Lines on its entries are still claimed, paid in full: a wallet that left no longer lists, so nothing is
-        // withheld (R6.8).
+        // Lines on its entries are still claimed. A line signed while it listed is the line of a wallet that lists, so
+        // half is withheld and staked on the line's route (R6.8, R6.9).
         _claim(x, 0);
+        assertEq(paid(contributor), usd(2.75 ether));
+        assertGt(_bond(contributor), 0, "staked on the line's route");
+        // A line signed after that epoch closed is a line of a wallet that no longer lists: it vests whole.
+        _warpEpochs(1);
+        vm.prank(payer);
+        s.authorizeAgent(agent, usd(1_000 ether), 0);
         _claimOneLine(ENTRY_A, 7, usd(10 ether), usd(20 ether));
-        assertEq(paid(contributor), usd(11 ether));
-        assertEq(_bond(contributor), 0, "nothing staked for a wallet that left");
+        assertEq(paid(contributor), usd(8.25 ether));
         _warpEpochs(s.VEST_EPOCHS());
         vm.prank(contributor);
-        assertEq(s.withdrawVested(), usd(11 ether), "and every claim vests to it as before");
+        assertEq(s.withdrawVested(), usd(8.25 ether), "and every claim vests to it as before");
     }
 
     function test_leave_listingAgainJoinsAgainForNothing() public {

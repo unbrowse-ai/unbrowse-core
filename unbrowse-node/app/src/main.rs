@@ -3449,6 +3449,12 @@ async fn claim_loop(n: &Arc<Node>) {
         autobounty::pass(n).await;
         // Roots for listings that wait on the reserve's poster, and, on the poster, its root when one is due (R2.20).
         reserve::tick(n).await;
+        // Void weight of convicted wallets on the routes this wallet stakes on stops taking from its pools.
+        if let Ok(keys) = n.key() {
+            if let Err(e) = chain::clear_void_due(&n.chain, keys).await {
+                eprintln!("bond: {e}");
+            }
+        }
         // Stake that finished cooling off its routes (R6.24) leaves the bond and comes back with no word from the owner.
         if let Ok(keys) = n.key() {
             match chain::unbond_due(&n.chain, keys).await {
@@ -3691,6 +3697,12 @@ fn main() {
                     async move {
                         loop {
                             agents::keep_granted(&n).await;
+                            // A copy's credit goes final a week after its first paid use: an hourly look is ample.
+                            if let Ok(keys) = n.key() {
+                                if let Err(e) = listing::contest(&n.chain, keys).await {
+                                    eprintln!("listing: contesting a credit: {e}");
+                                }
+                            }
                             tokio::select! {
                                 _ = tokio::time::sleep(std::time::Duration::from_secs(3_600)) => {}
                                 _ = link::SIGNED_IN.notified() => {}

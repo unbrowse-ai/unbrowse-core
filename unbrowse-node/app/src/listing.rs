@@ -14,8 +14,9 @@
 //!
 //! A reader keeps a listing when the signature is the contributor identity's key and the leaf is under a posted root
 //! (R2.15). The chain need hold no entry for it: no claim may have shown it yet. When it holds one, the entry must be
-//! credited to this listing's contributor, live, and for its site; one credited to another contributor means an earlier
-//! listing of the body exists, and this one is a later copy.
+//! credited to this listing's contributor, live, and for its site. The chain credits the earliest listing *shown*, so
+//! one credited to another contributor is a copy's until its contributor contests it ([`contest`]), which only that
+//! contributor's node has any reason to do while the credit isn't final.
 //!
 //! The leaf of a listing is `keccak256(keccak256(digest))`, the digest being the listing's EIP-712 signing hash
 //! (`Listings.leafOf`). Listing roots are positional trees (`Listings.rootOf`): a leaf's index is the path its proof
@@ -376,8 +377,8 @@ pub async fn lister_wallet(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -
 /// Checks a listing read from another node, or this node's own (R2.15): its signature is its contributor identity's
 /// key and its leaf is at its place under a posted root. The chain need hold no entry for it: a listing is learned on
 /// chain only at its first claim (R2.18), so a listing no claim has shown yet is good, and unclaimed. When the chain
-/// holds the body's entry, it must be credited to this listing's contributor, live and for the site it names: an entry
-/// credited to another contributor means an earlier listing of the body exists, and this one is a later copy.
+/// holds the body's entry, it must be credited to this listing's contributor, live and for the site it names: a reader
+/// holds to the chain's credit, the earliest listing shown, and a listing that is really earlier moves it by [`contest`].
 pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String> {
     let d = chain.deployed()?;
     let domain = chain::domain(&d);
@@ -405,7 +406,7 @@ pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String
         None => false,
         Some((by, entry)) => {
             if by != contributor {
-                return Err("the body's entry is credited to another contributor's earlier listing".into());
+                return Err("the body's entry is credited to another contributor's listing".into());
             }
             if !entry.live {
                 return Err("the entry is delisted".into());
@@ -548,6 +549,28 @@ impl Book {
     pub fn of_entry(&self, entry: FixedBytes<32>) -> Option<Proven> {
         self.listings.iter().filter(|k| k.listing.entry() == entry).filter_map(|k| self.proven(k)).max_by_key(|p| p.listing.version)
     }
+}
+
+/// Whether a listing of this node's at `mine`, in the chain's order (its root's block, its leaf's place in that root),
+/// should take its body's credit from `by`, credited at `credited` (R2.18): nothing else's credit is this node's to move.
+pub(crate) fn contests(by: Address, me: Address, mine: (u64, u64), credited: (u64, u64)) -> bool {
+    by != Address::ZERO && by != me && mine < credited
+}
+
+/// Takes back the credit of every body of this node's that the chain credits to a later listing, a copy someone showed
+/// first (R2.18, `Listings.correctCredit`). A copy paid for a window of `CREDIT_FINAL_EPOCHS` becomes final, and readers
+/// hold to the chain's credit, so nothing but this brings the original back. The moves it made.
+pub async fn contest(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<u32, String> {
+    let mut moved = 0;
+    for p in load_book(chain).current() {
+        let (by, block, leaf) = chain::place_of(chain, p.listing.entry()).await?;
+        let me = identity_key(chain, &p.listing.agent_id).await?;
+        let mine = (chain::root_block(chain, p.root).await?, p.index);
+        if contests(by, me, mine, (block, leaf)) && chain::correct_credit(chain, keys, &p).await?.is_some() {
+            moved += 1;
+        }
+    }
+    Ok(moved)
 }
 
 // ---- listings this node read from others, kept for the claims that first show them ----
@@ -728,6 +751,18 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node moves a credit only off someone else, and only from a listing the chain orders first (R2.18).
+    #[test]
+    fn a_node_contests_only_a_later_listing_of_someone_else() {
+        let (me, them) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        assert!(contests(them, me, (10, 4), (11, 0)), "an earlier root");
+        assert!(contests(them, me, (10, 1), (10, 2)), "one root, an earlier leaf");
+        assert!(!contests(them, me, (10, 2), (10, 2)), "the same place");
+        assert!(!contests(them, me, (11, 0), (10, 9)), "a later root: this listing is the copy");
+        assert!(!contests(me, me, (10, 0), (11, 0)), "its own credit");
+        assert!(!contests(Address::ZERO, me, (10, 0), (0, 0)), "no credit yet: its first claim credits it");
+    }
 
     /// An agent key's grant is judged live at the listing's first claim (R2.14): a credited listing keeps standing when
     /// its signer's grant later expires or is revoked; an unclaimed one needs the grant live now; a key the wallet never

@@ -309,7 +309,10 @@ the sender. Each fee splits:
 1. **Withholding into the bond.** Each wallet has one entry bond in UNB: exactly its stake on routes, all its
    own, cooling included, from zero, with no price, floor or target (spec §85). Half of every claim of a wallet
    that lists is swapped for UNB through the pool and staked on the routes the claim's lines came from, pro rata to
-   what each paid (R6.8, R6.9). A wallet that never lists (a host or seeder) is never withheld from.
+   what each paid (R6.8, R6.9). A wallet that never lists (a host or seeder) is never withheld from. Whether a wallet
+   lists is read at the line's epoch: a line signed while it listed is withheld from even when it left before the
+   claim landed, so leaving for the length of a claim changes nothing (`_lists`). Lines signed for a later epoch vest
+   whole, and pool earnings are read in the epoch they are collected.
    A swap that would move the pool more than 1% isn't made. The withheld half is then never paid out: it waits in
    Settlement as USDC for the claim's routes (`heldOn`) until the wallet swaps it with `stakeHeld`, 0.5% of the
    pool's USDC at a time, and a fraud proof forfeits it like a claim still vesting. Batching claims past the impact
@@ -321,8 +324,15 @@ the sender. Each fee splits:
 **Unbonding and leaving.** Stake comes off a route with `unstakeFrom` and cools 30 epochs (`UNBOND`, longer than
 vesting, so a late fraud still finds it), still part of the bond; then `release` takes it out of the bond and `unbond`
 pays the wallet's own UNB at once, with no second wait (R6.24). A wallet leaves (`leave`, R6.14) once its stake is off
-its routes: its entries leave the live set and its vesting claims go on vesting. Listing again joins again, paying
-nothing. Delisting releases nothing: the one bond stands behind every entry.
+its routes: its entries leave the live set and its vesting claims go on vesting. Claims on its last lines still stake
+their withheld half; the node takes that stake off in its next pass (`chain::unbond_due`), and it cools like the rest.
+Listing again joins again, paying nothing. Delisting releases nothing: the one bond stands behind every entry.
+
+**A convicted wallet's stake stops counting.** A proof forfeits the whole bond at once and clears the record on its
+own route, so that route's pool stops paying it there and then. A wallet's other routes can't be walked in one call:
+each keeps its void weight until `clearVoid`, which anyone may send and which pays nobody. Until then the route's
+pool goes on setting aside that weight's share, which burns when the record is cleared. A node with stake on such a
+route clears it, since the void weight comes out of what its own stake earns (`chain::clear_void_due`).
 
 **What the node pays by itself, and what the owner sets.**
 

@@ -149,6 +149,90 @@ pub struct HarEntry {
     /// first seen. Engines differ in `wall_time` precision (Lightpanda reports whole seconds),
     /// and capture orders requests against agent actions on this clock.
     pub seen_at: f64,
+    /// Unbrowse fork: where this request stands in its chain of redirects.
+    pub hop: HarHop,
+}
+
+impl HarEntry {
+    /// When this request's answer came. A request that failed has no answer, so its send time stands in.
+    pub(super) fn answered_at(&self) -> f64 {
+        self.hop.answered_at.unwrap_or(self.seen_at)
+    }
+}
+
+/// Unbrowse fork: a request's place in the chain of redirects Chrome reports under one id.
+#[derive(Clone, Default)]
+pub struct HarHop {
+    /// Chrome's id for the whole chain. `request_id` stops being it once a hop has its own answer.
+    chain: String,
+    /// The DevTools session the request was seen on: the page's own, another tab's or a frame's.
+    session: Option<String>,
+    /// Whether the headers really sent, and really received, have been matched to this hop.
+    sent_known: bool,
+    answer_known: bool,
+    /// When the answer's headers came, on the same clock as `seen_at`.
+    answered_at: Option<f64>,
+}
+
+/// Unbrowse fork: the `Network.*ExtraInfo` reports waiting for the hop they belong to. They name only the chain, and
+/// Chrome sends them as a stream of their own beside the main events: measured on Chrome 155, a three-hop redirect gives
+/// all three `requestWillBeSent` first and all three pairs of reports after, or the other way round. Within a chain they
+/// come in hop order, so the first report without a hop belongs to the first hop without a report. A hop answered from the
+/// cache has no reports at all, and takes itself out of the line.
+#[derive(Default)]
+pub struct HarExtras {
+    sent: HashMap<String, std::collections::VecDeque<Vec<(String, String)>>>,
+    answered: HashMap<String, std::collections::VecDeque<Vec<(String, String)>>>,
+}
+
+impl HarExtras {
+    fn clear(&mut self) {
+        self.sent.clear();
+        self.answered.clear();
+    }
+
+    /// The headers a hop of `chain` really sent: to the first hop still without them, or parked until it is seen.
+    fn report_sent(&mut self, entries: &mut [HarEntry], chain: &str, headers: Vec<(String, String)>) {
+        match entries.iter_mut().find(|e| e.hop.chain == chain && !e.hop.sent_known) {
+            Some(entry) => {
+                entry.request_headers = headers;
+                entry.hop.sent_known = true;
+            }
+            None => self.sent.entry(chain.to_string()).or_default().push_back(headers),
+        }
+    }
+
+    /// The headers a hop of `chain` really received: to the first answered hop still without them, or parked until one is.
+    fn report_answered(&mut self, entries: &mut [HarEntry], chain: &str, headers: Vec<(String, String)>) {
+        match entries.iter_mut().find(|e| e.hop.chain == chain && e.status.is_some() && !e.hop.answer_known) {
+            Some(entry) => {
+                entry.response_headers = headers;
+                entry.hop.answer_known = true;
+            }
+            None => self.answered.entry(chain.to_string()).or_default().push_back(headers),
+        }
+    }
+
+    /// A hop was just seen: it takes what was reported sent for it ahead of its event.
+    fn hop_seen(&mut self, entry: &mut HarEntry) {
+        if let Some(headers) = self.sent.get_mut(&entry.hop.chain).and_then(|parked| parked.pop_front()) {
+            entry.request_headers = headers;
+            entry.hop.sent_known = true;
+        }
+    }
+
+    /// A hop was just answered: from the cache it has no reports coming, otherwise it takes what arrived ahead of its event.
+    fn hop_answered(&mut self, entry: &mut HarEntry, response: &Value) {
+        entry.hop.answered_at = Some(super::capture::now_secs());
+        let flag = |name: &str| response.get(name).and_then(Value::as_bool).unwrap_or(false);
+        if flag("fromDiskCache") || flag("fromPrefetchCache") || flag("fromServiceWorker") {
+            entry.hop.sent_known = true;
+            entry.hop.answer_known = true;
+        } else if let Some(headers) = self.answered.get_mut(&entry.hop.chain).and_then(|parked| parked.pop_front()) {
+            entry.response_headers = headers;
+            entry.hop.answer_known = true;
+        }
+    }
 }
 
 /// Which response bodies to embed in HAR output as `content.text`.
@@ -731,8 +815,7 @@ pub struct DaemonState {
     pub har_entries: Vec<HarEntry>,
     /// Unbrowse fork: headers from `Network.*ExtraInfo` events that arrived before their
     /// main event. These carry the `Cookie` and `Set-Cookie` headers the main events omit.
-    pub har_request_extra: HashMap<String, Vec<(String, String)>>,
-    pub har_response_extra: HashMap<String, Vec<(String, String)>>,
+    pub har_extras: HarExtras,
     /// Unbrowse fork: a HAR recording the user started, as opposed to capture keeping
     /// recording on.
     pub har_explicit: bool,
@@ -993,8 +1076,7 @@ impl DaemonState {
             pending_confirmation: None,
             har_recording: false,
             har_entries: Vec::new(),
-            har_request_extra: HashMap::new(),
-            har_response_extra: HashMap::new(),
+            har_extras: HarExtras::default(),
             har_explicit: false,
             har_logged: HashSet::new(),
             har_bodies_left_out: 0,
@@ -1533,52 +1615,26 @@ impl DaemonState {
 
     /// Fetches the bodies Chrome held back: for each recorded entry flagged
     /// `hasPostData` without inline data, `Network.getRequestPostData` returns
-    /// it while the browser still retains the request.
+    /// it while the browser still retains the request. Asked once: an answer
+    /// that says no won't change, and this runs on every drain.
     async fn fetch_pending_post_bodies(&mut self) {
         if !self.har_recording {
             return;
         }
-        let pending: Vec<String> = self
-            .har_entries
-            .iter()
-            .filter(|e| e.har_needs_post_data)
-            .map(|e| e.request_id.clone())
-            .collect();
-        if pending.is_empty() {
-            return;
-        }
         let Some(ref browser) = self.browser else { return };
         let client = browser.client.clone();
-        // Network is enabled per session; the fetch must go to the page's own.
-        let Ok(session_id) = browser.active_session_id() else { return };
-        let session_id = session_id.to_string();
-        for request_id in pending {
-            let Ok(response) = client
-                .send_command(
-                    "Network.getRequestPostData",
-                    Some(serde_json::json!({ "requestId": request_id })),
-                    Some(&session_id),
-                )
-                .await
-            else {
+        let Ok(active) = browser.active_session_id().map(String::from) else { return };
+        for entry in self.har_entries.iter_mut().filter(|e| e.har_needs_post_data) {
+            entry.har_needs_post_data = false;
+            // Network is enabled per session; the fetch goes to the one that saw the request.
+            let session_id = entry.hop.session.as_deref().unwrap_or(&active);
+            let params = serde_json::json!({ "requestId": entry.hop.chain });
+            let Ok(response) = client.send_command("Network.getRequestPostData", Some(params), Some(session_id)).await else {
                 continue;
             };
-            let Some(post_data) = response
-                .get("result")
-                .and_then(|r| r.get("postData"))
-                .and_then(|v| v.as_str())
-                .map(String::from)
-            else {
-                continue;
-            };
-            if let Some(entry) = self
-                .har_entries
-                .iter_mut()
-                .find(|e| e.request_id == request_id)
-            {
+            if let Some(post_data) = response.get("postData").and_then(Value::as_str) {
                 entry.request_body_size = post_data.len() as i64;
-                entry.post_data = Some(post_data);
-                entry.har_needs_post_data = false;
+                entry.post_data = Some(post_data.to_string());
             }
         }
     }
@@ -2091,6 +2147,7 @@ impl DaemonState {
                     log.queue(request_id);
                 }
             }
+            self.fetch_pending_post_bodies().await;
             super::capture::flush(self, false);
         }
 
@@ -2303,13 +2360,19 @@ impl DaemonState {
 
                     // Allow Network events from cross-origin iframe sessions
                     // when HAR recording or request tracking is active.
+                    // Unbrowse fork: capture records every tab's requests, so a frame of any of them counts.
                     let iframe_network_event = !session_matches
-                        && is_active_iframe_network_event(
+                        && (is_active_iframe_network_event(
                             &event.method,
                             event.session_id.as_deref(),
                             self.har_recording || self.request_tracking,
                             &self.per_browser.active_iframe_sessions,
-                        );
+                        ) || (self.capture.is_some()
+                            && event.method.starts_with("Network.")
+                            && event
+                                .session_id
+                                .as_deref()
+                                .is_some_and(|sid| self.per_browser.iframe_sessions.values().any(|known| known == sid))));
 
                     let webmcp_event = event.session_id.as_deref().is_some_and(|sid| {
                         (matches!(
@@ -2511,6 +2574,7 @@ impl DaemonState {
                                             entry.response_body_size = 0;
                                             // A redirect has no body to fetch.
                                             entry.response_body = Some(String::new());
+                                            self.har_extras.hop_answered(entry, redirect);
                                             if finish {
                                                 har_finished_requests.push((hop, event.session_id.clone()));
                                             }
@@ -2565,11 +2629,14 @@ impl DaemonState {
                                             .duration_since(std::time::UNIX_EPOCH)
                                             .map(|d| d.as_secs_f64())
                                             .unwrap_or(wall_time),
+                                        hop: HarHop {
+                                            chain: request_id.clone(),
+                                            session: event.session_id.clone(),
+                                            ..HarHop::default()
+                                        },
                                     });
-                                    if let Some(extra) = self.har_request_extra.remove(&request_id) {
-                                        if let Some(entry) = self.har_entries.last_mut() {
-                                            entry.request_headers = extra;
-                                        }
+                                    if let Some(entry) = self.har_entries.last_mut() {
+                                        self.har_extras.hop_seen(entry);
                                     }
                                 }
                                 if self.request_tracking {
@@ -2650,10 +2717,10 @@ impl DaemonState {
                                         entry.status_text = status_text;
                                         entry.mime_type = mime_type;
                                         entry.http_version = http_version;
-                                        entry.response_headers = self
-                                            .har_response_extra
-                                            .remove(request_id)
-                                            .unwrap_or(response_headers);
+                                        if !entry.hop.answer_known {
+                                            entry.response_headers = response_headers;
+                                            self.har_extras.hop_answered(entry, response);
+                                        }
                                         entry.redirect_url = redirect_url;
                                         entry.response_body_size = encoded_data_length;
                                         entry.cdp_timing = cdp_timing;
@@ -2688,18 +2755,8 @@ impl DaemonState {
                                 .unwrap_or("")
                                 .to_string();
                             let extra = har_extra_info_headers(event.params.get("headers"));
-                            match self
-                                .har_entries
-                                .iter_mut()
-                                .rev()
-                                .find(|e| e.request_id == request_id)
-                            {
-                                // Can arrive after the response; the headers sent still apply.
-                                Some(entry) => entry.request_headers = extra,
-                                None => {
-                                    self.har_request_extra.insert(request_id, extra);
-                                }
-                            }
+                            // Can arrive after the response; the headers sent still apply.
+                            self.har_extras.report_sent(&mut self.har_entries, &request_id, extra);
                         }
                         "Network.responseReceivedExtraInfo" if self.har_recording => {
                             let request_id = event
@@ -2709,17 +2766,7 @@ impl DaemonState {
                                 .unwrap_or("")
                                 .to_string();
                             let extra = har_extra_info_headers(event.params.get("headers"));
-                            match self
-                                .har_entries
-                                .iter_mut()
-                                .rev()
-                                .find(|e| e.request_id == request_id && e.status.is_some())
-                            {
-                                Some(entry) => entry.response_headers = extra,
-                                None => {
-                                    self.har_response_extra.insert(request_id, extra);
-                                }
-                            }
+                            self.har_extras.report_answered(&mut self.har_entries, &request_id, extra);
                         }
                         "Network.loadingFinished" if self.har_recording => {
                             let request_id = event
@@ -12555,8 +12602,7 @@ async fn handle_har_start(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         state.har_entries.retain(|e| e.status.is_none());
     } else {
         state.har_entries.clear();
-        state.har_request_extra.clear();
-        state.har_response_extra.clear();
+        state.har_extras.clear();
     }
     state.har_content_mode = content_mode;
     state.har_body_total_bytes = 0;
@@ -16149,6 +16195,84 @@ mod tests {
         assert!(!history_has_step(0, 0, 1));
     }
 
+    fn hop_of(chain: &str, status: Option<i64>) -> HarEntry {
+        HarEntry {
+            request_id: chain.to_string(),
+            wall_time: 0.0,
+            method: "GET".to_string(),
+            url: String::new(),
+            request_headers: Vec::new(),
+            post_data: None,
+            har_needs_post_data: false,
+            hop: HarHop { chain: chain.to_string(), ..HarHop::default() },
+            request_body_size: 0,
+            resource_type: String::new(),
+            status,
+            status_text: String::new(),
+            http_version: String::new(),
+            response_headers: Vec::new(),
+            mime_type: String::new(),
+            redirect_url: String::new(),
+            response_body_size: 0,
+            cdp_timing: None,
+            loading_finished_timestamp: None,
+            response_body: None,
+            response_body_base64: false,
+            seen_at: 0.0,
+        }
+    }
+
+    fn says(text: &str) -> Vec<(String, String)> {
+        vec![("h".to_string(), text.to_string())]
+    }
+
+    /// Chrome's reports and its main events are two streams. Whichever comes first, each hop ends up with its own.
+    #[test]
+    fn a_hop_gets_its_own_reports_whichever_stream_comes_first() {
+        // The main events first, as Chrome 155 does for a navigation that redirects.
+        let (mut extras, mut hops) = (HarExtras::default(), vec![hop_of("c", Some(302)), hop_of("c", Some(200))]);
+        extras.report_sent(&mut hops, "c", says("sent-1"));
+        extras.report_answered(&mut hops, "c", says("got-1"));
+        extras.report_sent(&mut hops, "c", says("sent-2"));
+        extras.report_answered(&mut hops, "c", says("got-2"));
+        assert_eq!((hops[0].request_headers.clone(), hops[0].response_headers.clone()), (says("sent-1"), says("got-1")));
+        assert_eq!((hops[1].request_headers.clone(), hops[1].response_headers.clone()), (says("sent-2"), says("got-2")));
+
+        // The reports first, as it does for a fetch.
+        let (mut extras, mut hops) = (HarExtras::default(), Vec::new());
+        extras.report_sent(&mut hops, "c", says("sent-1"));
+        extras.report_answered(&mut hops, "c", says("got-1"));
+        extras.report_sent(&mut hops, "c", says("sent-2"));
+        extras.report_answered(&mut hops, "c", says("got-2"));
+        for (sent, got) in [("sent-1", "got-1"), ("sent-2", "got-2")] {
+            let mut hop = hop_of("c", None);
+            extras.hop_seen(&mut hop);
+            hop.status = Some(200);
+            extras.hop_answered(&mut hop, &json!({}));
+            assert_eq!((hop.request_headers, hop.response_headers), (says(sent), says(got)));
+        }
+    }
+
+    /// A hop out of the cache has no reports, so the next hop's aren't read as its own.
+    #[test]
+    fn a_hop_from_the_cache_leaves_the_reports_to_the_next() {
+        let (mut extras, mut hops) = (HarExtras::default(), vec![hop_of("c", Some(301)), hop_of("c", Some(200))]);
+        extras.hop_answered(&mut hops[0], &json!({ "fromDiskCache": true }));
+        extras.report_answered(&mut hops, "c", says("got-2"));
+        assert!(hops[0].response_headers.is_empty());
+        assert_eq!(hops[1].response_headers, says("got-2"));
+    }
+
+    /// A slow call is written for having no body only some time after its answer came, not after it was sent.
+    #[test]
+    fn a_requests_wait_counts_from_its_answer() {
+        let mut hop = hop_of("c", Some(200));
+        hop.seen_at = 100.0;
+        assert_eq!(hop.answered_at(), 100.0, "a request that failed has only its send time");
+        hop.hop.answered_at = Some(109.0);
+        assert_eq!(hop.answered_at(), 109.0);
+    }
+
     #[test]
     fn test_autosave_due_requires_interval() {
         let state = DaemonState::new();
@@ -19467,6 +19591,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             ],
             post_data: Some(r#"{"x":1}"#.to_string()),
             har_needs_post_data: false,
+            hop: HarHop::default(),
             request_body_size: 7,
             resource_type: "XHR".to_string(),
             status: Some(201),
@@ -19529,6 +19654,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             request_headers: vec![],
             post_data: None,
             har_needs_post_data: false,
+            hop: HarHop::default(),
             request_body_size: 0,
             resource_type: "XHR".to_string(),
             status: Some(200),
@@ -19624,6 +19750,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             request_headers: vec![],
             post_data: None,
             har_needs_post_data: false,
+            hop: HarHop::default(),
             request_body_size: 0,
             resource_type: "Document".to_string(),
             status: Some(200),
@@ -19714,6 +19841,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             request_headers: vec![("Accept".to_string(), "text/html".to_string())],
             post_data: None,
             har_needs_post_data: false,
+            hop: HarHop::default(),
             request_body_size: 0,
             resource_type: "Document".to_string(),
             status: Some(200),
@@ -19765,6 +19893,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             request_headers: vec![],
             post_data: None,
             har_needs_post_data: false,
+            hop: HarHop::default(),
             request_body_size: 0,
             resource_type: "Document".to_string(),
             status: Some(200),
