@@ -1,0 +1,62 @@
+# Generality: the rule behind every fix the Eden report asked for
+
+The report is not a list of ten bugs. It is one bug in ten costumes: **the node treated a site's shape as code**.
+A page was read as one JSON document, a query value as a constant, an answer as whatever arrived, a door as something
+to spoof. Each fix is the same move — *read the walk, do not know the site* — and each one ships with a gate so the
+class cannot come back as a site-shaped special case.
+
+This page is the ledger. `crates/learn/tests/engine_is_general.rs` enforces it: the static checks run there, and the
+test fails if a gate named below is removed.
+
+## The rules
+
+1. **The engine knows no site.** A route is learned data: a page, its scripts, a jar, a graph of steps. No host literal,
+   no `match host { "x.com" => … }`, no "if this is Lazada". Site knowledge lives in the walk (the route, the page, the
+   scripts, the jar) and nowhere else.
+2. **Every value the caller can change is an input**, however short (`adults=2`), and **every placeholder a route sends
+   is filled by one** (`q={q}` with `inputs: []` is not a route).
+3. **A call is a candidate however it is sent**: JSON, events of JSON (`text/event-stream`), a page's embedded state, a
+   script-safe prefix, text the site serves as data.
+4. **A page carries more than one document.** A value is looked for in all of them, in page order, not the first or the
+   biggest.
+5. **An absent value is only fatal where the request needs it.** Where the request's own template holds `null`, the call
+   goes out with the null; where the template holds a real value, the step fails rather than making a request the site
+   never answered.
+6. **The request the page makes is the request that goes out** (signed routes): its address, body and signature travel
+   together, and a header the page set replaces the route's own value of the same name.
+7. **A call the page does not make is skipped only when nothing later reads its answer.** One a later step reads from is
+   not optional: it goes to the browser, or the call fails.
+8. **Meet a door with a browser, not a disguise.** A refusal is answered by asking again in a window (and letting a
+   challenge clear), never by a spoofed flag, a fake user agent or a hand-made signature.
+9. **Any fix ships with a test over a synthesized trace** (fixtures are `*.example`), named in the ledger. A test that
+   would pass without the fix is not a gate.
+
+## The classes, and what holds them
+
+| Class (Eden) | What it looked like | Rule | Gate | Evidence |
+|---|---|---|---|---|
+| A value only the page holds | A derived value missing on a 2.3 MB page that carried it | 4 | `provenance.rs::a_value_in_any_of_the_pages_json_documents_is_read` | Carousell: call failed → answers |
+| The same value, left `null` | `"searchProductFilterMetadata": null`, `isSupported:false` | 5 | `replay.rs::a_value_the_template_holds_as_null_is_not_needed` | Carousell `macbook air`, `nintendo switch` |
+| A value the request needs | A page that no longer says what the call sends | 5 | `replay.rs::a_value_the_template_needs_is_not_papered_over` | fails rather than sends a guess |
+| A data call never offered | SSE not a candidate (Trip.com) | 3 | `learn.rs::a_search_streaming_its_results_is_a_candidate` | Trip.com route is the SSE |
+| A call the page does not make | A widget call that only exists on some page loads | 7 | `replay.rs::an_unsignable_leaf_the_route_does_not_need_is_skipped` | Trip.com step 17/18 skipped |
+| A route that cannot be reused | Google Maps `inputs: []`; `adults=2` as a constant | 2 | `learn.rs::every_placeholder_a_route_sends_is_an_input`, `learn.rs::a_one_character_value_the_page_was_asked_is_an_input` | Google Maps answers `phone repair` in 557 ms |
+| A site's own script signing | `x-ctx-wclient-req`, `w-payload-source`, `x-ctx-fvpc` | 6 | `sandbox.rs::a_bundles_own_signed_call_is_read_back`, `replay.rs::a_script_signed_step_is_signed_once_the_request_stands` | Trip.com 79/74/49 itineraries |
+| A door that refuses the browser | OpenTable 403 (Akamai), eBay 403 | 8 | `engine_is_general.rs::the_engine_does_not_branch_on_a_host` + the bank's `ALLOW_HEADED=1` check | measured: plain headless refused, headed passes |
+| A question with nothing to choose | Empty `criteria`/`exchanges` sent to the model | 1 | `judge.rs::an_empty_question_is_never_sent` | no empty request leaves |
+| A browser left open by a failed learn | 88 processes at 800 MB | — | close-on-error (`#482`) | browsers close on a failed replay |
+
+Note on the judge: empty judgments already return `None` (`judge.rs` `ask`), which is what the report asked for; the
+ledger names the behaviour rather than a second test asserting the same thing.
+
+## Adding a site-shaped thing
+
+If a fix needs a host, a path, a header name or a value that only one site uses, it is in the wrong layer:
+
+- the **walk** carries it (`MintedSession`, the capture, `signing::discover`);
+- the **route** carries it (the page template, the scripts, the fields);
+- the **jar** carries it;
+- a **fixture** under `#[cfg(test)]` carries it, named `*.example`.
+
+The engine reads those. If the shape must be recognised, recognise the *class* (a page with several documents, a value
+the template nulls, a stream of events) and let the data say which one it is.
