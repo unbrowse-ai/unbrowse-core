@@ -76,6 +76,14 @@ leaves the walk record before any later line is written; `tab_list` and `cdp_url
 last command (`WhileBusy::publish`). A request carrying `"noLaunch": true` (the node's own, over the socket) is
 refused instead of launching a browser, which would have none of the site's launch settings.
 
+## A profile a running Chrome holds keeps that Chrome (`core/src/cdp/chrome.rs` `profile_held`)
+
+Measured with Chrome 156 on macOS: a second Chrome on a live user-data-dir exits 21 within a second, except when both
+have windows, where it hands its arguments to the first (a new window) and exits 0. Neither gives a debugger. Upstream's
+launch deleted `DevToolsActivePort` first, which is the only way back to the live browser. So a launch checks the
+profile's singleton socket and, if something listens there, starts nothing, touches nothing and says the profile is
+open. The runtime pid file is written before the port file.
+
 ## A session belongs to the process that holds it (`cli/src/connection.rs` `claim_session`, `native/daemon.rs` `run_daemon`)
 
 Upstream took a session's files by their presence: any daemon could replace them and any CLI could delete them. Here a
