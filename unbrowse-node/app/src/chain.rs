@@ -106,6 +106,8 @@ sol! {
         function commitVote(bytes32 pair, bytes32 c, bytes32[] calldata routes) external;
         function revealVote(bytes32 pair, bool accidental, bytes32 salt) external;
         function close(bytes32 pair) external;
+        function commits(bytes32 c) external view returns (uint64 blockNumber, uint64 epoch);
+        function voteCommits(bytes32 pair, address juror) external view returns (bytes32);
         function pairOf(bytes32 da, bytes32 db) external pure returns (bytes32);
         function commitment(bytes32 key, address submitter, bytes32 evidence) external pure returns (bytes32);
         function evidenceOf(bytes calldata sigA, bytes calldata sigB) external pure returns (bytes32);
@@ -126,6 +128,7 @@ sol! {
             uint32 version, address by, bool committed
         );
         event SkillCallsSite(bytes32 indexed digest, bytes32 indexed entry, address indexed author, address by, uint256 at);
+        event Revealed(bytes32 indexed pair, address indexed fraudster, bytes32 indexed route, address by, bool committed);
     }
 }
 sol!(
@@ -847,6 +850,7 @@ mod gas;
 mod wallet;
 mod stake;
 mod court;
+mod cases;
 mod claims;
 mod listing;
 mod grants;
@@ -861,6 +865,9 @@ pub use gas::*;
 pub use wallet::*;
 pub use stake::*;
 pub use court::*;
+pub use cases::cases_pass;
+#[cfg(test)]
+pub use cases::CaseBook;
 pub use claims::*;
 pub use listing::*;
 pub use grants::*;
