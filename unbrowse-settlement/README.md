@@ -1,9 +1,10 @@
 # Unbrowse Settlement
 
 The contracts a node deploys and calls. Payers deposit USDC, their agent keys sign running vouchers off chain, and
-whoever a receipt line pays claims it on chain. Each fee splits five ways, and the contributor's share splits again
-between the entry that served and the stake on its route. A contributor's and a server's share fills their UNB entry
-bond through a pool, then vests. This file covers each contract: what it holds, every external
+whoever a receipt line pays claims it on chain. Each fee splits five ways, and the contributor's share all goes to the
+stake on its route ([docs/STAKE-ROUTES.md](../docs/STAKE-ROUTES.md) rule 1, phase 1, not yet decided). A server's
+share, and a staker's pool earnings, fill the earner's UNB bond through a pool when it lists, then vest. Stake bought
+as a position (`RoutePositions`) can be sold. This file covers each contract: what it holds, every external
 function and who may call it, its events, its invariants and its decimals. It ends with how to build, test and measure
 gas, and how the node carries the compiled contracts.
 
@@ -38,11 +39,12 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | `Domains` | [`src/lean/Domains.sol`](src/lean/Domains.sol) | who a domain's escrow and site powers belong to: DNSSEC proofs (R4.14), HTTP witnesses (R4.15), the one escrow release, and site policy (R4.17) | always, just before Settlement, naming it |
 | `RouteStakes` | [`src/lean/RouteStakes.sol`](src/lean/RouteStakes.sol) | stake on routes, checks, each route's pool, convictions, frozen backers and marks (R6.24 to R6.34): the books, over `RoutePool` | always, just before Settlement, naming it |
 | `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25): each payer's lines and failed lines over 30 voucher epochs, from its vouchers' counts; a failed line within ρ·max(n, N) is refused (`LineFailed`) and so free, one past it pays as a passed line | by RouteStakes's own constructor, for the Settlement it names (`LeanSettlement.failures`) |
+| `RoutePositions` | [`src/lean/RoutePositions.sol`](src/lean/RoutePositions.sol) | sellable stake (docs/STAKE-ROUTES.md rule 10): an ERC-721 per position of new UNB on one route, each with its own minimal-proxy `PositionWallet`, the staker of record in `RouteStakes`; mint, increase, decrease, withdraw, collect, burn; fees not collected go with the token | by `DeployLean.s.sol`, after Settlement, naming it (not yet by the node) |
 | `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | bounties (spec §80, §84): UNB stakes on an intent, released only by the poster's named call, a paid call to a reported entry whose line names the stake and the report, as Settlement claims it; split to the builder's bond and the poster's route stake (§2b) | always, just before Settlement, naming it (R8.11, decided 4 November 2026) |
 | `FraudCourt` | [`src/lean/FraudCourt.sol`](src/lean/FraudCourt.sol) | committed fraud proofs, `markBroken`, the jurors' accident vote, and checks from a fresh payer wallet (§73.5) | by RouteStakes's own constructor |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed. A listing that names no site is a skill's. | by Settlement's own constructor |
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the DNSSEC proofs, and reads the wallet a proven record names and a domain's canonical form (`walletOf`, `canonicalDomain`) | by `Domains`'s own constructor |
-| `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the bond price, withholding, vesting and the route pool's split and running sum | inlined into `LeanSettlement` and `RouteStakes` |
+| `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: withholding, vesting and the route pool's running sum | inlined into `LeanSettlement` and `RouteStakes` |
 | `RoutePool` | [`src/lean/RoutePool.sol`](src/lean/RoutePool.sol) | a library: the route pools' books, checks, the warm-up, cooling, and the backing freeze | inlined into `RouteStakes` |
 | `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the six calls Settlement makes of a UNB/USDC pool | (an interface) |
 | `UnbPool` | [`src/lean/Pool.sol`](src/lean/Pool.sol) | a stand-in constant-product pool with a 4% fee | unless the network file names a pool |
@@ -125,7 +127,6 @@ required variables (`JUROR_STAKE`, `DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE`, in sm
 | `VEST_EPOCHS` | 14 | a claim vests 14 epochs after the epoch it was made in |
 | `MAX_SERVERS` | 16 | the most entries of a line's `holders` the split considers; the rest of the serving share burns |
 | split | 55 / 30 / 5 / 5, remainder | contributor / site escrow / platform / servers / burn |
-| `Bond.ENTRY_SHARE_BPS` | 7,000 (70%) | the serving entry's part of the contributor share; the rest goes to the route's pool (`route_pool.entry_share`, R6.25) |
 | `REPORTER_BPS` | 2,500 (25%) | the reporter's share of a convicted wallet's own forfeited bond, paid to the court (`fraud.reporter_share`, R6.32) |
 | `MAX_IMPACT_BPS` | 100 (1%) | the most a swap's own size may move the pool |
 | `POOL_GAS` | 1,000,000 | the most gas one swap may use |
@@ -286,7 +287,7 @@ Each claimed fee splits in `_claim`:
 
 | Share | To | How |
 |---|---|---|
-| 55% | the contributor, the entry's first lister, and the stake on its route | 70% of it (`Bond.entryPart`) to the contributor through `_earn`: withholding, then vesting; the rest (`Bond.poolPart`) to the route's pool in `RouteStakes` (§3a), or to the contributor too when no stake counts on the route |
+| 55% | the stake on the entry's route | all of it to the route's pool in `RouteStakes` (§3a); a pool where no stake counts holds it (`idleOf`) for the first stake to count (docs/STAKE-ROUTES.md rule 1). The entry's lister is paid nothing for the line |
 | 30% | `escrow[domainHash]` | paid straight to the wallet `Domains.payee` names, once its 14-epoch wait is over and no re-check is open; else it accrues, and `Domains.releaseEscrow` pays it out |
 | 5% | `platform` | transferred at once |
 | 5% | the servers the line names | split equally among the distinct ones (`_payHolders`), then like the contributor's share |
@@ -621,7 +622,6 @@ papers' `formal/UnbEconomy.lean` §4 and `formal/UnbPool.lean` (not in this repo
 | `withheld(a, p, r)`, `paidNow(a, p, r)` | half the claim, capped at the shortfall; and the rest |
 | `isVested(claimEpoch, v, now)` | `claimEpoch + v <= now` |
 | `capacity(k0, gamma, clean)`, `forfeit(bond, unvested)` | proved and tested, not called by `LeanSettlement` yet |
-| `entryPart(c)`, `poolPart(c)` | `⌊0.7·c⌋` and the rest, which together are `c` (`UnbPool.entryPart`, `poolPart`, `pool_split_conserves`) |
 | `accStep(p, total)`, `accPay(s, delta)` | the running sum's step `⌊p·10³⁶/total⌋` (zero with no stake), and a stake's earnings `⌊s·delta/10³⁶⌋` (`UnbPool.accPay`, `acc_payouts_within_pool`) |
 
 ---
@@ -670,9 +670,12 @@ or a million epochs costs the same, because the gap's length touches nothing
 (`test_aRouteIdleForAThousandEpochsClaimsInBoundedGas`). The backing reach reads each entry's first-check epoch, so a
 proof reaches stake whose wallet checked through the fraudulent entry at or before the fraud.
 
-**The pool and the warm-up (R6.25, R6.26).** As in §71: 30% of each line's contributor share goes to the route's pool
-while stake counts there, paid pro rata through one running sum per route, rounding down, the dust staying in `held`.
-Stake added or warmed in epoch `t` counts from the close of `t`. `LeanSettlement.collectPool(route)` pays the earnings
+**The pool and the warm-up (R6.26, docs/STAKE-ROUTES.md rule 1).** The whole of each line's contributor share goes to
+the route's pool, paid pro rata to counted weight through one running sum per route, rounding down, the dust staying in
+`held`. While no weight counts on the route the pool holds what it is paid (`idle`, part of `held`), and the fold that
+first brings warmed weight into the count adds it to the running sum, so the first stake to count takes it all.
+Stake added or warmed in epoch `t` counts from the close of `t`. Every stake a wallet stakes, bought with `stakeOn` or
+earned, weighs `a · earlyMult(paid) / B`, fixed when staked (R6.38, rule 4); a bounty poster's stake weighs its UNB. `LeanSettlement.collectPool(route)` pays the earnings
 as a claim.
 
 **No delegation (spec §89).** UNB enters a bond only as the wallet's own stake: the withheld half of claims, a bounty

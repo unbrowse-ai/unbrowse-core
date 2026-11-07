@@ -5,11 +5,21 @@ import {Test} from "forge-std/Test.sol";
 import {DeployLean} from "../../script/DeployLean.s.sol";
 import {SP1MockVerifier} from "../../src/lean/ISP1Verifier.sol";
 import {SP1Verifier} from "../../src/lean/sp1/v6.1.0/SP1VerifierGroth16.sol";
+import {UNB} from "../../src/lean/UNB.sol";
+import {USDC} from "../../src/lean/USDC.sol";
+import {UnbPool} from "../../src/lean/Pool.sol";
+import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
+import {RoutePositions} from "../../src/lean/RoutePositions.sol";
 
 /// The deploy script's own choice of leak verifier, outside a broadcast.
 contract DeployLeanHarness is DeployLean {
     function leakVerifierOf() external returns (address, bytes32) {
         return leakVerifier();
+    }
+
+    /// The whole deployment, made by this harness rather than a broadcaster.
+    function deployHere() external returns (USDC, UNB, UnbPool, LeanSettlement, RoutePositions) {
+        return deploy(address(this));
     }
 }
 
@@ -59,5 +69,21 @@ contract DeployLeanTest is Test {
 
         vm.setEnv("LEAK_VERIFIER", vm.toString(address(0)));
         vm.setEnv("LEAK_PROGRAM", vm.toString(bytes32(0)));
+
+        // The whole devnet deployment: Settlement finds itself named by its books, and the route positions, deployed
+        // after it, name it and the books and UNB it holds (docs/STAKE-ROUTES.md rule 10).
+        vm.chainId(31337);
+        vm.setEnv("JUROR_STAKE", "1000000000000000000000");
+        vm.setEnv("DOMAIN_DEPOSIT", "100000000000000000000");
+        vm.setEnv("DOMAIN_WITNESS_FEE", "1000000000000000000");
+        vm.setEnv("DOMAIN_MINORITY_LOSS_BPS", "2500");
+        (,, UnbPool pool, LeanSettlement settlement, RoutePositions positions) = script.deployHere();
+        assertEq(address(settlement.pool()), address(pool));
+        assertEq(address(settlement.stakes().settlement()), address(settlement), "the books name Settlement");
+        assertTrue(settlement.bounties() != address(0), "the bounties ship with it");
+        assertEq(address(positions.settlement()), address(settlement), "the positions name Settlement");
+        assertEq(address(positions.stakes()), address(settlement.stakes()));
+        assertEq(address(positions.unb()), address(settlement.unb()));
+        assertTrue(positions.implementation().code.length != 0, "with the wallet every position's proxy runs");
     }
 }

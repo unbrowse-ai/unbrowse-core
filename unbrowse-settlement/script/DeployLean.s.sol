@@ -9,6 +9,7 @@ import {LeanSettlement} from "../src/lean/LeanSettlement.sol";
 import {Domains} from "../src/lean/Domains.sol";
 import {RouteStakes} from "../src/lean/RouteStakes.sol";
 import {Bounties} from "../src/lean/Bounties.sol";
+import {RoutePositions} from "../src/lean/RoutePositions.sol";
 import {ISP1Verifier, SP1MockVerifier} from "../src/lean/ISP1Verifier.sol";
 import {IIdentityRegistry} from "../src/lean/Listings.sol";
 
@@ -19,6 +20,9 @@ import {IIdentityRegistry} from "../src/lean/Listings.sol";
 ///   The bounties (spec §80, §84) are deployed just before Settlement, which names them, on the adopted parameters
 ///   (builder share 50%, respond window 30 epochs; constants in `Bounties`): they ship in every deployment (owner,
 ///   4 November 2026, R8.11).
+///
+///   The route positions (docs/STAKE-ROUTES.md rule 10) are deployed after Settlement, naming it: Settlement knows
+///   nothing of them, since a position's wallet is a staker like any other.
 ///
 ///   IDENTITY_REGISTRY names the chain's ERC-8004 IdentityRegistry, whose owners sign listings (R2.15); unset, a listing
 ///   names its contributor by wallet, as on a devnet with no registry.
@@ -42,21 +46,41 @@ contract DeployLean is Script {
 
     function run()
         external
-        returns (USDC usdc, UNB unb, UnbPool pool, LeanSettlement settlement)
+        returns (USDC usdc, UNB unb, UnbPool pool, LeanSettlement settlement, RoutePositions positions)
     {
         vm.startBroadcast();
+        (usdc, unb, pool, settlement, positions) = deploy(msg.sender);
+        vm.stopBroadcast();
+        console.log("USDC:", address(usdc));
+        console.log("UNB:", address(unb));
+        console.log("Pool:", address(pool));
+        console.log("FixedDNSSEC:", settlement.dnssec());
+        console.log("LeanSettlement:", address(settlement));
+        console.log("Listings:", address(settlement.listings()));
+        console.log("RouteStakes:", address(settlement.stakes()));
+        console.log("Domains:", address(settlement.domains()));
+        console.log("Bounties:", settlement.bounties());
+        console.log("RoutePositions:", address(positions));
+    }
+
+    /// Deploys every contract as `deployer`, the account whose next contracts they are: the broadcaster in `run`, or a
+    /// test's own contract, which calls this without a broadcast.
+    function deploy(address deployer)
+        internal
+        returns (USDC usdc, UNB unb, UnbPool pool, LeanSettlement settlement, RoutePositions positions)
+    {
         usdc = new USDC(USDC_DECIMALS);
         unb = new UNB();
         pool = new UnbPool(usdc, unb);
-        usdc.faucet(msg.sender, SEED);
-        unb.faucet(msg.sender, SEED);
+        usdc.faucet(deployer, SEED);
+        unb.faucet(deployer, SEED);
         usdc.approve(address(pool), SEED);
         unb.approve(address(pool), SEED);
-        pool.addLiquidity(SEED, SEED, 0, msg.sender);
+        pool.addLiquidity(SEED, SEED, 0, deployer);
         (address verifier, bytes32 program) = leakVerifier();
         // The books, the domain proofs and the bounties name the contract the deployer makes after them, which Settlement
         // must be (its constructor checks each).
-        LeanSettlement next = LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + 3));
+        LeanSettlement next = LeanSettlement(vm.computeCreateAddress(deployer, vm.getNonce(deployer) + 3));
         // The open values (R10.11) have no default: the deployer names each, and the constructors refuse zero.
         // `fraud.juror_stake` (R6.34): JUROR_STAKE, in UNB's smallest unit.
         RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program, vm.envUint("JUROR_STAKE"));
@@ -73,19 +97,10 @@ contract DeployLean is Script {
         );
         address bounties = address(new Bounties(next, unb));
         settlement = new LeanSettlement(
-            usdc, unb, EPOCH_LENGTH, UNBOND_EPOCHS, msg.sender, pool,
+            usdc, unb, EPOCH_LENGTH, UNBOND_EPOCHS, deployer, pool,
             IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes, domains, bounties
         );
-        vm.stopBroadcast();
-        console.log("USDC:", address(usdc));
-        console.log("UNB:", address(unb));
-        console.log("Pool:", address(pool));
-        console.log("FixedDNSSEC:", settlement.dnssec());
-        console.log("LeanSettlement:", address(settlement));
-        console.log("Listings:", address(settlement.listings()));
-        console.log("RouteStakes:", address(settlement.stakes()));
-        console.log("Domains:", address(settlement.domains()));
-        console.log("Bounties:", bounties);
+        positions = new RoutePositions(settlement);
     }
 
     /// The leak proof's verifier (`fraud.proof_system`) and the pinned leak program's key: SP1's Groth16 verifier and
