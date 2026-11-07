@@ -209,8 +209,9 @@ function Agents({ money: d }: { money: MoneyData | null }) {
   const [limit, setLimit] = useState<Agent | null>(null);
   const [removing, setRemoving] = useState<Agent | null>(null);
   const live = (agents.data ?? []).filter((a) => !a.revoked);
+  const now = Date.now() / 1000;
   return (
-    <Table title="Agents" count={count(live.length)} actions={<Button size="xs" variant="secondary" onClick={() => setNewKey(true)}>Add agent</Button>}>
+    <Table title="Agents" count={count(live.filter((a) => a.expires > now).length)} actions={<Button size="xs" variant="secondary" onClick={() => setNewKey(true)}>Add agent</Button>}>
       <TableHeader>
         <TableRow>
           <TableHead className="w-[40%]">Agent</TableHead>
@@ -229,6 +230,7 @@ function Agents({ money: d }: { money: MoneyData | null }) {
               <TableRow key={a.index}>
                 <TableCell>
                   <div className="type-label text-text-1">{a.name}</div>
+                  {a.expires <= now && <Status status="warn">Expired: this key is refused</Status>}
                   {s?.pays_from === "account" && <div className="type-body-sm text-text-3">Pays from your account</div>}
                 </TableCell>
                 <TableCell className="text-end data">{s ? dollars(s.spent_today) : <span className="text-text-3">None</span>}</TableCell>
@@ -252,12 +254,14 @@ function Agents({ money: d }: { money: MoneyData | null }) {
         footer={
           <>
             <Button variant="secondary" onClick={() => setRemoving(null)}>Keep it</Button>
-            <Button variant="destructive" pending={act.busy === "revoke"} onClick={async () => { await act.run("revoke", "agent_revoke", { index: removing!.index }); setRemoving(null); agents.reload(); }}>
+            <Button variant="destructive" pending={act.busy === "revoke"} onClick={async () => { if ((await act.run("revoke", "agent_revoke", { index: removing!.index })) === undefined) return; setRemoving(null); agents.reload(); }}>
               Remove {removing?.name}
             </Button>
           </>
         }
-      />
+      >
+        {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      </Dialog>
     </Table>
   );
 }
