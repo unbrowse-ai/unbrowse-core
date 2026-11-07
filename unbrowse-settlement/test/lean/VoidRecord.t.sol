@@ -128,7 +128,8 @@ contract VoidRecordTest is BountiesBase {
         _decide(k, true);
         st.unfreeze(ROUTE_A, k, stranger);
         (,,, uint256 pool_) = st.routePool(ROUTE_A);
-        assertEq(pool_, 0, "nothing goes back to the route's pool");
+        // Two folds into the running sum (the check's line, held, then the paid line) leave at most a unit of dust.
+        assertLe(pool_, 1, "nothing goes back to the route's pool but rounding dust");
         // It reaches the burn buffer with the next collection, as a burned backer's earnings do.
         uint256 before = s.burnBuffer();
         vm.prank(poster);
@@ -138,9 +139,10 @@ contract VoidRecordTest is BountiesBase {
 
     // ─────────────────────────────────────────── a void record takes nothing from a pool (R6.25 to R6.27)
 
-    /// The builder's earned stake counts on route A, a line pays its pool, then the builder is convicted about route A:
-    /// its record stops counting at once, what it earned there burns, and the route's next line, another contributor's,
-    /// pays that contributor its whole share. On main 30% of the share went on into a pool nobody could collect from.
+    /// The builder's stake counts on route A, a line pays its pool, then the builder is convicted about route A: its
+    /// record stops counting at once, what it earned there burns, and the route's next line, another contributor's, is
+    /// held whole for the stake to come (docs/STAKE-ROUTES.md rule 1), never paid over the void weight, which nobody
+    /// could collect.
     function test_aProofsRouteStopsPayingTheConvictedWalletsWeight() public {
         _unb(builder, 100 * K);
         vm.prank(builder);
@@ -161,16 +163,12 @@ contract VoidRecordTest is BountiesBase {
         (counted,,,) = st.routePool(ROUTE_A);
         assertEq(counted, 0, "no weight of the void record is left");
 
-        (,,, uint256 heldBefore) = st.routePool(ROUTE_A);
+        uint256 idleBefore = st.idleOf(ROUTE_A);
         uint256 vestingBefore = s.vestingOf(builder2);
-        (uint256 bondBefore,,,,) = s.bondOf(builder2);
         _pay(stranger, STRANGER_AGENT, other);
-        (,,, uint256 heldAfter) = st.routePool(ROUTE_A);
-        assertEq(heldAfter, heldBefore, "the pool takes nothing of the fee");
         uint256 share = _price() * 55 / 100;
-        assertEq(s.vestingOf(builder2) - vestingBefore, share - share / 2, "the entry is paid the whole contributor share");
-        (uint256 bondAfter,,,,) = s.bondOf(builder2);
-        assertGt(bondAfter, bondBefore, "half of the whole share is withheld, as for any claim");
+        assertEq(st.idleOf(ROUTE_A) - idleBefore, share, "the whole contributor share is held for the stake to come");
+        assertEq(s.vestingOf(builder2), vestingBefore, "and none of it is the entry's");
     }
 
     /// A proof names one route, and a wallet's other routes can't be walked in a bounded call: there the void weight
@@ -195,10 +193,11 @@ contract VoidRecordTest is BountiesBase {
         st.clearVoid(ROUTE_B, builder);
         (counted,,,) = st.routePool(ROUTE_B);
         assertEq(counted, 0);
-        (,,, uint256 heldBefore) = st.routePool(ROUTE_B);
+        uint256 idleBefore = st.idleOf(ROUTE_B);
         _pay(stranger, STRANGER_AGENT, ENTRY_B);
-        (,,, uint256 heldAfter) = st.routePool(ROUTE_B);
-        assertEq(heldAfter, heldBefore, "and the pool takes nothing of the next fee");
+        assertEq(
+            st.idleOf(ROUTE_B) - idleBefore, _price() * 55 / 100, "and the next fee is held for the stake to come, whole"
+        );
     }
 
     /// What cooled on a void record was forfeited: `checkOf` reads nothing there, so a client never tries a `release`

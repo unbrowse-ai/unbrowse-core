@@ -17,7 +17,7 @@ contract PlatformBlacklistClaimTest is LeanSettlementTest {
         _blacklist(platform);
         Signed memory x = _signed();
         _claim(x, 0); // unpatched: reverts with "blacklisted"
-        assertEq(earned(contributor), usd(5.5 ether), "contributor still paid 55%");
+        assertEq(_pooled(ROUTE_A), usd(5.5 ether), "the route's pool still paid 55%");
         assertEq(s.escrow(keccak256(bytes(DOMAIN))), usd(3 ether), "site escrow still credited 30%");
         assertEq(usdc.balanceOf(platform), 0, "nothing reached the blacklisted platform");
     }

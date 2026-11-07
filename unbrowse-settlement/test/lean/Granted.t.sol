@@ -51,7 +51,8 @@ contract GrantedKeysTest is ListingsBase {
         (address c,,, bool live) = s.entry(_id("sha256:by-a-node"));
         assertEq(c, alice, "credited to the wallet, under its one identity");
         assertTrue(live);
-        assertEq(earned(alice), 5.5 ether);
+        assertEq(_pooledOf(_id("sha256:by-a-node")), 5.5 ether, "the line paid the route's pool");
+        assertEq(earned(alice), 0, "credit pays nothing (docs/STAKE-ROUTES.md rule 1)");
         assertEq(earned(node), 0, "the key earns nothing of its own");
     }
 

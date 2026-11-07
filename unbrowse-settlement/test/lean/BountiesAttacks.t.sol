@@ -20,9 +20,10 @@ contract BountiesAttacksTest is BountiesBase {
         b.decline(rid);
         _warp(3);
         _pay(poster, POSTER_AGENT, ENTRY_B);
-        uint256 vest = s.vestingOf(builder2);
+        (,,, uint256 pooled) = st.routePool(ROUTE_B);
         _namedCall(poster, POSTER_AGENT, ENTRY_B, id, rid);
-        assertGt(s.vestingOf(builder2), vest, "the line is still paid");
+        (,,, uint256 pooledAfter) = st.routePool(ROUTE_B);
+        assertGt(pooledAfter, pooled, "the line is still paid: its route's pool");
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
         assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Declined), "a decline is final");
         assertEq(b.openOn(intent), 100 * K, "nothing paid to the builder");

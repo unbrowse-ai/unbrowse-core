@@ -108,6 +108,10 @@ contract BookHarness {
         return _bk.stakeOf(r, w, e);
     }
 
+    function idleOf(bytes32 r, uint64 e) external view returns (uint256) {
+        return _bk.idleOf(r, e);
+    }
+
     function routeOf(bytes32 r, uint64 e) external view returns (uint256, uint256, uint256, uint256) {
         return _bk.routeOf(r, e);
     }
@@ -154,6 +158,8 @@ contract RoutePoolTest is Test {
     uint256[N] taken;
     uint256 pooledIn;
     uint256 claims;
+    /// What the pool holds because no stake counted when it was paid, for the first stake to count (rule 1).
+    uint256 mIdle;
 
     function setUp() public {
         b = new BookHarness();
@@ -169,7 +175,25 @@ contract RoutePoolTest is Test {
         return mAmt[i] - (mWarmEpoch[i] == e ? mWarm[i] : 0);
     }
 
+    function _mTotal(uint64 e) internal view returns (uint256 total) {
+        for (uint256 i; i < N; ++i) {
+            total += _counted(i, e);
+        }
+    }
+
+    /// Every write to the route first folds it: once stake counts, what the pool held goes to it, pro rata.
+    function _mFoldIdle(uint64 e) internal {
+        uint256 total = _mTotal(e);
+        if (mIdle == 0 || total == 0) return;
+        for (uint256 i; i < N; ++i) {
+            mOwedK[i] += _counted(i, e) * mIdle * K / total;
+        }
+        mIdle = 0;
+        claims++;
+    }
+
     function _mStake(uint256 i, uint256 x, uint64 e) internal {
+        _mFoldIdle(e);
         if (mWarmEpoch[i] != e) mWarm[i] = 0;
         mAmt[i] += x;
         if (mChecked[i]) {
@@ -180,6 +204,7 @@ contract RoutePoolTest is Test {
     }
 
     function _mUnstake(uint256 i, uint256 x, uint64 e) internal {
+        _mFoldIdle(e);
         if (mWarmEpoch[i] == e) {
             uint256 fw = x < mWarm[i] ? x : mWarm[i];
             mWarm[i] -= fw;
@@ -197,25 +222,27 @@ contract RoutePoolTest is Test {
         mTouches[i]++;
     }
 
-    function _mPool(uint256 p, uint64 e) internal returns (bool) {
-        uint256 total;
-        for (uint256 i; i < N; ++i) {
-            total += _counted(i, e);
+    /// The pool takes all of `p`: paid to the stake counted now, or held for the first stake to count (rule 1).
+    function _mPool(uint256 p, uint64 e) internal {
+        _mFoldIdle(e);
+        if (p == 0) return;
+        pooledIn += p;
+        uint256 total = _mTotal(e);
+        if (total == 0) {
+            mIdle += p;
+            return;
         }
-        if (total == 0 || p == 0) return false;
         for (uint256 i; i < N; ++i) {
             mOwedK[i] += _counted(i, e) * p * K / total;
         }
-        pooledIn += p;
         claims++;
-        return true;
     }
 
     /// A claim on R paid by `payer` through an entry of `contributor`'s: the pool, then a check for both.
     function _claim(uint256 p, uint256 contributor, uint256 payer, uint64 e) internal {
-        bool m = _mPool(p, e);
+        _mPool(p, e);
         uint256 took = b.line(R, p, w[contributor], w[payer], VIA, e);
-        assertEq(took, m ? p : 0, "pooled iff stake counts");
+        assertEq(took, p, "the pool takes the whole share, counted or held");
         // A line paid by its own contributor checks nothing (§73.5 item 2).
         if (payer != contributor) {
             _mCheck(contributor, e);
@@ -224,17 +251,20 @@ contract RoutePoolTest is Test {
     }
 
     function _assertMatches(uint64 e) internal view {
-        uint256 total;
+        uint256 total = _mTotal(e);
         uint256 paid;
+        // What the pool held is paid to the stake counted now, as a read sees it before any write folds the route.
+        bool pending = mIdle != 0 && total != 0;
+        assertEq(b.idleOf(R, e), pending ? 0 : mIdle, "held while no stake counts");
         for (uint256 i; i < N; ++i) {
-            total += _counted(i, e);
             (uint256 staked, bool counts, uint256 earned) = b.stakeOf(R, w[i], e);
             assertEq(staked, mAmt[i], "staked");
             assertEq(counts, _counted(i, e) != 0, "counts");
-            uint256 exact = mOwedK[i] / K;
+            uint256 exactK = mOwedK[i] + (pending ? _counted(i, e) * mIdle * K / total : 0);
+            uint256 exact = exactK / K;
             assertLe(earned + taken[i], exact, "never more than exact");
             // Rounding loses at most a unit per claim and per checkpoint.
-            assertGe(earned + taken[i] + claims + mTouches[i] + 1, exact, "within rounding");
+            assertGe(earned + taken[i] + claims + mTouches[i] + 2, exact, "within rounding");
             paid += earned + taken[i];
         }
         (uint256 counted,,, uint256 held) = b.routeOf(R, e);
@@ -268,6 +298,7 @@ contract RoutePoolTest is Test {
             } else if (op == 2 || op == 3 || op == 4) {
                 _claim(((seed >> 40) % 1e6 + 1) * 1e12, i, j, e);
             } else if (op == 5) {
+                _mFoldIdle(e);
                 uint256 got = b.take(R, w[i], e);
                 taken[i] += got;
                 mTouches[i]++;
@@ -293,16 +324,19 @@ contract RoutePoolTest is Test {
         (uint256 counted0,,,) = b.routeOf(R, 101);
         assertEq(counted0, 0, "never checked: recorded, earning nothing");
         assertEq(acc0, 0);
+        assertEq(b.idleOf(R, 100), 1 ether, "the pool holds the line for the stake to come");
 
         b.line(R, 0, BUILDER, w[0], VIA, 101); // w[0] pays for a passed line on the route: its check
-        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 101), 0, "warming: it counts from this epoch's close");
+        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 101), 1 ether);
+        assertEq(b.idleOf(R, 101), 2 ether, "warming: it counts from this epoch's close, so this line is held too");
         for (uint64 e = 102; e <= 104; ++e) {
             assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, e), 1 ether, "counted from 101's close");
         }
+        assertEq(b.idleOf(R, 104), 0, "the first stake to count took what was held");
         assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 1000), 1 ether, "and still counting 900 epochs later");
         (, bool counts, uint256 earned) = b.stakeOf(R, w[0], 2000);
         assertTrue(counts, "checked: it never lapses");
-        assertEq(earned, 4 ether, "the four claims while it counted, nothing else");
+        assertEq(earned, 6 ether, "the four claims while it counted, and the two the pool held for it");
         (uint64 last, uint64 first,,) = b.seen(R, w[0], VIA);
         assertEq(first, 101, "the epoch of its first check through the entry (R6.31)");
         assertEq(last, 101);
@@ -318,7 +352,8 @@ contract RoutePoolTest is Test {
     function test_aRecheckKeepsCountingAndStakeStakedBeforeTheCheckCountsFromItsClose() public {
         b.stake(R, w[0], 1 ether, BIG, 10);
         b.line(R, 0, w[0], PAYER, VIA, 10); // its own entry served another's line: a check
-        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 10), 0, "warm in the check's epoch");
+        b.line(R, 1 ether, BUILDER, PAYER, VIA, 10);
+        assertEq(b.idleOf(R, 10), 1 ether, "warm in the check's epoch: the pool holds it");
         b.line(R, 0, w[0], PAYER, VIA, 13); // a later check changes nothing: it is already counting
         assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 16), 1 ether, "still counting");
         b.stake(R, w[0], 1 ether, BIG, 20); // added while counting: counts from 20's close
@@ -402,7 +437,8 @@ contract RoutePoolTest is Test {
         b.stake(R, w[1], 1 ether, BIG, 5);
         b.line(R, 0, w[0], w[0], VIA, 5); // w[0] pays its own entry
         b.lineUnpriced(R, 0, w[2], w[1], VIA, 5); // w[1] pays under the listed price
-        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 6), 0, "neither counts");
+        b.line(R, 1 ether, BUILDER, PAYER, VIA, 6);
+        assertEq(b.idleOf(R, 6), 1 ether, "neither counts: the pool holds it");
         b.lineUnpriced(R, 0, w[0], w[1], VIA, 6); // w[0] serves w[1]'s line: w[0]'s check, not w[1]'s
         assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 7), 1 ether);
         (, bool c0,) = b.stakeOf(R, w[0], 7);

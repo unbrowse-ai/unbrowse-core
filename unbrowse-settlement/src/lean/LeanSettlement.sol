@@ -44,8 +44,10 @@ interface INamesSettlement {
 ///      stake (R6.8): the builder's part of a released bounty, staked on the bounty's route (R8.10); half of every claim
 ///      of a wallet that lists, swapped through the pool and staked on the routes the claim's lines came from, pro rata
 ///      to what each route's lines paid (R6.9); and top-ups the wallet stakes on routes it names
-///      (`RouteStakes.stakeOn`, R6.23). There is no delegation (spec §89). Each route's pool, the 30% of every claimed
-///      line's contributor share that isn't the serving entry's, is paid to the stake counted there, pro rata (R6.25 to R6.27, `RoutePool`). Stake
+///      (`RouteStakes.stakeOn`, R6.23). There is no delegation (spec §89). Each route's pool, the whole contributor share
+///      of every claimed line on it, is paid to the stake counted there, pro rata, and held for the stake to come while
+///      none counts (docs/STAKE-ROUTES.md rule 1, replacing R6.25's entry share; R6.26, R6.27, `RoutePool`). No lister
+///      is paid for its entry's lines: it earns on its routes as their stakers do. Stake
 ///      taken off a route cools for `unbondEpochs` and then leaves the bond: the wallet's own UNB is then free here, to
 ///      withdraw (`unbond`) or stake again (R6.24). A wallet may leave at any time (R6.14): its entries leave the live set
 ///      once its stake is off its routes. The epoch is only a clock.
@@ -1126,8 +1128,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @notice Collects what the caller's stake earned from `route`'s pool, as a claim of its own (R6.26): half of it
     ///         withheld and staked back on `route` when the caller lists (R6.8, R6.9), like any claim, and the rest
-    ///         vesting over VEST_EPOCHS, where a fraud proof could still take it. Pool earnings are not detail fees: no
-    ///         payer record or capacity counts them.
+    ///         vesting over VEST_EPOCHS, where a fraud proof could still take it. A wallet that never lists, as a
+    ///         position's wallet never does (`RoutePositions`), is never withheld: its earnings vest whole, in USDC
+    ///         (docs/STAKE-ROUTES.md rule 10). Pool earnings are not detail fees: no payer record or capacity counts them.
     ///         While the caller is marked (R6.33) its pool earnings are burned instead: they join the burn buffer.
     function collectPool(bytes32 route) external nonReentrant returns (uint256 amount) {
         uint256 burn;
@@ -1337,9 +1340,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
         uint256 platformCut = amount * PLATFORM_PCT / 100;
         if (platformCut != 0 && !usdc.trySafeTransfer(platform, platformCut)) platformOwed += platformCut;
-        uint256 toContributor;
+        uint256 toContributor; // a skill's author's share; a route's contributor share is all its pool's
         uint256 paid; // the site's share and the servers'
-        uint256 pool; // the contributor share's pool part
+        uint256 pool; // the contributor share, all to the route's pool
         address checker = contributor; // whom the line checks the route for: nobody, unless another identity paid
         uint256 used; // the line's price when it counts (R4.33), for the route's paid use (R6.38)
         // A line that pays nothing, or less than the contributor's fee, is no use of the entry: it checks nothing, renews
@@ -1359,29 +1362,29 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             address to = domains.payee(e.domainHash);
             if (site == 0 || to == address(0) || !usdc.trySafeTransfer(to, site)) escrow[e.domainHash] += site;
             paid = site + _payHolders(v, line.holders, amount * HOLDERS_PCT / 100, route, o);
-            // The contributor share splits between the serving entry and its route's pool (R6.25): the pool takes its
-            // 30% only while stake counts on the route, and otherwise the entry is paid it too. A passed line may be a
-            // check on the route for the entry's contributor and for the payer (R6.27, R6.29), whoever submits it; the
-            // route stakes judge. A failed line past the cap pays the same way but is never a check (R6.27): it goes to
-            // the books as the contributor's own.
-            toContributor = amount * CONTRIB_PCT / 100;
-            pool = Bond.poolPart(toContributor);
+            // The whole contributor share goes to the route's pool, which holds it while no stake counts there
+            // (docs/STAKE-ROUTES.md rule 1): no part of it is the serving entry's. A passed line may be a check on the
+            // route for the entry's contributor and for the payer (R6.27, R6.29), whoever submits it; the route stakes
+            // judge. A failed line past the cap pays the same way but is never a check (R6.27): it goes to the books as
+            // the contributor's own.
+            pool = amount * CONTRIB_PCT / 100;
             if (counts) {
                 checker = v.payer;
                 used = amount; // a counting line (R4.33): the route's paid use grows by it (R6.38)
             }
         }
-        // Its first use by another identity, however it is claimed, opens its credit's window (R2.18).
+        // Its first use by another identity, however it is claimed, opens its credit's window (R2.18). Credit pays nothing
+        // now; it still names who built the entry, which a bounty pays (docs/STAKE-ROUTES.md §8).
         if (counts && !e.used && v.payer != contributor) {
             e.used = true;
             listings.creditPaid(line.entryId);
         }
-        uint256 pooled = stakes.line(route, pool, contributor, checker, line.entryId, used);
-        if (toContributor > pooled) _earn(contributor, route, toContributor - pooled, o);
+        stakes.line(route, pool, contributor, checker, line.entryId, used);
+        if (toContributor != 0) _earn(contributor, route, toContributor, o);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves, call_split_conserves).
         // It joins the burn buffer with the rest of the call's, once, and `burnBatch` buys UNB with it and burns that.
-        o.burn += amount - paid - platformCut - toContributor;
+        o.burn += amount - paid - platformCut - toContributor - pool;
 
         emit Claimed(v.payer, v.agent, line.entryId, amount, line.index, line.passed);
         // A line naming a bounty stake releases it when it is the poster's named call (R8.26); the bounties judge, and

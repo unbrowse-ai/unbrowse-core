@@ -102,6 +102,7 @@ contract LeakTest is ListingsBase {
         unb.approve(address(s), 3 ether);
         st.stakeOn(route, 3 ether);
         vm.stopPrank();
+        _claimServedBy(_id(CONTENT), 10 ether, alice); // a claim of hers, vesting: she served the line
         assertGt(s.vestingOf(alice), 0);
         uint256 supply = unb.totalSupply();
         uint256 own = _own(alice);

@@ -338,6 +338,9 @@ contract DomainsHandler is Test {
         sum = balance + s.burnBuffer() + s.vestingOf(contributor) + s.vestedOf(contributor);
         for (uint256 i; i < 2; ++i) {
             sum += s.escrow(keccak256(bytes(names[i])));
+            // The route's pool: every line's whole contributor share, held while no stake counts (rule 1).
+            (,,, uint256 pooled) = s.stakes().routePool(s.entryRoute(entries[i]));
+            sum += pooled;
         }
     }
 

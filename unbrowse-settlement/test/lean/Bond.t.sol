@@ -70,27 +70,13 @@ contract BondTest is Test {
         assertGe(Bond.forfeit(bond, unvested), bond);
     }
 
-    // ── the route pool's split and accumulator (formal/UnbPool.lean) ──
-    function testFuzz_poolSplitConserves(uint256 c) public pure {
-        c = bound(c, 0, type(uint256).max / Bond.ENTRY_SHARE_BPS);
-        assertEq(Bond.entryPart(c) + Bond.poolPart(c), c); // pool_split_conserves
-    }
-
-    function testFuzz_entryShareAtLeast(uint128 c) public pure {
-        // The entry is paid 70% of c, short by under one unit (entry_share_at_least).
-        assertLt(7000 * uint256(c), 10_000 * Bond.entryPart(c) + 10_000);
-        assertLe(Bond.entryPart(c), c);
-    }
-
-    function test_entryShare_worked() public pure {
-        assertEq(Bond.entryPart(1_000_000), 700_000);
-        assertEq(Bond.poolPart(1_000_000), 300_000);
-        assertEq(Bond.entryPart(1), 0); // one unit: all of it to the pool, none lost
-        assertEq(Bond.poolPart(1), 1);
-    }
+    // ── the route pool's accumulator (formal/UnbPool.lean) ──
+    // The whole contributor share goes to the route's pool (docs/STAKE-ROUTES.md rule 1), so there is no entry split
+    // left to conserve here: `LeanSettlement`'s split test does (`testFuzz_pool_theSplitConservesTheFee`).
 
     function testFuzz_accStepIsZeroWithNoStake(uint128 p) public pure {
-        assertEq(Bond.accStep(p, 0), 0); // no_stake_all_to_entry: nothing counts, nothing accrues
+        // Nothing counts, nothing accrues: the route holds the pool part as `idle` for the stake to come.
+        assertEq(Bond.accStep(p, 0), 0);
     }
 
     /// For any stakes summing to the route's total, the accumulator pays the stakers together at most the pool

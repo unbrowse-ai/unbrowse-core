@@ -5,11 +5,16 @@ import {Bond} from "./Bond.sol";
 
 /// @title RoutePool, stake on routes, the verifiers' pools and the backing forfeit (R6.24 to R6.33, spec §71, §73, §91)
 /// @notice A wallet's bond is its own stake on routes, cooling included (R6.24, spec §85): what it
-///         has staked on any route, summed (`assigned`). Each route keeps a pool: the
-///         part of every claimed passed line's contributor share that isn't the serving entry's (R6.25). The pool is
-///         paid to the stake counted on the route, pro rata, through one running sum per route (R6.26): a claim adds
-///         `⌊p·K / Σ⌋` to it, and a staker's earnings are `⌊σ·(acc − d) / K⌋`, with `d` checkpointed whenever its
+///         has staked on any route, summed (`assigned`). Each route keeps a pool: the whole contributor share of every
+///         claimed line on the route (docs/STAKE-ROUTES.md rule 1; it replaces R6.25's 70% to the serving entry). The
+///         pool is paid to the stake counted on the route, pro rata, through one running sum per route (R6.26): a claim
+///         adds `⌊p·K / Σ⌋` to it, and a staker's earnings are `⌊σ·(acc − d) / K⌋`, with `d` checkpointed whenever its
 ///         counted stake changes.
+///
+///         **A pool with no counted stake holds what it is paid (docs/STAKE-ROUTES.md §8).** No lister is paid instead,
+///         so a line on a route where no weight counts adds its part to the route's `idle`, and the first weight to
+///         count there takes all of it: the fold that brings warmed weight into the count adds `idle` to the running
+///         sum over that weight, at the sum the warmed stake earns from.
 ///
 ///         **Stake counts once checked, and does not lapse (R6.27, spec §91).** A claimed passed line on route `r` is a
 ///         *check* for two wallets: the contributor of the entry that served it, and the payer who paid for it. A check
@@ -51,12 +56,13 @@ import {Bond} from "./Bond.sol";
 ///         (`Proof.until`); the court then decides the proof, and `unfreeze` returns each backer's frozen stake to be
 ///         burned, up to the cap pro rata, or released, and its held earnings burned or paid back to its record.
 ///
-///         **Early earned stake weighs more (R6.38, spec §93).** The pool pays counted *weight*, not counted stake. A
-///         route counts its paid use (`paid`: the prices of its claimed counting lines, R4.33). Earned stake, which the
-///         contract stakes from a wallet's own work (the withheld part of a claim, R6.9, and the builder's part of a
-///         released bounty, R8.10), weighs `a · earlyMult(paid) / B`, fixed when it is staked; every other stake weighs
-///         its UNB. Taking stake off removes weight in proportion, so what stays keeps its weight per UNB. Everything
-///         else that reads stake (the bond, backing, the juror's clock, freezes, cooling) reads UNB, never weight.
+///         **Early stake weighs more (R6.38, spec §93, docs/STAKE-ROUTES.md rule 4).** The pool pays counted *weight*,
+///         not counted stake. A route counts its paid use (`paid`: the prices of its claimed counting lines, R4.33).
+///         Stake a wallet stakes on a route, bought (`stakeOn`) or earned (the withheld part of a claim, R6.9, and the
+///         builder's part of a released bounty, R8.10), weighs `a · earlyMult(paid) / B`, fixed when it is staked; a
+///         bounty poster's stake weighs its UNB. Taking stake off removes weight in proportion, so what stays keeps its
+///         weight per UNB, and stake staked again later gets the later, lower weight. Everything else that reads stake
+///         (the bond, backing, the juror's clock, freezes, cooling) reads UNB, never weight.
 library RoutePool {
     /// @notice One times, in basis points (R6.38).
     uint256 internal constant EARLY_B = 10_000;
@@ -70,6 +76,7 @@ library RoutePool {
         uint64 warmEpoch;
         uint32 proofs; // fraud proofs opened on the route
         uint128 paid; // U_r: the prices of the route's claimed counting lines, in USDC's smallest unit (R6.38)
+        uint96 idle; // USDC pooled while no weight counted, part of `held`, for the first weight to count
     }
 
     /// @notice One wallet's stake on one route.
@@ -143,8 +150,8 @@ library RoutePool {
     // ─────────────────────────────────────────────────────────────── claims
 
     /// @notice A claimed passed line on route `r` served by entry `e` of `contributor`'s, paid for by `payer`: adds its
-    ///         pool part `p` to the pool and returns what went there, `p` when stake counts on the route, else zero, and
-    ///         then the entry is paid it (R6.25). When another identity paid, the line is a check on `r` for the
+    ///         pool part `p` to the pool and returns it. When no weight counts on the route the pool holds it as `idle`,
+    ///         for the first weight to count (docs/STAKE-ROUTES.md rule 1). When another identity paid, the line is a check on `r` for the
     ///         contributor, by serving (R6.27). It is a check for its payer only through `check`, from a claim that
     ///         carried the entry's signed listing and paid its listed price (R6.29).
     function line(Book storage bk, bytes32 r, uint256 p, address contributor, address payer, bytes32 e, uint64 now_)
@@ -167,10 +174,12 @@ library RoutePool {
     ) internal returns (uint256 took) {
         Route storage R = _fold(bk, r, now_);
         if (used != 0) R.paid += uint128(used); // a line's amount is far below 2^128: it was drawn from a deposit
-        uint256 total = R.total;
-        if (total != 0 && p != 0) {
-            R.acc += Bond.accStep(p, total);
-            R.held += uint96(p); // a line's amount is far below 2^96: it was drawn from a deposit
+        if (p != 0) {
+            uint256 total = R.total;
+            // A line's amount is far below 2^96: it was drawn from a deposit.
+            if (total != 0) R.acc += Bond.accStep(p, total);
+            else R.idle += uint96(p);
+            R.held += uint96(p);
             took = p;
         }
         if (payer == contributor) return took;
@@ -240,8 +249,8 @@ library RoutePool {
         over = stake(bk, r, who, amount, amount, held, now_);
     }
 
-    /// @notice `stake` with the stake's weight (R6.38): `weight` is `amount` for a top-up, and more for earned stake
-    ///         staked early on the route (`earnedWeight`). It is never less than `amount`.
+    /// @notice `stake` with the stake's weight (R6.38): more than `amount` for stake staked early on the route
+    ///         (`earnedWeight`), `amount` for a bounty poster's. It is never less than `amount`.
     function stake(Book storage bk, bytes32 r, address who, uint256 amount, uint256 weight, uint256 held, uint64 now_)
         internal
         returns (uint256 over)
@@ -487,11 +496,12 @@ library RoutePool {
         Stake storage s = bk.stakes[r][who];
         if (s.gen != bk.gen[who]) return (0, false, 0);
         staked = uint256(s.amount) + s.warm;
-        uint256 acc = R.acc;
+        (,, uint256 acc,) = routeOf(bk, r, now_);
         earned = s.owed;
         if (s.wAmount != 0 && acc > s.debt) earned += Bond.accPay(s.wAmount, acc - s.debt);
         if (s.checked && s.warm != 0 && s.warmEpoch < now_) {
-            uint256 start = R.warming != 0 && R.warmEpoch == s.warmEpoch ? acc : bk.warmAcc[r][s.warmEpoch];
+            // Stake warming in the epoch the route has yet to fold earns from the sum as it stands, before `idle`.
+            uint256 start = R.warming != 0 && R.warmEpoch == s.warmEpoch ? R.acc : bk.warmAcc[r][s.warmEpoch];
             if (acc > start) earned += Bond.accPay(s.wWarm, acc - start);
         }
         counted = s.checked && (s.amount != 0 || (s.warm != 0 && s.warmEpoch < now_));
@@ -521,8 +531,9 @@ library RoutePool {
         return _reach(bk, r, s, who, k, now_);
     }
 
-    /// @notice Route `r`'s counted weight as of `now_` (warmed weight in), weight still warming, its running sum, and the
-    ///         USDC its pool holds (R6.38: weight is stake, earned stake staked early weighing more).
+    /// @notice Route `r`'s counted weight as of `now_` (warmed weight in, with the `idle` it takes), weight still
+    ///         warming, its running sum, and the USDC its pool holds (R6.38: weight is stake, stake staked early weighing
+    ///         more).
     function routeOf(Book storage bk, bytes32 r, uint64 now_)
         internal
         view
@@ -530,7 +541,17 @@ library RoutePool {
     {
         Route storage R = bk.routes[r];
         (total, warming, acc, held) = (R.total, R.warming, R.acc, R.held);
-        if (warming != 0 && R.warmEpoch < now_) (total, warming) = (total + warming, 0);
+        if (warming != 0 && R.warmEpoch < now_) {
+            (total, warming) = (total + warming, 0);
+            if (R.idle != 0) acc += Bond.accStep(R.idle, total);
+        }
+    }
+
+    /// @notice USDC route `r`'s pool holds for the first weight to count there, as of `now_`: zero once warmed weight
+    ///         has taken it.
+    function idleOf(Book storage bk, bytes32 r, uint64 now_) internal view returns (uint256) {
+        Route storage R = bk.routes[r];
+        return R.warming != 0 && R.warmEpoch < now_ ? 0 : R.idle;
     }
 
     /// @notice `who`'s weight on `r` (warm or not) and the route's paid use (R6.38). A void record weighs nothing.
@@ -551,7 +572,7 @@ library RoutePool {
         return EARLY_B + (M - EARLY_B) * h / EARLY_B;
     }
 
-    /// @notice The weight of `a` UNB of earned stake staked when the route's paid use is `U` (R6.38).
+    /// @notice The weight of `a` UNB staked when the route's paid use is `U` (R6.38): bought or earned, the same.
     function earnedWeight(uint256 a, uint256 U, uint256 M, uint256 H) internal pure returns (uint256) {
         return a * earlyMult(U, M, H) / EARLY_B;
     }
@@ -565,14 +586,21 @@ library RoutePool {
     // ─────────────────────────────────────────────────────────────── the checkpoint
 
     /// @dev Brings route `r` up to `now_`: stake warming in an earlier epoch joins the counted stake, at the running sum
-    ///      as it stands.
+    ///      as it stands. What the pool held while no weight counted (`idle`) is then paid to the weight counting, so
+    ///      the stake that warmed takes it all: the sum it earns from is recorded first.
     function _fold(Book storage bk, bytes32 r, uint64 now_) private returns (Route storage R) {
         R = bk.routes[r];
         uint128 w = R.warming;
         if (w != 0 && R.warmEpoch < now_) {
             bk.warmAcc[r][R.warmEpoch] = R.acc;
-            R.total += w;
+            uint128 t = R.total + w;
+            R.total = t;
             R.warming = 0;
+            uint96 i = R.idle;
+            if (i != 0) {
+                R.acc += Bond.accStep(i, t);
+                R.idle = 0;
+            }
         }
     }
 

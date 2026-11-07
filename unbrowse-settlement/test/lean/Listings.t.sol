@@ -210,8 +210,13 @@ abstract contract ListingsBase is Test {
 
     /// A batch of one passed line of `amount` on `entryId`, under a voucher running on from the epoch's last.
     function _batch(bytes32 entryId, uint256 amount) internal returns (Batch memory b) {
+        return _batchBy(entryId, amount, new address[](0));
+    }
+
+    /// `_batch`, its line naming `holders` as its servers.
+    function _batchBy(bytes32 entryId, uint256 amount, address[] memory holders) internal returns (Batch memory b) {
         b.lines = new LeanSettlement.Line[](1);
-        b.lines[0] = LeanSettlement.Line(nextIndex++, entryId, amount, true, new address[](0), 0);
+        b.lines[0] = LeanSettlement.Line(nextIndex++, entryId, amount, true, holders, 0);
         bytes32[] memory leaves = new bytes32[](1);
         leaves[0] = s.lineLeaf(b.lines[0]);
         uint64 e = s.epoch();
@@ -263,6 +268,20 @@ abstract contract ListingsBase is Test {
 
     mapping(address => uint256) internal _withheldUsdc;
 
+    /// USDC the pool of `entryId`'s route holds: the whole contributor share of its lines (docs/STAKE-ROUTES.md rule 1).
+    /// Credit names who listed an entry, which a bounty pays, and pays nothing itself.
+    function _pooledOf(bytes32 entryId) internal view returns (uint256 held) {
+        (,,, held) = s.stakes().routePool(s.entryRoute(entryId));
+    }
+
+    /// Claims a line of `amount` on `entryId` that `server` served: its 5% serving share is a claim of `server`'s.
+    function _claimServedBy(bytes32 entryId, uint256 amount, address server) internal {
+        address[] memory hs = new address[](1);
+        hs[0] = server;
+        Batch memory b = _batchBy(entryId, amount, hs);
+        s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
+    }
+
     /// `w`'s bond: its stake on routes, all its own (R6.16 forfeits it, R6.32 pays a quarter of it).
     function _own(address w) internal view returns (uint256 o) {
         (o,,,,) = s.bondOf(w);
@@ -277,8 +296,9 @@ contract ListingsTest is ListingsBase {
     // ─────────────────────────────────────────── first claim
 
     /// A listing nobody wrote to the chain is learned at its first claim: the claim carries it, its signature and its
-    /// place in a posted root, and the line pays its contributor, the escrow of the site it names and the rest.
-    function test_firstClaim_creditsTheSignedListing_andPaysItsContributor() public {
+    /// place in a posted root, the entry is credited to its contributor, and the line pays its route's pool, the escrow
+    /// of the site it names and the rest. Credit pays nothing (docs/STAKE-ROUTES.md rule 1).
+    function test_firstClaim_creditsTheSignedListing_andPaysItsRoutesPool() public {
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
         bytes32 id = _id(CONTENT);
         assertEq(ls.entryIdOf(CONTENT), id);
@@ -295,7 +315,8 @@ contract ListingsTest is ListingsBase {
         assertEq(cc, alice);
         assertEq(at, s.rootBlock(a.root));
         assertEq(leaf, 1);
-        assertEq(earned(alice), 5.5 ether);
+        assertEq(earned(alice), 0, "the credit pays nothing");
+        assertEq(_pooledOf(id), 5.5 ether, "the contributor share is the route's pool's");
         assertEq(s.escrow(keccak256("shop.example")), 3 ether);
         assertEq(usdc.balanceOf(platform), 0.5 ether);
         (,,, bool joined,) = s.bondOf(alice);
@@ -309,7 +330,9 @@ contract ListingsTest is ListingsBase {
         _claimWith(_none(), _id(CONTENT), 10 ether);
         Batch memory b = _batch(_id(CONTENT), 10 ether);
         s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
-        assertEq(earned(alice), 16.5 ether);
+        assertEq(_pooledOf(_id(CONTENT)), 16.5 ether);
+        (address c,,,) = s.entry(_id(CONTENT));
+        assertEq(c, alice);
     }
 
     /// A line on a content nobody has shown a listing for is refused, as an unknown entry always was.
@@ -322,14 +345,15 @@ contract ListingsTest is ListingsBase {
     // ─────────────────────────────────────────── earliest root wins
 
     /// A copy posted later and claimed first takes the credit only until anyone shows the original's earlier root;
-    /// later claims then pay the original's contributor, and claims already made stay paid.
+    /// the entry is then the original's. Neither is paid for the lines: their contributor share is the route's pool's.
     function test_correctCredit_movesLaterClaimsToTheEarliestRoot() public {
         Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
         Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
         bytes32 id = _id(CONTENT);
 
         _claimWith(_one(copy), id, 10 ether);
-        assertEq(earned(copier), 5.5 ether);
+        (address held,,,) = s.entry(id);
+        assertEq(held, copier, "the copy holds the credit first");
 
         vm.expectEmit(address(ls));
         emit Listings.Credited(id, alice, original.root, s.rootBlock(original.root), 1, copier);
@@ -339,8 +363,8 @@ contract ListingsTest is ListingsBase {
         (address c,,,) = s.entry(id);
         assertEq(c, alice);
         _claimWith(_none(), id, 10 ether);
-        assertEq(earned(alice), 5.5 ether, "the next claim pays the original");
-        assertEq(earned(copier), 5.5 ether, "what the copy was paid stays");
+        assertEq(_pooledOf(id), 11 ether, "both lines paid the route's pool");
+        assertEq(earned(alice) + earned(copier), 0, "and neither lister");
 
         // The copy can't take it back: its root is later.
         vm.expectRevert(Listings.NotEarlier.selector);
@@ -358,10 +382,12 @@ contract ListingsTest is ListingsBase {
         bytes32 id = _id(CONTENT);
         _claimWith(_one(copy), id, 10 ether);
         _claimWith(_one(original), id, 10 ether);
-        assertEq(earned(alice), 5.5 ether);
+        (address c,,,) = s.entry(id);
+        assertEq(c, alice, "the original's listing corrected the credit");
         _claimWith(_one(copy), id, 10 ether);
-        assertEq(earned(alice), 11 ether);
-        assertEq(earned(copier), 5.5 ether);
+        (c,,,) = s.entry(id);
+        assertEq(c, alice, "the later copy changed nothing");
+        assertEq(_pooledOf(id), 16.5 ether, "and every line claimed");
     }
 
     /// A later listing isn't checked at all: a claim that carries one with a bad signature still claims.
@@ -371,7 +397,9 @@ contract ListingsTest is ListingsBase {
         forged.sig = _sig(MALLORY_PK, ls.digest(forged.listing));
         _claimWith(_one(original), _id(CONTENT), 10 ether);
         _claimWith(_one(forged), _id(CONTENT), 10 ether);
-        assertEq(earned(alice), 11 ether);
+        assertEq(_pooledOf(_id(CONTENT)), 11 ether, "both lines claimed");
+        (address c,,,) = s.entry(_id(CONTENT));
+        assertEq(c, alice);
     }
 
     /// In one root, the lower leaf index is the earlier listing (R2.18's tie-break).
@@ -519,8 +547,8 @@ contract ListingsTest is ListingsBase {
     }
 
     /// Two wallets with entries on one route, each verifying it by serving, share its pool in proportion to their weight
-    /// (their stake, the withheld halves weighing early, R6.38), from any entry's lines (R6.26, R6.27,
-    /// `UnbPool.pool_payouts_within_pool`).
+    /// (their stake, weighing early, R6.38), from any entry's lines (R6.26, R6.27, `UnbPool.pool_payouts_within_pool`).
+    /// Neither entry is paid for its lines (docs/STAKE-ROUTES.md rule 1).
     function test_twoStakersShareTheRoutesPoolProRata() public {
         bytes32 route = ls.routeKeyOf("a1b2c3");
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
@@ -539,22 +567,21 @@ contract ListingsTest is ListingsBase {
         _claimN(_id("sha256:a-copy-with-other-bytes"), 1, 1 ether);
         vm.warp(block.timestamp + EPOCH);
 
-        // Each holds what it staked and the withheld halves of its earlier claims, staked there too (R6.9).
+        // Each holds what it staked, weighing early (R6.38).
         (uint256 aliceStake,,) = s.stakes().weightOf(route, alice);
         (uint256 copierStake,,) = s.stakes().weightOf(route, copier);
         uint256 aliceBefore = earned(alice);
         uint256 copierBefore = earned(copier);
-        _claimN(_id(CONTENT), 1, 100 ether); // c = 55: 38.5 to alice's entry, 16.5 to the pool
-        assertEq(earned(alice) - aliceBefore, 38.5 ether);
-        assertEq(earned(copier), copierBefore, "the copier's entry served nothing");
+        // c = 55, all to the pool, with the 2.2 it held from the four lines claimed before any stake counted.
+        _claimN(_id(CONTENT), 1, 100 ether);
+        assertEq(earned(alice), aliceBefore, "alice's entry is paid nothing: she earns as a staker");
+        assertEq(earned(copier), copierBefore);
         (,, uint256 aliceOwed) = s.stakes().stakeOf(route, alice);
         (,, uint256 copierOwed) = s.stakes().stakeOf(route, copier);
-        assertApproxEqAbs(aliceOwed, 16.5 ether * aliceStake / (aliceStake + copierStake), 2, "pro rata to alice's weight");
-        assertApproxEqAbs(copierOwed, 16.5 ether * copierStake / (aliceStake + copierStake), 2, "and the copier's");
+        assertApproxEqAbs(aliceOwed, 57.2 ether * aliceStake / (aliceStake + copierStake), 3, "pro rata to alice's weight");
+        assertApproxEqAbs(copierOwed, 57.2 ether * copierStake / (aliceStake + copierStake), 3, "and the copier's");
         (,,, uint256 held) = s.stakes().routePool(route);
         assertLe(aliceOwed + copierOwed, held);
-        // R6.28: alice took at most c on the line, as server and staker together.
-        assertLe(38.5 ether + aliceOwed, 55 ether);
     }
 
     /// A credit moved to an earlier listing moves the entry's lines, and so the checks they make, to the original's
@@ -571,7 +598,7 @@ contract ListingsTest is ListingsBase {
         stc2.stakeOn(route, 2 ether);
         _claimN(id, 1, 1 ether); // the copier's check
         vm.warp(block.timestamp + EPOCH);
-        // Its weight there: the 2 it staked and the withheld half of its first claim (R6.9), weighing early (R6.38).
+        // Its weight there: the 2 it staked, weighing early (R6.38).
         (uint256 copierStake,,) = stc2.weightOf(route, copier);
         (uint256 counted,,,) = s.stakes().routePool(route);
         assertEq(counted, copierStake);
@@ -585,8 +612,11 @@ contract ListingsTest is ListingsBase {
         (counted,,,) = s.stakes().routePool(route);
         assertEq(counted, copierStake, "checked once, its stake still counts");
         uint256 before = earned(alice);
+        (,, uint256 owedBefore) = s.stakes().stakeOf(route, copier);
         _claimN(id, 1, 10 ether);
-        assertEq(earned(alice) - before, 5.5 ether * 7000 / 10_000, "the entry takes 70% of c, the pool the rest");
+        assertEq(earned(alice), before, "the entry is paid nothing");
+        (,, uint256 owed) = s.stakes().stakeOf(route, copier);
+        assertApproxEqAbs(owed - owedBefore, 5.5 ether, 1, "the copier's stake, the only one counting, takes c");
     }
 
     /// Only Listings credits entries on Settlement.
@@ -828,13 +858,15 @@ contract ListingsTest is ListingsBase {
         ls.show(_one(copy)); // free, and nothing paid
         vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
         _claimWith(_none(), id, 10 ether); // the first paid use, for the copier, with no listing carried: the clock starts
-        assertEq(earned(copier), 5.5 ether);
+        (address c,,,) = s.entry(id);
+        assertEq(c, copier, "the copy holds the credit");
 
         ls.correctCredit(original);
-        (address c,,,) = s.entry(id);
+        (c,,,) = s.entry(id);
         assertEq(c, alice, "the original takes its content back");
         _claimWith(_none(), id, 10 ether);
-        assertEq(earned(alice), 5.5 ether, "and is paid from then on");
+        (c,,,) = s.entry(id);
+        assertEq(c, alice, "and keeps it");
 
         vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
         vm.expectRevert(Listings.NotEarlier.selector);
@@ -1052,6 +1084,7 @@ contract ListingsFraudTest is ListingsBase {
     /// goes to the earliest commitment revealed when the case closes; everything else is burned.
     function test_fraud_forfeitsTheWholeBondAndPaysTheCommittedReporter() public {
         _stake(alice, route, 30 ether);
+        _claimServedBy(_id(CONTENT), 10 ether, alice); // a claim of hers, vesting: she served the line
         uint256 vesting = s.vestingOf(alice);
         assertGt(vesting, 0);
         uint256 supply = unb.totalSupply();
@@ -1536,7 +1569,7 @@ contract ListingsFraudTest is ListingsBase {
         LeanSettlement.Voucher memory v = LeanSettlement.Voucher(fresh, vm.addr(freshAgentPk), e, 1 ether, 0, 0, s.lineLeaf(l));
         bytes memory agentSig = _sig(freshAgentPk, s.voucherDigest(v));
         bytes memory stakerSig = _sig(COPIER_PK, st.court().payerDigest(copier, fresh));
-        uint256 before = s.vestingOf(alice);
+        uint256 before = _pooledOf(_id(CONTENT));
         Listings.Listing memory al = _listing(alice, CONTENT);
         bytes memory alSig = _sig(ALICE_PK, ls.digest(al));
         vm.prank(copier);
@@ -1544,7 +1577,7 @@ contract ListingsFraudTest is ListingsBase {
         court.check(v, agentSig, l, new bytes32[](0), copier, stakerSig, al, alSig, TERMS);
         vm.prank(fresh);
         court.check(v, agentSig, l, new bytes32[](0), copier, stakerSig, al, alSig, TERMS);
-        assertGt(s.vestingOf(alice), before, "the line paid the payees");
+        assertGt(_pooledOf(_id(CONTENT)), before, "the line paid the payees: the route's pool");
         (, uint64 last,,) = st.checkOf(route, copier);
         assertEq(last, e);
         (, uint64 through,,) = st.seenOf(route, copier, _id(CONTENT));

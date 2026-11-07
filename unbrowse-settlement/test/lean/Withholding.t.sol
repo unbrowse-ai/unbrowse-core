@@ -5,6 +5,8 @@ import {BountiesBase} from "./Bounties.t.sol";
 
 /// Half of every claim of a wallet that lists is withheld (R6.8, R6.9). What a line earned was earned when it was signed,
 /// so whether its wallet lists is read at the line's epoch, and no order of `leave`, claim and `relistEntry` changes it.
+/// A line's contributor share is all its route pool's (docs/STAKE-ROUTES.md rule 1), so a listing wallet's claims on a
+/// line are its serving share: these lines are served by their entries' own listers.
 contract WithholdingTest is BountiesBase {
     /// What `w` has from its claims: USDC vesting and UNB staked.
     function _take(address w) internal view returns (uint256 vesting, uint256 bond) {
@@ -26,11 +28,11 @@ contract WithholdingTest is BountiesBase {
     /// The whole dodge, as one transaction could make it: a line is signed, the wallet leaves, the claim lands and it
     /// lists again. It ends exactly where the wallet that stayed ends.
     function test_leavingForTheLengthOfAClaimWithholdsTheSameHalf() public {
-        _pay(stranger, STRANGER_AGENT, ENTRY_A);
+        _claim(_served(_sign(stranger, STRANGER_AGENT, ENTRY_A, _price(), true, 0), builder));
         (uint256 vesting, uint256 bond) = _take(builder);
         assertGt(bond, 0, "the wallet that stayed has half staked");
 
-        Paid memory x = _sign(stranger, STRANGER_AGENT, ENTRY_B, _price(), true, 0);
+        Paid memory x = _served(_sign(stranger, STRANGER_AGENT, ENTRY_B, _price(), true, 0), builder2);
         vm.prank(builder2);
         s.leave();
         _claim(x);
@@ -45,15 +47,15 @@ contract WithholdingTest is BountiesBase {
 
     /// A wallet that really leaves is withheld on what it earned while it listed, up to the close of the claim window.
     function test_aLineSignedBeforeLeavingIsWithheldWhenClaimedInTheNextEpoch() public {
-        Paid memory x = _sign(stranger, STRANGER_AGENT, ENTRY_B, _price(), true, 0);
+        Paid memory x = _served(_sign(stranger, STRANGER_AGENT, ENTRY_B, _price(), true, 0), builder2);
         _warp(1);
         vm.prank(builder2);
         s.leave();
         _claim(x);
         (uint256 vesting, uint256 bond) = _take(builder2);
-        uint256 share = _price() * 55 / 100;
+        uint256 share = _price() * 5 / 100;
         assertGt(bond, 0, "withheld though the wallet left before the claim");
-        assertEq(vesting, share - share / 2, "and half of the contributor share vests");
+        assertEq(vesting, share - share / 2, "and half of the serving share vests");
     }
 
     /// Stepping out is no way round for a server's share either, the other claim a listing wallet makes.
@@ -75,10 +77,10 @@ contract WithholdingTest is BountiesBase {
         _warp(1);
         vm.prank(stranger);
         s.authorizeAgent(vm.addr(STRANGER_AGENT), 1_000 ether, 0);
-        _pay(stranger, STRANGER_AGENT, ENTRY_B);
+        _claim(_served(_sign(stranger, STRANGER_AGENT, ENTRY_B, _price(), true, 0), builder2));
         (uint256 vesting, uint256 bond) = _take(builder2);
         assertEq(bond, 0, "nothing withheld");
-        assertEq(vesting, _price() * 55 / 100, "the whole contributor share vests");
+        assertEq(vesting, _price() * 5 / 100, "the whole serving share vests");
     }
 
     /// A wallet that never listed was never withheld, and an epoch of zero in its record reads as nothing.

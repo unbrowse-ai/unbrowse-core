@@ -467,9 +467,10 @@ contract BountiesTest is BountiesBase {
     function test_othersNamedCallsNeverRelease() public {
         uint256 id = _post(poster, K);
         uint256 rid = _report(builder, id, ENTRY_A);
-        uint256 vest = s.vestingOf(builder);
+        (,,, uint256 pooled) = st.routePool(ROUTE_A);
         _namedCall(stranger, STRANGER_AGENT, ENTRY_A, id, rid);
-        assertGt(s.vestingOf(builder), vest, "the line was paid as it says");
+        (,,, uint256 pooledAfter) = st.routePool(ROUTE_A);
+        assertGt(pooledAfter, pooled, "the line was paid as it says: its route's pool");
         _namedCall(builder, _agentOf[builder], ENTRY_A, id, rid);
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
         assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Live));
