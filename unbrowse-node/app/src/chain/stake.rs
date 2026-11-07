@@ -278,6 +278,63 @@ pub(crate) async fn staked_routes(p: &impl Provider, stakes: Address, from: u64,
     Ok(out)
 }
 
+/// The wallets a fraud proof convicted, from the route stakes' `Convicted` events.
+async fn convicted(p: &impl Provider, stakes: Address, from: u64) -> Result<Vec<Address>, String> {
+    use alloy::sol_types::SolEvent;
+    let f = alloy::rpc::types::Filter::new().address(stakes).event_signature(RouteStakes::Convicted::SIGNATURE_HASH);
+    let mut out = Vec::new();
+    for l in logs(p, f, from, None).await? {
+        if let Ok(ev) = RouteStakes::Convicted::decode_log(&l.inner) {
+            if !out.contains(&ev.wallet) {
+                out.push(ev.wallet);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Which of a route's stakers may hold a void record there: the ones a fraud proof convicted.
+pub fn void_candidates(stakers: &[Address], convicted: &[Address]) -> Vec<Address> {
+    stakers.iter().filter(|w| convicted.contains(w)).copied().collect()
+}
+
+/// Takes the void records of convicted wallets out of the routes this wallet has stake on. A proof clears its own route
+/// and can't walk the rest, and until a record is cleared the route's pool goes on paying its weight, which nobody can
+/// collect and which comes out of what the stake counted there earns (R6.26). Clearing pays nobody, so a wallet does it
+/// where that weight takes from its own stake. Answers how many it cleared.
+pub async fn clear_void_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<u32, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let read = ProviderBuilder::new().connect_http(url());
+    let st_addr = stakes_of(&read, &d).await?;
+    let found = convicted(&read, st_addr, d.block).await?;
+    if found.is_empty() {
+        return Ok(0);
+    }
+    let st = RouteStakes::new(st_addr, &read);
+    let mut due = Vec::new();
+    for r in staked_routes(&read, st_addr, d.block, me).await? {
+        if st.stakeOf(r, me).call().await.map_err(|e| e.to_string())?.staked.is_zero() {
+            continue;
+        }
+        for w in void_candidates(&super::court::route_stakers(&read, st_addr, d.block, r).await?, &found) {
+            // Refused for a record that is no longer void (`NotForfeited`): cleared already, or a later generation's.
+            if st.clearVoid(r, w).call().await.is_ok() {
+                due.push((r, w));
+            }
+        }
+    }
+    if due.is_empty() {
+        return Ok(0);
+    }
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st = RouteStakes::new(st_addr, &p);
+    for (r, w) in &due {
+        send!(st.clearVoid(*r, *w), "clearing a convicted wallet's void stake");
+    }
+    Ok(due.len() as u32)
+}
+
 /// Leaves the network (R6.14): every route stake of this wallet's taken off first (R6.24), where it cools, then
 /// `leave()`, which takes its entries out of the live set. The stake leaves the bond `claims.unbond` epochs from now,
 /// and the claim loop frees it and pays the wallet's own UNB back then (`unbond_due`). Stake frozen by a fraud proof

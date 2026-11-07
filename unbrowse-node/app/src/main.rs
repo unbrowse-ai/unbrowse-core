@@ -3386,6 +3386,12 @@ async fn claim_loop(n: &Arc<Node>) {
         autobounty::pass(n).await;
         // Roots for listings that wait on the reserve's poster, and, on the poster, its root when one is due (R2.20).
         reserve::tick(n).await;
+        // Void weight of convicted wallets on the routes this wallet stakes on stops taking from its pools.
+        if let Ok(keys) = n.key() {
+            if let Err(e) = chain::clear_void_due(&n.chain, keys).await {
+                eprintln!("bond: {e}");
+            }
+        }
         // Stake that finished cooling off its routes (R6.24) leaves the bond and comes back with no word from the owner.
         if let Ok(keys) = n.key() {
             match chain::unbond_due(&n.chain, keys).await {
