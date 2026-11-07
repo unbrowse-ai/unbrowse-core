@@ -14189,3 +14189,43 @@ async fn e2e_http_basic_credentials_reach_the_log_as_their_name() {
     assert!(log.to_lowercase().contains("authorization"), "the log keeps the header: {log}");
     assert!(!log.contains(&STANDARD.encode("me:Basic-Pass-41")), "{log}");
 }
+
+/// A page whose `/slow` answers after 2.5 s.
+async fn start_slow_answer_server() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if String::from_utf8_lossy(&buf[..n]).starts_with("GET /slow") {
+                    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+                }
+                let body = "<!doctype html><title>t</title>";
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (base_url, handle)
+}
+
+/// The usual order: a click starts a call, then the agent waits for the network. The call was already on its way when
+/// the wait began, and the network isn't idle until it answers.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_network_idle_wait_counts_what_was_already_on_its_way() {
+    let (url, server) = start_slow_answer_server().await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": url }), &mut state).await);
+    let call = "fetch('/slow').then(() => { window.answered = true }); 1";
+    assert_success(&execute_command(&json!({ "id": "3", "action": "evaluate", "script": call }), &mut state).await);
+    let wait = json!({ "id": "4", "action": "waitforloadstate", "state": "networkidle" });
+    assert_success(&execute_command(&wait, &mut state).await);
+    assert_evaluate(&mut state, "5", "window.answered === true", json!(true)).await;
+    assert_success(&execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await);
+    server.abort();
+}
