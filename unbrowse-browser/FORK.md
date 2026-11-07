@@ -154,10 +154,13 @@ download, and into a project's `node_modules` on any project install. Now a bina
 download is written beside it and moved into place only once all of it arrived and it runs, and the global command is
 touched only by the global package, after a download that worked. The download itself is still unverified: upstream's
 releases publish no checksums, and this script fetches from upstream, not from this fork's releases.
+## `diff snapshot` compares with something (`cli/src/native/actions.rs`)
+
+Upstream's help promises the last snapshot, but it kept none: with no `--baseline` it compared with nothing and every line read as added, and a mistyped `--baseline` was taken as the text to compare. The daemon now keeps each page session's last snapshot (`last_snapshots`, bounded at 32, a diff counting as one) and what it was taken with. A diff naming no options is taken the same way; one that can't be compared, or has nothing to compare with, is refused. A named baseline is a file that must exist, read through `file_root`, as `diff screenshot --baseline` is.
 
 ## A command's files stay inside one root (`cli/src/native/file_root.rs`)
 
-A daemon command may come from an agent, so the files it names are confined to one declared root: `AGENT_BROWSER_FILE_ROOT`, or `~/.agent-browser/files` when unset. That covers the paths `screenshot` (and `--screenshot-dir`), `pdf`, `network har stop` and `diff screenshot --output` write, and the files `upload` and `diff screenshot --baseline` read. A relative path is taken from the working directory when that is inside the root, else from the root. Anything that resolves outside it, through `..` or a symlink, is refused. Writes never follow a symlink at the file itself, and a timestamped default name is created exclusively. `AGENT_BROWSER_FILE_ROOT=/` is the owner's opt-in to upstream's any-path behaviour.
+A daemon command may come from an agent, so the files it names are confined to one declared root: `AGENT_BROWSER_FILE_ROOT`, or `~/.agent-browser/files` when unset. That covers the paths `screenshot` (and `--screenshot-dir`), `pdf`, `network har stop` and `diff screenshot --output` write, and the files `upload`, `diff screenshot --baseline` and `diff snapshot --baseline` read. A relative path is taken from the working directory when that is inside the root, else from the root. Anything that resolves outside it, through `..` or a symlink, is refused. Writes never follow a symlink at the file itself, and a timestamped default name is created exclusively. `AGENT_BROWSER_FILE_ROOT=/` is the owner's opt-in to upstream's any-path behaviour.
 
 ## Fixed runtime dir and daemon-crash reattach
 
