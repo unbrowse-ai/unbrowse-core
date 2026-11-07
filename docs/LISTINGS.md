@@ -240,7 +240,8 @@ and the old deployment keeps running for peers that don't move.
   listing (R2.19), but two independent contributors of one body in one block are ordered by chance.
 - **A window for copies.** A copy in a later root that wins the race to the first claim is paid until someone shows
   the original; R2.18 keeps those claims paid. The contributor's own node closes the window by claiming its lines
-  with its listing, or by `correctCredit` when it sees another credit (node step 5). The legacy path widens it a
+  with its listing, or by `correctCredit` when it sees another credit at a later place (`listing::contest`, hourly).
+  The credit goes final `CREDIT_FINAL_EPOCHS` after the first claim paying a use of the entry, however it is claimed. The legacy path widens it a
   little: a `listEntry` on a gossiped content id is paid by a plain `claimBatch` until a listing is shown. Both end
   when `listEntry` is retired.
 - **Moved identities.** The signer is checked against the identity's owner when the listing is shown. A credit already
