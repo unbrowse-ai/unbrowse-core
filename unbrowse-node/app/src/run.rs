@@ -298,7 +298,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let stale = !held || unbrowse_learn::fields::misses_the_records(&route.fields, &all) || route.stats.fields_rule < unbrowse_learn::fields::DEFAULTS_RULE;
             let defaults = if !route.judged.fields && (route.fields.is_empty() || stale) {
                 // What the caller asked for says which records answer it: a search's value is said back by them.
-                let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
+                let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).filter(|v| !unbrowse_learn::slots::bound_by_key(v)).collect();
                 let d = unbrowse_learn::fields::defaults_on(&all, &route.what, &asked, &route.root);
                 let d = unbrowse_learn::fields::page_defaults(&v, d, &asked);
                 if !d.is_empty() && v.to_string().len() >= unbrowse_learn::fields::WHOLE_UNDER {
