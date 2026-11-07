@@ -112,6 +112,9 @@ mark back.
 ## Stopping a session from the dashboard (`native/stream/dashboard.rs` `kill_session`, `stop_daemon`)
 
 A daemon gets 10 s on SIGTERM to save the session and close its browser; upstream forced it after 500 ms, which lost the autosave and left Chrome running. Only a daemon answering on the session's socket is signalled: a stale pidfile can name any process by now. The session list uses the same test, and cleanup removes everything a daemon writes.
+## An MCP timeout says the outcome is unknown (`cli/src/mcp.rs` `append_timeout_message`)
+
+The CLI dies at the timeout, the daemon doesn't, so the message says the command may have taken effect.
 
 ## A capture log counts as settled only once it is (`core/src/capture.rs`)
 
