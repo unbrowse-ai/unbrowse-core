@@ -304,7 +304,8 @@ pub fn to_grant(all: &[Agent], chain: &dyn Fn(&Agent) -> Option<Option<(f64, u64
         let write = match chain(a) {
             None => false,
             Some(None) => true,
-            Some(Some((have, exp))) => (have - cap).abs() > 1e-9 || (exp != 0 && exp < expires),
+            // To within an epoch: the chain keeps the expiry in blocks (R1.28), and as a date it moves with the chain's pace.
+            Some(Some((have, exp))) => (have - cap).abs() > 1e-9 || (exp != 0 && exp.saturating_add(crate::chain::EPOCH) < expires),
         };
         if write || expires != a.expires || cap != a.cap_usdc {
             out.push((Agent { expires, cap_usdc: cap, ..a.clone() }, write));
@@ -618,6 +619,11 @@ mod tests {
         assert!(to_grant(std::slice::from_ref(&theirs), &current, now).is_empty(), "the owner's key is current");
         let lower = |a: &Agent| Some(Some((a.cap_usdc / 2.0, a.expires)));
         assert_eq!(to_grant(std::slice::from_ref(&theirs), &lower, now).len(), 1, "a lower cap on the chain is raised");
+        // The chain keeps the expiry in blocks: read back as a date it moves with the chain's pace, which writes nothing.
+        let drifted = |a: &Agent| Some(Some((a.cap_usdc, a.expires - 600)));
+        assert!(to_grant(std::slice::from_ref(&theirs), &drifted, now).is_empty(), "minutes out is the same grant");
+        let short = |a: &Agent| Some(Some((a.cap_usdc, a.expires - 2 * day)));
+        assert_eq!(to_grant(std::slice::from_ref(&theirs), &short, now).len(), 1, "days out is an earlier expiry");
 
         // A chain that couldn't be read writes nothing, and never takes an unknown grant for a different one.
         let unread = |_: &Agent| None;

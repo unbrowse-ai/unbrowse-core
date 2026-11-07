@@ -20,9 +20,9 @@ pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
         return Ok(None);
     }
     if let ClaimWhen::Worth(_) = when {
-        let length: u64 = s.epochLength().call().await.map_err(|e| e.to_string())?;
-        let at = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
-        if at % length.max(1) < burn_offset(me, length) {
+        let length = d.blocks_per_epoch();
+        let at = p.get_block_number().await.map_err(|e| e.to_string())?;
+        if at % length < burn_offset(me, length) {
             return Ok(None);
         }
     }
@@ -250,6 +250,13 @@ pub fn add_network_receipt(agent: u32, epoch: u64, entry: FixedBytes<32>, server
     reserve(agent, epoch, amount, spent, cap, deposit)?.network_line(entry, server, passed)
 }
 
+/// Whether a record of voucher epoch `e`, kept on disk, can still be claimed at epoch `now`: this epoch or the last.
+/// An epoch the chain hasn't reached is another deployment's: a network's records outlive its deployments, and epochs
+/// count blocks (R1.28), so one made on the old timestamp epochs reads as thousands of epochs ahead, for years.
+pub fn claimable(e: u64, now: u64) -> bool {
+    e <= now && e.saturating_add(1) >= now
+}
+
 /// The agent and voucher epoch a receipt file holds, from its name (`<agent>-<epoch>.json`).
 pub(super) fn file_stream(name: &str) -> Option<(u32, u64)> {
     let (agent, epoch) = name.strip_suffix(".json")?.rsplit_once('-')?;
@@ -281,8 +288,8 @@ pub(super) fn unclaimed(folder: &std::path::Path, epoch: u64, counts: impl Fn(u3
         let f = f.map_err(|e| format!("{} doesn't read ({e})", folder.display()))?;
         let name = f.file_name();
         let stream = file_stream(&name.to_string_lossy());
-        if !stream.is_some_and(|(a, e)| e + 1 >= epoch && counts(a, e)) {
-            // A file by another name holds no stream, and one past its window can't be drawn.
+        if !stream.is_some_and(|(a, e)| claimable(e, epoch) && counts(a, e)) {
+            // A file by another name holds no stream, and one past its window (or another deployment's) can't be drawn.
             continue;
         }
         let lines: Vec<Receipt> = store::read_json_strict(&f.path(), &unbrowse_files::RECEIPTS)?;
@@ -858,10 +865,10 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         // (`backstop_due`), for whatever no payee claimed: the lines that pay a wallet that only earns and has no gas,
         // whose first claim carries its listing (`showAndClaim`, spec §76 item 2), and lines whose receipt never
         // reached their payee.
-        let at = chain_time(chain).await?;
-        let due = worth && backstop_due(epoch, at);
+        let (at, length) = (chain_block(chain).await?, d.blocks_per_epoch());
+        let due = worth && backstop_due(epoch, at, length);
         // Passed lines are claimed within their window: the backstop never holds back a stream past half its last epoch.
-        sut_always!(due || !backstop_due(epoch, at), "a stream past its backstop is never held back for its gas", &serde_json::json!({ "agent": agent, "epoch": epoch, "now": now, "lines": open.len() }));
+        sut_always!(due || !backstop_due(epoch, at, length), "a stream past its backstop is never held back for its gas", &serde_json::json!({ "agent": agent, "epoch": epoch, "now": now, "lines": open.len() }));
         if !due {
             sut_reachable!("a payer's claim waited for its payees to claim first", &serde_json::json!({ "agent": agent, "epoch": epoch, "lines": open.len() }));
             return Ok(None);

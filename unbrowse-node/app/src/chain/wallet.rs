@@ -78,13 +78,18 @@ pub struct Earned {
     pub by_day: Vec<(u64, f64)>,
 }
 
+/// The seconds left in `epoch` at block `head`, on epochs of `length` blocks: what the blocks left should take at
+/// `EPOCH`'s pace, for the owner to read. Never a rule: what falls due, falls due by block.
+pub(crate) fn epoch_ends_in(epoch: u64, head: u64, length: u64) -> u64 {
+    epoch.saturating_add(1).saturating_mul(length).saturating_sub(head).saturating_mul(EPOCH) / length.max(1)
+}
+
 pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<WalletView, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
     let epoch: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
-    let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
     let acct = s.account(me).call().await.map_err(|e| e.to_string())?;
     let bond = s.bondOf(me).call().await.map_err(|e| e.to_string())?;
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
@@ -99,7 +104,7 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         chain_id: d.chain_id,
         block,
         epoch,
-        epoch_ends_in: (epoch + 1) * EPOCH - now.min((epoch + 1) * EPOCH),
+        epoch_ends_in: epoch_ends_in(epoch, block, d.blocks_per_epoch()),
         usdc: format!("{:#x}", d.usdc),
         unb: format!("{:#x}", d.unb),
         settlement: format!("{:#x}", d.settlement),
@@ -185,6 +190,7 @@ pub fn signed_unclaimed_on(epoch: u64, wallet: Option<Address>) -> f64 {
 /// named it as their server, whatever it holds on chain.
 pub(super) async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned, String> {
     use alloy::sol_types::SolEvent;
+    // A calendar day, for the owner to read: the block's date, not its epoch, which counts blocks (R1.28).
     let day_of = |n: Option<u64>| async move {
         match n {
             Some(n) => p.get_block_by_number(n.into()).await.ok().flatten().map(|b| b.header.timestamp / EPOCH).unwrap_or(0),

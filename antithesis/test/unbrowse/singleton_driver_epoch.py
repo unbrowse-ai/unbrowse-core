@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Days pass on the chain while calls and claims are in flight: the custom fault that moves Settlement's clock. The
-epoch is the block's timestamp over the epoch length, so moving the clock rolls epochs over between a call's cap read
-and its line, between a line and its claim, and past claim windows, withdrawal delays, unbonding and vesting.
-A live network never lets the node move its clock (`advance_day` is refused there); Anvil's `evm_increaseTime` is
-the chain doing it by itself.
+"""Days pass on the chain while calls and claims are in flight: the custom fault that moves Settlement's clock. An
+epoch is a count of blocks (R1.28), so mining blocks rolls epochs over between a call's cap read and its line, between
+a line and its claim, and past claim windows, withdrawal delays, unbonding and vesting. Each step first jumps the
+block timestamp by as much, in one block: what a proposer skewing the clock can do, which must move no epoch.
+A live network never lets the node move its clock (`advance_day` is refused there); Anvil's `anvil_mine` and
+`evm_increaseTime` are the chain doing it by itself.
 
 Menu axis: steps of one epoch, two (a claim window closing, a withdrawal maturing) and fifteen (a vesting epoch
 count of 14 passed), at most sixty days in all, so the agents' year-long keys never expire.
@@ -22,7 +23,7 @@ MOST_DAYS = 60
 
 def main():
     try:
-        length = C.contracts()["settlement"].call("epochLength")[0]
+        length = C.contracts()["settlement"].call("epochBlocks")[0]
     except C.ChainError:
         return
     moved = 0
@@ -34,15 +35,18 @@ def main():
         try:
             s = C.contracts()["settlement"]
             before = s.call("epoch")[0]
-            C.advance_time(step * length)
+            C.advance_time(step * C.EPOCH_SECONDS)
             after = s.call("epoch")[0]
+            head = C.block_number()
+            C.mine_epochs(step, length)
         except C.ChainError:
             continue
         # epochs-are-counted-in-blocks (spec R1.28, R0.7): one block mined after a clock jump is one block, so the
-        # epoch must not move. A contract that counts epochs from the timestamp moves it here.
-        always(after == before, "a clock jump with a single block never moves the epoch: epochs are counted in blocks (R1.28)", {"before": before, "after": after, "seconds": step * length})
+        # epoch is what the block number says, read after it so a block the nodes mined between never fails it. A
+        # contract that counts epochs from the timestamp runs ahead of it here.
+        always(after <= head // length, "a clock jump with a single block never moves the epoch: epochs are counted in blocks (R1.28)", {"before": before, "after": after, "head": head, "seconds": step * C.EPOCH_SECONDS})
         moved += step
-        reachable("the chain's clock moved epochs on while the nodes worked", {"epochs": step})
+        reachable("the chain's blocks moved epochs on while the nodes worked", {"epochs": step})
 
 
 if __name__ == "__main__":
