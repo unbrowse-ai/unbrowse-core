@@ -109,6 +109,9 @@ it starting is said. On Windows a session is ready only at the port its daemon w
 What a build says about itself is asked once per process, and the mark that it is being asked is process-wide. A page
 that finds the mark waits up to 3 s for the answer instead of going out as `HeadlessChrome`. A dropped asking takes its
 mark back.
+## Stopping a session from the dashboard (`native/stream/dashboard.rs` `kill_session`, `stop_daemon`)
+
+A daemon gets 10 s on SIGTERM to save the session and close its browser; upstream forced it after 500 ms, which lost the autosave and left Chrome running. Only a daemon answering on the session's socket is signalled: a stale pidfile can name any process by now. The session list uses the same test, and cleanup removes everything a daemon writes.
 
 ## A capture log counts as settled only once it is (`core/src/capture.rs`)
 
