@@ -833,6 +833,25 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
         if step in ("first", "replay") and check["outcome"] == "pass" and not input_name:
             check["outcome"], check["why"] = "fail", "no_bound_input"
 
+    # Results for the nonsense value may be the site's own fallback (popular items, one product it redirects to): what
+    # a site shows whatever it was asked. A second nonsense value tells it apart from a search that matched: the same
+    # answer for both, saying neither word, is the fallback, and the node handed back what the site serves. Anything
+    # else stays wrong.
+    check = next((c for c in checks if c["step"] == "no_results"), None)
+    if (check and (check.get("outcome"), check.get("why")) == ("ok_but_wrong", "results_for_nonsense") and route
+            and not stop and input_name and calls[0] < MAX_CALLS_PER_SITE):
+        other = "zq" + nonsense[:1:-1]
+        time.sleep(gap)
+        status, reply = node.call(route["id"], {input_name: as_sent(case, other)})
+        calls[0] += 1
+        again = read_answer(reply.get("data")) if reply.get("ok") else None
+        first = kept["no_results"][1]
+        same = round(overlap(first["lines"], again["lines"]), 2) if again and again["lines"] and first["lines"] else 0.0
+        says = again is not None and any(mentions(l, v) for l in first["lines"] + again["lines"] for v in (nonsense, other))
+        check["evidence"]["second_nonsense"] = {"value": other, "status": status, "ok": reply.get("ok"), "overlap": same, "says_a_nonsense_word": says}
+        if same >= 0.8 and not says:
+            check["outcome"], check["why"] = "pass", "site_fallback_same_for_any_nonsense"
+
     # A search whose every real answer was a list of records, answering the nonsense value with no list at all (a
     # cursor, a link to look elsewhere, the request said back), found nothing for it: the list is what it finds, and
     # there is none. Kubernetes' search provider answers that way.
