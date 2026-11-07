@@ -1554,7 +1554,6 @@ mod tests {
             on_load: false,
             foreign: false,
             held: vec![],
-            reads_page: false,
         };
         let mut first = plain(0, "POST", "https://shop.example/api/visitor");
         first.sets_cookie = true;
