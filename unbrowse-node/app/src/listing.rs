@@ -736,17 +736,23 @@ async fn adopt(chain: &chain::Chain, book: &mut Book, roots: &[Posted]) -> Vec<F
     placed
 }
 
-/// The reserve's roots that now hold this node's listings waiting for one: each such listing is recorded under its root
-/// and returned, ready to spread (`reserve::tick`). Nothing waits when the node posts its own.
+/// The roots that now hold this node's listings waiting for one: each such listing is recorded under its root and
+/// returned, ready to spread (`reserve::tick`). A listing can outlive its poster: sent to one that has since gone, it
+/// would wait for good, shown as listed and spread by no one. With no poster left the node posts its own root
+/// (`post_pending`), as it would have from the start (R2.19).
 pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<Proven>, String> {
-    let Some(at) = crate::reserve::endpoint() else { return Ok(vec![]) };
-    let d = chain.deployed()?;
+    let Ok(d) = chain.deployed() else { return Ok(vec![]) };
     let _held = BOOK.lock().await;
     let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
     let waiting: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none()).map(|k| k.leaf).collect();
     if waiting.is_empty() {
         return Ok(vec![]);
     }
+    let Some(at) = crate::reserve::endpoint() else {
+        post_pending(chain, keys, &mut book).await?;
+        store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
+        return Ok(book.listings.iter().filter(|k| waiting.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect());
+    };
     // A leaf the poster lost (a restart before it posted) is sent again: the poster takes each once.
     crate::reserve::send(chain, keys, &at, &waiting).await?;
     let placed = adopt(chain, &mut book, &crate::reserve::fetch_roots(&at, 0).await?).await;
