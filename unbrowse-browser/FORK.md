@@ -125,6 +125,9 @@ A browser that dies comes back from the `launch` command it came from, with its 
 ## A saved login's key is never replaced (`native/auth.rs` `find_key`, `place_key_file`)
 
 The key file is made only when no key exists anywhere. A mistyped `AGENT_BROWSER_ENCRYPTION_KEY`, or a damaged or unreadable key file, is an error, where upstream wrote a new key over the good one and left every saved login sealed with a key that was gone. A new key is written owner-only beside the file and linked into place, so it is whole from its first byte and never replaces one another process placed first.
+## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
+
+A plain refusal or a page that never answered closes the walk's tab: it shows a person nothing to do.
 
 ## A dialog belongs to the page it opened on (`native/actions.rs` `pending_dialogs`, `dialog_holds_page`)
 
