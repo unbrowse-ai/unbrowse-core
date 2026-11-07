@@ -334,6 +334,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         !tried.iter().any(|t| t.eq_ignore_ascii_case(&format!("{entry:#x}")))
             && node.share.off_until(entry, epoch).is_none()
             && node.share.refused(&v.proven.listing.content_id).is_none()
+            && node.share.resting(&v.proven.listing.content_id).is_none()
     };
     let (candidates, others): (Vec<_>, Vec<_>) =
         found.into_iter().filter(|v| usable(v)).partition(|v| !said.is_empty() && unbrowse_learn::goal::words(&v.proven.listing.terms.description) == said);
