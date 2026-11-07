@@ -7166,6 +7166,71 @@ async fn start_stateful_auth_login_server(
     (base_url, document_requests, handle)
 }
 
+/// A page whose calls to `/slow...` take a second to answer and whose other calls are quick.
+async fn start_slow_call_server() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                if path.starts_with("/slow") {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                let (kind, body) = match path.as_str() {
+                    "/" => ("text/html", "<!doctype html><title>t</title><link rel=icon href='data:,'>".to_string()),
+                    _ => ("application/json", format!("{{\"answer\":\"{}\"}}", path.trim_start_matches('/'))),
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (base_url, handle)
+}
+
+/// A HAR recording runs beside the walk on the same entries. Whatever it is asked to keep, and whenever it starts and
+/// stops, the walk keeps every call with its answer.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_har_recording_leaves_the_walk_whole() {
+    let env = EnvGuard::new(&["UNBROWSE_CAPTURE_DIR", "AGENT_BROWSER_FILE_ROOT"]);
+    let dir = tempfile::tempdir().unwrap();
+    env.set("UNBROWSE_CAPTURE_DIR", dir.path().to_str().unwrap());
+    env.set("AGENT_BROWSER_FILE_ROOT", dir.path().to_str().unwrap());
+    let har = dir.path().join("kept.har");
+    let (base_url, server) = start_slow_call_server().await;
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "navigate", "url": base_url }),
+        // Asked just before the recording starts, answered inside it.
+        json!({ "id": "3", "action": "evaluate", "script": "fetch('/slow-before').then(r => r.text()); true" }),
+        json!({ "id": "4", "action": "har_start", "content": "none" }),
+        json!({ "id": "5", "action": "evaluate", "script": "fetch('/during').then(r => r.text())" }),
+        // Asked inside the recording, answered after it stops.
+        json!({ "id": "6", "action": "evaluate", "script": "fetch('/slow-across').then(r => r.text()); true" }),
+        json!({ "id": "7", "action": "har_stop", "path": har.to_str().unwrap() }),
+        json!({ "id": "8", "action": "evaluate", "script": "fetch('/after').then(r => r.text())" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_success(&execute_command(&json!({ "id": "9", "action": "url" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "10", "action": "close" }), &mut state).await);
+    server.abort();
+    let log = std::fs::read_to_string(dir.path().join(format!("{}.jsonl", state.session_id))).unwrap_or_default();
+    for answer in ["slow-before", "during", "slow-across", "after"] {
+        assert!(log.contains(&format!("{{\\\"answer\\\":\\\"{answer}\\\"}}")), "{answer} with its answer: {log}");
+    }
+    let file = std::fs::read_to_string(&har).unwrap();
+    assert!(file.contains("/during") && !file.contains("answer"), "the recording asked for no bodies: {file}");
+}
+
 fn unique_auth_profile_name(suffix: &str) -> String {
     format!(
         "e2e-auth-login-{}-{}",
