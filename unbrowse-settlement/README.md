@@ -155,7 +155,7 @@ The bond has no price, floor or base (spec §85): the price constants and their 
 | `spentLine[key]` | each line claimed, keyed by `keccak256(payer, agent, epoch, leaf)` |
 | `_bond[wallet]` | `filled`, `joined`, `left`, `leftAt`, `tenure`: the bond is the wallet's stake on routes in `RouteStakes` (R6.24, spec §85), so this holds no price, balance or schedule of its own |
 | `_vesting[wallet][14]`, `_matured[wallet]` | claims still vesting, one bucket per epoch, and vested ones folded out |
-| `_entries[entryId]` | `contributor`, `live`, `tenure` (the contributor's tenure when listed), `domainHash`, `route` (the route whose pool its lines feed; zero would mean the entry's own id, which no entry of this deployment has: every entry is credited from a listing) |
+| `_entries[entryId]` | `contributor`, `live`, `tenure` (the contributor's tenure when listed), `used` (a claim has paid a use of it), `domainHash`, `route` (the route whose pool its lines feed; zero would mean the entry's own id, which no entry of this deployment has: every entry is credited from a listing) |
 | `feeOf[contributor]` | the contributor's fee, one price for every entry it lists |
 | `holding[holder][routeId]` | a public note that a node serves a route |
 | `escrow[domainHash]` | each domain's escrow; who it is paid to is `Domains`'s |
@@ -197,7 +197,7 @@ The bond has no price, floor or base (spec §85): the price constants and their 
 | `postRoot(root)` | anyone | records the block a listing root was first posted in. Posting it again keeps the first block |
 | `creditEntry(entryId, contributor, domainHash, route)` | `listings` only | credits an entry to the contributor of the earliest signed listing shown for its content, for the site it names; another contributor than the one holding it becomes its contributor, live, and joins the network, the entry serves `route` (`Listings.routeKeyOf(listing.routeId)`, the same key), and its passed lines start again from zero; if it had passed the gate, the wallet it leaves loses that gate on its route. A skill's listing names no site, and its entry no domain |
 | `Listings.showAndClaim(shown, terms, vs, sigs, lines, proofs)`, `Listings.show(shown)` | anyone | shows signed listings (each with its signature, root, leaf index and positional proof) and credits each content to the earliest shown, then claims the lines; a listing no earlier than the credited one is skipped unchecked. A listing shown with its terms in full makes the lines on its entry paid at its listed price checks for their payers, which the court records (`FraudCourt.showChecks`, from this call's own calldata) |
-| `Listings.correctCredit(shown)` | anyone | moves a content's credit to an earlier listing, within `CREDIT_FINAL_EPOCHS` (7) of the content's window opening; later claims pay its contributor. After that the credit is final, through `show` too (audit D-3). The window opens when a `showAndClaim` that pays a line on the entry credits it, or when its credit first moves to an earlier listing; a bare `show` opens nothing, so a copy shown before the original's first claim never turns final by waiting (2026-11-04 review, finding 7) |
+| `Listings.correctCredit(shown)` | anyone | moves a content's credit to an earlier listing, within `CREDIT_FINAL_EPOCHS` (7) of the content's window opening; later claims pay its contributor. After that the credit is final, through `show` too (audit D-3). The window opens at the first claim that pays a use of the entry, by `showAndClaim` or a plain `claimBatch` (`creditPaid`), or when its credit first moves to an earlier listing; a `show` opens nothing, so a copy shown before the original's first claim never turns final by waiting (2026-11-04 review, finding 7) |
 | `RouteStakes.holdRoute(routeId)`, `RouteStakes.releaseHold(routeId)`, `RouteStakes.holding(holder, id)` | anyone | a public note that the sender serves an entry. Decides no payout and locks nothing. On `RouteStakes`, for room in Settlement's creation code |
 | `entry(entryId)` | view | contributor, domain hash, the contributor's fee, live |
 | `entryRoute(entryId)` | view | the route the entry serves |
@@ -530,8 +530,8 @@ capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `ans
 | `SitePolicySet(domainHash, floor, executePrice, delisted, hosts)` | `setSitePolicy` |
 
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
-`LeanSettlement` 23,091 / 40,067 (1,485 bytes of room under EIP-170); `Domains` 22,382 / 36,475; `Listings` 11,775 /
-12,038 (inside Settlement's creation code); `RouteStakes` 17,615 / 41,857 (7,295 bytes of room under EIP-3860: its
+`LeanSettlement` 23,327 / 38,400 (1,249 bytes of room under EIP-170); `Domains` 22,382 / 36,475; `Listings` 9,823 /
+10,121 (inside Settlement's creation code); `RouteStakes` 17,615 / 41,857 (7,295 bytes of room under EIP-3860: its
 creation code carries `FraudCourt`'s); `FraudCourt` 23,445 / 23,843; `Bounties` 10,557 / 18,371 (7 November 2026).
 The compiler writes an external call's code out again at every place it is made, so Settlement makes each call it
 needs in more than one place from one private function (`_stakeFor`, `_assigned`, `_quote` and the others): that freed
@@ -1018,7 +1018,7 @@ skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and not
   a fetched body whose call goes to another site than its listing names (`recipe::into_route`), so no honest payer's
   line pays it, but a payer that skips the node can; closing it on chain needs a proof that binds a route's hosts to
   its site. Inside `CREDIT_FINAL_EPOCHS` an earlier root still takes a content's credit (R2.18 as written), so a
-  squatter with a guessed body can still take an entry in its first 7 epochs (D-3), and a copier that pays a line of its own on its copy, from a second wallet of its own, in the same `showAndClaim` that first shows it opens the window itself: the original must then contest within 7 epochs (finding 7b; nodes don't call `correctCredit` yet). Since the external security review round 3, 2026-11-04, only a passed line paying at least the contributor's fee, from another payer than the listing's wallet, opens it (`Listings._pays`): a line of nothing, or one the copier pays its own entry, opens nothing. A key a wallet granted and hasn't
+  squatter with a guessed body can still take an entry in its first 7 epochs (D-3), and a copier that pays a line of its own on its copy, from a second wallet of its own, in the same `showAndClaim` that first shows it opens the window itself: the original must then contest within 7 epochs (finding 7b; a node contests for its own listings, `listing::contest`). Since the external security review round 3, 2026-11-04, only a passed line paying at least the contributor's fee, from another payer than the contributor, opens it (`LeanSettlement._claim`, `Listings.creditPaid`): a line of nothing, or one the copier pays its own entry, opens nothing. A key a wallet granted and hasn't
   revoked still speaks for it in a fraud proof (R-7: revoke a leaked key at once). The 18 Lows and 15 Infos of the
   report are not addressed here.
 
@@ -1052,7 +1052,7 @@ regression test built from its PoC's walk, named for the property that stops it.
 | D-3 | credit final after `CREDIT_FINAL_EPOCHS` (partly: see above) | `test_aFinalCreditCantBeTakenByAnEarlierRoot` |
 | D-5 | node-side check only (see above) | `recipe::a_body_never_runs_under_a_site_it_doesnt_call` |
 | 2026-11-04 #7a | a witness is excluded as a key of the requester's or wallet's only while that key is granted, unrevoked, unexpired and has signed for it (`linked`) | `test_http_aClaimantCannotExcludeWitnessesByGrantingThemKeys`, `test_http_aRevokedOrExpiredKeyNoLongerLinksAWitness` |
-| 2026-11-04 #7b | the credit window opens at a paying claim's credit or the first correction, not at a bare `show` | `test_aCopyShownBeforeTheFirstClaimNeverBecomesFinal` |
+| 2026-11-04 #7b | the credit window opens at the first paid use or the first correction, not at a `show` | `test_aCopyShownBeforeTheFirstClaimNeverBecomesFinal`, `test_aCreditGoesFinalAfterAPaidPlainClaim` |
 
 ## Licence
 
