@@ -52,6 +52,7 @@ code is what runs, and these docs describe the code.
 | | [SHARING.md](SHARING.md) | What a route's body is and may never carry, signed listings, automatic sharing and its opt-outs, how a caller pays for and runs another's route, delisting |
 | | [LISTINGS.md](LISTINGS.md) | Listing peer to peer: signed listings credited at first claim from posted roots, earliest root wins, `correctCredit`; what Settlement has, what the node still needs, gas, migration |
 | | [MONEY.md](MONEY.md) | Every action that needs gas or tokens, measured; where a fee goes; paying its own way; decimals; known gaps |
+| | [STAKE-ROUTES.md](STAKE-ROUTES.md) | The next deployment, chosen and not built: no credit, bounties pay for builds out of escrow, nodes post bounties where a route is missing, the contributor share goes to stake; what changes in each contract and the node, and what's open |
 | **Operating** | [OPERATIONS.md](OPERATIONS.md) | The operator's runbook: build flags, releases, deploying a network, the landing site, CI, running a node as a service, go-live checklists |
 | | [TESTING.md](TESTING.md) | Every test suite and how to run it: cargo, the Anvil tests, forge and gas scripts, the SDKs, the UI, zig, the landing worker, the Antithesis harness |
 

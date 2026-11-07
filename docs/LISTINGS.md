@@ -4,7 +4,8 @@ How a route gets listed today, how it is listed once listing is peer to peer, wh
 node, what it saves, and how the move happens without breaking a node that still lists the old way. Written for
 engineers changing Settlement or the node's listing code. The normative rules are protocol R2.14 to R2.21 and R2.14a
 (spec §38.2, §70.1 item 4); what a listing record carries is in [SHARING.md §3](SHARING.md); what any of it costs is
-in [MONEY.md](MONEY.md).
+in [MONEY.md](MONEY.md). The next deployment keeps listing as it is but credits no income to a listing
+([STAKE-ROUTES.md](STAKE-ROUTES.md), chosen 7 November 2026, not built).
 
 - [1. Today](#1-today)
 - [2. The target](#2-the-target)

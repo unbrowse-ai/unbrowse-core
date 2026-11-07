@@ -10,6 +10,10 @@ stand-in pool `Pool.sol` and the test tokens. Each one's functions, events and i
 the network, holding) and `main.rs` (the owner commands and the background loop). The map of the whole system is
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
+The next deployment changes where the contributor share goes: no credit to a route's lister, all of it to the
+route's stake, and bounties posted where a route is missing ([STAKE-ROUTES.md](STAKE-ROUTES.md), chosen 7 November
+2026, not built). This page describes what runs today.
+
 - [1. Three balances](#1-three-balances)
 - [2. Every action that needs funds](#2-every-action-that-needs-funds)
 - [3. Where money flows](#3-where-money-flows)

@@ -49,6 +49,7 @@
 * [Sharing routes](SHARING.md)
 * [Listings without an on-chain write](LISTINGS.md)
 * [Money](MONEY.md)
+* [Stake routes (next deployment)](STAKE-ROUTES.md)
 
 ## Operating
 
