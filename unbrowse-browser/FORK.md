@@ -146,6 +146,15 @@ was not retried", and the daemon's exit then removes the socket and pid file a n
 the graceful shutdown before a restart, now wait up to 5 s until the socket refuses, the `.pid` file is gone and the
 process has exited.
 
+## An install is done when the binary runs (`scripts/postinstall.js`)
+
+Upstream's postinstall read a file being there as done. A refused download left an empty file, a cut one left part of
+one, and the next install called either ready. It also repointed the global command at the binary after a failed
+download, and into a project's `node_modules` on any project install. Now a binary is ready when `--version` runs. A
+download is written beside it and moved into place only once all of it arrived and it runs, and the global command is
+touched only by the global package, after a download that worked. The download itself is still unverified: upstream's
+releases publish no checksums, and this script fetches from upstream, not from this fork's releases.
+
 ## A command's files stay inside one root (`cli/src/native/file_root.rs`)
 
 A daemon command may come from an agent, so the files it names are confined to one declared root: `AGENT_BROWSER_FILE_ROOT`, or `~/.agent-browser/files` when unset. That covers the paths `screenshot` (and `--screenshot-dir`), `pdf`, `network har stop` and `diff screenshot --output` write, and the files `upload` and `diff screenshot --baseline` read. A relative path is taken from the working directory when that is inside the root, else from the root. Anything that resolves outside it, through `..` or a symlink, is refused. Writes never follow a symlink at the file itself, and a timestamped default name is created exclusively. `AGENT_BROWSER_FILE_ROOT=/` is the owner's opt-in to upstream's any-path behaviour.
