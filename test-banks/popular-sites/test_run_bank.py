@@ -236,8 +236,8 @@ class RunTests(unittest.TestCase):
         self.assertEqual(site["phase"], "fresh")
 
     def test_the_same_answer_for_any_nonsense_is_the_sites_fallback(self):
-        popular = page("trending", "Popular kettle stand", "Bestselling mug", "Gift card")
-        answers = dict(GOOD, zqnonsense=popular, zqesnesnon=popular)
+        popular = ["Popular kettle stand", "Bestselling mug", "Gift card", "Travel flask", "Tea towel set"]
+        answers = dict(GOOD, zqnonsense=page("You searched for zqnonsense", *popular), zqesnesnon=page("You searched for zqesnesnon", *popular))
         site = run(FakeNode(answers, ROUTE))
         check = next(c for c in site["checks"] if c["step"] == "no_results")
         self.assertEqual((check["outcome"], check["why"]), ("pass", "site_fallback_same_for_any_nonsense"), check)
