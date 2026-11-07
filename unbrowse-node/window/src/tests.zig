@@ -249,6 +249,25 @@ test "a field follows the node until the owner types in it" {
     try std.testing.expectEqualStrings("0.7", field.text());
 }
 
+test "a grant running out is said on Money without opening Advanced" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.link_status, "{\"owner\":\"0xabcdef0123456789abcdef0123456789abcdef01\"}");
+    a.store.put(.owner_nodes, "{\"wallet\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"deposit_usdc\":5,\"keys\":[],\"renew_by\":2000000000}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2000 });
+    defer t.deinit();
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(!a.money_advanced);
+    try std.testing.expect(t.containsText("After that they pay from this node's own balance."));
+    try t.clickText("Renew");
+    try std.testing.expectEqualStrings("wallet_renew {}", a.store.lastLog());
+}
+
 test "a walk under way when the line drops stops saying Walking, until it is heard from again" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
