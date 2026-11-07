@@ -93,7 +93,7 @@ export function Settings() {
       </div>
 
       <Advanced>
-        <EarnSection settings={s} save={save} />
+        <EarnSection settings={s} />
         <Section title="The deposit" last>
           <Field
             label="Keep this much in the deposit"
@@ -172,7 +172,8 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
  *  before it is turned on. The budget starts at 0 and the node never picks one: turning the switch on asks for it, and
  *  nothing is saved until the owner gives a budget above 0 (`earn_from_use`). The node stakes only UNB it holds
  *  unstaked. */
-function EarnSection({ settings: s, save }: { settings: SettingsData; save: (patch: Partial<SettingsData>) => Promise<void> }) {
+function EarnSection({ settings: s }: { settings: SettingsData }) {
+  const node = useNode();
   const w = useLive<WalletData>("wallet", undefined, 30000);
   const act = useAction();
   const budget = s.auto_stake_unb ?? 0;
@@ -186,7 +187,7 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
     if (!ok) return;
     if (!(await act.run("earn", "earn_from_use", { on: true, budget_unb: n }))) return;
     setAsking(false);
-    await save({ auto_stake_unb: n });
+    node.settings.reload();
   };
   return (
     <Section title="Earn from routes I use">
@@ -207,7 +208,7 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
           if (v) setAsking(true);
           else {
             setAsking(false);
-            void act.run("earn", "earn_from_use", { on: false }).then((r) => r && save({ auto_stake_unb: 0 }));
+            void act.run("earn", "earn_from_use", { on: false }).then((r) => r && node.settings.reload());
           }
         }}
       />
@@ -236,7 +237,7 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
           key={budget}
           onBlur={(e) => {
             const v = Number(e.target.value.trim());
-            if (Number.isFinite(v) && v >= 0 && v !== budget) void act.run("earn", "earn_from_use", { on: v > 0, budget_unb: v > 0 ? v : null }).then((r) => r && save({ auto_stake_unb: v }));
+            if (Number.isFinite(v) && v >= 0 && v !== budget) void act.run("earn", "earn_from_use", { on: v > 0, budget_unb: v > 0 ? v : null }).then((r) => r && node.settings.reload());
           }}
           hint="0 turns it off"
         />

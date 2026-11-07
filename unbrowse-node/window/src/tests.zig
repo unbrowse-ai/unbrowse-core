@@ -249,6 +249,12 @@ test "a field follows the node until the owner types in it" {
     try std.testing.expectEqualStrings("0.7", field.text());
 }
 
+test "a cash-out with nothing vested doesn't read as sent" {
+    const cashedOut = @import("app.zig").cashedOut;
+    try std.testing.expectEqualStrings("Nothing was ready to cash out yet.", cashedOut("\"\""));
+    try std.testing.expectEqualStrings("Sent.", cashedOut("\"0xabc\""));
+}
+
 test "a grant running out is said on Money without opening Advanced" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
