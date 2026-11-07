@@ -3424,7 +3424,9 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         } else if let Some(ref mut mgr) = state.browser {
             mgr.has_process_exited() || !mgr.is_connection_alive().await
         } else {
-            true
+            // A Safari or iOS session has no CDP browser: that's the session working. Launching one here sent the rest of
+            // it to a local Chrome while the backend still said WebDriver.
+            state.webdriver_backend.is_none()
         }
     } else {
         false
@@ -16683,6 +16685,35 @@ mod tests {
             !restarted_path.exists(),
             "failed preflight must not create the replacement output"
         );
+    }
+
+    /// A session on the WebDriver backend lasts past its first command, and its commands stay on that backend.
+    #[tokio::test]
+    async fn a_webdriver_session_stays_on_webdriver() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_RUNTIME_DIR"]);
+        let runtime = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_RUNTIME_DIR", runtime.path().to_str().unwrap());
+        guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/nonexistent/no-chrome-here");
+        let (port, server) = start_webdriver_response_server(vec![(
+            "/session/test-session/url",
+            json!({ "value": "https://example.com/app" }),
+        )])
+        .await;
+        let mut state = DaemonState::new();
+        state.backend_type = BackendType::WebDriver;
+        state.webdriver_backend = Some(WebDriverBackend::new(
+            crate::native::webdriver::client::WebDriverClient::new_with_session(
+                port,
+                "test-session".to_string(),
+            ),
+        ));
+
+        let resp = execute_command(&json!({ "id": "1", "action": "url" }), &mut state).await;
+
+        assert_eq!(resp["success"], true, "got: {resp}");
+        assert_eq!(resp["data"]["url"], "https://example.com/app");
+        assert!(state.browser.is_none(), "no local Chrome may take the session over");
+        assert_eq!(server.await.unwrap(), 1);
     }
 
     #[tokio::test]
