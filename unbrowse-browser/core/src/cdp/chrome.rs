@@ -972,6 +972,21 @@ fn keep_password_prompts_off(user_data_dir: &Path) {
     let _ = std::fs::write(&file, prefs.to_string());
 }
 
+/// Whether a live Chrome holds the profile. Chrome listens on a socket the profile links to for as long as it runs, so
+/// a connection says it is there now, where the lock and link it leaves behind after a crash say only that it was.
+/// The link is followed by hand: it points somewhere short, and the path through a profile may be too long to connect.
+#[cfg(unix)]
+fn profile_held(user_data_dir: &Path) -> bool {
+    std::fs::read_link(user_data_dir.join("SingletonSocket"))
+        .is_ok_and(|socket| std::os::unix::net::UnixStream::connect(socket).is_ok())
+}
+
+/// Chrome keeps no such socket here: a second browser finds out for itself, and says so as it exits.
+#[cfg(not(unix))]
+fn profile_held(_user_data_dir: &Path) -> bool {
+    false
+}
+
 fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<ChromeProcess, String> {
     let ChromeArgs {
         args,
@@ -979,16 +994,27 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
         temp_user_data_dir,
     } = build_chrome_args(options)?;
 
-    // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind).
-    // Puppeteer does similar cleanup before spawning.
-    let _ = std::fs::remove_file(user_data_dir.join("DevToolsActivePort"));
-    keep_password_prompts_off(&user_data_dir);
-
     let cleanup_temp_dir = |dir: &Option<PathBuf>| {
         if let Some(ref d) = dir {
             let _ = std::fs::remove_dir_all(d);
         }
     };
+
+    // A profile opens in one browser. A second one started on it gives no debugger: it exits 21, or, when both have
+    // windows, hands its arguments to the first (a new window in a browser someone may be using) and exits 0. So none is
+    // started, and the profile's files stay as the running browser has them: its port file is the only way back to it.
+    if profile_held(&user_data_dir) {
+        cleanup_temp_dir(&temp_user_data_dir);
+        return Err(format!(
+            "the profile at {} is already open in a running browser: close that browser, or connect to it",
+            user_data_dir.display()
+        ));
+    }
+
+    // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind).
+    // Puppeteer does similar cleanup before spawning.
+    let _ = std::fs::remove_file(user_data_dir.join("DevToolsActivePort"));
+    keep_password_prompts_off(&user_data_dir);
 
     #[cfg(target_os = "linux")]
     let temp_nss_home = match resolve_prepared_nss_home(options) {
@@ -1055,6 +1081,14 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
         format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
     })?;
 
+    // A runtime-dir Chrome may be reattached by a later daemon; record which
+    // process it is so that daemon can tell it from whatever else answers on
+    // its port. Written before the port file: a daemon that dies between the two
+    // leaves a Chrome a later one can still prove is its own.
+    if options.profile.is_none() {
+        write_runtime_pid(&user_data_dir, child.id());
+    }
+
     // Shared overall deadline so we don't double-wait (poll + stderr fallback).
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
 
@@ -1066,13 +1100,6 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
             return Err(e);
         }
     };
-
-    // A runtime-dir Chrome may be reattached by a later daemon; record which
-    // process it is so that daemon can tell it from whatever else answers on
-    // its port.
-    if options.profile.is_none() {
-        write_runtime_pid(&user_data_dir, child.id());
-    }
 
     #[cfg(unix)]
     let pgid = {
@@ -2143,6 +2170,26 @@ mod tests {
     }
 
     use super::*;
+
+    /// The marks a dead browser leaves in a profile say it was there, not that it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_is_held_only_while_something_listens_on_its_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let socket = elsewhere.path().join("s");
+        assert!(!profile_held(dir.path()), "a new profile is nobody's");
+        let listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::os::unix::fs::symlink(&socket, dir.path().join("SingletonSocket")).unwrap();
+        assert!(profile_held(dir.path()));
+        drop(listening);
+        // Another test forking at this moment holds the listener until its child execs, so this is given a moment.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while profile_held(dir.path()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!profile_held(dir.path()), "nobody listens: the link is what a crash left");
+    }
     use crate::test_utils::EnvGuard;
 
     #[test]
