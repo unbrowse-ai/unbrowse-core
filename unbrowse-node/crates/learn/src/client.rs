@@ -646,7 +646,6 @@ impl Fetch for Runner {
     }
 
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-        }
         let with_cookies = self.with_session_cookies(req);
         let req = &with_cookies;
         let plain = self.transport.fetch(req)?;
