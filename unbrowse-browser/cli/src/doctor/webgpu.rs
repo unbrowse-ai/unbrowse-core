@@ -167,11 +167,10 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
     let page_path = work_dir.join("probe.html");
     let shot_path = work_dir.join("probe.png");
 
-    // Armed after `ensure_daemon` succeeds; Drop closes the scratch session,
-    // cleans sidecar files, and removes the probe directory on every path
-    // out of this function.
-    let mut guard = ProbeGuard {
-        session: None,
+    // Armed before `ensure_daemon`: one that times out can leave a daemon behind. Drop closes the scratch session,
+    // cleans sidecar files, and removes the probe directory on every path out of this function.
+    let _guard = ProbeGuard {
+        session: Some(session.clone()),
         work_dir: work_dir.clone(),
     };
 
@@ -250,7 +249,6 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
         );
         return;
     }
-    guard.session = Some(session.clone());
     let launch_cmd = json!({
         "id": new_id(),
         "action": "launch",

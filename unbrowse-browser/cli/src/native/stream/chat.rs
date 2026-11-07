@@ -616,13 +616,36 @@ fn chat_command_args_with(
     Ok(args)
 }
 
-/// Sessions this chat process started, which it may keep driving.
-static CHAT_STARTED_SESSIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Sessions this chat process started, each with the daemon that came of it once one has been seen. A name is not a
+/// grant: the session can close, and the owner's next daemon under that name is theirs.
+static CHAT_STARTED_SESSIONS: std::sync::Mutex<Vec<(String, Option<u32>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether the chat may drive a session, from the grant it `held` (with the daemon it was for, if seen) and the daemon
+/// `running` under that name; and what it holds after. A session not running is this call's to start. A running one is
+/// the chat's only if it is the daemon the grant was for.
+fn chat_grant(held: Option<Option<u32>>, running: Option<u32>) -> (bool, Option<Option<u32>>) {
+    match (held, running) {
+        (_, None) => (true, Some(None)),
+        (Some(None), Some(pid)) => (true, Some(Some(pid))),
+        (Some(Some(granted)), Some(pid)) if granted == pid => (true, Some(Some(pid))),
+        _ => (false, None),
+    }
+}
+
+/// The daemon now answering for a session, if one is.
+fn running_daemon(session: &str) -> Option<u32> {
+    if !crate::connection::daemon_ready(session) {
+        return None;
+    }
+    let path = crate::connection::get_socket_dir().join(format!("{session}.pid"));
+    Some(std::fs::read_to_string(path).ok().and_then(|pid| pid.trim().parse().ok()).unwrap_or(0))
+}
 
 /// A session other than the chat's own is the chat's only when the chat
-/// started it: it is not running yet (this call starts it), or an earlier call
-/// from this process started it. A running session someone else started, such
-/// as another tool's logged-in browser, is out of reach.
+/// started it: it is not running yet (this call starts it), or it is the very
+/// daemon an earlier call from this process started. A running session someone
+/// else started, such as another tool's logged-in browser, is out of reach,
+/// also when it took a name the chat once used.
 fn chat_may_use_session(target: &str) -> bool {
     if target.is_empty() || target.starts_with('-') {
         return false;
@@ -630,14 +653,33 @@ fn chat_may_use_session(target: &str) -> bool {
     let mut started = CHAT_STARTED_SESSIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if started.iter().any(|name| name == target) {
-        return true;
+    let held = started.iter().find(|(name, _)| name == target).map(|(_, daemon)| *daemon);
+    let (allowed, now_held) = chat_grant(held, running_daemon(target));
+    started.retain(|(name, _)| name != target);
+    if let Some(daemon) = now_held {
+        started.push((target.to_string(), daemon));
     }
-    if crate::connection::daemon_ready(target) {
-        return false;
+    allowed
+}
+
+/// After a call, ties a grant to the daemon the call left running, or ends it if none is: a call that closed the session
+/// or never started one leaves nothing for the chat to keep.
+fn settle_chat_grant(args: &[String]) {
+    let Some(target) = args.iter().position(|word| word == "--session").and_then(|at| args.get(at + 1)) else {
+        return;
+    };
+    let mut started = CHAT_STARTED_SESSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(at) = started.iter().position(|(name, _)| name == target) else {
+        return;
+    };
+    match running_daemon(target) {
+        Some(pid) => started[at].1 = started[at].1.or(Some(pid)),
+        None => {
+            started.remove(at);
+        }
     }
-    started.push(target.to_string());
-    true
 }
 
 pub(crate) async fn execute_chat_tool(session: &str, command: &str) -> String {
@@ -653,8 +695,12 @@ pub(crate) async fn execute_chat_tool(session: &str, command: &str) -> String {
     let mut cmd = tokio::process::Command::new(&exe);
     super::strip_server_env(&mut cmd);
     cmd.args(&args);
+    // A call given up on by the chat's timeout stops here, not at some later point nobody is watching.
+    cmd.kill_on_drop(true);
 
-    match cmd.output().await {
+    let output = cmd.output().await;
+    settle_chat_grant(&args);
+    match output {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -683,6 +729,7 @@ async fn stream_gateway_response(
         std::collections::HashMap::new();
     let mut byte_stream = gw_response.bytes_stream();
     let mut buffer = String::new();
+    let mut finished = false;
 
     while let Some(chunk_result) = byte_stream.next().await {
         let chunk = match chunk_result {
@@ -719,6 +766,7 @@ async fn stream_gateway_response(
             let Ok(sse_json) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
+            finished |= sse_json.pointer("/choices/0/finish_reason").is_some_and(|reason| !reason.is_null());
             let delta = sse_json
                 .get("choices")
                 .and_then(|c| c.get(0))
@@ -798,6 +846,16 @@ async fn stream_gateway_response(
     if text_started {
         let ev = format!("data: {}\n\n", json!({"type":"text-end","id":text_part_id}));
         let _ = stream.write_all(ev.as_bytes()).await;
+    }
+    // The stream stopped with neither of the marks of an answer that ended: what came is a part, and shown as the whole
+    // it would read as what the model meant. A tool call in it has only part of its arguments, so it doesn't run.
+    if !finished {
+        let ev = format!(
+            "data: {}\n\n",
+            json!({"type":"error","errorText":"The model's answer was cut off before it finished."})
+        );
+        let _ = stream.write_all(ev.as_bytes()).await;
+        return Vec::new();
     }
     let mut indices: Vec<usize> = tool_call_args.keys().copied().collect();
     indices.sort();
@@ -1083,7 +1141,10 @@ pub(super) async fn handle_chat_request(
             .await
             {
                 Ok(r) => r,
-                Err(_) => "Tool execution timed out after 60 seconds.".to_string(),
+                Err(_) => {
+                    "Tool execution timed out after 60 seconds. A command the browser had already taken may still finish."
+                        .to_string()
+                }
             };
 
             let frontend_output = enrich_tool_output(&result);
@@ -1117,6 +1178,79 @@ pub(super) async fn handle_chat_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a gateway sent, as the chat's browser would receive it.
+    async fn relay_gateway_answer(sent: &'static str) -> (String, Vec<(String, String, String)>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", gateway.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = gateway.accept().await.unwrap();
+            let mut request = vec![0u8; 2048];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(format!("{head}{sent}").as_bytes()).await;
+        });
+        let response = reqwest::get(&url).await.unwrap();
+
+        let browser = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut outgoing = tokio::net::TcpStream::connect(browser.local_addr().unwrap()).await.unwrap();
+        let (mut incoming, _) = browser.accept().await.unwrap();
+        let calls = stream_gateway_response(&mut outgoing, response).await;
+        drop(outgoing);
+        let mut relayed = String::new();
+        incoming.read_to_string(&mut relayed).await.unwrap();
+        (relayed, calls)
+    }
+
+    /// An answer that stops part way is said to have, and a tool call left half written doesn't run.
+    #[tokio::test]
+    async fn an_answer_cut_off_by_the_gateway_is_never_shown_as_whole() {
+        let cut = "data: {\"choices\":[{\"delta\":{\"content\":\"The total is\"}}]}\n\n\
+                   data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"run\",\"arguments\":\"{\\\"comm\"}}]}}]}\n\n";
+        let (relayed, calls) = relay_gateway_answer(cut).await;
+        assert!(relayed.contains("cut off"), "{relayed}");
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_ended_says_nothing_of_being_cut_off() {
+        let marked = "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"}}]}\n\ndata: [DONE]\n\n";
+        let by_reason = "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\n";
+        for ended in [marked, by_reason] {
+            let (relayed, _) = relay_gateway_answer(ended).await;
+            assert!(relayed.contains("Done") && !relayed.contains("cut off"), "{relayed}");
+        }
+    }
+
+    /// A grant is for the daemon the chat started. The name alone reaches nothing once the owner's daemon has it.
+    #[test]
+    fn a_grant_ends_with_the_daemon_it_was_for() {
+        assert_eq!(chat_grant(None, None), (true, Some(None)), "not running: this call starts it");
+        assert_eq!(chat_grant(Some(None), Some(7)), (true, Some(Some(7))), "the daemon the call started");
+        assert_eq!(chat_grant(Some(Some(7)), Some(7)), (true, Some(Some(7))));
+        assert_eq!(chat_grant(Some(Some(7)), Some(8)), (false, None), "another's daemon under the same name");
+        assert_eq!(chat_grant(None, Some(8)), (false, None), "never the chat's");
+        assert_eq!(chat_grant(Some(Some(7)), None), (true, Some(None)), "gone: starting it again is starting it");
+    }
+
+    /// The same through the gate itself, against the session files a daemon leaves.
+    #[cfg(unix)]
+    #[test]
+    fn the_chat_cannot_reach_a_daemon_that_took_a_name_it_once_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let name = "chat-grant-work";
+
+        assert!(chat_may_use_session(name), "not running: the chat may start it");
+        let _socket = std::os::unix::net::UnixListener::bind(dir.path().join(format!("{name}.sock"))).unwrap();
+        std::fs::write(dir.path().join(format!("{name}.pid")), "1111").unwrap();
+        assert!(chat_may_use_session(name), "the daemon it started");
+
+        std::fs::write(dir.path().join(format!("{name}.pid")), "2222").unwrap();
+        assert!(!chat_may_use_session(name), "the owner's daemon now has the name");
+    }
 
     #[test]
     fn chat_allows_webmcp_command() {

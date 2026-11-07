@@ -8038,6 +8038,81 @@ async fn e2e_auth_login_waits_for_delayed_spa_form_render() {
 // Origin-scoped --headers tests
 // ---------------------------------------------------------------------------
 
+/// A page with a link to a file the browser saves.
+async fn start_download_site() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let wants_file = String::from_utf8_lossy(&buf[..n]).starts_with("GET /report.csv");
+                let (head, body) = if wants_file {
+                    ("Content-Type: text/csv\r\nContent-Disposition: attachment; filename=\"report.csv\"", "a,b\n")
+                } else {
+                    ("Content-Type: text/html", "<!doctype html><a id=\"file\" href=\"/report.csv\">report</a>")
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\n{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (base_url, handle)
+}
+
+/// `download` names its own file, then leaves the browser saving as the launch set it: a later download lands in the
+/// launch's folder under its own name, not in `download`'s folder under a guid.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_download_leaves_later_downloads_as_they_were() {
+    let (site, server) = start_download_site().await;
+    let launch_folder = tempfile::tempdir().unwrap();
+    let command_folder = tempfile::tempdir().unwrap();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "headless": true,
+                "downloadPath": launch_folder.path().to_string_lossy()
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": format!("{site}/") }), &mut state).await);
+    let named = command_folder.path().join("mine.csv");
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "download", "selector": "#file", "path": named.to_string_lossy() }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(named.exists(), "`download` must save under the name it was given");
+
+    assert_success(&execute_command(&json!({ "id": "4", "action": "click", "selector": "#file" }), &mut state).await);
+
+    let later = launch_folder.path().join("report.csv");
+    for _ in 0..50 {
+        if later.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let left: Vec<_> = std::fs::read_dir(command_folder.path()).unwrap().flatten().map(|f| f.file_name()).collect();
+    assert!(later.exists(), "the later download must follow the launch; `download`'s folder holds {left:?}");
+
+    let _ = execute_command(&json!({ "id": "5", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
 /// Headers passed via --headers on open persist for subsequent same-origin
 /// navigations (the core regression from the Rust rewrite).
 #[tokio::test]
@@ -10381,6 +10456,73 @@ async fn e2e_recording_honors_requested_fps() {
 
 /// Verify that an output path without an extension is rejected before the
 /// recording context exists: no new tab, no file, nothing to stop.
+/// A stand-in for ffmpeg, so the take's lifecycle can run where ffmpeg isn't installed: it saves what it's piped.
+fn fake_ffmpeg_on_path(guard: &EnvGuard<'static>) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("ffmpeg");
+    std::fs::write(&fake, "#!/bin/sh\n[ \"$1\" = -version ] && exit 0\nfor a; do out=$a; done\ncat > \"$out\"\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    guard.set("PATH", &format!("{}:/usr/bin:/bin", dir.path().display()));
+    dir
+}
+
+/// `record restart` is told to go to a page that can't load: the take it would have ended is still recording.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_restart_that_cannot_navigate_keeps_the_take() {
+    let guard = EnvGuard::new(&["PATH"]);
+    let files = fake_ffmpeg_on_path(&guard);
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true, "args": ["--no-sandbox", "--disable-dev-shm-usage"] }),
+            &mut state,
+        )
+        .await,
+    );
+    let first = files.path().join("first.webm").to_string_lossy().into_owned();
+    let second = files.path().join("second.webm").to_string_lossy().into_owned();
+    assert_success(&execute_command(&json!({ "id": "2", "action": "recording_start", "path": first }), &mut state).await);
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "recording_restart", "path": second, "url": "http://127.0.0.1:1/" }),
+        &mut state,
+    )
+    .await;
+
+    assert_eq!(resp["success"], false, "got: {resp}");
+    assert!(state.recording_state.active, "the take being kept must not stop for a restart that failed");
+    assert_eq!(state.recording_state.output_path, first);
+    let take = execute_command(&json!({ "id": "4", "action": "recording_stop" }), &mut state).await;
+    assert_success(&take);
+    assert_eq!(get_data(&take)["path"], first);
+    let _ = execute_command(&json!({ "id": "5", "action": "close" }), &mut state).await;
+}
+
+/// `close` finishes a take and says where it went; the next `record start` isn't told one is active.
+#[tokio::test]
+#[ignore]
+async fn e2e_close_finishes_a_take() {
+    let guard = EnvGuard::new(&["PATH"]);
+    let files = fake_ffmpeg_on_path(&guard);
+    let mut state = DaemonState::new();
+    let launch = json!({ "id": "1", "action": "launch", "headless": true, "args": ["--no-sandbox", "--disable-dev-shm-usage"] });
+    assert_success(&execute_command(&launch, &mut state).await);
+    let path = files.path().join("take.webm").to_string_lossy().into_owned();
+    assert_success(&execute_command(&json!({ "id": "2", "action": "recording_start", "path": path }), &mut state).await);
+
+    let closed = execute_command(&json!({ "id": "3", "action": "close" }), &mut state).await;
+
+    assert_success(&closed);
+    assert!(closed["warning"].as_str().unwrap_or_default().contains(&path), "got: {closed}");
+    assert!(!std::fs::read(&path).unwrap().is_empty(), "the file must be finished");
+    assert_success(&execute_command(&launch, &mut state).await);
+    let next = files.path().join("next.webm").to_string_lossy().into_owned();
+    assert_success(&execute_command(&json!({ "id": "4", "action": "recording_start", "path": next }), &mut state).await);
+    let _ = execute_command(&json!({ "id": "5", "action": "close" }), &mut state).await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_recording_rejects_extensionless_path_before_context() {
@@ -13555,6 +13697,72 @@ async fn e2e_removeinitscript_roundtrip() {
 // silently acting on another session's tab.
 // ---------------------------------------------------------------------------
 
+/// A site whose page starts a worker, and the worker asks the site for something.
+async fn start_worker_site() -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let (kind, body) = match path.as_str() {
+                    "/worker.js" => ("text/javascript", "fetch('/from-worker').then(r => r.text()).then(t => postMessage(t));"),
+                    "/from-worker" => ("application/json", "{\"said\":\"by-the-worker\"}"),
+                    _ => ("text/html", "<!doctype html><title>w</title>"),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (base_url, asked, handle)
+}
+
+/// What a page's worker asks a site for is the page's traffic. A worker has its own session, so it reached neither the
+/// request list nor the HAR, and a call a site makes from a worker was never seen.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_workers_calls_reach_the_request_log() {
+    let (site, asked, server) = start_worker_site().await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": format!("{site}/") }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "3", "action": "har_start" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "4", "action": "requests" }), &mut state).await);
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "5",
+                "action": "evaluate",
+                "script": "new Promise(ok => { window.w = new Worker('/worker.js'); w.onmessage = e => ok(e.data); })"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(asked.lock().unwrap().iter().any(|path| path == "/from-worker"), "the fixture's worker never called");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let listed = execute_command(&json!({ "id": "6", "action": "requests", "filter": "from-worker" }), &mut state).await;
+    assert_eq!(get_data(&listed)["requests"].as_array().map(Vec::len), Some(1), "got: {listed}");
+    let entry = state.har_entries.iter().find(|entry| entry.url.ends_with("/from-worker")).expect("the HAR must hold the worker's call");
+    assert!(entry.response_body.as_deref().unwrap_or_default().contains("by-the-worker"), "its answer too");
+
+    let _ = execute_command(&json!({ "id": "7", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
 /// Environment guard for binding tests: isolated socket dir (so binding
 /// files cannot leak between test runs) plus per-session env vars.
 /// A forward proxy that asks nothing itself, for a site behind it that asks for a login: what `Authorization` it was sent.
@@ -13787,6 +13995,100 @@ fn load_binding(session: &str, expect: &str) -> super::tab_binding::TabBinding {
     super::tab_binding::load(session)
         .expect("binding file should be readable")
         .expect(expect)
+}
+
+/// `--pin-tab` holds on a browser the daemon launched, as on one it attached to: the bound tab closing is `tab_gone`,
+/// never a quiet move to the tab beside it.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_pin_holds_on_a_browser_the_daemon_launched() {
+    let (guard, _dir) = binding_test_env();
+    guard.set("AGENT_BROWSER_SESSION", "e2e-pin-launched");
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "headless": true,
+                "pinTab": true,
+                "args": ["--no-sandbox", "--disable-dev-shm-usage"]
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": "data:text/html,pinned-page" }),
+            &mut state,
+        )
+        .await,
+    );
+    let binding = load_binding("e2e-pin-launched", "the launched page should be bound");
+    assert!(binding.pinned);
+
+    let client = state.browser.as_ref().unwrap().client.clone();
+    client
+        .send_command("Target.createTarget", Some(json!({ "url": "data:text/html,neighbour" })), None)
+        .await
+        .unwrap();
+    client
+        .send_command("Target.closeTarget", Some(json!({ "targetId": binding.target_id })), None)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let resp = current_url(&mut state, "3").await;
+    assert_eq!(resp["code"], "tab_gone", "got: {resp}");
+
+    let _ = execute_command(&json!({ "id": "4", "action": "close" }), &mut state).await;
+}
+
+/// A crashed renderer says so at the next command instead of taking that command's whole timeout, and `reload` is a way
+/// back.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_crashed_tab_says_so_and_a_reload_brings_it_back() {
+    let (guard, _dir) = binding_test_env();
+    guard.set("AGENT_BROWSER_SESSION", "e2e-crashed");
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "headless": true,
+                "args": ["--no-sandbox", "--disable-dev-shm-usage"]
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": "data:text/html,<title>alive</title>" }),
+            &mut state,
+        )
+        .await,
+    );
+    let (client, session) = {
+        let mgr = state.browser.as_ref().unwrap();
+        (mgr.client.clone(), mgr.active_session_id().unwrap().to_string())
+    };
+    let _ = client.send_command_no_wait("Page.crash", None, Some(&session)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+
+    let asked = std::time::Instant::now();
+    let resp = execute_command(&json!({ "id": "3", "action": "evaluate", "script": "1" }), &mut state).await;
+    assert_eq!(resp["code"], "tab_crashed", "got: {resp}");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(2), "took {:?}", asked.elapsed());
+
+    assert_success(&execute_command(&json!({ "id": "4", "action": "tab_list" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "5", "action": "reload" }), &mut state).await);
+    assert_evaluate(&mut state, "6", "document.title", json!("alive")).await;
+
+    let _ = execute_command(&json!({ "id": "7", "action": "close" }), &mut state).await;
 }
 
 #[tokio::test]
@@ -14647,6 +14949,184 @@ async fn e2e_http_basic_credentials_reach_the_log_as_their_name() {
     server.abort();
     assert!(log.to_lowercase().contains("authorization"), "the log keeps the header: {log}");
     assert!(!log.contains(&STANDARD.encode("me:Basic-Pass-41")), "{log}");
+}
+
+/// A mark left on an element is what a page back from the back-forward cache holds: the clean-up after a click that
+/// navigated ran on the next page. It must not pick the element of the next command.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_mark_left_on_a_page_never_picks_the_next_element() {
+    let page = "data:text/html,<button data-agent-browser-located=true onclick=\"window.pressed='first'\">a</button><button onclick=\"window.pressed='second'\">b</button>";
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": page }), &mut state).await);
+    let nth = json!({ "id": "3", "action": "nth", "selector": "button", "index": 1, "subaction": "click" });
+    assert_success(&execute_command(&nth, &mut state).await);
+    assert_evaluate(&mut state, "4", "window.pressed", json!("second")).await;
+    let text = json!({ "id": "5", "action": "getbytext", "text": "b", "subaction": "click" });
+    assert_success(&execute_command(&text, &mut state).await);
+    assert_evaluate(&mut state, "6", "window.pressed", json!("second")).await;
+    assert_success(&execute_command(&json!({ "id": "7", "action": "close" }), &mut state).await);
+}
+
+/// A click that opens a confirm leaves the page blocked: taking the mark off can't wait for it, and the command holds
+/// the state lock while it does.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_located_click_that_opens_a_dialog_answers_at_once() {
+    let page = "data:text/html,<button onclick=\"confirm('sure?')\">go</button>";
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": page }), &mut state).await);
+    let text = json!({ "id": "3", "action": "getbytext", "text": "go", "subaction": "click" });
+    let clicked = tokio::time::timeout(std::time::Duration::from_secs(8), execute_command(&text, &mut state))
+        .await
+        .expect("the mark's clean-up waited on a page a dialog holds");
+    assert_success(&clicked);
+    assert_success(&execute_command(&json!({ "id": "4", "action": "dialog", "response": "dismiss" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "5", "action": "close" }), &mut state).await);
+}
+
+/// `frame` says where commands act, so a locator finds and marks there, where its action then looks.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_locator_acts_in_the_selected_frame() {
+    let page = "data:text/html,<button onclick=\"window.pressed='top'\">go</button><iframe id=f srcdoc=\"<button onclick=&quot;parent.pressed='frame'&quot;>go</button>\"></iframe>";
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": page }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "3", "action": "frame", "selector": "#f" }), &mut state).await);
+    let text = json!({ "id": "4", "action": "getbytext", "text": "go", "subaction": "click" });
+    assert_success(&execute_command(&text, &mut state).await);
+    let nth = json!({ "id": "5", "action": "nth", "selector": "button", "index": 0, "subaction": "text" });
+    assert_success(&execute_command(&nth, &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "6", "action": "mainframe" }), &mut state).await);
+    assert_evaluate(&mut state, "7", "window.pressed", json!("frame")).await;
+    assert_success(&execute_command(&json!({ "id": "8", "action": "close" }), &mut state).await);
+}
+
+/// A page that says what the pointer did, and a box on it.
+const POINTER_PAGE: &str = "data:text/html,<title>p</title><div id=box style='position:fixed;left:0;top:0;width:300px;height:300px'>x</div><div id=there style='position:fixed;left:400px;top:0;width:100px;height:100px'>y</div><script>window.said=[];for(const n of ['mousedown','mouseup','mousemove'])addEventListener(n,e=>said.push(n+':'+e.buttons))</script>";
+
+async fn launch_on_pointer_page() -> DaemonState {
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": POINTER_PAGE }), &mut state).await);
+    state
+}
+
+async fn a_command_answers(cmd: Value, state: &mut DaemonState) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(8), execute_command(&cmd, state))
+        .await
+        .expect("a sync dialog holds the event's ack: the command has to stop at the dialog, not wait it out")
+}
+
+/// A confirm in a mousedown handler blocks the page, so Chrome never acks the press. The command says so at once.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_mousedown_that_opens_a_dialog_answers_at_once() {
+    let mut state = launch_on_pointer_page().await;
+    let arm = "addEventListener('mousedown',()=>confirm('sure?'))";
+    assert_success(&execute_command(&json!({ "id": "3", "action": "evaluate", "script": arm }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "4", "action": "mousemove", "x": 50, "y": 50 }), &mut state).await);
+
+    let pressed = a_command_answers(json!({ "id": "5", "action": "mousedown" }), &mut state).await;
+    assert_success(&pressed);
+    assert_eq!(pressed["data"]["dialogOpened"], json!(true), "{pressed}");
+    assert_eq!(state.mouse_state.buttons, 1, "the press reached the page: its button is down until mouseup");
+
+    assert_success(&execute_command(&json!({ "id": "6", "action": "dialog", "response": "accept" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "7", "action": "mouseup" }), &mut state).await);
+    assert_eq!(state.mouse_state.buttons, 0);
+    assert_success(&execute_command(&json!({ "id": "8", "action": "close" }), &mut state).await);
+}
+
+/// A dialog on a drag's press stops the drag, and the button goes up once the dialog does.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_drag_stopped_by_a_dialog_lets_go_when_it_ends() {
+    let mut state = launch_on_pointer_page().await;
+    let arm = "addEventListener('mousedown',()=>confirm('sure?'))";
+    assert_success(&execute_command(&json!({ "id": "3", "action": "evaluate", "script": arm }), &mut state).await);
+
+    let drag = json!({ "id": "4", "action": "drag", "source": "#box", "target": "#there" });
+    let dragged = a_command_answers(drag, &mut state).await;
+    assert_success(&dragged);
+    assert_eq!(dragged["data"]["dragged"], json!(false), "{dragged}");
+    assert_eq!(dragged["data"]["dialogOpened"], json!(true), "{dragged}");
+
+    assert_success(&execute_command(&json!({ "id": "5", "action": "dialog", "response": "accept" }), &mut state).await);
+    assert_evaluate(&mut state, "6", "1", json!(1)).await;
+    assert_eq!(state.mouse_state.buttons, 0, "the button stayed down");
+    assert_evaluate(&mut state, "7", "said.includes('mouseup:0')", json!(true)).await;
+    assert_success(&execute_command(&json!({ "id": "8", "action": "close" }), &mut state).await);
+}
+
+/// A press Chrome refused pressed nothing.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_mouse_event_chrome_refused_changes_nothing_here() {
+    let mut state = launch_on_pointer_page().await;
+    let refused = json!({ "id": "3", "action": "input_mouse", "type": "notAnEvent", "x": 77, "y": 88, "buttons": 1 });
+    let answer = execute_command(&refused, &mut state).await;
+    assert_eq!(answer["success"], json!(false), "{answer}");
+    assert_eq!((state.mouse_state.x, state.mouse_state.y, state.mouse_state.buttons), (0.0, 0.0, 0));
+    assert_success(&execute_command(&json!({ "id": "4", "action": "close" }), &mut state).await);
+}
+
+/// Chrome keeps a pointer for each page. A button held on one tab must not make another tab's moves read as a drag, and
+/// it is still held on its own tab when that tab comes back.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_button_held_on_one_tab_is_not_held_on_another() {
+    let mut state = launch_on_pointer_page().await;
+    assert_success(&execute_command(&json!({ "id": "3", "action": "mousemove", "x": 50, "y": 50 }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "4", "action": "mousedown" }), &mut state).await);
+
+    assert_success(&execute_command(&json!({ "id": "5", "action": "tab_new", "url": POINTER_PAGE }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "6", "action": "mousemove", "x": 60, "y": 60 }), &mut state).await);
+    assert_evaluate(&mut state, "7", "said.join()", json!("mousemove:0")).await;
+
+    assert_success(&execute_command(&json!({ "id": "8", "action": "tab_switch", "tabId": "t1" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "9", "action": "mousemove", "x": 70, "y": 70 }), &mut state).await);
+    assert_evaluate(&mut state, "10", "said.at(-1)", json!("mousemove:1")).await;
+    assert_success(&execute_command(&json!({ "id": "11", "action": "mouseup" }), &mut state).await);
+    assert_evaluate(&mut state, "12", "said.at(-1)", json!("mouseup:0")).await;
+    assert_success(&execute_command(&json!({ "id": "13", "action": "close" }), &mut state).await);
+}
+
+/// A tab that closes itself on the press leaves the drag with nowhere to go: the failure says so, and no button stays
+/// down for the next page.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_drag_that_fails_after_its_press_leaves_no_button_down() {
+    let mut state = launch_on_pointer_page().await;
+    assert_success(&execute_command(&json!({ "id": "3", "action": "tab_new", "url": POINTER_PAGE }), &mut state).await);
+    let arm = "addEventListener('mousedown',()=>close())";
+    assert_success(&execute_command(&json!({ "id": "4", "action": "evaluate", "script": arm }), &mut state).await);
+
+    let drag = json!({ "id": "5", "action": "drag", "source": "#box", "target": "#there" });
+    let dragged = a_command_answers(drag, &mut state).await;
+    assert_eq!(dragged["success"], json!(false), "the page went: {dragged}");
+    assert_eq!(state.mouse_state.buttons, 0, "the button stayed down");
+    let _ = execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await;
+}
+
+/// `frame` says where commands act: a wait for text, or for a condition, is answered by the selected frame, whatever the
+/// top page holds.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_wait_for_text_or_a_condition_reads_the_selected_frame() {
+    let page = "data:text/html,<title>t</title><iframe id=f srcdoc=\"<script>window.ready=1;document.addEventListener('DOMContentLoaded',()=>document.body.append('only here'))</script>\"></iframe>";
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": page }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "3", "action": "frame", "selector": "#f" }), &mut state).await);
+    let text = json!({ "id": "4", "action": "wait", "text": "only here", "timeout": 2000 });
+    assert_success(&execute_command(&text, &mut state).await);
+    let condition = json!({ "id": "5", "action": "wait", "function": "window.ready === 1", "timeout": 2000 });
+    assert_success(&execute_command(&condition, &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await);
 }
 
 /// A page whose `/slow` answers after 2.5 s.

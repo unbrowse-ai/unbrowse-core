@@ -93,6 +93,27 @@ fn a_second_daemon_for_a_session_leaves_the_owners_files_alone() {
     assert!(said.contains("Failed to bind"), "{said:?}");
 }
 
+/// What a daemon was started with is on disk before it answers, whatever becomes of the CLI that started it: a next CLI
+/// that found nothing there would stop a healthy daemon, and its browser with it.
+#[test]
+fn a_daemon_writes_down_what_it_was_started_with_before_it_answers() {
+    let tmp = TempDir::new().unwrap();
+    let mut cmd = Command::new(BIN);
+    isolated(&mut cmd, &tmp);
+    let _daemon = Daemon(
+        cmd.env("AGENT_BROWSER_DAEMON", "1")
+            .env("AGENT_BROWSER_SESSION", SESSION)
+            .env("AGENT_BROWSER_DAEMON_CONFIG", "the-fingerprint")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the daemon's socket", || listening(&file(&tmp, "sock")));
+    assert_eq!(std::fs::read_to_string(file(&tmp, "config")).ok().as_deref(), Some("the-fingerprint"));
+}
+
 /// A daemon nobody can reach (its socket was removed) still owns its session. The next command stops it instead of
 /// leaving it running beside a new one, where its exit would later remove the new one's files.
 #[test]
@@ -107,19 +128,6 @@ fn a_daemon_nobody_can_reach_is_stopped_before_a_new_one_starts() {
     assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
 
     wait_for("the unreachable daemon to stop", || exited(&mut unreachable));
-}
-
-/// `close` with no daemon has nothing to do, and says so without starting one. A daemon writes its log as it starts, so
-/// the log's absence says none did.
-#[test]
-fn a_close_with_nothing_to_close_starts_no_daemon() {
-    let tmp = TempDir::new().unwrap();
-    let mut close = Command::new(BIN);
-    isolated(&mut close, &tmp);
-    let done = close.args(["--session", SESSION, "--json", "close"]).env("AGENT_BROWSER_DEBUG", "1").output().unwrap();
-    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
-    assert!(String::from_utf8_lossy(&done.stdout).contains("\"closed\":true"), "{}", String::from_utf8_lossy(&done.stdout));
-    assert!(!file(&tmp, "log").exists(), "a daemon was started to be closed");
 }
 
 /// A process of no concern to this test's sessions, standing where a reused pid would.
@@ -173,4 +181,17 @@ fn dashboard_stop_leaves_alone_a_process_a_stale_pid_file_names() {
 
     thread::sleep(Duration::from_millis(200));
     assert!(!exited(&mut unrelated), "dashboard stop signalled a process that isn't the dashboard");
+}
+
+/// `close` with no daemon has nothing to do, and says so without starting one. A daemon writes its log as it starts, so
+/// the log's absence says none did.
+#[test]
+fn a_close_with_nothing_to_close_starts_no_daemon() {
+    let tmp = TempDir::new().unwrap();
+    let mut close = Command::new(BIN);
+    isolated(&mut close, &tmp);
+    let done = close.args(["--session", SESSION, "--json", "close"]).env("AGENT_BROWSER_DEBUG", "1").output().unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    assert!(String::from_utf8_lossy(&done.stdout).contains("\"closed\":true"), "{}", String::from_utf8_lossy(&done.stdout));
+    assert!(!file(&tmp, "log").exists(), "a daemon was started to be closed");
 }

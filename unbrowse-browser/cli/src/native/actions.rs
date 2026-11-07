@@ -266,6 +266,17 @@ impl HarContentMode {
 const HAR_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Total budget for embedded bodies across one recording session.
 const HAR_MAX_TOTAL_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// Requests `network requests` can list. Tracking never switches off once on, and a stream keeps it on for the daemon's
+/// life, so what it keeps has to have an end: each entry holds its headers and POST body.
+const MAX_TRACKED_REQUESTS: usize = 5_000;
+
+/// Add a request, dropping the oldest tenth when full so the list isn't shifted for every request.
+fn track_request(requests: &mut Vec<TrackedRequest>, request: TrackedRequest) {
+    if requests.len() >= MAX_TRACKED_REQUESTS {
+        requests.drain(..MAX_TRACKED_REQUESTS / 10);
+    }
+    requests.push(request);
+}
 
 pub struct RouteEntry {
     pub url_pattern: String,
@@ -398,6 +409,23 @@ fn is_active_iframe_network_event(
     tracking_enabled
         && method.starts_with("Network.")
         && session_id.is_some_and(|sid| active_iframe_sessions.contains(sid))
+}
+
+/// Unbrowse fork: whether this is a network event from a worker of a page being recorded: the active page, or any of them
+/// while capture is on (`every_tab`), which records every tab.
+fn is_recorded_worker_network_event(
+    method: &str,
+    session_id: Option<&str>,
+    tracking_enabled: bool,
+    worker_sessions: &HashMap<String, String>,
+    active_page: Option<&str>,
+    every_tab: bool,
+) -> bool {
+    tracking_enabled
+        && method.starts_with("Network.")
+        && session_id
+            .and_then(|sid| worker_sessions.get(sid))
+            .is_some_and(|page| every_tab || active_page == Some(page.as_str()))
 }
 
 fn active_frame_scope_may_have_changed(drained: &DrainedEvents) -> bool {
@@ -711,13 +739,18 @@ pub struct PerBrowser {
     /// Background task that auto-accepts `alert` and `beforeunload` dialogs
     /// so they never block the agent.
     dialog_handler_task: Option<tokio::task::JoinHandle<()>>,
+    /// The pointer on the active page. Chrome keeps one for each page, so a button held on one tab is not held on
+    /// another: `mouse_on_other_pages` keeps the rest, and `follow_pointer_to_active_page` swaps them.
     pub mouse_state: MouseState,
+    mouse_on_other_pages: HashMap<String, MouseState>,
+    /// The page `mouse_state` is the pointer of.
+    mouse_page: Option<String>,
     /// The JavaScript dialogs (alert/confirm/prompt) now open, at most one on each page or frame: a dialog pauses the
     /// page it opened on, whichever tab is active.
     pub pending_dialogs: Vec<PendingDialog>,
-    /// A mouse button left logically down because a dialog opened between
-    /// mousePressed and mouseReleased; released when the dialog is resolved.
-    pub pending_pointer_release: Option<super::interaction::PendingRelease>,
+    /// Mouse buttons left logically down because a dialog opened between
+    /// mousePressed and mouseReleased, each released once no dialog holds its page.
+    pub pending_pointer_releases: Vec<super::interaction::PendingRelease>,
     /// Hash of launch options used for the current browser, for relaunch detection.
     launch_hash: Option<u64>,
     /// Whether browser-level auto-attach has been enabled for the current
@@ -733,9 +766,15 @@ pub struct PerBrowser {
     /// Unbrowse fork: the page that opened each page found by event (target id to its opener's), so
     /// a popup is its session's ([`session_page`]).
     opened_from: HashMap<String, String>,
+    /// Unbrowse fork: each worker's CDP session and the page session it attached under. A worker's requests are reported on
+    /// its own session, so this is how they are told from another tab's.
+    worker_sessions: HashMap<String, String>,
     /// Unbrowse fork: set once a command names its tab: the browser is shared by sessions, and a
     /// page found by event no longer becomes the active one by itself.
     tabs_by_session: bool,
+    /// Unbrowse fork: the page sessions whose renderer crashed and has not loaded anything since.
+    /// The session and its tab stay listed, so nothing else says the page will never answer.
+    crashed_pages: HashSet<String>,
 }
 
 pub struct DaemonState {
@@ -1106,6 +1145,43 @@ impl DaemonState {
 
     fn reset_input_state(&mut self) {
         self.mouse_state = MouseState::default();
+        self.mouse_on_other_pages.clear();
+        self.mouse_page = None;
+    }
+
+    /// Makes `mouse_state` the active page's pointer, keeping the one it was. A new page's starts with nothing held.
+    fn follow_pointer_to_active_page(&mut self) {
+        let Some(mgr) = self.browser.as_ref() else { return };
+        let active = mgr.active_target_id().ok().map(String::from);
+        if active == self.per_browser.mouse_page {
+            return;
+        }
+        let per_browser = &mut self.per_browser;
+        if let Some(left) = per_browser.mouse_page.take() {
+            per_browser.mouse_on_other_pages.insert(left, per_browser.mouse_state);
+        }
+        per_browser.mouse_on_other_pages.retain(|page, _| mgr.has_target(page));
+        per_browser.mouse_state = active
+            .as_ref()
+            .and_then(|page| per_browser.mouse_on_other_pages.remove(page))
+            .unwrap_or_default();
+        per_browser.mouse_page = active;
+    }
+
+    /// Records a button let go on the page or frame `session_id`, which needn't be the active one.
+    fn button_let_go(&mut self, session_id: &str) {
+        let elsewhere = self.browser.as_ref().and_then(|mgr| {
+            let page = self.per_browser.mouse_on_other_pages.keys().find(|page| mgr.session_id_for_target(page) == Some(session_id));
+            page.cloned()
+        });
+        if let Some(mouse) = elsewhere.and_then(|page| self.per_browser.mouse_on_other_pages.get_mut(&page)) {
+            mouse.buttons = 0;
+            return;
+        }
+        self.per_browser.mouse_state.buttons = 0;
+        if let Ok(mut cursor) = self.recording_state.shared_cursor.lock() {
+            cursor.record(self.per_browser.mouse_state.x, self.per_browser.mouse_state.y, 0);
+        }
     }
 
     /// Create state with an optional stream client slot and server instance
@@ -1204,6 +1280,11 @@ impl DaemonState {
                         let target_needs_controls = target_info
                             .as_ref()
                             .is_some_and(target_supports_network_controls);
+                        // A worker is paused until the resume below, and its first request is often its first line.
+                        // Not waited on: a paused service worker doesn't answer, and this task answers every Fetch pause.
+                        if target_info.as_ref().is_some_and(target_is_worker_like) {
+                            let _ = client.send_command_no_wait("Network.enable", None, Some(&sid)).await;
+                        }
 
                         let df = domain_filter.read().await.clone();
                         let has_proxy_creds = proxy_credentials.read().await.is_some();
@@ -1498,6 +1579,34 @@ impl DaemonState {
 
     async fn stop_recording_task(&mut self) -> Result<(), String> {
         recording::stop_recording_task(&mut self.recording_state).await
+    }
+
+    /// Close the take now and keep how it ended for the next response and the next `record stop`.
+    async fn close_take(&mut self) {
+        let task = self.stop_recording_task().await;
+        let stopped = recording::recording_stop(&mut self.recording_state);
+        self.recording_state.ended = Some(recording::EndedTake {
+            outcome: recording::take_outcome(task, stopped),
+            told: false,
+        });
+        if let Some(ref server) = self.stream_server {
+            server.set_recording(false, &self.engine).await;
+        }
+    }
+
+    /// A take whose capture task ended by itself is over, whatever `active` said: the stream stops showing it as
+    /// recording, and a new take can start.
+    pub(crate) async fn notice_ended_take(&mut self) {
+        if self.recording_state.take_has_ended() {
+            self.close_take().await;
+        }
+    }
+
+    /// The warning for a take that ended with nobody asking, once.
+    fn ended_take_warning(&mut self) -> Option<String> {
+        let ended = self.recording_state.ended.as_mut().filter(|ended| !ended.told)?;
+        ended.told = true;
+        Some(recording::ended_take_warning(&ended.outcome))
     }
 
     pub async fn drain_cdp_events_background(&mut self) -> Result<(), String> {
@@ -2194,6 +2303,10 @@ impl DaemonState {
                                         attached_page_sessions.push((target_info, sid.to_string()));
                                     }
                                     Ok(target_info) if target_is_worker_like(&target_info) => {
+                                        self.per_browser.worker_sessions.insert(
+                                            sid.to_string(),
+                                            event.session_id.clone().unwrap_or_default(),
+                                        );
                                         attached_worker_sessions
                                             .push((target_info, sid.to_string()));
                                     }
@@ -2210,6 +2323,7 @@ impl DaemonState {
                             {
                                 // Chrome says no more about a dialog on a page that has gone.
                                 self.per_browser.pending_dialogs.retain(|d| d.session_id.as_deref() != Some(sid));
+                                self.per_browser.worker_sessions.remove(sid);
                                 if let Some(frame_id) =
                                     self.per_browser.iframe_sessions
                                         .iter()
@@ -2285,7 +2399,17 @@ impl DaemonState {
                                 || self.per_browser.iframe_sessions.values().any(|known| known == sid)
                         });
 
-                    if !session_matches && !iframe_network_event && !webmcp_event && !dialog_event {
+                    let worker_network_event = !session_matches
+                        && is_recorded_worker_network_event(
+                            &event.method,
+                            event.session_id.as_deref(),
+                            self.har_recording || self.request_tracking,
+                            &self.per_browser.worker_sessions,
+                            self.browser.as_ref().and_then(|browser| browser.active_session_id().ok()),
+                            self.capture.is_some(),
+                        );
+
+                    if !session_matches && !iframe_network_event && !worker_network_event && !webmcp_event && !dialog_event {
                         continue;
                     }
 
@@ -2313,6 +2437,16 @@ impl DaemonState {
                         "WebMCP.toolResponded" => {
                             self.webmcp.apply_response(event.params.clone());
                         }
+                        "Inspector.targetCrashed" => {
+                            if let Some(session_id) = event.session_id.as_deref() {
+                                self.per_browser.crashed_pages.insert(session_id.to_string());
+                            }
+                        }
+                        "Inspector.targetReloadedAfterCrash" => {
+                            if let Some(session_id) = event.session_id.as_deref() {
+                                self.per_browser.crashed_pages.remove(session_id);
+                            }
+                        }
                         "Page.frameNavigated" => {
                             if let Some(frame) = event.params.get("frame") {
                                 let session_id = event.session_id.as_deref().unwrap_or_default();
@@ -2329,6 +2463,9 @@ impl DaemonState {
                                 ) {
                                     self.webmcp
                                         .update_frame_origin(session_id, frame_id, &origin);
+                                }
+                                if frame.get("parentId").is_none() {
+                                    self.per_browser.crashed_pages.remove(session_id);
                                 }
                             }
                         }
@@ -2516,7 +2653,7 @@ impl DaemonState {
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .map(|d| d.as_millis() as u64)
                                         .unwrap_or(0);
-                                    self.tracked_requests.push(TrackedRequest {
+                                    track_request(&mut self.tracked_requests, TrackedRequest {
                                         url,
                                         method,
                                         headers,
@@ -3070,6 +3207,11 @@ async fn close_active_provider_session(state: &mut DaemonState) -> Result<(), St
 }
 
 pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
+    // Before the browser goes: the task ends its screencast and ffmpeg finishes the file. Left running, it waited on a
+    // page that was gone, the file was never finished and `record start` said a recording was active.
+    if state.recording_state.active {
+        state.close_take().await;
+    }
     let browser = state.browser.take();
     state.per_browser = PerBrowser::default();
     state.webmcp.clear_all();
@@ -3434,7 +3576,9 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         } else if let Some(ref mut mgr) = state.browser {
             mgr.has_process_exited() || !mgr.is_connection_alive().await
         } else {
-            true
+            // A Safari or iOS session has no CDP browser: that's the session working. Launching one here sent the rest of
+            // it to a local Chrome while the backend still said WebDriver.
+            state.webdriver_backend.is_none()
         }
     } else {
         false
@@ -3538,6 +3682,11 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         if let Err(e) = enter_tab(state, label).await {
             return error_response(&id, &super::browser::to_ai_friendly_error(&e));
         }
+    }
+    state.follow_pointer_to_active_page();
+
+    if let Some(error) = crashed_page_refusal(state, action) {
+        return error_response(&id, &error);
     }
 
     // WebDriver backend: reject unsupported CDP-only actions
@@ -3867,6 +4016,11 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         }
     }
 
+    state.notice_ended_take().await;
+    if let Some(warning) = state.ended_take_warning() {
+        add_warning(&mut resp, warning);
+    }
+
     if let Some(ref server) = state.stream_server {
         let duration_ms = cmd_start.elapsed().as_millis() as u64;
         let success = resp
@@ -3886,6 +4040,14 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
     }
 
     resp
+}
+
+/// Add to a response's warning without replacing one already there.
+fn add_warning(resp: &mut Value, warning: String) {
+    let said = resp.get("warning").and_then(Value::as_str).map(|earlier| format!("{earlier} {warning}"));
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("warning".to_string(), json!(said.unwrap_or(warning)));
+    }
 }
 
 fn auto_launch_error_context(has_cdp: bool) -> &'static str {
@@ -4018,6 +4180,22 @@ async fn apply_tab_binding_on_attach(state: &mut DaemonState) -> Result<bool, St
         }
     }
     Ok(established)
+}
+
+/// Put a browser this daemon just launched under the session's tab rules. They ran only on attach, so `--pin-tab` on a
+/// launched browser was recorded and never enforced: the bound tab closing moved the session to its neighbour. A fresh
+/// Chrome holds only the blank page it started with, and that page is the session's. A surviving runtime Chrome can hold
+/// other sessions' tabs, so reattaching to one is any other attach.
+async fn bind_launched_browser(state: &mut DaemonState) -> Result<(), String> {
+    if state.browser.as_ref().is_some_and(BrowserManager::is_cdp_connection) {
+        apply_tab_binding_on_attach_or_rollback(state).await?;
+        return Ok(());
+    }
+    let pin = state.pin_tab;
+    if let Some(ref mut mgr) = state.browser {
+        mgr.set_pin_tab(pin);
+    }
+    Ok(())
 }
 
 /// Run `apply_tab_binding_on_attach`, but tear the connection down on failure.
@@ -4922,6 +5100,7 @@ async fn auto_launch_inner(
     state.subscribe_to_browser_events();
     state.start_fetch_handler();
     state.start_dialog_handler();
+    bind_launched_browser(state).await?;
     state.update_stream_client().await;
     install_network_controls_or_close(state, has_proxy_auth).await?;
 
@@ -5929,6 +6108,7 @@ async fn handle_launch_inner(cmd: &Value, state: &mut DaemonState) -> Result<Val
     state.subscribe_to_browser_events();
     state.start_fetch_handler();
     state.start_dialog_handler();
+    bind_launched_browser(state).await?;
     state.update_stream_client().await;
 
     // Install containment before loading state or running user init scripts.
@@ -6995,7 +7175,7 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     );
 
     if result.dialog_opened {
-        state.pending_pointer_release = result.pending_release;
+        state.pending_pointer_releases.extend(result.pending_release);
         return Ok(json!({ "clicked": selector, "dialogOpened": true }));
     }
     Ok(json!({ "clicked": selector }))
@@ -7023,7 +7203,7 @@ async fn handle_dblclick(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         &state.recording_state.shared_cursor,
     );
     if result.dialog_opened {
-        state.pending_pointer_release = result.pending_release;
+        state.pending_pointer_releases.extend(result.pending_release);
         return Ok(json!({ "clicked": selector, "dialogOpened": true }));
     }
     Ok(json!({ "clicked": selector }))
@@ -7307,7 +7487,17 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     let timeout_ms = state.timeout_ms(cmd);
 
     if let Some(text) = cmd.get("text").and_then(|v| v.as_str()) {
-        wait_for_text(&mgr.client, &session_id, text, timeout_ms).await?;
+        let wanted = serde_json::to_string(text).unwrap_or_default();
+        wait_in_active_frame(
+            &mgr.client,
+            &session_id,
+            state.active_frame_id.as_deref(),
+            &state.iframe_sessions,
+            &format!("(document.body.innerText || '').includes({wanted})"),
+            &format!("(doc.body.innerText || '').includes({wanted})"),
+            timeout_ms,
+        )
+        .await?;
         return Ok(json!({ "waited": "text", "text": text }));
     }
 
@@ -7348,7 +7538,18 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     }
 
     if let Some(fn_str) = cmd.get("function").and_then(|v| v.as_str()) {
-        wait_for_function(&mgr.client, &session_id, fn_str, timeout_ms).await?;
+        let source = serde_json::to_string(fn_str).unwrap_or_default();
+        wait_in_active_frame(
+            &mgr.client,
+            &session_id,
+            state.active_frame_id.as_deref(),
+            &state.iframe_sessions,
+            &format!("!!({fn_str})"),
+            // A same-process frame has no session to evaluate in: its own window's `eval` is how to run there.
+            &format!("!!doc.defaultView.eval({source})"),
+            timeout_ms,
+        )
+        .await?;
         return Ok(json!({ "waited": "function" }));
     }
 
@@ -7660,6 +7861,26 @@ async fn wait_for_function(
     poll_until_true(client, session_id, &check_fn, timeout_ms).await
 }
 
+/// Waits for a condition where `frame <sel>` points, as element resolution does. `page_check` is the expression for a
+/// page or a frame with its own session, `doc_check` the same for a same-process frame, reached through `doc`.
+async fn wait_in_active_frame(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    frame_id: Option<&str>,
+    iframe_sessions: &HashMap<String, String>,
+    page_check: &str,
+    doc_check: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    match frame_id {
+        Some(frame_id) => match iframe_sessions.get(frame_id) {
+            Some(frame_session) => poll_until_true(client, frame_session, page_check, timeout_ms).await,
+            None => poll_frame_until_true(client, session_id, frame_id, doc_check, timeout_ms).await,
+        },
+        None => poll_until_true(client, session_id, page_check, timeout_ms).await,
+    }
+}
+
 /// wait_for_selector inside a same-process iframe selected via `frame <sel>`:
 /// polls through the owner element's contentDocument, which stays correct
 /// even if the frame navigates (the getter re-resolves every poll).
@@ -7671,8 +7892,6 @@ async fn wait_for_selector_in_frame(
     state: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let owner_object_id =
-        super::element::frame_owner_object_id(client, session_id, frame_id).await?;
     let sel = serde_json::to_string(selector).unwrap_or_default();
     let check = match state {
         "attached" => format!("!!doc.querySelector({sel})"),
@@ -7695,6 +7914,20 @@ async fn wait_for_selector_in_frame(
             }})()"#,
         ),
     };
+    poll_frame_until_true(client, session_id, frame_id, &check, timeout_ms).await
+}
+
+/// Polls `check`, an expression on `doc`, in a same-process frame. It goes through the owner element's contentDocument,
+/// which stays correct even if the frame navigates (the getter re-resolves every poll).
+async fn poll_frame_until_true(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    frame_id: &str,
+    check: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let owner_object_id =
+        super::element::frame_owner_object_id(client, session_id, frame_id).await?;
     let function = format!(
         "function() {{ const doc = this.contentDocument; if (!doc) return false; return {check}; }}",
     );
@@ -8627,6 +8860,78 @@ async fn handle_set_media(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     Ok(json!({ "set": true }))
 }
 
+/// What a download event says about the download a click started.
+#[derive(Debug, PartialEq)]
+enum DownloadNews {
+    Began(String),
+    Completed,
+    Canceled,
+    Nothing,
+}
+
+/// Read a download event for the download on `page_session`. Browser-domain events can arrive with no session, and any tab
+/// can raise one, so the guid is what ties them to this download: a page's own `downloadWillBegin` names it, and another
+/// download finishing says nothing about this one. Reading that as done renamed a file Chrome was still writing.
+fn download_news(event: &CdpEvent, page_session: &str, ours: Option<&str>) -> DownloadNews {
+    let on_our_page = event.session_id.as_deref() == Some(page_session);
+    let guid = event.params.get("guid").and_then(Value::as_str);
+    match event.method.as_str() {
+        "Page.downloadWillBegin" if on_our_page => guid.map_or(DownloadNews::Nothing, |g| DownloadNews::Began(g.to_string())),
+        "Browser.downloadWillBegin" if ours.is_none() => {
+            guid.map_or(DownloadNews::Nothing, |g| DownloadNews::Began(g.to_string()))
+        }
+        "Browser.downloadProgress" | "Page.downloadProgress"
+            if (event.method.starts_with("Browser.") || on_our_page) && (guid.is_none() || guid == ours) =>
+        {
+            match event.params.get("state").and_then(Value::as_str) {
+                Some("completed") => DownloadNews::Completed,
+                Some("canceled") => DownloadNews::Canceled,
+                _ => DownloadNews::Nothing,
+            }
+        }
+        _ => DownloadNews::Nothing,
+    }
+}
+
+/// Wait for the download a click on `page_session` started. Returns its guid, when one was seen.
+async fn wait_for_download_to_end(
+    rx: &mut broadcast::Receiver<CdpEvent>,
+    page_session: &str,
+    within: tokio::time::Duration,
+) -> Result<Option<String>, String> {
+    let deadline = tokio::time::Instant::now() + within;
+    let mut guid: Option<String> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("Timeout waiting for download to complete".to_string());
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(event)) => match download_news(&event, page_session, guid.as_deref()) {
+                DownloadNews::Began(began) => guid = Some(began),
+                DownloadNews::Completed => return Ok(guid),
+                DownloadNews::Canceled => return Err("Download was canceled".to_string()),
+                DownloadNews::Nothing => {}
+            },
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(_)) => return Err("Event stream closed".to_string()),
+            Err(_) => return Err("Timeout waiting for download to complete".to_string()),
+        }
+    }
+}
+
+/// Put downloads back as the launch set them. `download` names files by guid so it can rename its own, and left on, every
+/// later download landed in that folder under a guid. `eventsEnabled` stays, for `waitfordownload`.
+async fn restore_download_behavior(mgr: &BrowserManager) {
+    let params = match mgr.download_path {
+        Some(ref path) => json!({ "behavior": "allow", "downloadPath": path, "eventsEnabled": true }),
+        None => json!({ "behavior": "default", "eventsEnabled": true }),
+    };
+    if let Err(error) = mgr.client.send_command("Browser.setDownloadBehavior", Some(params), None).await {
+        eprintln!("[download] could not restore the download behaviour: {error}");
+    }
+}
+
 async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd
         .get("selector")
@@ -8679,7 +8984,7 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     let mut rx = mgr.client.subscribe();
 
     // Click the element to trigger the download
-    let result = interaction::click(
+    let clicked = interaction::click(
         &mgr.client,
         &session_id,
         &state.ref_map,
@@ -8688,66 +8993,28 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         1,
         &state.iframe_sessions,
     )
-    .await?;
+    .await;
+    let result = match clicked {
+        Ok(result) => result,
+        Err(error) => {
+            restore_download_behavior(mgr).await;
+            return Err(error);
+        }
+    };
     record_click_animation(
         &result,
         &mut state.per_browser.mouse_state,
         &state.recording_state.shared_cursor,
     );
-    state.per_browser.pending_pointer_release = result.pending_release;
+    state.per_browser.pending_pointer_releases.extend(result.pending_release);
 
     // Wait for download to complete
     const DOWNLOAD_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
-    let deadline = tokio::time::Instant::now() + DOWNLOAD_TIMEOUT;
-    let mut downloaded_guid: Option<String> = None;
-
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err("Timeout waiting for download to complete".to_string());
-        }
-
-        match tokio::time::timeout(remaining, rx.recv()).await {
-            Ok(Ok(event)) => {
-                // Browser-domain download events may arrive without a sessionId
-                // or with a different sessionId than the page session, so we
-                // accept them regardless. Page-domain events are matched by
-                // session to avoid cross-tab confusion.
-                let is_page_session = event.session_id.as_deref() == Some(&session_id);
-                let is_download_event = |method: &str, browser_method: &str, page_method: &str| {
-                    method == browser_method || (method == page_method && is_page_session)
-                };
-
-                // Capture the GUID from downloadWillBegin
-                if is_download_event(
-                    &event.method,
-                    "Browser.downloadWillBegin",
-                    "Page.downloadWillBegin",
-                ) {
-                    if let Some(guid) = event.params.get("guid").and_then(|v| v.as_str()) {
-                        downloaded_guid = Some(guid.to_string());
-                    }
-                }
-                // Check for download completion or cancellation
-                if is_download_event(
-                    &event.method,
-                    "Browser.downloadProgress",
-                    "Page.downloadProgress",
-                ) {
-                    match event.params.get("state").and_then(|v| v.as_str()) {
-                        Some("completed") => break,
-                        Some("canceled") => {
-                            return Err("Download was canceled".to_string());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(_)) => return Err("Event stream closed".to_string()),
-            Err(_) => return Err("Timeout waiting for download to complete".to_string()),
-        }
+    let waited = wait_for_download_to_end(&mut rx, &session_id, DOWNLOAD_TIMEOUT).await;
+    if let Some(ref mgr) = state.browser {
+        restore_download_behavior(mgr).await;
     }
+    let downloaded_guid = waited?;
 
     // With "allowAndName" behavior, Chrome saves the file using the GUID as filename.
     // Rename it to the user-requested filename.
@@ -8872,6 +9139,7 @@ fn recording_options_from_command(cmd: &Value) -> Result<recording::RecordingOpt
 /// of at `load` on a cold navigation. Use `tab new` first to record in a
 /// separate tab.
 async fn handle_recording_start(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    state.notice_ended_take().await;
     // Reject before creating a context or changing the active page.
     if state.recording_state.active {
         return Err("Recording already active".to_string());
@@ -8929,17 +9197,22 @@ async fn handle_recording_start(cmd: &Value, state: &mut DaemonState) -> Result<
 }
 
 async fn handle_recording_stop(state: &mut DaemonState) -> Result<Value, String> {
+    if !state.recording_state.active {
+        if let Some(ended) = state.recording_state.ended.take() {
+            return ended.outcome;
+        }
+    }
     // Clear the recording state even when the capture task failed, so a
     // broken take does not block the next `record start`.
     let task_result = state.stop_recording_task().await;
-    let result = recording::recording_stop(&mut state.recording_state);
-    task_result?;
+    let stopped = recording::recording_stop(&mut state.recording_state);
+    state.recording_state.ended = None;
 
     if let Some(ref server) = state.stream_server {
         server.set_recording(false, &state.engine).await;
     }
 
-    result
+    recording::take_outcome(task_result, stopped)
 }
 
 async fn handle_recording_restart(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -8970,15 +9243,8 @@ async fn handle_recording_restart(cmd: &Value, state: &mut DaemonState) -> Resul
         recording::check_ffmpeg_available().await?;
     }
 
-    let _ = state.stop_recording_task().await;
-    let previous_path = if state.recording_state.active {
-        recording::recording_stop(&mut state.recording_state)
-            .ok()
-            .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(String::from))
-    } else {
-        None
-    };
-
+    // The navigation can fail, so it runs while the take it would end still records: it costs that take a few frames of
+    // the next page, where stopping first cost the take being kept.
     let recording_target = if state.browser.is_some() {
         if let Some(ref url) = recording_url {
             navigate_active_page(state, url, WaitUntil::Load).await?;
@@ -8992,15 +9258,32 @@ async fn handle_recording_restart(cmd: &Value, state: &mut DaemonState) -> Resul
         None
     };
 
+    if state.recording_state.active {
+        state.close_take().await;
+    }
+    let previous = state.recording_state.ended.take().map(|ended| ended.outcome);
+    let previous_path = previous
+        .as_ref()
+        .and_then(|take| take.as_ref().ok())
+        .and_then(|take| take["path"].as_str().map(String::from));
+    let previous_error = previous.and_then(Result::err);
+
     recording::recording_start(&mut state.recording_state, path, options)?;
 
     if let Some((client, session_id)) = recording_target {
-        state.start_recording_task(client, session_id).await?;
+        state.start_recording_task(client, session_id).await.map_err(|error| match previous_path {
+            Some(ref kept) => format!("{error} (the previous take was saved to {kept})"),
+            None => error,
+        })?;
+        if let Some(ref server) = state.stream_server {
+            server.set_recording(true, &state.engine).await;
+        }
     }
 
     Ok(json!({
         "restarted": true,
         "previousPath": previous_path,
+        "previousError": previous_error,
         "path": path,
         "fps": state.recording_state.fps,
         "cursor": state.recording_state.cursor,
@@ -9191,16 +9474,41 @@ async fn handle_highlight(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     Ok(json!({ "highlighted": selector }))
 }
 
+/// What a tap on the Appium backend is aimed at.
+#[derive(Debug, PartialEq)]
+enum AppiumTapAim<'a> {
+    Point(f64, f64),
+    Element(&'a str),
+}
+
+/// Upstream took any tap without coordinates as (200, 200), so `tap <selector>`, the only form the CLI sends, pressed
+/// whatever was there and reported success.
+fn appium_tap_aim(cmd: &Value) -> Result<AppiumTapAim<'_>, String> {
+    let at = |name: &str| cmd.get(name).and_then(Value::as_f64);
+    match (at("x"), at("y"), cmd.get("selector").and_then(Value::as_str)) {
+        (Some(x), Some(y), _) => Ok(AppiumTapAim::Point(x, y)),
+        (_, _, Some(selector)) => Ok(AppiumTapAim::Element(selector)),
+        _ => Err("Missing 'selector' parameter, or both 'x' and 'y'".to_string()),
+    }
+}
+
 async fn handle_tap(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd.get("selector").and_then(|v| v.as_str());
 
-    // Route through Appium for iOS/WebDriver using coordinate-based tap
+    // Route through Appium for iOS/WebDriver: by coordinates when given, else the element through the WebDriver session.
     if let Some(ref appium) = state.appium {
         if state.browser.is_none() {
-            let x = cmd.get("x").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            let y = cmd.get("y").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            appium.tap(x, y).await?;
-            return Ok(json!({ "tapped": true, "x": x, "y": y }));
+            return match appium_tap_aim(cmd)? {
+                AppiumTapAim::Point(x, y) => {
+                    appium.tap(x, y).await?;
+                    Ok(json!({ "tapped": true, "x": x, "y": y }))
+                }
+                AppiumTapAim::Element(selector) => {
+                    let backend = state.webdriver_backend.as_ref().ok_or("No WebDriver session to find the element in")?;
+                    backend.click(selector).await?;
+                    Ok(json!({ "tapped": selector }))
+                }
+            };
         }
     }
 
@@ -9459,20 +9767,22 @@ async fn handle_dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     Ok(json!({ "handled": true, "accepted": accept }))
 }
 
-/// Lets go of a button a click left down because a dialog opened between its press and its release, once no dialog is
-/// open: from then on the page reads the next click as a drag or a double-click. `dialog` isn't the only way one
-/// ends: the daemon answers an alert itself.
+/// Lets go of each button a click left down because a dialog opened between its press and its release, once no dialog
+/// holds its page: from then on the page reads the next click as a drag or a double-click. `dialog` isn't the only way
+/// one ends: the daemon answers an alert itself.
 async fn release_button_once_no_dialog_holds_it(state: &mut DaemonState) {
-    if !state.pending_dialogs.is_empty() {
-        return;
-    }
-    let Some(release) = state.per_browser.pending_pointer_release.take() else { return };
-    if let Some(ref mgr) = state.browser {
-        let _ = interaction::dispatch_pending_release(&mgr.client, &release).await;
-    }
-    state.per_browser.mouse_state.buttons = 0;
-    if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-        cursor.record(state.mouse_state.x, state.mouse_state.y, 0);
+    for release in std::mem::take(&mut state.per_browser.pending_pointer_releases) {
+        let held = state.pending_dialogs.iter().any(|dialog| {
+            dialog_holds_page(dialog.session_id.as_deref(), Some(&release.session_id), &state.active_iframe_sessions)
+        });
+        if held {
+            state.per_browser.pending_pointer_releases.push(release);
+            continue;
+        }
+        if let Some(ref mgr) = state.browser {
+            let _ = interaction::dispatch_pending_release(&mgr.client, &release).await;
+        }
+        state.button_let_go(&release.session_id);
     }
 }
 
@@ -10973,7 +11283,7 @@ async fn execute_subaction(
                 &state.recording_state.shared_cursor,
             );
             if result.dialog_opened {
-                state.pending_pointer_release = result.pending_release;
+                state.pending_pointer_releases.extend(result.pending_release);
                 return Ok(json!({ "clicked": selector, "dialogOpened": true }));
             }
             Ok(json!({ "clicked": selector }))
@@ -11104,6 +11414,7 @@ async fn handle_presentational_getbyrole(
     // later presentational token wrongly win.
     // A function of `root` (the document to search), so it can run against the
     // top document or a selected frame's document, not just the global one.
+    let (id, mark) = located_mark();
     let locate_body = format!(
         r#"(root) => {{
             const VALID_ROLES = new Set(['alert','alertdialog','application','article','banner','blockquote','button','caption','cell','checkbox','code','columnheader','combobox','complementary','contentinfo','definition','deletion','dialog','directory','document','emphasis','feed','figure','form','generic','grid','gridcell','group','heading','img','insertion','link','list','listbox','listitem','log','main','mark','marquee','math','meter','menu','menubar','menuitem','menuitemcheckbox','menuitemradio','navigation','none','note','option','paragraph','presentation','progressbar','radio','radiogroup','region','row','rowgroup','rowheader','scrollbar','search','searchbox','separator','slider','spinbutton','status','strong','subscript','superscript','switch','tab','table','tablist','tabpanel','term','textbox','time','timer','toolbar','tooltip','tree','treegrid','treeitem']);
@@ -11136,7 +11447,7 @@ async fn handle_presentational_getbyrole(
                 // answer a query for none/presentation.
                 if (isPresentational && (isFocusable(el) || el.getAttributeNames().some(a => GLOBAL_ARIA.has(a)))) continue;
                 {name_check}
-                el.setAttribute('data-agent-browser-located', 'true');
+                el.setAttribute('data-agent-browser-located', {mark});
                 return true;
             }}
             return false;
@@ -11163,25 +11474,47 @@ async fn handle_presentational_getbyrole(
         ));
     }
 
-    let selector = "[data-agent-browser-located='true']";
-    let action_result = execute_subaction(cmd, state, selector).await;
-
-    // Clean up the marker in whichever document it was set in.
-    if let Some(mgr) = state.browser.as_ref() {
-        if let Ok(top_session) = mgr.active_session_id() {
-            let top_session = top_session.to_string();
-            let _ = eval_body_in_active_frame(
-                mgr,
-                state.active_frame_id.as_deref(),
-                &top_session,
-                &state.iframe_sessions,
-                "(root) => { root.querySelector('[data-agent-browser-located]')?.removeAttribute('data-agent-browser-located'); }",
-            )
-            .await;
-        }
-    }
+    let action_result = execute_subaction(cmd, state, &located_selector(&id)).await;
+    clear_located_mark(state, &id).await;
 
     action_result
+}
+
+/// How long taking a mark off may hold a command. The action it served may have left the page held by a dialog, and an
+/// evaluate there gets no answer until the dialog goes, with the daemon's state lock held all that time. It still runs
+/// then: giving up here only stops waiting for it.
+const LOCATED_MARK_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A value for the element a locator found, its own to this use. A mark can outlive its command: a click that navigated
+/// takes it off the next page, so the page keeps it, and the back-forward cache brings that page back. A fixed value
+/// would then pick the old element instead of the one just found, and report success.
+fn located_mark() -> (String, String) {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let mark = format!("'{id}'");
+    (id, mark)
+}
+
+fn located_selector(id: &str) -> String {
+    format!("[data-agent-browser-located='{id}']")
+}
+
+/// Takes the mark off in the document a locator set it in.
+async fn clear_located_mark(state: &DaemonState, id: &str) {
+    let Some(mgr) = state.browser.as_ref() else { return };
+    let Ok(top_session) = mgr.active_session_id() else { return };
+    let selector = located_selector(id);
+    let body = format!(
+        "(root) => {{ root.querySelector({})?.removeAttribute('data-agent-browser-located'); }}",
+        serde_json::to_string(&selector).unwrap_or_default()
+    );
+    let clearing = eval_body_in_active_frame(
+        mgr,
+        state.active_frame_id.as_deref(),
+        top_session,
+        &state.iframe_sessions,
+        &body,
+    );
+    let _ = tokio::time::timeout(LOCATED_MARK_CLEANUP_WAIT, clearing).await;
 }
 
 /// Evaluate a `(root) => {...}` body against the active frame's document, or the
@@ -11435,6 +11768,7 @@ async fn handle_semantic_locator(
         .and_then(|v| v.as_str())
         .ok_or(format!("Missing '{}' parameter", param_name))?;
     let exact = cmd.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (id, mark) = located_mark();
 
     let match_fn = if exact {
         format!(
@@ -11460,111 +11794,92 @@ async fn handle_semantic_locator(
                 format!("(s) => !!s && s.includes({value_json})")
             };
             format!(
-                r#"(() => {{
+                r#"(root) => {{
                 const matches = {matches_fn};
-                const label = Array.from(document.querySelectorAll('label')).find(el => matches(el.textContent));
+                const label = Array.from(root.querySelectorAll('label')).find(el => matches(el.textContent));
                 if (label) {{
                     const forId = label.getAttribute('for');
-                    const target = forId ? document.getElementById(forId) : label.querySelector('input,select,textarea');
-                    if (target) {{ target.setAttribute('data-agent-browser-located', 'true'); return true; }}
+                    const target = forId ? root.getElementById(forId) : label.querySelector('input,select,textarea');
+                    if (target) {{ target.setAttribute('data-agent-browser-located', {mark}); return true; }}
                 }}
-                const aria = Array.from(document.querySelectorAll('[aria-label]')).find(el => matches(el.getAttribute('aria-label')));
-                if (aria) {{ aria.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                const referenced = Array.from(document.querySelectorAll('[aria-labelledby]')).find(el => {{
+                const aria = Array.from(root.querySelectorAll('[aria-label]')).find(el => matches(el.getAttribute('aria-label')));
+                if (aria) {{ aria.setAttribute('data-agent-browser-located', {mark}); return true; }}
+                const referenced = Array.from(root.querySelectorAll('[aria-labelledby]')).find(el => {{
                     const text = el.getAttribute('aria-labelledby').split(/\s+/)
-                        .map(id => {{ const r = document.getElementById(id); return r ? r.textContent : ''; }})
+                        .map(id => {{ const r = root.getElementById(id); return r ? r.textContent : ''; }})
                         .join(' ');
                     return matches(text);
                 }});
-                if (referenced) {{ referenced.setAttribute('data-agent-browser-located', 'true'); return true; }}
+                if (referenced) {{ referenced.setAttribute('data-agent-browser-located', {mark}); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             )
         }
         "placeholder" => format!(
-            r#"(() => {{
-                const el = document.querySelector('input[placeholder={val}], textarea[placeholder={val}]');
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
+            r#"(root) => {{
+                const el = root.querySelector('input[placeholder={val}], textarea[placeholder={val}]');
+                if (el) {{ el.setAttribute('data-agent-browser-located', {mark}); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             val = serde_json::to_string(value).unwrap_or_default(),
         ),
         "alttext" => format!(
-            r#"(() => {{
-                const el = document.querySelector('img[alt={val}], [alt={val}]');
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
+            r#"(root) => {{
+                const el = root.querySelector('img[alt={val}], [alt={val}]');
+                if (el) {{ el.setAttribute('data-agent-browser-located', {mark}); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             val = serde_json::to_string(value).unwrap_or_default(),
         ),
         "title" => format!(
-            r#"(() => {{
-                const el = document.querySelector('[title={val}]');
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
+            r#"(root) => {{
+                const el = root.querySelector('[title={val}]');
+                if (el) {{ el.setAttribute('data-agent-browser-located', {mark}); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             val = serde_json::to_string(value).unwrap_or_default(),
         ),
         "testid" => format!(
-            r#"(() => {{
-                const el = document.querySelector('[data-testid={val}]');
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
+            r#"(root) => {{
+                const el = root.querySelector('[data-testid={val}]');
+                if (el) {{ el.setAttribute('data-agent-browser-located', {mark}); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             val = serde_json::to_string(value).unwrap_or_default(),
         ),
         _ => {
             // "text" strategy
             format!(
-                r#"(() => {{
-                    const all = document.querySelectorAll('*');
+                r#"(root) => {{
+                    const all = root.querySelectorAll('*');
                     for (const el of all) {{
                         if (el.children.length === 0 && {match_fn}) {{
-                            el.setAttribute('data-agent-browser-located', 'true');
+                            el.setAttribute('data-agent-browser-located', {mark});
                             return true;
                         }}
                     }}
                     return false;
-                }})()"#,
+                }}"#,
                 match_fn = match_fn,
             )
         }
     };
 
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: query,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&session_id),
-        )
-        .await?;
+    let located = eval_body_in_active_frame(
+        mgr,
+        state.active_frame_id.as_deref(),
+        &session_id,
+        &state.iframe_sessions,
+        &query,
+    )
+    .await?;
 
-    if !result
-        .result
-        .value
-        .as_ref()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+    if !located.as_bool().unwrap_or(false) {
         return Err(format!("No element found by {} '{}'", strategy, value));
     }
 
-    let selector = "[data-agent-browser-located='true']";
-    let action_result = execute_subaction(cmd, state, selector).await;
-
-    if let Some(ref browser) = state.browser {
-        let _ = browser
-            .evaluate(
-                "document.querySelector('[data-agent-browser-located]')?.removeAttribute('data-agent-browser-located')",
-                None,
-            )
-            .await;
-    }
+    let action_result = execute_subaction(cmd, state, &located_selector(&id)).await;
+    clear_located_mark(state, &id).await;
 
     action_result
 }
@@ -11605,55 +11920,37 @@ async fn handle_nth(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         .and_then(|v| v.as_i64())
         .ok_or("Missing 'index' parameter")?;
 
+    let (id, mark) = located_mark();
     let js = format!(
-        r#"(() => {{
-            const els = document.querySelectorAll({sel});
+        r#"(root) => {{
+            const els = root.querySelectorAll({sel});
             const idx = {idx} < 0 ? els.length + {idx} : {idx};
             if (idx < 0 || idx >= els.length) return false;
-            els[idx].setAttribute('data-agent-browser-located', 'true');
+            els[idx].setAttribute('data-agent-browser-located', {mark});
             return true;
-        }})()"#,
+        }}"#,
         sel = serde_json::to_string(selector).unwrap_or_default(),
         idx = index,
     );
 
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: js,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&session_id),
-        )
-        .await?;
+    let found = eval_body_in_active_frame(
+        mgr,
+        state.active_frame_id.as_deref(),
+        &session_id,
+        &state.iframe_sessions,
+        &js,
+    )
+    .await?;
 
-    if !result
-        .result
-        .value
-        .as_ref()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+    if !found.as_bool().unwrap_or(false) {
         return Err(format!(
             "No element at index {} for selector '{}'",
             index, selector
         ));
     }
 
-    let located = "[data-agent-browser-located='true']";
-    let action_result = execute_subaction(cmd, state, located).await;
-
-    if let Some(ref browser) = state.browser {
-        let _ = browser
-            .evaluate(
-                "document.querySelector('[data-agent-browser-located]')?.removeAttribute('data-agent-browser-located')",
-                None,
-            )
-            .await;
-    }
+    let action_result = execute_subaction(cmd, state, &located_selector(&id)).await;
+    clear_located_mark(state, &id).await;
 
     action_result
 }
@@ -11762,7 +12059,8 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.iframe_sessions,
     )
     .await?;
-    move_mouse_interpolated(
+    let stopped_by_dialog = json!({ "dragged": false, "source": source, "target": target, "dialogOpened": true });
+    if move_mouse_interpolated(
         &mgr.client,
         &source_session_id,
         &mut state.per_browser.mouse_state,
@@ -11776,14 +12074,13 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         source_offset,
         &state.recording_state.shared_cursor,
     )
-    .await?;
-    mgr.client
-        .send_command(
-            "Input.dispatchMouseEvent",
-            Some(json!({ "type": "mousePressed", "x": sx, "y": sy, "button": "left", "buttons": 1, "clickCount": 1 })),
-            Some(&source_session_id),
-        )
-        .await?;
+    .await?
+    {
+        return Ok(stopped_by_dialog);
+    }
+    let press = drag_button_event("mousePressed", sx, sy, 1);
+    let dialog_on_press =
+        interaction::dispatch_mouse_or_dialog(&mgr.client, &source_session_id, &[&source_session_id], &press).await?;
     if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
         cursor.record(sx + source_offset.0, sy + source_offset.1, 1);
     }
@@ -11793,7 +12090,17 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     state.per_browser.mouse_state.x = sx + source_offset.0;
     state.per_browser.mouse_state.y = sy + source_offset.1;
     state.per_browser.mouse_state.buttons = 1;
-    move_mouse_interpolated(
+    let held_at = |session_id: &str, x: f64, y: f64| interaction::PendingRelease {
+        session_id: session_id.to_string(),
+        x,
+        y,
+        button: "left".to_string(),
+    };
+    if dialog_on_press {
+        state.per_browser.pending_pointer_releases.push(held_at(&source_session_id, sx, sy));
+        return Ok(stopped_by_dialog);
+    }
+    let moved = move_mouse_interpolated(
         &mgr.client,
         &target_session_id,
         &mut state.per_browser.mouse_state,
@@ -11807,22 +12114,54 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         target_offset,
         &state.recording_state.shared_cursor,
     )
-    .await?;
+    .await;
+    let (at_x, at_y) = (
+        state.per_browser.mouse_state.x - target_offset.0,
+        state.per_browser.mouse_state.y - target_offset.1,
+    );
+    match moved {
+        Err(error) => {
+            // The button went down and nothing else will let it go: the page would read its next move as this drag.
+            let release = held_at(&source_session_id, sx, sy);
+            let letting_go = interaction::dispatch_pending_release(&mgr.client, &release);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), letting_go).await;
+            state.per_browser.mouse_state.buttons = 0;
+            return Err(error);
+        }
+        Ok(true) => {
+            state.per_browser.pending_pointer_releases.push(held_at(&target_session_id, at_x, at_y));
+            return Ok(stopped_by_dialog);
+        }
+        Ok(false) => {}
+    }
 
-    // Mouse up at target
-    mgr.client
-        .send_command(
-            "Input.dispatchMouseEvent",
-            Some(json!({ "type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 1 })),
-            Some(&target_session_id),
-        )
-        .await?;
+    // Mouse up at target. A dialog here came from the page's mouseup handler, with the button already up.
+    let release = drag_button_event("mouseReleased", tx, ty, 0);
+    let released =
+        interaction::dispatch_mouse_or_dialog(&mgr.client, &target_session_id, &[&target_session_id], &release).await;
     state.mouse_state.buttons = 0;
     if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
         cursor.record(tx + target_offset.0, ty + target_offset.1, 0);
     }
 
+    if released? {
+        return Ok(json!({ "dragged": true, "source": source, "target": target, "dialogOpened": true }));
+    }
     Ok(json!({ "dragged": true, "source": source, "target": target }))
+}
+
+fn drag_button_event(event_type: &str, x: f64, y: f64, buttons: i32) -> DispatchMouseEventParams {
+    DispatchMouseEventParams {
+        event_type: event_type.to_string(),
+        x,
+        y,
+        button: Some("left".to_string()),
+        buttons: Some(buttons),
+        click_count: Some(1),
+        delta_x: None,
+        delta_y: None,
+        modifiers: None,
+    }
 }
 
 async fn handle_expose(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
@@ -12179,6 +12518,7 @@ async fn handle_video_start(cmd: &Value, state: &mut DaemonState) -> Result<Valu
         .and_then(|v| v.as_str())
         .ok_or("Missing 'path' parameter")?;
 
+    state.notice_ended_take().await;
     if state.recording_state.active {
         return Err("A recording is already in progress".to_string());
     }
@@ -12210,15 +12550,13 @@ async fn handle_video_start(cmd: &Value, state: &mut DaemonState) -> Result<Valu
 }
 
 async fn handle_video_stop(state: &mut DaemonState) -> Result<Value, String> {
-    if !state.recording_state.active {
+    if !state.recording_state.active && state.recording_state.ended.is_none() {
         return Ok(json!({
             "stopped": false,
             "note": "No video recording was started. Use recording_stop if you used recording_start."
         }));
     }
-
-    state.stop_recording_task().await?;
-    recording::recording_stop(&mut state.recording_state)
+    handle_recording_stop(state).await
 }
 
 /// Begin capturing network traffic for a later HAR export.
@@ -13953,7 +14291,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         &mut state.per_browser.mouse_state,
         &state.recording_state.shared_cursor,
     );
-    state.per_browser.pending_pointer_release = result.pending_release;
+    state.per_browser.pending_pointer_releases.extend(result.pending_release);
 
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     wait_for_login_outcome(mgr, &mut rx, &session_id, auth_timeout_ms.min(10_000)).await?;
@@ -14324,8 +14662,10 @@ async fn handle_input_mouse(cmd: &Value, state: &mut DaemonState) -> Result<Valu
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("mouseMoved");
+    // Kept once Chrome has the event: a refused press leaves no button down.
+    let mut next = state.mouse_state;
     let params = build_mouse_event_params(
-        &mut state.per_browser.mouse_state,
+        &mut next,
         event_type,
         cmd.get("x").and_then(|v| v.as_f64()),
         cmd.get("y").and_then(|v| v.as_f64()),
@@ -14343,15 +14683,18 @@ async fn handle_input_mouse(cmd: &Value, state: &mut DaemonState) -> Result<Valu
             .map(|v| v as i32),
     );
 
-    mgr.client
-        .send_command_typed::<_, Value>("Input.dispatchMouseEvent", &params, Some(&session_id))
-        .await?;
+    let dialog_opened =
+        interaction::dispatch_mouse_or_dialog(&mgr.client, &session_id, &[&session_id], &params).await?;
+    state.per_browser.mouse_state = next;
     if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
         cursor.record(
             state.mouse_state.x,
             state.mouse_state.y,
             state.mouse_state.buttons,
         );
+    }
+    if dialog_opened {
+        return Ok(json!({ "dispatched": event_type, "dialogOpened": true }));
     }
     Ok(json!({ "dispatched": event_type }))
 }
@@ -14471,7 +14814,7 @@ async fn move_mouse_interpolated(
     buttons: i32,
     viewport_offset: (f64, f64),
     recording_cursor: &recording::SharedRecordingCursor,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // Cursor state stays in page coordinates even when dispatching to an OOPIF.
     let start_x = mouse_state.x - viewport_offset.0;
     let start_y = mouse_state.y - viewport_offset.1;
@@ -14512,7 +14855,7 @@ async fn move_mouse_interpolated(
             start_x, start_y, target_x, target_y, perp_x, perp_y, bend, i, steps,
         );
         let params = build_mouse_event_params(
-            mouse_state,
+            &mut { *mouse_state },
             "mouseMoved",
             Some(x),
             Some(y),
@@ -14523,9 +14866,10 @@ async fn move_mouse_interpolated(
             None,
             None,
         );
-        client
-            .send_command_typed::<_, Value>("Input.dispatchMouseEvent", &params, Some(session_id))
-            .await?;
+        if interaction::dispatch_mouse_or_dialog(client, session_id, &[session_id], &params).await? {
+            return Ok(true);
+        }
+        mouse_state.buttons = buttons;
         mouse_state.x = x + viewport_offset.0;
         mouse_state.y = y + viewport_offset.1;
         if let Ok(mut cursor) = recording_cursor.lock() {
@@ -14535,7 +14879,7 @@ async fn move_mouse_interpolated(
             tokio::time::sleep_until(started + duration.mul_f64(i as f64 / steps as f64)).await;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn interpolated_mouse_steps(
@@ -14597,7 +14941,7 @@ async fn handle_mousemove(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     }
     let seed = cmd.get("seed").and_then(Value::as_u64).unwrap_or(0);
     let buttons = state.mouse_state.buttons;
-    move_mouse_interpolated(
+    let dialog_opened = move_mouse_interpolated(
         &mgr.client,
         &session_id,
         &mut state.per_browser.mouse_state,
@@ -14612,46 +14956,39 @@ async fn handle_mousemove(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         &state.recording_state.shared_cursor,
     )
     .await?;
+    if dialog_opened {
+        return Ok(json!({ "moved": true, "x": x, "y": y, "dialogOpened": true }));
+    }
     Ok(json!({ "moved": true, "x": x, "y": y }))
 }
 
 async fn handle_mousedown(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let button = cmd.get("button").and_then(|v| v.as_str()).unwrap_or("left");
-    let params = build_mouse_event_params(
-        &mut state.per_browser.mouse_state,
-        "mousePressed",
-        None,
-        None,
-        Some(button),
-        None,
-        Some(1),
-        None,
-        None,
-        None,
-    );
-
-    mgr.client
-        .send_command_typed::<_, Value>("Input.dispatchMouseEvent", &params, Some(&session_id))
-        .await?;
-    if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-        cursor.record(
-            state.mouse_state.x,
-            state.mouse_state.y,
-            state.mouse_state.buttons,
-        );
+    let dialog_opened = press_or_release(cmd, state, "mousePressed").await?;
+    if dialog_opened {
+        return Ok(json!({ "pressed": true, "dialogOpened": true }));
     }
     Ok(json!({ "pressed": true }))
 }
 
 async fn handle_mouseup(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let dialog_opened = press_or_release(cmd, state, "mouseReleased").await?;
+    if dialog_opened {
+        return Ok(json!({ "released": true, "dialogOpened": true }));
+    }
+    Ok(json!({ "released": true }))
+}
+
+/// Presses or lets go of a button for a caller holding it by hand, who lets it go by hand: a dialog stops the command
+/// with the button as it now is, and says so. What it changed is kept once Chrome has the event: a press that failed
+/// leaves no button down here.
+async fn press_or_release(cmd: &Value, state: &mut DaemonState, event_type: &str) -> Result<bool, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
     let button = cmd.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+    let mut next = state.mouse_state;
     let params = build_mouse_event_params(
-        &mut state.per_browser.mouse_state,
-        "mouseReleased",
+        &mut next,
+        event_type,
         None,
         None,
         Some(button),
@@ -14662,9 +14999,9 @@ async fn handle_mouseup(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         None,
     );
 
-    mgr.client
-        .send_command_typed::<_, Value>("Input.dispatchMouseEvent", &params, Some(&session_id))
-        .await?;
+    let dialog_opened =
+        interaction::dispatch_mouse_or_dialog(&mgr.client, &session_id, &[&session_id], &params).await?;
+    state.per_browser.mouse_state = next;
     if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
         cursor.record(
             state.mouse_state.x,
@@ -14672,7 +15009,7 @@ async fn handle_mouseup(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
             state.mouse_state.buttons,
         );
     }
-    Ok(json!({ "released": true }))
+    Ok(dialog_opened)
 }
 
 // ---------------------------------------------------------------------------
@@ -14823,6 +15160,33 @@ fn inject_lifecycle(
     );
 }
 
+/// Unbrowse fork: what still works on a page whose renderer crashed: loading it again, leaving it, and whatever touches no
+/// page. Anything else waits out its whole timeout on a renderer that will never answer.
+fn works_on_a_crashed_page(action: &str) -> bool {
+    skip_launch_action(action)
+        || matches!(
+            action,
+            "navigate" | "reload" | "tab_list" | "tab_new" | "tab_switch" | "tab_close" | "window_new"
+        )
+}
+
+/// The answer to a command that needs a page that crashed, said at once instead of after a timeout.
+fn crashed_page_refusal(state: &DaemonState, action: &str) -> Option<String> {
+    if works_on_a_crashed_page(action) {
+        return None;
+    }
+    let session = state.browser.as_ref()?.active_session_id().ok()?;
+    state.per_browser.crashed_pages.contains(session).then(|| {
+        format!(
+            "{} the renderer of the active tab crashed. `reload` or `open <url>` loads it again; `tab new` or `tab <ref>` leaves it",
+            TAB_CRASHED_PREFIX
+        )
+    })
+}
+
+/// Prefix of the refusal above, and its machine-readable code.
+const TAB_CRASHED_PREFIX: &str = "tab_crashed:";
+
 fn error_response(id: &str, error: &str) -> Value {
     let mut resp = json!({
         "id": id,
@@ -14833,6 +15197,8 @@ fn error_response(id: &str, error: &str) -> Value {
     // using --json can match on it instead of parsing the message.
     if error.starts_with(super::browser::TAB_GONE_PREFIX) {
         resp["code"] = json!("tab_gone");
+    } else if error.starts_with(TAB_CRASHED_PREFIX) {
+        resp["code"] = json!("tab_crashed");
     } else if let Some((code, _)) = error.split_once(": ") {
         if code.starts_with("webmcp_") {
             resp["code"] = json!(code);
@@ -14972,6 +15338,20 @@ mod tests {
             let got = snapshot_baseline(file.to_str(), None, "plain", root.path()).unwrap();
             assert_eq!(got, "- button \"Save\"");
         }
+    }
+
+    /// A crashed renderer answers nothing, so a command that needs one is refused; loading the page again and leaving it
+    /// are how an agent gets out.
+    #[test]
+    fn a_crashed_page_leaves_a_way_out_and_nothing_else() {
+        for way_out in ["reload", "navigate", "tab_new", "tab_switch", "tab_close", "tab_list", "close"] {
+            assert!(super::works_on_a_crashed_page(way_out), "{way_out} must work on a crashed page");
+        }
+        for needs_renderer in ["snapshot", "click", "evaluate", "fill", "url", "title", "screenshot"] {
+            assert!(!super::works_on_a_crashed_page(needs_renderer), "{needs_renderer} would wait on a dead renderer");
+        }
+        let resp = super::error_response("1", &format!("{} x", super::TAB_CRASHED_PREFIX));
+        assert_eq!(resp["code"], "tab_crashed");
     }
 
     /// Unbrowse fork: a command that acts on a page runs in the tab it names; managing tabs, the
@@ -15249,6 +15629,38 @@ mod tests {
         assert_eq!(error, "Recording already active");
         assert!(state.recording_state.active);
         assert!(state.browser.is_none());
+    }
+
+    fn download_event(method: &str, session: Option<&str>, params: serde_json::Value) -> super::CdpEvent {
+        super::CdpEvent { method: method.to_string(), params, session_id: session.map(String::from) }
+    }
+
+    /// Another tab's download finishing says nothing about this one, and only this one's end is the end of the wait.
+    #[tokio::test]
+    async fn a_download_waits_for_its_own_file() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        let progress = |guid: &str, state: &str| {
+            download_event("Browser.downloadProgress", None, serde_json::json!({ "guid": guid, "state": state }))
+        };
+        tx.send(download_event("Browser.downloadWillBegin", None, serde_json::json!({ "guid": "other" }))).unwrap();
+        tx.send(download_event("Page.downloadWillBegin", Some("PAGE"), serde_json::json!({ "guid": "mine" }))).unwrap();
+        tx.send(download_event("Page.downloadWillBegin", Some("ELSEWHERE"), serde_json::json!({ "guid": "third" }))).unwrap();
+        tx.send(progress("other", "completed")).unwrap();
+        tx.send(progress("third", "canceled")).unwrap();
+        tx.send(progress("mine", "inProgress")).unwrap();
+        tx.send(progress("mine", "completed")).unwrap();
+        drop(tx);
+
+        let ended = super::wait_for_download_to_end(&mut rx, "PAGE", tokio::time::Duration::from_secs(5)).await;
+
+        assert_eq!(ended, Ok(Some("mine".to_string())));
+        assert!(rx.try_recv().is_err(), "the wait must end on this download's own completion, the last event");
+    }
+
+    #[test]
+    fn a_download_with_no_guid_on_its_events_still_ends() {
+        let done = download_event("Page.downloadProgress", Some("PAGE"), serde_json::json!({ "state": "completed" }));
+        assert_eq!(super::download_news(&done, "PAGE", None), super::DownloadNews::Completed);
     }
 
     #[test]
@@ -16532,6 +16944,90 @@ mod tests {
         assert!(state.browser.is_none());
     }
 
+    /// A take as the daemon holds one, its capture task ending with `ends`: at once, or when it's told to stop.
+    fn take_in_progress(state: &mut super::DaemonState, frames: u64, ends: Result<(), String>, at_once: bool) {
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let saved = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let written = saved.clone();
+        state.recording_state.active = true;
+        state.recording_state.output_path = "/tmp/take.webm".to_string();
+        state.recording_state.shared_frame_count = Some(saved);
+        state.recording_state.cancel_tx = Some(cancel_tx);
+        state.recording_state.capture_task = Some(tokio::spawn(async move {
+            if !at_once {
+                let _ = cancel_rx.await;
+            }
+            written.store(frames, std::sync::atomic::Ordering::Relaxed);
+            ends
+        }));
+    }
+
+    /// `active` isn't recording: a capture task that died is said at the next response, not found at `record stop`, and
+    /// doesn't hold the next take back.
+    #[tokio::test]
+    async fn a_take_that_died_says_so_on_the_next_command() {
+        let mut state = super::DaemonState::new();
+        take_in_progress(&mut state, 0, Err("ffmpeg failed: disk full".to_string()), true);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let resp = super::execute_command(&serde_json::json!({ "id": "1", "action": "stream_status" }), &mut state).await;
+        let warning = resp["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("ffmpeg failed: disk full"), "got: {resp}");
+        assert!(!state.recording_state.active, "a dead take must not block the next `record start`");
+
+        let resp = super::execute_command(&serde_json::json!({ "id": "2", "action": "stream_status" }), &mut state).await;
+        assert!(resp.get("warning").is_none(), "said once: {resp}");
+        let told = super::handle_recording_stop(&mut state).await.unwrap_err();
+        assert!(told.contains("disk full"), "`record stop` still reports it: {told}");
+    }
+
+    /// A take doesn't outlive its browser: the close finishes it, and `record stop` reports the file.
+    #[tokio::test]
+    async fn a_browser_closing_finishes_its_take() {
+        let mut state = super::DaemonState::new();
+        take_in_progress(&mut state, 3, Ok(()), false);
+
+        super::close_current_browser(&mut state).await.unwrap();
+
+        assert!(!state.recording_state.active);
+        let take = super::handle_recording_stop(&mut state).await.unwrap();
+        assert_eq!(take["path"], "/tmp/take.webm");
+        assert_eq!(take["frames"], 3);
+    }
+
+    /// A take that failed with frames in the file left a video, and `record stop` hands it over and says why it's short.
+    #[tokio::test]
+    async fn a_stop_after_a_failure_keeps_the_frames_it_saved() {
+        let mut state = super::DaemonState::new();
+        take_in_progress(&mut state, 40, Err("encoder fell behind".to_string()), false);
+
+        let take = super::handle_recording_stop(&mut state).await.unwrap();
+
+        assert_eq!(take["frames"], 40);
+        assert_eq!(take["cutShort"], "encoder fell behind");
+    }
+
+    /// The stream's recording flag follows the take, however the take ended.
+    #[tokio::test]
+    async fn a_failed_stop_leaves_the_stream_not_recording() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_SESSION"]);
+        let socket_dir = unique_socket_dir("failed-stop-stream");
+        fs::create_dir_all(&socket_dir).unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", socket_dir.to_str().unwrap());
+        guard.set("AGENT_BROWSER_SESSION", "failed-stop-stream");
+        let mut state = super::DaemonState::new();
+        handle_stream_enable(&serde_json::json!({ "port": 0 }), &mut state).await.unwrap();
+        let server = state.stream_server.clone().unwrap();
+        server.set_recording(true, "chrome").await;
+        take_in_progress(&mut state, 0, Err("ffmpeg failed".to_string()), false);
+
+        super::handle_recording_stop(&mut state).await.unwrap_err();
+
+        assert!(!server.is_recording().await);
+        let _ = handle_stream_disable(&mut state).await;
+        let _ = fs::remove_dir_all(&socket_dir);
+    }
+
     #[tokio::test]
     async fn test_recording_start_rejects_disallowed_url_before_browser() {
         let mut state = DaemonState::new();
@@ -16717,6 +17213,35 @@ mod tests {
             !restarted_path.exists(),
             "failed preflight must not create the replacement output"
         );
+    }
+
+    /// A session on the WebDriver backend lasts past its first command, and its commands stay on that backend.
+    #[tokio::test]
+    async fn a_webdriver_session_stays_on_webdriver() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_RUNTIME_DIR"]);
+        let runtime = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_RUNTIME_DIR", runtime.path().to_str().unwrap());
+        guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/nonexistent/no-chrome-here");
+        let (port, server) = start_webdriver_response_server(vec![(
+            "/session/test-session/url",
+            json!({ "value": "https://example.com/app" }),
+        )])
+        .await;
+        let mut state = DaemonState::new();
+        state.backend_type = BackendType::WebDriver;
+        state.webdriver_backend = Some(WebDriverBackend::new(
+            crate::native::webdriver::client::WebDriverClient::new_with_session(
+                port,
+                "test-session".to_string(),
+            ),
+        ));
+
+        let resp = execute_command(&json!({ "id": "1", "action": "url" }), &mut state).await;
+
+        assert_eq!(resp["success"], true, "got: {resp}");
+        assert_eq!(resp["data"]["url"], "https://example.com/app");
+        assert!(state.browser.is_none(), "no local Chrome may take the session over");
+        assert_eq!(server.await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -17885,6 +18410,22 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert!(error.contains("active backend is lightpanda"));
     }
 
+    /// A worker's requests are recorded with its page's: the active page's for a HAR, any tab's for capture, and nothing
+    /// that isn't a known worker.
+    #[test]
+    fn a_workers_requests_count_as_its_pages() {
+        let workers = HashMap::from([("W".to_string(), "PAGE".to_string())]);
+        let event = |method, sid, tracking, active, every_tab| {
+            super::is_recorded_worker_network_event(method, sid, tracking, &workers, active, every_tab)
+        };
+        assert!(event("Network.requestWillBeSent", Some("W"), true, Some("PAGE"), false));
+        assert!(!event("Network.requestWillBeSent", Some("W"), true, Some("OTHER"), false), "a background tab's worker");
+        assert!(event("Network.requestWillBeSent", Some("W"), true, Some("OTHER"), true), "capture records every tab");
+        assert!(!event("Network.requestWillBeSent", Some("W"), false, Some("PAGE"), false), "nothing is recording");
+        assert!(!event("Runtime.consoleAPICalled", Some("W"), true, Some("PAGE"), false));
+        assert!(!event("Network.requestWillBeSent", Some("STRANGER"), true, Some("PAGE"), true));
+    }
+
     #[tokio::test]
     async fn test_daemon_state_new() {
         let guard = EnvGuard::new(&[
@@ -17905,6 +18446,32 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert_eq!(state.mouse_state.x, 0.0);
         assert_eq!(state.mouse_state.y, 0.0);
         assert_eq!(state.mouse_state.buttons, 0);
+    }
+
+    /// A daemon with a stream tracks requests for as long as it runs. What it keeps stays bounded, and the newest stay.
+    #[test]
+    fn tracked_requests_stay_bounded_and_keep_the_newest() {
+        let mut requests = Vec::new();
+        for n in 0..super::MAX_TRACKED_REQUESTS * 3 {
+            super::track_request(
+                &mut requests,
+                super::TrackedRequest {
+                    url: String::new(),
+                    method: "GET".to_string(),
+                    headers: serde_json::Value::Null,
+                    timestamp: 0,
+                    resource_type: "Fetch".to_string(),
+                    request_id: n.to_string(),
+                    post_data: None,
+                    status: None,
+                    response_headers: None,
+                    mime_type: None,
+                },
+            );
+        }
+        assert!(requests.len() <= super::MAX_TRACKED_REQUESTS);
+        let newest = (super::MAX_TRACKED_REQUESTS * 3 - 1).to_string();
+        assert_eq!(requests.last().unwrap().request_id, newest);
     }
 
     #[test]
@@ -19435,6 +20002,14 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         env.remove("AGENT_BROWSER_DEFAULT_TIMEOUT");
         let state = DaemonState::new();
         assert_eq!(state.default_timeout_ms, 25_000);
+    }
+
+    #[test]
+    fn a_tap_on_appium_goes_where_it_was_aimed() {
+        assert_eq!(appium_tap_aim(&json!({ "x": 10.0, "y": 20.0 })), Ok(AppiumTapAim::Point(10.0, 20.0)));
+        assert_eq!(appium_tap_aim(&json!({ "selector": "#buy" })), Ok(AppiumTapAim::Element("#buy")));
+        assert!(appium_tap_aim(&json!({})).is_err(), "nowhere is not (200, 200)");
+        assert!(appium_tap_aim(&json!({ "x": 10.0 })).is_err());
     }
 
     #[tokio::test]

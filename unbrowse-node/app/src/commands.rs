@@ -1354,7 +1354,12 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         web: Web::Never,
         sdk_ts: "importSession",
         sdk_py: "import_session",
-        run: |_, a| Box::pin(async move { out(serde_json::json!({ "cookies": import::session(&arg::<String>(a, "host")?)?.cookies })) }),
+        // Off the node's runtime: an import drives a browser, and starts a runtime of its own to do it.
+        run: |_, a| Box::pin(async move {
+            let host = arg::<String>(a, "host")?;
+            let kept = tokio::task::spawn_blocking(move || import::session(&host)).await.map_err(|e| e.to_string())??;
+            out(serde_json::json!({ "cookies": kept.cookies }))
+        }),
     },
     OwnerCommand {
         name: "update_status",
@@ -2048,6 +2053,7 @@ mod tests {
         let (_rt, node) = scratch_node(&home);
         let root = unbrowse_core::RootKey::load(node.key().unwrap()).unwrap();
         let record = unbrowse_core::owner_pass::Record::new_with(&root, "the owner's own words", 10).unwrap();
+        crate::owner_dialog::keep_passphrase(&record).unwrap();
         for _ in 1..crate::owner_dialog::TRIES_BEFORE_LOCK {
             assert_eq!(crate::owner_dialog::check(&record, "a guess at them"), Ok(false));
         }

@@ -529,17 +529,22 @@ pub const App = struct {
 
     /// Whether the node runs on its own devnet: the only chain with a faucet and a "local chain" to speak of.
     pub fn devnet(a: *App) bool {
-        return if (a.store.get(.chain_status)) |ch| std.mem.eql(u8, ch.network, "devnet") else true;
+        return if (a.store.get(.chain_status)) |ch| std.mem.eql(u8, ch.network, "devnet") else false;
     }
 
-    /// The header's word for payments (App.tsx's badge): test mode on the devnet, none while a live network's payments
-    /// run, and why when they don't.
+    /// The header's word for payments (App.tsx's badge), as the node says they stand (`money::payments`): none while a
+    /// live network's payments run.
     pub fn paymentsWord(a: *App) ?[]const u8 {
         const ch = a.store.get(.chain_status) orelse return "Starting";
-        if (a.devnet()) return if (ch.up) "Test mode" else if (ch.@"error" != null) "Payments offline" else "Starting";
-        if (ch.up) return null;
-        if (ch.settlement_missing) return "Payments not open yet";
-        return if (ch.@"error" != null) "Payments offline" else "Starting";
+        const is = struct {
+            fn f(x: []const u8, y: []const u8) bool {
+                return std.mem.eql(u8, x, y);
+            }
+        }.f;
+        if (is(ch.payments, "open")) return null;
+        if (is(ch.payments, "test")) return "Test mode";
+        if (is(ch.payments, "not_open")) return "Payments not open yet";
+        return if (is(ch.payments, "offline")) "Payments offline" else "Starting";
     }
 
     /// Why the money isn't up, as the Money and Home screens say it: the devnet's local chain, or a live network's

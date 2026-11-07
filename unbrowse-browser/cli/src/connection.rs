@@ -590,7 +590,8 @@ pub struct DaemonOptions<'a> {
 
 fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     cmd.env("AGENT_BROWSER_DAEMON", "1")
-        .env("AGENT_BROWSER_SESSION", session);
+        .env("AGENT_BROWSER_SESSION", session)
+        .env(DAEMON_CONFIG_ENV, daemon_config_fingerprint(opts));
 
     if opts.headed {
         cmd.env("AGENT_BROWSER_HEADED", "1");
@@ -708,6 +709,11 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
         cmd.env("AGENT_BROWSER_PLUGINS", plugins);
     }
 }
+
+/// The fingerprint of what a daemon was started with. The daemon writes it down itself, before it listens: a CLI that
+/// wrote it afterwards could die first, and the next one would read the missing file as a reason to stop a healthy
+/// daemon.
+pub const DAEMON_CONFIG_ENV: &str = "AGENT_BROWSER_DAEMON_CONFIG";
 
 fn daemon_config_fingerprint(opts: &DaemonOptions) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -944,6 +950,12 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
             match ready_existing_daemon_result(session, opts, Duration::from_secs(1)) {
                 Some(result) => return Ok(result),
                 None => {
+                    // The session's browser goes with it, so this isn't done without saying.
+                    eprintln!(
+                        "{} Session '{}' was started with different settings, restarting it...",
+                        crate::color::warning_indicator(),
+                        session
+                    );
                     stop_existing_daemon_for_restart(session);
                     restarted = true;
                 }

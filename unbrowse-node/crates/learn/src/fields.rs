@@ -410,6 +410,20 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
             keep.extend(named.take(2).map(|f| f.path.as_str()));
         }
     }
+    // A record that names itself only by an id (`productCard.cgproductId`) says what it is in the text of its parts
+    // (`infoFields[].fields[].paragraph.text`): the shallowest such text comes back with it, or every record reads as
+    // a number and a price.
+    if let Some(list) = main_list {
+        let says_words = |f: &&Field| f.kind == "text" && f.example.as_deref().is_some_and(|e| e.chars().filter(|c| c.is_alphabetic()).count() >= 3);
+        let kept_text = keep.iter().any(|p| p.starts_with(list) && usable.iter().any(|f| f.path == *p && says_words(f)));
+        // Named by a word of its own (a ticker, a title), a record says what it is already.
+        let a_name = keep.iter().any(|p| p.starts_with(list) && name_words(leaf(p)).last().is_some_and(|w| NAMES.contains(&w.as_str()) && w != "id"));
+        if !keep.is_empty() && !kept_text && !a_name {
+            if let Some(f) = usable.iter().filter(|f| f.path.starts_with(list) && f.path.len() > list.len() && says_words(f)).min_by_key(|f| depth_in(&f.path)) {
+                keep.push(&f.path);
+            }
+        }
+    }
     // The records the goal's fields sit in, and each one's name beside them.
     let mut lists: Vec<&str> = keep.iter().map(|p| records_of(p)).collect();
     lists.sort();
@@ -704,6 +718,15 @@ pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Valu
 mod tests {
     /// A shop's search for `dress`: each product's name is a description longer than an example, with the word past the
     /// cut, beside its brand. The description says the search back, so it comes back by default, not only the brand.
+    /// A record that names itself only by an id says what it is in its parts' text, which comes back with it.
+    #[test]
+    fn a_record_named_only_by_an_id_comes_back_with_its_text() {
+        let card = |id: &str, name: &str, price: &str| serde_json::json!({"productCard": {"cgproductId": id, "price": price, "infoFields": [{"fields": [{"paragraph": {"text": name}}]}]}});
+        let answer = serde_json::json!({"results": [card("P1", "iPhone 15 128GB", "876.33"), card("P2", "iPhone 15 Pro", "999.00"), card("P3", "iPhone 15 Plus", "905.00")]});
+        let chosen = defaults(&paths(&answer), "search listings with titles and prices", &["iphone 15".to_string()]);
+        assert!(chosen.iter().any(|p| p.ends_with("paragraph.text")), "{chosen:?}");
+    }
+
     #[test]
     fn a_record_says_the_search_back_past_the_example_cut() {
         let products: Vec<serde_json::Value> = (0..12)

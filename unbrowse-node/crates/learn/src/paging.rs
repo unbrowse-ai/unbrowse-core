@@ -186,7 +186,10 @@ pub fn apply(step: &mut Step, reading: &Reading) {
     match reading {
         Reading::Paging { loc, paging, first, sample } => {
             let start = from_the_start(paging, first.as_deref());
-            bind(step, loc, paging.input(), start.as_deref().or(first.as_deref()), Some(sample))
+            // A token an answer handed over reads on from that answer: the first call the walk saw send one was already
+            // reading on, and its token holds the walk's own search. A new call starts by leaving it out.
+            let first = first.as_deref().filter(|_| !matches!(paging, Paging::Token { .. }));
+            bind(step, loc, paging.input(), start.as_deref().or(first), Some(sample))
         }
         Reading::Choice { loc, name, values, first } => bind(step, loc, name, first.as_deref(), values.last().map(String::as_str)),
         Reading::Pinned { loc } => pin(step, loc),
@@ -388,6 +391,20 @@ mod tests {
         assert_eq!(paging, Paging::Token { input: "after".into(), from: "/meta/next".into() });
         assert_eq!(paging.next(Some("x"), &json!({"meta": {"next": "c2Vjb25k"}})).as_deref(), Some("c2Vjb25k"));
         assert_eq!(paging.next(Some("x"), &json!({"meta": {"next": null}})), None, "the list has ended");
+    }
+
+    /// The first call the walk saw send a token was already reading on: its token holds the walk's own search, so a
+    /// route that kept it as the default would answer every later search with the walk's next page. The input starts
+    /// empty, and a call that gives none asks for the first page.
+    #[test]
+    fn a_token_the_walk_read_on_with_is_never_the_default() {
+        let a = call("https://shop.example/api?q=lamp&after=Zmlyc3Q", json!({"items": [{"id": 1}], "meta": {"next": "c2Vjb25k"}}));
+        let b = call("https://shop.example/api?q=lamp&after=c2Vjb25k", json!({"items": [{"id": 2}], "meta": {"next": null}}));
+        let r = only(read(&a, &[&a, &b], &["lamp"]));
+        let mut s = step(&a);
+        apply(&mut s, &r);
+        let f = s.fields.iter().find(|f| f.loc == Loc::Query("after".into())).expect("the token is an input");
+        assert!(matches!(&f.class, Class::Input { default: None, optional: true, .. }), "{:?}", f.class);
     }
 
     /// A value picked from a list the answer offered is the reader's choice, even though the answer held it.

@@ -542,6 +542,15 @@ pub struct RecordingState {
     pub contact_sheet: bool,
     pub contact_sheet_threshold: f64,
     pub contact_sheet_path: Option<String>,
+    /// How the last take ended when no `record stop` was there to hear it.
+    pub ended: Option<EndedTake>,
+}
+
+/// A take that ended by itself, or with its browser, kept for the next response and the next `record stop`.
+pub struct EndedTake {
+    pub outcome: Result<Value, String>,
+    /// Whether a response has said so yet.
+    pub told: bool,
 }
 
 impl RecordingState {
@@ -565,7 +574,43 @@ impl RecordingState {
             contact_sheet: false,
             contact_sheet_threshold: DEFAULT_CONTACT_SHEET_THRESHOLD,
             contact_sheet_path: None,
+            ended: None,
         }
+    }
+
+    /// `active` says a take was started and not yet closed. The capture task can end long before that, when ffmpeg dies,
+    /// the encoder falls behind or the page closes, and then nothing is being recorded.
+    pub fn take_has_ended(&self) -> bool {
+        self.active
+            && self
+                .capture_task
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+    }
+}
+
+/// What a closed take comes to. A capture task that failed with frames already in the file left a video, cut short.
+pub fn take_outcome(task: Result<(), String>, stopped: Result<Value, String>) -> Result<Value, String> {
+    match (task, stopped) {
+        (Ok(()), stopped) => stopped,
+        (Err(why), Ok(mut take)) => {
+            take["cutShort"] = json!(why);
+            Ok(take)
+        }
+        (Err(why), Err(_)) => Err(why),
+    }
+}
+
+/// The line a response carries about a take that ended with nobody asking.
+pub fn ended_take_warning(outcome: &Result<Value, String>) -> String {
+    let take = match outcome {
+        Ok(take) => take,
+        Err(why) => return format!("The recording stopped and saved nothing: {why}"),
+    };
+    let saved = format!("{} frames saved to {}", take["frames"], take["path"].as_str().unwrap_or_default());
+    match take["cutShort"].as_str() {
+        Some(why) => format!("The recording stopped early ({why}): {saved}"),
+        None => format!("The recording ended with its page or browser: {saved}"),
     }
 }
 
@@ -1543,14 +1588,20 @@ pub fn spawn_recording_task(
             if error == "Recording encoder stopped unexpectedly" {
                 return match encoder.await {
                     Ok(Err(encoder_error)) => Err(encoder_error),
-                    Ok(Ok(_)) => Err(error),
+                    Ok(Ok(take)) => {
+                        shared_count.store(take.frames, Ordering::Relaxed);
+                        Err(take.cut_short.unwrap_or(error))
+                    }
                     Err(join_error) => {
                         Err(format!("Recording encoder task failed: {}", join_error))
                     }
                 };
             }
-            encoder.abort();
-            let _ = encoder.await;
+            // Capture stopped, not the encoder. Its frame channel has closed, so it finishes the file with what it has;
+            // aborting it would kill ffmpeg mid-file and lose the whole take.
+            if let Ok(Ok(take)) = encoder.await {
+                shared_count.store(take.frames, Ordering::Relaxed);
+            }
             if error == "Contact sheet analyzer stopped unexpectedly" {
                 return match contact_worker.take() {
                     Some(worker) => match worker.await {
@@ -1565,10 +1616,10 @@ pub fn spawn_recording_task(
             }
             return Err(error);
         }
-        let streamed = encoder
+        let take = encoder
             .await
             .map_err(|e| format!("Recording encoder task failed: {}", e))??;
-        shared_count.store(streamed, Ordering::Relaxed);
+        shared_count.store(take.frames, Ordering::Relaxed);
         let contact_sheet_count = match contact_worker {
             Some(worker) => worker
                 .await
@@ -1577,7 +1628,7 @@ pub fn spawn_recording_task(
         };
         shared_contact_sheet_count.store(contact_sheet_count, Ordering::Relaxed);
 
-        Ok(())
+        take.cut_short.map_or(Ok(()), Err)
     })
 }
 
@@ -1644,6 +1695,8 @@ async fn collect_frames(
     loop {
         tokio::select! {
             _ = &mut cancel_rx => break,
+            // A still page sends no frames, so waiting for the next send would leave a dead encoder unnoticed.
+            _ = frame_tx.closed() => return Err("Recording encoder stopped unexpectedly".to_string()),
             event = events.recv() => {
                 let Some(event) = event else { break };
                 if event.method == "Page.screencastFrame" {
@@ -1806,13 +1859,23 @@ fn render_cursor_frame(
     Ok(bytes)
 }
 
+/// What the encoder saved, and why it stopped before it was told to, if it did.
+struct EncodedTake {
+    frames: u64,
+    cut_short: Option<String>,
+}
+
+const ENCODER_LAG_ERROR: &str = "Recording encoder fell more than 500 ms behind capture";
+
+/// Falling behind ends the take but keeps it: returning there would drop ffmpeg, which kills it before the file is
+/// finished, and a long take would be lost to one stall.
 async fn encode_stream(
     output_path: String,
     fps: u32,
     cursor: bool,
     shared_cursor: SharedRecordingCursor,
     mut frames: mpsc::Receiver<CapturedVideoFrame>,
-) -> Result<u64, String> {
+) -> Result<EncodedTake, String> {
     let mut command = build_ffmpeg_command(&output_path, fps, cursor);
     let mut ffmpeg = spawn_ffmpeg_command(&mut command)?;
     let mut stdin = ffmpeg
@@ -1825,13 +1888,16 @@ async fn encode_stream(
     let mut latest: Option<CapturedVideoFrame> = None;
     let mut decoded = None;
     let mut written = 0u64;
+    let mut cut_short = None;
 
     loop {
         tokio::select! {
             frame = frames.recv() => {
                 let Some(frame) = frame else { break };
                 if frame.captured_at.elapsed() > MAX_ENCODER_LAG {
-                    return Err("Recording encoder fell more than 500 ms behind capture".to_string());
+                    cut_short = Some(ENCODER_LAG_ERROR.to_string());
+                    latest.get_or_insert(frame);
+                    break;
                 }
                 if latest.is_none() {
                     interval.reset_at(frame.captured_at);
@@ -1840,7 +1906,8 @@ async fn encode_stream(
             }
             tick = interval.tick() => {
                 if tick.elapsed() > MAX_ENCODER_LAG && latest.is_some() {
-                    return Err("Recording encoder fell more than 500 ms behind capture".to_string());
+                    cut_short = Some(ENCODER_LAG_ERROR.to_string());
+                    break;
                 }
                 let Some(frame) = latest.as_ref() else { continue };
                 let output_timestamp = cursor_timestamp();
@@ -1886,7 +1953,7 @@ async fn encode_stream(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("ffmpeg failed: {}", ffmpeg_error_tail(&stderr)));
     }
-    Ok(written)
+    Ok(EncodedTake { frames: written, cut_short })
 }
 
 fn scale_cursor_dimensions(
@@ -1990,6 +2057,62 @@ pub async fn stop_recording_task(state: &mut RecordingState) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An encoder that falls behind ends the take with the file finished: returning there dropped ffmpeg, which killed it
+    /// mid-file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_take_that_falls_behind_keeps_what_it_has() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = crate::test_utils::EnvGuard::new(&["PATH"]);
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("ffmpeg");
+        // A test running beside this one may ask for `-version` while PATH points here.
+        std::fs::write(&fake, "#!/bin/sh\n[ \"$1\" = -version ] && exit 0\nfor a; do out=$a; done\ncat > \"$out\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        guard.set("PATH", &format!("{}:/usr/bin:/bin", dir.path().display()));
+        let output = dir.path().join("take.webm");
+
+        let frame = |captured_at| CapturedVideoFrame {
+            sequence: 0,
+            image_data: Arc::new(vec![7u8; 16]),
+            elapsed: Duration::ZERO,
+            captured_at,
+            timestamp: 0.0,
+            device_width: 1.0,
+            device_height: 1.0,
+        };
+        let (tx, rx) = mpsc::channel(4);
+        let now = tokio::time::Instant::now();
+        tx.send(frame(now)).await.unwrap();
+        tx.send(frame(now.checked_sub(Duration::from_secs(5)).unwrap())).await.unwrap();
+
+        let take = encode_stream(
+            output.to_string_lossy().into_owned(),
+            DEFAULT_FPS,
+            false,
+            Arc::new(Mutex::new(RecordingCursorHistory::default())),
+            rx,
+        )
+        .await
+        .expect("falling behind must not lose the take");
+
+        assert!(take.frames >= 1);
+        assert_eq!(take.cut_short.as_deref(), Some(ENCODER_LAG_ERROR));
+        assert!(!std::fs::read(&output).unwrap().is_empty(), "the file must be finished");
+    }
+
+    #[test]
+    fn a_closed_take_reads_as_what_it_left() {
+        let saved = json!({ "path": "/t.webm", "frames": 9 });
+        assert_eq!(take_outcome(Ok(()), Ok(saved.clone())).unwrap(), saved);
+        let cut = take_outcome(Err("behind".to_string()), Ok(saved)).unwrap();
+        assert_eq!(cut["cutShort"], "behind");
+        assert!(ended_take_warning(&Ok(cut)).contains("9 frames saved to /t.webm"));
+        let lost = take_outcome(Err("ffmpeg died".to_string()), Err("No frames captured".to_string()));
+        assert_eq!(lost.as_ref().unwrap_err(), "ffmpeg died");
+        assert!(ended_take_warning(&lost).contains("saved nothing: ffmpeg died"));
+    }
 
     #[test]
     fn cursor_history_only_collects_during_cursor_recordings() {
@@ -2353,7 +2476,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(400)).await;
             }
             drop(tx);
-            let count = encoder.await.unwrap().unwrap();
+            let count = encoder.await.unwrap().unwrap().frames;
             assert!(count >= 24, "expected repeated frames, got {count}");
             let probe = std::process::Command::new("ffprobe")
                 .args([

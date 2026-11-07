@@ -211,15 +211,15 @@ fn new_install_id() -> String {
 }
 
 /// The saved choice, made on first use: on, with a fresh install id. Whether it was made just now.
-/// A choice a newer node saved is never read as on, nor written over: telemetry is off while that file stands.
+/// A choice that can't be read, damaged or saved by a newer node, is never read as on, nor written over: it may be an
+/// owner's off, so telemetry is off while that file stands (`unbrowse-node telemetry on|off` writes it whole again).
 pub fn load_or_create(path: &std::path::Path) -> (Saved, bool) {
     let saved: Option<Saved> = match unbrowse_files::TELEMETRY.read_at(path) {
         Ok(s) => s,
-        Err(r) if r.is_newer() => {
+        Err(r) => {
             eprintln!("{}", r.message(path));
             return (Saved { on: false, install_id: new_install_id(), told: true }, false);
         }
-        Err(_) => None,
     };
     match saved {
         Some(s) if is_install_id(&s.install_id) => (s, false),
@@ -481,6 +481,17 @@ pub fn tool_call(tool: &'static str, took: Duration, r: &Result<Value, (StatusCo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file that doesn't read may hold an owner's off: it never turns telemetry on, and it stays for them to see.
+    #[test]
+    fn a_damaged_choice_reads_as_off_and_is_left_alone() {
+        let dir = store::scratch_home("telemetry-damaged");
+        let path = dir.join("telemetry.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let (saved, made) = load_or_create(&path);
+        assert!(!saved.on && !made, "off, and nothing made");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json", "not written over");
+    }
     use crate::sync::Locked;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};

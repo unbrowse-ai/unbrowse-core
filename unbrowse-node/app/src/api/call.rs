@@ -146,7 +146,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     let listed = share::listing_of(node, entry).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let contributor = listed.contributor;
     // A body this node already found goes where a route it didn't learn itself may not is never paid for again.
-    if let Some(why) = node.share.refused(&listed.proven.listing.content_id) {
+    if let Some(why) = node.share.refused(&listed.proven.listing.content_id).or_else(|| node.share.resting(&listed.proven.listing.content_id)) {
         return Err((StatusCode::FORBIDDEN, format!("this entry's body is set aside, so nothing was paid and nothing reached the site: {why}")));
     }
     // The last word before paying: the fee as the chain has it now, the one the voucher would be signed for, is never
@@ -171,6 +171,12 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     }
     // The deposit the key draws on: the owner's wallet's once it granted the key (spec §76.1), else the node's own.
     let me = chain::payer_of(node.keys.as_ref(), a.index, epoch).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    // A key its payer revoked, or whose grant ran out, keeps its epoch's cap, so the checks here pass it, and every
+    // provider then refuses it (`network::verify_body_voucher`). That says nothing about the entry: left to the fetch,
+    // it would set an innocent entry off the ranking for up to 32 epochs, across restarts, and write a failed line
+    // naming it. The chain says so now, as a provider would, before any entry is tried.
+    let key = chain::agent_signer(node.keys.as_ref(), a.index).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?.address();
+    chain::check_agent(&node.chain, me, key).await.map_err(|e| (StatusCode::PAYMENT_REQUIRED, format!("this agent can't pay for routes: {e}. Nothing was paid and no node was asked; the owner renews or grants the key in the Unbrowse app, under Money")))?;
     let deposit = chain::spendable_usdc(&node.chain, me).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let held = chain::reserve(a.index, epoch, listed.fee, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
 
@@ -300,6 +306,13 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             &serde_json::json!({ "route": route.id, "write": route.write })
         );
     }
+    // A body kept before a rule was added, or set aside since, runs on no path: nothing is sent, and the copy goes.
+    if paying.is_none() {
+        if let Err(why) = share::may_run_kept(node, &route) {
+            share::drop_cached(node, &route).await;
+            return Err((StatusCode::FORBIDDEN, format!("this route is another contributor's and no longer passes the checks a fetched body passes, so nothing reached the site: {why}. Use another route for the site, or learn one with unbrowse_do")));
+        }
+    }
     let notes = input_notes(&route, &inputs);
     let mut paying = paying;
     // A host the check refuses is never sent anything, so the try makes no line (R2.28).
@@ -337,6 +350,12 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     // A request the rule refused was never sent, so the call was never made: no line, passed or failed, and the body
     // is set aside so the entry is skipped (R2.28). The place the fetch took under the cap is given back.
     if let (Some(why), Some(f)) = (&r.refused, &route.fetched) {
+        // Refused for where this network sent it, the kept copy stays, paid for and sound.
+        if !share::refused_for_what_it_says(&route) {
+            node.share.rest(&f.content_id, why);
+            node.events.tell("call", &started.end(&r, None));
+            return Err((StatusCode::FORBIDDEN, format!("this route is another contributor's, and the call wasn't made: {why}. This network sent it somewhere the node won't send one, so it rests a while: use another route for the site, or learn one with unbrowse_do")));
+        }
         node.share.set_aside(&f.content_id, why);
         if paying.is_none() {
             share::drop_cached(node, &route).await;
@@ -346,23 +365,35 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     }
     let mut paid = None;
     let mut note = None;
+    let mut unbilled = None;
     if let Some(u) = paying.as_mut() {
         // The caller judged the call itself, from what it received: the line passes only on that. Only then is the
         // body kept: it is one its use paid for. A body whose use failed was never kept, so the next call fetches it
         // afresh.
-        let (line, said) = bill(node, a, u, r.ok).await?;
-        // A failed line carries its fee but is free while the payer is within its free-failure cap, which only the
-        // claim settles (R4.20): the call says it paid nothing.
-        paid = Some(if line.passed { line.amount } else { 0.0 });
-        note = said;
-        if r.ok {
-            sut_always!(
-                line.passed && line.entry == Some(u.entry),
-                "a fetched body is kept only with a passed line written for its use",
-                &serde_json::json!({ "entry": format!("{:#x}", u.entry), "passed": line.passed, "index": line.index })
-            );
-            if let Err(e) = share::keep(node, &route, &u.body).await {
-                note = Some(format!("The body wasn't kept ({e}); the next call fetches it again."));
+        // The call has run by now, so what it did stands whatever becomes of its line: answered as a failed payment, the
+        // goal would go on to the next entry and a write that landed here would run there too. A line that couldn't be
+        // written bills nothing, keeps nothing, and is said.
+        match bill(node, a, u, r.ok).await {
+            Ok((line, said)) => {
+                // A failed line carries its fee but is free while the payer is within its free-failure cap, which only
+                // the claim settles (R4.20): the call says it paid nothing.
+                paid = Some(if line.passed { line.amount } else { 0.0 });
+                note = said;
+                if r.ok {
+                    sut_always!(
+                        line.passed && line.entry == Some(u.entry),
+                        "a fetched body is kept only with a passed line written for its use",
+                        &serde_json::json!({ "entry": format!("{:#x}", u.entry), "passed": line.passed, "index": line.index })
+                    );
+                    if let Err(e) = share::keep(node, &route, &u.body).await {
+                        note = Some(format!("The body wasn't kept ({e}); the next call fetches it again."));
+                    }
+                }
+            }
+            Err((_, why)) => {
+                paid = Some(0.0);
+                unbilled = Some(format!("the call ran, and its line couldn't be written ({why}): nothing was billed for it, and its body wasn't kept"));
+                note = unbilled.clone();
             }
         }
     } else if route.fetched.is_some() && !r.ok {
@@ -387,6 +418,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated, "fields": r.fields });
     if let Some(more) = &r.more {
         out["more"] = json!(more);
+    }
+    if let Some(why) = unbilled {
+        out["payment_note"] = json!(why);
     }
     if !ignored.is_empty() {
         out["ignored_inputs"] = json!(ignored);
@@ -477,4 +511,61 @@ async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route
     sent.sort();
     let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent, over };
     super::browse::ask_to_pay(node, a, &route.site, None, pay).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A use's line is written after its call ran. A write that landed and then couldn't be billed used to be answered as
+    /// a fee that couldn't be paid, which the goal reads as nothing done: it tried the next entry, and the write ran twice.
+    /// The call's result stands, with the line said to be missing, so the goal stops here.
+    #[test]
+    fn a_line_that_cant_be_written_never_takes_back_a_call_that_ran() {
+        use std::io::{BufRead, Write};
+        let home = store::scratch_home("unbilled-write");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        store::use_home(&home);
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = writes.clone();
+        std::thread::spawn(move || {
+            for stream in site.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = r#"{"ordered":true}"#;
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let route: store::Route = serde_json::from_value(json!({
+            "id": "order", "site": "127.0.0.1", "what": "order a lamp", "method": "GET", "path": "/order",
+            "root": format!("http://127.0.0.1:{port}/"), "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/order"), "needs_browser": false, "fields": [] }] }
+        }))
+        .unwrap();
+        store::save_route(&route).unwrap();
+        let node = crate::testchain::node("unbilled");
+        let (agent, _) = crate::agents::create(node.keys.as_ref(), "agent", 100.0, 30, 0).unwrap();
+        let held = chain::reserve(agent.index, 7, 0.01, 0.0, 100.0, 100.0).unwrap();
+        // The receipt file doesn't read: the one thing that can refuse a line whose place was reserved.
+        let file = chain::dir().join("receipts").join(format!("{}-7.json", agent.index));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "not a ledger").unwrap();
+        let paying = Use { entry: Default::default(), contributor: Default::default(), server: None, server_peer: None, epoch: 7, held: Some(held), body: Vec::new() };
+        let r = rt.block_on(run_route(&node, &agent, route, HashMap::new(), Some(paying), Vec::new())).expect("the call ran, so it is answered as it went");
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(r["paid_usdc"], 0.0);
+        assert!(r["payment_note"].as_str().is_some_and(|n| n.contains("nothing was billed")), "{r}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

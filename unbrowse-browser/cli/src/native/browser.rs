@@ -446,7 +446,7 @@ impl BrowserProcess {
         match self {
             BrowserProcess::Chrome(p) => p.has_exited(),
             BrowserProcess::Reattached(p) => p.has_exited(),
-            BrowserProcess::Lightpanda(_) => false,
+            BrowserProcess::Lightpanda(p) => p.has_exited(),
             BrowserProcess::Obscura(p) => p.has_exited(),
         }
     }
@@ -4097,6 +4097,21 @@ mod tests {
         second.close().await.unwrap();
         assert!(commands.lock().unwrap().iter().any(|c| c == "Browser.close"), "nobody closed it");
         assert!(gone_soon(chrome));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lightpanda_that_stopped_reads_as_stopped() {
+        let child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let mut process = BrowserProcess::Lightpanda(LightpandaProcess::for_test(child, String::new()));
+        assert!(!process.has_exited());
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !process.has_exited() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(process.has_exited());
     }
 
     #[cfg(unix)]
