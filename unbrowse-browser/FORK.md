@@ -237,3 +237,9 @@ Upstream's raw broadcast keeps 4096 messages and drops the oldest, and never clo
 through `CdpClient::relay()`, which keeps what the browser said until it is read and ends when the line closes.
 
 An anti-forgery token a page sends is kept for the session whether the walk keeps a log or not (`note_header_tokens`).
+
+## A walk that asked for interception never goes without it (`core/src/session.rs` `walk_tab`)
+
+With `intercept` set, every request is checked to resolve to a public address and pinned there (`core/src/intercept.rs`).
+A browser that refused `Fetch.enable` used to get a line on stderr while the walk went on over its own connections. The
+walk now ends before the page is opened, and says why.
