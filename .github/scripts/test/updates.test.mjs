@@ -9,7 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PROMOTE_AFTER, canonical, main, signedBy, testKey } from "../updates.mjs";
+import { PROMOTE_AFTER, ROOT_WARN, canonical, main, rootNotice, signedBy, testKey } from "../updates.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const fixture = join(repo, "unbrowse-node", "app", "tests", "fixtures", "updates");
@@ -322,4 +322,27 @@ test("a minimum above what stable runs holds until stable runs it", async () => 
 test("the minimum never stands above stable, a first release that asks for more included", async () => {
   const { dir, step } = await rollout();
   assert.equal((await step(NOW, "release", "13.5.0", dist(dir, "13.5.0", "13.6.0"))).min_version, "13.5.0");
+});
+
+test("the root check stays quiet until a root's last month, then fails and says what to sign", async () => {
+  const { at: clock } = await world();
+  const check = (when) => main(["root-check", ...clock(when)]);
+  const expires = NOW + 365 * 86400;
+  await check(NOW);
+  await check(expires - ROOT_WARN);
+  await assert.rejects(check(expires - ROOT_WARN + 1), /root 2 expires in 30 days: sign root 3 offline/);
+  await assert.rejects(check(expires + 1), /root 2 has expired/, "and a root already gone says that, where every other command only stops");
+});
+
+test("the root built in never expires, so nothing is said of it", async () => {
+  const { dir } = await world();
+  const none = join(dir, "no-roots");
+  mkdirSync(none);
+  await main(["root-check", "--roots", none, "--release-key", release.id, "--now", String(NOW + 100 * 365 * 86400)]);
+});
+
+test("a root's notice is a rule of its expiry and the clock alone", () => {
+  assert.equal(rootNotice({ version: 1 }, NOW), null);
+  assert.equal(rootNotice({ version: 4, expires: NOW + ROOT_WARN }, NOW), null);
+  assert.match(rootNotice({ version: 4, expires: NOW + 86400 }, NOW), /^root 4 expires in 1 days?:/);
 });
