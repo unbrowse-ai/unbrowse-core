@@ -218,6 +218,9 @@ releases publish no checksums, and this script fetches from upstream, not from t
 ## `diff snapshot` compares with something (`cli/src/native/actions.rs`)
 
 Upstream's help promises the last snapshot, but it kept none: with no `--baseline` it compared with nothing and every line read as added, and a mistyped `--baseline` was taken as the text to compare. The daemon now keeps each page session's last snapshot (`last_snapshots`, bounded at 32, a diff counting as one) and what it was taken with. A diff naming no options is taken the same way; one that can't be compared, or has nothing to compare with, is refused. A named baseline is a file that must exist, read through `file_root`, as `diff screenshot --baseline` is.
+## The chat's right to a session ends with that session's daemon (`native/stream/chat.rs` `chat_grant`)
+
+A session the chat started stays the chat's only while it is that same daemon: a grant holds the daemon's pid, so the owner's later daemon under the same name is out of reach. A call the chat's timeout gives up on is killed, and an answer the gateway cut off is said to be, with any half-written tool call dropped.
 
 ## A command's files stay inside one root (`cli/src/native/file_root.rs`)
 
