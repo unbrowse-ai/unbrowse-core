@@ -174,6 +174,11 @@ pub fn not_an_answer(e: &Exchange, write: bool) -> Option<String> {
     None
 }
 
+/// Whether the answer is the site's challenge, read from its own JSON.
+pub fn a_challenge(e: &Exchange) -> bool {
+    own_json(e.response_body.as_deref().unwrap_or_default()).is_some_and(|v| crate::verify::challenge_response(&e.url, &v))
+}
+
 /// The page's own address as a page that sends the reader back to it would carry it: host and path, as read.
 fn address(u: &url::Url) -> String {
     let path = percent_encoding::percent_decode_str(u.path()).decode_utf8_lossy().into_owned();
