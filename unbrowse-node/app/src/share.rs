@@ -540,7 +540,7 @@ pub const JUST_KEPT: u64 = 10 * 60;
 /// The node's store of route bodies as it stands on disk at `now` (seconds), each body with its footprint (its file and
 /// the route records made from it), when it was last used, and whether it is pinned (IPFS's pinning, R7.18 note):
 ///
-/// - a body the node lists itself, any version of it (`listing::load_book`), is pinned: it is the node's own route,
+/// - a body the node lists itself, any version of it, on any chain (`listing::listed_bodies`), is pinned: it is the node's own route,
 ///   and its callers fetch it from here;
 /// - a body a route made from it was used within `PINNED_FOR` is pinned: this node's agents use it;
 /// - anything else is a cache, let go least recently used first once the store is over its bound (`trim`).
@@ -548,8 +548,8 @@ pub const JUST_KEPT: u64 = 10 * 60;
 /// A body's last use is the latest of its file's time (when it was kept or last served to a paying caller,
 /// `recipe::used_body`), and the last call and the fetch of each route made from it. All of it is read from disk, so
 /// a restart accounts for the store exactly as before it.
-pub fn body_store(chain: &chain::Chain, now: u64) -> Vec<store::Stored> {
-    let own: std::collections::HashSet<String> = listing::load_book(chain).listings.into_iter().map(|k| k.listing.content_id).collect();
+pub fn body_store(now: u64) -> Vec<store::Stored> {
+    let own = listing::listed_bodies();
     let mut by: HashMap<String, (store::Stored, bool)> = HashMap::new();
     for (content_id, bytes, at) in recipe::kept_bodies() {
         let pinned = own.contains(&content_id);
@@ -581,7 +581,7 @@ pub fn body_store(chain: &chain::Chain, now: u64) -> Vec<store::Stored> {
 /// so a lowered setting or a pin that lapsed takes effect within a minute. Returns the bodies let go.
 pub async fn trim(node: &Node) -> Vec<String> {
     let bound = store::body_bound(store::load_settings().storage_gb);
-    let stored = body_store(&node.chain, store::now());
+    let stored = body_store(store::now());
     let out = store::over_bound(&stored, bound);
     if out.is_empty() {
         return out;
@@ -629,14 +629,33 @@ async fn evict(node: &Node, content_id: &str) {
 pub fn cached(entry: &str) -> Option<store::Route> {
     let entry: FixedBytes<32> = entry.parse().ok()?;
     let entry = format!("{entry:#x}");
-    // A kept body is run from the cache only while it passes every check a fetched body passes now (`recipe::recheck`):
-    // one kept before a rule was added is not run from the cache. A route whose body bytes the store let go of can't be
-    // checked again and runs as it was kept.
-    store::load_routes().into_iter().find(|r| {
-        r.fetched.as_ref().is_some_and(|f| {
-            f.entry_id.eq_ignore_ascii_case(&entry) && recipe::load_body(&f.content_id).is_none_or(|b| recipe::recheck(&b, &f.content_id, body_rule(&f.content_id)).is_ok())
-        })
-    })
+    // A kept body is run from the cache only while it passes every check a fetched body passes now (`recheck_kept`).
+    store::load_routes().into_iter().find(|r| r.fetched.as_ref().is_some_and(|f| f.entry_id.eq_ignore_ascii_case(&entry) && recheck_kept(f).is_ok()))
+}
+
+/// Whether the kept body behind `f` passes every check a fetched body passes now (`recipe::recheck`): one kept before a
+/// rule was added doesn't. A route whose body bytes the store let go of can't be checked again and runs as it was kept;
+/// bytes that are there and no longer hash to their name are another body.
+fn recheck_kept(f: &store::Fetched) -> Result<(), String> {
+    match recipe::kept_bytes(&f.content_id) {
+        Some(b) => recipe::recheck(&b, &f.content_id, body_rule(&f.content_id)).map(drop).map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
+}
+
+/// Why a route made from someone else's kept body doesn't run, if it doesn't: the body is set aside, or no longer passes
+/// the checks. Every way to a kept route runs through here (`run_route`, the owner's own call), not only a call that
+/// names its entry: it runs under the owner's session, and a route found by its id or its goal is the same body.
+pub fn may_run_kept(node: &Node, route: &store::Route) -> Result<(), String> {
+    let Some(f) = &route.fetched else { return Ok(()) };
+    if let Some(why) = node.share.refused(&f.content_id) {
+        return Err(why);
+    }
+    // A site's word against its routes reaches kept copies as a contributor's delisting does (R4.17).
+    if crate::sitepolicy::of(&route.site).is_some_and(|p| p.delisted) {
+        return Err(format!("{} delisted its routes (its site policy, R4.17)", route.site));
+    }
+    recheck_kept(f)
 }
 
 /// A fetched route that failed is let go: a version is reused only while it works (R3.12), and the next call fetches
@@ -1461,8 +1480,8 @@ mod tests {
     }
 
     /// The bound that holds the store as it is less the footprint of `without`, as a `storage_gb` setting.
-    fn fits_without(n: &Node, without: &[&str]) -> f64 {
-        let s = body_store(&n.chain, store::now());
+    fn fits_without(without: &[&str]) -> f64 {
+        let s = body_store(store::now());
         let bytes = |c: &str| s.iter().find(|x| x.content_id == c).map(|x| x.bytes).unwrap();
         let bound = s.iter().map(|x| x.bytes).sum::<u64>() - without.iter().map(|c| bytes(c)).sum::<u64>();
         (bound as f64 + 0.5) / 1e9
@@ -1520,6 +1539,44 @@ mod tests {
         assert!(said.contains("restart the node"), "{said}");
     }
 
+    /// The checks a body passes to be run from the cache hold on every way to it, and say no when they say no: a body
+    /// whose bytes changed on disk used to read as one the store had let go of, and one set aside as another entry's
+    /// fetch found it stayed kept and running. A body the store let go of still runs as it was kept.
+    #[tokio::test]
+    async fn a_kept_body_runs_only_while_it_would_be_fetched_today() {
+        let _home = store::scratch_home("kept-recheck");
+        let n = store_node();
+        let id = body_kept("checked", 1, true, store::now());
+        // The fixture's host is no public name, which the rule for someone else's code refuses: that isn't what is tested.
+        run_as_own_in_tests(&id);
+        let route = store::load_route("checked-kept").unwrap();
+        let file = store::home().join("bodies").join(format!("{}.json", id.replace(':', "-")));
+        may_run_kept(&n, &route).unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&file, [bytes.as_slice(), b" "].concat()).unwrap();
+        assert!(may_run_kept(&n, &route).is_err(), "bytes that no longer hash to their name");
+        std::fs::write(&file, &bytes).unwrap();
+        n.share.set_aside(&id, "it goes where the node never runs one");
+        assert!(may_run_kept(&n, &route).unwrap_err().contains("never runs one"));
+        let n = store_node();
+        recipe::drop_body(&id);
+        may_run_kept(&n, &route).unwrap();
+    }
+
+    /// Bodies are kept one store per home, and books one per deployment: a body listed on a chain this node has moved off
+    /// is still its own, and the store doesn't let it go for lack of a look at the other book.
+    #[tokio::test]
+    async fn a_body_listed_on_another_chain_stays_pinned() {
+        let _home = store::scratch_home("pins-per-chain");
+        let n = store_node();
+        let (now, day) = (store::now(), 86_400);
+        let own = body_kept("elsewhere", 60 * day, false, now);
+        listed_own(&n, &own);
+        let book = std::fs::read_dir(store::home()).unwrap().flatten().find(|f| f.file_name().to_string_lossy().starts_with("listings-")).unwrap().path();
+        std::fs::rename(&book, store::home().join("listings-999-0xabc.json")).unwrap();
+        assert!(body_store(now).iter().any(|s| s.content_id == own && s.pinned), "kept for the chain it is listed on");
+    }
+
     /// Filling the store past `storage_gb` lets go of the least recently used unpinned bodies, just enough of them,
     /// and each one let go is no longer provided, its route made from it gone with it. A body the node lists itself and
     /// one its agents used within `PINNED_FOR` stay, though the first is the oldest of all.
@@ -1535,7 +1592,7 @@ mod tests {
         let mid = body_kept("mid", 20 * day, true, now);
         let recent = body_kept("recent", day, true, now);
         let pinned: Vec<(String, bool)> = {
-            let mut s: Vec<_> = body_store(&n.chain, now).into_iter().map(|s| (s.content_id, s.pinned)).collect();
+            let mut s: Vec<_> = body_store(now).into_iter().map(|s| (s.content_id, s.pinned)).collect();
             s.sort();
             s
         };
@@ -1552,7 +1609,7 @@ mod tests {
         assert!(trim(&n).await.is_empty());
 
         // The bound holds everything but the two used longest ago that aren't pinned.
-        let gb = fits_without(&n, &[&orphan, &old]);
+        let gb = fits_without(&[&orphan, &old]);
         let mut s = store::load_settings();
         s.storage_gb = gb;
         store::save_settings(&s).unwrap();
@@ -1587,23 +1644,23 @@ mod tests {
             s
         };
         let (before, a, b, gb) = {
-            let n = store_node();
+            let _n = store_node();
             let a = body_kept("a", 40 * day, true, now);
             let b = body_kept("b", 30 * day, true, now);
             // a was served a moment ago: it is the one used last now.
             recipe::used_body(&a, std::time::SystemTime::now());
-            (sorted(body_store(&n.chain, now)), a.clone(), b.clone(), fits_without(&n, &[&b]))
+            (sorted(body_store(now)), a.clone(), b.clone(), fits_without(&[&b]))
         };
         assert!(before.iter().find(|s| s.content_id == a).unwrap().used_at >= now, "{before:?}");
         store::use_home(&home);
         let n = store_node();
-        assert_eq!(sorted(body_store(&n.chain, now)), before, "the same accounting after a restart");
+        assert_eq!(sorted(body_store(now)), before, "the same accounting after a restart");
         let mut s = store::load_settings();
         s.storage_gb = gb;
         store::save_settings(&s).unwrap();
         assert_eq!(trim(&n).await, std::slice::from_ref(&b), "the body served last stays");
         assert!(recipe::load_body(&a).is_some());
-        assert_eq!(body_store(&n.chain, now).len(), 1);
+        assert_eq!(body_store(now).len(), 1);
     }
 
     /// A node announces only the bodies it would serve: one whose bytes it holds, never one it set aside, and none it

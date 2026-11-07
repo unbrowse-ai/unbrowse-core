@@ -371,6 +371,7 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     share::still_listed(node, &route).await.map_err(|n| n.why())?;
     // And only while its body keeps the owner's session on the route's own site, the check every agent call makes.
     share::bound(&route)?;
+    share::may_run_kept(node, &route)?;
     crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), node.key()?)?;
     let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs, false)?;
     let started = run::CallEvent::start(&route, "You", None);
