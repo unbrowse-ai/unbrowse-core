@@ -29,6 +29,8 @@ pub struct ChromeProcess {
     /// hosts. Dropped (and killed) after the Chrome tree is torn down.
     #[cfg(target_os = "linux")]
     xvfb: Option<XvfbServer>,
+    /// This process's place among those using the browser, when others can reach it.
+    hold: Option<BrowserHold>,
 }
 
 struct PreparedNssHomeInner {
@@ -107,6 +109,16 @@ impl ChromeProcess {
         });
     }
 
+    /// Takes a place among the processes using this browser, which others can reattach to.
+    pub fn share(&mut self, hold: BrowserHold) {
+        self.hold = Some(hold);
+    }
+
+    /// Whether another process is still using this browser, and so must keep it.
+    pub fn others_remain(&mut self) -> bool {
+        self.hold.as_mut().is_some_and(|hold| !hold.last_out())
+    }
+
     /// Returns the OS process ID of the Chrome child process.
     pub fn id(&self) -> u32 {
         self.child.id()
@@ -139,6 +151,10 @@ impl ChromeProcess {
 
 impl Drop for ChromeProcess {
     fn drop(&mut self) {
+        // A process leaving by another way than `close` leaves the others their browser too.
+        if self.others_remain() {
+            return;
+        }
         self.kill();
         if let Some(ref dir) = self.temp_user_data_dir {
             for attempt in 0..3 {
@@ -779,6 +795,76 @@ fn write_runtime_pid(dir: &Path, pid: u32) {
     }
 }
 
+/// The file whose locks say who is using the browser in a runtime dir.
+const HOLDERS_FILE: &str = "agent-browser-chrome.holders";
+
+/// One process's place among those using a browser that outlives any one of them. Several daemons can reach the Chrome
+/// in a runtime dir, and each holds a shared lock on a file there for as long as it uses it. The system lets go of the
+/// lock however a process ends, so a daemon that crashed never counts: the alternative, a list of who is attached,
+/// would be wrong after every crash this machine exists to survive.
+pub struct BrowserHold {
+    lock: Option<std::fs::File>,
+}
+
+impl BrowserHold {
+    /// Joins the users of the browser in `dir`, waiting while one closes it: that one holds the lock alone until its
+    /// browser has gone, so what is found next is either gone or staying. A dir that can't hold a lock leaves this
+    /// process acting alone, as it would with no lock at all.
+    pub fn take(dir: &Path) -> Self {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(HOLDERS_FILE))
+            .ok()
+            .filter(|lock| lock.lock_shared().is_ok());
+        Self { lock }
+    }
+
+    /// Whether nobody else is using the browser. This gives up the place taken: the answer is for a process on its way
+    /// out, and when it is yes the lock is held alone until this hold is dropped. Of two leaving at once, exactly one
+    /// hears yes: a failed try holds nothing, so the other's try can't fail on it.
+    pub fn last_out(&mut self) -> bool {
+        let Some(lock) = self.lock.as_ref() else { return true };
+        let _ = lock.unlock();
+        !matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    }
+}
+
+/// A Chrome this process reattached to: not its child, so what `ChromeProcess` asks of a child is asked of the system.
+pub struct ReattachedChrome {
+    pid: u32,
+    hold: BrowserHold,
+}
+
+impl ReattachedChrome {
+    pub fn others_remain(&mut self) -> bool {
+        !self.hold.last_out()
+    }
+
+    pub fn has_exited(&self) -> bool {
+        !runtime_pid_alive(self.pid)
+    }
+
+    /// Waits for a browser that answered `Browser.close` to go, and ends it if it doesn't. A browser that didn't answer
+    /// isn't this: the pid is only proved by what answers, and a process that has it now may be anyone's.
+    pub fn wait_or_kill(&self, timeout: Duration) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < timeout {
+            if self.has_exited() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Chrome leads its own process group (see `try_launch_chrome`), which holds its helpers too.
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(self.pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
 /// Whether the process is alive and ours to signal. Elsewhere the endpoint's
 /// own report of its browser process is the whole check.
 fn runtime_pid_alive(pid: u32) -> bool {
@@ -798,13 +884,20 @@ fn runtime_pid_alive(pid: u32) -> bool {
 /// what answers there is the Chrome this runtime dir launched. A port any
 /// local process could bind once that Chrome exited proves nothing by
 /// answering: the recorded Chrome must still be running, and the endpoint
-/// must name that same process as its browser. Ok(None): no live Chrome of
+/// must name that same process as its browser. None: no live Chrome of
 /// ours, so the caller launches fresh.
-pub async fn reattach_runtime_chrome(headless: bool) -> Option<String> {
-    reattach_runtime_dir(&runtime_dir_for_mode(headless), Duration::from_secs(2)).await
+pub async fn reattach_runtime_chrome(headless: bool) -> Option<(String, ReattachedChrome)> {
+    let dir = runtime_dir_for_mode(headless);
+    // The place is taken first, so a daemon closing this Chrome is either waited for or sees this one and leaves it.
+    let hold = {
+        let dir = dir.clone();
+        tokio::task::spawn_blocking(move || BrowserHold::take(&dir)).await.ok()?
+    };
+    let (ws_url, pid) = reattach_runtime_dir(&dir, Duration::from_secs(2)).await?;
+    Some((ws_url, ReattachedChrome { pid, hold }))
 }
 
-async fn reattach_runtime_dir(dir: &Path, timeout: Duration) -> Option<String> {
+async fn reattach_runtime_dir(dir: &Path, timeout: Duration) -> Option<(String, u32)> {
     let content = std::fs::read_to_string(dir.join("DevToolsActivePort")).ok()?;
     let mut lines = content.lines();
     let port: u16 = lines.next()?.trim().parse().ok()?;
@@ -818,7 +911,7 @@ async fn reattach_runtime_dir(dir: &Path, timeout: Duration) -> Option<String> {
         return None;
     }
     let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
-    (ws_browser_pid(&ws_url, timeout).await? == pid).then_some(ws_url)
+    (ws_browser_pid(&ws_url, timeout).await? == pid).then_some((ws_url, pid))
 }
 
 /// The process id the endpoint reports for its browser process
@@ -1118,6 +1211,7 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
         pgid,
         #[cfg(target_os = "linux")]
         xvfb,
+        hold: None,
     })
 }
 
@@ -2132,13 +2226,35 @@ mod reattach_tests {
         let dir = runtime_dir(port, Some(ours));
         assert_eq!(
             reattach_runtime_dir(dir.path(), timeout).await,
-            Some(format!("ws://127.0.0.1:{port}/devtools/browser/x"))
+            Some((format!("ws://127.0.0.1:{port}/devtools/browser/x"), ours))
         );
         // A recorded process that is gone is never reattached, whoever answers.
         let mut gone = std::process::Command::new("true").spawn().unwrap();
         let gone_pid = gone.id();
         gone.wait().unwrap();
         assert_eq!(reattach_runtime_dir(runtime_dir(port, Some(gone_pid)).path(), timeout).await, None);
+    }
+
+    /// The last process out is the one to close: however they leave, one of them hears it, and a place given up by a
+    /// process that died counts for nothing.
+    #[test]
+    fn the_last_user_of_a_browser_is_the_only_one_told_it_is_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut first, mut second) = (BrowserHold::take(dir.path()), BrowserHold::take(dir.path()));
+        assert!(!first.last_out(), "another process is on the browser");
+        assert!(second.last_out());
+        drop((first, second));
+
+        let (mut leaving, crashed) = (BrowserHold::take(dir.path()), BrowserHold::take(dir.path()));
+        drop(crashed);
+        assert!(leaving.last_out(), "nobody else is left");
+    }
+
+    /// A dir that can't hold a lock says nothing about anyone else, and a process there acts as it would alone.
+    #[test]
+    fn a_dir_that_cannot_hold_a_lock_leaves_a_process_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(BrowserHold::take(&dir.path().join("not-there")).last_out());
     }
 }
 
@@ -2874,6 +2990,7 @@ exec sleep 60
                 pgid: None,
                 #[cfg(target_os = "linux")]
                 xvfb: None,
+                hold: None,
             };
             // _process dropped here
         }
