@@ -2391,3 +2391,63 @@ fn a_voucher_key_is_judged_at_its_vouchers_epoch() {
     assert_eq!(voucher_refused(cap, 0, 900, 9, day), Some("the agent's key has expired"));
     assert_eq!(voucher_refused(cap, 0, 0, 9, day), None);
 }
+
+/// The chain takes a second stake as a second, and it takes 30 epochs to undo. A pick still in the pool isn't in the
+/// book, so a second ask must wait for it, and once it lands the book counts it, once, with nothing more staked.
+/// `cargo test -p unbrowse-node-app a_pick_that_may_still_land -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_pick_that_may_still_land_is_not_staked_again() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, _lister) = payer_on_a_devnet("pick-once", 0.01, 1).await;
+    let entry = listed_entries(&chain).await.unwrap()[0].entry_id;
+    let route = format!("{:#x}", entry_route(&chain, entry).await.unwrap());
+    let entry = format!("{entry:#x}");
+    let n = crate::testchain::node("picker");
+    n.chain.start().await.expect("chain").expect("the devnet's contracts");
+    let keys = n.keys.as_ref();
+    faucet(&n.chain, keys, 10_000.0).await.unwrap();
+    // A first stake elsewhere, so the token is approved and the write that waits is the stake itself.
+    stake_route(&n.chain, keys, "route-elsewhere", 1.0).await.unwrap();
+    let mut s = store::load_settings();
+    s.auto_stake_unb = 1_000.0;
+    s.check_budget_usdc = 0.0;
+    store::save_settings(&s).unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    stop_mining(&p).await;
+    assert!(tokio::time::timeout(GIVES_UP, crate::autostake::verify(&n, &route, &entry, 100.0)).await.is_err(), "the stake waits to be mined");
+    let again = tokio::time::timeout(GIVES_UP, crate::autostake::verify(&n, &route, &entry, 100.0)).await.map(|r| r.map(|v| v.note));
+    mine_and_go_on(&p).await;
+    assert_eq!(route_stake(&n.chain, keys, &route).await.unwrap().staked, 100.0, "one stake went on: {again:?}");
+    crate::autostake::verify(&n, &route, &entry, 100.0).await.expect("the pick holds what was asked");
+    assert_eq!(route_stake(&n.chain, keys, &route).await.unwrap().staked, 100.0, "and nothing more");
+    assert_eq!(crate::autostake::load().unwrap().picks.get(&route).map(|p| p.amount), Some(100.0), "the book counts it once");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The owner's own stake is the same write: asked again after a timeout it goes on once, asked once it landed it is that
+/// stake, and the route reaches the list the verifier checks even though the ask that sent it never saw it land.
+/// `cargo test -p unbrowse-node-app an_owners_stake_that_may_still_land -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn an_owners_stake_that_may_still_land_is_not_staked_again() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("stake-once", 0.01, 1).await;
+    // A first stake elsewhere, so the token is approved and the write that waits is the stake itself.
+    stake_route(&chain, &keys, "route-elsewhere", 1.0).await.unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    stop_mining(&p).await;
+    assert!(tokio::time::timeout(GIVES_UP, stake_route(&chain, &keys, "route-a", 100.0)).await.is_err(), "the stake waits to be mined");
+    let again = tokio::time::timeout(GIVES_UP, stake_route(&chain, &keys, "route-a", 100.0)).await;
+    mine_and_go_on(&p).await;
+    assert_eq!(route_stake(&chain, &keys, "route-a").await.unwrap().staked, 100.0, "one stake went on: {again:?}");
+    assert!(!store::load_stakes().iter().any(|r| route_key(r).ok() == route_key("route-a").ok()), "nothing here saw it land yet");
+    stake_route(&chain, &keys, "route-a", 100.0).await.expect("the stake that landed answers the same ask");
+    assert_eq!(route_stake(&chain, &keys, "route-a").await.unwrap().staked, 100.0, "and nothing more went on");
+    assert!(store::load_stakes().iter().any(|r| route_key(r).ok() == route_key("route-a").ok()), "the verifier checks it now");
+    stake_route(&chain, &keys, "route-a", 100.0).await.expect("with nothing out, a stake is a stake");
+    assert_eq!(route_stake(&chain, &keys, "route-a").await.unwrap().staked, 200.0);
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}

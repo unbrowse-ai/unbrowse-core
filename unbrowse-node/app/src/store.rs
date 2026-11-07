@@ -1238,12 +1238,18 @@ pub fn load_stakes() -> Vec<String> {
     read_json(&home().join("stakes.json"), &unbrowse_files::STAKES)
 }
 
-pub fn remember_stake(route_id: &str) {
-    let mut all = load_stakes();
-    if !all.iter().any(|r| r == route_id) {
-        all.push(route_id.to_string());
-        let _ = write_json(&home().join("stakes.json"), &unbrowse_files::STAKES, &all);
+/// Adds a route to the list, one writer at a time. A list that doesn't read is an error, never empty: writing over it
+/// would lose every route the verifier checks.
+pub fn remember_stake(route_id: &str) -> Result<(), String> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.locked();
+    let path = home().join("stakes.json");
+    let mut all: Vec<String> = read_json_strict(&path, &unbrowse_files::STAKES)?;
+    if all.iter().any(|r| r == route_id) {
+        return Ok(());
     }
+    all.push(route_id.to_string());
+    write_json(&path, &unbrowse_files::STAKES, &all)
 }
 
 pub fn load_pricing() -> Pricing {
