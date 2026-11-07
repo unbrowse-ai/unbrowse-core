@@ -838,7 +838,8 @@ function WalletNodes() {
 export function KeyBackup({ onRestored }: { onRestored: () => void }) {
   const [pass, setPass] = useState("");
   const [again, setAgain] = useState("");
-  const [saved, setSaved] = useState<string | null>(null);
+  // The file, encrypted, kept while this is open: whether the window really saved it is not something it can tell.
+  const [saved, setSaved] = useState<{ address: string; backup: string } | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -854,7 +855,7 @@ export function KeyBackup({ onRestored }: { onRestored: () => void }) {
       a.download = `unbrowse-node-${b.address.slice(2, 10).toLowerCase()}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      setSaved(b.address);
+      setSaved(b);
       setPass("");
       setAgain("");
     } catch (e) {
@@ -878,7 +879,14 @@ export function KeyBackup({ onRestored }: { onRestored: () => void }) {
           <Button size="sm" variant="secondary" pending={busy} disabled={!ok} onClick={exportIt}>Export backup</Button>
           <Button size="sm" variant="ghost" onClick={() => setRestoring(true)}>Restore from a backup</Button>
         </div>
-        {saved && <p className="type-body text-text-1">Saved a backup of {saved} to your downloads.</p>}
+        {saved && (
+          <div className="flex flex-col gap-2">
+            <p className="type-body text-text-1">
+              A backup of {saved.address} was sent to your downloads. This window can't see whether it got there: check that the file is there before you rely on it. If it isn't, copy it and keep it as a file.
+            </p>
+            <div><CopyButton value={saved.backup} label="backup" showLabel /></div>
+          </div>
+        )}
         {error && <p className="type-body text-fail-text">{error}</p>}
       </PanelBody>
       {restoring && <ImportDialog onClose={(done) => { setRestoring(false); if (done) onRestored(); }} />}
@@ -923,6 +931,7 @@ function ImportDialog({ onClose }: { onClose: (restored: boolean) => void }) {
     >
       {!done && (
         <>
+          <Field label="Or paste the backup" autoComplete="off" spellCheck={false} value={backup ?? ""} onChange={(e) => setBackup(e.target.value || null)} />
           <input type="file" accept="application/json,.json" className="type-body" onChange={async (e) => setBackup((await e.target.files?.[0]?.text()) ?? null)} />
           <Field label="The backup's passphrase" type="password" autoComplete="off" value={pass} onChange={(e) => setPass(e.target.value)} />
         </>
