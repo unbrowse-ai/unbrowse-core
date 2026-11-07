@@ -1418,7 +1418,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
 
 /// Whether a goal asks for one thing (`get the price of a coin`, `get a crate's details`) rather than a list (`search
 /// stories`, `list open markets`): it never asks for a list or for all of something.
-fn wants_one(goal: &str) -> bool {
+pub(crate) fn wants_one(goal: &str) -> bool {
     let words: Vec<String> = goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
     let lists = ["search", "list", "find", "browse", "compare", "show", "all", "every", "each"];
     !words.iter().any(|w| lists.contains(&w.as_str()))

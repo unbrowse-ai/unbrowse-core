@@ -300,6 +300,11 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
     if ok && page && answers_the_walk(route, ask.given, data) {
         return Some(json!("it answered what the walk asked, not what this page asks"));
     }
+    // A list that says not one word of what this call asks for (a strip of featured cards, fares with every place left
+    // out) answers every search the same, and its caller can't tell it answers this one.
+    if ok && page && !learn::wants_one(ask.goal) && says_none_asked(data, ask.given, ask.url) {
+        return Some(json!("its answer never says a word of what this page asks for"));
+    }
     // Held to what a learn is held to: an answer without what the goal asks for (a price, a link) is no answer.
     if ok && page && !route.judged.fields && !holds_goal(data, ask.goal) {
         return Some(json!("its answer doesn't hold what this goal asks for"));
@@ -674,6 +679,19 @@ async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &Hash
         }
     }
     tries.into_iter().next().map(|(name, _)| name)
+}
+
+/// Whether `data` says none of the words (three letters or more, letters only) of the values a call was given and its
+/// page's address asks for. Values with no such word (a date, a number, a code of two) say nothing either way, and when
+/// none has one, nothing is said.
+pub(super) fn says_none_asked(data: &Value, given: &HashMap<String, String>, url: &str) -> bool {
+    let asked = given.values().cloned().chain(page_values(url));
+    let words: Vec<String> = asked
+        .flat_map(|v| v.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).collect::<Vec<_>>())
+        .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic))
+        .collect();
+    let text = data.to_string().to_lowercase();
+    !words.is_empty() && has_value(data) && !words.iter().any(|w| text.contains(w.as_str()))
 }
 
 /// Whether `data` answers the walk rather than this call: an input was given a new value, the answer says the old one,

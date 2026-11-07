@@ -1851,6 +1851,21 @@ fn an_answer_that_says_only_the_walks_search_answered_the_walk() {
     assert!(!goal::answers_the_walk(&r, &same, &stale), "the walk's own value is no new ask");
 }
 
+/// A list that says no word of what the page asks for (a strip of featured cards, every one priced and none named)
+/// answers any search alike; one that names the search once, or values with no word to say, are another matter.
+#[test]
+fn a_list_that_says_no_word_of_the_ask_is_not_its_answer() {
+    let given: HashMap<String, String> = [("part1".to_string(), "iphone 15".to_string())].into();
+    let strip = json!({"results": [{"price": "876.33", "id": "P126967"}, {"price": "728.00", "id": "P203534"}]});
+    assert!(goal::says_none_asked(&strip, &given, "https://www.market.example/search/iphone%2015/"));
+    let named = json!({"results": [{"price": "S$999", "title": "iPhone 15 Pro 256gb"}]});
+    assert!(!goal::says_none_asked(&named, &given, "https://www.market.example/search/iphone%2015/"));
+    let fares = json!({"fares": [{"price": 176.6, "flightNo": "MU546"}]});
+    let none = HashMap::new();
+    assert!(goal::says_none_asked(&fares, &none, "https://air.example/flights?dcity=sin&acity=tyo&ddate=2026-12-10"));
+    assert!(!goal::says_none_asked(&fares, &none, "https://air.example/flights?ddate=2026-12-10&n=2"), "a date has no word to say");
+}
+
 /// Two answers that differ only in the words asked are the same answer: the route never heard the value.
 #[test]
 fn two_answers_differing_only_in_the_asked_words_are_one() {
