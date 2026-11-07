@@ -51,6 +51,25 @@ impl Exchange {
         serde_json::from_str(&embedded).ok()
     }
 
+    /// Every JSON document the body holds: the body itself when it is JSON, a padded or event-stream answer, or each
+    /// script on a page that says it holds JSON, in the page's order. A page may carry several, and which one holds a
+    /// value can change with what was asked: extraction searches them all rather than the first.
+    pub fn json_documents(&self) -> Vec<serde_json::Value> {
+        let Some(body) = self.response_body.as_deref() else { return Vec::new() };
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+            return vec![v];
+        }
+        if let Some(padded) = self.padded_json() {
+            if let Ok(v) = serde_json::from_str(padded) {
+                return vec![v];
+            }
+        }
+        if let Some(v) = event_stream_json(body) {
+            return vec![v];
+        }
+        json_blobs(body).into_iter().filter_map(|c| serde_json::from_str(c).ok()).collect()
+    }
+
     pub fn request_header(&self, name: &str) -> Option<&str> {
         header(&self.request_headers, name)
     }
