@@ -11,6 +11,7 @@ pub use dashboard::{
 };
 
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,8 +30,8 @@ use super::cdp::client::CdpClient;
 /// a daemon-wide switch would leave connected clients decoding blind, and png
 /// measures about 3x larger.
 ///
-/// Not an invariant, though. `screencast_start` reconfigures the same shared
-/// screencast, so an explicit png request does reach stream clients mid-flight.
+/// Not an invariant, though. A page has one cast: a `screencast_start` that ran
+/// before the first client joined sets the format that client gets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreencastConfig {
     pub quality: i32,
@@ -195,6 +196,9 @@ pub struct StreamServer {
     /// Shared activity clock used by the daemon idle timer.
     idle_activity: Arc<IdleActivity>,
     screencasting: Arc<Mutex<bool>>,
+    /// Whether a `screencast start` command holds the cast. A page has one cast, which the command and the stream's viewers
+    /// share, so the loop stops it only when neither wants it.
+    screencast_held: Arc<AtomicBool>,
     viewport_width: Arc<Mutex<u32>>,
     viewport_height: Arc<Mutex<u32>>,
     last_tabs: Arc<RwLock<Vec<Value>>>,
@@ -278,6 +282,17 @@ impl StreamServer {
         (w, h)
     }
 
+    /// Say whether a `screencast start` command holds the cast.
+    pub fn hold_screencast(&self, held: bool) {
+        self.screencast_held.store(held, Ordering::Relaxed);
+    }
+
+    /// Whether a stream client is connected. A locked count is a client joining or leaving, which reads as watching: the
+    /// answer decides who acks frames and whether a stop is left to the loop, and the loop handles that client.
+    pub fn has_viewers(&self) -> bool {
+        self.client_count.try_lock().map_or(true, |count| *count > 0)
+    }
+
     /// Override the cached screencast state for explicit CLI start/stop commands.
     pub async fn set_screencasting(&self, active: bool) {
         let mut guard = self.screencasting.lock().await;
@@ -339,6 +354,7 @@ impl StreamServer {
         let client_count = Arc::new(Mutex::new(0usize));
         let client_notify = Arc::new(Notify::new());
         let screencasting = Arc::new(Mutex::new(false));
+        let screencast_held = Arc::new(AtomicBool::new(false));
         let cdp_session_id = Arc::new(RwLock::new(None::<String>));
         let viewport_width = Arc::new(Mutex::new(1280u32));
         let viewport_height = Arc::new(Mutex::new(720u32));
@@ -389,6 +405,7 @@ impl StreamServer {
         let client_slot_bg = client_slot.clone();
         let client_notify_bg = client_notify.clone();
         let screencasting_bg = screencasting.clone();
+        let screencast_held_bg = screencast_held.clone();
         let client_count_bg = client_count.clone();
         let cdp_session_bg = cdp_session_id.clone();
         let vw_bg = viewport_width.clone();
@@ -406,6 +423,7 @@ impl StreamServer {
                 client_slot_bg,
                 client_notify_bg,
                 screencasting_bg,
+                screencast_held_bg,
                 client_count_bg,
                 cdp_session_bg,
                 vw_bg,
@@ -431,6 +449,7 @@ impl StreamServer {
                 client_notify,
                 idle_activity,
                 screencasting,
+                screencast_held,
                 viewport_width,
                 viewport_height,
                 last_tabs,
