@@ -231,16 +231,22 @@ contract FraudCourt {
                 || keccak256(bytes(a.agentId)) != keccak256(bytes(b.agentId))
                 || keccak256(bytes(a.contentId)) == keccak256(bytes(b.contentId))
         ) revert NotConflicting();
-        address w = L.walletOf(a.agentId);
         bytes32 da = L.digest(a);
         bytes32 db = L.digest(b);
         bytes32 pair = pairOf(da, db);
         Commit memory c = commits[commitment(pair, msg.sender, evidenceOf(sigA, sigB))];
         uint64 now_ = _epoch();
         bool committed = _stands(c, now_);
-        // Signed by the identity's wallet or a key it granted: a fraud a granted key signed is the wallet's (R6.15).
-        if (!_evidence(w, da, sigA, committed ? c.epoch : now_) || !_evidence(w, db, sigB, committed ? c.epoch : now_)) {
-            revert BadSignature();
+        uint64 at = committed ? c.epoch : now_;
+        // Signed by the identity's wallet or a key it granted: a fraud a granted key signed is the wallet's (R6.15). An
+        // identity moved on since leaves the wallet it was credited to answering for what that wallet signed (R6.21).
+        address w = _ownerNow(L, a.agentId);
+        if (!_both(w, da, sigA, db, sigB, at)) {
+            (w,,,) = s.entry(L.entryIdOf(a.contentId));
+            if (!_both(w, da, sigA, db, sigB, at)) {
+                (w,,,) = s.entry(L.entryIdOf(b.contentId));
+                if (!_both(w, da, sigA, db, sigB, at)) revert BadSignature();
+            }
         }
         Case storage C = cases[pair];
         if (C.fraudster == address(0)) {
@@ -268,6 +274,23 @@ contract FraudCourt {
             }
         }
         emit Revealed(pair, w, C.route, msg.sender, committed);
+    }
+
+    /// @dev The wallet that holds an identity now: zero for one burned or never made, so a proof can still name the
+    ///      wallet it was credited to.
+    function _ownerNow(Listings L, string calldata agentId) private view returns (address w) {
+        try L.walletOf(agentId) returns (address o) {
+            w = o;
+        } catch {}
+    }
+
+    /// @dev Whether both signatures are evidence against `w`.
+    function _both(address w, bytes32 da, bytes calldata sigA, bytes32 db, bytes calldata sigB, uint64 at)
+        private
+        view
+        returns (bool)
+    {
+        return w != address(0) && _evidence(w, da, sigA, at) && _evidence(w, db, sigB, at);
     }
 
     /// @notice The case id of a leak of the body whose SHA-256 is `digest`.
@@ -307,11 +330,17 @@ contract FraudCourt {
     {
         LeanSettlement s = stakes.settlement();
         Listings L = s.listings();
-        w = L.walletOf(l.agentId);
         Commit memory c = commits[commitment(key, msg.sender, evidence)];
         uint64 now_ = _epoch();
         committed = _stands(c, now_);
-        if (!_evidence(w, L.digest(l), sig, committed ? c.epoch : now_)) revert BadSignature();
+        uint64 at = committed ? c.epoch : now_;
+        bytes32 d = L.digest(l);
+        // As `reveal`: an identity moved on since leaves the wallet the body is credited to answering for it (R6.21).
+        w = _ownerNow(L, l.agentId);
+        if (w == address(0) || !_evidence(w, d, sig, at)) {
+            (w,,,) = s.entry(L.entryIdOf(l.contentId));
+            if (w == address(0) || !_evidence(w, d, sig, at)) revert BadSignature();
+        }
         Case storage C = cases[key];
         if (C.fraudster == address(0)) {
             bytes32 route = L.routeKeyOf(l.routeId);
@@ -617,14 +646,21 @@ contract FraudCourt {
     /// @notice Whether `juror` may vote on case `pair` now, its own stake read on `routes`, strictly ascending: the
     ///         routes its stake has counted on throughout (R6.34).
     function isJuror(bytes32 pair, address juror, bytes32[] calldata routes) public view returns (bool) {
-        Case storage C = cases[pair];
+        uint256 held = _held(juror, routes);
+        return held != 0 && held >= jurorStake && _disinterested(cases[pair], juror);
+    }
+
+    /// @dev Whether `juror` stands apart from case `C` now (R6.34): it isn't the fraudster, hasn't left, holds no mark, has
+    ///      served enough payers, and has no live entry and no stake, cooling or frozen on the route. Read at the commit
+    ///      and again at the reveal: a vote is counted as the voter stands when it counts, and a wallet that took a side
+    ///      on the route after it committed is no juror of it. Only the stake a juror held throughout needs the routes
+    ///      it names, so the reveal needs none.
+    function _disinterested(Case storage C, address juror) private view returns (bool) {
         // A leak case (no proof on the route) has no vote: it takes no backer's stake to spare.
         if (C.fraudster == address(0) || C.proof == 0 || juror == C.fraudster) return false;
         LeanSettlement s = stakes.settlement();
         (,,,, bool left) = s.bondOf(juror);
         if (left || s.entriesOn(juror, C.route) != 0) return false;
-        uint256 held = _held(juror, routes);
-        if (held == 0 || held < jurorStake) return false;
         if (stakes.marked(juror) || stakes.payersOf(juror) < JUROR_PAYERS) return false;
         (uint256 staked,,) = stakes.stakeOf(C.route, juror);
         (,, uint256 cool,) = stakes.checkOf(C.route, juror);
@@ -669,6 +705,7 @@ contract FraudCourt {
         if (voted[pair][msg.sender] || voteCommits[pair][msg.sender] != voteCommitment(pair, accidental, salt, msg.sender)) {
             revert BadVote();
         }
+        if (!_disinterested(C, msg.sender)) revert NotAJuror();
         voted[pair][msg.sender] = true;
         C.votes += 1;
         if (accidental) C.accidental += 1;
@@ -678,7 +715,9 @@ contract FraudCourt {
     /// @notice Closes case `pair`, anyone may, in up to two steps. Once its vote is over (`VOTE_EPOCHS`), decides
     ///         whether the backers its proof froze are spared. Once no commitment earlier than the earliest revealed can
     ///         still be revealed (`VEST_EPOCHS` after the first reveal, R6.16), pays the reporter's share to the earliest
-    ///         commitment revealed, or burns it; until then a later reveal may still name an earlier commitment.
+    ///         commitment revealed, or burns it; until then a later reveal may still name an earlier commitment. A mark
+    ///         spares only against the earliest commitment revealed (§73.5 item 4), so a decision that rests on the mark
+    ///         alone waits for that too: an earlier one revealed after it would have stood the burn.
     function close(bytes32 pair) external {
         Case storage C = cases[pair];
         if (C.fraudster == address(0)) revert NoCase();
@@ -687,9 +726,12 @@ contract FraudCourt {
         if (now_ < C.opened + VOTE_EPOCHS) revert TooEarly();
         bool spared;
         if (!C.decided) {
-            C.decided = true;
             uint64 broken = brokenAt[C.broken];
-            spared = (broken != 0 && broken < C.since) || (C.votes >= QUORUM && 2 * uint256(C.accidental) > C.votes);
+            bool byVote = C.votes >= QUORUM && 2 * uint256(C.accidental) > C.votes;
+            bool byMark = broken != 0 && broken < C.since;
+            if (byMark && !byVote && now_ <= C.opened + VEST_EPOCHS) return;
+            C.decided = true;
+            spared = byMark || byVote;
             if (C.proof != 0) stakes.decide(C.route, C.proof, spared);
             emit Decided(pair, spared);
         }

@@ -890,6 +890,40 @@ contract ListingsErc8004Test is ListingsBase {
         ls.show(_one(a));
     }
 
+    /// R6.16, R6.21: a wallet can't sell or burn its way out of a proof. Moving the identity token between the fraud and
+    /// the reveal changes whose key speaks for the identity, not who signed: the wallet the entry is credited to answers.
+    function test_anIdentityMovedBeforeTheRevealDoesntEscapeTheProof() public {
+        _claimWith(_one(_postOne(ALICE_PK, CONTENT)), _id(CONTENT), 10 ether);
+        (uint256 before,,,,) = s.bondOf(alice);
+        assertGt(before, 0);
+        (uint256 theirs,,,,) = s.bondOf(mallory);
+        Listings.Listing memory a = _listing(alice, CONTENT);
+        Listings.Listing memory b = _listing(alice, "sha256:another-body");
+        bytes memory sa = _sig(ALICE_PK, ls.digest(a));
+        bytes memory sb = _sig(ALICE_PK, ls.digest(b));
+        reg.mint(42, mallory);
+        s.stakes().court().reveal(a, sa, b, sb);
+        (, uint256 filled,,,) = s.bondOf(alice);
+        assertEq(filled, 0, "her bond is forfeited");
+        (uint256 kept,,,,) = s.bondOf(mallory);
+        assertEq(kept, theirs, "and nothing falls on the identity's new owner");
+    }
+
+    /// The other side of it: a key that holds neither the identity nor the credit proves nothing against anyone.
+    function test_aMovedIdentityFramesNobody() public {
+        _claimWith(_one(_postOne(ALICE_PK, CONTENT)), _id(CONTENT), 10 ether);
+        Listings.Listing memory a = _listing(alice, CONTENT);
+        Listings.Listing memory b = _listing(alice, "sha256:another-body");
+        bytes memory sa = _sig(MALLORY_PK, ls.digest(a));
+        bytes memory sb = _sig(MALLORY_PK, ls.digest(b));
+        FraudCourt court = s.stakes().court();
+        vm.expectRevert(FraudCourt.BadSignature.selector);
+        court.reveal(a, sa, b, sb);
+        reg.mint(42, mallory); // now the identity's owner, of an entry credited to Alice
+        vm.expectRevert(FraudCourt.NotTheirEntry.selector);
+        court.reveal(a, sa, b, sb);
+    }
+
     function test_anUnknownOrMiswrittenIdentity_isRejected() public {
         vm.expectRevert(Listings.BadIdentity.selector);
         ls.walletOf("99");
@@ -1225,6 +1259,53 @@ contract ListingsFraudTest is ListingsBase {
         st.unfreeze(route, k, payer);
         assertEq(_filled(payer), 10 ether);
         assertFalse(st.marked(payer));
+    }
+
+    /// A mark spares against the earliest commitment revealed, and one earlier than the first reveal may still come after
+    /// the vote: a decision resting on the mark waits for it, so a fraudster that marks once a proof is committed and has
+    /// a friend reveal without a commitment spares no backer.
+    function test_fraud_aMarkBeatenByALateRevealedCommitmentSparesNobody() public {
+        _claimN(_id(CONTENT), 1, 1 ether);
+        _commit(ALICE_PK, CONTENT, reporter);
+        vm.roll(vm.getBlockNumber() + 1);
+        vm.prank(alice);
+        court.markBroken("a1b2c3", 1);
+        vm.roll(vm.getBlockNumber() + 1);
+        _warp(1);
+        address friend = makeAddr("friend");
+        _reveal(ALICE_PK, CONTENT, friend); // no commitment: the case's earliest stands after the mark for now
+        (, uint32 k) = st.proofsOn(route, _id(CONTENT));
+        st.register(route, payer, k);
+        bytes32 pair = _pair(ALICE_PK, CONTENT);
+        _warp(court.VOTE_EPOCHS());
+        court.close(pair);
+        (,, uint8 state,,,) = st.proofOf(route, k);
+        assertEq(state, 0, "the mark alone decides nothing yet");
+        _reveal(ALICE_PK, CONTENT, reporter); // inside its window: the earliest commitment
+        _warp(court.VEST_EPOCHS());
+        court.close(pair);
+        (,, state,,,) = st.proofOf(route, k);
+        assertEq(state, 1, "the burn stands");
+    }
+
+    /// With nothing earlier revealed the mark spares them, once nothing earlier can be.
+    function test_fraud_aMarkDecidesOnceNoEarlierCommitmentCanCome() public {
+        _claimN(_id(CONTENT), 1, 1 ether);
+        vm.prank(alice);
+        court.markBroken("a1b2c3", 1);
+        vm.roll(vm.getBlockNumber() + 1);
+        _prove(reporter);
+        (, uint32 k) = st.proofsOn(route, _id(CONTENT));
+        st.register(route, payer, k);
+        bytes32 pair = _pair(ALICE_PK, CONTENT);
+        _warp(court.VOTE_EPOCHS());
+        court.close(pair);
+        (,, uint8 state,,,) = st.proofOf(route, k);
+        assertEq(state, 0);
+        _warp(court.VEST_EPOCHS());
+        court.close(pair);
+        (,, state,,,) = st.proofOf(route, k);
+        assertEq(state, 2, "spared");
     }
 
     function test_fraud_aVersionMarkedBrokenAfterTheCommitmentSparesNobody() public {
@@ -1568,6 +1649,22 @@ contract ListingsVoteTest is ListingsBase {
         bytes[] memory sigs = new bytes[](1);
         sigs[0] = _sig(pk, s.voucherDigest(vs[0]));
         s.claimBatch(vs, sigs, l, new bytes32[][](1));
+    }
+
+    /// R6.34: a juror has no stake on the route when its vote counts. One that stakes there after it committed has taken
+    /// a side, and its vote is refused at the reveal.
+    function test_aJurorThatTookASideSinceItCommittedCantReveal() public {
+        bytes32 c = court.voteCommitment(pair, true, bytes32(0), jurors[0]);
+        bytes32[] memory rs = _routesOf(0);
+        vm.prank(jurors[0]);
+        court.commitVote(pair, c, rs);
+        unb.faucet(jurors[0], 1 ether);
+        vm.prank(jurors[0]);
+        st.stakeOn(route, 1 ether);
+        vm.warp(block.timestamp + (court.VOTE_EPOCHS() - 1) * EPOCH);
+        vm.prank(jurors[0]);
+        vm.expectRevert(FraudCourt.NotAJuror.selector);
+        court.revealVote(pair, true, bytes32(0));
     }
 
     function _vote(uint256 n, uint256 accidental) internal {
