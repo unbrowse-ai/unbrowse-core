@@ -307,7 +307,13 @@ async fn e2e_webmcp_discovery_invocation_and_cancellation() {
     )
     .await;
     assert_success(&pending);
-    assert_eq!(get_data(&pending)["status"], "timed_out");
+    assert_eq!(get_data(&pending)["status"], "pending");
+    let resp = execute_command(
+        &json!({ "id": "6b2", "action": "webmcp_cancel", "invocationId": invocation_id, "timeout": 5000 }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(get_data(&resp)["status"], "canceled", "the poll must have left it running: {resp}");
 
     let resp = execute_command(
         &json!({
@@ -644,6 +650,49 @@ async fn e2e_webmcp_context_follows_actions_without_explicit_discovery() {
     let resp = execute_command(&json!({"id": "close", "action": "close"}), &mut state).await;
     assert_success(&resp);
     assert!(get_data(&resp).get("webmcp").is_none());
+    server.abort();
+}
+
+/// Opening or switching tabs leaves a call running in its page, and a cancel from another tab reaches it there. Only the
+/// page itself going ends it.
+#[tokio::test]
+#[ignore]
+async fn e2e_webmcp_a_tab_change_leaves_a_pending_call_running() {
+    let (url, server) = start_webmcp_server().await;
+    let mut state = DaemonState::new();
+    for mut cmd in [
+        json!({"action": "launch", "headless": true}),
+        json!({"action": "navigate", "url": url}),
+    ] {
+        cmd["id"] = json!("setup");
+        assert_success(&execute_command(&cmd, &mut state).await);
+    }
+    let invoke = json!({"id": "invoke", "action": "webmcp_invoke", "tool": "wait_for_cancel", "params": {}, "detach": true});
+    let resp = execute_command(&invoke, &mut state).await;
+    assert_success(&resp);
+    let first = get_data(&resp)["invocationId"].as_str().unwrap().to_string();
+
+    assert_success(&execute_command(&json!({"id": "new", "action": "tab_new"}), &mut state).await);
+    assert_eq!(state.webmcp.invocations[&first].status, "pending", "a new tab must not end a call in another");
+
+    let resp = execute_command(
+        &json!({"id": "cancel", "action": "webmcp_cancel", "invocationId": first, "timeout": 5000}),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["status"], "canceled", "the cancel must reach the page the call runs in: {resp}");
+
+    assert_success(&execute_command(&json!({"id": "back", "action": "tab_switch", "tabId": "t1"}), &mut state).await);
+    let resp = execute_command(&invoke, &mut state).await;
+    assert_success(&resp);
+    let second = get_data(&resp)["invocationId"].as_str().unwrap().to_string();
+    assert_success(&execute_command(&json!({"id": "away", "action": "tab_switch", "tabId": "t2"}), &mut state).await);
+    assert_eq!(state.webmcp.invocations[&second].status, "pending", "a switch must not end it either");
+    assert_success(&execute_command(&json!({"id": "shut", "action": "tab_close", "tabId": "t1"}), &mut state).await);
+    assert_eq!(state.webmcp.invocations[&second].status, "failed", "its page closing does");
+
+    let _ = execute_command(&json!({"id": "close", "action": "close"}), &mut state).await;
     server.abort();
 }
 
@@ -6126,6 +6175,25 @@ async fn e2e_a_navigation_that_failed_keeps_the_refs_of_the_page_still_showing()
     assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
 }
 
+/// A real trace and profile end, with what Chrome sent, through the reader that loses nothing.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_trace_and_a_profile_come_back_with_their_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = DaemonState::new();
+    let page = "data:text/html,<h1>traced</h1>";
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    for (start, stop, file) in [("trace_start", "trace_stop", "t.json"), ("profiler_start", "profiler_stop", "p.json")] {
+        assert_success(&execute_command(&json!({ "id": "2", "action": start }), &mut state).await);
+        assert_success(&execute_command(&json!({ "id": "3", "action": "navigate", "url": page }), &mut state).await);
+        let path = dir.path().join(file);
+        let stopped = execute_command(&json!({ "id": "4", "action": stop, "path": path.to_str() }), &mut state).await;
+        assert_success(&stopped);
+        assert!(get_data(&stopped)["eventCount"].as_u64().unwrap_or_default() > 0, "{stopped}");
+    }
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_click_stale_ref_falls_back_to_role_name() {
@@ -8913,6 +8981,38 @@ async fn seeded_stream_tabs(port: u64, iteration: usize) -> Vec<Value> {
                 .clone();
         }
     }
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_screencast_stop_leaves_what_stream_viewers_are_watching() {
+    let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_SESSION"]);
+    let dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+    guard.set("AGENT_BROWSER_SESSION", "e2e-shared-cast");
+
+    let (base_url, server) = start_stream_navigation_server().await;
+    let mut state = DaemonState::new();
+    let resp = execute_command(&json!({ "id": "1", "action": "stream_enable", "port": 0 }), &mut state).await;
+    assert_success(&resp);
+    let port = get_data(&resp)["port"].as_u64().unwrap();
+    assert_success(
+        &execute_command(&json!({ "id": "2", "action": "navigate", "url": format!("{base_url}/") }), &mut state).await,
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token={}", super::stream::stream_token()))
+        .await
+        .unwrap();
+    wait_for_stream_navigation_ready(&mut ws).await;
+
+    assert_success(&execute_command(&json!({ "id": "3", "action": "screencast_start" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "4", "action": "screencast_stop" }), &mut state).await);
+
+    let status = execute_command(&json!({ "id": "5", "action": "stream_status" }), &mut state).await;
+    assert_eq!(get_data(&status)["screencasting"], true, "the viewer is still watching: {status}");
+
+    drop(ws);
+    let _ = execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await;
+    server.abort();
 }
 
 #[tokio::test]

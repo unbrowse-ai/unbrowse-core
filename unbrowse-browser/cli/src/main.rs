@@ -1005,8 +1005,9 @@ fn remove_dashboard_sidecars() {
 
 /// The daemon's stderr sink: `~/.agent-browser/logs/daemon-<date>.log`,
 /// created on demand. Panics from a daemon that dies without cleanup land here
-/// so the crash cause is triageable after the fact.
-fn daemon_stderr_log() -> std::fs::File {
+/// so the crash cause is triageable after the fact. Only its owner can read it: what a daemon says can name the pages
+/// it was on.
+fn open_daemon_log() -> std::io::Result<std::fs::File> {
     use std::io::Write;
     let dir = dirs::home_dir()
         .map(|h| h.join(".agent-browser").join("logs"))
@@ -1017,13 +1018,22 @@ fn daemon_stderr_log() -> std::fs::File {
         .map(|d| d.as_secs() / 86_400)
         .unwrap_or(0);
     let path = dir.join(format!("daemon-{date}.log"));
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .unwrap_or_else(|_| std::fs::File::create(std::env::temp_dir().join("agent-browser-daemon.log")).expect("a stderr sink"));
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
     let _ = writeln!(file, "--- daemon spawn {} ---", std::process::id());
-    file
+    Ok(file)
+}
+
+fn daemon_stderr_log() -> std::fs::File {
+    open_daemon_log().unwrap_or_else(|_| {
+        std::fs::File::create(std::env::temp_dir().join("agent-browser-daemon.log")).expect("a stderr sink")
+    })
 }
 
 fn write_dashboard_config(config: &DashboardConfig) -> std::io::Result<()> {
@@ -1228,6 +1238,18 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
                 exit(1);
             }
 
+            if let Err(error) = wait_for_dashboard(&mut child, requested_config.port) {
+                let _ = child.kill();
+                let _ = child.wait();
+                remove_dashboard_sidecars();
+                if json_mode {
+                    print_json_error(error);
+                } else {
+                    eprintln!("{} {}", color::error_indicator(), error);
+                }
+                exit(1);
+            }
+
             if json_mode {
                 print_json_value(json!({
                     "success": true,
@@ -1252,6 +1274,25 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
             exit(1);
         }
     }
+}
+
+/// Waits for the dashboard to listen, so `start` only says started of one that is. What listens may be something else
+/// that already had the port, and then the dashboard exits a moment later, so it is looked at once more after that.
+fn wait_for_dashboard(child: &mut std::process::Child, port: u16) -> Result<(), String> {
+    let gone = |child: &mut std::process::Child| matches!(child.try_wait(), Ok(Some(_)));
+    let failed = || format!("The dashboard didn't start: port {port} may be in use");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if gone(child) {
+            return Err(failed());
+        }
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            return if gone(child) { Err(failed()) } else { Ok(()) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    Err(failed())
 }
 
 fn print_dashboard_access_urls(config: &DashboardConfig) {
@@ -1675,10 +1716,8 @@ fn main() {
     {
         cmd["argv"] = json!(read_batch_stdin(&flags));
     }
-    match cmd.get("action").and_then(|v| v.as_str()) {
-        Some("read") => cmd["tls"] = json!(tls::session_options(&flags, &flags.session)),
-        Some("close") => tls::clear_session(&flags.session),
-        _ => {}
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("read") {
+        cmd["tls"] = json!(tls::session_options(&flags, &flags.session));
     }
     // Handle --password-stdin for auth save
     if cmd.get("action").and_then(|v| v.as_str()) == Some("auth_save") {
@@ -1862,6 +1901,22 @@ fn main() {
         no_console: flags.no_console,
         plugins: Some(plugin_registry_json.as_str()),
     };
+
+    // A close with nothing to close: starting a daemon to close it would only start and stop one.
+    if nothing_to_close(
+        cmd.get("action").and_then(|v| v.as_str()),
+        connection::daemon_ready(&flags.session),
+        connection::session_held(&flags.session),
+    ) {
+        tls::clear_session(&flags.session);
+        let resp = connection::Response {
+            success: true,
+            data: Some(json!({ "closed": true })),
+            ..Default::default()
+        };
+        print_response_with_opts(&resp, Some("close"), &OutputOptions::from_flags(&flags));
+        return;
+    }
 
     let daemon_result = match ensure_daemon(&flags.session, &daemon_opts) {
         Ok(result) => result,
@@ -2278,11 +2333,26 @@ fn send_command_with_respawn(
     if closing {
         if let Ok(resp) = &result {
             if resp.success && closed_the_browser(resp) {
-                connection::wait_for_daemon_exit(session, pid, std::time::Duration::from_secs(5));
+                // The trust goes with the session, so only once the session has: a close that asked for a yes, or
+                // failed, leaves the session and what it trusts as they were.
+                tls::clear_session(session);
+                if !connection::wait_for_daemon_exit(session, pid, std::time::Duration::from_secs(5)) {
+                    eprintln!(
+                        "{} The browser closed, but session '{}' is taking a while to leave: the next command may have to wait for it",
+                        color::warning_indicator(),
+                        session
+                    );
+                }
             }
         }
     }
     result
+}
+
+/// Whether a close finds no daemon: nothing answers, and no live process holds the session. One that holds it without
+/// answering is still there to be stopped.
+fn nothing_to_close(action: Option<&str>, ready: bool, held: bool) -> bool {
+    action == Some("close") && !ready && !held
 }
 
 /// A close that shut the daemon's browser down (`{"closed": true}`), not one
@@ -2378,10 +2448,8 @@ fn run_batch(
             }
         };
         attach_input_mode(&mut parsed, flags);
-        match parsed.get("action").and_then(|v| v.as_str()) {
-            Some("read") => parsed["tls"] = json!(tls::session_options(flags, &flags.session)),
-            Some("close") => tls::clear_session(&flags.session),
-            _ => {}
+        if parsed.get("action").and_then(|v| v.as_str()) == Some("read") {
+            parsed["tls"] = json!(tls::session_options(flags, &flags.session));
         }
 
         let action = parsed

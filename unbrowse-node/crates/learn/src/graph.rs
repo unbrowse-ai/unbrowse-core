@@ -287,7 +287,7 @@ pub struct PartTemplate {
     pub types: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Graph {
     /// Steps in the order they must run; the target is last.
     pub steps: Vec<Step>,
@@ -297,6 +297,14 @@ pub struct Graph {
     /// that page, as its Origin and Referer say: an API another host serves for the page checks them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_origin: Option<String>,
+    /// The page the route was learned on, with the caller's values as `{name}`: the URL a signing bridge boots the
+    /// page's scripts against, so the page reads what this call was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// The scripts that produce a step's computed values (`Class::Script`): the page's own code, kept so a signing
+    /// bridge can run it. Only the scripts that name a producer, and only up to a size a route can carry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<crate::signing::Script>,
 }
 
 /// The origin (scheme and host, and a port that isn't the scheme's) of `page`, if it is a web address.
@@ -514,7 +522,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
     steps = order.iter().map(|&p| steps[p].clone()).collect();
 
     let provisional = steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
-    Ok(Graph { steps, provisional, page_origin: None })
+    Ok(Graph { steps, provisional, page_origin: None, ..Graph::default() })
 }
 
 /// The shape of what a step answers with, which a replay must reproduce: its JSON, or for a page the state it embeds
@@ -1144,6 +1152,28 @@ fn merge_shapes(a: Value, b: &Value) -> Value {
 }
 
 impl Graph {
+    /// Whether a step after `n` needs a value from step `n`'s answer. A call whose answer nothing later needs is the
+    /// page's own: a route that can't make it can go on without it, as a browser that never made that call would.
+    ///
+    /// A later step the page signs takes its whole request from the page, so it needs nothing from an earlier answer
+    /// except a value in its address — that is how its call is found among the page's. When every later step that reads
+    /// from `n` is one the page signs that way, `n`'s answer is not needed at all.
+    pub fn feeds_later(&self, n: usize) -> bool {
+        let Some(ex) = self.steps.get(n).map(|s| s.exchange) else { return false };
+        let signed_by_page = |s: &Step| {
+            self.page.is_some() && s.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed))
+        };
+        self.steps.iter().skip(n + 1).any(|s| {
+            let reads = |f: &Field| matches!(&f.class, Class::Derived { origin } if origin.exchange == ex);
+            let reads_address = |f: &Field| reads(f) && matches!(f.loc, Loc::Path(_));
+            if signed_by_page(s) {
+                s.fields.iter().any(reads_address)
+            } else {
+                s.fields.iter().any(reads)
+            }
+        })
+    }
+
     /// A plain-text view for people reviewing a learned route.
     pub fn describe(&self) -> String {
         let mut out = String::new();
@@ -1190,6 +1220,26 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call is the page's own only when no step after it reads its answer: one a later step takes a value from is
+    /// not optional, and the route cannot go on without it.
+    #[test]
+    fn a_step_that_a_later_one_reads_from_is_not_the_pages_own() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [
+                { "exchange": 4, "method": "POST", "status": 200, "url": "https://shop.example/api/a", "needs_browser": false, "fields": [] },
+                { "exchange": 5, "method": "POST", "status": 200, "url": "https://shop.example/api/b", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "json", "key": "/id" }, "class": "derived",
+                               "origin": { "exchange": 4, "url": "https://shop.example/api/a", "at": { "from": "json", "pointer": "/id" } } }] },
+                { "exchange": 6, "method": "POST", "status": 200, "url": "https://shop.example/api/c", "needs_browser": false, "fields": [] }
+            ],
+            "provisional": false
+        }))
+        .unwrap();
+        assert!(graph.feeds_later(0), "b reads its answer");
+        assert!(!graph.feeds_later(1), "nothing after b reads it");
+        assert!(!graph.feeds_later(2), "the target feeds nothing");
+    }
 
     fn page_and_api(pxhd: &str) -> Trace {
         let page = Exchange {
@@ -1645,7 +1695,7 @@ mod held_tests {
     /// as if it did. Sent by the target, by a step the target reads, or to a step that may keep it, it can.
     #[test]
     fn an_input_reaches_the_answer_only_along_what_the_target_depends_on() {
-        let graph = |steps| Graph { steps, provisional: false, page_origin: None };
+        let graph = |steps| Graph { steps, provisional: false, page_origin: None, ..Graph::default() };
         assert!(!reaches_the_answer(&graph(vec![step(0, "GET", vec![input()]), step(1, "GET", vec![])]), "q"), "a page the call never reads");
         assert!(reaches_the_answer(&graph(vec![step(0, "GET", vec![]), step(1, "GET", vec![input()])]), "q"));
         assert!(reaches_the_answer(&graph(vec![step(0, "GET", vec![input()]), step(1, "GET", vec![from(0)])]), "q"), "the call reads the step");

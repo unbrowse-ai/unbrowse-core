@@ -178,7 +178,7 @@ impl RouteClient {
             user_agent: Some("unbrowse-node/0.1.0".to_string()),
             capture_dir: std::env::temp_dir().join(format!("{own}-capture")),
             session: own,
-            profile: dirs::home_dir().map(|h| h.join(".unbrowse/profiles").join(&host).to_string_lossy().into_owned()),
+            profile: Some(unbrowse_files::private::home().join("profiles").join(&host).to_string_lossy().into_owned()),
             _host: host,
         });
         self.walk_in_the_roots_profile();
@@ -446,6 +446,11 @@ impl RouteClient {
             cache: HashMap::new(),
             home: self.home(),
             not_cookies: minted_tokens(graph),
+            page: graph.page.clone(),
+            scripts: graph.scripts.clone(),
+            signed: std::cell::RefCell::new(HashMap::new()),
+            page_read: std::cell::Cell::new(false),
+            sandbox_off: std::cell::Cell::new(false),
         };
         let run = replay_ledgered(graph, inputs, &mut runner, &mut ledger);
         // A walled step kept the browser open for the steps after it. Its session is this client's alone: the next
@@ -542,6 +547,17 @@ struct Runner {
     home: Option<(String, String)>,
     /// Jar entries that are not cookies: the header and body tokens the route mints.
     not_cookies: HashSet<String>,
+    /// The page the route was learned on, with the caller's values as `{name}`, and the scripts that produce its
+    /// computed values: the signing bridge's input (`crate::sandbox`).
+    page: Option<String>,
+    scripts: Vec<crate::signing::Script>,
+    /// The requests the page's own code made, by `METHOD path`: read once per run, from the page opened with the
+    /// caller's values (the browser bridge), and reused for every signed step after it.
+    signed: std::cell::RefCell<HashMap<String, crate::sandbox::Signed>>,
+    /// The warm page has been read in this run: a call it did not make is not one asking it again would produce.
+    page_read: std::cell::Cell<bool>,
+    /// The sandbox could not sign this bundle: it answers the same nothing for every later step of this run.
+    sandbox_off: std::cell::Cell<bool>,
 }
 
 impl Runner {
@@ -639,6 +655,52 @@ impl Runner {
 impl Fetch for Runner {
     fn allows(&self, req: &Request) -> Result<(), ReplayError> {
         self.transport.allows(req)
+    }
+
+    /// The page's own scripts, run again: booted at the route's page with the caller's values in its address, the
+    /// page's code builds and signs the call, and the headers it sets are the answer. A route with no scripts (or a
+    /// machine with no signing runtime) says so, and the step goes to the browser.
+    fn sign_request(&self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+        let Some(page) = self.page.as_deref() else { eprintln!("   [sign] no page on the route"); return None };
+        if self.scripts.is_empty() { eprintln!("   [sign] no scripts on the route"); }
+        let mut page = page.to_string();
+        for (name, value) in inputs {
+            page = page.replace(&format!("{{{name}}}"), value);
+        }
+        let key = format!("{} {}", req.method.to_uppercase(), req.url.path());
+        if let Some(found) = self.signed.borrow().get(&key) {
+            return Some(found.clone());
+        }
+        // A bundle simple enough for the sandbox is signed without opening a page — once: a bundle it could not sign
+        // is not signable by it later either.
+        if !self.scripts.is_empty() && !self.sandbox_off.get() {
+            let bundle: crate::sandbox::Bundle = self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect();
+            let cookies: String = self.jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+            match crate::sandbox::sign(&bundle, &page, req, &cookies) {
+                Some(signed) => { eprintln!("   [sign] sandbox signed {} {}", req.method, req.url.path()); return Some(signed) }
+                None => {
+                    eprintln!("   [sign] sandbox made no matching call for {} {}", req.method, req.url.path());
+                    self.sandbox_off.set(true);
+                }
+            }
+        }
+        // Otherwise the page's own code signs it, in the browser the node runs: one page load per run, its calls kept
+        // for every step after.
+        if self.page_read.get() {
+            eprintln!("   [sign] the page made no call at {} {}", req.method, req.url.path());
+            return None;
+        }
+        let Some(browser) = self.browser.as_ref() else { eprintln!("   [sign] no browser for the page bridge"); return None };
+        let made = browser.signed_page(&page);
+        // The page has been read for this run whether or not it made the call asked about: asking it again would
+        // load the same page and make the same calls, which is a visit's cost for no new answer.
+        self.page_read.set(true);
+        if made.is_empty() {
+            return None;
+        }
+        eprintln!("   [sign] the page made {} calls; {} one for {}", made.len(), if made.iter().any(|(k, _)| *k == key) { "including" } else { "none" }, key);
+        *self.signed.borrow_mut() = made.into_iter().collect();
+        self.signed.borrow().get(&key).cloned()
     }
 
     /// What the store holds of a session step's cookies, when it holds them all. A jar short of any leaves the step to
@@ -1025,7 +1087,7 @@ mod tests {
     /// The owner's login is theirs: a route that came from another node never spends it, whatever a caller hands it.
     #[test]
     fn someone_elses_route_never_signs_in() {
-        let g = Graph { steps: Vec::new(), provisional: false, page_origin: None };
+        let g = Graph { steps: Vec::new(), provisional: false, page_origin: None, ..Graph::default() };
         let client = RouteClient::new(g.clone()).with_egress(crate::egress::Egress::Foreign).with_sign_in(Some(Box::new(|| None)));
         assert!(client.sign_in.is_none());
         assert!(RouteClient::new(g).with_sign_in(Some(Box::new(|| None))).sign_in.is_some());
@@ -1370,6 +1432,11 @@ mod tests {
             cache: HashMap::new(),
             home: url::Url::parse(home).ok().map(|u| (u.scheme().to_string(), u.host_str().unwrap().to_string())),
             not_cookies: HashSet::from(["x-csrf-token".to_string()]),
+            page: None,
+            scripts: Vec::new(),
+            signed: std::cell::RefCell::new(HashMap::new()),
+            page_read: std::cell::Cell::new(false),
+            sandbox_off: std::cell::Cell::new(false),
         }
     }
 
@@ -1626,7 +1693,7 @@ mod tests {
             held: vec![],
         };
         let sent_to_sibling = |foreign: bool| {
-            let graph = Graph { steps: vec![step(0, "https://api.shop.example/v1/me", foreign), step(1, "https://www.shop.example/api", foreign)], provisional: false, page_origin: None };
+            let graph = Graph { steps: vec![step(0, "https://api.shop.example/v1/me", foreign), step(1, "https://www.shop.example/api", foreign)], provisional: false, page_origin: None, ..Graph::default() };
             let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut r = runner("https://www.shop.example/");
             r.transport = Box::new(Sent(log.clone()));
@@ -1665,7 +1732,7 @@ mod tests {
                 origin: crate::provenance::Origin { exchange: 0, url: first.url.clone(), at: crate::provenance::At::SetCookie { name: "sid".into() }, wrap: None },
             },
         });
-        Graph { steps: vec![first, plain(2, "POST", "https://shop.example/api/note"), target], provisional: false, page_origin: None }
+        Graph { steps: vec![first, plain(2, "POST", "https://shop.example/api/note"), target], provisional: false, page_origin: None, ..Graph::default() }
     }
 
     /// A step that only carries the session is the store's to answer, but only when the store holds what it carries. A

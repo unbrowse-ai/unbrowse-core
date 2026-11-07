@@ -673,6 +673,26 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     // A header the page's own code writes is a value with a producer the walk recorded, not one only a browser can
     // make: the walk's scripts name it, and replay asks the transport to run it (`Class::Script`).
     unbrowse_learn::signing::discover(&mut route.graph, walked);
+    // The page a signing bridge boots the scripts against, with the caller's values as `{name}` where the walk's own
+    // rode: the page then reads what this call asks, not what the walk asked. Only a query value is templated, and
+    // only where it is the whole value: a value that is part of the path (`ow` in `showfarefirst`) stays the path.
+    let mut page = root.to_string();
+    if let Ok(mut u) = url::Url::parse(root) {
+        let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        let mut changed = false;
+        if !pairs.is_empty() {
+            u.query_pairs_mut().clear();
+            for (k, v) in pairs {
+                let named = route.inputs.iter().find(|i| i.default.as_deref() == Some(v.as_str()) && !unbrowse_learn::slots::bound_by_key(&v)).map(|i| format!("{{{}}}", i.name));
+                changed |= named.is_some();
+                u.query_pairs_mut().append_pair(&k, named.as_deref().unwrap_or(&v));
+            }
+        }
+        if changed {
+            page = u.to_string().replace("%7B", "{").replace("%7D", "}");
+        }
+    }
+    route.graph.page = Some(page);
     for i in &mut route.inputs {
         i.options = offered.keys.get(&i.name).cloned().unwrap_or_default();
     }
@@ -2589,7 +2609,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         share: None,
         fields: Vec::new(),
         judged: Default::default(),
-        graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true, page_origin: None },
+        graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true, page_origin: None, ..unbrowse_learn::Graph::default() },
     })
 }
 

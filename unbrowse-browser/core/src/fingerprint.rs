@@ -75,6 +75,38 @@ fn reports() -> &'static Mutex<HashMap<String, Option<Value>>> {
     REPORTS.get_or_init(Default::default)
 }
 
+/// How long a page waits for an answer another page is already getting. Asking takes a fraction of a second; a browser
+/// that takes longer goes as it would have if it couldn't say.
+const ASKED_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The report the build is being asked for by someone else, once it is in.
+async fn asked_elsewhere(build: &str) -> Option<Value> {
+    let deadline = tokio::time::Instant::now() + ASKED_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        match reports().lock().unwrap_or_else(|e| e.into_inner()).get(build) {
+            Some(Some(report)) => return Some(report.clone()),
+            Some(None) => {}
+            // Whoever was asking gave up, and the next page asks.
+            None => return None,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    None
+}
+
+/// Marks a build as being asked, and takes the mark back unless an answer replaced it: a caller can drop the asking
+/// mid-way, and a mark left behind would have every later page wait for an answer nobody is getting.
+struct Asking(String);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        let mut reports = reports().lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(reports.get(&self.0), Some(None)) {
+            reports.remove(&self.0);
+        }
+    }
+}
+
 /// Ask the browser what it is, on a page of its own. Client hints are only
 /// offered to secure documents, and the walked tab is not one yet; the
 /// browser's own `chrome://version` is, opens without the network, and is a
@@ -166,21 +198,19 @@ pub async fn apply_browser_identity(client: &CdpClient, session_id: &str) -> Res
     };
     let report = match known {
         Some(Some(report)) => report,
-        // Being asked right now: this is the page it is being asked on.
-        Some(None) => return Ok(()),
+        // Being asked right now, and the mark is process-wide: this may be the page it is asked on, or another walk's
+        // page in another browser of the same build. Either can wait for the answer; the second must, or it goes out
+        // as what it was launched as.
+        Some(None) => match asked_elsewhere(&build).await {
+            Some(report) => report,
+            None => return Ok(()),
+        },
         None => {
-            let asked = own_identity(client).await;
-            let mut reports = reports().lock().unwrap_or_else(|e| e.into_inner());
-            match asked {
-                Ok(report) => {
-                    reports.insert(build, Some(report.clone()));
-                    report
-                }
-                Err(e) => {
-                    reports.remove(&build);
-                    return Err(e);
-                }
-            }
+            let asking = Asking(build.clone());
+            let report = own_identity(client).await?;
+            reports().lock().unwrap_or_else(|e| e.into_inner()).insert(build, Some(report.clone()));
+            drop(asking);
+            report
         }
     };
     let hints = hints_from_report(&report)
@@ -236,6 +266,34 @@ pub async fn apply_window_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mark left by an asking that was dropped would have every later page wait on nobody; an answer stays.
+    #[test]
+    fn a_dropped_asking_takes_its_mark_back_and_an_answer_stays() {
+        let key = "a-build-nobody-else-tests";
+        reports().lock().unwrap().insert(key.to_string(), None);
+        drop(Asking(key.to_string()));
+        assert!(!reports().lock().unwrap().contains_key(key));
+
+        reports().lock().unwrap().insert(key.to_string(), Some(json!({ "said": true })));
+        drop(Asking(key.to_string()));
+        assert!(matches!(reports().lock().unwrap().get(key), Some(Some(_))));
+        reports().lock().unwrap().remove(key);
+    }
+
+    /// A page that finds the build being asked gets the answer the other page got, once it comes.
+    #[tokio::test]
+    async fn a_page_waits_for_the_answer_another_page_is_getting() {
+        let key = "a-build-asked-elsewhere";
+        reports().lock().unwrap().insert(key.to_string(), None);
+        let answer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            reports().lock().unwrap().insert(key.to_string(), Some(json!({ "said": true })));
+        });
+        assert_eq!(asked_elsewhere(key).await, Some(json!({ "said": true })));
+        answer.await.unwrap();
+        reports().lock().unwrap().remove(key);
+    }
 
     const HEADLESS: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36";
     const HEADED: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";

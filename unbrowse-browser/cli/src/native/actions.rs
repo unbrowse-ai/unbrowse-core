@@ -1352,6 +1352,8 @@ impl DaemonState {
             *guard = self.browser.as_ref().map(|m| Arc::clone(&m.client));
         }
         if let Some(ref server) = self.stream_server {
+            // Whoever just changed the browser has reset what holds the cast, or turned the stream on over one running.
+            server.hold_screencast(self.screencasting);
             // Update the CDP page session ID so screencast commands target the right page
             let session_id = self
                 .browser
@@ -2108,11 +2110,6 @@ impl DaemonState {
                             if let Ok(te) =
                                 serde_json::from_value::<TargetDestroyedEvent>(event.params.clone())
                             {
-                                let destroyed_active_target = self
-                                    .browser
-                                    .as_ref()
-                                    .and_then(|browser| browser.active_target_id().ok())
-                                    == Some(te.target_id.as_str());
                                 if let Some(session_id) = self
                                     .browser
                                     .as_ref()
@@ -2121,11 +2118,7 @@ impl DaemonState {
                                     })
                                     .map(ToString::to_string)
                                 {
-                                    if destroyed_active_target {
-                                        self.webmcp.clear_page_scope(&session_id);
-                                    } else {
-                                        self.webmcp.clear_page_tools(&session_id);
-                                    }
+                                    self.webmcp.clear_page_scope(&session_id);
                                 }
                                 if let Some(session) = self.browser.as_ref().and_then(|browser| {
                                     browser.session_id_for_target(&te.target_id)
@@ -2237,6 +2230,7 @@ impl DaemonState {
                             event.method.as_str(),
                             "WebMCP.toolsAdded"
                                 | "WebMCP.toolsRemoved"
+                                | "WebMCP.toolResponded"
                                 | "Page.frameNavigated"
                                 | "Page.frameDetached"
                         ) && self
@@ -2244,9 +2238,7 @@ impl DaemonState {
                             .as_ref()
                             .is_some_and(|browser| browser.has_page_session(sid)))
                             || (event.method == "WebMCP.toolResponded"
-                                && (session_matches
-                                    || self.per_browser.active_iframe_sessions.contains(sid)
-                                    || self.per_browser.iframe_sessions.values().any(|known| known == sid)))
+                                && self.per_browser.iframe_sessions.values().any(|known| known == sid))
                     });
 
                     // A dialog holds its own page, active or not: the slot has to know, or a tab it paused can
@@ -2289,12 +2281,10 @@ impl DaemonState {
                             if let Some(frame) = event.params.get("frame") {
                                 let session_id = event.session_id.as_deref().unwrap_or_default();
                                 if frame.get("parentId").is_none() {
+                                    self.webmcp.clear_page_scope(session_id);
                                     if session_matches {
-                                        self.webmcp.clear_page_scope(session_id);
                                         // The frames of the document just replaced went with it, whoever replaced it.
                                         self.per_browser.active_frame_id = None;
-                                    } else {
-                                        self.webmcp.clear_page_tools(session_id);
                                     }
                                 }
                                 if let (Some(frame_id), Some(origin)) = (
@@ -2664,7 +2654,11 @@ impl DaemonState {
                         // Frame broadcasting and acks are handled in real-time by the
                         // stream server's background CDP event loop. Here we just
                         // collect acks as a fallback for non-streaming mode.
-                        "Page.screencastFrame" if self.stream_server.is_none() => {
+                        // A cast a command holds keeps running with no viewer, and then the stream's loop isn't there
+                        // to ack it. Unacked, Chrome stops sending.
+                        "Page.screencastFrame"
+                            if self.stream_server.as_ref().is_none_or(|server| !server.has_viewers()) =>
+                        {
                             if let Some(sid) =
                                 event.params.get("sessionId").and_then(|v| v.as_i64())
                             {
@@ -6891,7 +6885,6 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         state.ref_map.begin_snapshot();
         state.active_iframe_sessions.clear();
         state.active_frame_id = None;
-        state.webmcp.clear_invocations();
 
         apply_session_setup(state, &new_session_id).await?;
         install_network_controls_or_close(state, has_proxy_creds).await?;
@@ -8286,7 +8279,6 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     state.active_iframe_sessions.clear();
     state.active_frame_id = None;
     state.refs_target = None;
-    state.webmcp.clear_invocations();
 
     apply_session_setup(state, &new_session_id).await?;
     install_network_controls_or_close(state, has_proxy_creds).await?;
@@ -8335,7 +8327,6 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
     state.active_iframe_sessions.clear();
     state.active_frame_id = None;
     state.refs_target = None;
-    state.webmcp.clear_invocations();
 
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
     install_network_controls_or_close(state, has_proxy_creds).await?;
@@ -8509,13 +8500,13 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     let closed = result.get("targetId").and_then(Value::as_str).map(String::from);
     let (refs_gone, now) = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        state.webmcp.clear_closed_pages(|page| mgr.has_page_session(page));
         let gone = refs_on.is_none() || closed == refs_on || refs_on.as_deref().is_some_and(|t| !mgr.has_target(t));
         (gone, mgr.active_target_id().ok().map(String::from))
     };
     if refs_gone {
         let owner = now.as_deref().and_then(|t| session_of_page(state, t));
         state.active_iframe_sessions.clear();
-        state.webmcp.clear_invocations();
         match owner {
             Some(owner) => restore_parked(state, &owner, now),
             None => {
@@ -10390,10 +10381,26 @@ async fn handle_webmcp_list(cmd: &Value, state: &mut DaemonState) -> Result<Valu
     Ok(json!({"experimental": true, "untrusted": true, "tools": tools}))
 }
 
+/// What a wait does when its time runs out. `webmcp result` only looks at a call: a caller polling it with a short
+/// `--timeout` is asking how the call is doing, and that must not end the tool.
+#[derive(Clone, Copy, PartialEq)]
+enum WebmcpDeadline {
+    CancelTheCall,
+    LeaveItRunning,
+}
+
+/// Where a cancel for this call goes: the page the tool runs in, whichever tab is active now.
+fn webmcp_invocation_target(state: &DaemonState, invocation_id: &str) -> Option<(Arc<CdpClient>, String)> {
+    let record = state.webmcp.invocations.get(invocation_id)?;
+    let browser = state.browser.as_ref()?;
+    Some((browser.client.clone(), record.page_session.clone()))
+}
+
 async fn wait_for_webmcp_invocation(
     state: &mut DaemonState,
     invocation_id: &str,
     timeout_ms: u64,
+    at_deadline: WebmcpDeadline,
 ) -> Result<Value, String> {
     let deadline = tokio::time::Instant::now() + webmcp::timeout_duration(timeout_ms);
     loop {
@@ -10410,7 +10417,10 @@ async fn wait_for_webmcp_invocation(
             ));
         }
         if tokio::time::Instant::now() >= deadline {
-            if let Ok((client, session_id, _)) = webmcp_page_context(state).await {
+            if at_deadline == WebmcpDeadline::LeaveItRunning {
+                return Ok(state.webmcp.invocations[invocation_id].to_json());
+            }
+            if let Some((client, session_id)) = webmcp_invocation_target(state, invocation_id) {
                 let _ = client
                     .send_command(
                         "WebMCP.cancelInvocation",
@@ -10457,17 +10467,15 @@ async fn handle_webmcp_invoke(cmd: &Value, state: &mut DaemonState) -> Result<Va
         .and_then(Value::as_str)
         .ok_or("WebMCP.invokeTool response is missing invocationId")?
         .to_string();
-    state.webmcp.insert(webmcp::InvocationRecord::pending(
-        invocation_id.clone(),
-        tool.name,
-        tool.frame_id,
-        tool.origin,
-    ))?;
+    state.webmcp.insert(
+        webmcp::InvocationRecord::pending(invocation_id.clone(), tool.name, tool.frame_id, tool.origin)
+            .on_page(&session_id),
+    )?;
 
     if cmd.get("detach").and_then(Value::as_bool).unwrap_or(false) {
         return Ok(state.webmcp.invocations[&invocation_id].to_json());
     }
-    wait_for_webmcp_invocation(state, &invocation_id, state.timeout_ms(cmd)).await
+    wait_for_webmcp_invocation(state, &invocation_id, state.timeout_ms(cmd), WebmcpDeadline::CancelTheCall).await
 }
 
 async fn handle_webmcp_result(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -10475,7 +10483,7 @@ async fn handle_webmcp_result(cmd: &Value, state: &mut DaemonState) -> Result<Va
         .get("invocationId")
         .and_then(Value::as_str)
         .ok_or("Missing 'invocationId' parameter")?;
-    wait_for_webmcp_invocation(state, invocation_id, state.timeout_ms(cmd)).await
+    wait_for_webmcp_invocation(state, invocation_id, state.timeout_ms(cmd), WebmcpDeadline::LeaveItRunning).await
 }
 
 async fn handle_webmcp_cancel(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -10499,7 +10507,7 @@ async fn handle_webmcp_cancel(cmd: &Value, state: &mut DaemonState) -> Result<Va
             record.status
         ));
     }
-    let (client, session_id, _) = webmcp_page_context(state).await?;
+    let (client, session_id) = webmcp_invocation_target(state, invocation_id).ok_or("Browser not launched")?;
     if let Err(error) = client
         .send_command(
             "WebMCP.cancelInvocation",
@@ -10516,7 +10524,7 @@ async fn handle_webmcp_cancel(cmd: &Value, state: &mut DaemonState) -> Result<Va
         }
         return Err(webmcp::cancel_error(&error));
     }
-    wait_for_webmcp_invocation(state, invocation_id, state.timeout_ms(cmd)).await
+    wait_for_webmcp_invocation(state, invocation_id, state.timeout_ms(cmd), WebmcpDeadline::CancelTheCall).await
 }
 
 // ---------------------------------------------------------------------------
@@ -10557,18 +10565,27 @@ async fn handle_screencast_start(cmd: &Value, state: &mut DaemonState) -> Result
         .and_then(|v| v.as_i64())
         .unwrap_or(default_h as i64) as i32;
 
-    stream::start_screencast(
-        &mgr.client,
-        &session_id,
-        format,
-        quality,
-        max_width,
-        max_height,
-    )
-    .await?;
+    // Viewers already have the page's cast running and Chrome refuses a second one ("Screencast is already active"), so
+    // this command joins it, with the format they're getting.
+    let joining = match state.stream_server.as_ref() {
+        Some(server) => server.has_viewers() && server.is_screencasting().await,
+        None => false,
+    };
+    if !joining {
+        stream::start_screencast(
+            &mgr.client,
+            &session_id,
+            format,
+            quality,
+            max_width,
+            max_height,
+        )
+        .await?;
+    }
     state.screencasting = true;
 
     if let Some(ref server) = state.stream_server {
+        server.hold_screencast(true);
         server.set_screencasting(true).await;
         server
             .broadcast_status(
@@ -10592,15 +10609,22 @@ async fn handle_screencast_stop(state: &mut DaemonState) -> Result<Value, String
         return Err("No screencast active".to_string());
     }
 
-    stream::stop_screencast(&mgr.client, session_id).await?;
+    // The cast is shared. Viewers still watching keep it: this command only lets go of it.
+    let watched = state.stream_server.as_ref().is_some_and(|server| server.has_viewers());
+    if !watched {
+        stream::stop_screencast(&mgr.client, session_id).await?;
+    }
     state.screencasting = false;
 
     if let Some(ref server) = state.stream_server {
-        server.set_screencasting(false).await;
-        let (vw, vh) = server.viewport().await;
-        server
-            .broadcast_status(true, false, vw, vh, &state.engine)
-            .await;
+        server.hold_screencast(false);
+        if !watched {
+            server.set_screencasting(false).await;
+            let (vw, vh) = server.viewport().await;
+            server
+                .broadcast_status(true, false, vw, vh, &state.engine)
+                .await;
+        }
     }
 
     Ok(json!({ "stopped": true }))
@@ -16302,6 +16326,31 @@ mod tests {
 
         assert!(error.contains("evil.example"));
         assert_eq!(state.webmcp.invocations["pending-1"].status, "pending");
+    }
+
+    /// `webmcp result --timeout` asks how a call is doing. Running out of time says it's still pending and leaves it be.
+    #[tokio::test]
+    async fn polling_a_webmcp_call_leaves_it_running() {
+        let mut state = super::DaemonState::new();
+        state
+            .webmcp
+            .insert(super::webmcp::InvocationRecord::pending(
+                "slow".to_string(),
+                "tool".to_string(),
+                "frame".to_string(),
+                "https://example.test".to_string(),
+            ))
+            .unwrap();
+
+        let answer = super::handle_webmcp_result(
+            &serde_json::json!({ "invocationId": "slow", "timeout": 1 }),
+            &mut state,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(answer["status"], "pending");
+        assert_eq!(state.webmcp.invocations["slow"].status, "pending");
     }
 
     #[tokio::test]
