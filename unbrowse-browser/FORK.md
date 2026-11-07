@@ -47,6 +47,10 @@ finishes one a process died in (`core/src/session.rs` `finish_replacing`).
 
 Each request is stamped with the daemon's own clock when first seen (`HarEntry::seen_at`), the same clock actions use, because engines differ in timestamp precision (Lightpanda reports whole seconds). A finished request is written about 0.75 s after it finishes, because Chrome can report the cookies a request sent after its response has finished. Everything left is written when the session closes.
 
+## A checkbox is clicked once (`native/interaction.rs` `click_took`)
+
+`check` and `uncheck` give a control up to 500 ms to show a click took before the script fallback clicks it again: upstream read it at once, so a control that follows its click by a moment was toggled twice and ended wrong. A control that can't be read after the click took it, so a tick that takes the page elsewhere is a success.
+
 ## Sessions share a browser, each in its own tab (`native/actions.rs` `enter_tab`, `main.rs` `attach_tab_to_command`)
 
 The node runs one browser per site, in the site's profile, and several agents may browse the same site at once. Each
