@@ -108,3 +108,16 @@ fn a_daemon_nobody_can_reach_is_stopped_before_a_new_one_starts() {
 
     wait_for("the unreachable daemon to stop", || exited(&mut unreachable));
 }
+
+/// `close` with no daemon has nothing to do, and says so without starting one. A daemon writes its log as it starts, so
+/// the log's absence says none did.
+#[test]
+fn a_close_with_nothing_to_close_starts_no_daemon() {
+    let tmp = TempDir::new().unwrap();
+    let mut close = Command::new(BIN);
+    isolated(&mut close, &tmp);
+    let done = close.args(["--session", SESSION, "--json", "close"]).env("AGENT_BROWSER_DEBUG", "1").output().unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    assert!(String::from_utf8_lossy(&done.stdout).contains("\"closed\":true"), "{}", String::from_utf8_lossy(&done.stdout));
+    assert!(!file(&tmp, "log").exists(), "a daemon was started to be closed");
+}
