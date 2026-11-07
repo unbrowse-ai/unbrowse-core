@@ -14,8 +14,8 @@ import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IER
 ///           included: `S_a = Σ_r σ_{a,r}` (`assigned`), from zero. A wallet stakes on any route, entry or not
 ///           (`stakeOn`): its own UNB out of the bond, then UNB it sends (a top-up, R6.23). Settlement stakes the
 ///           withheld half of its claims on their routes and a builder's part of a bounty on the bounty's route
-///           (`stakeFor`, R6.8). Stake bought or earned weighs more the earlier it comes on its route (R6.38, rule 4 of
-///           docs/STAKE-ROUTES.md). A route's pool is the whole contributor share of its lines, held while no stake
+///           (`stakeFor`, R6.8). Every stake, bought, earned or a bounty poster's, weighs more the earlier it comes on its
+///           route (R6.38, rule 4 of docs/STAKE-ROUTES.md). A route's pool is the whole contributor share of its lines, held while no stake
 ///           counts there (rule 1). A wallet takes stake off (`unstakeFrom`), when it cools for `claims.unbond` epochs, still its
 ///           bond, before it leaves the bond (`release`). There is no delegation (spec §89): UNB enters a bond only by
 ///           these paths.
@@ -231,8 +231,8 @@ contract RouteStakes {
             _staked(who, from, -int256(amount));
             return amount;
         }
-        // The poster's own UNB left on the route, not earned stake: it weighs its UNB (R6.38).
-        _stakeAs(who, to, amount, amount, now_);
+        // The poster's own UNB left on the route weighs early like any stake on it (R6.38, docs/STAKE-ROUTES.md rule 4).
+        _stakeAs(who, to, amount, _early(to, who, amount), now_);
         bountyOn[to][who] += amount;
         _staked(who, to, int256(amount));
         return amount;
@@ -373,15 +373,18 @@ contract RouteStakes {
     ///         the rest, or all of it when the backers are spared, is free bond again, and spared earnings are its own to
     ///         collect on the route again. Anyone may.
     function unfreeze(bytes32 route, uint32 k, address wallet) external {
-        uint256 frozen = _book.frozen[route][k][wallet].stake;
+        RoutePool.Frozen storage f = _book.frozen[route][k][wallet];
+        (uint256 frozen, uint256 w, uint256 live) = (f.stake, f.weight, f.live);
         (uint256 burn, uint64 until, bool own) = _book.unfreeze(route, k, wallet, epoch());
         // The bounty part of what was frozen is spared (R8.30): verifying a builder by use is not backing it. It goes back
-        // on the route as bounty stake, so the bounty can still take it back when the route has failed (R8.5). Stake a
-        // conviction since took with the wallet's bond has nothing to go back.
+        // on the route as bounty stake, so the bounty can still take it back when the route has failed (R8.5), at the
+        // weight per UNB its stake on the route had when frozen (R6.38): bounty stake is on the route, never cooling, as
+        // taking stake off takes its bounty part first. Stake a conviction since took with the wallet's bond has nothing to
+        // go back.
         uint256 d = own ? bountyOn[route][wallet] : 0;
         if (d > frozen) d = frozen;
         burn -= burn * d / frozen;
-        if (d != 0) _book.stake(route, wallet, d, type(uint256).max, epoch());
+        if (d != 0) _book.stake(route, wallet, d, live == 0 ? d : d * w / live, type(uint256).max, epoch());
         uint64 markedUntil;
         if (burn != 0) {
             settlement.forfeit(wallet, burn, address(0), 0);

@@ -59,9 +59,10 @@ import {Bond} from "./Bond.sol";
 ///         **Early stake weighs more (R6.38, spec §93, docs/STAKE-ROUTES.md rule 4).** The pool pays counted *weight*,
 ///         not counted stake. A route counts its paid use (`paid`: the prices of its claimed counting lines, R4.33).
 ///         Stake a wallet stakes on a route, bought (`stakeOn`) or earned (the withheld part of a claim, R6.9, and the
-///         builder's part of a released bounty, R8.10), weighs `a · earlyMult(paid) / B`, fixed when it is staked; a
-///         bounty poster's stake weighs its UNB. Taking stake off removes weight in proportion, so what stays keeps its
-///         weight per UNB, and stake staked again later gets the later, lower weight. Everything else that reads stake
+///         builder's part of a released bounty, R8.10) or a bounty poster's, weighs `a · earlyMult(paid) / B`, fixed when it
+///         is staked. Taking stake off removes weight in proportion, so what stays keeps its weight per UNB, and stake
+///         staked again later gets the later, lower weight. Bounty stake a proof spares goes back at the weight per UNB it
+///         had when frozen. Everything else that reads stake
 ///         (the bond, backing, the juror's clock, freezes, cooling) reads UNB, never weight.
 library RoutePool {
     /// @notice One times, in basis points (R6.38).
@@ -98,11 +99,14 @@ library RoutePool {
     }
 
     /// @notice What a proof froze of one wallet's: its stake, what it had earned on the route and not taken (at most the
-    ///         route's `held`), and the wallet's generation then.
+    ///         route's `held`), and the wallet's generation then; and the weight of its stake that was on the route, not
+    ///         cooling, with that stake (`live`), so the part a proof spares goes back at the weight it had (R6.38).
     struct Frozen {
         uint128 stake;
         uint96 usdc;
         uint32 gen;
+        uint128 weight;
+        uint128 live;
     }
 
     /// @notice A fraud proof about an entry on a route (R6.31).
@@ -250,7 +254,7 @@ library RoutePool {
     }
 
     /// @notice `stake` with the stake's weight (R6.38): more than `amount` for stake staked early on the route
-    ///         (`earnedWeight`), `amount` for a bounty poster's. It is never less than `amount`.
+    ///         (`earnedWeight`). It is never less than `amount`.
     function stake(Book storage bk, bytes32 r, address who, uint256 amount, uint256 weight, uint256 held, uint64 now_)
         internal
         returns (uint256 over)
@@ -399,6 +403,8 @@ library RoutePool {
             R.total -= s.wAmount;
             R.warming -= s.wWarm;
         }
+        // Recorded before the weight is cleared below.
+        uint128 w = s.wAmount + s.wWarm;
         uint128 owed = s.owed;
         R.held -= uint96(owed);
         s.owed = 0;
@@ -413,7 +419,7 @@ library RoutePool {
         s.checked = false;
         s.run = 0;
         s.runStake = 0;
-        bk.frozen[r][k][who] = Frozen(uint128(x), uint96(owed), s.gen);
+        bk.frozen[r][k][who] = Frozen(uint128(x), uint96(owed), s.gen, w, uint128(live));
         bk.proofs[r][k].frozen += uint128(x);
         return true;
     }

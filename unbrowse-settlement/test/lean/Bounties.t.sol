@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
+import {RoutePool} from "../../src/lean/RoutePool.sol";
 import {Bounties} from "../../src/lean/Bounties.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {FraudCourt} from "../../src/lean/FraudCourt.sol";
@@ -986,6 +987,57 @@ contract BountiesTest is BountiesBase {
         st.unfreeze(ROUTE_A, k, v);
         assertEq(_filled(poster), posterBond, "the poster's bounty stake is not backing a proof takes");
         assertLt(_filled(v), vBond, "the verifier's own stake is");
+    }
+
+    /// The poster's rest, staked on the reported route at the release, weighs early like any stake there (R6.38,
+    /// docs/STAKE-ROUTES.md rule 4), by the route's paid use at that moment: the named call's own line included.
+    function test_thePostersStakeWeighsTheRoutesEarlyWeightWhenStaked() public {
+        uint256 id = _post(poster, 10 * K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        for (uint256 i; i < 20; ++i) {
+            _pay(stranger, STRANGER_AGENT, ENTRY_A);
+        }
+        _release(id, rid, ENTRY_A);
+        (uint256 w, uint256 paid,) = st.weightOf(ROUTE_A, poster);
+        assertEq(paid, 21 * _price(), "twenty lines and the named call");
+        uint256 staked = _staked(ROUTE_A, poster);
+        assertEq(staked, 5 * K);
+        assertEq(w, staked * RoutePool.earlyMult(paid, 120_000, st.earlyHalflife()) / 10_000, "the early weight then");
+        assertGt(w, staked * 11, "near twelve times on a route paid 21 USDC");
+        assertLt(w, staked * 12, "and less than on a route nobody had paid for");
+    }
+
+    /// Bounty stake a proof froze goes back on the route at the weight it had when frozen (R6.38, R8.30), not at the
+    /// route's lower weight of the moment it comes back.
+    function test_bountyStakeAProofSparesGoesBackAtTheWeightItHad() public {
+        uint256 id = _post(poster, 10 * K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
+        _checkPay(poster, POSTER_AGENT, ENTRY_A, builder, DOMAIN);
+        (uint256 before,,) = st.weightOf(ROUTE_A, poster);
+        assertGt(before, 5 * K, "staked early");
+
+        uint64 e = s.epoch();
+        vm.prank(address(st.court()));
+        (uint32 k,) = st.convict(builder, ROUTE_A, ENTRY_A, e, e + 7);
+        st.register(ROUTE_A, poster, k);
+        (uint256 frozen,,) = st.frozenOf(ROUTE_A, k, poster);
+        assertEq(frozen, 5 * K);
+        (uint256 none,,) = st.weightOf(ROUTE_A, poster);
+        assertEq(none, 0, "frozen, it is off the route");
+        // The route is paid for while the vote runs, so stake staked now would weigh less.
+        for (uint256 i; i < 50; ++i) {
+            _pay(stranger, STRANGER_AGENT, ENTRY_A);
+        }
+        _warp(8);
+        vm.prank(address(st.court()));
+        st.decide(ROUTE_A, k, true);
+        st.unfreeze(ROUTE_A, k, poster);
+        (uint256 back,, uint256 mult) = st.weightOf(ROUTE_A, poster);
+        assertEq(_staked(ROUTE_A, poster), 5 * K, "back on the route");
+        assertEq(st.bountyStakeOf(ROUTE_A, poster), 5 * K, "as bounty stake");
+        assertEq(back, before, "at the weight it had when frozen");
+        assertGt(back, 5 * K * mult / 10_000, "more than the route's weight now");
     }
 
     /// Taking bounty stake off a route ends its shelter: stake put back later is ordinary backing.

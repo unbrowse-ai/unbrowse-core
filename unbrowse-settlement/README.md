@@ -675,7 +675,7 @@ the route's pool, paid pro rata to counted weight through one running sum per ro
 `held`. While no weight counts on the route the pool holds what it is paid (`idle`, part of `held`), and the fold that
 first brings warmed weight into the count adds it to the running sum, so the first stake to count takes it all.
 Stake added or warmed in epoch `t` counts from the close of `t`. Every stake a wallet stakes, bought with `stakeOn` or
-earned, weighs `a · earlyMult(paid) / B`, fixed when staked (R6.38, rule 4); a bounty poster's stake weighs its UNB. `LeanSettlement.collectPool(route)` pays the earnings
+earned, weighs `a · earlyMult(paid) / B`, fixed when staked (R6.38, rule 4), and so does a bounty poster's; bounty stake a proof spares goes back at the weight per UNB it had when frozen. `LeanSettlement.collectPool(route)` pays the earnings
 as a claim.
 
 **No delegation (spec §89).** UNB enters a bond only as the wallet's own stake: the withheld half of claims, a bounty
