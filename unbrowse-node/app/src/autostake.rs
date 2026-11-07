@@ -43,6 +43,34 @@ pub struct Book {
     /// USDC spent on check fetches for picked routes, by epoch.
     #[serde(default)]
     pub check_spent: BTreeMap<u64, f64>,
+    /// The last stakes counted, by transaction: the book and the record of a stake (`inflight`) are two files, so a node
+    /// that stops between keeping one and letting go of the other meets the same stake twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counted: Vec<String>,
+}
+
+/// How many stakes `Book::counted` remembers: only a stake whose record is still kept can come back.
+const COUNTED: usize = 32;
+
+/// What a stake by use says it is for, in its record (`chain::stake_for`).
+const BY_USE: &str = "use";
+
+/// What a stake on a pick says, with the entry it is checked through.
+fn by_pick(entry: &str) -> String {
+    format!("pick {entry}")
+}
+
+/// Held while a change to the book is made: a pass, a pick and the verifier each read the book and write it back, and
+/// one that wrote what it read before another's change would take that change back out.
+static BOOK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Changes the book as the file holds it now, and keeps it.
+pub async fn edit<T>(change: impl FnOnce(&mut Book) -> T) -> Result<T, String> {
+    let _one = BOOK.lock().await;
+    let mut book = load()?;
+    let out = change(&mut book);
+    save(&book)?;
+    Ok(out)
 }
 
 fn path() -> std::path::PathBuf {
@@ -75,6 +103,21 @@ impl Book {
     /// Whether a check fetch of `price` for a picked route fits this epoch's check budget.
     pub fn check_fits(&self, epoch: u64, price: f64, check_budget: f64) -> bool {
         self.check_spent.get(&epoch).copied().unwrap_or(0.0) + price <= check_budget + 1e-12
+    }
+
+    /// Counts stake `tx` put on `route`, `by` use or a pick (`by_pick`), once whatever brings it here.
+    fn count(&mut self, route: &str, by: &str, amount: f64, tx: &str) {
+        if self.counted.iter().any(|t| t == tx) {
+            return;
+        }
+        match by.strip_prefix("pick ") {
+            Some(entry) => self.picks.entry(route.to_string()).or_insert(Pick { entry: entry.to_string(), amount: 0.0 }).amount += amount,
+            None => *self.stakes.entry(route.to_string()).or_default() += amount,
+        }
+        self.counted.push(tx.to_string());
+        if self.counted.len() > COUNTED {
+            self.counted.remove(0);
+        }
     }
 }
 
@@ -122,6 +165,13 @@ pub fn submit_now(e: u64, now: u64, stake: &chain::RouteStake) -> bool {
     e < now || chain::check_due(stake)
 }
 
+/// The cuts that go now. A removal made while earlier stake cools restarts the wait for both (`RoutePool.unstake`), so a
+/// route trimmed a little each epoch would never free what it cools: a trim waits until `cooling` is done. Taking a
+/// route's stake off whole still goes, since no later cut follows it.
+pub fn cuts_now(off: Vec<(String, f64)>, target: &BTreeMap<String, f64>, cooling: impl Fn(&str) -> f64) -> Vec<(String, f64)> {
+    off.into_iter().filter(|(r, _)| !target.contains_key(r) || cooling(r) <= 0.0).collect()
+}
+
 /// Frecency weight for a paid passed use `age` epochs ago (0 = current epoch): recent calls carry higher weight so
 /// stake naturally follows the routes this node's agents use most frequently and recently (spec §91).
 pub fn frecency_weight(age: u64) -> u64 {
@@ -160,22 +210,50 @@ pub async fn pass(node: &Node) {
     let Ok(now) = chain::current_epoch(&node.chain).await else { return };
     let Ok(me) = chain::owner_address(keys) else { return };
     let budget = store::load_settings().auto_stake();
-    // A node whose keys pay from the owner's wallet checks for the wallet (spec §76.2 item 2): the wallet stakes, not
-    // this node's bond, so this node stakes nothing by use and leaves the wallet's stake to the wallet.
-    if crate::agents::list().iter().any(|a| !a.revoked && a.pays_from().is_some()) {
-        return;
-    }
+    let one = BOOK.lock().await;
     let mut book = match load() {
         Ok(b) => b,
         Err(e) => return store::tell_once(&path(), &format!("staking: nothing is staked by itself until the stake book reads: {e}")),
     };
+    settle_kept(&mut book).await;
     reconcile(node, &mut book).await;
+    // A node whose keys pay from the owner's wallet checks for the wallet (spec §76.2 item 2): the wallet stakes, not
+    // this node's bond, so this node stakes nothing by use and leaves the wallet's stake to the wallet. The book still
+    // follows the chain, for the day the keys pay from the node again.
+    if crate::agents::list().iter().any(|a| !a.revoked && a.pays_from().is_some()) {
+        let _ = save(&book);
+        return;
+    }
     if now > book.epoch && (budget > 0.0 || !book.stakes.is_empty()) {
         rebalance(node, &mut book, me, now, budget).await;
         book.epoch = now;
     }
     let _ = save(&book);
+    drop(one);
     self_submit(node, now).await;
+}
+
+/// Reads the chain for every stake kept (`inflight`) before the book is read against it. One that landed goes in the
+/// book and the staked list, and its record goes only once both are kept. One that may still land stays out of the book,
+/// and `chain::stake_for` sends nothing more on its route until it is settled.
+async fn settle_kept(book: &mut Book) {
+    use crate::inflight::{self, Settled};
+    let p = crate::rpc::ProviderBuilder::new().connect_http(chain::url());
+    let Ok(kept) = inflight::all() else { return };
+    for s in kept.into_iter().filter(|s| s.key.starts_with(chain::STAKE_KEY)) {
+        let Ok(Settled::Landed(s, r)) = inflight::settle(&p, &s.key).await else { continue };
+        let route = s.key.trim_start_matches(chain::STAKE_KEY);
+        let tx = format!("{:#x}", r.transaction_hash);
+        if let Some(by) = &s.book {
+            book.count(route, by, s.amount, &tx);
+            if save(book).is_err() {
+                continue;
+            }
+        }
+        if chain::staked(route, &tx).is_ok() {
+            let _ = inflight::done(&s.key);
+        }
+    }
 }
 
 /// Brings the book to what the chain holds: stake a proof froze or burned, or the owner took off, is no longer the
@@ -210,8 +288,14 @@ async fn rebalance(node: &Node, book: &mut Book, me: Address, now: u64, budget: 
     let used: BTreeMap<String, u64> = used.into_iter().filter(|(r, _)| !book.picks.contains_key(r)).collect();
     let want = targets(&used, book.for_use(budget));
     let (off, on) = moves(&book.stakes, &want);
-    for (r, amount) in off {
-        let note = match chain::unstake_route(&node.chain, keys, &r, amount).await {
+    let mut cooling = BTreeMap::new();
+    for (r, _) in &off {
+        if let Ok(st) = chain::route_stake(&node.chain, keys, r).await {
+            cooling.insert(r.clone(), st.cooling);
+        }
+    }
+    for (r, amount) in cuts_now(off, &want, |r| cooling.get(r).copied().unwrap_or(0.0)) {
+        let (note, result) = match chain::unstake_route(&node.chain, keys, &r, amount).await {
             Ok(_) => {
                 let left = book.stakes.get(&r).copied().unwrap_or(0.0) - amount;
                 if left <= 0.0 {
@@ -219,11 +303,12 @@ async fn rebalance(node: &Node, book: &mut Book, me: Address, now: u64, budget: 
                 } else {
                     book.stakes.insert(r.clone(), left);
                 }
-                format!("took {amount} UNB off; it cools before it can be staked again")
+                let _ = save(book);
+                (format!("took {amount} UNB off; it cools before it can be staked again"), "done")
             }
-            Err(e) => e,
+            Err(e) => (e, "failed"),
         };
-        activity(&format!("Verifying by use: route {r} is used less"), &note);
+        activity(&format!("Verifying by use: route {r} is used less"), &note, result);
     }
     // Stake goes on only from free bond: the wallet's own UNB out of the bond.
     let mut free = chain::free_bond(&node.chain, keys).await.unwrap_or(0.0);
@@ -232,15 +317,21 @@ async fn rebalance(node: &Node, book: &mut Book, me: Address, now: u64, budget: 
         if amount <= 0.0 {
             continue;
         }
-        let note = match chain::stake_route(&node.chain, keys, &r, amount).await {
-            Ok(_) => {
+        let (note, result) = match chain::stake_for(&node.chain, keys, &r, amount, Some(BY_USE.into())).await {
+            Ok(tx) => {
                 free -= amount;
-                *book.stakes.entry(r.clone()).or_default() += amount;
-                format!("staked {amount} UNB, by its paid uses")
+                book.count(&r, BY_USE, amount, &tx);
+                // Kept before the record goes: a node that stops here finds the stake in one or the other.
+                if save(book).is_ok() {
+                    if let Ok(key) = chain::stake_key(&r) {
+                        let _ = crate::inflight::done(&key);
+                    }
+                }
+                (format!("staked {amount} UNB, by its paid uses"), "done")
             }
-            Err(e) => e,
+            Err(e) => (e, "failed"),
         };
-        activity(&format!("Verifying by use: route {r} is used"), &note);
+        activity(&format!("Verifying by use: route {r} is used"), &note, result);
     }
 }
 
@@ -274,21 +365,21 @@ async fn self_submit(node: &Node, now: u64) {
             for entry in due {
                 let Ok(listed) = share::listing_of(node, entry).await else { continue };
                 if let Ok(Some(tx)) = chain::check_lines(&node.chain, keys, a.index, e, entry, &listed.proven.listing).await {
-                    activity("Verifying by use: checked through this node's own lines", &tx);
+                    activity("Verifying by use: checked through this node's own lines", &tx, "done");
                 }
             }
         }
     }
 }
 
-fn activity(what: &str, note: &str) {
+fn activity(what: &str, note: &str, result: &str) {
     store::log_activity(&store::Activity {
         at: store::now(),
         who: "verifier".into(),
         site: String::new(),
         what: what.into(),
         kind: "bond".into(),
-        result: "done".into(),
+        result: result.into(),
         ms: None,
         unb: None,
         tx: None,
@@ -439,9 +530,6 @@ pub struct Verified {
     pub note: String,
 }
 
-/// Held for the whole of a pick (`verify`).
-static VERIFYING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// The agent picks route `route` to verify through `entry` with `amount` UNB (§74.1 item 5): within the owner's
 /// budget, on another identity's live entry there. The stake goes on (or, at `amount` 0, comes off, cooling), and one
 /// check is paid through the entry now unless this epoch's check budget can't cover it.
@@ -453,7 +541,7 @@ pub async fn verify(node: &std::sync::Arc<Node>, route: &str, entry: &str, amoun
     }
     // One pick at a time: each reads the book, checks the budget against it and stakes, so two at once would each see
     // the budget free and stake it twice.
-    let _one = VERIFYING.lock().await;
+    let _one = BOOK.lock().await;
     let keys = node.key()?;
     let me = chain::owner_address(keys)?;
     let settings = store::load_settings();
@@ -469,6 +557,7 @@ pub async fn verify(node: &std::sync::Arc<Node>, route: &str, entry: &str, amoun
         return Err("pick a live entry of another identity's on that route".into());
     }
     let mut book = load()?;
+    settle_kept(&mut book).await;
     reconcile(node, &mut book).await;
     let had = book.picks.get(&rk).map(|p| p.amount).unwrap_or(0.0);
     let others: f64 = book.stakes.values().sum::<f64>() + book.picks.iter().filter(|(r, _)| **r != rk).map(|(_, p)| p.amount).sum::<f64>();
@@ -479,9 +568,16 @@ pub async fn verify(node: &std::sync::Arc<Node>, route: &str, entry: &str, amoun
     if amount > had {
         let more = (amount - had).min(chain::free_bond(&node.chain, keys).await?).floor();
         if more > 0.0 {
-            stake_tx = Some(chain::stake_route(&node.chain, keys, &rk, more).await?);
+            let tx = chain::stake_for(&node.chain, keys, &rk, more, Some(by_pick(entry))).await?;
+            book.count(&rk, &by_pick(entry), more, &tx);
+            stake_tx = Some(tx);
         }
         book.picks.insert(rk.clone(), Pick { entry: entry.to_string(), amount: had + more.max(0.0) });
+        // Kept now: anything below can fail, and the stake is on the chain whatever it does. The record goes after the
+        // book, so a book that can't be kept is counted again by the next pass.
+        if more > 0.0 && save(&book).is_ok() {
+            crate::inflight::done(&chain::stake_key(&rk)?)?;
+        }
     } else if amount < had {
         stake_tx = Some(chain::unstake_route(&node.chain, keys, &rk, had - amount).await?);
         if amount <= 0.0 {
@@ -522,6 +618,32 @@ mod tests {
         assert!(load().is_ok_and(|b| b.stakes.is_empty()), "no book yet is an empty one");
         std::fs::write(path(), b"{ not json").unwrap();
         assert!(load().is_err());
+    }
+
+    /// The book and a stake's record are two files, so the same stake can reach the book twice: it counts once.
+    #[test]
+    fn a_stake_that_landed_is_counted_once() {
+        let mut b = Book::default();
+        b.count("r", BY_USE, 100.0, "0xa");
+        b.count("r", BY_USE, 100.0, "0xa");
+        assert_eq!(b.stakes.get("r"), Some(&100.0));
+        b.count("r", BY_USE, 50.0, "0xb");
+        assert_eq!(b.stakes.get("r"), Some(&150.0), "another stake is another stake");
+        b.count("p", &by_pick("0xe"), 10.0, "0xc");
+        assert_eq!(b.picks.get("p").map(|p| (p.entry.as_str(), p.amount)), Some(("0xe", 10.0)), "a pick keeps its entry");
+        for i in 0..COUNTED * 2 {
+            b.count("r", BY_USE, 0.0, &format!("0x{i}"));
+        }
+        assert_eq!(b.counted.len(), COUNTED, "only a stake with a record can come back, so the list stays short");
+    }
+
+    /// A trim while stake cools restarts its wait (`RoutePool.unstake`), so it waits; a route left whole doesn't.
+    #[test]
+    fn a_trim_waits_for_stake_that_cools_and_a_whole_cut_does_not() {
+        let target = BTreeMap::from([("trimmed".to_string(), 80.0)]);
+        let off = vec![("trimmed".to_string(), 20.0), ("dropped".to_string(), 100.0)];
+        assert_eq!(cuts_now(off.clone(), &target, |_| 5.0), vec![("dropped".to_string(), 100.0)]);
+        assert_eq!(cuts_now(off.clone(), &target, |_| 0.0), off, "nothing cooling, nothing waits");
     }
 
     fn m(xs: &[(&str, u64)]) -> BTreeMap<String, u64> {

@@ -155,7 +155,7 @@ until it is (`rpc::SETTLED`). On Arc a block is final as it is committed, so thi
 The same holds for deposits, withdrawals, the bond, holds and listings: each counts once final.
 
 **A write the chain would take twice.** Most writes are safe to make again: a line is spent once, a root posted once, a
-fee set to a value. A deposit, an identity's registration and a bounty stake aren't, and a write can leave the node's
+fee set to a value. A deposit, an identity's registration, a route stake and a bounty stake aren't, and a write can leave the node's
 sight and still land, past its receipt timeout or across a restart. So each of these is signed first and kept in
 `<chain>/sending.json` before it goes (`rpc::once!`, `inflight`). Until the chain says what became of it, nothing sends
 that write again: a top-up, a registration or the owner asking twice reads the chain instead of a balance that hasn't
