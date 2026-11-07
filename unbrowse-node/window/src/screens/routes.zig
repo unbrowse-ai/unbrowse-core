@@ -318,15 +318,26 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
     _ = d.end();
 }
 
+/// Whether a route may go from this node. A listed one must be delisted first, or other nodes keep fetching a body that
+/// is gone. What the chain says is a copy, and missing while the chain loads or fails, so the route's own record counts
+/// too, and with no copy at all a route that was ever listed waits.
+pub fn mayDelete(listing: ?types.Listing, chain_live: bool, chain_read: bool) bool {
+    if (chain_live) return false;
+    const l = listing orelse return true;
+    return !l.live and chain_read;
+}
+
 fn deleteDialog(a: *App, c: *ui.Context, r: types.Route) void {
     const ch = chainOf(a, r.id);
+    const may = mayDelete(r.listing, ch != null and ch.?.live, a.store.loaded(.routes_on_chain) and a.store.err(.routes_on_chain) == null);
     const d = kit.dialog(c, "delete", &a.dialog_open, .{ .title = c.print("Delete {s}?", .{r.what}), .description = "The route is removed from this node. If it is listed, delist it first so other nodes stop fetching it.", .ok = "", .cancel = "" }) orelse return;
+    if (!may) look.status(c, .warn, "Listed, or its listing can't be read right now: delist it first, or try again once payments are up.");
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
         const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
         defer f.end();
         if (look.secondary(c, "Keep it", .{ .size = .md })) a.close();
-        if (look.danger(c, c.print("Delete {s}", .{r.what}), .{ .disabled = ch != null and ch.?.live, .loading = a.store.isBusy("delete") })) a.store.actWith(.close, "delete", "delete_route", .{ .id = r.id });
+        if (look.danger(c, c.print("Delete {s}", .{r.what}), .{ .disabled = !may, .loading = a.store.isBusy("delete") })) a.store.actWith(.close, "delete", "delete_route", .{ .id = r.id });
     }
     _ = d.end();
 }

@@ -399,6 +399,21 @@ test "a cash-out with nothing vested doesn't read as sent" {
     try std.testing.expectEqualStrings("Sent.", cashedOut("\"0xabc\""));
 }
 
+test "a route that may be listed can't be deleted on a stale or missing copy of the chain" {
+    const mayDelete = @import("screens/routes.zig").mayDelete;
+    const Listing = @import("types.zig").Listing;
+    // Never listed: nothing to delist.
+    try std.testing.expect(mayDelete(null, false, false));
+    try std.testing.expect(mayDelete(null, false, true));
+    // The chain says live.
+    try std.testing.expect(!mayDelete(null, true, true));
+    // The chain's copy is behind, or isn't there: the route's own record stands.
+    try std.testing.expect(!mayDelete(Listing{ .live = true }, false, true));
+    try std.testing.expect(!mayDelete(Listing{ .live = false }, false, false));
+    // Delisted, and the chain read to say so.
+    try std.testing.expect(mayDelete(Listing{ .live = false }, false, true));
+}
+
 test "the agent's eye follows a walk and the calls" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
