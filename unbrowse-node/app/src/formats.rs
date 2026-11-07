@@ -72,6 +72,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::RECEIPTS, at: "devnet/receipts/1-3.json", round: round::<Vec<crate::chain::Receipt>>, found: |v| v[0]["amount"] == 0.4 && v[0]["entry"].is_null() },
         Check { format: &f::REFUSED_PAYERS, at: "devnet/refused-payers.json", round: round::<BTreeMap<String, crate::network::Refused>>, found: |v| v["0x00000000000000000000000000000000000000aa"]["until"] == 40 },
         Check { format: &f::SPENT_VOUCHERS, at: "devnet/spent-vouchers.json", round: round::<Vec<crate::network::Spent>>, found: |v| v[0]["epoch"] == 3 },
+        Check { format: &f::COURT, at: "devnet/court.json", round: round::<crate::chain::CaseBook>, found: |v| v["votes"]["0xabc"]["accidental"] == true },
         Check { format: &f::OWED, at: "devnet/owed.json", round: round::<Vec<crate::chain::PaidLine>>, found: |v| v[0]["epoch"] == 3 && v[0]["holders"].as_array().is_some_and(|h| h.len() == 1) },
         Check { format: &f::SENDING, at: "devnet/sending.json", round: round::<Vec<crate::inflight::Sending>>, found: |v| v[0]["key"] == "deposit" && v[0]["nonce"] == 7 && v[0]["book"].is_null() },
         Check { format: &f::WITNESS, at: "devnet/witness-0x00000000000000000000000000000000000000cc.json", round: round::<crate::witness::Duty>, found: |v| v["cursor"] == 3 && v["open"][1] == 3 && v["answers"]["2"].is_string() },
