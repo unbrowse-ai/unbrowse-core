@@ -353,6 +353,58 @@ pub(crate) fn dir() -> PathBuf {
     }
 }
 
+/// Whether a file of a chain's folder holds through a new deployment on that chain: the chain's own keys, state and
+/// the record of the deployment, and what is already set aside. `sending.json` is the chain's too: it says what is out
+/// by nonce and hash, whatever contract the write was for. Named this way round so that state added later starts out
+/// the deployment's, where a stale reading can't act on the new contracts.
+fn outlasts_a_deployment(name: &str) -> bool {
+    matches!(name, "deployer.key" | "mark.key" | "deployment.json" | "network.json" | "state.json" | "sending.json") || name.starts_with("before-")
+}
+
+/// Makes `d` the deployment `dir()` holds the state of, recording it in `deployment.json`, on the devnet and on a live
+/// network alike. A deployment restarts the chain's counts: bounty ids, witness rounds and the epochs of a line all
+/// start over under the same names, and a record of the last one would be read as this one's. So state from another
+/// deployment goes to `before-<settlement>-<time>/`, kept for the owner and read by nothing. `fresh` is for a deployment
+/// just made: a devnet whose chain was wiped deploys at the same addresses, so only the deploying says it is new.
+fn own_folder(d: &Deployment, fresh: bool) -> Result<(), String> {
+    let record = dir().join("deployment.json");
+    let kept: Option<Deployment> = store::read_json_opt(&record, &unbrowse_files::DEPLOYMENT);
+    if let Some(old) = kept.filter(|k| fresh || k.settlement != d.settlement) {
+        set_aside(old.settlement)?;
+    }
+    store::write_json(&record, &unbrowse_files::DEPLOYMENT, d)
+}
+
+/// Moves what `dir()` holds of the deployment at `settlement` out of the way. Stops at the first file that won't move,
+/// and `own_folder` then records nothing, so the next start finishes the job.
+fn set_aside(settlement: Address) -> Result<(), String> {
+    let to = dir().join(format!("before-{settlement:#x}-{}", store::now()));
+    let e = |e: std::io::Error| format!("couldn't set aside the last deployment's files: {e}");
+    let mut moved = 0;
+    for f in std::fs::read_dir(dir()).map_err(e)?.flatten() {
+        if !outlasts_a_deployment(&f.file_name().to_string_lossy()) {
+            std::fs::create_dir_all(&to).map_err(e)?;
+            std::fs::rename(f.path(), to.join(f.file_name())).map_err(e)?;
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: "This node".into(),
+            site: "Settlement".into(),
+            what: "Started on a new deployment".into(),
+            kind: "network".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some(format!("What this node kept of the last one, at {settlement:#x}, is in {}", to.display())),
+        });
+    }
+    Ok(())
+}
+
 // ---- which chain ----
 
 /// A live network the node runs on, and the RPC it reaches it at.
@@ -699,6 +751,8 @@ impl Chain {
             Some(d) => usable(&p, l.net, d).await,
             None => Err(Missing::Absent(format!("Settlement isn't deployed on {} yet", l.net.name))),
         };
+        // A folder still holding another deployment's state is no state to run on: Settlement waits until it is moved.
+        let found = found.and_then(|d| own_folder(&d, false).map(|()| d).map_err(Missing::Absent));
         match &found {
             Ok(d) => {
                 *self.unavailable.locked() = None;
@@ -786,7 +840,7 @@ impl Chain {
         }
         let verifier = if leak_mock() { LeakVerifier::Mock } else { LeakVerifier::Groth16 };
         let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN, verifier, Progress::default(), &|_: &Progress| Ok(())).await?;
-        store::write_json(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT, &d)?;
+        own_folder(&d, true)?;
         *self.deployment.locked() = Some(d.clone());
         Ok(d)
     }
