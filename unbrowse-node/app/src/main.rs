@@ -1872,7 +1872,7 @@ fn update_cli(args: &[String]) -> i32 {
             println!("up to date: {} on {}", s.running, s.channel.as_deref().unwrap_or("stable"));
         }
     };
-    match owner_call_within("update_now", serde_json::json!({}), std::time::Duration::from_secs(600)) {
+    match owner_ask("update_now", serde_json::json!({}), std::time::Duration::from_secs(600)) {
         Ok(v) => match serde_json::from_value::<serde_json::Value>(v) {
             Ok(v) => {
                 let s = update::Status {
@@ -1890,8 +1890,9 @@ fn update_cli(args: &[String]) -> i32 {
                 1
             }
         },
-        // No node to ask: check here, and the node runs what this fetched when it starts.
-        Err(e) if e.starts_with("start the node first") || e.starts_with("the node isn't answering") => {
+        // No node to ask: check here, and the node runs what this fetched when it starts. A node that refused, or is
+        // still checking past the wait, is running, and a second check beside it would fetch the release twice.
+        Err(Unanswered::NoNode(_)) => {
             if !update::released() {
                 eprintln!("this node was built from source, so it doesn't update itself");
                 return 1;
@@ -1910,7 +1911,7 @@ fn update_cli(args: &[String]) -> i32 {
                 }
             }
         }
-        Err(e) => {
+        Err(Unanswered::Node(e)) => {
             eprintln!("{e}");
             1
         }
@@ -1924,16 +1925,16 @@ fn restart_cli(args: &[String]) -> i32 {
         eprintln!("usage: unbrowse-node restart");
         return 2;
     }
-    match owner_call("restart", serde_json::json!({})) {
+    match owner_ask("restart", serde_json::json!({}), std::time::Duration::from_secs(60)) {
         Ok(v) => {
             println!("restarting into {} once no call is under way", v["into"].as_str().unwrap_or(update::RUNNING));
             0
         }
-        Err(e) if e.starts_with("start the node first") || e.starts_with("the node isn't answering") => {
+        Err(Unanswered::NoNode(_)) => {
             eprintln!("the node isn't running: `unbrowse start` starts it");
             1
         }
-        Err(e) => {
+        Err(Unanswered::Node(e)) => {
             eprintln!("{e}");
             1
         }
@@ -3174,21 +3175,53 @@ fn owner_call(cmd: &str, body: serde_json::Value) -> Result<serde_json::Value, S
 
 /// The same, waiting up to `wait` for the answer.
 fn owner_call_within(cmd: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
-    let token = std::fs::read_to_string(store::home().join("owner.token")).map_err(|_| "start the node first (`unbrowse-node` or the app)".to_string())?;
-    let url = format!("http://127.0.0.1:{}/owner/{cmd}", store::api_port());
-    let r = reqwest::blocking::Client::new()
-        .post(url)
-        .bearer_auth(token.trim())
-        .json(&body)
-        .timeout(wait)
-        .send()
-        .map_err(|_| "the node isn't answering: start it first (`unbrowse-node` or the app)".to_string())?;
+    owner_ask(cmd, body, wait).map_err(String::from)
+}
+
+/// Why an owner command came back with no answer to use. Only `NoNode` says the node isn't running: a command that
+/// does the work itself when there is no node (`update`) must never do it beside one that refused, or that is still on
+/// it past the wait. Told apart by what the connection did, never by the words of the error.
+#[derive(Debug)]
+enum Unanswered {
+    /// No node to ask: none has started here (no owner token), or nothing takes a connection on its port.
+    NoNode(String),
+    /// The node took the command: it refused it, its answer didn't read, or it is still on it past the wait.
+    Node(String),
+}
+
+impl From<Unanswered> for String {
+    fn from(a: Unanswered) -> String {
+        match a {
+            Unanswered::NoNode(e) | Unanswered::Node(e) => e,
+        }
+    }
+}
+
+/// One owner command on the running node, waiting up to `wait`, with why it failed told apart (`Unanswered`).
+fn owner_ask(cmd: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, Unanswered> {
+    let token = std::fs::read_to_string(store::home().join("owner.token")).map_err(|_| Unanswered::NoNode("start the node first (`unbrowse-node` or the app)".into()))?;
+    ask_at(&format!("http://127.0.0.1:{}/owner/{cmd}", store::api_port()), token.trim(), body, wait)
+}
+
+/// `body` posted to `url` with the owner's `token`. A connection refused is no node; one that times out reached a node
+/// that is still busy (a timed-out connect included: something listens there), and any other failure happened after
+/// the node took the command.
+fn ask_at(url: &str, token: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, Unanswered> {
+    let r = reqwest::blocking::Client::new().post(url).bearer_auth(token).json(&body).timeout(wait).send().map_err(|e| {
+        if e.is_timeout() {
+            Unanswered::Node(format!("the node hasn't answered in {}s: it is running, and may still be doing it", wait.as_secs()))
+        } else if e.is_connect() {
+            Unanswered::NoNode("the node isn't answering: start it first (`unbrowse-node` or the app)".into())
+        } else {
+            Unanswered::Node(format!("the node took the command but its answer never came: {e}"))
+        }
+    })?;
     let ok = r.status().is_success();
-    let v: serde_json::Value = r.json().map_err(|e| e.to_string())?;
+    let v: serde_json::Value = r.json().map_err(|e| Unanswered::Node(e.to_string()))?;
     if ok {
         Ok(v)
     } else {
-        Err(v["error"].as_str().unwrap_or("the node refused it").to_string())
+        Err(Unanswered::Node(v["error"].as_str().unwrap_or("the node refused it").to_string()))
     }
 }
 
@@ -3793,6 +3826,56 @@ mod tests {
         forget_session(host.into()).unwrap();
         assert!(!store::jar_path(host).exists());
         assert!(!store::profile_dir(host).exists());
+    }
+
+    /// A node on this machine's port that answers `status` with `body` once it has read the command.
+    fn node_answering(status: &'static str, body: &'static str) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/owner/restart", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut s, _) = l.accept().unwrap();
+            // The whole command, read until the client has nothing more to send.
+            s.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+            let mut buf = [0u8; 4096];
+            while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+            let _ = write!(s, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        });
+        url
+    }
+
+    /// `update` checks for itself only when no node is running, and `restart` says the node isn't running only then. A
+    /// node still on the command past the wait, or one refusing it in words that read like "start the node first", is
+    /// running: the old test of the error's first words took both for no node, so `update` fetched a release beside a
+    /// node fetching it, and `restart` told the owner to start a node that was up.
+    #[test]
+    fn only_a_refused_connection_reads_as_no_node() {
+        let wait = std::time::Duration::from_millis(500);
+        // Something listens and never answers: a node busy past the wait.
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/owner/update_now", busy.local_addr().unwrap());
+        let held = std::thread::spawn(move || {
+            let s = busy.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            drop(s);
+        });
+        assert!(matches!(ask_at(&url, "t", serde_json::json!({}), wait), Err(Unanswered::Node(_))), "a node busy past the wait is running");
+        held.join().unwrap();
+
+        // The node refused it, whatever its words.
+        let url = node_answering("409 Conflict", r#"{"error":"the node isn't answering: start it first"}"#);
+        match ask_at(&url, "t", serde_json::json!({}), std::time::Duration::from_secs(5)) {
+            Err(Unanswered::Node(e)) => assert_eq!(e, "the node isn't answering: start it first", "the node's own words come back"),
+            other => panic!("a refusal is the node's answer: {other:?}"),
+        }
+        let url = node_answering("200 OK", r#"{"into":"v1"}"#);
+        assert_eq!(ask_at(&url, "t", serde_json::json!({}), std::time::Duration::from_secs(5)).unwrap()["into"], "v1");
+
+        // Nothing on the port: no node.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/owner/restart", gone.local_addr().unwrap());
+        drop(gone);
+        assert!(matches!(ask_at(&url, "t", serde_json::json!({}), wait), Err(Unanswered::NoNode(_))), "nothing listening is no node");
     }
 
     /// A sign-in started on a node already linked: the old wallet is in `owner` the whole time the new page is open, and
