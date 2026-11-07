@@ -314,15 +314,23 @@ fn sessions() -> Vec<SessionView> {
     out
 }
 
-/// Signs the node out of a site by dropping its jar; the next call to that site walks it again.
+/// Signs the node out of a site by dropping its jar and the host's browser profile; the next call to that site walks it
+/// again. The profile holds the same session: left behind, the next walk would mint it straight back into the jar. A
+/// browser open on the site holds it too, so it has to be closed first.
 fn forget_session(host: String) -> Result<(), String> {
     if !is_host(&host) {
         return Err(format!("not a host: {host}"));
     }
+    if browse::profile_in_use(&host).is_some() {
+        return Err(format!("{host}'s browser is open and holds the session: close it first, then sign out"));
+    }
     std::fs::remove_file(store::jar_path(&host)).map_err(|e| e.to_string())?;
     // What was forgotten is forgotten whole: how far the jar's cookies went goes with them.
     let _ = std::fs::remove_file(store::jar_scope_path(&host));
-    Ok(())
+    match std::fs::remove_dir_all(store::profile_dir(&host)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("the session is gone from calls, but {host}'s browser profile stays: {e}")),
+        _ => Ok(()),
+    }
 }
 
 // ---- settings ----
@@ -3727,6 +3735,20 @@ mod tests {
             let made = unbrowse_core::seed::key_of(&words).unwrap();
             assert_eq!(made.as_slice(), keys.get().unwrap().unwrap().as_slice(), "round {round}: the words make the key beside them");
         }
+    }
+
+    /// Signing out of a site leaves nothing a walk could mint back: the jar and the host's browser profile go together.
+    #[test]
+    fn signing_out_leaves_no_session_for_the_next_walk_to_bring_back() {
+        let _home = store::scratch_home("sign-out");
+        let host = "shop.example";
+        std::fs::create_dir_all(store::jar_path(host).parent().unwrap()).unwrap();
+        store::write_json(&store::jar_path(host), &unbrowse_files::JAR, &std::collections::BTreeMap::from([("sid", "abc")])).unwrap();
+        std::fs::create_dir_all(store::profile_dir(host).join("Default")).unwrap();
+        std::fs::write(store::profile_dir(host).join("Default").join("Cookies"), "the session").unwrap();
+        forget_session(host.into()).unwrap();
+        assert!(!store::jar_path(host).exists());
+        assert!(!store::profile_dir(host).exists());
     }
 
     use super::*;
