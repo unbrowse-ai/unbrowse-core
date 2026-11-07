@@ -37,6 +37,7 @@ struct Held(Mutex<Vec<(PeerId, Vec<u8>)>>);
 
 impl Towers for Held {
     async fn hold(&self, from: PeerId, handed: &[u8]) -> Result<(), String> {
+        assert_ne!(handed, A_BUG, "a bug in the store, as a panic");
         if handed.starts_with(b"refuse") {
             return Err("the lines don't check".into());
         }
@@ -81,6 +82,25 @@ fn until<T, F: std::future::Future<Output = Option<T>>>(mut f: impl FnMut() -> F
         }
         panic!("timed out after 30 s waiting at {at}");
     }
+}
+
+/// A hand-over the tower panics checking.
+const A_BUG: &[u8] = b"a bug";
+
+/// A tower that panics checking a hand-over gives back its place among the checks running: the hand-over is refused, and
+/// the next is checked, however many there were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panic_checking_a_hand_over_never_costs_a_place() {
+    let reg = Arc::new(Reg(Mutex::default()));
+    let held = Arc::new(Held::default());
+    let tower = node(&reg, "0xtower", Some(held.clone())).await;
+    let client = node::<Held>(&reg, "0xclient", None).await;
+    until(|| async { matches!(client.admit(tower.peer_id()).await, unbrowse_net::Standing::Counts(_)).then_some(()) }).await;
+    until(|| async { matches!(tower.admit(client.peer_id()).await, unbrowse_net::Standing::Counts(_)).then_some(()) }).await;
+    for _ in 0..10 {
+        assert!(client.hand_over(tower.peer_id(), A_BUG.to_vec()).await.is_err());
+    }
+    assert_eq!(client.hand_over(tower.peer_id(), b"lines".to_vec()).await, Ok(()), "the checks came back");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
