@@ -118,6 +118,13 @@ pub trait Fetch {
         None
     }
 
+    /// The headers the page's own code adds to `req`: a runner that can run a recorded producer (a script sandbox, a
+    /// page kept warm, `crate::signing`) answers with them, and one that can't answers None — the step then goes to
+    /// the browser as a step with a computed value always has.
+    fn sign_request(&self, _req: &Request) -> Option<Vec<(String, String)>> {
+        None
+    }
+
     /// The node's browser-minted session value for a cookie, if this runner holds one.
     /// A browser runner answers from its live cookie jar; plain HTTP holds none.
     fn minted(&self, _name: &str) -> Option<String> {
@@ -373,7 +380,20 @@ pub fn replay_ledgered(
             continue;
         }
         let body = request_body(n, step, &values)?.map(String::into_bytes);
-        let req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
+        let mut req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
+        // A value the page's own code makes (`Class::Script`) is asked of the transport now that the request stands:
+        // a signing bridge runs the recorded producer for it. A transport with no bridge says so, and the step goes to
+        // the browser as a computed value always has.
+        let script_signed = step.fields.iter().any(|f| matches!(f.class, Class::Script { .. }));
+        if script_signed {
+            match fetch.sign_request(&req) {
+                Some(signed) => req.headers.extend(signed),
+                None => {
+                    let loc = step.fields.iter().find(|f| matches!(f.class, Class::Script { .. })).map(|f| f.loc.clone()).unwrap_or(Loc::Url);
+                    return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
+                }
+            }
+        }
         // A request the call's rule refuses is never made: it fails the call before it counts as sent.
         fetch.allows(&req)?;
         // From here the request may reach the site, whatever the transport answers or fails with.
@@ -615,6 +635,9 @@ fn realize(
                 v
             }
             Class::Computed => return Err(ReplayError::NeedsBrowser { step: n, url: step.url.clone(), loc: f.loc.clone() }),
+            // A producer's value is not realized here: it is asked of the transport once the request is built, from
+            // the URL, method, body and fields this step knows (`Fetch::sign_request`).
+            Class::Script { .. } => continue,
             Class::Unconfirmed { value } => value.clone(),
             Class::Fresh { value, id, .. } => value.replace(id.as_str(), fresh.get(id).map(String::as_str).unwrap_or(id)),
             Class::File { name, of } => {
@@ -964,6 +987,92 @@ mod tests {
         let api = stub.seen.borrow().last().unwrap().clone();
         let cookie = api.headers.iter().find(|(k, _)| k == "cookie").unwrap();
         assert_eq!(cookie.1, "_pxhd=px_ccc_333333");
+    }
+}
+
+#[cfg(test)]
+mod signing_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// A route whose target has a header the page's own code makes: the walk recorded its producer, and the field
+    /// is a [`Class::Script`].
+    fn signed() -> Graph {
+        serde_json::from_value(serde_json::json!({
+            "steps": [{
+                "exchange": 0, "method": "POST", "status": 200,
+                "url": "https://shop.example/api/search", "needs_browser": false,
+                "fields": [
+                    { "loc": { "in": "header", "key": "x-sig" }, "class": "script",
+                      "producer": { "script": "https://cdn.shop.example/app.js", "at": 42 } },
+                    { "loc": { "in": "header", "key": "content-type" }, "class": "constant", "value": "application/json" }
+                ]
+            }],
+            "provisional": false
+        }))
+        .unwrap()
+    }
+
+    /// A transport with a signing bridge: it answers the producer's header for the request it is given, and remembers
+    /// what it signed and what it sent.
+    struct Signs {
+        seen: RefCell<Vec<Request>>,
+        signed: RefCell<Vec<Request>>,
+    }
+
+    impl Fetch for Signs {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.seen.borrow_mut().push(req.clone());
+            Ok(Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: vec![],
+                request_body: None,
+                status: 200,
+                response_headers: vec![],
+                response_body: Some(r#"{"items":[]}"#.into()),
+                response_mime: "application/json".into(),
+                resource_type: None,
+                main_frame: None,
+            })
+        }
+
+        fn sign_request(&self, req: &Request) -> Option<Vec<(String, String)>> {
+            self.signed.borrow_mut().push(req.clone());
+            Some(vec![("x-sig".into(), format!("sig-of-{}", req.method))])
+        }
+    }
+
+    /// The producer is run once the request stands (URL, method, body, the fields already known), and what it answers
+    /// is sent: the page's own code signed a plain HTTP call, with no browser step.
+    #[test]
+    fn a_script_signed_step_is_signed_once_the_request_stands() {
+        let mut bridge = Signs { seen: RefCell::new(vec![]), signed: RefCell::new(vec![]) };
+        replay(&signed(), &HashMap::new(), &mut bridge).unwrap();
+        let signed = bridge.signed.borrow();
+        assert_eq!(signed.len(), 1, "the bridge is asked once");
+        assert_eq!(signed[0].method, "POST");
+        assert_eq!(signed[0].url.path(), "/api/search");
+        let sent = bridge.seen.borrow();
+        assert_eq!(sent.len(), 1, "the call was sent plain, not walled");
+        let sig = sent[0].headers.iter().find(|(k, _)| k == "x-sig").map(|(_, v)| v.as_str());
+        assert_eq!(sig, Some("sig-of-POST"));
+        // The fields the walk knew are still sent beside it.
+        assert!(sent[0].headers.iter().any(|(k, v)| k == "content-type" && v == "application/json"));
+    }
+
+    /// A transport with no signing bridge says so, and the step goes to the browser exactly as a computed value always
+    /// did: nothing about a route learned on a signed call changes for a runner that cannot run its producer.
+    #[test]
+    fn a_script_signed_step_with_no_bridge_still_goes_to_the_browser() {
+        struct Plain;
+        impl Fetch for Plain {
+            fn fetch(&mut self, _req: &Request) -> Result<Exchange, ReplayError> {
+                panic!("a script-signed step must not be sent unsigned")
+            }
+        }
+        let err = replay(&signed(), &HashMap::new(), &mut Plain).unwrap_err();
+        assert!(matches!(err, ReplayError::NeedsBrowser { step: 1, .. }), "{err:?}");
     }
 }
 

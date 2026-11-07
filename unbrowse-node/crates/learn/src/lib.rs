@@ -30,6 +30,7 @@ pub use agent_browser_core::cdp;
 pub mod session;
 pub mod setup;
 pub mod shown;
+pub mod signing;
 pub mod site;
 pub mod snapshot;
 pub mod slots;

@@ -53,6 +53,9 @@ pub enum Class {
     Derived { origin: Origin },
     /// Made by the page's own code; only a browser can produce it.
     Computed,
+    /// Made by the page's own code from a producer the walk recorded ([`crate::signing::Producer`]): replay asks the
+    /// transport to run it, and only a transport with no signing bridge falls back to the browser.
+    Script { producer: crate::signing::Producer },
     /// A session value the node's own browsing minted before the capture started, such as
     /// a cookie the site set on an earlier visit. The caller can't re-derive it from
     /// responses; the node supplies it from its live session or vault.
@@ -1161,6 +1164,7 @@ impl Graph {
                         format!("from step {} ({at}){wrap}", from.map_or("?".into(), |f| f.to_string()))
                     }
                     Class::Computed => "computed by the page".into(),
+                    Class::Script { producer } => format!("made by the page's code ({} @ {})", producer.script, producer.at),
                     Class::Minted { name } => format!("browser-minted `{name}` (from the node's session)"),
                     Class::Unconfirmed { value } => format!("provisional constant {value}: needs a second sighting"),
                     Class::Fresh { id, .. } => format!("made anew each call (the walk's was {id})"),
