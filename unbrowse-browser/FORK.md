@@ -244,3 +244,7 @@ An anti-forgery token a page sends is kept for the session whether the walk keep
 With `intercept` set, every request is checked to resolve to a public address and pinned there (`core/src/intercept.rs`).
 A browser that refused `Fetch.enable` used to get a line on stderr while the walk went on over its own connections. The
 walk now ends before the page is opened, and says why.
+
+## A left copy of a Chrome profile goes at the next copy (`core/src/cdp/chrome.rs` `sweep_left_copies`)
+
+Copies are named with their maker's pid, and one whose maker is gone and that no browser holds is removed.
