@@ -1045,13 +1045,16 @@ async fn run_check_through_with(node: &Arc<Node>, id: &str, through: alloy::prim
     Ok(Checked { route: id.to_string(), entry, claim, stake })
 }
 
-/// The verifier (R6.27): every route this node stakes on is checked once its stake would lapse within the coming
-/// epoch, or less often when what the stake earned there since its last check doesn't repay a check's price
-/// (`chain::check_due`). Runs with each claim pass.
+/// The verifier (R6.27): a route this node stakes on is checked while its stake there isn't counting
+/// (`chain::check_due`). One check is all it needs, so this spends nothing on a route already counted (spec §91). Runs
+/// with each claim pass.
 async fn verify_pass(node: &Arc<Node>) {
     let Ok(epoch) = chain::current_epoch(&node.chain).await else { return };
     for id in store::load_stakes() {
         let Ok(st) = chain::route_stake(&node.chain, match node.key() { Ok(k) => k, Err(_) => return }, &id).await else { continue };
+        if !chain::check_due(&st) {
+            continue;
+        }
         // The route's entry, by its key: the owner may have named the route by its id or by the key itself.
         let Ok(key) = chain::route_key(&id) else { continue };
         let Ok(mut book) = autostake::load() else { return };
@@ -1062,19 +1065,6 @@ async fn verify_pass(node: &Arc<Node>) {
             Ok(v) => v.fee,
             _ => continue,
         };
-        // What this stake can expect from the pool over the next window, from what a unit of stake earned over the last.
-        let Ok(pool) = chain::route_pool(&node.chain, key).await else { continue };
-        let delta = autostake::window_delta(book.acc.get(&format!("{key:#x}")), epoch, pool.acc);
-        let decimals = node.chain.deployed().map(|d| d.usdc_decimals).unwrap_or(18);
-        let expected = autostake::expected_take(delta, st.staked, pool.counted, st.counts, decimals);
-        if !chain::check_due(&st, epoch, expected, price) {
-            if st.lapse != 0 && st.lapse <= epoch + 1 && st.lapse > epoch && book.skipped.get(&id) != Some(&epoch) {
-                autostake_skip(&id, expected, price);
-                book.skipped.insert(id.clone(), epoch);
-                let _ = store::write_json(&store::home().join("auto-stake.json"), &unbrowse_files::AUTO_STAKE, &book);
-            }
-            continue;
-        }
         // A route the agent picked spends the check budget (§74.1 item 5).
         let rk = format!("{key:#x}");
         if book.picks.contains_key(&rk) {
@@ -1095,7 +1085,7 @@ async fn verify_pass(node: &Arc<Node>) {
                 ms: None,
                 unb: None,
                 tx: c.claim,
-                note: Some(format!("stake counts until epoch {}", c.stake.lapse)),
+                note: Some("its stake counts from the next epoch's close, until it is taken off".into()),
             }),
             Err(e) => store::log_activity(&store::Activity {
                 at: store::now(),
@@ -1111,22 +1101,6 @@ async fn verify_pass(node: &Arc<Node>) {
             }),
         }
     }
-}
-
-/// Says once, in the activity, that a staked route was left to lapse: a refresh fetch wouldn't repay itself.
-fn autostake_skip(id: &str, expected: f64, price: f64) {
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: "verifier".into(),
-        site: String::new(),
-        what: format!("Let route {id} lapse"),
-        kind: "bond".into(),
-        result: "skipped".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(format!("a refresh fetch costs {price} USDC and the next window's expected pool take is {expected:.6}")),
-    });
 }
 
 /// The routes and entries this wallet backs, and the risk of backing them (spec §74.1 item 5).
@@ -1375,7 +1349,8 @@ struct RouteChain {
     fee: f64,
     held: bool,
     /// This node's stake on the route (R6.24 to R6.27): UNB staked, whether it counts, USDC earned to collect, the epoch
-    /// of its last check and the one it lapses at, and stake taken off and still cooling.
+    /// of its last check, `lapse` (the chain's name for the epoch it began counting; stake doesn't lapse), and stake
+    /// taken off and still cooling.
     staked: f64,
     stake_counts: bool,
     pool_earned: f64,

@@ -133,9 +133,9 @@ pub fn route_key(route_id: &str) -> Result<FixedBytes<32>, String> {
 }
 
 /// This wallet's stake on a route: UNB staked (warm or not), whether any counts now, USDC its stake has earned there
-/// to collect, the epoch of its last check and the one its stake lapses at (zero: never checked), the entries its checks
-/// on the route went through in the last `route_pool.check_every` epochs (a fraud proof about any of them reaches its
-/// stake, R6.31), and stake taken off and cooling (R6.24 to R6.27).
+/// to collect, the epoch of its last check, `lapse`, the chain's name for the epoch its stake began counting (zero: it
+/// isn't, so its next check starts it; stake doesn't lapse, spec §91), the entries its checks on the route went through
+/// (a fraud proof about any of them reaches its stake, R6.31), and stake taken off and cooling (R6.24 to R6.27).
 #[derive(Clone, Default, Serialize)]
 pub struct RouteStake {
     pub staked: f64,
@@ -198,10 +198,10 @@ pub(super) async fn checked_through<P: Provider>(
 }
 
 /// Whether a verifier should check `r` now (R6.27, R6.35, spec §91): one check is all stake needs, since checked stake
-/// counts until it is taken off. A node checks only stake placed on a route the wallet has never checked
-/// (`r.lapse == 0`); after that, ongoing checks come as a side effect of active and passive use by frequent and recent
-/// users who stake on routes that work, and there is no refresh loop.
-pub fn check_due(r: &RouteStake, _epoch: u64, _expected: f64, _price: f64) -> bool {
+/// counts until it is taken off. A node checks only stake that isn't counting (`r.lapse == 0`); after that, ongoing
+/// checks come as a side effect of active and passive use by frequent and recent users who stake on routes that work,
+/// and there is no refresh loop.
+pub fn check_due(r: &RouteStake) -> bool {
     r.staked > 0.0 && r.lapse == 0
 }
 
@@ -212,17 +212,16 @@ pub async fn entry_route(chain: &Chain, entry: FixedBytes<32>) -> Result<FixedBy
     LeanSettlement::new(d.settlement, &p).entryRoute(entry).call().await.map_err(|e| e.to_string())
 }
 
-/// A route's pool as the route stakes have it: its counted stake, in UNB, and its running sum.
+/// A route's pool as the route stakes have it: its counted stake, in UNB.
 pub struct RoutePoolView {
     pub counted: f64,
-    pub acc: U256,
 }
 
 pub async fn route_pool(chain: &Chain, route: FixedBytes<32>) -> Result<RoutePoolView, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let v = RouteStakes::new(stakes_of(&p, &d).await?, &p).routePool(route).call().await.map_err(|e| e.to_string())?;
-    Ok(RoutePoolView { counted: unb_f(v.counted), acc: v.acc })
+    Ok(RoutePoolView { counted: unb_f(v.counted) })
 }
 
 /// USDC route `route`'s pool took since the start of epoch `since`, from its `Pooled` logs.
