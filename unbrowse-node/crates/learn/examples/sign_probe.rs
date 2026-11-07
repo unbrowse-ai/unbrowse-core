@@ -91,7 +91,7 @@ fn main() {
                 while !body.is_char_boundary(start) {
                     start -= 1;
                 }
-                let mut end = at + body[at..].find('\n').map(|i| i).unwrap_or(body.len().min(at + 400) - at);
+                let mut end = at + body[at..].find('\n').unwrap_or(body.len().min(at + 400) - at);
                 while !body.is_char_boundary(end) {
                     end -= 1;
                 }

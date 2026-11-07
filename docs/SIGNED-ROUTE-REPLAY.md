@@ -95,17 +95,23 @@ replay has to keep — not a set of headers to copy.
 
 ## Phases
 
-1. **Evidence and tooling (this change).** `sign_probe` reads a capture and prints
+1. **Evidence and tooling (done).** `sign_probe` reads a capture and prints
    the producer, its code and the values it signed. A live capture is the input to
    every later step.
 2. **A producer for one header, end to end.** Trip.com `x-ctx-wclient-req`:
    extract the template, fill it from the route's values and captured identities,
    assert an exact hash match against the walk, then a live 403 → 200.
-3. **`Class::Script` in the graph** (serialization, `needs_script`, replay order,
-   route compatibility with existing `Computed` routes).
-4. **Sandbox runtime** behind a trait; start with extracted producers, add
-   whole-bundle replay for the challenge class (eBay/OpenTable) with a warm-tab
-   fallback.
+3. **`Class::Script` in the graph (done).** `signing::discover` runs at route
+   build: every `Computed` header a walked script names becomes
+   `Class::Script { producer: { script, at } }`, the step stops needing a browser,
+   and replay asks `Fetch::sign_request` once the request stands. A transport with
+   no bridge answers `None` and the step goes to the browser exactly as before, so
+   no route changes behaviour until a bridge exists. Steps, recipes and sharing
+   treat a script value as the page's (a shared route says "browser-made").
+4. **The bridge runtime (next).** The general signer, behind the seam: a script
+   sandbox (quickjs + DOM/network shims) or a page kept warm per site, which runs
+   the recorded producer for any site — never per-site code. The two runtimes are
+   interchangeable because the bridge only sees `Request` in and headers out.
 5. **Eval coverage.** The bank's `trip.com` case (SSE + signed call) must pass as a
    `called` route; a regression here means the producer went stale and the route
    should heal instead of silently falling back.
