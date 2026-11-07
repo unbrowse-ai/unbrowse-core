@@ -14416,3 +14416,110 @@ async fn e2e_http_basic_credentials_reach_the_log_as_their_name() {
     assert!(log.to_lowercase().contains("authorization"), "the log keeps the header: {log}");
     assert!(!log.contains(&STANDARD.encode("me:Basic-Pass-41")), "{log}");
 }
+
+/// A page that says what the pointer did, and a box on it.
+const POINTER_PAGE: &str = "data:text/html,<title>p</title><div id=box style='position:fixed;left:0;top:0;width:300px;height:300px'>x</div><div id=there style='position:fixed;left:400px;top:0;width:100px;height:100px'>y</div><script>window.said=[];for(const n of ['mousedown','mouseup','mousemove'])addEventListener(n,e=>said.push(n+':'+e.buttons))</script>";
+
+async fn launch_on_pointer_page() -> DaemonState {
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": POINTER_PAGE }), &mut state).await);
+    state
+}
+
+async fn a_command_answers(cmd: Value, state: &mut DaemonState) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(8), execute_command(&cmd, state))
+        .await
+        .expect("a sync dialog holds the event's ack: the command has to stop at the dialog, not wait it out")
+}
+
+/// A confirm in a mousedown handler blocks the page, so Chrome never acks the press. The command says so at once.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_mousedown_that_opens_a_dialog_answers_at_once() {
+    let mut state = launch_on_pointer_page().await;
+    let arm = "addEventListener('mousedown',()=>confirm('sure?'))";
+    assert_success(&execute_command(&json!({ "id": "3", "action": "evaluate", "script": arm }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "4", "action": "mousemove", "x": 50, "y": 50 }), &mut state).await);
+
+    let pressed = a_command_answers(json!({ "id": "5", "action": "mousedown" }), &mut state).await;
+    assert_success(&pressed);
+    assert_eq!(pressed["data"]["dialogOpened"], json!(true), "{pressed}");
+    assert_eq!(state.mouse_state.buttons, 1, "the press reached the page: its button is down until mouseup");
+
+    assert_success(&execute_command(&json!({ "id": "6", "action": "dialog", "response": "accept" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "7", "action": "mouseup" }), &mut state).await);
+    assert_eq!(state.mouse_state.buttons, 0);
+    assert_success(&execute_command(&json!({ "id": "8", "action": "close" }), &mut state).await);
+}
+
+/// A dialog on a drag's press stops the drag, and the button goes up once the dialog does.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_drag_stopped_by_a_dialog_lets_go_when_it_ends() {
+    let mut state = launch_on_pointer_page().await;
+    let arm = "addEventListener('mousedown',()=>confirm('sure?'))";
+    assert_success(&execute_command(&json!({ "id": "3", "action": "evaluate", "script": arm }), &mut state).await);
+
+    let drag = json!({ "id": "4", "action": "drag", "source": "#box", "target": "#there" });
+    let dragged = a_command_answers(drag, &mut state).await;
+    assert_success(&dragged);
+    assert_eq!(dragged["data"]["dragged"], json!(false), "{dragged}");
+    assert_eq!(dragged["data"]["dialogOpened"], json!(true), "{dragged}");
+
+    assert_success(&execute_command(&json!({ "id": "5", "action": "dialog", "response": "accept" }), &mut state).await);
+    assert_evaluate(&mut state, "6", "1", json!(1)).await;
+    assert_eq!(state.mouse_state.buttons, 0, "the button stayed down");
+    assert_evaluate(&mut state, "7", "said.includes('mouseup:0')", json!(true)).await;
+    assert_success(&execute_command(&json!({ "id": "8", "action": "close" }), &mut state).await);
+}
+
+/// A press Chrome refused pressed nothing.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_mouse_event_chrome_refused_changes_nothing_here() {
+    let mut state = launch_on_pointer_page().await;
+    let refused = json!({ "id": "3", "action": "input_mouse", "type": "notAnEvent", "x": 77, "y": 88, "buttons": 1 });
+    let answer = execute_command(&refused, &mut state).await;
+    assert_eq!(answer["success"], json!(false), "{answer}");
+    assert_eq!((state.mouse_state.x, state.mouse_state.y, state.mouse_state.buttons), (0.0, 0.0, 0));
+    assert_success(&execute_command(&json!({ "id": "4", "action": "close" }), &mut state).await);
+}
+
+/// Chrome keeps a pointer for each page. A button held on one tab must not make another tab's moves read as a drag, and
+/// it is still held on its own tab when that tab comes back.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_button_held_on_one_tab_is_not_held_on_another() {
+    let mut state = launch_on_pointer_page().await;
+    assert_success(&execute_command(&json!({ "id": "3", "action": "mousemove", "x": 50, "y": 50 }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "4", "action": "mousedown" }), &mut state).await);
+
+    assert_success(&execute_command(&json!({ "id": "5", "action": "tab_new", "url": POINTER_PAGE }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "6", "action": "mousemove", "x": 60, "y": 60 }), &mut state).await);
+    assert_evaluate(&mut state, "7", "said.join()", json!("mousemove:0")).await;
+
+    assert_success(&execute_command(&json!({ "id": "8", "action": "tab_switch", "tabId": "t1" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "9", "action": "mousemove", "x": 70, "y": 70 }), &mut state).await);
+    assert_evaluate(&mut state, "10", "said.at(-1)", json!("mousemove:1")).await;
+    assert_success(&execute_command(&json!({ "id": "11", "action": "mouseup" }), &mut state).await);
+    assert_evaluate(&mut state, "12", "said.at(-1)", json!("mouseup:0")).await;
+    assert_success(&execute_command(&json!({ "id": "13", "action": "close" }), &mut state).await);
+}
+
+/// A tab that closes itself on the press leaves the drag with nowhere to go: the failure says so, and no button stays
+/// down for the next page.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_drag_that_fails_after_its_press_leaves_no_button_down() {
+    let mut state = launch_on_pointer_page().await;
+    assert_success(&execute_command(&json!({ "id": "3", "action": "tab_new", "url": POINTER_PAGE }), &mut state).await);
+    let arm = "addEventListener('mousedown',()=>close())";
+    assert_success(&execute_command(&json!({ "id": "4", "action": "evaluate", "script": arm }), &mut state).await);
+
+    let drag = json!({ "id": "5", "action": "drag", "source": "#box", "target": "#there" });
+    let dragged = a_command_answers(drag, &mut state).await;
+    assert_eq!(dragged["success"], json!(false), "the page went: {dragged}");
+    assert_eq!(state.mouse_state.buttons, 0, "the button stayed down");
+    let _ = execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await;
+}
