@@ -79,6 +79,10 @@ pub async fn run_daemon(session: &str) {
     let version_path = socket_dir.join(format!("{}.version", session));
     let _ = fs::write(&version_path, env!("CARGO_PKG_VERSION"));
 
+    if let Ok(fingerprint) = env::var(crate::connection::DAEMON_CONFIG_ENV) {
+        let _ = fs::write(socket_dir.join(format!("{}.config", session)), fingerprint);
+    }
+
     // On Unix the daemon listens on a Unix domain socket; on Windows it uses
     // TCP, so there is no .sock file — only a .port file written by the server.
     let socket_path = socket_dir.join(format!("{}.sock", session));
