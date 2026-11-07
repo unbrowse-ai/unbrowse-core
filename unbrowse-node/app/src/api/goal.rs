@@ -603,12 +603,9 @@ pub(super) fn page_values(url: &str) -> Vec<String> {
     out
 }
 
-/// A word for a value no route was learned on: any list or search answers it with something else, or says it found nothing.
-const SECOND_VALUE: [&str; 2] = ["coffee", "london"];
-
 /// The inputs a route takes its caller's values by, each with a value to try it with: those holding one of the page's own
-/// values, plain (not a flag, a date or a number) and reaching the answer, the longest first, at most two. A value the
-/// page itself offers comes first.
+/// values, plain (not a flag, a date or a number) and reaching the answer, the longest first, at most two, each tried
+/// with another value the page itself offers for it. An input the page offers nothing else for isn't tried.
 fn second_values(route: &store::Route, given: &HashMap<String, String>, asked: &[String]) -> Vec<(String, String)> {
     let plain = |v: &str| !unbrowse_learn::slots::bound_by_key(v) && v.chars().filter(char::is_ascii_digit).count() * 2 < v.chars().count();
     let of_the_page = |v: &String| asked.is_empty() || asked.iter().any(|a| a.eq_ignore_ascii_case(v));
@@ -629,9 +626,9 @@ fn second_values(route: &store::Route, given: &HashMap<String, String>, asked: &
         })
         .take(2)
         .filter_map(|(i, was)| {
-            let offered = i.options.iter().map(|o| o.value.clone()).find(|o| o != was && !o.to_lowercase().contains(&was.to_lowercase()));
-            let word = SECOND_VALUE.iter().find(|w| !was.to_lowercase().contains(**w)).map(|w| w.to_string());
-            offered.or(word).map(|v| (i.name.clone(), v))
+            // Only a value the page itself offers: a site answers one it can't place (a word that is no city) with its last
+            // search, which reads exactly as a route that never hears the value (measured on a hotel search).
+            i.options.iter().map(|o| o.value.clone()).find(|o| o != was && !o.to_lowercase().contains(&was.to_lowercase())).map(|v| (i.name.clone(), v))
         })
         .collect()
 }
