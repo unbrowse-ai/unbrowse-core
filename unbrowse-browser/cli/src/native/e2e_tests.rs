@@ -6126,6 +6126,25 @@ async fn e2e_a_navigation_that_failed_keeps_the_refs_of_the_page_still_showing()
     assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
 }
 
+/// A real trace and profile end, with what Chrome sent, through the reader that loses nothing.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_trace_and_a_profile_come_back_with_their_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = DaemonState::new();
+    let page = "data:text/html,<h1>traced</h1>";
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    for (start, stop, file) in [("trace_start", "trace_stop", "t.json"), ("profiler_start", "profiler_stop", "p.json")] {
+        assert_success(&execute_command(&json!({ "id": "2", "action": start }), &mut state).await);
+        assert_success(&execute_command(&json!({ "id": "3", "action": "navigate", "url": page }), &mut state).await);
+        let path = dir.path().join(file);
+        let stopped = execute_command(&json!({ "id": "4", "action": stop, "path": path.to_str() }), &mut state).await;
+        assert_success(&stopped);
+        assert!(get_data(&stopped)["eventCount"].as_u64().unwrap_or_default() > 0, "{stopped}");
+    }
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_click_stale_ref_falls_back_to_role_name() {
