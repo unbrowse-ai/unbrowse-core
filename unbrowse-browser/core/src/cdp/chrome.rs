@@ -782,6 +782,18 @@ pub fn runtime_dir_for_mode(headless: bool) -> PathBuf {
 const RUNTIME_PID_FILE: &str = "agent-browser-chrome.pid";
 
 fn write_runtime_pid(dir: &Path, pid: u32) {
+    write_chrome_record(dir, &format!("{pid}\n"));
+}
+
+/// Records a browser a daemon launched in a profile, as a launch records one in the runtime dir. The daemon does this,
+/// not the launch: a walk's browser in the same profile is the walk's to end, and with no record it is never reattached.
+/// The mode goes with it because a profile, unlike a runtime dir, holds either.
+pub fn remember_chrome(dir: &Path, pid: u32, headless: bool) {
+    let mode = if headless { "headless" } else { "headed" };
+    write_chrome_record(dir, &format!("{pid}\n{mode}\n"));
+}
+
+fn write_chrome_record(dir: &Path, record: &str) {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -791,7 +803,7 @@ fn write_runtime_pid(dir: &Path, pid: u32) {
     }
     if let Ok(mut file) = options.open(dir.join(RUNTIME_PID_FILE)) {
         use std::io::Write as _;
-        let _ = writeln!(file, "{pid}");
+        let _ = file.write_all(record.as_bytes());
     }
 }
 
@@ -836,9 +848,15 @@ impl BrowserHold {
 pub struct ReattachedChrome {
     pid: u32,
     hold: BrowserHold,
+    /// The mode it was launched in, where that was recorded.
+    headless: Option<bool>,
 }
 
 impl ReattachedChrome {
+    pub fn headless(&self) -> Option<bool> {
+        self.headless
+    }
+
     pub fn others_remain(&mut self) -> bool {
         !self.hold.last_out()
     }
@@ -886,15 +904,26 @@ fn runtime_pid_alive(pid: u32) -> bool {
 /// answering: the recorded Chrome must still be running, and the endpoint
 /// must name that same process as its browser. None: no live Chrome of
 /// ours, so the caller launches fresh.
-pub async fn reattach_runtime_chrome(headless: bool) -> Option<(String, ReattachedChrome)> {
-    let dir = runtime_dir_for_mode(headless);
+pub async fn reattach_chrome(dir: &Path) -> Option<(String, ReattachedChrome)> {
     // The place is taken first, so a daemon closing this Chrome is either waited for or sees this one and leaves it.
     let hold = {
-        let dir = dir.clone();
+        let dir = dir.to_path_buf();
         tokio::task::spawn_blocking(move || BrowserHold::take(&dir)).await.ok()?
     };
-    let (ws_url, pid) = reattach_runtime_dir(&dir, Duration::from_secs(2)).await?;
-    Some((ws_url, ReattachedChrome { pid, hold }))
+    let (ws_url, pid) = reattach_runtime_dir(dir, Duration::from_secs(2)).await?;
+    let record = std::fs::read_to_string(dir.join(RUNTIME_PID_FILE)).unwrap_or_default();
+    let headless = record.lines().nth(1).map(|mode| mode != "headed");
+    Some((ws_url, ReattachedChrome { pid, hold, headless }))
+}
+
+/// Where a Chrome these options would launch keeps the record that finds it again: the runtime dir, or a profile given
+/// by path. A profile given by name runs in a temp copy that goes with its browser, so there is nothing to find.
+pub fn reattachable_dir(options: &LaunchOptions) -> Option<PathBuf> {
+    match options.profile.as_deref() {
+        Some(profile) if is_chrome_profile_name(profile) => None,
+        Some(profile) => Some(PathBuf::from(expand_tilde(profile))),
+        None => Some(runtime_dir_for_mode(options.effectively_headless())),
+    }
 }
 
 async fn reattach_runtime_dir(dir: &Path, timeout: Duration) -> Option<(String, u32)> {
@@ -904,6 +933,8 @@ async fn reattach_runtime_dir(dir: &Path, timeout: Duration) -> Option<(String, 
     let ws_path = lines.next().unwrap_or("").trim();
     let pid: u32 = std::fs::read_to_string(dir.join(RUNTIME_PID_FILE))
         .ok()?
+        .lines()
+        .next()?
         .trim()
         .parse()
         .ok()?;
@@ -1185,7 +1216,8 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     // Shared overall deadline so we don't double-wait (poll + stderr fallback).
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
 
-    let ws_url = match wait_for_devtools(&mut child, &user_data_dir, deadline) {
+    let asked_port = args.iter().rev().find_map(|arg| arg.strip_prefix("--remote-debugging-port=")?.parse().ok());
+    let ws_url = match wait_for_devtools(&mut child, &user_data_dir, asked_port, deadline) {
         Ok(url) => url,
         Err(e) => {
             terminate_launched_chrome(&mut child);
@@ -1233,9 +1265,13 @@ fn debugging_port() -> Result<u16, String> {
 /// socket found is this browser's and not whatever else holds the port.
 /// `DevToolsActivePort` is read too, for a Chrome that writes it, and written
 /// when Chrome does not: a surviving runtime Chrome is found again through it.
+/// The file counts only at the port this browser was given: anywhere else it is
+/// another launch's, and taking it would hand that browser to this launch, which
+/// closes it in the end.
 fn wait_for_devtools(
     child: &mut Child,
     user_data_dir: &Path,
+    asked_port: Option<u16>,
     deadline: std::time::Instant,
 ) -> Result<String, String> {
     let (said, heard) = std::sync::mpsc::channel::<Result<String, String>>();
@@ -1282,7 +1318,9 @@ fn wait_for_devtools(
             Ok(Err(e)) => return Err(e),
             Err(_) => {}
         }
-        if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir) {
+        if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir)
+            .filter(|(port, _)| asked_port.is_none_or(|asked| asked == *port))
+        {
             return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -2235,6 +2273,43 @@ mod reattach_tests {
         assert_eq!(reattach_runtime_dir(runtime_dir(port, Some(gone_pid)).path(), timeout).await, None);
     }
 
+    /// A port file at another port is another launch's: this browser hasn't said where it listens, and may never.
+    #[cfg(unix)]
+    #[test]
+    fn another_launchs_port_file_is_never_taken_for_this_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("DevToolsActivePort"), "4100\n/devtools/browser/other\n").unwrap();
+        let spawn = || {
+            std::process::Command::new("/bin/sleep")
+                .arg("5")
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let soon = || std::time::Instant::now() + Duration::from_millis(300);
+
+        let mut child = spawn();
+        let found = wait_for_devtools(&mut child, dir.path(), Some(4200), soon());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(found, Err("Timeout waiting for Chrome DevTools URL".to_string()));
+
+        let mut child = spawn();
+        let found = wait_for_devtools(&mut child, dir.path(), Some(4100), soon());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(found, Ok("ws://127.0.0.1:4100/devtools/browser/other".to_string()));
+    }
+
+    /// A profile given by name runs in a temp copy that goes with its browser: there is nothing to find again.
+    #[test]
+    fn a_profile_is_found_again_by_path_never_by_name() {
+        let by_path = LaunchOptions { profile: Some("/p/shop.example".into()), ..Default::default() };
+        assert_eq!(reattachable_dir(&by_path), Some(PathBuf::from("/p/shop.example")));
+        let by_name = LaunchOptions { profile: Some("Default".into()), ..Default::default() };
+        assert_eq!(reattachable_dir(&by_name), None, "a named profile runs in a temp copy");
+    }
+
     /// The last process out is the one to close: however they leave, one of them hears it, and a place given up by a
     /// process that died counts for nothing.
     #[test]
@@ -2335,9 +2410,12 @@ mod tests {
             r#"#!/bin/sh
 set -eu
 for arg do
-    case "$arg" in --user-data-dir=*) profile="${arg#*=}" ;; esac
+    case "$arg" in
+        --user-data-dir=*) profile="${arg#*=}" ;;
+        --remote-debugging-port=*) port="${arg#*=}" ;;
+    esac
 done
-printf '9222\n/devtools/browser/stderr-test\n' > "$profile/DevToolsActivePort"
+printf '%s\n/devtools/browser/stderr-test\n' "$port" > "$profile/DevToolsActivePort"
 for round in 1 2; do
     while [ ! -f "$profile/request-$round" ]; do sleep 0.01; done
     printf '\377' >&2
@@ -2360,10 +2438,7 @@ exec sleep 60
         let mut chrome = try_launch_chrome(&executable, &options).unwrap();
         std::env::remove_var("AGENT_BROWSER_RUNTIME_DIR");
         let profile = runtime.path().to_path_buf();
-        assert_eq!(
-            chrome.ws_url,
-            "ws://127.0.0.1:9222/devtools/browser/stderr-test"
-        );
+        assert!(chrome.ws_url.ends_with("/devtools/browser/stderr-test"), "{}", chrome.ws_url);
         for round in 1..=2 {
             std::fs::write(profile.join(format!("request-{round}")), b"").unwrap();
             let drained = profile.join(format!("drained-{round}"));
