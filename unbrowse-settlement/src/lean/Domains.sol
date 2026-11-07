@@ -570,9 +570,15 @@ contract Domains is ReentrancyGuard {
         }
     }
 
-    /// @dev `w`'s bond: the UNB it has staked on routes, all of it its own (R6.24).
-    function _bond(LeanSettlement s, address w) private view returns (uint256 bond) {
-        (bond,,,,) = s.bondOf(w);
+    /// @dev `w`'s own stake still on routes: its bond less what is cooling off them. Stake taken off a route stops counting
+    ///      at once and can never back a `commit`, though it stays in the bond until it has cooled, so this is what a draw
+    ///      checks a pledge against (R4.15 item 2), never the bond: a wallet that took its stake off is not drawn to hold a
+    ///      seat it can't answer from. The draw has no list of the wallet's routes, and walking one for every probe would
+    ///      let a witness price a draw out of its block; stake staked since and not yet checked reads here and is refused
+    ///      at `commit`, the exact test.
+    function _onRoutes(LeanSettlement s, address w) private view returns (uint256) {
+        (uint256 bond,, uint256 cooling,,) = s.bondOf(w);
+        return bond - cooling;
     }
 
     /// @dev Whether `w` hasn't left or been marked by a fraud proof. Stake is only read; witnessing never moves it.
@@ -700,8 +706,8 @@ contract Domains is ReentrancyGuard {
     ///         with a chance in proportion to its pledge then. The point's wallet is drawn if it is still enlisted with
     ///         the pledge it had at the request (one that enlisted again since is passed over, so changing a pledge after
     ///         seeing the seed only takes a wallet out), its pledge reaches the point, none of the stake it enlisted with
-    ///         has lapsed for want of a check (R6.27), it still has that much own stake on routes, it hasn't left or been
-    ///         marked, it holds and has let this contract take its answer deposit, and
+    ///         has lapsed for want of a check (R6.27), it still has that much own stake on routes and not cooling off them
+    ///         (`_onRoutes`), it hasn't left or been marked, it holds and has let this contract take its answer deposit, and
     ///         it is not the requester, the wallet claimed, a live agent key of either that has signed for it
     ///         (`LeanSettlement.linked`), or, for a re-check, one of the first
     ///         witnesses or their requester. Each call makes up to `MAX_PROBES` probes, going on from the last call's;
@@ -731,7 +737,7 @@ contract Domains is ReentrancyGuard {
             if (!W.on || W.changed > asked || at >= pledge || W.until <= epoch()) continue;
             if (_drawn(ws, n, w) || _drawn(first, WITNESSES, w)) continue;
             if (w == r.by || w == r.wallet || w == firstBy || _linked(w, r.by) || _linked(w, r.wallet)) continue;
-            if (!_eligible(w) || _bond(settlement, w) < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
+            if (!_eligible(w) || _onRoutes(settlement, w) < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
             r.pledges[n] = uint128(pledge);
             ws[n++] = w;
         }
