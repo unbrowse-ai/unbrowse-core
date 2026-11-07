@@ -675,16 +675,19 @@ impl SessionSetup {
             && self.init_scripts.is_empty()
     }
 
+    /// Keeps `source` for every target to come. A session that refused it has no identifier to remove it by.
     fn register_init_script(
         &mut self,
         source: String,
         session_id: String,
-        session_identifier: String,
+        session_identifier: Option<String>,
     ) -> String {
         self.next_init_script_handle += 1;
         let identifier = format!("init-script-{}", self.next_init_script_handle);
         let mut session_identifiers = HashMap::new();
-        session_identifiers.insert(session_id, session_identifier);
+        if let Some(session_identifier) = session_identifier {
+            session_identifiers.insert(session_id, session_identifier);
+        }
         self.init_scripts.push(InitScriptSetup {
             identifier: identifier.clone(),
             source,
@@ -855,6 +858,12 @@ pub struct DaemonState {
     /// Session-scoped setup applied to the active page, re-applied to tabs the
     /// daemon creates. See [`SessionSetup`].
     pub session_setup: SessionSetup,
+    /// [`session_setup`](Self::session_setup) as of the last command, for the background task that readies a target
+    /// the moment it attaches, which can't wait for the state lock a long command holds.
+    setup_for_new_targets: Arc<std::sync::Mutex<SessionSetup>>,
+    /// Init scripts that task registered, as (daemon handle, session, the session's identifier), until they are merged
+    /// into `session_setup` so `removeinitscript` reaches those copies too.
+    init_script_copies: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
     /// Init script sources returned by launch mutator plugins for this launch.
     pub plugin_init_scripts: Vec<String>,
     /// Provider cleanup metadata for the active external browser session.
@@ -1107,6 +1116,8 @@ impl DaemonState {
                 .unwrap_or(25_000),
             viewport: None,
             session_setup: SessionSetup::default(),
+            setup_for_new_targets: Arc::new(std::sync::Mutex::new(SessionSetup::default())),
+            init_script_copies: Arc::new(std::sync::Mutex::new(Vec::new())),
             plugin_init_scripts: Vec::new(),
             active_provider_session: None,
             active_provider_connection: false,
@@ -1233,6 +1244,8 @@ impl DaemonState {
         let blocked_documents = self.blocked_documents.clone();
         let proxy_credentials = self.proxy_credentials.clone();
         let capture_session = self.recording_state.capture_session.clone();
+        let setup_for_new_targets = self.setup_for_new_targets.clone();
+        let init_script_copies = self.init_script_copies.clone();
 
         self.fetch_handler_task = Some(tokio::spawn(async move {
             loop {
@@ -1324,6 +1337,12 @@ impl DaemonState {
                         };
 
                         if controls_result.is_ok() {
+                            // This task is what resumes the target, so what must reach its first document goes now.
+                            if target_info.as_ref().is_some_and(target_runs_before_any_command_reaches_it) {
+                                let setup = setup_for_new_targets.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let copies = ready_target_for_its_first_document(&client, &sid, &setup).await;
+                                init_script_copies.lock().unwrap_or_else(|e| e.into_inner()).extend(copies);
+                            }
                             let _ = client
                                 .send_command_no_wait(
                                     "Runtime.runIfWaitingForDebugger",
@@ -1693,36 +1712,9 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
-            // An out-of-process frame is its own document: the init scripts
-            // must play here too, before its first script runs.
-            let init_scripts: Vec<(usize, String)> = self
-                .session_setup
-                .init_scripts
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (i, s.source.clone()))
-                .collect();
-            let setup_result = if let Some(ref mgr) = self.browser {
+            let setup_result: Result<(), String> = if let Some(ref mgr) = self.browser {
                 async {
                     mgr.prepare_domains_pub(iframe_sid).await?;
-                    for (index, source) in &init_scripts {
-                        if let Ok(res) = mgr
-                            .client
-                            .send_command(
-                                "Page.addScriptToEvaluateOnNewDocument",
-                                Some(json!({ "source": source })),
-                                Some(iframe_sid.as_str()),
-                            )
-                            .await
-                        {
-                            let identifier = res
-                                .get("identifier")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            let _ = (index, identifier);
-                        }
-                    }
                     let _ = mgr
                         .client
                         .send_command_no_params("DOM.enable", Some(iframe_sid.as_str()))
@@ -1747,7 +1739,7 @@ impl DaemonState {
                 Ok(())
             };
             if let Err(error) = setup_result {
-                if controls_active {
+                if controls_active && !target_went_away(&error) {
                     return close_after_network_control_failure(self, error).await;
                 }
                 eprintln!(
@@ -1756,6 +1748,9 @@ impl DaemonState {
                 );
             }
         }
+
+        // Pages nobody here opened, which get the session's setup once they are known.
+        let mut found_by_event: Vec<String> = Vec::new();
 
         // Register top-level pages that browser-level auto-attach paused before
         // their first request. Controls must be installed before resuming.
@@ -1768,37 +1763,8 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
-            // Init scripts belong to every browsing context, not just the
-            // page's own: an out-of-process frame (the challenge widgets live
-            // in one) has its own document, and `Page.addScriptToEvaluateOnNew
-            // Document` must reach it before its first script runs.
-            let init_scripts: Vec<(usize, String)> = self
-                .session_setup
-                .init_scripts
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (i, s.source.clone()))
-                .collect();
             let setup_result = if let Some(ref mut mgr) = self.browser {
                 async {
-                    // Init scripts first: `prepare_domains_pub` resumes the
-                    // target, and the first document's script runs from then.
-                    for (index, source) in &init_scripts {
-                        if let Ok(res) = mgr
-                            .client
-                            .send_command(
-                                "Page.addScriptToEvaluateOnNewDocument",
-                                Some(json!({ "source": source })),
-                                Some(page_sid),
-                            )
-                            .await
-                        {
-                            let _ = (
-                                index,
-                                res.get("identifier").and_then(Value::as_str).unwrap_or_default().to_string(),
-                            );
-                        }
-                    }
                     mgr.prepare_domains_pub(page_sid).await?;
                     if controls_active {
                         install_network_controls_for_session(
@@ -1808,24 +1774,6 @@ impl DaemonState {
                             has_proxy_creds,
                         )
                         .await?;
-                    }
-                    for (index, source) in &init_scripts {
-                        if let Ok(res) = mgr
-                            .client
-                            .send_command(
-                                "Page.addScriptToEvaluateOnNewDocument",
-                                Some(json!({ "source": source })),
-                                Some(page_sid),
-                            )
-                            .await
-                        {
-                            let identifier = res
-                                .get("identifier")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            let _ = (index, identifier);
-                        }
                     }
 
                     let mut page_url = target_info.url.clone();
@@ -1870,20 +1818,23 @@ impl DaemonState {
                         mgr.keep_active(before);
                     }
 
-                    mgr.resume_if_waiting_pub(page_sid).await
+                    mgr.resume_if_waiting_pub(page_sid).await?;
+                    Ok::<bool, String>(added)
                 }
                 .await
             } else {
-                Ok(())
+                Ok(false)
             };
-            if let Err(error) = setup_result {
-                if controls_active {
+            match setup_result {
+                Ok(true) if !target_runs_before_any_command_reaches_it(target_info) => found_by_event.push(page_sid.clone()),
+                Ok(_) => {}
+                Err(error) if controls_active && !target_went_away(&error) => {
                     return close_after_network_control_failure(self, error).await;
                 }
-                eprintln!(
+                Err(error) => eprintln!(
                     "Warning: failed to prepare attached page session: {}",
                     error
-                );
+                ),
             }
         }
 
@@ -1897,7 +1848,7 @@ impl DaemonState {
                 .iter()
                 .map(|s| s.source.clone())
                 .collect();
-            let setup_result = if let Some(ref mgr) = self.browser {
+            let setup_result: Result<(), String> = if let Some(ref mgr) = self.browser {
                 async {
                     for source in &init_scripts {
                         let _ = mgr
@@ -1936,7 +1887,7 @@ impl DaemonState {
                 Ok(())
             };
             if let Err(error) = setup_result {
-                if controls_active {
+                if controls_active && !target_went_away(&error) {
                     return close_after_network_control_failure(self, error).await;
                 }
                 eprintln!(
@@ -1948,24 +1899,6 @@ impl DaemonState {
 
         for sid in &drained.attached_other_sessions {
             if let Some(ref mgr) = self.browser {
-                // "other" targets can be documents too (the challenge widgets
-                // hide in one): give them the init scripts before resuming.
-                let init_scripts: Vec<String> = self
-                    .session_setup
-                    .init_scripts
-                    .iter()
-                    .map(|s| s.source.clone())
-                    .collect();
-                for source in &init_scripts {
-                    let _ = mgr
-                        .client
-                        .send_command(
-                            "Page.addScriptToEvaluateOnNewDocument",
-                            Some(json!({ "source": source })),
-                            Some(sid.as_str()),
-                        )
-                        .await;
-                }
                 let _ = mgr.resume_if_waiting_pub(sid).await;
             }
         }
@@ -2043,17 +1976,30 @@ impl DaemonState {
                     if let (true, true, Some(before)) = (added, tabs_by_session, active_before) {
                         mgr.keep_active(before);
                     }
-                    mgr.resume_if_waiting_pub(&attach.session_id).await
+                    mgr.resume_if_waiting_pub(&attach.session_id).await?;
+                    Ok::<Option<String>, String>(added.then_some(attach.session_id))
                 }
                 .await
             } else {
-                Ok(())
+                Ok(None)
             };
+            if let Ok(Some(session)) = &setup_result {
+                if !target_runs_before_any_command_reaches_it(&te.target_info) {
+                    found_by_event.push(session.clone());
+                }
+            }
+            let setup_result = setup_result.map(|_| ());
             if let Err(error) = setup_result {
-                if controls_active {
+                if controls_active && !target_went_away(&error) {
                     return close_after_network_control_failure(self, error).await;
                 }
                 eprintln!("Warning: failed to prepare new page session: {}", error);
+            }
+        }
+
+        for session in &found_by_event {
+            if let Err(error) = apply_session_setup(self, session).await {
+                eprintln!("Warning: failed to give a found page the session's setup: {}", error);
             }
         }
 
@@ -4000,6 +3946,7 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         );
     }
     attach_webmcp_availability(&mut resp, action, state).await;
+    publish_session_setup(state).await;
 
     // Auto-report pending JavaScript dialog so agents know why commands may hang
     if action != "dialog" {
@@ -4712,7 +4659,110 @@ async fn apply_session_setup(state: &mut DaemonState, session_id: &str) -> Resul
         .client
         .clone();
     let setup = state.session_setup.clone();
+    for (handle, identifier) in send_session_setup(&client, session_id, &setup).await? {
+        let tracked = state
+            .session_setup
+            .init_scripts
+            .iter_mut()
+            .find(|script| script.identifier == handle)
+            .ok_or("Init script setup changed while it was being applied")?;
+        tracked.session_identifiers.insert(session_id.to_string(), identifier);
+    }
 
+    // `route` and origin-scoped `--headers` are resolved by the background
+    // fetch handler for any session, but only sessions with Fetch enabled
+    // emit requestPaused. Domain filtering and proxy auth install their own
+    // Fetch.enable; this covers the case where neither is active.
+    let has_routes = !state.routes.read().await.is_empty();
+    let has_origin_headers = !state.origin_headers.read().await.is_empty();
+    if has_routes || has_origin_headers {
+        let patterns = build_fetch_patterns(state).await;
+        let params = build_fetch_enable_params(state, patterns).await;
+        client
+            .send_command("Fetch.enable", Some(params), Some(session_id))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Whether a target starts running on its own, with no command of ours to prepare it first: a page a page opened, and a
+/// document inside one. A worker has no document, and a tab this daemon opened, or a person did, has no opener: the first
+/// waits for [`apply_session_setup`] from the command that made it, and the second has no first load to protect.
+fn target_runs_before_any_command_reaches_it(target: &TargetInfo) -> bool {
+    match target.target_type.as_str() {
+        "iframe" | "other" => true,
+        _ => should_track_target(target) && target.opener_id.as_deref().is_some_and(|opener| !opener.is_empty()),
+    }
+}
+
+/// Whether a CDP failure says the target itself has gone. Pages close at any moment, and one closed between attach and
+/// setup can't have been reached by anything: it is no failure of the controls, and no reason to close a whole browser.
+fn target_went_away(error: &str) -> bool {
+    ["Session with given id not found", "No target with given id", "Target closed", "Not attached to an active page"]
+        .iter()
+        .any(|gone| error.contains(gone))
+}
+
+/// Gives a paused target the session's setup, to be in place for its first document, and answers which init scripts it
+/// took. Setup is per target session and needs the domains on; a target that refuses one still gets the rest.
+async fn ready_target_for_its_first_document(
+    client: &CdpClient,
+    session_id: &str,
+    setup: &SessionSetup,
+) -> Vec<(String, String, String)> {
+    if setup.is_empty() {
+        return Vec::new();
+    }
+    let _ = client.send_command_no_params("Page.enable", Some(session_id)).await;
+    let _ = client.send_command_no_params("Network.enable", Some(session_id)).await;
+    match send_session_setup(client, session_id, setup).await {
+        Ok(scripts) => scripts
+            .into_iter()
+            .map(|(handle, identifier)| (handle, session_id.to_string(), identifier))
+            .collect(),
+        Err(error) => {
+            if !target_went_away(&error) {
+                eprintln!("Warning: failed to give a new target the session's setup: {error}");
+            }
+            Vec::new()
+        }
+    }
+}
+
+/// Keeps what the background task reads in step with the session, after each command. With anything to carry, pages a
+/// page opens have to pause at birth for it, and only browser-level auto-attach does that.
+async fn publish_session_setup(state: &mut DaemonState) {
+    *state.setup_for_new_targets.lock().unwrap_or_else(|e| e.into_inner()) = state.session_setup.clone();
+    merge_init_script_copies(state);
+    if let Some(mgr) = state.browser.as_mut() {
+        mgr.session_user_agent = state.session_setup.user_agent.clone();
+    }
+    if state.session_setup.is_empty() || state.network_auto_attach_installed {
+        return;
+    }
+    let Some(mgr) = state.browser.as_ref().filter(|mgr| !mgr.is_direct_page_connection()) else {
+        return;
+    };
+    state.network_auto_attach_installed = mgr.enable_browser_auto_attach_pub().await.is_ok();
+}
+
+/// Takes in the copies of init scripts the background task made, so each can be removed from where it went.
+fn merge_init_script_copies(state: &mut DaemonState) {
+    let copies = std::mem::take(&mut *state.init_script_copies.lock().unwrap_or_else(|e| e.into_inner()));
+    for (handle, session, identifier) in copies {
+        if let Some(script) = state.session_setup.init_scripts.iter_mut().find(|s| s.identifier == handle) {
+            script.session_identifiers.insert(session, identifier);
+        }
+    }
+}
+
+/// Sends the session's identity and init scripts to one target session, and answers each script's daemon handle with the
+/// identifier that session gave it.
+async fn send_session_setup(
+    client: &CdpClient,
+    session_id: &str,
+    setup: &SessionSetup,
+) -> Result<Vec<(String, String)>, String> {
     if let Some(ref ua) = setup.user_agent {
         let _ = client
             .send_command(
@@ -4777,14 +4827,15 @@ async fn apply_session_setup(state: &mut DaemonState, session_id: &str) -> Resul
     }
 
     if let Some(ref headers) = setup.extra_headers {
-        network::set_extra_headers(&client, session_id, headers).await?;
+        network::set_extra_headers(client, session_id, headers).await?;
     }
 
     if let Some(offline) = setup.offline {
-        network::set_offline(&client, session_id, offline).await?;
+        network::set_offline(client, session_id, offline).await?;
     }
 
-    for (index, script) in setup.init_scripts.iter().enumerate() {
+    let mut registered = Vec::with_capacity(setup.init_scripts.len());
+    for script in &setup.init_scripts {
         let result = client
             .send_command(
                 "Page.addScriptToEvaluateOnNewDocument",
@@ -4796,31 +4847,9 @@ async fn apply_session_setup(state: &mut DaemonState, session_id: &str) -> Resul
             .get("identifier")
             .and_then(Value::as_str)
             .ok_or("Page.addScriptToEvaluateOnNewDocument returned no identifier")?;
-        let tracked = state
-            .session_setup
-            .init_scripts
-            .get_mut(index)
-            .ok_or("Init script setup changed while it was being applied")?;
-        tracked
-            .session_identifiers
-            .insert(session_id.to_string(), identifier.to_string());
+        registered.push((script.identifier.clone(), identifier.to_string()));
     }
-
-    // `route` and origin-scoped `--headers` are resolved by the background
-    // fetch handler for any session, but only sessions with Fetch enabled
-    // emit requestPaused. Domain filtering and proxy auth install their own
-    // Fetch.enable; this covers the case where neither is active.
-    let has_routes = !state.routes.read().await.is_empty();
-    let has_origin_headers = !state.origin_headers.read().await.is_empty();
-    if has_routes || has_origin_headers {
-        let patterns = build_fetch_patterns(state).await;
-        let params = build_fetch_enable_params(state, patterns).await;
-        client
-            .send_command("Fetch.enable", Some(params), Some(session_id))
-            .await?;
-    }
-
-    Ok(())
+    Ok(registered)
 }
 
 async fn auto_launch(
@@ -5201,16 +5230,11 @@ async fn apply_launch_init_scripts(
 
     let mut registered = Vec::with_capacity(sources.len());
     for source in sources {
-        let session_identifier = mgr
-            .add_script_to_evaluate(&source)
-            .await
-            .unwrap_or_default();
+        let session_identifier = mgr.add_script_to_evaluate(&source).await.ok();
         registered.push((source, session_identifier));
     }
     for (source, session_identifier) in registered {
-        state
-            .session_setup
-            .register_init_script(source, session_id.clone(), session_identifier);
+        state.session_setup.register_init_script(source, session_id.clone(), session_identifier);
     }
 }
 
@@ -9872,7 +9896,7 @@ async fn handle_addinitscript(cmd: &Value, state: &mut DaemonState) -> Result<Va
     let identifier = state.session_setup.register_init_script(
         source.to_string(),
         session_id,
-        session_identifier,
+        Some(session_identifier),
     );
     Ok(json!({ "added": true, "identifier": identifier }))
 }
@@ -9882,16 +9906,10 @@ async fn handle_removeinitscript(cmd: &Value, state: &mut DaemonState) -> Result
         .get("identifier")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'identifier' parameter")?;
-    let (client, active_session_id, live_session_ids) = {
+    merge_init_script_copies(state);
+    let (client, active_session_id) = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-        (
-            mgr.client.clone(),
-            mgr.active_session_id()?.to_string(),
-            mgr.pages_list()
-                .into_iter()
-                .map(|page| page.session_id)
-                .collect::<HashSet<_>>(),
-        )
+        (mgr.client.clone(), mgr.active_session_id()?.to_string())
     };
     let tracked_index = state
         .session_setup
@@ -9906,16 +9924,19 @@ async fn handle_removeinitscript(cmd: &Value, state: &mut DaemonState) -> Result
             .session_identifiers
             .clone();
         for (session_id, session_identifier) in session_identifiers {
-            if !live_session_ids.contains(&session_id) {
-                continue;
-            }
-            client
+            // A copy can sit on a popup's or a frame's session, so each is asked; one that has gone took its copy along.
+            let removed = client
                 .send_command(
                     "Page.removeScriptToEvaluateOnNewDocument",
                     Some(json!({ "identifier": session_identifier })),
                     Some(&session_id),
                 )
-                .await?;
+                .await;
+            if let Err(error) = removed.as_ref().map(|_| ()).map_err(String::as_str) {
+                if !target_went_away(error) {
+                    return Err(error.to_string());
+                }
+            }
             state.session_setup.init_scripts[index]
                 .session_identifiers
                 .remove(&session_id);
@@ -12408,6 +12429,7 @@ async fn handle_window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value
         (tab_id, attach.session_id)
     };
 
+    apply_session_setup(state, &session_id).await?;
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
     install_network_controls_or_resume_prepared_session(state, has_proxy_creds, &session_id)
         .await?;
@@ -16322,6 +16344,36 @@ mod tests {
         assert!(login_outcome(true, true).is_err_and(|e| e.contains("one-time code")));
     }
 
+    /// A page that closes between attach and setup is not a failure of the controls: only a target still there can leak.
+    #[test]
+    fn a_target_that_went_away_is_no_failure_of_the_controls() {
+        assert!(target_went_away("CDP error (Fetch.enable): Session with given id not found."));
+        assert!(target_went_away("CDP error (Target.attachToTarget): No target with given id found"));
+        assert!(!target_went_away("CDP error (Fetch.enable): Invalid parameters"));
+        assert!(!target_went_away("Timeout waiting for Fetch.enable"));
+    }
+
+    /// Who has to prepare a target before it runs: nobody will come for a popup or a frame, and the command that opened
+    /// a tab of ours does that itself, so one prepared twice would run every script twice.
+    #[test]
+    fn only_a_target_nothing_else_prepares_is_readied_when_it_attaches() {
+        let target = |kind: &str, opener: Option<&str>| TargetInfo {
+            target_id: "t".to_string(),
+            target_type: kind.to_string(),
+            title: String::new(),
+            url: "https://example.test/".to_string(),
+            attached: None,
+            browser_context_id: None,
+            opener_id: opener.map(str::to_string),
+        };
+        assert!(target_runs_before_any_command_reaches_it(&target("page", Some("opener"))));
+        assert!(target_runs_before_any_command_reaches_it(&target("iframe", None)));
+        assert!(target_runs_before_any_command_reaches_it(&target("other", None)));
+        assert!(!target_runs_before_any_command_reaches_it(&target("page", None)));
+        assert!(!target_runs_before_any_command_reaches_it(&target("page", Some(""))));
+        assert!(!target_runs_before_any_command_reaches_it(&target("service_worker", None)));
+    }
+
     #[test]
     fn test_autosave_due_requires_interval() {
         let state = DaemonState::new();
@@ -18501,12 +18553,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         let first = setup.register_init_script(
             "window.first = true".to_string(),
             "session-a".to_string(),
-            "1".to_string(),
+            Some("1".to_string()),
         );
         let second = setup.register_init_script(
             "window.second = true".to_string(),
             "session-b".to_string(),
-            "1".to_string(),
+            Some("1".to_string()),
         );
 
         assert_eq!(first, "init-script-1");
@@ -18514,6 +18566,15 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert_eq!(setup.init_scripts.len(), 2);
         assert_eq!(setup.init_scripts[0].session_identifiers["session-a"], "1");
         assert_eq!(setup.init_scripts[1].session_identifiers["session-b"], "1");
+    }
+
+    /// A session that refused a script has nothing to remove it by, and the script still goes to every target to come.
+    #[test]
+    fn a_script_a_session_refused_is_kept_with_no_identifier_for_it() {
+        let mut setup = SessionSetup::default();
+        setup.register_init_script("window.first = true".to_string(), "session-a".to_string(), None);
+        assert_eq!(setup.init_scripts.len(), 1);
+        assert!(setup.init_scripts[0].session_identifiers.is_empty());
     }
 
     #[test]
