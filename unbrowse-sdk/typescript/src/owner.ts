@@ -8,11 +8,12 @@ import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultLogin
 
 export type UnbrowseOwnerOptions = {
   /**
-   * The owner's token. The node writes a fresh one to `~/.unbrowse/owner.token` (mode 0600) every start; read it with
-   * `ownerToken()` from `unbrowse/local`. Defaults to `UNBROWSE_OWNER_TOKEN`. Leave it out when a proxy in front
-   * of the node adds it (a page served beside the node: pass `baseUrl: ""`).
+   * The owner's token, or how to read it. The node writes a fresh one to `~/.unbrowse/owner.token` (mode 0600) every
+   * start, so a token held as text is refused from the node's next start: pass `ownerToken` from `unbrowse/local` itself,
+   * not what it answers, and each request reads the file. Defaults to `UNBROWSE_OWNER_TOKEN`. Leave it out when a proxy
+   * in front of the node adds it (a page served beside the node: pass `baseUrl: ""`).
    */
-  token?: string;
+  token?: string | (() => string | undefined);
   /** The node's address. Defaults to `UNBROWSE_NODE`, then http://127.0.0.1:7788. `""` sends to the page's own origin. */
   baseUrl?: string;
   /** Per-request timeout. Defaults to 330 s. */
@@ -36,7 +37,8 @@ type Listener = (payload: any) => void;
 /**
  * The node's live events over `GET /owner/events` (server-sent events), on one connection that comes back by itself
  * when the node restarts. Each (re)connect fires `open`: refetch what you show then, since events sent while the line
- * was down are gone.
+ * was down are gone. The restarted node has a fresh token, so that holds for a client that reads its token, or one
+ * behind a proxy; a stream with a token held as text ends at the refusal, through `onError`, and `closed` says so.
  */
 export class EventStream {
   private listeners = new Map<string, Set<Listener>>();
@@ -45,6 +47,8 @@ export class EventStream {
   constructor(
     private line: Line,
     private onError?: (e: UnbrowseError) => void,
+    /** The token is text, so a refusal is final. A token read each time can change, and a proxy can mend its own. */
+    private fixedToken = false,
   ) {
     void this.loop();
   }
@@ -94,6 +98,14 @@ export class EventStream {
         await this.read(res.body);
       } catch (e) {
         if (this.closed) return;
+        if (this.fixedToken && e instanceof UnbrowseError && e.status === 401) {
+          // No retry can pass: the node holds this token's successor until its next start, which makes another.
+          const told = errorFor(`the node refused this token, and the stream has stopped (${e.message}): the node makes a fresh one every start, so pass \`token: ownerToken\` to read it each time`, e.status, e.code, e.body);
+          if (this.onError) this.onError(told);
+          else console.error(told);
+          this.close();
+          return;
+        }
         this.onError?.(e instanceof UnbrowseError ? e : errorFor(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable"));
       }
       if (this.closed) return;
@@ -159,13 +171,18 @@ export class EventStream {
 export class UnbrowseOwner extends OwnerCommands {
   readonly baseUrl: string;
   private line: Line;
+  private fixedToken: boolean;
 
   constructor(opts: UnbrowseOwnerOptions = {}) {
     super();
     this.baseUrl = trimBase(opts.baseUrl ?? env("UNBROWSE_NODE") ?? DEFAULT_NODE);
+    const given = opts.token ?? env("UNBROWSE_OWNER_TOKEN");
+    this.fixedToken = typeof given === "string" && given !== "";
     this.line = {
       baseUrl: this.baseUrl,
-      token: opts.token ?? env("UNBROWSE_OWNER_TOKEN"),
+      get token() {
+        return typeof given === "function" ? given() : given;
+      },
       timeoutMs: opts.timeoutMs ?? CALL_WAIT_MS,
       fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
     };
@@ -178,7 +195,7 @@ export class UnbrowseOwner extends OwnerCommands {
 
   /** The node's live events. One connection per stream: share it. */
   events(opts: { onError?: (e: UnbrowseError) => void } = {}): EventStream {
-    return new EventStream(this.line, opts.onError);
+    return new EventStream(this.line, opts.onError, this.fixedToken);
   }
 
   /** The latest picture of a walk as a JPEG; the newest walk's when `walk` is left out. */

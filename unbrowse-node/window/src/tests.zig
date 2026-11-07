@@ -25,7 +25,7 @@ test {
 const canned = .{
     .{ .node_info, "{\"name\":\"studio-mac\",\"version\":\"0.1.0\",\"api_port\":7788,\"dev\":true,\"terms_version\":\"2026-11-01\"}" },
     .{ .settings, "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-11-01\"}" },
-    .{ .chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"http://127.0.0.1:8545\",\"deployment\":null}" },
+    .{ .chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"http://127.0.0.1:8545\",\"deployment\":null,\"payments\":\"test\"}" },
     .{ .routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/api/v1/crates?q={q}\",\"root\":\"crates.io\",\"inputs\":[{\"name\":\"q\",\"secret\":false,\"default\":null}],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}," ++
         "{\"id\":\"r2\",\"site\":\"www.npmjs.com\",\"what\":\"search npm packages\",\"method\":\"GET\",\"path\":\"/search?q={q}\",\"root\":\"www.npmjs.com\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":3,\"passed\":1,\"last_ms\":311,\"last_at\":1,\"last_error\":\"the target answered, but not in the recorded shape\"},\"listing\":null}]" },
     .{ .sites, "[{\"host\":\"crates.io\",\"walked\":1},{\"host\":\"unbrowse.ai\",\"walked\":null}]" },
@@ -249,6 +249,49 @@ test "a field follows the node until the owner types in it" {
     try std.testing.expectEqualStrings("0.7", field.text());
 }
 
+test "an expired agent key says so on Money" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.money, "{\"balance\":\"5.00\",\"available_to_spend\":\"5.00\",\"needed_to_start\":\"0.00\",\"payments\":\"test\"}");
+    a.store.put(.agents_list, "[{\"index\":1,\"name\":\"Old key\",\"address\":\"0xa\",\"cap_usdc\":5,\"expires\":1,\"created\":1,\"revoked\":false}]");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2000 });
+    defer t.deinit();
+    a.go(.wallet);
+    a.now = 1000;
+    t.settle(1);
+    try std.testing.expect(t.hasText("Old key"));
+    try std.testing.expect(t.containsText("Expired: this key is refused"));
+}
+
+test "a cash-out with nothing vested doesn't read as sent" {
+    const cashedOut = @import("app.zig").cashedOut;
+    try std.testing.expectEqualStrings("Nothing was ready to cash out yet.", cashedOut("\"\""));
+    try std.testing.expectEqualStrings("Sent.", cashedOut("\"0xabc\""));
+}
+
+test "a grant running out is said on Money without opening Advanced" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.link_status, "{\"owner\":\"0xabcdef0123456789abcdef0123456789abcdef01\"}");
+    a.store.put(.owner_nodes, "{\"wallet\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"deposit_usdc\":5,\"keys\":[],\"renew_by\":2000000000}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2000 });
+    defer t.deinit();
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(!a.money_advanced);
+    try std.testing.expect(t.containsText("After that they pay from this node's own balance."));
+    try t.clickText("Renew");
+    try std.testing.expectEqualStrings("wallet_renew {}", a.store.lastLog());
+}
+
 test "a walk under way when the line drops stops saying Walking, until it is heard from again" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
@@ -374,31 +417,6 @@ test "pressing Rotate twice before the node answers moves the password once" {
     try std.testing.expectEqual(@as(usize, 1), a.store.log.items.len);
 }
 
-test "a grant running out is said on Money without opening Advanced" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
-    a.store.put(.link_status, "{\"owner\":\"0xabcdef0123456789abcdef0123456789abcdef01\"}");
-    a.store.put(.owner_nodes, "{\"wallet\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"deposit_usdc\":5,\"keys\":[],\"renew_by\":2000000000}");
-    var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2000 });
-    defer t.deinit();
-    a.go(.wallet);
-    t.settle(1);
-    try std.testing.expect(!a.money_advanced);
-    try std.testing.expect(t.containsText("After that they pay from this node's own balance."));
-    try t.clickText("Renew");
-    try std.testing.expectEqualStrings("wallet_renew {}", a.store.lastLog());
-}
-
-test "a cash-out with nothing vested doesn't read as sent" {
-    const cashedOut = @import("app.zig").cashedOut;
-    try std.testing.expectEqualStrings("Nothing was ready to cash out yet.", cashedOut("\"\""));
-    try std.testing.expectEqualStrings("Sent.", cashedOut("\"0xabc\""));
-}
-
 test "a route that may be listed can't be deleted on a stale or missing copy of the chain" {
     const mayDelete = @import("screens/routes.zig").mayDelete;
     const Listing = @import("types.zig").Listing;
@@ -412,24 +430,6 @@ test "a route that may be listed can't be deleted on a stale or missing copy of 
     try std.testing.expect(!mayDelete(Listing{ .live = false }, false, false));
     // Delisted, and the chain read to say so.
     try std.testing.expect(mayDelete(Listing{ .live = false }, false, true));
-}
-
-test "an expired agent key says so on Money" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
-    a.store.put(.money, "{\"balance\":\"5.00\",\"available_to_spend\":\"5.00\",\"needed_to_start\":\"0.00\",\"payments\":\"test\"}");
-    a.store.put(.agents_list, "[{\"index\":1,\"name\":\"Old key\",\"address\":\"0xa\",\"cap_usdc\":5,\"expires\":1,\"created\":1,\"revoked\":false}]");
-    var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2000 });
-    defer t.deinit();
-    a.go(.wallet);
-    a.now = 1000;
-    t.settle(1);
-    try std.testing.expect(t.hasText("Old key"));
-    try std.testing.expect(t.containsText("Expired: this key is refused"));
 }
 
 test "the agent's eye follows a walk and the calls" {
@@ -1091,7 +1091,7 @@ test "the node's address shows and copies with no Settlement deployed, from Mone
     a.store.put(.identity, "{\"address\":\"" ++ me ++ "\",\"created\":false}");
     // A live network with no Settlement: the chain's wallet reply has nothing, and the funding step asks for gas.
     a.store.put(.wallet, "{}");
-    a.store.put(.chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"https://rpc.testnet.arc.io\",\"network\":\"arc-testnet\",\"deployment\":null}");
+    a.store.put(.chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"https://rpc.testnet.arc.io\",\"network\":\"arc-testnet\",\"deployment\":null,\"payments\":\"open\"}");
     a.store.put(.money, money_empty);
     a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null,\"funds\":null}");
     var t: ui.Tester = undefined;
@@ -1114,7 +1114,7 @@ test "the node's address shows and copies with no Settlement deployed, from Mone
     try std.testing.expect(t.hasText(me));
     try std.testing.expect(t.hasText("0xfeedfacefeedfacefeedfacefeedfacefeedface"));
     // With the chain down the identity still shows.
-    a.store.put(.chain_status, "{\"up\":false,\"error\":\"no answer\",\"rpc\":\"https://rpc.testnet.arc.io\",\"deployment\":null}");
+    a.store.put(.chain_status, "{\"up\":false,\"error\":\"no answer\",\"rpc\":\"https://rpc.testnet.arc.io\",\"deployment\":null,\"payments\":\"offline\"}");
     t.settle(1);
     try std.testing.expect(t.hasText(me));
     try std.testing.expect(t.hasText("This node's wallet"));

@@ -26,8 +26,15 @@ pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
             return Ok(None);
         }
     }
-    // A gas estimate runs at a base fee of zero, where the batch repays nothing and skips the repayment's transfer, so
-    // it comes in short of what the batch takes once mined. The limit is set instead: what isn't used isn't paid.
+    // A dry run sees a base fee of zero, where the batch repays nothing, so it passes on a buffer the repayment would
+    // swallow and the batch would revert once mined, at the node's cost, on every pass of a quiet network.
+    let block = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?;
+    let base_fee = block.and_then(|b| b.header.base_fee_per_gas).unwrap_or(0);
+    if !batch_pays(s.burnBuffer().call().await.map_err(|e| e.to_string())?, base_fee, d.usdc_decimals) {
+        return Ok(None);
+    }
+    // A gas estimate runs at a base fee of zero too, skips the repayment's transfer, and comes in short of what the batch
+    // takes once mined. The limit is set instead: what isn't used isn't paid.
     let call = s.burnBatch().gas(BURN_BATCH_GAS);
     if call.call().await.is_err() || short_of(&call, me).await?.is_some() {
         return Ok(None);
@@ -36,6 +43,20 @@ pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
     log("Ran the burn batch", "claim", None, &tx, Some("repaid its gas from the burn buffer".into()));
     Ok(Some(tx))
 }
+
+/// Whether a burn batch sent at a block of base fee `base_fee` leaves anything of `buffer` to swap once it has repaid its
+/// caller. The contract refuses a buffer no bigger than the repayment (`ZeroAmount`). The base fee can rise by an eighth
+/// from one block to the next, so the batch is judged at that, not at the block just read.
+pub fn batch_pays(buffer: U256, base_fee: u64, usdc_decimals: u8) -> bool {
+    let next = U256::from(base_fee) + U256::from(base_fee) / U256::from(8u8);
+    let gas = U256::from(BATCH_GAS * (10_000 + BATCH_MARGIN_BPS) / 10_000);
+    let per_unit = U256::from(10u8).pow(U256::from(18u8.saturating_sub(usdc_decimals)));
+    next * gas / per_unit < buffer
+}
+
+/// The gas a `burnBatch` is repaid for and the margin over it (`BATCH_GAS`, `BATCH_MARGIN_BPS` in `LeanSettlement.sol`).
+const BATCH_GAS: u64 = 250_000;
+const BATCH_MARGIN_BPS: u64 = 1_000;
 
 /// The gas limit the node sends `burnBatch` with: well over the about 182,000 it takes through the stand-in pool, and
 /// the 250,000 the contract repays (`BATCH_GAS` in `LeanSettlement.sol`).

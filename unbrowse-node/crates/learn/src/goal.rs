@@ -166,14 +166,16 @@ pub fn holding(answer: &Value, fields: &[Field], asked: &[String]) -> Holding {
 pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding {
     let from_state = page.get("state").filter(|s| !s.is_null()).map(|s| holding(s, fields, asked));
     let text = page.get("text").and_then(|t| t.as_str()).unwrap_or_default();
-    let lines: Vec<String> = text.lines().map(str::to_lowercase).collect();
+    // Read for a look as written: a price's currency code is in capitals (`SGD 331`), and lowered it is a word.
+    let written: Vec<&str> = text.lines().collect();
+    let lines: Vec<String> = written.iter().map(|l| l.to_lowercase()).collect();
     let links = page.get("links").and_then(|l| l.as_array()).map(|l| l.len()).unwrap_or(0);
     let words = asked_words(asked);
     let mut rendered = empty(fields);
     for f in fields {
         let shown = match f.shape {
-            Shape::Money => lines.iter().filter(|l| money(l)).count(),
-            Shape::Date => lines.iter().filter(|l| date(l)).count(),
+            Shape::Money => written.iter().filter(|l| money(l)).count(),
+            Shape::Date => written.iter().filter(|l| date(l)).count(),
             Shape::Link => links,
             Shape::Plain => 0,
         };
@@ -601,6 +603,16 @@ mod tests {
         for no in ["12 items", "Mark 2", "mayonnaise 12"] {
             assert!(!date(no), "{no}");
         }
+    }
+
+    /// A page's text that writes its prices with a currency code (`SGD 331`) holds prices: the code is read in the
+    /// capitals it is written in.
+    #[test]
+    fn a_page_priced_by_currency_code_holds_prices() {
+        let text = (0..6).map(|i| format!("SIN to BKK nonstop\nSGD {}", 300 + i)).collect::<Vec<_>>().join("\n");
+        let page = serde_json::json!({"title": "Flights", "text": text, "links": []});
+        let h = page_holding(&page, &fields("find flights and fares from the search"), &[]);
+        assert!(h.has_shapes(), "{h:?}");
     }
 
     /// A shop's search answer and the widget beside it both list priced things; only the search's records say back

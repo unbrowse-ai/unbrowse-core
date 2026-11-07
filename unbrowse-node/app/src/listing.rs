@@ -484,6 +484,18 @@ fn book_path(d: &chain::Deployment) -> std::path::PathBuf {
 /// Held while the book is read and written back.
 static BOOK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The bodies this node lists under any deployment it keeps a book for. Bodies live in one store per home whatever the
+/// chain, so a node moved to another network still serves, and still pins, what it lists on the one it left.
+pub fn listed_bodies() -> std::collections::HashSet<String> {
+    let Ok(files) = std::fs::read_dir(store::home()) else { return Default::default() };
+    files
+        .flatten()
+        .filter(|f| f.file_name().to_string_lossy().starts_with("listings-"))
+        .flat_map(|f| store::read_json::<Book>(&f.path(), &unbrowse_files::LISTINGS).listings)
+        .map(|k| k.listing.content_id)
+        .collect()
+}
+
 pub fn load_book(chain: &chain::Chain) -> Book {
     chain.deployed().map(|d| store::read_json(&book_path(&d), &unbrowse_files::LISTINGS)).unwrap_or_default()
 }
@@ -597,6 +609,18 @@ pub fn known_entry_on(d: &chain::Deployment, key: FixedBytes<32>) -> Option<Fixe
 /// The signed listing this node holds for `entry`: its own newest listing of the body, else one it read and kept.
 pub fn held_listing(chain: &chain::Chain, entry: FixedBytes<32>) -> Option<Proven> {
     held_listing_at(&chain.deployed().ok()?, entry)
+}
+
+/// The site and words of every entry this node holds a listing of, read as `held_listing_at` reads one entry: its own
+/// newest listing of the body, else the newest it read and kept.
+pub fn held_names(d: &chain::Deployment) -> std::collections::HashMap<FixedBytes<32>, (String, String)> {
+    let known: std::collections::BTreeMap<String, Proven> = store::read_json(&known_path(d), &unbrowse_files::KNOWN_LISTINGS);
+    let book: Book = store::read_json(&book_path(d), &unbrowse_files::LISTINGS);
+    let mut read: Vec<SignedListing> = known.into_values().map(|p| p.listing).collect();
+    read.sort_by_key(|l| l.version);
+    let mut own: Vec<SignedListing> = book.listings.into_iter().map(|k| k.listing).collect();
+    own.sort_by_key(|l| l.version);
+    read.into_iter().chain(own).map(|l| (l.entry(), (l.site, l.terms.description))).collect()
 }
 
 /// `held_listing`, for the deployment `d`.

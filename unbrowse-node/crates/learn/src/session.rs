@@ -169,6 +169,19 @@ impl Session {
         self.times.get(i).copied().unwrap_or(0.0)
     }
 
+    /// This session with only what happened at the times `keep` says: one browser serves several browsing sessions of a
+    /// site and keeps one log, so what each did can only be told apart by when.
+    pub fn only(&self, keep: impl Fn(f64) -> bool) -> Session {
+        let kept: Vec<usize> = (0..self.trace.exchanges.len()).filter(|&i| keep(self.time_of(i))).collect();
+        Session {
+            actions: self.actions.iter().filter(|a| keep(a.t)).cloned().collect(),
+            sockets: self.sockets.iter().filter(|e| keep(e.t)).cloned().collect(),
+            trace: Trace { exchanges: kept.iter().map(|&i| self.trace.exchanges[i].clone()).collect(), inputs: self.trace.inputs.clone() },
+            times: kept.iter().map(|&i| self.times[i]).collect(),
+            resource_types: kept.iter().map(|&i| self.resource_types[i].clone()).collect(),
+        }
+    }
+
     /// Each action with the requests that started after it and before the next action.
     pub fn segments(&self) -> Vec<Segment> {
         let mut segments: Vec<Segment> =

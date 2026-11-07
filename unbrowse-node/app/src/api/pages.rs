@@ -217,8 +217,29 @@ impl Walks {
 
 pub(super) static PAGES: std::sync::LazyLock<std::sync::Mutex<Walks>> = std::sync::LazyLock::new(Default::default);
 
+/// What makes two asks one page's walk: the same goal on the same page, with the same values, for the same session and
+/// the same fields. A late answer goes to the next ask of this key, so an ask with other inputs is another page's.
 pub(super) fn in_flight(page: &DoBody) -> String {
-    format!("{}\n{}", page.goal.trim().to_lowercase(), page.url.trim())
+    let inputs: std::collections::BTreeMap<&String, &String> = page.inputs.iter().collect();
+    format!("{}\n{}\n{inputs:?}\n{}\n{:?}", page.goal.trim().to_lowercase(), page.url.trim(), page.session, page.fields)
+}
+
+/// The pages of one site's task. A panic in one ends the task with the rest not run: left marked as walking, each would
+/// answer "pending" for as long as the node runs, with nothing walking it.
+struct Unfinished {
+    keys: Vec<String>,
+    walks: &'static std::sync::Mutex<Walks>,
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut w = self.walks.locked();
+            for key in &self.keys {
+                w.walking.remove(key);
+            }
+        }
+    }
 }
 
 /// The pages of several sites, each site's in a task of its own that outlives this call: a reply comes within
@@ -248,7 +269,9 @@ where
         }
         running += mine.len();
         let (tx, run) = (tx.clone(), run.clone());
+        let unfinished = Unfinished { keys: mine.iter().map(|(_, p)| in_flight(p)).collect(), walks };
         tokio::spawn(async move {
+            let _unfinished = unfinished;
             // Pages go on being walked after the call that asked has answered: a restart waits for them all the same.
             let _busy = crate::update::Busy::enter();
             let rest = mine.split_off(1);

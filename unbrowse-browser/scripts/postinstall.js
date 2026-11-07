@@ -9,12 +9,13 @@
  * - Mac/Linux: Replaces symlink to point to native binary
  */
 
-import { existsSync, mkdirSync, chmodSync, createWriteStream, unlinkSync, writeFileSync, symlinkSync, lstatSync } from 'fs';
+import { existsSync, mkdirSync, chmodSync, createWriteStream, unlinkSync, writeFileSync, symlinkSync, lstatSync, realpathSync, renameSync, rmSync, statSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { platform, arch } from 'os';
 import { get } from 'https';
-import { execSync } from 'child_process';
+import { execSync, spawnSync } from 'child_process';
+import { pipeline } from 'stream/promises';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const projectRoot = join(__dirname, '..');
@@ -51,36 +52,68 @@ const version = packageJson.version;
 const GITHUB_REPO = 'vercel-labs/agent-browser';
 const DOWNLOAD_URL = `https://github.com/${GITHUB_REPO}/releases/download/v${version}/${binaryName}`;
 
+/**
+ * Unbrowse fork: whether the binary at `path` runs. A file being there says only
+ * that something wrote it: a refused or cut download leaves one too.
+ */
+function runs(path) {
+  try {
+    // npm doesn't preserve the execute bit
+    if (platform() !== 'win32') {
+      chmodSync(path, 0o755);
+    }
+    return spawnSync(path, ['--version'], { stdio: 'ignore', timeout: 30_000 }).status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Unbrowse fork: writes beside `dest` and moves the file there only once all of
+ * it arrived and it runs, so a failure at any point leaves nothing a later
+ * install reads as done, and a working binary is never replaced by a broken one.
+ */
 async function downloadFile(url, dest) {
-  return new Promise((resolve, reject) => {
-    const file = createWriteStream(dest);
-    
+  const part = `${dest}.download${ext}`;
+  const response = await new Promise((resolve, reject) => {
     const request = (url) => {
       get(url, (response) => {
         // Handle redirects
         if (response.statusCode === 301 || response.statusCode === 302) {
+          response.resume();
           request(response.headers.location);
           return;
         }
-        
+
         if (response.statusCode !== 200) {
+          response.resume();
           reject(new Error(`Failed to download: HTTP ${response.statusCode}`));
           return;
         }
-        
-        response.pipe(file);
-        file.on('finish', () => {
-          file.close();
-          resolve();
-        });
-      }).on('error', (err) => {
-        unlinkSync(dest);
-        reject(err);
-      });
+
+        resolve(response);
+      }).on('error', reject);
     };
-    
+
     request(url);
   });
+
+  try {
+    await pipeline(response, createWriteStream(part));
+
+    const said = Number(response.headers['content-length']);
+    const got = statSync(part).size;
+    if (said && got !== said) {
+      throw new Error(`Download cut short: got ${got} of ${said} bytes`);
+    }
+    if (!runs(part)) {
+      throw new Error('The downloaded file does not run');
+    }
+    renameSync(part, dest);
+  } catch (err) {
+    rmSync(part, { force: true });
+    throw err;
+  }
 }
 
 /**
@@ -109,12 +142,8 @@ function writeInstallMethod() {
 }
 
 async function main() {
-  // Check if binary already exists
-  if (existsSync(binaryPath)) {
-    // Ensure binary is executable (npm doesn't preserve execute bit)
-    if (platform() !== 'win32') {
-      chmodSync(binaryPath, 0o755);
-    }
+  // Check if a working binary is already here
+  if (existsSync(binaryPath) && runs(binaryPath)) {
     console.log(`✓ Native binary ready: ${binaryName}`);
 
     writeInstallMethod();
@@ -140,11 +169,6 @@ async function main() {
   try {
     await downloadFile(DOWNLOAD_URL, binaryPath);
 
-    // Make executable on Unix
-    if (platform() !== 'win32') {
-      chmodSync(binaryPath, 0o755);
-    }
-
     console.log(`✓ Downloaded native binary: ${binaryName}`);
   } catch (err) {
     console.log(`Could not download native binary: ${err.message}`);
@@ -152,6 +176,11 @@ async function main() {
     console.log('To build the native binary locally:');
     console.log('  1. Install Rust: https://rustup.rs');
     console.log('  2. Run: npm run build:native');
+
+    // The global command stays on the JS wrapper, which says what is missing
+    writeInstallMethod();
+    showInstallReminder();
+    return;
   }
 
   writeInstallMethod();
@@ -221,10 +250,28 @@ function showInstallReminder() {
 }
 
 /**
+ * Unbrowse fork: whether this package is the global one. A project's install
+ * runs this script too, and the global command must not move into that
+ * project's node_modules, where it breaks when the project goes.
+ */
+function isGlobalInstall() {
+  try {
+    const prefix = execSync('npm prefix -g', { encoding: 'utf8' }).trim();
+    const modules = platform() === 'win32' ? join(prefix, 'node_modules') : join(prefix, 'lib', 'node_modules');
+    return realpathSync(join(modules, 'agent-browser')) === realpathSync(projectRoot);
+  } catch {
+    return false; // npm not available, or no global package
+  }
+}
+
+/**
  * Fix npm's bin entry on global installs to use the native binary directly.
  * This provides zero-overhead CLI execution for global installs.
  */
 async function fixGlobalInstallBin() {
+  if (!isGlobalInstall()) {
+    return;
+  }
   if (platform() === 'win32') {
     await fixWindowsShims();
   } else {

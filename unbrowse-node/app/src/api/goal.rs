@@ -2,6 +2,7 @@
 //! inputs the page's address gives it.
 
 use super::*;
+use crate::learn::Unlearned;
 
 /// What an agent wants, done the fastest way there is: the route that does it, called; else the call the page makes
 /// for it, learned from one walk of the page and called; else the page itself, open in the node's browser for the
@@ -80,40 +81,21 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             failed = failed.or(fail(json!(format!("its answer takes nothing from {}, so the page is learned", deaf.join(", ")))));
             continue;
         }
+        let asked = inputs.clone();
         let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
-        // A page's own state sometimes ships without its data (a cache that is filling): one more call before the
-        // page is walked again.
-        // Not for a route whose fields an agent chose: an answer without them is the agent's to judge (a search
-        // with no results), never a reason to learn the page again.
-        if matches!(&called, Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !route.judged.fields && !url.is_empty() && !has_value(&r["data"])) {
+        if came_back_empty(&called, &route, &url) {
             called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
         }
         let this = match called {
-            // A route found by its page, not its words, answers only when its answer holds what this goal asks for.
-            Ok(r) if r["ok"].as_bool() == Some(true) && !url.is_empty() && not_this_page(&r["data"], &subject) => {
-                fail(json!("it answered with another page, so this page is learned"))
-            }
-            Ok(r) if reworded && r["ok"].as_bool() == Some(true) && (!holds_goal(&r["data"], &goal) || (sibling && !learn::data_names(&r["data"], &subject))) => {
-                fail(json!("its answer doesn't hold what this goal asks for, so the page is learned for it"))
-            }
-            // A page for one thing answered with a list of others (a ranking that holds this coin on one page and not on
-            // the next) is not this page's answer.
-            Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !subject.is_empty() && records(&r["data"]) && !learn::data_names(&r["data"], &subject) => {
-                fail(json!("its answer lists other things, never this page's, so the page is learned"))
-            }
-            // A read whose answer has no value at all (every field it hands back missing on this page) didn't answer it.
-            Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !route.judged.fields && !url.is_empty() && !has_value(&r["data"]) => {
-                fail(json!("it answered with no values for this page, so the page is learned"))
-            }
-            Ok(r) if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() => {
-                return Ok(json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) }));
-            }
-            Ok(r) => fail(r["error"].clone()),
+            Ok(r) => match unanswered(&r, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &asked }) {
+                None => return Ok(json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })),
+                Some(why) => fail(why),
+            },
             // A kept copy of a route its contributor delisted ran nothing and is gone: the goal goes on without it.
             Err((StatusCode::GONE, e)) if route.fetched.is_some() => fail(json!(e)),
             // So does a kept copy whose call its rule refused: it was set aside, and nothing was sent.
             Err((StatusCode::FORBIDDEN, e)) if route.fetched.is_some() => fail(json!(e)),
-            Err(e) if n == 0 => return Err(e),
+            Err(e) if ends_the_goal(&route, &url) => return Err(e),
             Err((_, e)) => fail(json!(e)),
         };
         failed = failed.or(this);
@@ -165,46 +147,116 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
     };
     // A walk that failed says what the site said to a plain request for the page, when it refused it.
-    let learned = learned.map_err(|why| match &refusal {
-        Some(said) => format!("{why}; {said}"),
-        None => why,
+    let learned = learned.map_err(|why| match (&why, &refusal) {
+        (Unlearned::Hands(_) | Unlearned::Loading, Some(said)) => Unlearned::Hands(format!("{why}; {said}")),
+        _ => why,
     });
     // A read-only goal that could only learn a write (e.g. a background admin POST) is not answered by it: the write
     // is dropped and the page handed to the browser, not reported as a route (#25).
     let learned = match learned {
         Ok((route, _)) if route.write && unbrowse_learn::goal::only_reads(&goal) => {
             let _ = store::drop_learned(&route.id);
-            Err("the page's read goal only matched a write call, which a read is never answered by".to_string())
+            Err("the page's read goal only matched a write call, which a read is never answered by".into())
         }
         // Loading the page found the very call an agent judged wrong for it: what the agent wants takes clicks or
         // typing (another tab, a filter), so the page is handed over rather than answered with that call again.
         Ok((route, _)) if route.wrong_for(&url).is_some() => {
             let why = route.wrong_for(&url).map(|w| w.why.clone()).unwrap_or_default();
-            Err(format!("loading the page only finds the call an agent judged wrong for it ({why}): drive the page to what you want, and the call your steps send becomes the route"))
+            Err(format!("loading the page only finds the call an agent judged wrong for it ({why}): drive the page to what you want, and the call your steps send becomes the route").into())
         }
         // Or a call an agent renamed to say it does something else: it isn't this goal's answer on any page.
         Ok((route, _)) if route.judged.named && unbrowse_learn::goal::words(&route.what) != unbrowse_learn::goal::words(&goal) => {
-            Err(format!("loading the page only finds a call an agent said does something else (\"{}\"): drive the page to what you want, and the call your steps send becomes the route", route.what))
+            Err(format!("loading the page only finds a call an agent said does something else (\"{}\"): drive the page to what you want, and the call your steps send becomes the route", route.what).into())
         }
         other => other,
     };
+    // A route is kept for what it does with a value it wasn't learned on: one that answers a second value as it answered
+    // the first takes nothing from it, and would answer every later ask with the walk's. The page is handed over.
+    // A route just learned answers as a stored one does: the walk saw the call answer once, on the walk's terms, and
+    // its answer to this ask is read the same way before anyone is told it worked. One whose answer isn't this page's
+    // (a strip of featured cards beside the results) is judged wrong for the page, as an agent would, and the page is
+    // walked once more: the learner passes that call over and keeps its next pick.
+    let mut learned = learned;
+    let mut again = true;
+    let learned = loop {
+        let deafened = match learned {
+            Ok((route, by)) if unbrowse_learn::goal::only_reads(&goal) && !route.write => match deaf_to(node, a, &route, &inputs_for(&route, &url, body.inputs.clone()), &url).await {
+                Some(name) => {
+                    let _ = store::drop_learned(&route.id);
+                    Err(format!("the call the page makes answers the same whatever {name} is, so it can't do another value: drive the page").into())
+                }
+                None => Ok((route, by)),
+            },
+            other => other,
+        };
+        let mut not_this_page = None;
+        let answered = match deafened {
+            Ok((route, by)) => {
+                let inputs = inputs_for(&route, &url, body.inputs.clone());
+                let given = inputs.clone();
+                let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false, given: &given };
+                let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
+                if came_back_empty(&called, &route, &url) {
+                    called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
+                }
+                match called {
+                    Ok(r) => match unanswered(&r, &route, &ask) {
+                        None => Ok((route, by, r)),
+                        Some(why) => {
+                            let said = why.as_str().unwrap_or("its call failed").to_string();
+                            if r["ok"].as_bool() == Some(true) {
+                                not_this_page = Some((route.id.clone(), said.clone()));
+                            }
+                            failed = failed.or(Some(json!({ "route_id": route.id, "error": why })));
+                            Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {said}")))
+                        }
+                    },
+                    Err(e) if ends_the_goal(&route, &url) => return Err(e),
+                    Err((_, e)) => {
+                        failed = failed.or(Some(json!({ "route_id": route.id, "error": e })));
+                        Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {e}")))
+                    }
+                }
+            }
+            Err(why) => Err(why),
+        };
+        let (Some((id, said)), true, Some(page)) = (not_this_page, again, store::page_key(&url)) else { break answered };
+        again = false;
+        let judged = store::update_route(&id, |r| {
+            let kept: Vec<store::WrongPage> = r.judged.wrong.iter().filter(|w| !r.same_page(&w.page, &page)).cloned().collect();
+            r.judged.wrong = kept;
+            r.judged.wrong.push(store::WrongPage { page: page.clone(), why: said.clone(), by: "the node".into(), at: store::now() });
+        });
+        if !matches!(judged, Ok(Some(_))) {
+            break answered;
+        }
+        learned = match learn_page(node, &a.name, &url, &goal).await {
+            // The walk found the same call again: nothing else on the page answers it.
+            Ok((route, _)) if route.wrong_for(&url).is_some() => break answered,
+            other => other,
+        };
+    };
     let mut reply = match learned {
-        Ok((route, by)) => {
+        Ok((route, by, r)) => {
             // A route that does the goal for the pages older ones were learned on too takes their place.
             for old in superseded(&routes, &goal, &url, &route) {
                 let _ = store::retire_route(&old.id);
             }
-            let inputs = inputs_for(&route, &url, body.inputs);
-            let r = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await?;
             json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })
         }
+        // Nothing done on the page changes these: the agent hears why, as for a plain request refused above.
+        Err(Unlearned::Unwalkable(why)) => return Err((StatusCode::BAD_REQUEST, why)),
+        Err(Unlearned::Gone(why)) => return Err((StatusCode::BAD_GATEWAY, why)),
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing. The agent drives it from
         // here, in the node's browser, and every step it takes is learned from.
-        Err(why) if body.many => json!({ "how": "browse", "why": why,
+        Err(why) if body.many => json!({ "how": "browse", "why": why.to_string(),
             "next": "This page needs clicks or typing: ask unbrowse_do for it alone, with its url, and it opens in the node's browser." }),
         Err(why) => {
+            let why = why.to_string();
+            // A browser that can't open the page either says so beside why it was opened, which is the part that helps.
+            let said = |(status, e): Fail| (status, format!("{why}; and the page couldn't be opened: {e}"));
             ready(node, crate::browsers::Need::Hands, browser).await?;
-            let opened = do_browse(node, a, vec!["open".into(), url.clone()], String::new(), goal.clone(), &body.session).await?;
+            let opened = do_browse(node, a, vec!["open".into(), url.clone()], String::new(), goal.clone(), &body.session).await.map_err(said)?;
             let site = opened["site"].as_str().unwrap_or_default().to_string();
             let page = do_browse(node, a, vec!["snapshot".into(), "-i".into()], site.clone(), String::new(), &body.session).await?;
             json!({ "how": "browse", "site": site, "page": page["output"], "why": why,
@@ -224,6 +276,75 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         reply["payment_refused"] = u;
     }
     Ok(reply)
+}
+
+/// What one ask of the ladder is: what a route's answer is read against.
+pub(super) struct Asked<'a> {
+    pub(super) url: &'a str,
+    pub(super) goal: &'a str,
+    /// What the page is about (`learn::subject_of`).
+    pub(super) subject: &'a [String],
+    /// The route was found by its page, not its words.
+    pub(super) reworded: bool,
+    /// The route was found on another page of the same collection.
+    pub(super) sibling: bool,
+    /// The inputs the call was given.
+    pub(super) given: &'a HashMap<String, String>,
+}
+
+/// Whether a read is worth one more call before anything else is tried: a page's own state sometimes ships without its
+/// data (a cache that is filling). Not for a route whose fields an agent chose: an answer without them is the agent's
+/// to judge (a search with no results), never a reason to learn the page again.
+fn came_back_empty(called: &Result<Value, Fail>, route: &store::Route, url: &str) -> bool {
+    matches!(called, Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !route.judged.fields && !url.is_empty() && !has_value(&r["data"]))
+}
+
+/// Why a route's result doesn't answer `ask`, or None when it does and the goal ends with it. A write's answer stands
+/// however it went: it may have landed. With no page to go on to, so does any answer.
+pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option<Value> {
+    if route.write {
+        return None;
+    }
+    let ok = r["ok"].as_bool() == Some(true);
+    let (data, page) = (&r["data"], !ask.url.is_empty());
+    if ok && page && not_this_page(data, ask.subject) {
+        return Some(json!("it answered with another page"));
+    }
+    // A route found by its page, not its words, answers only when its answer holds what this goal asks for.
+    if ok && ask.reworded && (!holds_goal(data, ask.goal) || (ask.sibling && !learn::data_names(data, ask.subject))) {
+        return Some(json!("its answer doesn't hold what this goal asks for"));
+    }
+    // A page for one thing answered with a list of others (a ranking that holds this coin on one page and not on the
+    // next) is not this page's answer.
+    if ok && !ask.subject.is_empty() && records(data) && !learn::data_names(data, ask.subject) {
+        return Some(json!("its answer lists other things, never this page's"));
+    }
+    // An answer that says what the walk was asked and nothing of what this call asked answers the walk, whatever the
+    // site's status says: some value of the walk's rode along where no input reaches it.
+    if ok && page && answers_the_walk(route, ask.given, data) {
+        return Some(json!("it answered what the walk asked, not what this page asks"));
+    }
+    // A list that says not one word of what this call asks for (a strip of featured cards, fares with every place left
+    // out) answers every search the same, and its caller can't tell it answers this one.
+    if ok && page && !learn::wants_one(ask.goal) && says_none_asked(data, ask.given, ask.url, &route.path) {
+        return Some(json!("its answer never says a word of what this page asks for"));
+    }
+    // Held to what a learn is held to: an answer without what the goal asks for (a price, a link) is no answer.
+    if ok && page && !route.judged.fields && !holds_goal(data, ask.goal) {
+        return Some(json!("its answer doesn't hold what this goal asks for"));
+    }
+    // A read whose answer has no value at all (every field it hands back missing on this page) didn't answer it.
+    if ok && !route.judged.fields && page && !has_value(data) {
+        return Some(json!("it answered with no values for this page"));
+    }
+    (!ok && page).then(|| r["error"].clone())
+}
+
+/// Whether a call of `route` that came back an error ends the goal, for the route that was first as for the one after
+/// it. A write isn't tried another way: it may have landed. Nor is anything with no page to learn from. A read changed
+/// nothing, so the goal goes on to the next route, the network and the page, and says what failed.
+pub(super) fn ends_the_goal(route: &store::Route, url: &str) -> bool {
+    route.write || url.is_empty()
 }
 
 /// What the agent is told when a route other contributors list would have done the goal but its fee couldn't be paid
@@ -334,6 +455,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         !tried.iter().any(|t| t.eq_ignore_ascii_case(&format!("{entry:#x}")))
             && node.share.off_until(entry, epoch).is_none()
             && node.share.refused(&v.proven.listing.content_id).is_none()
+            && node.share.resting(&v.proven.listing.content_id).is_none()
     };
     let (candidates, others): (Vec<_>, Vec<_>) =
         found.into_iter().filter(|v| usable(v)).partition(|v| !said.is_empty() && unbrowse_learn::goal::words(&v.proven.listing.terms.description) == said);
@@ -489,6 +611,136 @@ pub(super) fn own_records(mut r: Value, subject: &[String], fields: &[String]) -
         }
     }
     r
+}
+
+/// The values a page's address asks for that say something by themselves: its query's values and its path's pieces,
+/// decoded, of three characters or more with a letter in them, never a flag, a date or a number.
+pub(super) fn page_values(url: &str) -> Vec<String> {
+    let Ok(u) = url::Url::parse(url) else { return Vec::new() };
+    let said = |v: &str| v.chars().count() >= 3 && v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().filter(char::is_ascii_digit).count() * 2 < v.chars().count();
+    let mut out: Vec<String> = u.query_pairs().map(|(_, v)| v.into_owned()).filter(|v| said(v)).collect();
+    let site = u.host_str().unwrap_or_default().to_lowercase();
+    for p in u.path_segments().into_iter().flatten() {
+        let p = percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned();
+        // A piece the site names every page by (`search`, `homes`, `s`) is the site's own word, not the ask: only one a
+        // query value or the goal could have chosen, with a space or a digit-free word not in the host.
+        if said(&p) && (p.contains(' ') || p.contains('+')) && !site.contains(&p.to_lowercase()) {
+            out.push(p.replace('+', " "));
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// The inputs a route takes its caller's values by, each with a value to try it with: those holding one of the page's own
+/// values, plain (not a flag, a date or a number) and reaching the answer, the longest first, at most two, each tried
+/// with another value the page itself offers for it. An input the page offers nothing else for isn't tried.
+fn second_values(route: &store::Route, given: &HashMap<String, String>, asked: &[String]) -> Vec<(String, String)> {
+    let plain = |v: &str| !unbrowse_learn::slots::bound_by_key(v) && v.chars().filter(char::is_ascii_digit).count() * 2 < v.chars().count();
+    let of_the_page = |v: &String| asked.is_empty() || asked.iter().any(|a| a.eq_ignore_ascii_case(v));
+    let mut inputs: Vec<(&store::RouteInput, &String)> = route
+        .inputs
+        .iter()
+        .filter(|i| !i.secret && !i.optional && unbrowse_learn::reaches_the_answer(&route.graph, &i.name))
+        .filter_map(|i| given.get(&i.name).or(i.default.as_ref()).filter(|v| plain(v) && of_the_page(v)).map(|v| (i, v)))
+        .collect();
+    inputs.sort_by_key(|(_, v)| std::cmp::Reverse(v.chars().count()));
+    let mut seen: Vec<String> = Vec::new();
+    inputs
+        .into_iter()
+        .filter(|(_, v)| {
+            let new = !seen.iter().any(|s| s.eq_ignore_ascii_case(v));
+            seen.push(v.to_string());
+            new
+        })
+        .take(2)
+        .filter_map(|(i, was)| {
+            // Only a value the page itself offers: a site answers one it can't place (a word that is no city) with its last
+            // search, which reads exactly as a route that never hears the value (measured on a hotel search).
+            i.options.iter().map(|o| o.value.clone()).find(|o| o != was && !o.to_lowercase().contains(&was.to_lowercase())).map(|v| (i.name.clone(), v))
+        })
+        .collect()
+}
+
+/// Whether two answers say the same thing, the words of the values asked for aside.
+pub(super) fn same_answer(a: &Value, b: &Value, asked: &[&str]) -> bool {
+    let words = |v: &Value| -> std::collections::BTreeSet<String> {
+        let text = v.to_string().to_lowercase();
+        let skip: Vec<String> = asked.iter().flat_map(|a| a.to_lowercase().split(|c: char| !c.is_alphanumeric()).map(String::from).collect::<Vec<_>>()).collect();
+        text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4 && !skip.iter().any(|s| s == w)).map(String::from).collect()
+    };
+    let (x, y) = (words(a), words(b));
+    let both = x.intersection(&y).count();
+    let all = x.union(&y).count();
+    all > 0 && both * 100 >= all * 95
+}
+
+/// The input of `route` a second value changes nothing of, when a call with one answers as the first did and never says
+/// it. The page's own values are tried, the longest first, up to two: a route is deaf only when it is deaf to each, since
+/// a value the site reads as a setting (a locale) changes nothing either way. A call that fails says nothing: a site may
+/// refuse a value that isn't one of its own.
+async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &HashMap<String, String>, url: &str) -> Option<String> {
+    let tries = second_values(route, given, &page_values(url));
+    if tries.is_empty() {
+        return None;
+    }
+    let first = do_call_fields(node, a, route.id.clone(), given.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
+    let was_of = |n: &str| given.get(n).or(route.inputs.iter().find(|i| i.name == n).and_then(|i| i.default.as_ref())).cloned();
+    for (name, value) in &tries {
+        let was = was_of(name).unwrap_or_default();
+        // The same value the page was asked for may ride in more than one place (a path piece and a query key): each moves.
+        let mut other = given.clone();
+        for i in &route.inputs {
+            if i.name == *name || was_of(&i.name).is_some_and(|v| v.eq_ignore_ascii_case(&was)) {
+                other.insert(i.name.clone(), value.clone());
+            }
+        }
+        let second = do_call_fields(node, a, route.id.clone(), other.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
+        let says_it = second["data"].to_string().to_lowercase().contains(&value.to_lowercase());
+        let stale = answers_the_walk(route, &other, &second["data"]);
+        if !(stale || (!says_it && same_answer(&first["data"], &second["data"], &[&was, value]))) {
+            return None;
+        }
+    }
+    tries.into_iter().next().map(|(name, _)| name)
+}
+
+/// Whether `data` says none of the words (three letters or more, letters only) of the values a call was given and its
+/// page's address asks for. Values with no such word (a date, a number, a code of two) say nothing either way, and when
+/// none has one, nothing is said.
+pub(super) fn says_none_asked(data: &Value, given: &HashMap<String, String>, url: &str, path: &str) -> bool {
+    // A word the site names its pages or its call by (`search` in `/search/iphone 15/`, `/certified-search`) is the
+    // site's, not the ask: its answers say it whatever was asked.
+    let path = path.to_lowercase();
+    let pieces: Vec<String> = url::Url::parse(url).ok().and_then(|u| u.path_segments().map(|s| s.map(str::to_lowercase).collect())).unwrap_or_default();
+    let asked = given.values().cloned().chain(page_values(url));
+    let words: Vec<String> = asked
+        .flat_map(|v| v.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).collect::<Vec<_>>())
+        .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic))
+        .filter(|w| !path.contains(w.as_str()) && !pieces.contains(w))
+        .collect();
+    let text = data.to_string().to_lowercase();
+    // An empty list says nothing either way: the site may hold nothing for the ask.
+    fn lists(v: &Value) -> bool {
+        match v {
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => o.values().any(lists),
+            _ => false,
+        }
+    }
+    !words.is_empty() && lists(data) && !words.iter().any(|w| text.contains(w.as_str()))
+}
+
+/// Whether `data` answers the walk rather than this call: an input was given a new value, the answer says the old one,
+/// and it says no word of the new one. A value too short to say anything by itself is passed over.
+pub(super) fn answers_the_walk(route: &store::Route, given: &HashMap<String, String>, data: &Value) -> bool {
+    let text = data.to_string().to_lowercase();
+    let words = |v: &str| v.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3).map(str::to_lowercase).collect::<Vec<_>>();
+    route.inputs.iter().any(|i| {
+        let (Some(was), Some(now)) = (i.default.as_deref(), given.get(&i.name)) else { return false };
+        let (old, new) = (words(was), words(now));
+        was != now && !old.is_empty() && !new.is_empty() && old.iter().all(|w| text.contains(w.as_str())) && !new.iter().any(|w| text.contains(w.as_str()))
+    })
 }
 
 /// Whether a call's data holds what `goal` asks for that has a look of its own (a price, a link, a day).
@@ -764,7 +1016,7 @@ pub(super) async fn learn_plain(who: &str, url: &str, goal: &str) -> learn::Plai
 }
 
 /// Learns the call on `url` that answers `goal`: the node's browser walks the page once, and the call is kept.
-pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Result<(store::Route, &'static str), String> {
+pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Result<(store::Route, &'static str), Unlearned> {
     let (n, who, url, goal) = (node.clone(), who.to_string(), url.to_string(), goal.to_string());
     let out = tokio::task::spawn_blocking(move || {
         let events = n.events.clone();
@@ -773,25 +1025,11 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
             learn::Eye::Frame(note) => events.emit("frame", note),
             _ => events.tell("eye", &e),
         };
-        let r = learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye, Some(&n));
-        if let Ok((route, _)) = &r {
-            store::log_activity(&store::Activity {
-                at: store::now(),
-                who,
-                site: route.site.clone(),
-                what: format!("Learned {}", route.what),
-                kind: "learn".into(),
-                result: "done".into(),
-                ms: None,
-                unb: None,
-                tx: None,
-                note: None,
-            });
-        }
-        r
+        // `learn::save_learned` logs what became of the route: learned, or an old record that stood.
+        learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye, Some(&n))
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| Unlearned::Hands(e.to_string()))?;
     node.events.emit("activity", ());
     out
 }

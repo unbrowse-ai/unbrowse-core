@@ -66,9 +66,44 @@ pub fn load() -> Leaks {
     store::read_json(&path(), &unbrowse_files::LEAKS)
 }
 
-fn save(l: &Leaks) {
-    if let Err(e) = store::write_json(&path(), &unbrowse_files::LEAKS, l) {
+/// One change to the record at a time: the pass, the prover's thread, a found body and a takedown all change it, and one
+/// that wrote back what it read before another's change would lose that change, a finished proof among them.
+static RECORD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Changes the record as the file holds it now, and keeps it.
+fn edit<T>(change: impl FnOnce(&mut Leaks) -> T) -> T {
+    let _one = RECORD.locked();
+    let mut l = load();
+    let out = change(&mut l);
+    if let Err(e) = store::write_json(&path(), &unbrowse_files::LEAKS, &l) {
         eprintln!("leaks: couldn't keep the record: {e}");
+    }
+    out
+}
+
+/// How many times a failed proof is tried, a pass apart, before the node stops and says so. A proof takes a machine's
+/// whole attention for minutes, and a body or a prover that fails once mostly fails the same way again.
+const PROOF_TRIES: u32 = 3;
+
+/// The prover's failures this run, by content identifier. Kept in memory on purpose: a new prover or a restart is what
+/// changes the answer, so a restart tries again.
+static FAILED_PROOFS: std::sync::Mutex<std::collections::BTreeMap<String, u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether the prover runs on a finding that has failed `failed` times.
+fn prove_due(failed: u32) -> bool {
+    failed < PROOF_TRIES
+}
+
+fn failed_proofs(content_id: &str) -> u32 {
+    FAILED_PROOFS.locked().get(content_id).copied().unwrap_or(0)
+}
+
+/// Drops the body kept to prove `content_id`, and any proof file beside it: past a finding's end nothing needs the
+/// credential on this machine.
+fn drop_kept_body(content_id: &str) {
+    if let Some(p) = body_path(content_id) {
+        let _ = std::fs::remove_file(p.with_extension("proof.json"));
+        let _ = std::fs::remove_file(p);
     }
 }
 
@@ -111,19 +146,23 @@ pub fn found(node: &Node, proven: &crate::listing::Proven, body: &[u8], hit: unb
     let content_id = listing.content_id.clone();
     let name = unbrowse_detector::pattern(hit.pattern).map(|p| p.name).unwrap_or("a credential");
     node.share.set_aside(&content_id, &format!("the credential detector found {name} in it: never run, kept or paid for"));
-    let mut l = load();
-    if l.findings.iter().any(|f| f.content_id == content_id) || l.taken_down.contains(&content_id) {
+    let waiting = prover().is_none().then(|| PROVE_AND_REPORT.to_string());
+    let fresh = edit(|l| {
+        if l.findings.iter().any(|f| f.content_id == content_id) || l.taken_down.contains(&content_id) {
+            return false;
+        }
+        if let Some(p) = body_path(&content_id) {
+            let _ = std::fs::create_dir_all(dir());
+            if let Err(e) = unbrowse_files::private::write(&p, body) {
+                eprintln!("leaks: couldn't keep the body to prove: {e}");
+            }
+        }
+        l.findings.push(Finding { content_id: content_id.clone(), pattern: hit.pattern, listing: Some(listing.clone()), proven: Some(proven.clone()), found_at: store::now(), waiting: waiting.clone(), ..Default::default() });
+        true
+    });
+    if !fresh {
         return;
     }
-    if let Some(p) = body_path(&content_id) {
-        let _ = std::fs::create_dir_all(dir());
-        if let Err(e) = unbrowse_files::private::write(&p, body) {
-            eprintln!("leaks: couldn't keep the body to prove: {e}");
-        }
-    }
-    let waiting = prover().is_none().then(|| PROVE_AND_REPORT.to_string());
-    l.findings.push(Finding { content_id: content_id.clone(), pattern: hit.pattern, listing: Some(listing.clone()), proven: Some(proven.clone()), found_at: store::now(), waiting: waiting.clone(), ..Default::default() });
-    save(&l);
     note(
         format!("Found a leaked credential ({name}) in a route body"),
         "declined",
@@ -166,24 +205,34 @@ fn start_proving(prover: PathBuf, f: &Finding, mock: bool) {
         }
         let started = std::time::Instant::now();
         let ran = cmd.output();
-        let mut l = load();
-        if let Some(f) = l.findings.iter_mut().find(|f| f.content_id == content_id) {
-            match ran {
+        update_finding(&content_id, &mut |f| {
+            let why = match &ran {
                 // The prover's own file is read once into the record and removed: the record is the one this node keeps.
                 Ok(o) if o.status.success() && out.is_file() => match std::fs::read(&out).ok().and_then(|b| serde_json::from_slice::<Proved>(&b).ok()) {
                     Some(p) => {
                         f.proof = Some(p);
                         f.waiting = None;
+                        FAILED_PROOFS.locked().remove(&content_id);
                         let _ = std::fs::remove_file(&out);
                         eprintln!("leaks: proved {content_id} in {} ms", started.elapsed().as_millis());
+                        return;
                     }
-                    None => f.waiting = Some("the prover's output doesn't read".into()),
+                    None => "the prover's output doesn't read".to_string(),
                 },
-                Ok(o) => f.waiting = Some(format!("the prover failed: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or(""))),
-                Err(e) => f.waiting = Some(format!("the prover didn't start: {e}")),
-            }
-        }
-        save(&l);
+                Ok(o) => format!("the prover failed: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("")),
+                Err(e) => format!("the prover didn't start: {e}"),
+            };
+            let failed = {
+                let mut all = FAILED_PROOFS.locked();
+                let n = all.entry(content_id.clone()).or_default();
+                *n += 1;
+                *n
+            };
+            f.waiting = Some(match prove_due(failed) {
+                true => why,
+                false => format!("{why}. It failed {PROOF_TRIES} times, so the node stopped trying: it tries again at its next start"),
+            });
+        });
         PROVING.locked().remove(&content_id);
     });
 }
@@ -210,11 +259,13 @@ pub async fn pass(node: &Node) {
     for f in findings.into_iter().filter(|f| f.closed.is_none()) {
         let Some(digest) = digest_of(&f.content_id) else { continue };
         let Some(listing) = f.listing.clone() else { continue };
-        let update = |change: &dyn Fn(&mut Finding)| update_finding(&f.content_id, change);
+        let update = |change: &dyn Fn(&mut Finding)| update_finding(&f.content_id, &mut |x| change(x));
         // Proven already, by this node or another: close it once its window is over.
         if let Ok(Some((opened, closed))) = chain::leak_case(&node.chain, digest).await {
             if closed || f.revealed.is_none() && f.committed.is_none() {
                 update(&|x| x.closed = Some("closed by another".into()));
+                // Nothing of this node's will prove it now, so the credential doesn't stay here.
+                drop_kept_body(&f.content_id);
                 continue;
             }
             if f.revealed.is_some() || f.committed.is_some() {
@@ -237,7 +288,9 @@ pub async fn pass(node: &Node) {
         };
         // The commitment binds the proof it will reveal, so the proof comes first.
         let Some(proof) = f.proof.clone() else {
-            start_proving(prover, &f, mock);
+            if prove_due(failed_proofs(&f.content_id)) {
+                start_proving(prover, &f, mock);
+            }
             continue;
         };
         if f.committed.is_none() {
@@ -254,16 +307,16 @@ pub async fn pass(node: &Node) {
 }
 
 /// Changes the kept record of the finding about `content_id`.
-fn update_finding(content_id: &str, change: &dyn Fn(&mut Finding)) {
-    let mut l = load();
-    if let Some(x) = l.findings.iter_mut().find(|x| x.content_id == content_id) {
-        change(x);
-    }
-    save(&l);
+fn update_finding(content_id: &str, change: &mut dyn FnMut(&mut Finding)) {
+    edit(|l| {
+        if let Some(x) = l.findings.iter_mut().find(|x| x.content_id == content_id) {
+            change(x);
+        }
+    })
 }
 
 async fn reveal(node: &Node, keys: &(dyn unbrowse_core::KeyStore + Send + Sync), f: &Finding, listing: &SignedListing) {
-    let update = |change: &dyn Fn(&mut Finding)| update_finding(&f.content_id, change);
+    let update = |change: &dyn Fn(&mut Finding)| update_finding(&f.content_id, &mut |x| change(x));
     let Some(proof) = f.proof.clone() else { return };
     let l = chain::ProofListing {
         route_id: listing.route_id.clone(),
@@ -292,9 +345,7 @@ async fn reveal(node: &Node, keys: &(dyn unbrowse_core::KeyStore + Send + Sync),
                 x.waiting = None;
             });
             // Proven: the body is no longer needed here.
-            if let Some(p) = body_path(&f.content_id) {
-                let _ = std::fs::remove_file(p);
-            }
+            drop_kept_body(&f.content_id);
         }
         Err(e) => update(&|x| x.waiting = Some(e.clone())),
     }
@@ -308,18 +359,16 @@ async fn takedowns(node: &Node) {
     for ev in &events {
         take_down(node, &format!("{}{}", recipe::HASH_PREFIX, alloy::hex::encode(ev.digest)), ev).await;
     }
-    let mut l = load();
-    l.read_to = to;
-    save(&l);
+    edit(|l| l.read_to = to);
 }
 
 /// Takes the body `content_id` down: never fetched, run, served, seeded or paid for again. Its kept copy is dropped,
 /// its provider record withdrawn, the routes this node runs from it are forgotten, and a listing of this node's own of
 /// it is marked no longer live (its contributor must rotate the credential and list a clean body under a new route).
 pub async fn take_down(node: &Node, content_id: &str, ev: &chain::LeakEvent) {
-    let mut l = load();
-    let fresh = l.taken_down.insert(content_id.to_string());
-    save(&l);
+    let fresh = edit(|l| l.taken_down.insert(content_id.to_string()));
+    // Proven, by whoever: a body kept to prove it has done its work.
+    drop_kept_body(content_id);
     node.share.set_aside(content_id, if ev.skill { "a skill proven to call a website: taken down" } else { "proven to leak a credential: taken down" });
     recipe::drop_body(content_id);
     if let Some(net) = node.net.get() {
@@ -550,6 +599,50 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
     use unbrowse_detector::synth;
+
+    /// The pass, the prover's thread and a takedown all change the record: changes made at once all stay, or a finished
+    /// proof is written over by what another read before it.
+    #[test]
+    fn changes_made_at_once_all_reach_the_record() {
+        let home = store::scratch_home("leak-record");
+        let ids: Vec<String> = (0..8).map(|i| format!("{}{i:064x}", recipe::HASH_PREFIX)).collect();
+        edit(|l| l.findings.extend(ids.iter().map(|id| Finding { content_id: id.clone(), ..Default::default() })));
+        let threads: Vec<_> = ids
+            .iter()
+            .cloned()
+            .map(|id| {
+                let home = home.clone();
+                std::thread::spawn(move || {
+                    store::use_home(&home);
+                    for _ in 0..10 {
+                        update_finding(&id, &mut |f| f.pattern += 1);
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(load().findings.iter().map(|f| f.pattern).collect::<Vec<_>>(), vec![10; 8]);
+    }
+
+    /// A proof takes the machine for minutes and a failed one mostly fails again, so it isn't tried every pass for good.
+    #[test]
+    fn a_proof_that_keeps_failing_stops_being_tried() {
+        assert!(prove_due(0) && prove_due(PROOF_TRIES - 1));
+        assert!(!prove_due(PROOF_TRIES));
+    }
+
+    /// Past a finding's end nothing needs the credential here, whoever proved it.
+    #[test]
+    fn a_body_kept_to_prove_goes_with_its_proof_file() {
+        let _home = store::scratch_home("leak-body");
+        let id = format!("{}{:064x}", recipe::HASH_PREFIX, 7);
+        let body = body_path(&id).unwrap();
+        std::fs::create_dir_all(dir()).unwrap();
+        std::fs::write(&body, "a credential").unwrap();
+        std::fs::write(body.with_extension("proof.json"), "{}").unwrap();
+        drop_kept_body(&id);
+        assert!(!body.exists() && !body.with_extension("proof.json").exists());
+    }
 
     /// A route with one step that sends `value` under `loc`, kept as a fixed value of the route.
     fn route_with(loc: Value, value: &str, origin: Value) -> store::Route {

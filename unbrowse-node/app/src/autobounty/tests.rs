@@ -227,7 +227,8 @@ fn a_naming_rides_the_owners_next_line_to_its_entry() {
     assert_eq!(naming_for(ME, ME, entry), Some([4, 1]), "the word given again names the next line");
 }
 
-/// Switched off, the node asks nothing and does nothing, whatever the board and whatever the agent said (R8.35).
+/// Switched off, the node asks nothing and does nothing, whatever the board and whatever the agent said (R8.35): all it
+/// keeps is what it tells the owner.
 #[test]
 fn switched_off_the_node_asks_and_does_nothing() {
     let routes = listed_on("example.com");
@@ -236,8 +237,48 @@ fn switched_off_the_node_asks_and_does_nothing() {
     m.routes.insert(route_key("route-items", &FixedBytes::repeat_byte(1)), said(true));
     m.reports.insert(report_key(4, 1), said(true));
     assert_ne!(plan(&b, &routes, &m, true, 3), Plan::default(), "on, there is work");
-    assert_eq!(plan(&b, &routes, &m, false, 3), Plan::default());
-    assert_eq!(plan(&b, &routes, &Memory::default(), false, 3), Plan::default());
+    for memory in [&m, &Memory::default()] {
+        assert_eq!(Plan { owed: vec![], ..plan(&b, &routes, memory, false, 3) }, Plan::default());
+    }
+}
+
+/// With the steps off, the default, nothing answers a report for the owner, and 30 epochs of silence let anyone burn the
+/// whole stake. So the owner hears of it with the lead left, and a node that was away hears at the last epoch or after.
+#[test]
+fn with_the_steps_off_the_owner_hears_of_a_stake_nearing_its_burn() {
+    let s = stake(4, ME, 2, "index example");
+    let b = |epoch| board(epoch, vec![s.clone(), stake(5, OTHER, 2, "index example")], vec![rep(1, 4, OTHER, 10, 1), rep(2, 5, ME, 10, 1)]);
+    let none = Memory::default();
+    assert!(plan(&b(36), &[], &none, false, 3).owed.is_empty(), "not yet");
+    let told = |epoch| plan(&b(epoch), &[], &none, false, 3).owed.iter().map(|o| (o.bounty, o.report, o.epochs_left, o.answer_by)).collect::<Vec<_>>();
+    assert_eq!(told(37), vec![(4, 1, 3, 40)], "the owner's own stake, and only that");
+    assert_eq!(told(40), vec![(4, 1, 0, 40)]);
+    assert_eq!(told(45), vec![(4, 1, 0, 40)], "away past the window, and still not burned");
+    let mut withdrawing = s.clone();
+    withdrawing.exit_at = 60;
+    let late = board(37, vec![withdrawing], vec![rep(1, 4, OTHER, 10, 1)]);
+    assert!(plan(&late, &[], &none, false, 3).owed.is_empty(), "a report filed after the ask can't burn it");
+}
+
+/// With nothing answering for the owner, what it hears says what can happen, by when, and the free way to stop it.
+#[test]
+fn the_warning_with_the_steps_off_says_the_burn_the_deadline_and_the_way_out() {
+    let o = Owed { bounty: 4, report: 1, intent: "index example".into(), entry: "0xe".into(), answer_by: 40, epochs_left: 3 };
+    let said = burn_warning(&o);
+    assert!(said.contains("burn the whole stake") && said.contains("epoch 40") && said.contains("bounty decline 4 1"), "{said}");
+}
+
+/// A naming is the owner's word, kept with the steps off: its line is claimed so the stake releases, and a spent one goes.
+#[test]
+fn with_the_steps_off_a_naming_still_stands() {
+    let reports = vec![rep(1, 4, OTHER, 10, 1)];
+    let open = board(20, vec![stake(4, ME, 2, "index example")], reports.clone());
+    let mut m = Memory::default();
+    m.named.insert(report_key(4, 1), naming(4, 1, Some((0, 19, 2))));
+    assert_eq!(plan(&open, &[], &m, false, 3).claim, vec![(4, 1)], "written, so claimed at once");
+    let mut released = stake(4, ME, 2, "index example");
+    released.state = 2;
+    assert_eq!(plan(&board(20, vec![released], reports), &[], &m, false, 3).forget, vec![(4, 1)]);
 }
 
 /// A passed call's result carries what the node asks, in the shape the API says; a failed call's carries nothing; and
@@ -432,7 +473,9 @@ async fn bounty_steps_report_release_and_decline_before_the_burn() {
         advance_day(&chain).await.unwrap();
     }
     let (_, off) = tick(&chain, &poster, &[], false).await.unwrap().unwrap();
-    assert!(off.declined.is_empty() && off.plan == Plan::default(), "switched off, the node leaves it to the owner");
+    assert!(off.declined.is_empty() && off.plan.decline.is_empty(), "switched off, the node leaves it to the owner");
+    assert_eq!(off.plan.owed.iter().map(|o| o.report).collect::<Vec<_>>(), vec![rid2], "and it is still owed");
+    assert!(off.told.is_empty(), "told once already, while the steps were on");
     // At the window's last epoch the node declines it in a batch, so nothing can burn the stake.
     let (_, p) = tick(&chain, &poster, &[], true).await.unwrap().unwrap();
     assert_eq!(p.declined, vec![(id2, rid2)]);
