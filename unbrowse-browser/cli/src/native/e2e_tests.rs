@@ -5090,7 +5090,8 @@ async fn e2e_diff_snapshot() {
     assert_success(&resp);
     let baseline = get_data(&resp)["snapshot"].as_str().unwrap().to_string();
     assert!(baseline.starts_with("- button \"Primary action\" [ref=e1]"));
-    let baseline_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(crate::native::file_root::root()).unwrap();
+    let baseline_dir = tempfile::tempdir_in(crate::native::file_root::root()).unwrap();
     let baseline_path = baseline_dir.path().join("baseline.txt");
     std::fs::write(&baseline_path, format!("{}\n", baseline)).unwrap();
 
@@ -5160,6 +5161,23 @@ async fn e2e_diff_snapshot() {
     assert_eq!(data["additions"], 1);
     assert_eq!(data["removals"], 1);
     assert!(data["diff"].as_str().unwrap().contains("Updated action"));
+
+    // With no baseline it compares with the last snapshot: the diff above, then this one after a change.
+    let resp = execute_command(
+        &json!({
+            "id": "10",
+            "action": "evaluate",
+            "script": "document.querySelector('#primary-action').textContent = 'Changed again'"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "11", "action": "diff_snapshot" }), &mut state).await;
+    assert_success(&resp);
+    let data = get_data(&resp);
+    assert_eq!(data["additions"], 1);
+    assert_eq!(data["removals"], 1);
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     assert_success(&resp);
