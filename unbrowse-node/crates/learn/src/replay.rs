@@ -678,7 +678,20 @@ fn realize(
                         // A step the page signs takes the page's own request whole, so a value the page didn't hand
                         // over is not this request's: the signature and the body that carries it come from the page.
                         _ if bridged => continue,
-                        _ => return Err(missing()),
+                        // The request's own template holds `null` where the walk had this value: the site left the
+                        // state out this time (a query it doesn't render), and a call that cannot re-derive it sends
+                        // the template's null rather than failing at a value the request never needed.
+                        _ if template_is_null(step, &f.loc) => continue,
+                        _ => {
+                            // Name what a page that answered didn't hold: a page whose state moved is diagnosed from
+                            // the pointer, not from the step it landed in. (A step with no answer yet is the fast
+                            // path trying the target alone, which is expected to send nothing.)
+                            if let Some(seen) = responses.get(&origin.exchange) {
+                                eprintln!("   [replay] step {} needs {:?} from exchange {} (status {}, {} bytes): not there",
+                                    n + 1, origin.at, origin.exchange, seen.status, seen.response_body.as_deref().map_or(0, str::len));
+                            }
+                            return Err(missing())
+                        }
                     },
                 };
                 v
@@ -777,6 +790,13 @@ fn fill_json<'a>(body: &mut Value, types: &std::collections::BTreeMap<String, St
 /// Whether `loc` is an optional input of `step`: when no value came for it, it isn't sent.
 fn unset_optional(step: &Step, loc: &Loc) -> bool {
     step.fields.iter().any(|f| f.loc == *loc && matches!(f.class, Class::Input { optional: true, .. }))
+}
+
+/// Whether the request's template already holds `null` at `loc` (a JSON body): a value the walk's call carried but the
+/// request does not need, so a call that cannot derive it sends the null the template has.
+fn template_is_null(step: &Step, loc: &Loc) -> bool {
+    let (Some(Body::Json { template, .. }), Loc::Json(pointer)) = (&step.body, loc) else { return false };
+    template.pointer(pointer).is_some_and(|v| v.is_null())
 }
 
 fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Option<String>, ReplayError> {
@@ -1155,6 +1175,65 @@ mod signing_tests {
         replay(&graph, &HashMap::new(), &mut bridge).expect("the page's own request answers the step");
         assert_eq!(bridge.signed.borrow().len(), 1);
         assert_eq!(bridge.seen.borrow().len(), 1, "signed, then sent: not walled");
+    }
+
+    /// A transport that answers everything with an empty JSON object and remembers what it was sent.
+    struct Sent0(RefCell<Vec<Request>>);
+    impl Fetch for Sent0 {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.0.borrow_mut().push(req.clone());
+            Ok(Exchange {
+                method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                response_headers: vec![], response_body: Some("{}".into()), response_mime: "application/json".into(),
+                resource_type: None, main_frame: None,
+            })
+        }
+    }
+
+    /// A value the page left out where the request's template already says `null` is not this call's: the site
+    /// answered a query it didn't render state for, and the call goes out as the template has it.
+    #[test]
+    fn a_value_the_template_holds_as_null_is_not_needed() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{
+                "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api/search", "needs_browser": false,
+                "body": { "kind": "json", "template": { "q": null, "filter": { "value": null } }, "types": { "/q": "string", "/filter/value": "string" } },
+                "fields": [
+                    { "loc": { "in": "json", "key": "/q" }, "class": "input", "name": "q", "secret": false, "default": "kettle" },
+                    { "loc": { "in": "json", "key": "/filter/value" }, "class": "derived",
+                      "origin": { "exchange": 0, "url": "https://shop.example/search", "at": { "from": "json", "pointer": "/Search/filter" } } }
+                ]
+            }],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut stub = Sent0(RefCell::new(vec![]));
+        replay(&graph, &HashMap::new(), &mut stub).expect("the call goes out as the template has it");
+        let seen = stub.0.borrow();
+        let body = seen[0].body.as_deref().map(String::from_utf8_lossy).unwrap_or_default().to_string();
+        assert!(body.contains(r#""filter":{"value":null}"#), "{body}");
+        assert!(body.contains(r#""q":"kettle""#), "{body}");
+    }
+
+    /// The same value where the template holds a real value is not optional: a call that cannot derive it would send
+    /// something else, so the step fails instead of making a request the site never answered.
+    #[test]
+    fn a_value_the_template_needs_is_not_papered_over() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{
+                "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api/search", "needs_browser": false,
+                "body": { "kind": "json", "template": { "filter": { "value": "on" } }, "types": { "/filter/value": "string" } },
+                "fields": [
+                    { "loc": { "in": "json", "key": "/filter/value" }, "class": "derived",
+                      "origin": { "exchange": 0, "url": "https://shop.example/search", "at": { "from": "json", "pointer": "/Search/filter" } } }
+                ]
+            }],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut stub = Sent0(RefCell::new(vec![]));
+        let err = replay(&graph, &HashMap::new(), &mut stub).unwrap_err();
+        assert!(matches!(err, ReplayError::SourceMissing { .. }), "{err:?}");
     }
 
     /// The producer is run once the request stands (URL, method, body, the fields already known), and what it answers
