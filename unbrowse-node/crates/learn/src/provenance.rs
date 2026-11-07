@@ -278,8 +278,11 @@ pub fn extract(ex: &crate::trace::Exchange, at: &At) -> Option<String> {
         At::SetCookie { name } => ex.set_cookies().into_iter().find(|(k, _)| k == name).map(|(_, v)| v),
         At::Header { name } => ex.response_header(name).map(str::to_string),
         At::Json { pointer } => {
-            let json: Value = ex.json_body()?;
-            match at_pointer(&json, pointer)? {
+            // A page can carry several JSON documents (its own state, a layout's, an ad's), and which one holds the
+            // value can change with what was asked: the value is the first document's that has it.
+            let docs = ex.json_documents();
+            let found = docs.iter().find_map(|json| at_pointer(json, pointer))?;
+            match found {
                 Value::String(s) => Some(s.clone()),
                 Value::Null | Value::Object(_) | Value::Array(_) => None,
                 other => Some(other.to_string()),
@@ -469,6 +472,22 @@ mod tests {
     fn prefers_the_latest_response_and_ignores_later_ones() {
         let t = trace(vec![ex(r#"{"a":"tok_111111"}"#, &[]), ex(r#"{"b":"tok_111111"}"#, &[]), ex(r#"{"c":"tok_111111"}"#, &[])]);
         assert_eq!(find_origin(&t, 2, "tok_111111").unwrap().exchange, 1);
+    }
+
+    /// A page that carries more than one JSON document is searched whole: a value in the second one is read as well
+    /// as one in the first, wherever the page put it when the call was made.
+    #[test]
+    fn a_value_in_any_of_the_pages_json_documents_is_read() {
+        // The first document is the longer one: a reader that takes the page's biggest blob (or its first) finds
+        // neither value, which is exactly what a page that reorders its state did in the wild.
+        let big = "x".repeat(400);
+        let body = format!(r#"<html><script type="application/json" id="layout">{{"theme":"dark","padding":"{big}"}}</script>
+            <script type="application/json" id="state">{{"Application":{{"csrfToken":"tok_98765"}},"Location":{{"location":{{"country_id":"1880251"}}}}}}</script></html>"#);
+        let page = ex(&body, &[]);
+        let csrf = At::Json { pointer: "/Application/csrfToken".into() };
+        assert_eq!(extract(&page, &csrf).as_deref(), Some("tok_98765"));
+        let country = At::Json { pointer: "/Location/location/country_id".into() };
+        assert_eq!(extract(&page, &country).as_deref(), Some("1880251"));
     }
 
     #[test]
