@@ -13463,6 +13463,72 @@ async fn e2e_removeinitscript_roundtrip() {
 // silently acting on another session's tab.
 // ---------------------------------------------------------------------------
 
+/// A site whose page starts a worker, and the worker asks the site for something.
+async fn start_worker_site() -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let (kind, body) = match path.as_str() {
+                    "/worker.js" => ("text/javascript", "fetch('/from-worker').then(r => r.text()).then(t => postMessage(t));"),
+                    "/from-worker" => ("application/json", "{\"said\":\"by-the-worker\"}"),
+                    _ => ("text/html", "<!doctype html><title>w</title>"),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (base_url, asked, handle)
+}
+
+/// What a page's worker asks a site for is the page's traffic. A worker has its own session, so it reached neither the
+/// request list nor the HAR, and a call a site makes from a worker was never seen.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_workers_calls_reach_the_request_log() {
+    let (site, asked, server) = start_worker_site().await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": format!("{site}/") }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "3", "action": "har_start" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "4", "action": "requests" }), &mut state).await);
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "5",
+                "action": "evaluate",
+                "script": "new Promise(ok => { window.w = new Worker('/worker.js'); w.onmessage = e => ok(e.data); })"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(asked.lock().unwrap().iter().any(|path| path == "/from-worker"), "the fixture's worker never called");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let listed = execute_command(&json!({ "id": "6", "action": "requests", "filter": "from-worker" }), &mut state).await;
+    assert_eq!(get_data(&listed)["requests"].as_array().map(Vec::len), Some(1), "got: {listed}");
+    let entry = state.har_entries.iter().find(|entry| entry.url.ends_with("/from-worker")).expect("the HAR must hold the worker's call");
+    assert!(entry.response_body.as_deref().unwrap_or_default().contains("by-the-worker"), "its answer too");
+
+    let _ = execute_command(&json!({ "id": "7", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
 /// Environment guard for binding tests: isolated socket dir (so binding
 /// files cannot leak between test runs) plus per-session env vars.
 /// A forward proxy that asks nothing itself, for a site behind it that asks for a login: what `Authorization` it was sent.
