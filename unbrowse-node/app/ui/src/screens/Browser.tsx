@@ -9,6 +9,7 @@ import type { FrameNote, Hands, HandsAsk, HandsInput, HandsPage } from "../core"
 import { call, frame, onPayload } from "../core";
 import { useLive } from "../node";
 import { Tabs } from "../parts/Tabs";
+import { askTitle, pageless, payNote } from "../lib/hands";
 
 // Browser (the native window's hands.zig): the node's site browsers, run with no window, shown here as a live picture
 // the owner can use. A click on the picture is a click at the same point on the page; typed keys go to the page. For
@@ -54,11 +55,11 @@ export function Browser() {
         </PageHeaderRow>
       </PageHeader>
       {hands.error && <p className="type-body text-fail-text">{hands.error}</p>}
-      {asks.filter((k) => k.site === site).map((k) => <AskCard key={k.id} ask={k} />)}
+      {asks.filter((k) => k.site === site).map((k) => <AskCard key={k.id} ask={k} onExpired={hands.reload} />)}
       {browsers.length > 1 && (
         <Tabs label="Site browsers" value={site} onValueChange={setSite} items={browsers.map((b) => ({ value: b.site, label: b.held ? `${b.site} (yours)` : b.site }))} />
       )}
-      {site ? (
+      {pageless(asks, site) ? null : site ? (
         <Page site={site} url={shown?.url ?? ""} held={shown?.held ?? false} asked={asks.some((k) => k.site === site)} />
       ) : (
         <Empty>
@@ -71,7 +72,7 @@ export function Browser() {
   );
 }
 
-function AskCard({ ask }: { ask: HandsAsk }) {
+function AskCard({ ask, onExpired }: { ask: HandsAsk; onExpired: () => void }) {
   const [now, setNow] = useState(() => Date.now() / 1000);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -79,6 +80,11 @@ function AskCard({ ask }: { ask: HandsAsk }) {
     return () => clearInterval(t);
   }, []);
   const left = Math.max(0, Math.round(ask.expires_at - now));
+  // Past its time the agent has moved on: the node's list says so, and nothing here can answer it.
+  const over = left === 0;
+  useEffect(() => {
+    if (over) onExpired();
+  }, [over, onExpired]);
   const give = async (done: boolean) => {
     setBusy(true);
     await call("hands_give_back", { site: ask.site, done }).catch(() => {});
@@ -87,15 +93,22 @@ function AskCard({ ask }: { ask: HandsAsk }) {
   return (
     <Panel>
       <PanelHeader>
-        <PanelTitle>{ask.agent} asks you to {ask.why}</PanelTitle>
+        <PanelTitle>{askTitle(ask)}</PanelTitle>
         <PanelMeta>
-          <Status status="waiting" className="data">{Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} left</Status>
+          {over ? <Status status="idle">Timed out</Status> : <Status status="waiting" className="data">{Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} left</Status>}
         </PanelMeta>
       </PanelHeader>
-      <PanelBody className="p-4">
+      <PanelBody className="gap-3 p-4">
+        {ask.pay?.route && (
+          <div className="flex flex-col gap-1 type-body text-text-2">
+            <span>The call: {ask.pay.route}</span>
+            {ask.pay.inputs?.map((i) => <span key={i}>{i}</span>)}
+          </div>
+        )}
+        {ask.pay && <p className="type-body text-text-2">{payNote(ask.pay)}</p>}
         <div className="flex flex-wrap gap-2">
-          <Button pending={busy} onClick={() => give(true)}>Done, give it back</Button>
-          <Button variant="secondary" disabled={busy} onClick={() => give(false)}>Can't do it</Button>
+          <Button pending={busy} disabled={over} onClick={() => give(true)}>{ask.pay ? "Approve payment" : "Done, give it back"}</Button>
+          <Button variant="secondary" disabled={busy || over} onClick={() => give(false)}>{ask.pay ? "Decline" : "Can't do it"}</Button>
         </div>
       </PanelBody>
     </Panel>
@@ -189,7 +202,8 @@ function Page({ site, url, held, asked }: { site: string; url: string; held: boo
     return () => el.removeEventListener("wheel", wheel);
   }, [send, pic != null]);
 
-  const yours = page?.held ?? held;
+  // From the node's list, which every change of hands reloads: `page` is from when this page was first watched.
+  const yours = held;
   const giveBack = () => call("hands_give_back", { site, done: true }).catch((e) => setError(String(e)));
   return (
     <Panel>
