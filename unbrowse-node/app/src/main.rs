@@ -3627,6 +3627,12 @@ fn main() {
                     async move {
                         loop {
                             agents::keep_granted(&n).await;
+                            // A copy's credit goes final a week after its first paid use: an hourly look is ample.
+                            if let Ok(keys) = n.key() {
+                                if let Err(e) = listing::contest(&n.chain, keys).await {
+                                    eprintln!("listing: contesting a credit: {e}");
+                                }
+                            }
                             tokio::select! {
                                 _ = tokio::time::sleep(std::time::Duration::from_secs(3_600)) => {}
                                 _ = link::SIGNED_IN.notified() => {}
