@@ -20,9 +20,13 @@ on:
         type: string
         default: ""
 
-# One change to the metadata at a time, the release's among them.
+# One change to the metadata at a time, the release's among them, but for a halt. In the shared queue a halt would wait
+# out a release's whole build, and GitHub keeps only the newest pending run of a group, so the next merge could cancel
+# it. A halt stays safe outside the queue because each change's version is the timestamp npm had plus one and npm takes
+# a version once: of a halt and a change signed from the same metadata, whichever publishes second fails
+# (npm-publish.sh) and signs again on top of the first, so neither overwrites the other.
 concurrency:
-  group: release
+  group: ${{ inputs.action == 'halt' && 'halt' || 'release' }}
   cancel-in-progress: false
 
 permissions:
