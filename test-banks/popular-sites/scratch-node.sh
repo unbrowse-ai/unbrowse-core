@@ -7,6 +7,10 @@
 #
 # Leaves <folder>/token (an agent key), <folder>/node.pid and <folder>/node.log. NODE, BROWSER_PROGRAM, CHROME and PORT
 # say what to run, where the defaults aren't right. Keep <folder> short: the browser's socket path holds it.
+#
+# ALLOW_HEADED=1 lets the node ask again in a window, as an owner's node may: the guards stop refusing `--headed` and a
+# launch without `--headless`, and the node runs with windows allowed (`UNBROWSE_HEADLESS=0`). Use it to check a site
+# whose door refuses a headless browser; the default run stays headless, as CI's does.
 set -eu
 
 dir=${1:?usage: scratch-node.sh <folder>}
@@ -15,6 +19,7 @@ root=$(cd "$here/../.." && pwd)
 node=${NODE:-${CARGO_TARGET_DIR:-$root/unbrowse-node/target}/debug/unbrowse-node}
 program=${BROWSER_PROGRAM:-${CARGO_TARGET_DIR:-$root/unbrowse-browser/cli/target}/debug/agent-browser}
 port=${PORT:-17810}
+headed=${ALLOW_HEADED:-0}
 
 mkdir -p "$dir"
 dir=$(cd "$dir" && pwd)
@@ -27,21 +32,21 @@ log=$dir/guard.log
 in_scratch() {
   env -i HOME="$dir/home" UNBROWSE_HOME="$home" TMPDIR="$dir/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
     UNBROWSE_BROWSER="$dir/guard-browser" UNBROWSE_DEVNET_PORT=$((port + 1)) UNBROWSE_DEVNET_FORK=none \
-    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 "$@"
+    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} "$@"
 }
 
 settings() {
   cat > "$home/settings.json" <<JSON
 {"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":$port,"storage_gb":1.0,
  "excluded":[],"share_routes":"off","share_notice_seen":true,"private_network":false,"terms_accepted":"2026-10-29",
- "peer_network":false,"light":true,"auto_update":false,"fetch_browser":$1,"headless_only":true,"passkeys":false,"passkeys_never":[],"max_fetch_usdc":0}
+ "peer_network":false,"light":true,"auto_update":false,"fetch_browser":$1,"headless_only":$([ "$headed" = 1 ] && echo false || echo true),"passkeys":false,"passkeys_never":[],"max_fetch_usdc":0}
 JSON
 }
 
 # The browser program: refuses a headed window, and a click in a walk's own session, which is only the mint's challenge path.
 cat > "$dir/guard-browser" <<GUARD
 #!/bin/sh
-for a in "\$@"; do
+[ "$headed" = 1 ] || for a in "\$@"; do
   [ "\$a" = --headed ] && { echo "REFUSED_HEADED \$*" >> "$log"; echo "the run's guard refused a headed window" >&2; exit 1; }
 done
 case " \$* " in
@@ -90,6 +95,7 @@ fi
 # Chrome itself: runs only headless. A window a walk asked for is logged, and what it would have done stays unknown.
 cat > "$dir/guard-chrome" <<GUARD
 #!/bin/sh
+[ "$headed" = 1 ] && { echo chrome_headed_launch >> "$log"; exec "$chrome" "\$@"; }
 for a in "\$@"; do
   case "\$a" in --headless*) echo chrome_headless_launch >> "$log"; exec "$chrome" "\$@" ;; esac
 done
