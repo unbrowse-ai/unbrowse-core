@@ -299,6 +299,9 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
                 Class::Minted { name } => Source::Session { name: name.clone() },
                 Class::Derived { origin } => Source::Response { origin: project_origin(origin, &templates) },
                 Class::Computed => Source::Browser,
+                // A producer is this node's own capture: a shared route says the value is the page's to make, and the
+                // node that receives it runs the step in its browser as it would for any computed value.
+                Class::Script { .. } => Source::Browser,
                 // An upload reads a file on this machine and makes a new id for every call: the owner's alone,
                 // so the route stays on this node (`run::call_with` refuses one this node didn't learn).
                 Class::File { .. } | Class::Fresh { .. } => return Err(refuse(format!("{at} belongs to an upload from this machine: a route that uploads isn't shared"))),
