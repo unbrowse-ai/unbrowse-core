@@ -13,10 +13,12 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from unbrowse import BOUNTY_UNIT, BadRequestError, NotFoundError, OwnerCommands, UnbrowseError, UnbrowseOwner, check_bounty_amount  # noqa: E402
+from unbrowse import BOUNTY_UNIT, AuthenticationError, BadRequestError, NotFoundError, OwnerCommands, UnbrowseError, UnbrowseOwner, check_bounty_amount  # noqa: E402
 from unbrowse.local import node_address, node_port, owner_token  # noqa: E402
 
 TOKEN = "owner-token"
+# The token the running node holds: a restart makes a fresh one (api.rs, ``owner_token``).
+NODE = {"token": TOKEN}
 SEEN = []
 MANIFEST = Path(__file__).resolve().parents[3] / "unbrowse-node" / "agent-api.json"
 
@@ -86,7 +88,7 @@ class Handler(BaseHTTPRequestHandler):
         SEEN.append({"method": self.command, "url": self.path, "headers": headers, "body": body})
         auth = headers.get("authorization")
         # A request without a token stands for one a proxy in front of the node would have signed.
-        if auth is not None and auth != f"Bearer {TOKEN}":
+        if auth is not None and auth != f"Bearer {NODE['token']}":
             return self._reply(401, {"error": "the owner's token only"})
         if self.command == "GET" and u.path == "/owner/events":
             self.send_response(200)
@@ -296,6 +298,24 @@ class OwnerTest(unittest.TestCase):
         got = list(self.owner().events())
         self.assertEqual(SEEN[-1]["url"], "/owner/events")
         self.assertEqual(got, [("open", None), ("activity", None), ("call", {"phase": "start", "route": "hn-search"}), ("eye", "not json")])
+
+    def test_events_called_again_after_a_restart_reads_the_nodes_fresh_token(self):
+        held = {"token": TOKEN}
+        o = UnbrowseOwner(token=lambda: held["token"], base_url=self.base)
+        self.assertEqual(next(o.events()), ("open", None))
+        self.addCleanup(NODE.update, token=TOKEN)
+        NODE["token"] = held["token"] = "the-next-start's-token"
+        self.assertEqual(next(o.events()), ("open", None))
+        self.assertEqual(last()["headers"]["authorization"], f"Bearer {NODE['token']}")
+        o.node_info()
+        self.assertEqual(last()["headers"]["authorization"], f"Bearer {NODE['token']}")
+
+    def test_a_token_held_as_text_is_refused_after_a_restart(self):
+        o = self.owner()
+        self.addCleanup(NODE.update, token=TOKEN)
+        NODE["token"] = "the-next-start's-token"
+        with self.assertRaises(AuthenticationError):
+            next(o.events())
 
     def test_every_command_the_node_answers_has_its_method(self):
         """The node writes agent-api.json from its one list of owner commands, and the client's methods are generated

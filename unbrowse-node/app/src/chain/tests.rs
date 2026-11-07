@@ -134,6 +134,40 @@ fn a_mainnet_deploy_never_assumes_the_deployer_takes_the_platform_share() {
     assert!(serde_json::to_string(&Existing::default()).is_ok_and(|j| !j.contains("platform")), "a file that names none stays as it was");
 }
 
+/// A rerun of a deploy that stopped partway keeps the books it made (the route stakes, the domain proofs, the bounties)
+/// only while the key still makes the Settlement they name once the rest are made. A write from the key since (another
+/// writer) has moved its nonce past it: the books name a Settlement the key can never make, and all are made again.
+#[test]
+fn books_are_kept_only_while_the_key_still_makes_the_settlement_they_name() {
+    let me = Address::repeat_byte(0x11);
+    let (stakes, domains, bounties) = (Some(Address::repeat_byte(1)), Some(Address::repeat_byte(2)), Some(Address::repeat_byte(3)));
+    assert_eq!(books_kept([None; 3], None, me, 10), ([None; 3], me.create(13)), "a first run names the contract after the three");
+    // Two books made at nonces 10 and 11, naming 13: at 12 the key makes the last book, and Settlement after it.
+    let named = me.create(13);
+    assert_eq!(books_kept([stakes, domains, None], Some(named), me, 12), ([stakes, domains, None], named));
+    assert_eq!(books_kept([stakes, domains, bounties], Some(named), me, 13), ([stakes, domains, bounties], named));
+    // Another write took nonce 12.
+    assert_eq!(books_kept([stakes, domains, None], Some(named), me, 13), ([None; 3], me.create(16)));
+    assert_eq!(books_kept([stakes, domains, bounties], Some(named), me, 14), ([None; 3], me.create(17)));
+    // Books recorded but gone from the chain (the caller passes only those still there) are made again.
+    assert_eq!(books_kept([None; 3], Some(named), me, 10), ([None; 3], me.create(13)));
+}
+
+/// A deploy starts only on a key with no write pending, and sends Settlement only at the address its books name: a
+/// write from another writer between them would leave Settlement refused by its own constructor, its gas spent.
+#[test]
+fn settlement_is_sent_only_where_its_books_expect_it() {
+    let me = Address::repeat_byte(0x11);
+    let next = me.create(13);
+    assert!(settlement_lands(me, 13, next).is_ok());
+    let e = settlement_lands(me, 14, next).unwrap_err();
+    assert!(e.contains("another write") && e.contains(&format!("{next:#x}")), "{e}");
+    assert!(key_is_quiet(me, 9, 9).is_ok());
+    let e = key_is_quiet(me, 9, 10).unwrap_err();
+    assert!(e.contains("1 write still pending"), "{e}");
+    assert!(key_is_quiet(me, 9, 12).unwrap_err().contains("3 writes still pending"));
+}
+
 /// A deployed Settlement pays the platform share to the address its network names, not the key that deployed it, and
 /// with none named to that key. `cargo test -p unbrowse-node-app platform_share_goes -- --ignored` (needs Anvil).
 #[tokio::test]
@@ -157,6 +191,52 @@ async fn the_platform_share_goes_to_the_address_named() {
         let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed");
         assert_eq!(LeanSettlement::new(file.deployment.unwrap().settlement, &p).platform().call().await.unwrap(), paid);
     }
+}
+
+/// A deploy that stopped partway is picked up by the next run: what it made and recorded is used, not made again, and
+/// the record goes once the deployment is written. A rerun asked with other values is refused before anything is sent.
+/// `cargo test -p unbrowse-node-app a_deploy_run_again -- --ignored` (needs Anvil).
+#[tokio::test]
+#[ignore = "needs Anvil"]
+async fn a_deploy_run_again_uses_what_the_last_run_made() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("deploy-resume");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    // No devnet port this machine may be using: every write here goes to this test's Anvil.
+    let _env = crate::testchain::Env::set(&[
+        ("UNBROWSE_CHAIN", "arc-testnet".into()),
+        ("UNBROWSE_RPC", anvil.url()),
+        ("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()),
+    ]);
+    let net = &arc::ARC_TESTNET;
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    let owner = owner_address(&operator).unwrap();
+    anvil.fund(owner).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    set_live(Some(l.clone()));
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { existing: Existing::default(), deployment: None, ..network_file(net).unwrap() }).unwrap();
+    let file = network_file(net).unwrap();
+    // A first run that stopped once it had made its test UNB.
+    let p = paying(owner_signer(&operator).unwrap(), DEPLOY_GAS).await.unwrap();
+    let unb = *UNB::deploy(&p).await.unwrap().address();
+    let asked = asked_of(&file.existing, None, None, escrow_wait(file.escrow_wait).unwrap(), &DEVNET_OPEN, LeakVerifier::Groth16);
+    let record = |asked: String| Progress { by: owner, chain_id: net.chain_id, asked, unb: Some(unb), ..Default::default() };
+    let at = deploying_path(net);
+    let read = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+
+    store::write_json(&at, &unbrowse_files::DEPLOYING, &record("another deploy".into())).unwrap();
+    let sent = read.get_transaction_count(owner).await.unwrap();
+    let e = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.unwrap_err();
+    assert!(e.contains("other values") && e.contains("deploying.json"), "{e}");
+    assert_eq!(read.get_transaction_count(owner).await.unwrap(), sent, "nothing was sent");
+
+    store::write_json(&at, &unbrowse_files::DEPLOYING, &record(asked)).unwrap();
+    let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed");
+    let d = file.deployment.unwrap();
+    assert_eq!(d.unb, unb, "the UNB the first run made");
+    assert_eq!(UnbPool::new(d.pool, &read).unb().call().await.unwrap(), unb, "and the pool trades it");
+    assert!(!at.exists(), "the record goes once the deployment is written");
 }
 
 /// UNB's v4 pool is named by all six of its variables or none; a partial set, or one that doesn't read, is refused
@@ -222,6 +302,21 @@ fn a_v4_pool_is_named_by_all_its_variables_or_none() {
     assert!(v4_guard(net, &arcs, &v, Some(PoolSeed { usdc: 1.0, unb: 1.0 })).unwrap_err().contains("seeds nothing"));
     let e = mainnet_guard(net, &Existing { unb: Some(lo), ..Existing { usdc: Some(net.usdc), ..Default::default() } }, None, None).unwrap_err();
     assert!(e.contains("UNBROWSE_ARC_MAINNET_V4_MANAGER"), "the refusal names the v4 way too: {e}");
+}
+
+/// The repayment comes out of the buffer before anything swaps, and a dry run never sees it (its base fee is zero). At
+/// Arc's 20 gwei floor and 6 decimals a batch repays 6,187 units with the next block's rise, so a quiet network's buffer
+/// of a few lines' burn share waits rather than cost the node a reverted transaction each pass.
+#[test]
+fn a_buffer_the_repayment_would_swallow_sends_no_batch() {
+    let gwei = 1_000_000_000;
+    assert!(!batch_pays(U256::from(6_187), 20 * gwei, 6), "all of it would go on the repayment");
+    assert!(batch_pays(U256::from(6_188), 20 * gwei, 6), "one unit left to swap");
+    assert!(!batch_pays(U256::ZERO, 0, 6), "an empty buffer has nothing to swap, base fee or not");
+    assert!(batch_pays(U256::from(1), 0, 6), "at a base fee of zero nothing is repaid");
+    let at_18 = 6_187_500_000_000_000u64;
+    assert!(!batch_pays(U256::from(at_18), 20 * gwei, 18), "the same gas on the devnet's 18 decimals");
+    assert!(batch_pays(U256::from(at_18 + 1), 20 * gwei, 18));
 }
 
 /// A claim on a line a wallet earned while it listed stakes the withheld half even after it left, and only it can take
@@ -1480,11 +1575,9 @@ async fn a_chain_the_node_did_not_start_is_never_taken_for_its_devnet() {
 #[test]
 fn the_verifier_checks_once_and_never_runs_repeated_refresh_checks() {
     let st = |lapse: u64| RouteStake { staked: 10.0, lapse, last_check: lapse.saturating_sub(CHECK_EVERY), ..Default::default() };
-    assert!(check_due(&st(0), 7, 0.0, 0.01), "never checked: initial check is due");
-    assert!(!check_due(&st(14), 10, 0.05, 0.01), "already checked: no repeated check");
-    assert!(!check_due(&st(14), 13, 0.05, 0.01), "spec §91: no synthetic refresh check before lapse");
-    assert!(!check_due(&st(14), 16, 0.02, 0.01), "spec §91: no synthetic refresh check after lapse; ongoing checks come from frecent users");
-    assert!(!check_due(&RouteStake::default(), 3, 1.0, 0.01), "nothing staked: no check");
+    assert!(check_due(&st(0)), "never checked: initial check is due");
+    assert!(!check_due(&st(14)), "spec §91: counting stake takes no refresh check; ongoing checks come from use");
+    assert!(!check_due(&RouteStake::default()), "nothing staked: no check");
 }
 
 
@@ -1776,6 +1869,25 @@ async fn only_failures_past_the_cap_are_claimed_on_a_local_chain() {
     let left = FailureCap::new(cap, &p).chargeableFailures(me, a, epoch, 9, 2).call().await.unwrap();
     assert!(left.is_zero(), "nothing more to charge");
     drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A node set to a network whose RPC isn't answering waits on that network: its lines, its folder and its RPC are that
+/// network's, never the devnet's, while it waits.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "sets the process's chain, which the tests beside it read"]
+async fn a_node_waiting_on_its_network_reads_that_networks_folder() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let home = crate::testchain::home("rpc-down");
+    let rpc = format!("http://127.0.0.1:{}", crate::testchain::free_port());
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", arc::ARC_TESTNET.name.into()), ("UNBROWSE_RPC", rpc.clone())]);
+    forget_live();
+    let chain = Chain::default();
+    assert!(chain.start().await.is_err(), "nothing answers there");
+    let (folder, at) = (dir(), url());
+    forget_live();
+    assert_eq!(folder, home.join(arc::ARC_TESTNET.name));
+    assert_eq!(at.as_str(), format!("{rpc}/"));
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2265,4 +2377,17 @@ async fn a_stuck_write_gives_way_and_a_kept_one_goes_again_once() {
     assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before + 5.0);
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A server keeps what a claim would pay (CHAIN-16): a key revoked in epoch 9 has `revokedAt` 10, and a line under a
+/// voucher of epoch 9 or earlier stays good, as does one of the epoch a key expires in.
+#[test]
+fn a_voucher_key_is_judged_at_its_vouchers_epoch() {
+    let (cap, day) = (U256::from(1u8), 100);
+    assert_eq!(voucher_refused(U256::ZERO, 0, 0, 9, day), Some("the agent isn't authorized by the payer"));
+    assert_eq!(voucher_refused(cap, 10, 0, 9, day), None, "the revoking epoch's vouchers stay claimable");
+    assert_eq!(voucher_refused(cap, 10, 0, 10, day), Some("the agent has been revoked"));
+    assert_eq!(voucher_refused(cap, 0, 950, 9, day), None, "expires inside the voucher's epoch");
+    assert_eq!(voucher_refused(cap, 0, 900, 9, day), Some("the agent's key has expired"));
+    assert_eq!(voucher_refused(cap, 0, 0, 9, day), None);
 }

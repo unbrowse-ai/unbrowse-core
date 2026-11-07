@@ -256,8 +256,13 @@ pub fn passphrase(keys: &dyn KeyStore) -> Result<Option<Record>, String> {
     Ok(Some(record))
 }
 
-/// Keeps `record` as the owner passphrase, readable by this user only.
+/// Keeps `record` as the owner passphrase, readable by this user only. A count of wrong tries goes beside it first, so
+/// `check` can read a count that is gone as one taken away. A count already there stays: setting a passphrase lifts no
+/// lock.
 pub fn keep_passphrase(record: &Record) -> Result<(), String> {
+    if !tries_file().exists() {
+        keep_tries(&Tries::default())?;
+    }
     let path = passphrase_file();
     let text = serde_json::to_string_pretty(record).map_err(|e| e.to_string())?;
     let part = path.with_extension("passphrase.part");
@@ -279,6 +284,11 @@ struct Tries {
     locked_until: u64,
 }
 
+fn keep_tries(tries: &Tries) -> Result<(), String> {
+    let path = tries_file();
+    unbrowse_files::private::write(&path, serde_json::to_string(tries).unwrap_or_default().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// One passphrase check at a time, so guesses can't run side by side.
 static CHECKING: Mutex<()> = Mutex::new(());
 
@@ -288,11 +298,16 @@ pub fn check(record: &Record, typed: &str) -> Result<bool, String> {
     let _one = CHECKING.lock().unwrap_or_else(|p| p.into_inner());
     let path = tries_file();
     let now = store::now();
-    // No file is no wrong guesses yet; a file that is there and can't be read counts as locked (and is written whole
-    // again below), so spoiling it never lifts a lock.
-    let mut tries: Tries = match std::fs::read(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Tries::default(),
-        read => read.ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or(Tries { wrong: 0, locked_until: now + LOCK_SECS }),
+    // A passphrase is set with its count beside it (`keep_passphrase`), so a count gone or spoiled was taken away: it
+    // counts as locked, and that lock is written, so it runs out instead of starting over at every check. Neither
+    // deleting nor spoiling the file lifts a lock, and a program guessing gains nothing by it.
+    let mut tries: Tries = match std::fs::read(&path).ok().and_then(|t| serde_json::from_slice(&t).ok()) {
+        Some(t) => t,
+        None => {
+            let locked = Tries { wrong: 0, locked_until: now + LOCK_SECS };
+            keep_tries(&locked)?;
+            locked
+        }
     };
     if tries.locked_until > now {
         return Err(format!(
@@ -309,7 +324,7 @@ pub fn check(record: &Record, typed: &str) -> Result<bool, String> {
             tries = Tries { wrong: 0, locked_until: now + LOCK_SECS };
         }
     }
-    unbrowse_files::private::write(&path, serde_json::to_string(&tries).unwrap_or_default().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    keep_tries(&tries)?;
     Ok(right)
 }
 
@@ -375,8 +390,12 @@ pub async fn confirm(id: String, passphrase: Option<String>) -> Result<String, S
     let mut all = waiting();
     let w = all.iter_mut().find(|w| w.id == id && w.answer.is_some()).ok_or_else(gone)?;
     if right {
-        let _ = w.answer.take().map(|tx| tx.send(true));
-        return Ok("allowed".into());
+        // The wait can run out as the answer comes: a yes no one heard allowed nothing, and the owner must not read
+        // that it did.
+        return match w.answer.take().map(|tx| tx.send(true)) {
+            Some(Ok(())) => Ok("allowed".into()),
+            _ => Err(gone()),
+        };
     }
     w.wrong += 1;
     if w.wrong >= TRIES_PER_QUESTION {
@@ -622,6 +641,72 @@ fn screen() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn owners_record() -> Record {
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        Record::new_with(&RootKey::load(&keys).unwrap(), "the owner's own words", 10).unwrap()
+    }
+
+    /// The count of wrong passphrases is what the lock stands on, so taking it away must not open the door: a program
+    /// guessing could delete it after every guess. A passphrase once set always has one.
+    #[test]
+    fn deleting_the_count_of_wrong_passphrases_never_lifts_the_lock() {
+        let _home = store::scratch_home("tries-gone");
+        let record = owners_record();
+        keep_passphrase(&record).unwrap();
+        for _ in 0..TRIES_BEFORE_LOCK {
+            assert_eq!(check(&record, "a guess at them"), Ok(false));
+        }
+        assert!(check(&record, "the owner's own words").unwrap_err().contains("too many wrong"));
+        std::fs::remove_file(tries_file()).unwrap();
+        assert!(check(&record, "the owner's own words").unwrap_err().contains("too many wrong"), "the file went, and the lock stays");
+    }
+
+    /// Setting a passphrase again keeps the count as it is, so a lock running stays running.
+    #[test]
+    fn setting_a_passphrase_starts_a_count_and_keeps_one_already_there() {
+        let _home = store::scratch_home("tries-set");
+        let record = owners_record();
+        keep_passphrase(&record).unwrap();
+        assert_eq!(check(&record, "the owner's own words"), Ok(true), "a passphrase just set takes its owner's words");
+        for _ in 0..TRIES_BEFORE_LOCK {
+            assert_eq!(check(&record, "a guess at them"), Ok(false));
+        }
+        keep_passphrase(&record).unwrap();
+        assert!(check(&record, "the owner's own words").is_err());
+    }
+
+    /// A lock read from a file that doesn't read is written down, so it runs out. Left unwritten it would restart at
+    /// every check, and the one way out would be to delete the file.
+    #[test]
+    fn a_spoiled_count_locks_for_a_while_not_for_good() {
+        let _home = store::scratch_home("tries-spoiled");
+        let record = owners_record();
+        keep_passphrase(&record).unwrap();
+        std::fs::write(tries_file(), "not a count").unwrap();
+        assert!(check(&record, "the owner's own words").unwrap_err().contains("too many wrong"));
+        let kept: Tries = serde_json::from_slice(&std::fs::read(tries_file()).unwrap()).expect("written whole again");
+        assert!(kept.locked_until > store::now());
+        std::fs::write(tries_file(), serde_json::to_string(&Tries { wrong: 0, locked_until: store::now() - 1 }).unwrap()).unwrap();
+        assert_eq!(check(&record, "the owner's own words"), Ok(true), "and it ran out");
+    }
+
+    /// The passphrase can be right and the question gone: its wait ran out as the answer came. The owner is told what
+    /// happened, never that something was allowed that no one heard.
+    #[test]
+    fn a_yes_no_one_waits_for_is_never_called_allowed() {
+        let home = store::scratch_home("confirm-gone");
+        let record = owners_record();
+        keep_passphrase(&record).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(rx);
+        waiting().push(Waiting { id: "no-one-left".into(), question: "a question".into(), until: store::now() + 60, record, wrong: 0, answer: Some(tx) });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_start(move || store::use_home(&home)).build().unwrap();
+        let said = rt.block_on(confirm("no-one-left".into(), Some("the owner's own words".into())));
+        waiting().retain(|w| w.id != "no-one-left");
+        assert!(said.is_err(), "{said:?}");
+    }
 
     /// External security review round 3, 2026-11-04. A dialog program that was started and then killed, crashed or
     /// ended in a way it never does for a real answer is the owner's no, never "couldn't show one": that would fall

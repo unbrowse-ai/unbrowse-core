@@ -4010,8 +4010,13 @@ fn join_output(handle: thread::JoinHandle<io::Result<Vec<u8>>>) -> Result<String
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// A timeout here ends the CLI, not the command: the daemon has it and goes on. So the caller is told it may have run,
+/// or an agent would read a failure and do it again, which for a payment step is a second payment.
 fn append_timeout_message(stderr: String, timeout_ms: u64) -> String {
-    let msg = format!("agent-browser command timed out after {}ms", timeout_ms);
+    let msg = format!(
+        "agent-browser command timed out after {}ms. The outcome is unknown: the session may still be running it, and it may have taken effect. Check the page before repeating it.",
+        timeout_ms
+    );
     if stderr.trim().is_empty() {
         msg
     } else {
@@ -4291,6 +4296,14 @@ mod tests {
     }
 
     use super::*;
+
+    /// The command outlives the CLI that timed out, so a timeout is never said as if nothing happened.
+    #[test]
+    fn a_timeout_says_the_command_may_have_run() {
+        let said = append_timeout_message(String::new(), 1000);
+        assert!(said.contains("timed out after 1000ms"), "{said}");
+        assert!(said.contains("may have taken effect"), "{said}");
+    }
 
     #[test]
     fn tools_list_contains_typed_tools() {

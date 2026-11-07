@@ -405,6 +405,9 @@ fn told(e: &unbrowse_learn::ReplayError, steps: usize) -> String {
             let said = unbrowse_learn::answer::site_said(body);
             if said.is_empty() { format!("the site answered {status}") } else { format!("the site answered {status}: {said}") }
         }
+        E::Failed { step, status, url, body } if (200..300).contains(status) && url::Url::parse(url).is_ok_and(|u| unbrowse_learn::page::a_door(*status, body, &u)) => {
+            format!("step {step} of {steps} answered {status} with the site's challenge for a person, not its page")
+        }
         E::Failed { step, status, .. } => format!("step {step} of {steps} answered {status}"),
         E::NeedsBrowser { step, .. } => format!("step {step} of {steps} needs a browser: the page computes a value it sends"),
         E::MissingInput(name) => format!("no value given for input `{name}`"),
@@ -752,6 +755,19 @@ mod tests {
         assert!(target.contains("DUMMY-BODY-2") && !target.contains("DUMMY-TOKEN-1"), "{target}");
         let transport = told(&ReplayError::Transport("error sending request for url (https://example.com/?session=DUMMY-TOKEN-1)".into()), 2);
         assert!(!transport.contains("DUMMY-TOKEN-1"));
+    }
+
+    /// A page the chain reads a value from that came back as the site's check for a person (served 202, as a hotel
+    /// site's WAF does) is said as that, never as a value missing at the next step.
+    #[test]
+    fn an_earlier_step_met_by_a_challenge_says_so() {
+        use unbrowse_learn::ReplayError;
+        let door = r#"<html><head><title>Human Verification</title><script src="https://token.awswaf.example/challenge.js"></script></head><body><div id="captcha-container"></div></body></html>"#;
+        let e = ReplayError::Failed { step: 1, url: "https://hotels.example/searchresults.html?ss=Bangkok".into(), status: 202, body: door.into() };
+        let said = told(&e, 2);
+        assert!(said.contains("step 1 of 2") && said.contains("challenge"), "{said}");
+        let plain = ReplayError::Failed { step: 1, url: "https://hotels.example/x".into(), status: 400, body: "{}".into() };
+        assert!(!told(&plain, 2).contains("challenge"));
     }
 
     /// What a bug report may say of a failed call is its variant, step and status: never the target's answer the

@@ -326,11 +326,14 @@ pub const KEPT_MANIFEST: Format = fields("kept-manifest", "kept-manifest.json");
 pub const DEVNET_NETWORK: Format = fields("devnet-network", "devnet/network.json");
 pub const DEPLOYMENT: Format = fields("deployment", "<chain>/deployment.json");
 pub const NETWORK: Format = fields("network", "networks/<network>.json");
+/// What a `chain deploy` under way has made, so a rerun picks up where it stopped (`app/src/chain/deploy.rs`).
+pub const DEPLOYING: Format = fields("deploying", "networks/<network>.deploying.json");
 pub const RECEIPTS: Format = items("receipts", "<chain>/receipts/<agent>-<epoch>.json");
 pub const OWED: Format = items("owed", "<chain>/owed.json");
 /// The payers a server stopped serving, and why: signed failure counts that contradict its lines, or an overdue
 /// backstop claim (spec §76.2 items 5 and 9).
 pub const REFUSED_PAYERS: Format = items("refused-payers", "<chain>/refused-payers.json");
+pub const SPENT_VOUCHERS: Format = items("spent-vouchers", "<chain>/spent-vouchers.json");
 pub const WATCHING: Format = items("watching", "<chain>/watching.json");
 /// The writes that must not go twice, from before each is sent until the chain says what became of it
 /// (`app/src/inflight.rs`).
@@ -389,9 +392,11 @@ pub const ALL: &[&Format] = &[
     &DEVNET_NETWORK,
     &DEPLOYMENT,
     &NETWORK,
+    &DEPLOYING,
     &RECEIPTS,
     &OWED,
     &REFUSED_PAYERS,
+    &SPENT_VOUCHERS,
     &WATCHING,
     &SENDING,
     &WITNESS,

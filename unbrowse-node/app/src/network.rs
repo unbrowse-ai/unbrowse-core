@@ -301,27 +301,48 @@ pub fn check_body_voucher(v: &BodyVoucher, d: &chain::Deployment, entry_id: Fixe
     Ok(v.agent)
 }
 
-/// The vouchers this process has released a body for, by agent and nonce, with the epoch each was for and its amount.
-/// Kept while the epoch is still accepted, so a voucher pays for one body, not for every ask it is resent with, and the
-/// bodies released to one key in an epoch stay within what its cap can still pay.
-static SPENT: Mutex<Vec<(Address, FixedBytes<32>, u64, U256)>> = Mutex::new(Vec::new());
+/// A voucher this server released a body for: its agent and nonce, the epoch it was for and its amount. Kept while the
+/// epoch is still accepted, so a voucher pays for one body, not for every ask it is resent with, and the bodies
+/// released to one key in an epoch stay within what its cap can still pay. Kept on disk (`<chain>/spent-vouchers.json`):
+/// a voucher's epoch outlasts the process, and one forgotten at a restart would buy a second body for a single line.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Spent {
+    agent: Address,
+    nonce: FixedBytes<32>,
+    epoch: u64,
+    amount: U256,
+}
 
-/// Marks a voucher spent, unless it already was, or unless the bodies this server has released to its agent in its
+fn spent_path() -> PathBuf {
+    chain::dir().join("spent-vouchers.json")
+}
+
+static SPENT: Mutex<()> = Mutex::new(());
+
+/// Adds `v` to `spent`, unless it is there already, or unless the bodies this server has released to its agent in its
 /// epoch and this one would come to more than `room`, what the key's cap can still pay that epoch (R1.22): the
 /// contract would pay no line past it, so the body would be served for nothing. Entries for epochs no longer accepted
 /// are dropped.
-fn spend(v: &BodyVoucher, epoch: u64, room: U256) -> Result<(), String> {
-    let mut spent = SPENT.locked();
-    spent.retain(|(_, _, e, _)| e + 1 >= epoch);
-    if spent.iter().any(|(a, n, _, _)| *a == v.agent && *n == v.nonce) {
+fn spent_with(spent: &mut Vec<Spent>, v: &BodyVoucher, epoch: u64, room: U256) -> Result<(), String> {
+    spent.retain(|s| s.epoch + 1 >= epoch);
+    if spent.iter().any(|s| s.agent == v.agent && s.nonce == v.nonce) {
         return Err("this voucher has already paid for a body".into());
     }
-    let released = spent.iter().filter(|(a, _, e, _)| *a == v.agent && *e == v.epoch).fold(U256::ZERO, |sum, s| sum.saturating_add(s.3));
+    let released = spent.iter().filter(|s| s.agent == v.agent && s.epoch == v.epoch).fold(U256::ZERO, |sum, s| sum.saturating_add(s.amount));
     if released.saturating_add(v.amount) > room {
         return Err("this voucher would take its agent past its cap for the epoch, so the contract wouldn't pay for the body".into());
     }
-    spent.push((v.agent, v.nonce, v.epoch, v.amount));
+    spent.push(Spent { agent: v.agent, nonce: v.nonce, epoch: v.epoch, amount: v.amount });
     Ok(())
+}
+
+/// Marks a voucher spent (`spent_with`), before the body goes out. A record that can't be read or kept refuses the body:
+/// the caller loses a try, and the other way the same voucher could buy again after a restart.
+fn spend(v: &BodyVoucher, epoch: u64, room: U256) -> Result<(), String> {
+    let _one = SPENT.locked();
+    let mut spent: Vec<Spent> = store::read_json_strict(&spent_path(), &unbrowse_files::SPENT_VOUCHERS)?;
+    spent_with(&mut spent, v, epoch, room)?;
+    store::write_json(&spent_path(), &unbrowse_files::SPENT_VOUCHERS, &spent)
 }
 
 /// Checks a body voucher as a server must before it releases the body (R1.22, R3.11, R7.5): what it says
@@ -404,7 +425,7 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
     // can't cover beside the lines of the same stream this node keeps already.
     let kept = chain::owed_of(v.payer).iter().filter(|o| o.agent == v.agent && o.epoch == v.epoch).fold(U256::ZERO, |sum, o| sum.saturating_add(o.amount));
     claimable_line(l.holders.len(), l.amount, v.cumulative, kept)?;
-    chain::check_agent(chain, v.payer, v.agent).await?;
+    chain::check_voucher_key(chain, v.payer, v.agent, v.epoch).await?;
     if !chain::proves(v.receiptsRoot, chain::line_leaf(&l), &paid.proof) {
         return Err("the line isn't in the voucher".into());
     }
@@ -468,6 +489,7 @@ static REFUSED: Mutex<()> = Mutex::new(());
 pub fn refuse(payer: Address, why: &str, now: u64) {
     let _one = REFUSED.locked();
     let mut all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
+    all.retain(|_, r| now < r.until);
     all.insert(format!("{payer:#x}"), Refused { why: why.into(), until: now + REFUSED_FOR });
     let _ = store::write_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS, &all);
     store::log_activity(&store::Activity {
@@ -657,6 +679,7 @@ mod tests {
     fn a_body_voucher_pays_for_one_body() {
         let d = domain(5042, Address::repeat_byte(1));
         let v = signed(&d);
+        let _home = crate::store::scratch_home("spent-once");
         spend(&v, 3, U256::MAX).unwrap();
         assert!(spend(&v, 3, U256::MAX).unwrap_err().contains("already paid"), "replayed");
         let fresh = signed(&d);
@@ -676,11 +699,39 @@ mod tests {
         let first = at(6, 40);
         let agent = first.agent;
         let mine = |v: BodyVoucher| BodyVoucher { agent, ..v };
+        let _home = crate::store::scratch_home("spent-cap");
         spend(&first, 40, U256::from(10)).unwrap();
         assert!(spend(&mine(at(5, 40)), 40, U256::from(10)).unwrap_err().contains("past its cap"), "6 + 5 over a room of 10");
         assert!(spend(&mine(at(4, 40)), 40, U256::from(10)).is_ok(), "6 + 4 fits");
         assert!(spend(&mine(at(5, 41)), 41, U256::from(10)).is_ok(), "another epoch starts again");
         assert!(spend(&mine(at(1, 40)), 41, U256::ZERO).unwrap_err().contains("past its cap"), "a cap already claimed in full pays nothing more");
+    }
+
+    /// A voucher pays for one body, and that doesn't end with the process that released it: its epoch is still accepted
+    /// after a restart, and what it bought still counts against its key's cap. `spend` holds nothing in memory.
+    #[test]
+    fn a_voucher_spent_before_a_restart_buys_nothing_after_it() {
+        let _home = crate::store::scratch_home("spent-restart");
+        let d = domain(5042, Address::repeat_byte(1));
+        let mut v = signed(&d);
+        v.agent = Address::repeat_byte(0x71);
+        v.epoch = 90;
+        v.amount = U256::from(6);
+        spend(&v, 90, U256::from(10)).unwrap();
+        assert!(spend(&v, 90, U256::from(10)).unwrap_err().contains("already paid"), "the same voucher again");
+        let fresh = BodyVoucher { nonce: FixedBytes::repeat_byte(0x72), ..v.clone() };
+        assert!(spend(&fresh, 90, U256::from(10)).unwrap_err().contains("past its cap"), "6 released before the restart, 6 more over a room of 10");
+    }
+
+    /// A refusal past its epochs is dropped at the next one kept, so the file doesn't grow for as long as the node runs.
+    #[test]
+    fn a_refusal_past_its_epochs_is_dropped_when_the_next_is_kept() {
+        let _home = crate::store::scratch_home("refused-pruned");
+        let (old, new) = (Address::repeat_byte(0x81), Address::repeat_byte(0x82));
+        refuse(old, "its counts contradict", 10);
+        refuse(new, "its counts contradict", 10 + REFUSED_FOR);
+        let all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
+        assert_eq!(all.keys().cloned().collect::<Vec<_>>(), [format!("{new:#x}")]);
     }
 
     #[test]

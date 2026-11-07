@@ -40,8 +40,6 @@ pub enum Judgment<'a> {
     Relevant { rows: &'a [ExchangeRow] },
     /// Which candidate origin is the real source of a value?
     Origin { value: &'a str, candidates: &'a [String] },
-    /// Is this response the site's real answer, or a block/error page?
-    RealContent { status: u16, body_head: &'a str },
 }
 
 /// One exchange as the judge sees it: a compact table row, not a dump.
@@ -63,6 +61,9 @@ pub struct ExchangeRow {
     pub carries: Vec<String>,
     /// Response top-level keys, capped: what it answers.
     pub answers: Vec<String>,
+    /// The answer's shape with no value in it (`results[48].title:str`): what its records are made of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shape: Vec<String>,
     /// The size of the answer's data, in bytes (a page's is its embedded state, not its markup).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub bytes: usize,
@@ -97,8 +98,74 @@ impl ExchangeRow {
         if self.says_back {
             s.push_str("; it says back what the page was asked for");
         }
+        if !self.carries.is_empty() {
+            s.push_str(&format!("; it sends {}", self.carries.join(", ")));
+        }
+        if !self.shape.is_empty() {
+            s.push_str(&format!("; shaped {}", self.shape.join(", ")));
+        }
         s
     }
+}
+
+/// The most a row says of a request's names, or of an answer's shape.
+const MOST_NAMES: usize = 12;
+const MOST_SHAPE: usize = 16;
+
+/// What a call sends, by name: its query's keys and the keys its body sends, never their values. A body's list places
+/// name nothing, so a key under one reads as the key alone.
+pub fn carried_names(e: &crate::trace::Exchange) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for s in crate::slots::slots(e) {
+        let name = match &s.loc {
+            crate::slots::Loc::Query(k) | crate::slots::Loc::Form(k) => k.clone(),
+            crate::slots::Loc::Json(p) => p.rsplit('/').find(|p| !p.is_empty() && !p.bytes().all(|b| b.is_ascii_digit())).unwrap_or_default().to_string(),
+            _ => continue,
+        };
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+        if names.len() == MOST_NAMES {
+            break;
+        }
+    }
+    names
+}
+
+/// An answer's shape as lines of `path:type`, a list's length in its brackets and its first record standing for it:
+/// the longest lists first, so what the row can hold is the records. Keys only: a key that reads as data (an id, a
+/// value the site keyed its map by) is left out, as is every value.
+pub fn shape_of(v: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    fn named(k: &str) -> bool {
+        let digits = k.bytes().filter(u8::is_ascii_digit).count();
+        !k.is_empty() && k.len() <= 32 && digits * 3 < k.len().max(1) && k.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+    }
+    fn walk(v: &Value, path: String, weight: usize, depth: usize, out: &mut Vec<(usize, String)>) {
+        match v {
+            Value::Array(a) => {
+                let path = format!("{path}[{}]", a.len());
+                match a.first() {
+                    Some(first) if depth < 6 => walk(first, path, weight.max(a.len()), depth + 1, out),
+                    _ => out.push((weight, path)),
+                }
+            }
+            Value::Object(o) if depth < 6 => {
+                for (k, x) in o.iter().filter(|(k, _)| named(k)).take(24) {
+                    walk(x, if path.is_empty() { k.clone() } else { format!("{path}.{k}") }, weight, depth + 1, out);
+                }
+            }
+            Value::Object(_) => out.push((weight, format!("{path}:object"))),
+            Value::String(_) => out.push((weight, format!("{path}:str"))),
+            Value::Number(_) => out.push((weight, format!("{path}:num"))),
+            Value::Bool(_) => out.push((weight, format!("{path}:bool"))),
+            Value::Null => {}
+        }
+    }
+    let mut lines = Vec::new();
+    walk(v, String::new(), 0, 0, &mut lines);
+    lines.sort_by_key(|l| std::cmp::Reverse(l.0));
+    lines.into_iter().take(MOST_SHAPE).map(|(_, l)| l).collect()
 }
 
 /// A judge's answer: the picked candidate (or yes/no), with Jev's calibrated
@@ -439,13 +506,6 @@ impl Judge for TypesafeJudge {
                     "criteria": candidates.iter().enumerate().map(|(i, c)| (i.to_string(), serde_json::json!(c))).collect::<serde_json::Map<String, serde_json::Value>>(),
                 }))],
             ),
-            Judgment::RealContent { status, body_head } => (
-                serde_json::json!({ "status": status, "body_head": body_head }),
-                vec![("real".to_string(), serde_json::json!({
-                    "type": "noul",
-                    "instructions": "Is this the site's real answer for the request (not a block, captcha, or error page)?",
-                }))],
-            ),
         };
         let offered: Vec<String> = questions
             .iter()
@@ -498,6 +558,36 @@ impl Judge for TypesafeJudge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The model reads an answer's shape and a request's names, never a value: the longest list first, its first record
+    /// standing for it, and a key that reads as data (an id the site keyed its map by) left out.
+    #[test]
+    fn a_row_says_shape_and_names_never_values() {
+        let v = serde_json::json!({"results": [{"title": "Tokyo hotel", "price": 120}, {"title": "b", "price": 9}], "ok": true, "a1b2c3d4e5": {"x": 1}});
+        let shape = shape_of(&v);
+        assert_eq!(shape[0], "results[2].title:str", "{shape:?}");
+        assert!(shape.contains(&"results[2].price:num".to_string()), "{shape:?}");
+        assert!(!shape.iter().any(|l| l.contains("Tokyo") || l.contains("a1b2c3d4e5")), "{shape:?}");
+        let mut e = crate::trace::Exchange {
+            method: "POST".into(),
+            url: url::Url::parse("https://stay.example/graphql?lang=en").unwrap(),
+            request_headers: vec![("content-type".into(), "application/json".into())],
+            request_body: Some(r#"{"variables":{"input":{"dest":"Tokyo","rooms":[{"adults":2}]}}}"#.into()),
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        let names = carried_names(&e);
+        for n in ["lang", "dest", "adults"] {
+            assert!(names.contains(&n.to_string()), "{names:?}");
+        }
+        assert!(!names.iter().any(|n| n.contains("Tokyo")), "{names:?}");
+        e.request_body = None;
+        assert_eq!(carried_names(&e), vec!["lang".to_string()]);
+    }
 
     fn rows() -> Vec<ExchangeRow> {
         vec![

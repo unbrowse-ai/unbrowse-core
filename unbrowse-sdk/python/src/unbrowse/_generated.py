@@ -348,6 +348,7 @@ class ChainStatus(TypedDict):
     network: str
     deployment: Optional[Deployment]
     settlement_missing: bool
+    payments: str
 
 
 class Checked(TypedDict):

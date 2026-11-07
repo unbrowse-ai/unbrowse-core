@@ -130,7 +130,7 @@ pub const Login = struct { site: []const u8 = "", account: []const u8 = "", kind
 pub const Restored = struct { address: []const u8 = "", previous: ?[]const u8 = null };
 
 pub const Deployment = struct { unb: []const u8 = "", settlement: []const u8 = "", chain_id: f64 = 0, block: f64 = 0 };
-pub const ChainStatus = struct { up: bool = false, @"error": ?[]const u8 = null, rpc: []const u8 = "", network: []const u8 = "devnet", deployment: ?Deployment = null, settlement_missing: bool = false };
+pub const ChainStatus = struct { up: bool = false, @"error": ?[]const u8 = null, rpc: []const u8 = "", network: []const u8 = "devnet", deployment: ?Deployment = null, settlement_missing: bool = false, payments: []const u8 = "starting" };
 pub const Earned = struct { entries: f64 = 0, holding: f64 = 0, lines: f64 = 0, by_day: []const [2]f64 = &.{} };
 pub const Wallet = struct {
     address: []const u8 = "",

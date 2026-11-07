@@ -165,6 +165,17 @@ pub fn plan(routes: &[Route], s: &Settings, since: Option<u64>) -> (Vec<String>,
     (ready.into_iter().map(|r| r.id.clone()).collect(), standing)
 }
 
+/// Today's count once a listing counted before its write failed with `error`. A failure that may have landed stays
+/// counted, so the cap holds however a write ended. One the node stopped itself for gas sent nothing, and it is tried
+/// again every pass until the funds come: counted, those tries would spend the day's listings on nothing.
+fn counted_after_failure(listed: u32, error: &str) -> u32 {
+    if chain::stopped_for_gas(error) {
+        listed.saturating_sub(1)
+    } else {
+        listed
+    }
+}
+
 /// How many routes the node listed by itself today, kept across restarts so a restart never resets the day's cap.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Today {
@@ -287,9 +298,16 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
                 listed.push(id);
             }
             Err(e) => {
-                let gas = e.contains("for gas");
+                let gas = chain::stopped_for_gas(&e);
                 eprintln!("sharing: listing {id}: {e}");
+                let listed_after = counted_after_failure(day.listed, &e);
                 state().failed.insert(id, (if gas { 0 } else { now }, e));
+                if listed_after != day.listed {
+                    day.listed = listed_after;
+                    if let Err(e) = store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &day) {
+                        store::tell_once(&today_path(), &format!("sharing: today's count wasn't corrected: {e}"));
+                    }
+                }
                 // Out of gas part way: the rest wait for the funds, the most used still first.
                 if gas {
                     break;
@@ -377,6 +395,7 @@ fn tell_preview(s: &Settings, standing: &HashMap<String, Waiting>) {
         tx: None,
         note: Some(note),
     });
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     s.share_preview_told = Some(store::now());
     let _ = store::save_settings(&s);
@@ -385,6 +404,7 @@ fn tell_preview(s: &Settings, standing: &HashMap<String, Waiting>) {
 /// The owner has looked at which routes the node will share and said go (`share_approve`): the first listing needn't
 /// wait out the day it told them (R2.8). Only a press of theirs comes here, never a window reading `share_status`.
 pub fn previewed() {
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     if !s.share_previewed {
         s.share_previewed = true;
@@ -484,6 +504,7 @@ pub fn notice(mode: ShareMode) -> Option<String> {
 /// Says the notice on the node's log the first time it runs with sharing on, and records that it did. The window
 /// shows the same once, and marks it seen the same way.
 pub fn announce() {
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     if s.share_notice_seen {
         return;
@@ -497,6 +518,15 @@ pub fn announce() {
 
 #[cfg(test)]
 mod tests {
+    /// A try the node stopped for gas sent nothing, so a node waiting on funds keeps today's listings for when they come.
+    #[test]
+    fn a_listing_stopped_for_gas_costs_the_day_nothing() {
+        let short = chain::needs_gas(&crate::arc::ARC_TESTNET, alloy::primitives::Address::repeat_byte(1), alloy::primitives::U256::ZERO, alloy::primitives::U256::from(1u64));
+        assert_eq!(counted_after_failure(3, &short), 2);
+        assert_eq!(counted_after_failure(3, "the RPC dropped the connection"), 3, "a write that may have landed stays counted");
+        assert_eq!(counted_after_failure(0, &short), 0);
+    }
+
     use super::*;
     use crate::store::{Listing, RouteStats};
 

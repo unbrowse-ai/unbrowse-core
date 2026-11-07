@@ -580,6 +580,12 @@ fn max_held(storage_gb: f64) -> usize {
     ((storage_gb * 1_000_000.0 / PER_ROUTE_KB) as usize).max(1)
 }
 
+/// Held while `held.json` is read, the chain is asked and the list is written back: `hold_tick` and a change notice
+/// (`share::recheck_held`) each keep the whole list across chain calls, so one could take back what the other wrote.
+/// Only the running node writes that file, so this is a lock of the process, and one a task can wait on: a file's lock
+/// held across those calls would stop a runtime thread.
+pub static HOLDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The §6 serving role, run on a tick: when the owner has turned on holding, the node finds other contributors' routes
 /// for the sites it already touches, registers as a holder on-chain and stores each so it serves them (earning the
 /// serving share when a seeker names it). Over the `storage_gb` bound it drops the oldest; turned off, or in light mode
@@ -593,6 +599,7 @@ fn max_held(storage_gb: f64) -> usize {
 /// rather than by its exact DHT position; holding by position is a follow-up (§26, §53).
 pub async fn hold_tick(node: &Arc<Node>) {
     use std::collections::BTreeSet;
+    let _one = HOLDS.lock().await;
     /// The owners whose holds this process has reconciled with the chain.
     static RECONCILED: std::sync::Mutex<BTreeSet<Address>> = std::sync::Mutex::new(BTreeSet::new());
     let s = store::load_settings();
@@ -610,6 +617,14 @@ pub async fn hold_tick(node: &Arc<Node>) {
             }
             Err(e) => eprintln!("holding: couldn't read the holds on the chain yet: {e}"),
         }
+    }
+    // A hold with no site to serve it under takes one of the node's places and serves nobody. A listing read later
+    // holds it again, with its site.
+    let (named, nameless): (Vec<_>, Vec<_>) = held.into_iter().partition(|h| unbrowse_net::site_of(&h.site).is_some());
+    held = named;
+    if !nameless.is_empty() {
+        held.extend(release_all(node, me, nameless).await);
+        changed = true;
     }
     if !s.hold_routes || s.light {
         let before = held.len();
@@ -985,6 +1000,31 @@ mod tests {
         hold_tick(&n).await;
         assert!(store::load_held().is_empty());
         assert!(!holds(entry(3)).await);
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A hold whose record a crash lost, on an entry this node holds no listing of, has no site to serve it under. Kept,
+    /// it would take one of the node's places for good and serve nobody: it is released, and a listing read later
+    /// holds the route again whole.
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn a_hold_with_no_site_gives_its_place_back() {
+        use crate::testchain;
+        let _one = testchain::one_at_a_time().await;
+        let home = testchain::home("holding-nameless");
+        let _env = testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let n = testchain::node("nameless");
+        n.chain.start().await.expect("the devnet");
+        let mut set = store::load_settings();
+        set.hold_routes = true;
+        store::save_settings(&set).unwrap();
+        let me = chain::owner_address(n.keys.as_ref()).unwrap();
+        let entry = format!("{:#x}", FixedBytes::<32>::repeat_byte(4));
+        chain::hold_entry(&n.chain, n.keys.as_ref(), &entry, true).await.unwrap();
+        hold_tick(&n).await;
+        assert!(store::load_held().is_empty(), "{:?}", store::load_held().iter().map(|h| h.site.clone()).collect::<Vec<_>>());
+        assert!(!chain::is_holding(&n.chain, me, &entry).await.unwrap(), "and the chain agrees");
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
     }

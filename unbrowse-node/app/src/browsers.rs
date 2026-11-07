@@ -320,6 +320,12 @@ pub fn view() -> View {
     }
 }
 
+/// `work`'s result, a panic in it included: left to end the thread, `running` would stay set and no fetch would start
+/// again until the node restarts.
+fn unpanicked<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err("fetching the browser stopped on a panic: try again".into()))
+}
+
 /// Fetches what the browser lacks ([`install`]) on its own thread; the window hears `browser` when it starts and when
 /// it ends. A fetch already running is left to finish.
 pub fn download(node: Arc<crate::Node>) {
@@ -332,7 +338,7 @@ pub fn download(node: Arc<crate::Node>) {
     }
     node.events.emit("browser", ());
     std::thread::spawn(move || {
-        let result = install(None);
+        let result = unpanicked(|| install(None));
         match &result {
             Ok(did) => did.iter().for_each(|l| eprintln!("browser: {l}")),
             Err(e) => eprintln!("browser: fetching the browser failed: {e}"),
@@ -922,6 +928,15 @@ mod tests {
 
 #[cfg(test)]
 mod profile_tests {
+
+    /// A panic in a fetch is a failed fetch: the window says so, and it can be tried again.
+    #[test]
+    fn a_fetch_that_panics_is_a_fetch_that_failed() {
+        let failed = crate::browsers::unpanicked(|| -> Result<(), String> { panic!("a package made no sense") });
+        assert!(failed.unwrap_err().contains("try again"));
+        assert_eq!(crate::browsers::unpanicked(|| Ok::<u32, String>(1)), Ok(1));
+    }
+
 
 
     /// A node killed between the program moving and its version being written must not leave a release's name on another

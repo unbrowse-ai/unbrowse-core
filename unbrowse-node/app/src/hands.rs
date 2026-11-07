@@ -100,8 +100,52 @@ pub enum Answer {
 static ASKS: Mutex<Vec<(Ask, oneshot::Sender<Answer>)>> = Mutex::new(Vec::new());
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The sites whose page the owner holds: they took it, and haven't given it back.
-static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The sites whose page the owner holds, and when their window last showed it was there: they took it, and haven't
+/// given it back.
+static HELD: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+/// How long a page stays the owner's with nothing from their window. A window can go without saying so (a crash, a lid
+/// closed), and one click must not then refuse every agent on the site until the node restarts.
+const HELD_QUIET: Duration = Duration::from_secs(900);
+
+fn quiet_too_long(touched: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(touched) >= HELD_QUIET
+}
+
+/// Gives back the pages whose window went quiet: the flow ends where the owner took it, as a give-back ends it, and the
+/// owner reads what happened.
+fn lapse_held() {
+    let now = Instant::now();
+    let mut held = HELD.locked();
+    let quiet: Vec<String> = held.iter().filter(|(_, t)| quiet_too_long(*t, now)).map(|(s, _)| s.clone()).collect();
+    if quiet.is_empty() {
+        return;
+    }
+    held.retain(|(_, t)| !quiet_too_long(*t, now));
+    drop(held);
+    for site in quiet {
+        crate::learn::end_flow(&site);
+        store::log_activity(&Activity {
+            at: store::now(),
+            who: "You".into(),
+            site,
+            what: "The page went back to the agents: nothing came from your window for 15 minutes".into(),
+            kind: "hands".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: None,
+        });
+    }
+}
+
+/// The owner's window is there for `site`.
+fn touch_held(site: &str) {
+    if let Some((_, t)) = HELD.locked().iter_mut().find(|(s, _)| s == site) {
+        *t = Instant::now();
+    }
+}
 
 /// Whether the owner holds a page or is asked for something: a restart would cut either short.
 pub fn owner_busy() -> bool {
@@ -142,11 +186,28 @@ pub fn parse_ask(args: &[String]) -> Result<(String, Duration), String> {
 /// `tab` is the asking session's tab of the site's browser, the page the window shows them. `told` hears the ask once
 /// it is waiting.
 pub async fn ask(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, pay: Option<Pay>, told: impl FnOnce(&Ask)) -> Answer {
+    waits_on_owner(site, tab, why, agent, wait, pay, false, told).await.unwrap_or(Answer::NoAnswer)
+}
+
+/// [`ask`], unless `site`'s page is already waiting on the owner: read and joined under one lock, since reaching the
+/// owner takes a while and two asks checked before it would both go on. `None` when it was.
+pub async fn ask_alone(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, told: impl FnOnce(&Ask)) -> Option<Answer> {
+    waits_on_owner(site, tab, why, agent, wait, None, true, told).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn waits_on_owner(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, pay: Option<Pay>, alone: bool, told: impl FnOnce(&Ask)) -> Option<Answer> {
     let (tx, rx) = oneshot::channel();
     let now = store::now();
     let n = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let a = Ask { id: format!("ask-{now}-{n}"), site: site.to_string(), why: why.to_string(), agent: agent.to_string(), asked_at: now, expires_at: now + wait.as_secs(), pay, tab: tab.map(String::from) };
-    ASKS.locked().push((a.clone(), tx));
+    {
+        let mut asks = ASKS.locked();
+        if alone && asks.iter().any(|(x, _)| x.site == site) {
+            return None;
+        }
+        asks.push((a.clone(), tx));
+    }
     // The ask leaves the list however the wait ends: answered, timed out, or dropped because the agent's request went
     // away. Left behind, it would hold the site's page for an agent that is no longer waiting.
     struct Leaves(String);
@@ -157,7 +218,7 @@ pub async fn ask(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Du
     }
     let _leaves = Leaves(a.id.clone());
     told(&a);
-    tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok).unwrap_or(Answer::NoAnswer)
+    Some(tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok).unwrap_or(Answer::NoAnswer))
 }
 
 /// How long an ask waits for the owner's window to come up, once it has been opened, before saying the owner can't
@@ -237,6 +298,17 @@ pub fn answer(site: &str, how: Answer) -> usize {
     answer_where(site, how, |_| true)
 }
 
+/// Whether a give-back that says `how`, approving `approved`, ends a payment among `asks` of `site`: an ask for a payment
+/// it leaves waiting isn't what this give-back did.
+fn ends_a_payment<'a>(mut asks: impl Iterator<Item = &'a Ask>, site: &str, how: Answer, approved: Option<&Pay>) -> bool {
+    asks.any(|a| a.site == site && a.pay.is_some() && answers(a, how, approved))
+}
+
+/// Whether a give-back that says `how`, approving `approved`, answers `a`.
+fn answers(a: &Ask, how: Answer, approved: Option<&Pay>) -> bool {
+    how != Answer::Done || a.pay.as_ref().is_none_or(|p| approved == Some(p))
+}
+
 /// `answer`, for the asks on `site` that `which` picks; the rest wait on.
 fn answer_where(site: &str, how: Answer, which: impl Fn(&Ask) -> bool) -> usize {
     let mut asks = ASKS.locked();
@@ -251,7 +323,7 @@ fn answer_where(site: &str, how: Answer, which: impl Fn(&Ask) -> bool) -> usize 
 
 /// Why an agent's command on `site` waits, if the page is the owner's now: they hold it, or an agent asked for them.
 pub fn busy(site: &str) -> Option<String> {
-    if HELD.locked().iter().any(|s| s == site) {
+    if held(site) {
         return Some(format!("the owner has {site}'s page in the node's window: wait until they give it back (ask_owner answers when they do)"));
     }
     ASKS.locked()
@@ -267,7 +339,8 @@ pub fn asking_tab(site: &str) -> Option<String> {
 
 /// Whether the owner holds `site`'s page.
 pub fn held(site: &str) -> bool {
-    HELD.locked().iter().any(|s| s == site)
+    lapse_held();
+    HELD.locked().iter().any(|(s, _)| s == site)
 }
 
 // ---- where a click lands, what a key is ----
@@ -416,7 +489,10 @@ pub fn walk_of(site: &str) -> String {
 
 /// The latest picture of `walk` (`hands:<site>`).
 pub fn frame(walk: &str) -> Option<Vec<u8>> {
-    walk.starts_with("hands:").then(|| FRAMES.get(walk)).flatten()
+    let site = walk.strip_prefix("hands:")?;
+    // A window fetching pictures is a window that is there.
+    touch_held(site);
+    FRAMES.get(walk)
 }
 
 /// The line to the page of the site the owner is watching.
@@ -467,6 +543,7 @@ pub async fn watch(site: &str, events: &Events) -> Result<Value, String> {
     .await
     .map_err(|e| e.to_string())?;
     // The picture already shows this site's page: kept, unless another session's tab has come to the front.
+    touch_held(site);
     if let Some(w) = current(site).filter(|w| front.as_ref().is_none_or(|f| *f == w.target)) {
         *w.touched.locked() = Instant::now();
         return Ok(state(site, &w));
@@ -585,6 +662,9 @@ async fn pictures(w: Watch, mut stop_rx: oneshot::Receiver<()>, events: Events) 
             },
         }
     };
+    // The picture can stop with typing unfinished (the window's screen closed, a page the owner still holds): what was
+    // typed is put away now, while the line to the page can still read the field.
+    end_typing(&w).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), w.client.send_command("Page.stopScreencast", None, Some(&w.session))).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), w.client.send_command("Target.detachFromTarget", Some(json!({ "sessionId": w.session })), None)).await;
     w.client.close().await;
@@ -616,6 +696,7 @@ pub async fn input(site: &str, ev: &Value, events: &Events) -> Result<Value, Str
         }
     };
     *w.touched.locked() = Instant::now();
+    touch_held(site);
     // What the owner types goes to the page, and a script an agent left on it could hear it: nothing typed reaches a
     // page an agent's script ran in. Looking, scrolling and clicking still work.
     if matches!(ev["kind"].as_str(), Some("text" | "key")) {
@@ -688,10 +769,10 @@ pub async fn input(site: &str, ev: &Value, events: &Events) -> Result<Value, Str
 /// what the owner does now.
 fn take(site: &str, events: &Events) {
     let mut held = HELD.locked();
-    if held.iter().any(|s| s == site) {
+    if held.iter().any(|(s, _)| s == site) {
         return;
     }
-    held.push(site.to_string());
+    held.push((site.to_string(), Instant::now()));
     drop(held);
     crate::learn::end_flow(site);
     store::log_activity(&Activity {
@@ -720,9 +801,10 @@ async fn end_typing(w: &Watch) {
 
 async fn read_what_was_typed(w: &Watch) {
     let run = std::mem::take(&mut *RUN.locked());
-    let field = match w.client.send_command("Runtime.evaluate", Some(json!({ "expression": FOCUS_JS, "returnByValue": true })), Some(&w.session)).await {
-        Ok(v) => field_of(&v),
-        Err(_) => Field::Unknown,
+    let asked = w.client.send_command("Runtime.evaluate", Some(json!({ "expression": FOCUS_JS, "returnByValue": true })), Some(&w.session));
+    let field = match tokio::time::timeout(Duration::from_secs(2), asked).await {
+        Ok(Ok(v)) => field_of(&v),
+        _ => Field::Unknown,
     };
     // A field that holds a secret the owner didn't type here (a password manager's fill, typing before the window
     // looked) is a secret all the same.
@@ -731,19 +813,38 @@ async fn read_what_was_typed(w: &Watch) {
         return;
     }
     let page = w.url.locked().clone();
-    for secret in secrets_of(&field, &typed) {
-        let (site, page) = (w.site.clone(), page.clone());
+    put_away(&w.site, secrets_of(&field, &typed), &page).await;
+}
+
+/// `secrets` leave the walk record of `site`, and every reply says them as the owner's.
+async fn put_away(site: &str, secrets: Vec<String>, page: &str) {
+    for secret in secrets {
+        let (s, page) = (site.to_string(), page.to_string());
         let forgot = tokio::task::spawn_blocking(move || {
             // Said as the owner's in every reply whether or not the record could be rewritten.
-            crate::browse::owner_typed(&site, &secret, &page);
-            crate::browse::forget(&site, &secret)
+            crate::browse::owner_typed(&s, &secret, &page);
+            crate::browse::forget(&s, &secret)
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
         if let Err(why) = forgot {
-            forget_failed(&w.site, &why);
+            forget_failed(site, &why);
         }
     }
+}
+
+/// Typing on `site` with no line to its page left to read the field through: what was typed may be a secret, and is
+/// taken for one.
+async fn put_away_unread(site: &str) {
+    let run = {
+        let mut run = RUN.locked();
+        if run.site != site {
+            return;
+        }
+        std::mem::take(&mut *run)
+    };
+    put_away(site, secrets_of(&Field::Unknown, &run.text), &run.page).await;
+    crate::browse::owner_done_typing(site);
 }
 
 /// What the owner typed couldn't be taken out of the site's walk record: the owner hears it, the learner's flow
@@ -786,22 +887,23 @@ pub async fn give_back(site: &str, how: Answer, events: &Events) -> Result<Value
 }
 
 async fn give_back_inner(site: &str, how: Answer, approved: Option<&Pay>, events: &Events) -> Result<Value, String> {
-    if let Some(w) = current(site) {
-        end_typing(&w).await;
+    match current(site) {
+        Some(w) => end_typing(&w).await,
+        None => put_away_unread(site).await,
     }
     let was_held = {
         let mut held = HELD.locked();
         let before = held.len();
-        held.retain(|s| s != site);
+        held.retain(|(s, _)| s != site);
         before != held.len()
     };
     // Approving a payment leaves the page as the agent had it: the flow it is learning carries on through the
     // checkout. Only a turn in which the owner held the page (and may have typed into it) is cut out of the flow.
-    let paying = ASKS.locked().iter().any(|(a, _)| a.site == site && a.pay.is_some());
+    let paying = ends_a_payment(ASKS.locked().iter().map(|(a, _)| a), site, how, approved);
     if was_held || !paying {
         crate::learn::end_flow(site);
     }
-    let answered = answer_where(site, how, |a| how != Answer::Done || a.pay.as_ref().is_none_or(|p| approved == Some(p)));
+    let answered = answer_where(site, how, |a| answers(a, how, approved));
     if was_held || answered > 0 {
         let what = match (paying, how == Answer::Declined) {
             (true, false) => "Approved the payment",
@@ -860,6 +962,65 @@ pub async fn list() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window that went away without giving the page back ends its hold: one click no longer refuses every agent on
+    /// the site until the node restarts. A window that still shows the page keeps it.
+    #[test]
+    fn a_page_goes_back_once_the_owners_window_goes_quiet() {
+        let _home = store::scratch_home("held-quiet");
+        let long_ago = Instant::now().checked_sub(HELD_QUIET + Duration::from_secs(1)).expect("the clock has run this long");
+        HELD.locked().push(("quiet.example".to_string(), long_ago));
+        HELD.locked().push(("still.example".to_string(), long_ago));
+        touch_held("still.example");
+        assert!(busy("still.example").is_some(), "the owner's window is there");
+        assert!(busy("quiet.example").is_none());
+        assert!(!held("quiet.example"));
+        HELD.locked().retain(|(s, _)| s != "still.example");
+    }
+
+    /// The picture stopping before the give-back (the window's screen closed) used to skip the secrets' clean-up, and a
+    /// later submit put what was typed into the walk record. With no line to read the field, what was typed is taken for
+    /// a secret at the give-back.
+    #[test]
+    fn typing_left_unread_when_the_picture_stopped_is_put_away_at_the_give_back() {
+        let home = store::scratch_home("typed-unread");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        RUN.locked().push("unread.example", "https://unread.example/code", "typed-Secret-77");
+        rt.block_on(give_back("unread.example", Answer::Done, &Events::default())).unwrap();
+        assert!(crate::browse::secrets_of("unread.example").iter().any(|(secret, name)| secret == "typed-Secret-77" && name == BY_OWNER));
+        assert!(RUN.locked().text.is_empty());
+    }
+
+    fn asked(site: &str, card: Option<&str>) -> Ask {
+        let pay = card.map(|c| Pay { card: c.into(), merchant: site.into(), route: None, inputs: Vec::new(), over: None });
+        Ask { id: "a".into(), site: site.into(), why: "".into(), agent: "a".into(), asked_at: 0, expires_at: 0, pay, tab: None }
+    }
+
+    /// The owner's plain give-back of a page with a payment still waiting on it approved nothing, and the log says what
+    /// happened: a done that leaves a payment waiting isn't "Approved the payment". A decline ends it, and one approved does.
+    #[test]
+    fn a_plain_give_back_never_reads_as_approving_a_payment() {
+        let asks = [asked("pay.example", None), asked("pay.example", Some("visa"))];
+        let ends = |how, approved: Option<&Pay>| ends_a_payment(asks.iter(), "pay.example", how, approved);
+        assert!(!ends(Answer::Done, None));
+        assert!(ends(Answer::Declined, None));
+        assert!(ends(Answer::Done, asks[1].pay.as_ref()));
+        assert!(!ends_a_payment(asks.iter(), "other.example", Answer::Declined, None));
+    }
+
+    /// Two agents' asks for one page, both past the check before either waits: the second hears the page is taken.
+    #[tokio::test]
+    async fn only_one_ask_for_a_page_waits_on_the_owner() {
+        let _home = store::scratch_home("one-ask");
+        let first = tokio::spawn(async { ask_alone("one.example", None, "first", "a", Duration::from_secs(30), |_| {}).await });
+        while !asks().iter().any(|a| a.site == "one.example") {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(ask_alone("one.example", None, "second", "b", Duration::from_secs(30), |_| {}).await, None);
+        assert_eq!(answer("one.example", Answer::Declined), 1, "the one ask");
+        assert_eq!(first.await.unwrap(), Some(Answer::Declined));
+    }
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()

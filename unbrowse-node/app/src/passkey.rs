@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_browser_core::cdp::client::CdpClient;
 use base64::Engine;
@@ -241,6 +241,7 @@ fn flag(env: Option<&str>, setting: bool) -> bool {
 
 /// Turns passkeys on or off in the owner's settings.
 pub fn set_enabled(on: bool) -> Result<(), String> {
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     s.passkeys = on;
     store::save_settings(&s)
@@ -320,6 +321,7 @@ fn open(sealer: &Sealer, p: &Passkey) -> Result<Secret, String> {
 
 /// Keeps a credential in `dir`'s vault, sealed. The same credential again replaces its entry.
 fn keep(dir: &Path, sealer: &Sealer, s: &Secret, how: How) -> Result<Passkey, String> {
+    let _held = store::hold_file(&file(dir))?;
     let mut all = list_in(dir);
     let id = short_id(&s.credential_id);
     let mut p = Passkey { id: id.clone(), site: s.rp_id.clone(), account: s.user_name.clone(), created: store::now(), used: None, how, sealed: String::new() };
@@ -337,6 +339,7 @@ fn secrets_for(dir: &Path, sealer: &Sealer, site: &str) -> Vec<(Passkey, Secret)
 
 /// Writes a passkey's new signature counter back, sealed, and when it was used.
 fn set_count(dir: &Path, sealer: &Sealer, id: &str, count: u64, used: Option<u64>) -> Result<(), String> {
+    let _held = store::hold_file(&file(dir))?;
     let mut all = list_in(dir);
     let p = all.iter_mut().find(|p| p.id == id).ok_or("no such passkey")?;
     let mut s = open(sealer, p)?;
@@ -352,6 +355,7 @@ fn set_count(dir: &Path, sealer: &Sealer, id: &str, count: u64, used: Option<u64
 
 /// Removes a passkey from `dir`'s vault.
 pub fn remove_in(dir: &Path, id: &str) -> Result<View, String> {
+    let _held = store::hold_file(&file(dir))?;
     let mut all = list_in(dir);
     let i = all.iter().position(|p| p.id == id.trim()).ok_or("no such passkey: `unbrowse-node passkey list` names them")?;
     let gone = all.remove(i);
@@ -641,6 +645,8 @@ struct Guard {
     /// owner asked for.
     armed: Mutex<Option<(u64, How)>>,
     alive: AtomicBool,
+    /// Its watcher reached the browser: what a second caller finding this guard waits for.
+    up: AtomicBool,
     /// Only refuses passkey prompts, with no authenticator: a site the vault has a login for and no passkey. Nothing
     /// can be made or signed here, and a guard with the authenticator takes over when one is wanted.
     bare: bool,
@@ -690,7 +696,8 @@ fn holds_scripts_in(dir: &Path, site: &str) -> bool {
 }
 
 /// Refuses the node's authenticator to `site`'s browser while a tab an agent's script ran in is open there: what the
-/// script left behind (a timer, a listener) could ask the authenticator once it holds a passkey.
+/// script left behind (a timer, a listener) could ask the authenticator once it holds a passkey. Asked as a guard starts
+/// and again before a passkey goes onto a page: a guard already watching takes one the owner imports or enrols later.
 fn no_script_left_behind(site: &str, browser: &Browser) -> Result<(), String> {
     if matches!(browser, Browser::Node) && crate::browse::script_may_have_run_on_any(|s| fits(s, site)) {
         return Err(format!(
@@ -710,20 +717,26 @@ fn watch(site: &str, browser: &Browser, ws: Option<String>, sealer: Sealer, dir:
 /// [`watch`], or with `bare` a guard that only refuses passkey prompts. A bare guard gives way to one that holds
 /// passkeys: it ends on its next tick, and it never had an authenticator to leave behind.
 fn watch_as(site: &str, browser: &Browser, ws: Option<String>, sealer: Sealer, dir: PathBuf, bare: bool) -> Result<Arc<Guard>, String> {
-    let g = {
+    let found = {
         // Registered before it is up, so two browse commands at once start one guard, not two authenticators.
         let mut all = GUARDS.locked();
         all.retain(|g| g.alive.load(Ordering::SeqCst));
-        if let Some(g) = all.iter().find(|g| g.site == site && g.at == browser.name()) {
-            if bare || !g.bare {
-                return Ok(g.clone());
+        match all.iter().find(|g| g.site == site && g.at == browser.name()).cloned() {
+            Some(g) if bare || !g.bare => Ok(g),
+            other => {
+                if let Some(g) = other {
+                    g.alive.store(false, Ordering::SeqCst);
+                    all.retain(|g| g.alive.load(Ordering::SeqCst));
+                }
+                let g = Arc::new(Guard { site: site.to_string(), at: browser.name(), armed: Mutex::new(None), alive: AtomicBool::new(true), up: AtomicBool::new(false), bare });
+                all.push(g.clone());
+                Err(g)
             }
-            g.alive.store(false, Ordering::SeqCst);
-            all.retain(|g| g.alive.load(Ordering::SeqCst));
         }
-        let g = Arc::new(Guard { site: site.to_string(), at: browser.name(), armed: Mutex::new(None), alive: AtomicBool::new(true), bare });
-        all.push(g.clone());
-        g
+    };
+    let g = match found {
+        Ok(g) => return once_up(g),
+        Err(g) => g,
     };
     let (ready, up) = std::sync::mpsc::channel();
     let (g2, browser) = (g.clone(), browser.clone());
@@ -738,6 +751,10 @@ fn watch_as(site: &str, browser: &Browser, ws: Option<String>, sealer: Sealer, d
         };
         let done = rt.block_on(run(&g2, &browser, ws, &sealer, &dir, &ready));
         g2.alive.store(false, Ordering::SeqCst);
+        // An enrolment the owner asked for ended with its browser: they are told, or they wait on a passkey no one keeps.
+        if matches!(g2.armed.locked().take(), Some((until, How::Manual)) if until > now_ms()) {
+            note(&dir, "This node", &g2.site, "Stopped waiting to enrol a passkey: its browser went away", None);
+        }
         if let Err(e) = done {
             let _ = ready.send(Err(e.clone()));
             eprintln!("passkeys: {}: {e}", g2.site);
@@ -750,6 +767,19 @@ fn watch_as(site: &str, browser: &Browser, ws: Option<String>, sealer: Sealer, d
     };
     g.alive.store(false, Ordering::SeqCst);
     Err(up)
+}
+
+/// `g`, once the watcher another caller started has reached the browser, as a guard this caller started itself is
+/// returned: a guard that isn't up yet refuses nothing and holds nothing.
+fn once_up(g: Arc<Guard>) -> Result<Arc<Guard>, String> {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !g.up.load(Ordering::SeqCst) {
+        if !g.alive.load(Ordering::SeqCst) || Instant::now() >= until {
+            return Err("the browser's DevTools didn't answer".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(g)
 }
 
 /// Signs in with stored passkeys in the node's browser for `site`, if the vault holds any for it: called around every
@@ -990,6 +1020,8 @@ struct Watcher<'a> {
     /// public key and nothing else holds their private key: a page's authenticator can go at any time (another DevTools
     /// session leaving turns it off), so they wait here, off any page's say, and each pass tries again.
     unkept: HashMap<String, (How, Secret)>,
+    /// Kept passkeys are being held off the page: a script may have run on the site (`no_script_left_behind`).
+    held_off: bool,
 }
 
 const EVENTS: &[&str] =
@@ -1004,8 +1036,9 @@ async fn run(g: &Guard, browser: &Browser, ws: Option<String>, sealer: &Sealer, 
     let cdp = CdpClient::connect(&ws).await.map_err(|e| format!("couldn't reach the browser's DevTools: {e}"))?;
     let mut events = cdp.subscribe_methods(EVENTS);
     cdp.send_command("Target.setDiscoverTargets", Some(json!({ "discover": true })), None).await?;
-    let mut w = Watcher { cdp, guard: g, browser, sealer, dir, pages: HashMap::new(), known: HashMap::new(), heard: HashMap::new(), refused: HashSet::new(), unkept: HashMap::new() };
+    let mut w = Watcher { cdp, guard: g, browser, sealer, dir, pages: HashMap::new(), known: HashMap::new(), heard: HashMap::new(), refused: HashSet::new(), unkept: HashMap::new(), held_off: false };
     w.reconcile().await?;
+    g.up.store(true, Ordering::SeqCst);
     let _ = ready.send(Ok(()));
     let mut tick = tokio::time::interval(Duration::from_millis(750));
     loop {
@@ -1300,7 +1333,14 @@ impl Watcher<'_> {
 
         // Loading: every kept passkey on every page, at its latest counter.
         let missing = held.values().any(|on| kept.iter().any(|id| on.get(id).is_none_or(|(_, c)| self.known.get(id).is_some_and(|k| c < k))));
-        if missing {
+        let left_behind = if missing { no_script_left_behind(self.site(), self.browser).err() } else { None };
+        // Said once, not each tick: the passkey waits in the vault until those tabs are closed.
+        match &left_behind {
+            Some(why) if !self.held_off => eprintln!("passkeys: {why}"),
+            _ => {}
+        }
+        self.held_off = left_behind.is_some();
+        if missing && left_behind.is_none() {
             for (p, mut s) in secrets_for(self.dir, self.sealer, self.site()) {
                 let count = s.sign_count.max(self.known.get(&p.id).copied().unwrap_or(0));
                 s.sign_count = count;
@@ -1325,8 +1365,9 @@ impl Watcher<'_> {
         }
 
         // Every page's script learns what the authenticator now holds: the kept passkeys loaded above, so never one that
-        // won't open. A page told of that one sends a sign-in to an authenticator with nothing to answer it.
-        let n = secrets_for(self.dir, self.sealer, self.site()).len();
+        // won't open (a page told of that one sends a sign-in to an authenticator with nothing to answer it), or none it
+        // can be trusted to hold while they are kept off it.
+        let n = if self.held_off { 0 } else { secrets_for(self.dir, self.sealer, self.site()).len() };
         let targets: Vec<String> = self.pages.keys().cloned().collect();
         for t in targets {
             if let Some(mut page) = self.pages.remove(&t) {
@@ -1476,7 +1517,7 @@ mod tests {
         // Enrolment windows, with no passkey kept yet.
         let empty = temp("scripts-empty");
         let guard = |site: &str, how: How| {
-            let g = Arc::new(Guard { site: site.into(), at: Browser::Node.name(), armed: Mutex::new(Some((now_ms() + 60_000, how))), alive: AtomicBool::new(true), bare: false });
+            let g = Arc::new(Guard { site: site.into(), at: Browser::Node.name(), armed: Mutex::new(Some((now_ms() + 60_000, how))), alive: AtomicBool::new(true), up: AtomicBool::new(true), bare: false });
             GUARDS.locked().push(g.clone());
             g
         };
@@ -1501,6 +1542,28 @@ mod tests {
         assert!(refused.contains("script ran"), "{refused}");
         assert!(no_script_left_behind("scripted-pk.example", &Browser::At("9222".into())).is_ok(), "a browser the owner named is theirs");
         assert!(no_script_left_behind("clean-pk.example", &Browser::Node).is_ok());
+    }
+
+    /// A site's credential exists only here, so a write that takes back another's loses it for good, and a removal put
+    /// back by a counter brings a passkey the owner deleted back to life (TRUST-08.1).
+    #[test]
+    fn two_writers_of_the_passkeys_lose_nothing() {
+        let (dir, keys) = (temp("two-writers"), root());
+        let sealer = sealer(&keys).unwrap();
+        std::thread::scope(|t| {
+            for w in 0..4 {
+                let (dir, sealer) = (&dir, &sealer);
+                t.spawn(move || {
+                    for i in 0..10 {
+                        let mut c = credential();
+                        c["credentialId"] = json!(format!("{}{w}{i}", c["credentialId"].as_str().unwrap()));
+                        keep(dir, sealer, &Secret::from_cdp(&c).unwrap(), How::Manual).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(list_in(&dir).len(), 40, "every passkey kept is there");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1875,6 +1938,62 @@ const signin = (n = 5) => tries(n, async (signal) => {
         wait_for("the page hearing it holds nothing", || page_says(&rt, &cdp, &session, "window.__unbrowseHeld") == json!(0));
         rt.block_on(cdp.close());
         drop(chrome);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A passkey that reaches the vault after a guard started, with an agent's script on the site meanwhile, stays off the
+    /// page: the authenticator signs with no one present, so what the script left there could use it.
+    #[test]
+    fn a_passkey_imported_after_a_script_ran_stays_off_the_authenticator() {
+        let (dir, keys) = (temp("e2e-late-passkey"), root());
+        let page = format!("http://localhost:{}/", serve_demo());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let first = Chrome::launch("e2e-late-first");
+        enrol_in("localhost", &Browser::At(first.ws.clone()), 5, &keys, dir.clone()).unwrap();
+        run_on_page(&rt, &first.ws, &page, "register()").expect("the site registers a passkey");
+        wait_for("the vault keeping the passkey", || list_in(&dir).len() == 1);
+        drop(first);
+        let vault = std::fs::read(file(&dir)).unwrap();
+        std::fs::remove_file(file(&dir)).unwrap();
+
+        // The guard starts with no script on the site and nothing to hold.
+        let second = Chrome::launch("e2e-late-second");
+        let g = watch("localhost", &Browser::Node, Some(second.ws.clone()), sealer(&keys).unwrap(), dir.clone()).unwrap();
+        crate::browse::mark_scripted("localhost", "tab-of-a-script");
+        std::fs::write(file(&dir), &vault).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(run_on_page(&rt, &second.ws, &page, "signin()").is_err(), "no passkey reached the page");
+        g.alive.store(false, Ordering::SeqCst);
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A second caller finds a guard still on its way up: it waits for it, as the caller who started it does. A guard
+    /// that doesn't come up is an error, never a guard that holds nothing.
+    #[test]
+    fn a_guard_on_its_way_up_is_waited_for() {
+        let guard = || Arc::new(Guard { site: "up.example".into(), at: "node".into(), armed: Mutex::new(None), alive: AtomicBool::new(true), up: AtomicBool::new(false), bare: false });
+        let (g, started) = (guard(), Instant::now());
+        let later = g.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            later.up.store(true, Ordering::SeqCst);
+        });
+        assert!(once_up(g).is_ok());
+        assert!(started.elapsed() >= Duration::from_millis(300), "it waited");
+        let gone = guard();
+        gone.alive.store(false, Ordering::SeqCst);
+        assert!(once_up(gone).is_err());
+    }
+
+    /// The browser going away ends an enrolment the owner asked for, and they hear it.
+    #[test]
+    fn an_enrolment_whose_browser_goes_away_is_said() {
+        let (dir, keys) = (temp("e2e-enrol-gone"), root());
+        let chrome = Chrome::launch("e2e-enrol-gone");
+        enrol_in("localhost", &Browser::At(chrome.ws.clone()), 5, &keys, dir.clone()).unwrap();
+        drop(chrome);
+        wait_for("the owner being told", || std::fs::read_to_string(dir.join("activity.jsonl")).unwrap_or_default().contains("Stopped waiting to enrol"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

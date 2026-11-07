@@ -314,15 +314,23 @@ fn sessions() -> Vec<SessionView> {
     out
 }
 
-/// Signs the node out of a site by dropping its jar; the next call to that site walks it again.
+/// Signs the node out of a site by dropping its jar and the host's browser profile; the next call to that site walks it
+/// again. The profile holds the same session: left behind, the next walk would mint it straight back into the jar. A
+/// browser open on the site holds it too, so it has to be closed first.
 fn forget_session(host: String) -> Result<(), String> {
     if !is_host(&host) {
         return Err(format!("not a host: {host}"));
     }
+    if browse::profile_in_use(&host).is_some() {
+        return Err(format!("{host}'s browser is open and holds the session: close it first, then sign out"));
+    }
     std::fs::remove_file(store::jar_path(&host)).map_err(|e| e.to_string())?;
     // What was forgotten is forgotten whole: how far the jar's cookies went goes with them.
     let _ = std::fs::remove_file(store::jar_scope_path(&host));
-    Ok(())
+    match std::fs::remove_dir_all(store::profile_dir(&host)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("the session is gone from calls, but {host}'s browser profile stays: {e}")),
+        _ => Ok(()),
+    }
 }
 
 // ---- settings ----
@@ -332,6 +340,7 @@ fn settings() -> store::Settings {
 }
 
 fn save_settings(mut settings: store::Settings) -> Result<store::Settings, String> {
+    let _held = store::settings_held();
     // A window saves the whole object from its last read, which can predate an acknowledgement made from a shell.
     settings.terms_accepted = store::load_settings().terms_accepted;
     store::check_max_fetch(settings.max_fetch_usdc)?;
@@ -350,6 +359,7 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
 
 /// The owner answers the first-run screen. Only here and in `unbrowse-node terms accept` is an acknowledgement made.
 fn accept_terms(keep_off: bool) -> Result<store::Settings, String> {
+    let _held = store::settings_held();
     let s = terms::acknowledged(store::load_settings(), keep_off);
     store::save_settings(&s)?;
     Ok(s)
@@ -361,7 +371,12 @@ fn routes() -> Vec<store::Route> {
     store::load_routes()
 }
 
+/// Deletes a route of the owner's. One live on the network goes through delisting first: its entry names this record,
+/// peers pay for it, and with the record gone nothing here could delist it, so the entry would stay on the chain for good.
 fn delete_route(id: String) -> Result<(), String> {
+    if store::load_route(&id).is_some_and(|r| r.listing.is_some_and(|l| l.live)) {
+        return Err("this route is live on the network: delist it first (Manage in My routes, the `delist_route` command, or `unbrowse-node share delist` for every route), then delete it".into());
+    }
     store::delete_route(&id)
 }
 
@@ -371,6 +386,7 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     share::still_listed(node, &route).await.map_err(|n| n.why())?;
     // And only while its body keeps the owner's session on the route's own site, the check every agent call makes.
     share::bound(&route)?;
+    share::may_run_kept(node, &route)?;
     crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), node.key()?)?;
     let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs, false)?;
     let started = run::CallEvent::start(&route, "You", None);
@@ -387,9 +403,13 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     // Another contributor's route the rule refused was never sent: its body is set aside and the kept copy let go, as
     // for an agent's call (`api::call`), so the owner isn't handed it again either (R2.28).
     if let (Ok(res), Some(f)) = (&r, &kept.fetched) {
-        if let Some(why) = &res.refused {
-            node.share.set_aside(&f.content_id, why);
-            share::drop_cached(node, &kept).await;
+        match &res.refused {
+            Some(why) if share::refused_for_what_it_says(&kept) => {
+                node.share.set_aside(&f.content_id, why);
+                share::drop_cached(node, &kept).await;
+            }
+            Some(why) => node.share.rest(&f.content_id, why),
+            None => {}
         }
     }
     node.events.emit("activity", ());
@@ -891,12 +911,15 @@ struct ChainStatus {
     /// A live network that answers but has no Settlement this node can use: payments aren't open there yet. Never on
     /// the devnet, whose contracts the node deploys itself.
     settlement_missing: bool,
+    /// Whether payments work (`money::payments`): the windows show this, and work out nothing of their own.
+    payments: &'static str,
 }
 
 fn chain_status(node: St) -> ChainStatus {
     let d = node.chain.deployment.locked().clone();
     let mut error = node.chain_error.locked().clone();
     let mut settlement_missing = false;
+    let live = node.chain.network().is_some();
     let (network, rpc) = match node.chain.network() {
         Some(net) => {
             // On a live network the chain can be up with no Settlement to use yet: that is why the money is down.
@@ -906,7 +929,8 @@ fn chain_status(node: St) -> ChainStatus {
         }
         None => (chain::DEVNET.to_string(), "Local devnet (Anvil)".into()),
     };
-    ChainStatus { up: d.is_some(), error, rpc, network, deployment: d, settlement_missing }
+    let payments = money::payments(live, d.is_some(), settlement_missing, error.is_some());
+    ChainStatus { up: d.is_some(), error, rpc, network, deployment: d, settlement_missing, payments }
 }
 
 async fn wallet(node: St<'_>) -> Result<chain::WalletView, String> {
@@ -1045,13 +1069,16 @@ async fn run_check_through_with(node: &Arc<Node>, id: &str, through: alloy::prim
     Ok(Checked { route: id.to_string(), entry, claim, stake })
 }
 
-/// The verifier (R6.27): every route this node stakes on is checked once its stake would lapse within the coming
-/// epoch, or less often when what the stake earned there since its last check doesn't repay a check's price
-/// (`chain::check_due`). Runs with each claim pass.
+/// The verifier (R6.27): a route this node stakes on is checked while its stake there isn't counting
+/// (`chain::check_due`). One check is all it needs, so this spends nothing on a route already counted (spec §91). Runs
+/// with each claim pass.
 async fn verify_pass(node: &Arc<Node>) {
     let Ok(epoch) = chain::current_epoch(&node.chain).await else { return };
     for id in store::load_stakes() {
         let Ok(st) = chain::route_stake(&node.chain, match node.key() { Ok(k) => k, Err(_) => return }, &id).await else { continue };
+        if !chain::check_due(&st) {
+            continue;
+        }
         // The route's entry, by its key: the owner may have named the route by its id or by the key itself.
         let Ok(key) = chain::route_key(&id) else { continue };
         let Ok(mut book) = autostake::load() else { return };
@@ -1062,19 +1089,6 @@ async fn verify_pass(node: &Arc<Node>) {
             Ok(v) => v.fee,
             _ => continue,
         };
-        // What this stake can expect from the pool over the next window, from what a unit of stake earned over the last.
-        let Ok(pool) = chain::route_pool(&node.chain, key).await else { continue };
-        let delta = autostake::window_delta(book.acc.get(&format!("{key:#x}")), epoch, pool.acc);
-        let decimals = node.chain.deployed().map(|d| d.usdc_decimals).unwrap_or(18);
-        let expected = autostake::expected_take(delta, st.staked, pool.counted, st.counts, decimals);
-        if !chain::check_due(&st, epoch, expected, price) {
-            if st.lapse != 0 && st.lapse <= epoch + 1 && st.lapse > epoch && book.skipped.get(&id) != Some(&epoch) {
-                autostake_skip(&id, expected, price);
-                book.skipped.insert(id.clone(), epoch);
-                let _ = store::write_json(&store::home().join("auto-stake.json"), &unbrowse_files::AUTO_STAKE, &book);
-            }
-            continue;
-        }
         // A route the agent picked spends the check budget (§74.1 item 5).
         let rk = format!("{key:#x}");
         if book.picks.contains_key(&rk) {
@@ -1095,7 +1109,7 @@ async fn verify_pass(node: &Arc<Node>) {
                 ms: None,
                 unb: None,
                 tx: c.claim,
-                note: Some(format!("stake counts until epoch {}", c.stake.lapse)),
+                note: Some("its stake counts from the next epoch's close, until it is taken off".into()),
             }),
             Err(e) => store::log_activity(&store::Activity {
                 at: store::now(),
@@ -1111,22 +1125,6 @@ async fn verify_pass(node: &Arc<Node>) {
             }),
         }
     }
-}
-
-/// Says once, in the activity, that a staked route was left to lapse: a refresh fetch wouldn't repay itself.
-fn autostake_skip(id: &str, expected: f64, price: f64) {
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: "verifier".into(),
-        site: String::new(),
-        what: format!("Let route {id} lapse"),
-        kind: "bond".into(),
-        result: "skipped".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(format!("a refresh fetch costs {price} USDC and the next window's expected pool take is {expected:.6}")),
-    });
 }
 
 /// The routes and entries this wallet backs, and the risk of backing them (spec §74.1 item 5).
@@ -1375,7 +1373,8 @@ struct RouteChain {
     fee: f64,
     held: bool,
     /// This node's stake on the route (R6.24 to R6.27): UNB staked, whether it counts, USDC earned to collect, the epoch
-    /// of its last check and the one it lapses at, and stake taken off and still cooling.
+    /// of its last check, `lapse` (the chain's name for the epoch it began counting; stake doesn't lapse), and stake
+    /// taken off and still cooling.
     staked: f64,
     stake_counts: bool,
     pool_earned: f64,
@@ -1639,6 +1638,7 @@ fn browser_cli(args: &[String]) -> i32 {
             0
         }
         ["fetch", on @ ("on" | "off")] => {
+            let _held = store::settings_held();
             let mut s = store::load_settings();
             s.fetch_browser = *on == "on";
             match store::save_settings(&s) {
@@ -1657,6 +1657,7 @@ fn browser_cli(args: &[String]) -> i32 {
             0
         }
         ["headless", on @ ("on" | "off")] => {
+            let _held = store::settings_held();
             let mut s = store::load_settings();
             s.headless_only = *on == "on";
             match store::save_settings(&s) {
@@ -1843,6 +1844,7 @@ fn update_cli(args: &[String]) -> i32 {
             return 0;
         }
         [c, which] if c == "channel" && (which == "auto" || update::Channel::parse(which).is_some()) => {
+            let _held = store::settings_held();
             let mut s = store::load_settings();
             s.update_channel = update::Channel::parse(which).map(|c| c.name().to_string());
             return match store::save_settings(&s) {
@@ -1870,7 +1872,7 @@ fn update_cli(args: &[String]) -> i32 {
             println!("up to date: {} on {}", s.running, s.channel.as_deref().unwrap_or("stable"));
         }
     };
-    match owner_call_within("update_now", serde_json::json!({}), std::time::Duration::from_secs(600)) {
+    match owner_ask("update_now", serde_json::json!({}), std::time::Duration::from_secs(600)) {
         Ok(v) => match serde_json::from_value::<serde_json::Value>(v) {
             Ok(v) => {
                 let s = update::Status {
@@ -1888,8 +1890,9 @@ fn update_cli(args: &[String]) -> i32 {
                 1
             }
         },
-        // No node to ask: check here, and the node runs what this fetched when it starts.
-        Err(e) if e.starts_with("start the node first") || e.starts_with("the node isn't answering") => {
+        // No node to ask: check here, and the node runs what this fetched when it starts. A node that refused, or is
+        // still checking past the wait, is running, and a second check beside it would fetch the release twice.
+        Err(Unanswered::NoNode(_)) => {
             if !update::released() {
                 eprintln!("this node was built from source, so it doesn't update itself");
                 return 1;
@@ -1908,7 +1911,7 @@ fn update_cli(args: &[String]) -> i32 {
                 }
             }
         }
-        Err(e) => {
+        Err(Unanswered::Node(e)) => {
             eprintln!("{e}");
             1
         }
@@ -1922,16 +1925,16 @@ fn restart_cli(args: &[String]) -> i32 {
         eprintln!("usage: unbrowse-node restart");
         return 2;
     }
-    match owner_call("restart", serde_json::json!({})) {
+    match owner_ask("restart", serde_json::json!({}), std::time::Duration::from_secs(60)) {
         Ok(v) => {
             println!("restarting into {} once no call is under way", v["into"].as_str().unwrap_or(update::RUNNING));
             0
         }
-        Err(e) if e.starts_with("start the node first") || e.starts_with("the node isn't answering") => {
+        Err(Unanswered::NoNode(_)) => {
             eprintln!("the node isn't running: `unbrowse start` starts it");
             1
         }
-        Err(e) => {
+        Err(Unanswered::Node(e)) => {
             eprintln!("{e}");
             1
         }
@@ -2337,6 +2340,7 @@ fn agent_user_remove(yes: bool) -> Result<String, String> {
 /// light mode on (`light`) or off (`full`). Turning it off, and either mode, take effect when the node next starts;
 /// turning it on, as soon as the running node sees it.
 fn network_cli(args: &[String]) -> i32 {
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     let said = match args.first().map(String::as_str) {
         None => {
@@ -2408,6 +2412,7 @@ fn earn_from_use(on: bool, budget_unb: Option<f64>) -> Result<Earning, String> {
         (true, Some(b)) if b.is_finite() && b > 0.0 => b,
         (true, _) => return Err(NEEDS_BUDGET.into()),
     };
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     let was = s.auto_stake();
     s.auto_stake_unb = budget;
@@ -2483,6 +2488,7 @@ fn auto_stake_cli(args: &[String]) -> i32 {
 /// it. Agents spend up to it on their own, with nothing to approve; an entry over it is passed over. The running node
 /// reads it at every call, so a change holds at once.
 fn max_fetch_cli(args: &[String]) -> i32 {
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     let said = match args {
         [] => {
@@ -2540,6 +2546,7 @@ fn share_cli(args: &[String]) -> i32 {
         [] | ["status"] => share_show(),
         [mode] if build_config::share_mode(Some(mode)).is_some() => {
             let mode = build_config::share_mode(Some(mode)).expect("checked");
+            let _held = store::settings_held();
             let mut s = store::load_settings();
             s.share_routes = mode;
             // Choosing a mode is the notice's point made: it needn't be shown again.
@@ -2556,6 +2563,7 @@ fn share_cli(args: &[String]) -> i32 {
         ["route", id, on @ ("on" | "off")] => share_route_cli(id, *on == "on"),
         ["per-day", n] => match n.trim().parse::<u32>() {
             Ok(n) => {
+                let _held = store::settings_held();
                 let mut s = store::load_settings();
                 s.list_per_day = Some(n);
                 store::save_settings(&s).map(|_| println!("from now the node lists at most {n} route{} a day by itself", if n == 1 { "" } else { "s" }))
@@ -2659,8 +2667,8 @@ fn sign_in_cli(args: &[String]) -> i32 {
                     if let Some(e) = st["error"].as_str() {
                         return Err(e.to_string());
                     }
-                    if st["owner"].is_string() {
-                        println!("linked {} to this node", st["owner"].as_str().unwrap_or_default());
+                    if let Some(owner) = finished_link(&st) {
+                        println!("linked {owner} to this node");
                         linked = true;
                         break;
                     }
@@ -2713,6 +2721,7 @@ fn chain_cli(args: &[String]) -> i32 {
         None => chain_show(),
         Some("deploy") => deploy_args(&args[1..]).and_then(|(seed, open)| chain_deploy(seed, &open)),
         Some(name) if args.len() == 1 && chain::names().contains(&name) => {
+            let _held = store::settings_held();
             let mut s = store::load_settings();
             s.chain = name.into();
             store::save_settings(&s).map(|_| {
@@ -2805,6 +2814,11 @@ fn chain_deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues) -> Resu
     let chain::Mode::Live(l) = chain::chosen()? else {
         return Err("`chain deploy` is for a live chain (`unbrowse-node chain arc-testnet` first); the devnet deploys its own contracts when it starts".into());
     };
+    // The node writes with the key this deploy signs with (claims, stakes, its heartbeat). One of its writes landing
+    // between the contracts that name Settlement and Settlement itself takes the nonce Settlement was to go at.
+    if listening_here(store::api_port()) {
+        return Err("the node is running here, and it writes with the key a deploy signs with: stop it first (quit the app, or stop its service), deploy, then start it again".into());
+    }
     let keys = root_store()?;
     let owner = open_identity(keys.as_ref())?.address;
     println!("deploying Settlement, and the tokens and pool the network's file doesn't name, on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
@@ -2826,6 +2840,11 @@ fn chain_deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues) -> Resu
     println!("for every node on {}, put this in unbrowse-node/app/networks/{}.json:", l.net.name, l.net.name);
     println!("{}", serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?);
     Ok(())
+}
+
+/// Whether something takes connections on this machine's `port`: the node, when it is the node's API port.
+fn listening_here(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), std::time::Duration::from_secs(1)).is_ok()
 }
 
 /// `unbrowse-node vault …`: the owner's logins from a shell, with no window: the same ones the window's Vault shows. Nothing here needs the node running. Revealing a password stays in the window: a shell's scrollback
@@ -3111,9 +3130,9 @@ fn passkey_cli(args: &[String]) -> i32 {
             Ok(())
         }),
         "enrol" | "enroll" if args.len() >= 2 => {
-            let wait = passkey::enrol_wait_secs(opt("--wait").and_then(|w| w.parse().ok()).unwrap_or(600));
+            let (minutes, wait) = enrol_span(opt("--wait").and_then(|w| w.parse().ok()).unwrap_or(600));
             let before: Vec<String> = passkey::list().into_iter().map(|p| p.id).collect();
-            let body = serde_json::json!({ "site": a(1), "cdp": opt("--cdp"), "minutes": wait.div_ceil(60).max(1) });
+            let body = serde_json::json!({ "site": a(1), "cdp": opt("--cdp"), "minutes": minutes });
             owner_call("passkey_enrol", body).and_then(|armed| {
                 println!("waiting up to {wait}s: {}", armed["how"].as_str().unwrap_or_default());
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(wait);
@@ -3147,6 +3166,18 @@ fn passkey_cli(args: &[String]) -> i32 {
     }
 }
 
+/// The wallet a sign-in under way has linked, once it has: until it ends, `owner` is the link from before.
+fn finished_link(status: &serde_json::Value) -> Option<&str> {
+    (status["waiting"] != true).then(|| status["owner"].as_str()).flatten()
+}
+
+/// How long `passkey enrol` arms the site, in whole minutes as the node takes it (1 to 30, `passkey::arm`), and how long
+/// the command waits, in seconds: the same span. A shorter wait would say nothing was kept while a passkey could still be.
+fn enrol_span(asked: u64) -> (u64, u64) {
+    let minutes = passkey::enrol_wait_secs(asked).div_ceil(60).max(1);
+    (minutes, minutes * 60)
+}
+
 /// One owner command on the running node, as the window sends it.
 fn owner_call(cmd: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
     owner_call_within(cmd, body, std::time::Duration::from_secs(60))
@@ -3154,21 +3185,53 @@ fn owner_call(cmd: &str, body: serde_json::Value) -> Result<serde_json::Value, S
 
 /// The same, waiting up to `wait` for the answer.
 fn owner_call_within(cmd: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
-    let token = std::fs::read_to_string(store::home().join("owner.token")).map_err(|_| "start the node first (`unbrowse-node` or the app)".to_string())?;
-    let url = format!("http://127.0.0.1:{}/owner/{cmd}", store::api_port());
-    let r = reqwest::blocking::Client::new()
-        .post(url)
-        .bearer_auth(token.trim())
-        .json(&body)
-        .timeout(wait)
-        .send()
-        .map_err(|_| "the node isn't answering: start it first (`unbrowse-node` or the app)".to_string())?;
+    owner_ask(cmd, body, wait).map_err(String::from)
+}
+
+/// Why an owner command came back with no answer to use. Only `NoNode` says the node isn't running: a command that
+/// does the work itself when there is no node (`update`) must never do it beside one that refused, or that is still on
+/// it past the wait. Told apart by what the connection did, never by the words of the error.
+#[derive(Debug)]
+enum Unanswered {
+    /// No node to ask: none has started here (no owner token), or nothing takes a connection on its port.
+    NoNode(String),
+    /// The node took the command: it refused it, its answer didn't read, or it is still on it past the wait.
+    Node(String),
+}
+
+impl From<Unanswered> for String {
+    fn from(a: Unanswered) -> String {
+        match a {
+            Unanswered::NoNode(e) | Unanswered::Node(e) => e,
+        }
+    }
+}
+
+/// One owner command on the running node, waiting up to `wait`, with why it failed told apart (`Unanswered`).
+fn owner_ask(cmd: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, Unanswered> {
+    let token = std::fs::read_to_string(store::home().join("owner.token")).map_err(|_| Unanswered::NoNode("start the node first (`unbrowse-node` or the app)".into()))?;
+    ask_at(&format!("http://127.0.0.1:{}/owner/{cmd}", store::api_port()), token.trim(), body, wait)
+}
+
+/// `body` posted to `url` with the owner's `token`. A connection refused is no node; one that times out reached a node
+/// that is still busy (a timed-out connect included: something listens there), and any other failure happened after
+/// the node took the command.
+fn ask_at(url: &str, token: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, Unanswered> {
+    let r = reqwest::blocking::Client::new().post(url).bearer_auth(token).json(&body).timeout(wait).send().map_err(|e| {
+        if e.is_timeout() {
+            Unanswered::Node(format!("the node hasn't answered in {}s: it is running, and may still be doing it", wait.as_secs()))
+        } else if e.is_connect() {
+            Unanswered::NoNode("the node isn't answering: start it first (`unbrowse-node` or the app)".into())
+        } else {
+            Unanswered::Node(format!("the node took the command but its answer never came: {e}"))
+        }
+    })?;
     let ok = r.status().is_success();
-    let v: serde_json::Value = r.json().map_err(|e| e.to_string())?;
+    let v: serde_json::Value = r.json().map_err(|e| Unanswered::Node(e.to_string()))?;
     if ok {
         Ok(v)
     } else {
-        Err(v["error"].as_str().unwrap_or("the node refused it").to_string())
+        Err(Unanswered::Node(v["error"].as_str().unwrap_or("the node refused it").to_string()))
     }
 }
 
@@ -3569,6 +3632,7 @@ fn main() {
     terms::announce();
     // The browsers outlive a restart, and so do the pages that hold a secret and the tabs scripts ran in.
     browse::restore_holds();
+    browse::find_browsers();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
@@ -3748,6 +3812,114 @@ mod tests {
             let made = unbrowse_core::seed::key_of(&words).unwrap();
             assert_eq!(made.as_slice(), keys.get().unwrap().unwrap().as_slice(), "round {round}: the words make the key beside them");
         }
+    }
+
+    /// A live route's record is what its entry names, so deleting it would strand the entry on the chain. It delists first.
+    #[test]
+    fn a_route_live_on_the_network_is_never_deleted_from_under_its_entry() {
+        let _home = store::scratch_home("delete-live");
+        let route = |id: &str, live: Option<bool>| -> store::Route {
+            let mut r: store::Route = serde_json::from_value(serde_json::json!({
+                "id": id, "site": "shop.example", "what": "list items", "method": "GET", "path": "/items", "root": "https://shop.example/", "inputs": [],
+                "steps": 0, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
+            }))
+            .unwrap();
+            r.listing = live.map(|live| store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live });
+            r
+        };
+        store::save_route(&route("live", Some(true))).unwrap();
+        store::save_route(&route("ended", Some(false))).unwrap();
+        store::save_route(&route("plain", None)).unwrap();
+        assert!(delete_route("live".into()).unwrap_err().contains("delist"));
+        assert!(store::load_route("live").is_some());
+        delete_route("ended".into()).unwrap();
+        delete_route("plain".into()).unwrap();
+    }
+
+    /// Signing out of a site leaves nothing a walk could mint back: the jar and the host's browser profile go together.
+    #[test]
+    fn signing_out_leaves_no_session_for_the_next_walk_to_bring_back() {
+        let _home = store::scratch_home("sign-out");
+        let host = "shop.example";
+        std::fs::create_dir_all(store::jar_path(host).parent().unwrap()).unwrap();
+        store::write_json(&store::jar_path(host), &unbrowse_files::JAR, &std::collections::BTreeMap::from([("sid", "abc")])).unwrap();
+        std::fs::create_dir_all(store::profile_dir(host).join("Default")).unwrap();
+        std::fs::write(store::profile_dir(host).join("Default").join("Cookies"), "the session").unwrap();
+        forget_session(host.into()).unwrap();
+        assert!(!store::jar_path(host).exists());
+        assert!(!store::profile_dir(host).exists());
+    }
+
+    /// A node on this machine's port that answers `status` with `body` once it has read the command.
+    fn node_answering(status: &'static str, body: &'static str) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/owner/restart", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut s, _) = l.accept().unwrap();
+            // The whole command, read until the client has nothing more to send.
+            s.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+            let mut buf = [0u8; 4096];
+            while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+            let _ = write!(s, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        });
+        url
+    }
+
+    /// `update` checks for itself only when no node is running, and `restart` says the node isn't running only then. A
+    /// node still on the command past the wait, or one refusing it in words that read like "start the node first", is
+    /// running: the old test of the error's first words took both for no node, so `update` fetched a release beside a
+    /// node fetching it, and `restart` told the owner to start a node that was up.
+    #[test]
+    fn only_a_refused_connection_reads_as_no_node() {
+        let wait = std::time::Duration::from_millis(500);
+        // Something listens and never answers: a node busy past the wait.
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/owner/update_now", busy.local_addr().unwrap());
+        let held = std::thread::spawn(move || {
+            let s = busy.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            drop(s);
+        });
+        assert!(matches!(ask_at(&url, "t", serde_json::json!({}), wait), Err(Unanswered::Node(_))), "a node busy past the wait is running");
+        held.join().unwrap();
+
+        // The node refused it, whatever its words.
+        let url = node_answering("409 Conflict", r#"{"error":"the node isn't answering: start it first"}"#);
+        match ask_at(&url, "t", serde_json::json!({}), std::time::Duration::from_secs(5)) {
+            Err(Unanswered::Node(e)) => assert_eq!(e, "the node isn't answering: start it first", "the node's own words come back"),
+            other => panic!("a refusal is the node's answer: {other:?}"),
+        }
+        let url = node_answering("200 OK", r#"{"into":"v1"}"#);
+        assert_eq!(ask_at(&url, "t", serde_json::json!({}), std::time::Duration::from_secs(5)).unwrap()["into"], "v1");
+
+        // Nothing on the port: no node.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/owner/restart", gone.local_addr().unwrap());
+        drop(gone);
+        assert!(matches!(ask_at(&url, "t", serde_json::json!({}), wait), Err(Unanswered::NoNode(_))), "nothing listening is no node");
+    }
+
+    /// A sign-in started on a node already linked: the old wallet is in `owner` the whole time the new page is open, and
+    /// reading it as success said "linked" for a wallet the owner was replacing.
+    #[test]
+    fn a_link_from_before_is_not_the_sign_in_under_way() {
+        let status = |owner: Option<&str>, waiting: bool| serde_json::json!({ "owner": owner, "waiting": waiting, "error": null });
+        assert_eq!(finished_link(&status(Some("0xold"), true)), None);
+        assert_eq!(finished_link(&status(Some("0xnew"), false)), Some("0xnew"));
+        assert_eq!(finished_link(&status(None, true)), None);
+        assert_eq!(finished_link(&status(None, false)), None);
+    }
+
+    /// The command and the node's window on the site are one span, whatever is asked: the command never says nothing was
+    /// kept with a passkey still to come, or waits on past a window that closed.
+    #[test]
+    fn enrolling_waits_exactly_as_long_as_the_site_is_armed() {
+        assert_eq!(enrol_span(30), (1, 60));
+        assert_eq!(enrol_span(61), (2, 120));
+        assert_eq!(enrol_span(600), (10, 600));
+        assert_eq!(enrol_span(7200), (30, 1800));
+        assert_eq!(enrol_span(0), (1, 60));
     }
 
     use super::*;

@@ -452,6 +452,13 @@ pub fn replay_ledgered(
         if !expected && !found_nothing {
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: ex.response_body.clone().unwrap_or_default() });
         }
+        // A page the chain reads a value from that comes back as the site's check for a person (a challenge page, served
+        // 2xx) holds none of what the walk read there: the call fails at that step, saying what the site sent, rather
+        // than at the next for a value that was never going to be there.
+        let body = ex.response_body.as_deref().unwrap_or_default();
+        if n < graph.steps.len() && body.trim_start().starts_with('<') && crate::page::a_door(ex.status, body, &req.url) {
+            return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: body.to_string() });
+        }
         steps.push((req.url.to_string(), ex.status));
         responses.insert(step.exchange, ex);
     }

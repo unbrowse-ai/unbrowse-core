@@ -747,6 +747,62 @@
    "market": "SG",
    "url_source": "known",
    "url_note": "the walked page of the Eden report of 2026-11-06: the model picked its ajax call but the stored route lost that parameter and answered with the page's header and footer; the answers here must hold products for every value"
+  },
+  {
+   "site": "www.google.com",
+   "goal": "find flights and fares from the search",
+   "url": "https://www.google.com/travel/flights?q={q}",
+   "values": [
+    "Flights from SIN to BKK on 2027-03-10 one way",
+    "Flights from SIN to TYO on 2027-03-10 one way",
+    "Flights from SIN to KUL on 2027-03-10 one way"
+   ],
+   "category": "travel_transport",
+   "market": "SG",
+   "url_source": "previous_run",
+   "url_note": "from the Eden report of 2026-11-06, rerun 2026-11-07: the q value is a sentence the site breaks into parts, so the page's text never says it back whole; its server-rendered text holds the fares"
+  },
+  {
+   "site": "carousell.sg",
+   "goal": "search listings with titles and prices",
+   "url": "https://www.carousell.sg/search/{q}/",
+   "values": [
+    "iphone 15",
+    "macbook air",
+    "ipad mini"
+   ],
+   "category": "commerce_marketplace",
+   "market": "SG",
+   "url_source": "previous_run",
+   "url_note": "from the Eden report of 2026-11-06, rerun 2026-11-07: the walk's only search POST was the next-page call, and its cursor carried the first search into every later one with ok:true"
+  },
+  {
+   "site": "amazon.com",
+   "goal": "search products with names and prices",
+   "url": "https://www.amazon.com/s?k={q}",
+   "values": [
+    "airpods",
+    "kindle paperwhite",
+    "logitech mouse"
+   ],
+   "category": "commerce_marketplace",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "url_note": "from the Eden report of 2026-11-06, rerun 2026-11-07: two GET /s candidates with one key; one answered only its own search parameters with ok:true"
+  },
+  {
+   "site": "opentable.sg",
+   "goal": "find restaurants with names",
+   "url": "https://www.opentable.sg/s?term={q}",
+   "values": [
+    "italian singapore",
+    "sushi singapore",
+    "steak singapore"
+   ],
+   "category": "travel_transport",
+   "market": "SG",
+   "url_source": "previous_run",
+   "url_note": "from the Eden report of 2026-11-06, rerun 2026-11-07: Akamai refuses the headless walk and the plain request (403): an honest refusal is the passing answer"
   }
  ]
 }
