@@ -869,7 +869,9 @@ fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, 
         // A value from an API response is re-fetched at call time even if it didn't change.
         Some(origin) if !same || !matches!(origin.at, At::Text { .. }) => Class::Derived { origin },
         Some(origin) => Class::Constant { value: value.into(), origin: Some(origin) },
-        None if same || value.len() < MIN_TRACEABLE || crate::provenance::a_plain_word(value) => {
+        // A plain word is too common to trace (`find_origin_on`), but whether it changed is what the second walk shows:
+        // one sent otherwise there was made for each walk, however its letters fall (a hex signature can be all letters).
+        None if same || value.len() < MIN_TRACEABLE => {
             Class::Constant { value: value.into(), origin: find_in_static(a, i, value) }
         }
         None => minted_or_computed(a, i, value),
@@ -1437,6 +1439,32 @@ mod header_minted_tests {
         let field = target.fields.iter().find(|f| f.loc == Loc::Header("csrf-token".into())).unwrap();
         assert_eq!(field.class, Class::Minted { name: "csrf-token".into() });
         assert!(!target.needs_browser, "a minted header does not send the step to a browser");
+    }
+
+    /// A value the second walk sent otherwise was made for each walk, however its letters fall: a signature the page
+    /// hashes can come out all letters (`bfcdebca`), and read as a word it was sent again as it was, and refused. A
+    /// word both walks sent alike stays the call's own.
+    #[test]
+    fn a_value_the_second_walk_sent_otherwise_is_never_a_constant() {
+        let call = |sig: &str, kind: &str, mode: &str| Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/order".parse().unwrap(),
+            request_headers: vec![("x-sig".into(), sig.into())],
+            request_body: Some(format!(r#"{{"kind":"{kind}","mode":"{mode}"}}"#)),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"ok":true}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let a = Trace { exchanges: vec![call("bfcdebca", "parcel", "Express")], inputs: vec![] };
+        let b = Trace { exchanges: vec![call("dacefbbe", "letter", "Express")], inputs: vec![] };
+        let g = build(&[a, b], |e| e.url.path() == "/api/order").unwrap();
+        let class = |loc: Loc| g.steps.last().unwrap().fields.iter().find(|f| f.loc == loc).map(|f| f.class.clone()).unwrap();
+        assert_eq!(class(Loc::Header("x-sig".into())), Class::Minted { name: "x-sig".into() });
+        assert_eq!(class(Loc::Json("/kind".into())), Class::Computed);
+        assert!(matches!(class(Loc::Json("/mode".into())), Class::Constant { value, .. } if value == "Express"));
     }
 
     /// One sighting is enough for an anti-forgery header: it is the session's, not a value to confirm.
