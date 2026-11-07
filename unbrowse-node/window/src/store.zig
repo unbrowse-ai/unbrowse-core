@@ -26,9 +26,28 @@ const Slot = struct {
 /// What an action's answer is for, so the app can take it.
 pub const Tag = enum { generic, settings, call_route, agent_create, vault_reveal, vault_import, wallet_phrase, wallet_restore, open_link, card_limit, close };
 
+/// An action's name while it runs. Long enough for the labels made of a site and an account.
+const Label = struct {
+    buf: [96]u8 = undefined,
+    len: usize = 0,
+
+    fn of(s: []const u8) Label {
+        var l: Label = .{ .len = @min(s.len, 96) };
+        @memcpy(l.buf[0..l.len], s[0..l.len]);
+        return l;
+    }
+
+    fn get(l: *const Label) []const u8 {
+        return l.buf[0..l.len];
+    }
+};
+
 pub const Done = struct {
     tag: Tag,
     label: []const u8,
+    /// `Store.stamp` when the action was asked for, so an answer can tell whether the dialog that asked is still the
+    /// one on screen. `null`: it is.
+    stamp: ?u32 = null,
     ok: bool,
     /// The answer's body on success, the error's message otherwise. Valid
     /// for the call only.
@@ -56,9 +75,12 @@ pub const Store = struct {
     conn: Conn = .connecting,
     /// The Keychain is locked: key-needing commands wait on the owner.
     keychain: bool = false,
-    /// The action running, by its label ("" for none).
-    busy_buf: [32]u8 = undefined,
-    busy_len: usize = 0,
+    /// The actions running, by label. Each stays here until its own answer: a chain write can outlive its dialog, and
+    /// a second press of it, from wherever, must find it running (`act`).
+    running: [16]Label = undefined,
+    running_n: usize = 0,
+    /// Moved on by each dialog the app opens; every action carries the value it was asked under (`Done.stamp`).
+    stamp: u32 = 0,
     /// Settings changes waiting to go, and whether one is on its way. They go one at a time, each on what the node says
     /// now: the window's last read can predate a change made in a shell, and the node saves the whole object it's given.
     pending_arena: ?std.heap.ArenaAllocator = null,
@@ -102,12 +124,33 @@ pub const Store = struct {
         return s.slot(r).raw;
     }
 
-    pub fn busy(s: *Store) []const u8 {
-        return s.busy_buf[0..s.busy_len];
+    pub fn anyBusy(s: *Store) bool {
+        return s.running_n > 0;
     }
 
     pub fn isBusy(s: *Store, label: []const u8) bool {
-        return std.mem.eql(u8, s.busy(), label);
+        const want = Label.of(label);
+        for (s.running[0..s.running_n]) |*l| if (std.mem.eql(u8, l.get(), want.get())) return true;
+        return false;
+    }
+
+    /// Marks `label` running, or says it can't be: it already is. An action with no label is one of a stream (a click on
+    /// the page the owner holds), where each is its own.
+    fn begin(s: *Store, label: []const u8) bool {
+        if (label.len == 0) return true;
+        if (s.isBusy(label) or s.running_n == s.running.len) return false;
+        s.running[s.running_n] = Label.of(label);
+        s.running_n += 1;
+        return true;
+    }
+
+    fn end(s: *Store, label: []const u8) void {
+        const want = Label.of(label);
+        for (s.running[0..s.running_n], 0..) |*l, i| if (std.mem.eql(u8, l.get(), want.get())) {
+            s.running[i] = s.running[s.running_n - 1];
+            s.running_n -= 1;
+            return;
+        };
     }
 
     /// Parses `body` as `r`'s answer and keeps it (tests, and answers that
@@ -151,20 +194,16 @@ pub const Store = struct {
         };
     }
 
-    /// Runs a command for an action; its answer goes to `Hooks.done`.
+    /// Runs a command for an action; its answer goes to `Hooks.done`. An action already running sends nothing: pressing
+    /// it again, after its dialog closed or by a double press, is not a second deposit.
     pub fn act(s: *Store, tag: Tag, label: []const u8, cmd: []const u8, body: []const u8) void {
-        s.busy_len = @min(label.len, s.busy_buf.len);
-        @memcpy(s.busy_buf[0..s.busy_len], label[0..s.busy_len]);
+        if (!s.begin(label)) return;
         const net = s.net orelse {
             const line = std.fmt.allocPrint(s.gpa, "{s} {s}", .{ cmd, body }) catch return;
             s.log.append(s.gpa, line) catch s.gpa.free(line);
             return;
         };
-        var buf: [32]u8 = undefined;
-        @memcpy(buf[0..s.busy_len], label[0..s.busy_len]);
-        s.spawn(net, .{ .action = .{ .tag = tag, .label = buf, .label_len = s.busy_len } }, cmd, body) catch {
-            s.busy_len = 0;
-        };
+        s.spawn(net, .{ .action = .{ .tag = tag, .label = Label.of(label), .stamp = s.stamp } }, cmd, body) catch s.end(label);
     }
 
     /// Runs the action with its arguments as JSON (`.{ .id = id, .approve = true }`).
@@ -279,12 +318,12 @@ pub const Store = struct {
                 s.sendPatches();
             },
             .action => |ac| {
-                if (std.mem.eql(u8, s.busy(), ac.label[0..ac.label_len])) s.busy_len = 0;
+                s.end(ac.label.get());
                 s.note(job.reply);
                 const ok = job.reply.status == 200;
                 const a = job.arena.allocator();
                 if (ok and ac.tag == .settings) s.put(.settings, job.reply.body);
-                if (h) |hk| hk.done(hk.ctx, .{ .tag = ac.tag, .label = ac.label[0..ac.label_len], .ok = ok, .text = if (ok) job.reply.body else api.errorText(a, job.reply), .arena = a });
+                if (h) |hk| hk.done(hk.ctx, .{ .tag = ac.tag, .label = ac.label.get(), .stamp = ac.stamp, .ok = ok, .text = if (ok) job.reply.body else failed(a, job.reply), .arena = a });
             },
         }
         if (h) |hk| hk.redraw(hk.ctx);
@@ -306,6 +345,13 @@ fn merged(a: std.mem.Allocator, now: []const u8, patch: []const u8) ![]u8 {
     var it = p.object.iterator();
     while (it.next()) |e| try v.object.put(a, e.key_ptr.*, e.value_ptr.*);
     return std.json.Stringify.valueAlloc(a, .{ .settings = v }, .{});
+}
+
+/// What a failed action says. With no answer at all the window can't know how far it got: a chain write may have gone
+/// through before the line dropped, and the owner must look before pressing again.
+fn failed(a: std.mem.Allocator, r: api.Reply) []const u8 {
+    if (r.status == 0) return "The node stopped answering before it said how this went. It may have gone through: check before you try again.";
+    return api.errorText(a, r);
 }
 
 fn parse(r: Res, a: std.mem.Allocator, body: []const u8) !*const anyopaque {
@@ -331,7 +377,7 @@ const Job = struct {
 
     const Kind = union(enum) {
         fetch: Res,
-        action: struct { tag: Tag, label: [32]u8, label_len: usize },
+        action: struct { tag: Tag, label: Label, stamp: u32 },
         event,
         patch,
     };
@@ -386,6 +432,31 @@ test "two quick settings changes both land" {
     try std.testing.expectEqual(@as(usize, 1), s.log.items.len);
     try std.testing.expect(std.mem.indexOf(u8, s.lastLog(), "\"paused\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, s.lastLog(), "\"api_port\":7799") != null);
+}
+
+test "a second press of a running action sends nothing, whatever ran since" {
+    var s: Store = .{ .gpa = std.testing.allocator, .net = null };
+    defer s.deinit();
+    s.act(.close, "move", "deposit", "{\"amount\":5}");
+    s.act(.generic, "claim", "claim_now", "{}");
+    try std.testing.expect(s.isBusy("move"));
+    try std.testing.expect(s.isBusy("claim"));
+    s.act(.close, "move", "deposit", "{\"amount\":5}");
+    try std.testing.expectEqual(@as(usize, 2), s.log.items.len);
+    // Its answer frees it, and only it.
+    s.end("move");
+    try std.testing.expect(!s.isBusy("move"));
+    try std.testing.expect(s.isBusy("claim"));
+    s.act(.close, "move", "deposit", "{\"amount\":5}");
+    try std.testing.expectEqual(@as(usize, 3), s.log.items.len);
+}
+
+test "an action the node never answered says it may have gone through" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect(std.mem.indexOf(u8, failed(a, .{ .status = 0, .body = &.{} }), "may have gone through") != null);
+    try std.testing.expectEqualStrings("no", failed(a, .{ .status = 400, .body = @constCast("{\"error\":\"no\"}") }));
 }
 
 test "put and get" {

@@ -69,6 +69,7 @@ pub fn view(a: *App, c: *ui.Context) void {
             }
         }
     }
+    a.showWaitingSetup();
     routes.dialogs(a, c);
     wallet.dialogs(a, c);
     vault.dialogs(a, c);
@@ -146,4 +147,6 @@ fn banners(a: *App, c: *ui.Context) void {
     } else if (a.store.keychain) {
         _ = kit.alert(c, .{ .status = .info, .title = "Waiting for Keychain access: allow Unbrowse in the macOS dialog.", .description = "The node needs its key for the wallet, agent keys and passwords. Routes, activity and settings work meanwhile." });
     }
+    // The last action's failure, on whichever screen pressed it. A dialog shows its own.
+    if (a.err.len > 0 and !a.dialog_open) look.failText(c, a.err.get());
 }
