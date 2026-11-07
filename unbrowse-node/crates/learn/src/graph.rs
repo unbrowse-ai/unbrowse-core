@@ -419,7 +419,8 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
             .uploads
             .keys()
             .copied()
-            .filter(|u| !needed.contains(u))
+            // After the target it can't be the target's: the target is the route's last step, and its answer is in.
+            .filter(|u| !needed.contains(u) && *u < target)
             .filter(|&u| {
                 classify(a, b, u, pairs.get(&u).copied(), host, &walk)
                     .iter()
@@ -464,17 +465,10 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
         })
         .collect();
     // State dependencies: a step that establishes session state (a login, a
-    // guest registration — visible as setting the site's session cookie or
-    // being an auth-ish call) must run before the steps whose session cookies
+    // guest registration) must run before the steps whose session cookies
     // the state lives behind. Values alone cannot see this: the login changes
     // what the server thinks of the session, not any captured value, so the
     // closure's value edges leave the establishing call stranded downstream.
-    let sets_session = |st: &Step| {
-        // The auth calls themselves, not every response that rotates a
-        // session cookie: a site may issue JSESSIONID from half its endpoints,
-        // while the state that matters changes only at login/registration.
-        st.url.contains("/login") || st.url.contains("guest")
-    };
     let pos_of_exchange: HashMap<usize, usize> =
         steps.iter().enumerate().map(|(pos, s)| (s.exchange, pos)).collect();
     // Ordering: value dependencies first (a step runs after everything it
@@ -502,7 +496,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
         let pick = ready
             .iter()
             .copied()
-            .find(|&p| sets_session(&steps[p]))
+            .find(|&p| establishes_session(&steps[p], &steps))
             .or_else(|| ready.first().copied());
         match pick {
             Some(p) => {
@@ -575,6 +569,19 @@ fn page_addresses(t: &Trace) -> Vec<String> {
 fn reports_a_page(e: &Exchange, pages: &[String]) -> bool {
     let (query, body) = (e.url.query().unwrap_or_default(), e.request_body.as_deref().unwrap_or_default());
     pages.iter().any(|p| crate::trace::carries_text(query, p) || crate::trace::carries_text(body, p))
+}
+
+/// Whether a step establishes the session, read from what it did on the walk rather than what its address is called:
+/// it sent something to change the site, and answered with a cookie, sent a secret, or handed back the bearer token a
+/// step of the route (`steps`) signs its calls with. A read that hands out a cookie doesn't: a site may issue one from
+/// half its pages, and the state that matters changes where it is asked to.
+fn establishes_session(step: &Step, steps: &[Step]) -> bool {
+    let sends_a_secret = step.fields.iter().any(|f| matches!(f.class, Class::Input { secret: true, .. }));
+    let signs_a_call = steps.iter().flat_map(|s| &s.fields).any(|f| match (&f.loc, &f.class) {
+        (Loc::Header(h), Class::Derived { origin }) => h.eq_ignore_ascii_case("authorization") && origin.exchange == step.exchange,
+        _ => false,
+    });
+    !matches!(step.method.as_str(), "GET" | "HEAD") && (step.sets_cookie || sends_a_secret || signs_a_call)
 }
 
 /// A page: the browser's material, not a call.
@@ -1242,6 +1249,53 @@ mod tests {
         assert!(!graph.feeds_later(1), "nothing after b reads it");
         assert!(!graph.feeds_later(2), "the target feeds nothing");
     }
+
+    fn walked(method: &str, url: &str, sent: &[(&str, &str)], set_cookie: Option<&str>, body: &str) -> Exchange {
+        Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers: sent.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            request_body: None,
+            status: 200,
+            response_headers: set_cookie.map(|c| ("set-cookie".to_string(), c.to_string())).into_iter().collect(),
+            response_body: Some(body.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        }
+    }
+
+    /// Steps in the order they run, by path, for a walk whose target takes a value from each of the two steps before it.
+    fn order_of(first: (&str, &str, Option<&str>), second: (&str, &str, Option<&str>)) -> Vec<String> {
+        let (a, b) = ("tok_a8f3c91d7e42", "tok_b5d2e70a1c33");
+        let walk = Trace {
+            exchanges: vec![
+                walked(first.0, first.1, &[], first.2, &format!(r#"{{"a":"{a}"}}"#)),
+                walked(second.0, second.1, &[], second.2, &format!(r#"{{"b":"{b}"}}"#)),
+                walked("GET", "https://shop.example/api/items", &[("x-a", a), ("x-b", b)], None, r#"{"items":[1]}"#),
+            ],
+            inputs: Vec::new(),
+        };
+        let g = build(&[walk], |e| e.url.path() == "/api/items").unwrap();
+        g.steps.iter().map(|s| s.url.split("example").nth(1).unwrap_or_default().to_string()).collect()
+    }
+
+    /// What establishes a session is what the step did on the walk. Whatever a site calls its sign-in, a write that
+    /// answered with a cookie runs first; a guestbook that sets none, and a read that hands one out, keep their place.
+    #[test]
+    fn a_step_establishes_the_session_by_what_it_did_not_what_it_is_called() {
+        let cookie = Some("sid=dummy_session_1; Path=/");
+        let read = ("GET", "https://shop.example/api/config", None);
+        for signin in ["https://shop.example/account/signin", "https://shop.example/auth/session", "https://shop.example/connexion"] {
+            let order = order_of(read, ("POST", signin, cookie));
+            assert!(signin.ends_with(&order[0]), "{signin} goes first: {order:?}");
+        }
+        let order = order_of(read, ("POST", "https://shop.example/api/guestbook", None));
+        assert_eq!(order[0], "/api/config", "a write that set no cookie keeps its place");
+        let order = order_of(read, ("GET", "https://shop.example/api/guest-count", cookie));
+        assert_eq!(order[0], "/api/config", "a read that hands out a cookie keeps its place");
+    }
+
 
     fn page_and_api(pxhd: &str) -> Trace {
         let page = Exchange {
