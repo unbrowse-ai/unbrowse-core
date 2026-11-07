@@ -835,8 +835,9 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
 
     # Results for the nonsense value may be the site's own fallback (popular items, one product it redirects to): what
     # a site shows whatever it was asked. A second nonsense value tells it apart from a search that matched: the same
-    # answer for both, saying neither word, is the fallback, and the node handed back what the site serves. Anything
-    # else stays wrong.
+    # answer for both is the fallback, and the node handed back what the site serves. A line saying back the word asked
+    # differs between the two by its nature, so it counts for nothing either way. Anything else stays wrong: a site that
+    # finds something different for each nonsense word (Target) matched them, however loosely.
     check = next((c for c in checks if c["step"] == "no_results"), None)
     if (check and (check.get("outcome"), check.get("why")) == ("ok_but_wrong", "results_for_nonsense") and route
             and not stop and input_name and calls[0] < MAX_CALLS_PER_SITE):
@@ -849,7 +850,7 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
         same = round(overlap(first["lines"], again["lines"]), 2) if again and again["lines"] and first["lines"] else 0.0
         says = again is not None and any(mentions(l, v) for l in first["lines"] + again["lines"] for v in (nonsense, other))
         check["evidence"]["second_nonsense"] = {"value": other, "status": status, "ok": reply.get("ok"), "overlap": same, "says_a_nonsense_word": says}
-        if same >= 0.8 and not says:
+        if same >= 0.8:
             check["outcome"], check["why"] = "pass", "site_fallback_same_for_any_nonsense"
 
     # A search whose every real answer was a list of records, answering the nonsense value with no list at all (a
