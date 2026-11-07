@@ -532,7 +532,7 @@ capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `ans
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
 `LeanSettlement` 23,327 / 38,400 (1,249 bytes of room under EIP-170); `Domains` 22,399 / 36,492; `Listings` 9,823 /
 10,121 (inside Settlement's creation code); `RouteStakes` 18,205 / 43,422 (5,730 bytes of room under EIP-3860: its
-creation code carries `FraudCourt`'s); `FraudCourt` 24,420 / 24,818 (156 bytes of room under EIP-170); `Bounties` 10,557 / 18,371 (7 November 2026).
+creation code carries `FraudCourt`'s); `FraudCourt` 24,420 / 24,818 (156 bytes of room under EIP-170); `Bounties` 10,557 / 18,723 (7 November 2026).
 The compiler writes an external call's code out again at every place it is made, so Settlement makes each call it
 needs in more than one place from one private function (`_stakeFor`, `_assigned`, `_quote` and the others): that freed
 1,335 bytes of Settlement's room, with nothing it does changed.
@@ -588,7 +588,7 @@ parameters that are OPEN in spec §96.4: `VOID_WINDOW` 30 epochs (`break.void_wi
 
 | Function | Who | What |
 |---|---|---|
-| `reportBreak(v, sig, line, proof)` | a verifier that left the route | the caller checked the route through the entry (`RouteStakes.checkedAtOf`), has none of its stake on it (`stakeOf`) and at least `MIN_EXIT` cooling from it (`checkOf`), and shows a failed line of its own voucher on another identity's entry, at least the entry's fee, inside Settlement's claim window. One open report per entry (`openOn`). The line is checked against `voucherDigest`, the agent's grant (`termsFor`, `revokedAt`) and `lineLeaf`; nothing is claimed, spent or charged (R4.34, R8.36) |
+| `reportBreak(v, sig, line, proof)` | a verifier that left the route | the caller checked the route through the entry (`RouteStakes.checkedAtOf`), has none of its stake on it (`stakeOf`) and at least `MIN_EXIT` cooling from it (`checkOf`), and shows a failed line of its own voucher on another identity's entry, at least the entry's fee, inside Settlement's claim window. One open report per entry (`openOn`). The line is checked against `voucherDigest`, the agent's grant (`termsFor`, its expiry and `revokedAt`) and `lineLeaf`; nothing is claimed, spent or charged (R4.34, R8.36) |
 | `voidBreak(id, v, sig, line, proof)` | anyone | a passed counting line on the entry, of a voucher epoch no earlier than the report's, paid by an identity other than the entry's contributor, within `VOID_WINDOW` of the report: the report is void, final (R8.37) |
 | `confirm(id, v, sig, line, proof)` | a poster | its own failed counting line on the entry, while the report is not void (`confirmedBy`, R8.38) |
 | `standing(id)`, `breakOf(id)`, `openOn(entry)` | anyone | what clients demote by (R5.23) |

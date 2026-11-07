@@ -84,8 +84,8 @@ contract Breaks {
 
     // ─────────────────────────────────────────────────────────────── a line, shown (R4.34)
 
-    /// @dev Checks that `line` is a line of voucher `v`, signed by a key `v.payer` had granted for `v.epoch`, fresh as a
-    ///      claim must be (Settlement's `CLAIM_WINDOW`), on a known entry, carrying a counting amount, and paid by an
+    /// @dev Checks that `line` is a line of voucher `v`, signed by a key `v.payer` had granted for `v.epoch`, unrevoked and
+    ///      unexpired at it as a claim requires, fresh as a claim must be (Settlement's `CLAIM_WINDOW`), on a known entry, carrying a counting amount, and paid by an
     ///      identity other than the entry's contributor. Returns the entry's route. Nothing is claimed or spent.
     function _shown(
         LeanSettlement.Voucher calldata v,
@@ -95,9 +95,10 @@ contract Breaks {
     ) private view returns (bytes32 route) {
         (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecover(settlement.voucherDigest(v), sig);
         if (err != ECDSA.RecoverError.NoError || signer != v.agent) revert BadSignature();
-        (uint256 cap,) = settlement.termsFor(v.payer, v.agent, v.epoch);
+        (uint256 cap, uint64 expiry) = settlement.termsFor(v.payer, v.agent, v.epoch);
         uint64 revoked = settlement.revokedAt(v.payer, v.agent);
         if (cap == 0 || (revoked != 0 && v.epoch >= revoked)) revert NotAuthorized();
+        if (expiry != 0 && expiry <= uint256(v.epoch) * settlement.epochLength()) revert NotAuthorized();
         uint64 now_ = settlement.epoch();
         if (now_ < v.epoch || now_ > v.epoch + settlement.CLAIM_WINDOW()) revert OutsideWindow();
         if (!MerkleProof.verifyCalldata(proof, v.receiptsRoot, settlement.lineLeaf(line))) revert BadProof();
