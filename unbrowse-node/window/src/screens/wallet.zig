@@ -47,7 +47,6 @@ pub fn view(a: *App, c: *ui.Context) void {
         if (look.primary(c, "Add funds", .{ .size = .md, .loading = a.store.isBusy("add") })) a.store.act(.generic, "add", "add_funds", "{}");
     }
     if (a.store.err(.money)) |e| if (!a.store.keychain) look.failText(c, e);
-    if (a.err.len > 0 and !a.dialog_open) look.failText(c, a.err.get());
     // A rise in the balance between two reads is a top-up that landed: said for a minute.
     const now = num(m.balance);
     if (a.store.get(.money) != null) {
