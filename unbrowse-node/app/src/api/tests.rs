@@ -1864,6 +1864,7 @@ fn a_list_that_says_no_word_of_the_ask_is_not_its_answer() {
     let none = HashMap::new();
     assert!(goal::says_none_asked(&fares, &none, "https://air.example/flights?dcity=sin&acity=tyo&ddate=2026-12-10"));
     assert!(!goal::says_none_asked(&fares, &none, "https://air.example/flights?ddate=2026-12-10&n=2"), "a date has no word to say");
+    assert!(!goal::says_none_asked(&json!({"items": [], "total": 0}), &given, "https://www.market.example/search/iphone%2015/"), "an empty list says nothing");
 }
 
 /// Two answers that differ only in the words asked are the same answer: the route never heard the value.

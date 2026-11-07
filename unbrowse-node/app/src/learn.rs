@@ -1201,7 +1201,8 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     // A list a search answers says something of what was searched, somewhere in it: its titles, the place it searched,
     // the words it matched. A list that says not one word of it (a strip of featured items, a banner's cards) answers
     // whatever was searched the same, and a route made of it would hand every search that strip.
-    if !wants_one(goal) && !e.is_main_document() && never_says_a_word(e, asked) {
+    // A call that asks for it by itself is a search, whatever its answer echoes: the call-time check reads its answers.
+    if !wants_one(goal) && !e.is_main_document() && asks_for_itself(e, asked) != Some(true) && never_says_a_word(e, asked) {
         return Some(format!("its answer never says a word of \"{}\"", asked.join("\" or \"")));
     }
     if short_for_a_list(&h, goal, asked) && !e.is_main_document() {

@@ -691,7 +691,15 @@ pub(super) fn says_none_asked(data: &Value, given: &HashMap<String, String>, url
         .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic))
         .collect();
     let text = data.to_string().to_lowercase();
-    !words.is_empty() && has_value(data) && !words.iter().any(|w| text.contains(w.as_str()))
+    // An empty list says nothing either way: the site may hold nothing for the ask.
+    fn lists(v: &Value) -> bool {
+        match v {
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => o.values().any(lists),
+            _ => false,
+        }
+    }
+    !words.is_empty() && lists(data) && !words.iter().any(|w| text.contains(w.as_str()))
 }
 
 /// Whether `data` answers the walk rather than this call: an input was given a new value, the answer says the old one,
