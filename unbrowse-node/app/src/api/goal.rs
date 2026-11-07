@@ -172,45 +172,69 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     };
     // A route is kept for what it does with a value it wasn't learned on: one that answers a second value as it answered
     // the first takes nothing from it, and would answer every later ask with the walk's. The page is handed over.
-    let learned = match learned {
-        Ok((route, by)) if unbrowse_learn::goal::only_reads(&goal) && !route.write => match deaf_to(node, a, &route, &inputs_for(&route, &url, body.inputs.clone()), &url).await {
-            Some(name) => {
-                let _ = store::drop_learned(&route.id);
-                Err(format!("the call the page makes answers the same whatever {name} is, so it can't do another value: drive the page").into())
-            }
-            None => Ok((route, by)),
-        },
-        other => other,
-    };
     // A route just learned answers as a stored one does: the walk saw the call answer once, on the walk's terms, and
-    // its answer to this ask is read the same way before anyone is told it worked. One that doesn't answer stays kept,
-    // as a stored one that failed does, and takes no older route's place.
-    let learned = match learned {
-        Ok((route, by)) => {
-            let inputs = inputs_for(&route, &url, body.inputs);
-            let given = inputs.clone();
-            let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false, given: &given };
-            let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
-            if came_back_empty(&called, &route, &url) {
-                called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
-            }
-            match called {
-                Ok(r) => match unanswered(&r, &route, &ask) {
-                    None => Ok((route, by, r)),
-                    Some(why) => {
-                        let said = why.as_str().unwrap_or("its call failed").to_string();
-                        failed = failed.or(Some(json!({ "route_id": route.id, "error": why })));
-                        Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {said}")))
+    // its answer to this ask is read the same way before anyone is told it worked. One whose answer isn't this page's
+    // (a strip of featured cards beside the results) is judged wrong for the page, as an agent would, and the page is
+    // walked once more: the learner passes that call over and keeps its next pick.
+    let mut learned = learned;
+    let mut again = true;
+    let learned = loop {
+        let deafened = match learned {
+            Ok((route, by)) if unbrowse_learn::goal::only_reads(&goal) && !route.write => match deaf_to(node, a, &route, &inputs_for(&route, &url, body.inputs.clone()), &url).await {
+                Some(name) => {
+                    let _ = store::drop_learned(&route.id);
+                    Err(format!("the call the page makes answers the same whatever {name} is, so it can't do another value: drive the page").into())
+                }
+                None => Ok((route, by)),
+            },
+            other => other,
+        };
+        let mut not_this_page = None;
+        let answered = match deafened {
+            Ok((route, by)) => {
+                let inputs = inputs_for(&route, &url, body.inputs.clone());
+                let given = inputs.clone();
+                let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false, given: &given };
+                let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
+                if came_back_empty(&called, &route, &url) {
+                    called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
+                }
+                match called {
+                    Ok(r) => match unanswered(&r, &route, &ask) {
+                        None => Ok((route, by, r)),
+                        Some(why) => {
+                            let said = why.as_str().unwrap_or("its call failed").to_string();
+                            if r["ok"].as_bool() == Some(true) {
+                                not_this_page = Some((route.id.clone(), said.clone()));
+                            }
+                            failed = failed.or(Some(json!({ "route_id": route.id, "error": why })));
+                            Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {said}")))
+                        }
+                    },
+                    Err(e) if ends_the_goal(&route, &url) => return Err(e),
+                    Err((_, e)) => {
+                        failed = failed.or(Some(json!({ "route_id": route.id, "error": e })));
+                        Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {e}")))
                     }
-                },
-                Err(e) if ends_the_goal(&route, &url) => return Err(e),
-                Err((_, e)) => {
-                    failed = failed.or(Some(json!({ "route_id": route.id, "error": e })));
-                    Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {e}")))
                 }
             }
+            Err(why) => Err(why),
+        };
+        let (Some((id, said)), true, Some(page)) = (not_this_page, again, store::page_key(&url)) else { break answered };
+        again = false;
+        let judged = store::update_route(&id, |r| {
+            let kept: Vec<store::WrongPage> = r.judged.wrong.iter().filter(|w| !r.same_page(&w.page, &page)).cloned().collect();
+            r.judged.wrong = kept;
+            r.judged.wrong.push(store::WrongPage { page: page.clone(), why: said.clone(), by: "the node".into(), at: store::now() });
+        });
+        if !matches!(judged, Ok(Some(_))) {
+            break answered;
         }
-        Err(why) => Err(why),
+        learned = match learn_page(node, &a.name, &url, &goal).await {
+            // The walk found the same call again: nothing else on the page answers it.
+            Ok((route, _)) if route.wrong_for(&url).is_some() => break answered,
+            other => other,
+        };
     };
     let mut reply = match learned {
         Ok((route, by, r)) => {
