@@ -55,6 +55,8 @@ pub const Walk = struct {
     picked: ?struct { method: []const u8, host: []const u8, path: []const u8, by: []const u8, reasons: []const []const u8 } = null,
     saved: ?struct { steps: f64, inputs: []const []const u8 } = null,
     failed: ?[]const u8 = null,
+    /// The line to the node dropped with the walk under way: how it went wasn't seen. Any event of it clears this.
+    lost: bool = false,
     /// Bumped on each change, keying the rows that slide in.
     rev: u64 = 0,
     marks: [max_marks]Mark = undefined,
@@ -75,7 +77,7 @@ pub const Walk = struct {
     }
 
     pub fn done(w: *const Walk) bool {
-        return w.saved != null or w.failed != null;
+        return w.saved != null or w.failed != null or w.lost;
     }
 
     fn lane(w: *Walk, host: []const u8) u8 {
@@ -107,6 +109,12 @@ pub const Eye = struct {
         e.walk = null;
     }
 
+    /// The line to the node dropped: what a walk under way does next, this window won't hear.
+    pub fn lineDropped(e: *Eye) void {
+        const w = e.walk orelse return;
+        if (!w.done()) w.lost = true;
+    }
+
     /// Takes one eye event (its JSON), as AgentsEye.tsx's reducer does.
     pub fn apply(e: *Eye, scratch: std.mem.Allocator, data: []const u8) void {
         const ev = std.json.parseFromSliceLeaky(types.Eye, scratch, data, types.parse_options) catch return;
@@ -126,6 +134,7 @@ pub const Eye = struct {
         if (!std.mem.eql(u8, w.id, ev.walk)) return;
         const a = w.arena.allocator();
         w.rev += 1;
+        w.lost = false;
         if (std.mem.eql(u8, ev.kind, "seen")) {
             const sort = std.meta.stringToEnum(Sort, ev.sort) orelse .noise;
             const row: Seen = .{
