@@ -139,3 +139,127 @@ pub(super) fn write_synced(path: &std::path::Path, text: &str) -> std::io::Resul
     file.sync_all()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A site accepts a browser with no past, so that browser is what the next
+    /// walk opens from; the refused one is kept, out of the profiles' way.
+    #[test]
+    fn the_accepted_browser_takes_the_refused_profiles_place() {
+        let dir = std::env::temp_dir().join(format!("core-adopt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let remembered = dir.join("site.example");
+        let accepted = fresh_beside(&remembered.to_string_lossy());
+        std::fs::create_dir_all(&remembered).unwrap();
+        std::fs::write(remembered.join("marker"), "old").unwrap();
+        std::fs::create_dir_all(&accepted).unwrap();
+        std::fs::write(std::path::Path::new(&accepted).join("marker"), "new").unwrap();
+        // The clean browser is opened beside the remembered profile, so a
+        // rename can put it in its place.
+        assert_eq!(std::path::Path::new(&accepted).parent(), Some(dir.as_path()));
+
+        replace_profile(&remembered.to_string_lossy(), &accepted);
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "new");
+        assert!(!std::path::Path::new(&accepted).exists());
+        let kept: Vec<String> = std::fs::read_dir(dir.join("refused"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].starts_with("site.example."), "{kept:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused profile that can't be moved aside (here a file stands where the `refused` folder goes) is never
+    /// deleted to make room: it may hold a sign-in its owner wants back. The clean browser stays beside it.
+    #[test]
+    fn a_profile_that_cant_be_set_aside_is_kept() {
+        let dir = std::env::temp_dir().join(format!("core-keep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let remembered = dir.join("site.example");
+        let accepted = fresh_beside(&remembered.to_string_lossy());
+        std::fs::create_dir_all(&remembered).unwrap();
+        std::fs::write(remembered.join("marker"), "old").unwrap();
+        std::fs::create_dir_all(&accepted).unwrap();
+        std::fs::write(dir.join("refused"), "a file, not a folder").unwrap();
+
+        replace_profile(&remembered.to_string_lossy(), &accepted);
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old", "the old profile is kept");
+        assert!(std::path::Path::new(&accepted).exists(), "the clean browser is left beside it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process that dies between the two renames leaves the profile's name empty. Each place it can stop has one way
+    /// on, read from what stands on disk.
+    #[test]
+    fn a_replacement_that_stopped_part_way_has_one_way_on() {
+        // Stopped before anything moved, or after everything did.
+        assert_eq!(interrupted(true, false, true), Interrupted::Settled);
+        assert_eq!(interrupted(true, true, false), Interrupted::Settled);
+        // Stopped between the renames.
+        assert_eq!(interrupted(false, true, true), Interrupted::Finish);
+        // The clean browser went missing while it waited: the one set aside comes back.
+        assert_eq!(interrupted(false, true, false), Interrupted::Restore);
+        assert_eq!(interrupted(false, false, false), Interrupted::Settled);
+    }
+
+    /// The name a replacement emptied is filled from its record, by whoever opens that profile next.
+    #[test]
+    fn a_replacement_a_process_died_in_is_finished_by_the_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let remembered = dir.path().join("site.example");
+        let accepted = dir.path().join("clean");
+        let aside = dir.path().join("refused").join("site.example.1");
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::write(aside.join("marker"), "old").unwrap();
+        std::fs::create_dir_all(&accepted).unwrap();
+        std::fs::write(accepted.join("marker"), "new").unwrap();
+        let moves = serde_json::json!({ "aside": aside, "accepted": accepted }).to_string();
+        std::fs::write(replacing_record(&remembered), &moves).unwrap();
+
+        finish_replacing(&remembered);
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "new");
+        assert!(!replacing_record(&remembered).exists());
+
+        // The accepted browser gone with the process: what was set aside is the profile again.
+        std::fs::remove_dir_all(&remembered).unwrap();
+        std::fs::write(replacing_record(&remembered), &moves).unwrap();
+        finish_replacing(&remembered);
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old");
+
+        // A record cut short was written before anything moved: it goes, and the profile is left alone.
+        std::fs::write(replacing_record(&remembered), "{\"aside").unwrap();
+        finish_replacing(&remembered);
+        assert!(!replacing_record(&remembered).exists());
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old");
+    }
+
+    /// The accepted browser that can't take the name leaves the owner's profile at it, not out of sight under `refused/`.
+    #[test]
+    fn a_clean_browser_that_cant_take_the_name_gives_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let remembered = dir.path().join("site.example");
+        std::fs::create_dir_all(&remembered).unwrap();
+        std::fs::write(remembered.join("marker"), "old").unwrap();
+        let gone = dir.path().join("never-there");
+
+        replace_profile(&remembered.to_string_lossy(), &gone.to_string_lossy());
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old");
+        assert!(!replacing_record(&remembered).exists());
+    }
+
+    /// A throwaway goes when its walk's future is dropped: the only thing that still runs then is a destructor.
+    #[test]
+    fn a_throwaway_goes_with_a_walk_dropped_mid_way_and_stays_when_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dropped, kept) = (dir.path().join("dropped"), dir.path().join("kept"));
+        std::fs::create_dir_all(&dropped).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        drop(Throwaway(Some(dropped.to_string_lossy().into_owned())));
+        Throwaway(Some(kept.to_string_lossy().into_owned())).keep();
+        assert!(!dropped.exists());
+        assert!(kept.exists());
+    }
+}

@@ -197,3 +197,77 @@ pub fn walk_page(capture_dir: &Path, session: &str) -> Option<(u16, String, Stri
     }
     best
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The walk says what Chrome measured: a beacon is a `Ping` whatever it answers, and a frame's page is not the
+    /// walk's page. The main frame is the frame of the walk's first document.
+    #[test]
+    fn the_walk_keeps_chromes_types_and_frames() {
+        let dir = std::env::temp_dir().join(format!("core-frames-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |kind: &str, id: &str, url: &str, ty: &str, frame: &str, mime: &str, body: &str| {
+            if kind == "request" {
+                serde_json::json!({"type": "request", "requestId": id, "method": "GET", "url": url, "headers": {}, "resourceType": ty, "frameId": frame})
+            } else {
+                serde_json::json!({"type": "response", "requestId": id, "url": url, "status": 200, "mimeType": mime, "headers": {}, "body": body})
+            }
+        };
+        let walk = [
+            line("request", "1", "https://shop.example/", "Document", "MAIN", "", ""),
+            line("response", "1", "https://shop.example/", "", "", "text/html", "<html>the page</html>"),
+            line("request", "2", "https://shop.example/beacon", "Ping", "MAIN", "", ""),
+            line("response", "2", "https://shop.example/beacon", "", "", "application/json", "{\"ok\":true}"),
+            line("request", "3", "https://widget.test/frame", "Document", "CHILD", "", ""),
+            line("response", "3", "https://widget.test/frame", "", "", "text/html", "<html>a widget</html>"),
+        ];
+        let text: String = walk.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(capture_path(&dir, "w"), text).unwrap();
+        let har = walk_har(&dir, "w");
+        let entries = har["log"]["entries"].as_array().unwrap();
+        let kinds: Vec<&str> = entries.iter().map(|e| e["_resourceType"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["Document", "Ping", "Document"]);
+        let main: Vec<bool> = entries.iter().map(|e| e["_mainFrame"].as_bool().unwrap()).collect();
+        assert_eq!(main, [true, true, false]);
+        assert_eq!(walk_page(&dir, "w").map(|(_, _, body)| body).as_deref(), Some("<html>the page</html>"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A walk the site refused is tried again in another browser, whose page is a new frame. That page is still the
+    /// walk's, so the door closes on it and what the site answered after it is the site's data, not the door's; a
+    /// frame inside the second browser is still a frame, and so is the browser's own new-tab page, which can load before
+    /// the walk's.
+    #[test]
+    fn a_retried_walk_has_a_main_frame_per_browser() {
+        let dir = std::env::temp_dir().join(format!("core-retry-frames-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let req = |id: &str, url: &str, ty: &str, frame: &str| {
+            serde_json::json!({"type": "request", "requestId": id, "method": "GET", "url": url, "headers": {}, "resourceType": ty, "frameId": frame})
+        };
+        let resp = |id: &str, url: &str, status: u16, mime: &str, body: &str| {
+            serde_json::json!({"type": "response", "requestId": id, "url": url, "status": status, "mimeType": mime, "headers": {}, "body": body})
+        };
+        let walk = [
+            serde_json::json!({"type": "mint", "url": "https://shop.example/search?q=desk"}),
+            req("1", "https://shop.example/search?q=desk", "Document", "FIRST"),
+            resp("1", "https://shop.example/search?q=desk", 403, "text/html", "<html>denied</html>"),
+            serde_json::json!({"type": "mint", "url": "https://shop.example/search?q=desk"}),
+            req("0", "chrome-untrusted://new-tab-page/one-google-bar", "Document", "NEWTAB"),
+            req("2", "https://shop.example/search?q=desk", "Document", "SECOND"),
+            resp("2", "https://shop.example/search?q=desk", 200, "text/html", "<html>results</html>"),
+            req("3", "https://shop.example/api/search", "XHR", "SECOND"),
+            resp("3", "https://shop.example/api/search", 200, "application/json", "{\"items\":[]}"),
+            req("4", "https://widget.test/frame", "Document", "CHILD"),
+            resp("4", "https://widget.test/frame", 200, "text/html", "<html>a widget</html>"),
+        ];
+        let text: String = walk.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(capture_path(&dir, "w"), text).unwrap();
+        let har = walk_har(&dir, "w");
+        let main: Vec<bool> = har["log"]["entries"].as_array().unwrap().iter().map(|e| e["_mainFrame"].as_bool().unwrap()).collect();
+        assert_eq!(main, [true, true, true, false]);
+        assert_eq!(walk_page(&dir, "w").map(|(status, _, body)| (status, body)), Some((200, "<html>results</html>".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
