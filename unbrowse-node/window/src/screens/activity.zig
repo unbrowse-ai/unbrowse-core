@@ -61,6 +61,9 @@ const cols = [_]look.Col{
 
 const row_h: f32 = 58;
 
+/// Lines a page of Activity shows: more than other lists, since its rows are short and it scrolls them itself.
+const per_page = 50;
+
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const x = look.x(c);
@@ -81,7 +84,10 @@ pub fn view(a: *App, c: *ui.Context) void {
         c.print("All  {d}", .{counts[0]}),   c.print("Calls  {d}", .{counts[1]}),
         c.print("Money  {d}", .{counts[2]}), c.print("Node  {d}", .{counts[3]}),
     };
-    _ = kit.tabs(c, &names, &a.activity_tab, .{ .variant = .underline, .size = .sm });
+    if (kit.tabs(c, &names, &a.activity_tab, .{ .variant = .underline, .size = .sm })) a.page(.activity).* = 0;
+    // Fifty to a page, newest first; the pager sits under the list.
+    const page = look.span(a.page(.activity), rows.items.len, per_page);
+    defer look.pager(c, "activity-pages", a.page(.activity), rows.items.len, per_page);
     const t = ui.div(c).column().wFull().grow().minW(0).bg(c.theme.surface).border(x.frame).rounded(12).clip();
     defer t.end();
     {
@@ -104,8 +110,9 @@ pub fn view(a: *App, c: *ui.Context) void {
         look.rule(c);
         return look.empty(c, "Nothing here yet.");
     }
-    var list = ui.list(c, .{ .count = rows.items.len, .row_height = row_h });
-    while (list.next()) |i| row(a, c, rows.items[i]);
+    const shown = rows.items[page[0]..page[1]];
+    var list = ui.list(c, .{ .count = shown.len, .row_height = row_h });
+    while (list.next()) |i| row(a, c, shown[i]);
     list.end();
 }
 

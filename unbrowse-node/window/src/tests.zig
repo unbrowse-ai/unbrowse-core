@@ -1110,7 +1110,7 @@ test "My routes shows 25 to a page, and the pager moves through the rest" {
     defer std.testing.allocator.free(twenty);
     a.store.put(.routes, twenty);
     t.settle(1);
-    try std.testing.expectEqual(@as(usize, 0), a.routes_page);
+    try std.testing.expectEqual(@as(usize, 0), a.page(.routes).*);
     try std.testing.expect(t.hasText("route 00") and t.hasText("route 19"));
     try std.testing.expect(!t.containsText("Showing"));
 }
@@ -1131,12 +1131,12 @@ test "a search on My routes finds every word, starts again on the first page, an
     t.settle(1);
     try t.clickText("2");
     t.settle(1);
-    try std.testing.expectEqual(@as(usize, 1), a.routes_page);
+    try std.testing.expectEqual(@as(usize, 1), a.page(.routes).*);
     // The site, in another case: the 15 on npm, on one page, from the first.
     try t.clickText(search_hint);
     t.typeText("NPMJS");
     t.settle(1);
-    try std.testing.expectEqual(@as(usize, 0), a.routes_page);
+    try std.testing.expectEqual(@as(usize, 0), a.page(.routes).*);
     try std.testing.expect(t.hasText("route 01") and t.hasText("route 29"));
     try std.testing.expect(!t.hasText("route 00"));
     try std.testing.expect(t.hasText("15 of 30"));
@@ -1751,4 +1751,62 @@ test "a screen arrives as the landing's do: rising into place, then still; with 
     const first = t.findText("How an agent connects").?.y;
     t.settle(2);
     try std.testing.expectEqual(first, t.findText("How an agent connects").?.y);
+}
+
+/// A JSON list of `n` items, each `fmt_` given its index twice, for the lists that page.
+fn listOf(gpa: std.mem.Allocator, n: usize, comptime fmt_: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '[');
+    for (0..n) |i| {
+        if (i > 0) try out.append(gpa, ',');
+        try out.print(gpa, fmt_, .{ i, i });
+    }
+    try out.append(gpa, ']');
+    return out.toOwnedSlice(gpa);
+}
+
+test "every long list shows a page at a time: Activity, the Vault's logins and Needs a look" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const g = std.testing.allocator;
+    const acts = try listOf(g, 60, "{{\"at\":{d},\"who\":\"agent\",\"site\":\"s.example\",\"what\":\"line {d:0>2}\",\"kind\":\"call\",\"result\":\"passed\",\"ms\":300}}");
+    defer g.free(acts);
+    a.store.put(.activity, acts);
+    const logins = try listOf(g, 30, "{{\"site\":\"site{d:0>2}.example\",\"account\":\"me{d}\",\"kind\":\"derived\",\"counter\":0,\"created\":1,\"code\":false}}");
+    defer g.free(logins);
+    a.store.put(.vault_list, logins);
+    const broken = try listOf(g, 7, "{{\"id\":\"b{d}\",\"site\":\"x.example\",\"what\":\"broken {d}\",\"method\":\"GET\",\"path\":\"/\",\"root\":\"x\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{{\"calls\":2,\"passed\":0,\"last_ms\":10,\"last_at\":1,\"last_error\":\"step 1 of 1 answered 500\"}},\"listing\":null}}");
+    defer g.free(broken);
+    a.store.put(.routes, broken);
+    var t: ui.Tester = undefined;
+    try t.init(g, .init(a, shell.view), .{ .width = 1400, .height = 2600 });
+    defer t.deinit();
+
+    // Activity: fifty to a page.
+    a.go(.activity);
+    t.settle(2);
+    try std.testing.expect(t.hasText("Showing 1\u{2013}50 of 60"));
+    try t.clickText("2");
+    t.settle(2);
+    try std.testing.expect(t.hasText("Showing 51\u{2013}60 of 60"));
+    // Another tab starts from its first page.
+    try t.clickText("Calls  60");
+    t.settle(2);
+    try std.testing.expectEqual(@as(usize, 0), a.page(.activity).*);
+
+    // The Vault's logins: twenty-five to a page, each list keeping its own.
+    a.go(.vault);
+    t.settle(2);
+    try std.testing.expect(t.hasText("Showing 1\u{2013}25 of 30"));
+    try std.testing.expect(t.hasText("site00.example") and !t.hasText("site25.example"));
+
+    // Needs a look: failed routes five at a time.
+    a.go(.node);
+    t.settle(2);
+    try std.testing.expect(t.hasText("Showing 1\u{2013}5 of 7"));
+    try std.testing.expect(t.containsText("broken 0 failed") and !t.containsText("broken 5 failed"));
 }

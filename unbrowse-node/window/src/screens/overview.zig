@@ -167,8 +167,12 @@ fn needs(a: *App, c: *ui.Context) void {
         if (look.primary(c, "Open", .{ .size = .xs })) a.show(k.site);
     }
     if (asks.len > 0) c.frameIn(1);
-    // A failed route says why in a line, and offers the next step: call it again with its inputs.
-    for (rs) |r| if (r.broken()) {
+    // A failed route says why in a line, and offers the next step: call it again with its inputs. Five to a page:
+    // a node with many has them a page at a time, its asks always above them.
+    var broken: std.ArrayList(@import("../types.zig").Route) = .empty;
+    for (rs) |r| if (r.broken()) broken.append(fa, r) catch {};
+    const page = look.span(a.page(.needs), broken.items.len, 5);
+    for (broken.items[page[0]..page[1]]) |r| {
         sep(c, &first);
         const it = look.item(c, r.id, c.print("{s} failed its last call", .{r.what}), look.clipTo(c, r.stats.last_error orelse "", 140));
         defer it.end();
@@ -177,7 +181,7 @@ fn needs(a: *App, c: *ui.Context) void {
             a.go(.routes);
             routes.openRun(a, r);
         }
-    };
+    }
     for (a.store.list(.agents_spend)) |x| if (x.cap > 0 and x.spent / x.cap >= 0.8) {
         sep(c, &first);
         const it = look.item(c, c.print("cap-{d}", .{x.index}), "An agent is near its daily limit", c.print("${s} of ${s} today", .{ fmt.usdc(fa, x.spent), fmt.usdc(fa, x.cap) }));
@@ -192,6 +196,12 @@ fn needs(a: *App, c: *ui.Context) void {
         it.end();
     }
     if (total == 0) look.empty(c, "Nothing needs you right now.");
+    if (look.pages(broken.items.len, 5) > 1) {
+        look.rule(c);
+        const pg = look.pad(c);
+        defer pg.end();
+        look.pager(c, "needs-pages", a.page(.needs), broken.items.len, 5);
+    }
 }
 
 /// Once, on the first run with sharing on: the node shares what it learns, and where to turn that off.

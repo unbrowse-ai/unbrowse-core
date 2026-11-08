@@ -56,7 +56,8 @@ pub fn view(a: *App, c: *ui.Context) void {
             look.rule(c);
             look.empty(c, "No logins yet. A derived password is made for each site from your vault key and is never stored anywhere.");
         }
-        for (logins) |l| {
+        const page = look.span(a.page(.logins), logins.len, look.per_page);
+        for (logins[page[0]..page[1]]) |l| {
             const k = keyOf(c, l);
             const shown = a.revealed != null and std.mem.eql(u8, a.revealed_key.get(), k);
             const derived = std.mem.eql(u8, l.kind, "derived");
@@ -120,9 +121,11 @@ pub fn view(a: *App, c: *ui.Context) void {
             }
         }
     }
+    look.pager(c, "logins-pages", a.page(.logins), logins.len, look.per_page);
     cardLimits(a, c);
     const sessions = a.store.list(.sessions);
     var import_clicked = false;
+    defer look.pager(c, "sessions-pages", a.page(.sessions), sessions.len, look.per_page);
     const t = look.tableHeadAction(c, "Live sessions on this node", fmt.count(fa, @floatFromInt(sessions.len)), &session_cols, "Import a site's session", &import_clicked);
     defer t.end();
     if (import_clicked) a.open(.import_session);
@@ -130,7 +133,8 @@ pub fn view(a: *App, c: *ui.Context) void {
         look.rule(c);
         return look.empty(c, "No live sessions. The first call to a site walks it once and keeps the session here.");
     }
-    for (sessions) |s| {
+    const page = look.span(a.page(.sessions), sessions.len, look.per_page);
+    for (sessions[page[0]..page[1]]) |s| {
         const tr = look.tableRow(c, s.host, false);
         defer tr.end();
         {
@@ -162,6 +166,7 @@ fn cardLimits(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const limits = a.store.list(.card_limits);
     var add = false;
+    defer look.pager(c, "cards-pages", a.page(.cards), limits.len, look.per_page);
     const t = look.tableHeadAction(c, "Card limits", fmt.count(fa, @floatFromInt(limits.len)), &limit_cols, "Add card limit", &add);
     defer t.end();
     if (add) a.open(.card_limit);
@@ -169,7 +174,8 @@ fn cardLimits(a: *App, c: *ui.Context) void {
         look.rule(c);
         look.empty(c, "No limits. Every card payment asks you first. Add a limit and only what costs more than it asks.");
     }
-    for (limits) |l| {
+    const page = look.span(a.page(.cards), limits.len, look.per_page);
+    for (limits[page[0]..page[1]]) |l| {
         const tr = look.tableRow(c, c.print("{s}|{s}", .{ l.card, l.site }), false);
         defer tr.end();
         inline for (.{ .{ 0, l.card }, .{ 1, l.site } }) |cell_of| {

@@ -19,6 +19,8 @@ pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes",
 
 pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
+/// The lists that show a page at a time.
+pub const Paged = enum { routes, activity, needs, contributors, entries, logins, cards, sessions, browsers };
 
 pub const Text = live.Text;
 
@@ -89,7 +91,8 @@ pub const App = struct {
     activity_tab: usize = 0,
     /// My routes: what the owner searches them for, and the page of what it finds shown, from 0.
     routes_query: ui.TextBuffer = .{},
-    routes_page: usize = 0,
+    /// The page each long list shows, from 0 (`look.pager`).
+    pages: std.EnumArray(Paged, usize) = .initFill(0),
     /// Command-F was pressed: the search takes the keys when it is next drawn.
     routes_find: bool = false,
     /// When something was copied (ms): Uni hops and is happy for a moment, as the landing's Uni cheers a copy.
@@ -577,6 +580,11 @@ pub const App = struct {
     /// Something was copied: Uni cheers.
     pub fn cheer(a: *App) void {
         a.cheer_ms = a.now_ms;
+    }
+
+    /// The page list `l` shows.
+    pub fn page(a: *App, l: Paged) *usize {
+        return a.pages.getPtr(l);
     }
 
     pub fn stateWord(a: *App) []const u8 {

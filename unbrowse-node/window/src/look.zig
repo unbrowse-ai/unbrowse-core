@@ -37,6 +37,39 @@ pub fn rise(c: *ui.Context) motion.Frame {
     return motion.frame(c, .{ .initial = .{ .y = 14, .opacity = 0 }, .delay = motion.stagger(i, 0.04), .transition = arrive });
 }
 
+// ---- pages ----
+// Every list that can grow long shows a page at a time, with the same pager under it: which rows show, of how many,
+// and the pages to move to. A list one page holds shows no pager.
+
+/// Rows a page shows on a long list (My routes, the Vault, the Leaderboard, …).
+pub const per_page = 25;
+
+/// Pages `n` rows take, `per` a page: none for none.
+pub fn pages(n: usize, per: usize) usize {
+    return (n + per - 1) / per;
+}
+
+/// The rows page `page.*` shows of `n`, `per` a page, as [from, to). A page past the end (rows deleted, a narrower
+/// search) becomes the last there is.
+pub fn span(page: *usize, n: usize, per: usize) [2]usize {
+    page.* = @min(page.*, pages(n, per) -| 1);
+    const from = page.* * per;
+    return .{ from, @min(from + per, n) };
+}
+
+/// Under a paged list: "Showing 26–50 of 120" and the pages to move to, keyed `key` so several on a screen stay
+/// apart. Nothing when one page holds every row.
+pub fn pager(c: *ui.Context, key: []const u8, page: *usize, n: usize, per: usize) void {
+    if (pages(n, per) <= 1) return;
+    const s = span(page, n, per);
+    ui.key(c, key);
+    const r = ui.div(c).row().wFull().gap(12).itemsCenter();
+    defer r.end();
+    small(c, c.print("Showing {d}\u{2013}{d} of {d}", .{ s[0] + 1, s[1], n }));
+    ui.spacer(c);
+    _ = kit.pagination(c, page, pages(n, per));
+}
+
 /// Colors the theme has no field for.
 pub const Extra = struct {
     canvas: Color,

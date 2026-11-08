@@ -20,7 +20,7 @@ const cols = [_]look.Col{
 };
 
 /// The routes a page shows.
-pub const per_page = 25;
+pub const per_page = look.per_page;
 
 /// Whether the owner's search `query` finds `r`: every word of it, in any case, somewhere in what the route does, its
 /// site, its method and path, an input's name or its id. A search of no words finds every route.
@@ -37,11 +37,6 @@ pub fn matches(r: types.Route, query: []const u8) bool {
         if (!found) return false;
     }
     return true;
-}
-
-/// How many pages `n` routes take: none for none.
-pub fn pages(n: usize) usize {
-    return (n + per_page - 1) / per_page;
 }
 
 fn find(a: *App, id: []const u8) ?types.Route {
@@ -70,10 +65,9 @@ pub fn view(a: *App, c: *ui.Context) void {
     var found: std.ArrayList(types.Route) = .empty;
     for (list) |r| if (matches(r, query)) found.append(fa, r) catch {};
     const shown = found.items;
-    // A page past the end (a delete, a narrower search) is the last one there is.
-    a.routes_page = @min(a.routes_page, pages(shown.len) -| 1);
-    const from = a.routes_page * per_page;
-    const to = @min(from + per_page, shown.len);
+    const page = look.span(a.page(.routes), shown.len, per_page);
+    const from = page[0];
+    const to = page[1];
     {
         const t = look.tableHead(c, "Routes", if (query.len > 0) c.print("{s} of {s}", .{ fmt.count(fa, @floatFromInt(shown.len)), fmt.count(fa, @floatFromInt(list.len)) }) else fmt.count(fa, @floatFromInt(list.len)), &cols);
         defer t.end();
@@ -93,7 +87,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         }
         for (shown[from..to]) |r| row(a, c, r);
     }
-    if (pages(shown.len) > 1) pager(a, c, from, to, shown.len);
+    look.pager(c, "routes-pages", a.page(.routes), shown.len, per_page);
 }
 
 /// The search over the routes: typing narrows them and goes back to the first page.
@@ -105,22 +99,11 @@ fn search(a: *App, c: *ui.Context) void {
         c.focus = c.peekId(null);
         a.routes_find = false;
     }
-    if (ui.textField(c, &a.routes_query, .{ .width = .{ .px = 420 }, .placeholder = "Search by what a route does, its site, path or inputs" }).changed) a.routes_page = 0;
+    if (ui.textField(c, &a.routes_query, .{ .width = .{ .px = 420 }, .placeholder = "Search by what a route does, its site, path or inputs" }).changed) a.page(.routes).* = 0;
     if (a.routes_query.len > 0 and look.ghost(c, "Clear", .{ .size = .sm })) {
         a.routes_query.clear();
-        a.routes_page = 0;
+        a.page(.routes).* = 0;
     }
-}
-
-/// Which routes this page shows, of how many, and the pages to move to.
-fn pager(a: *App, c: *ui.Context, from: usize, to: usize, n: usize) void {
-    const fa = c.alloc();
-    const r = ui.div(c).row().wFull().gap(12).itemsCenter();
-    defer r.end();
-    look.small(c, c.print("Showing {s}\u{2013}{s} of {s}", .{ fmt.count(fa, @floatFromInt(from + 1)), fmt.count(fa, @floatFromInt(to)), fmt.count(fa, @floatFromInt(n)) }));
-    ui.spacer(c);
-    ui.key(c, "routes-pages");
-    _ = kit.pagination(c, &a.routes_page, pages(n));
 }
 
 fn row(a: *App, c: *ui.Context, r: types.Route) void {
