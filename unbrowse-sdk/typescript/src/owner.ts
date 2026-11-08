@@ -4,7 +4,7 @@ import { BOUNTY_UNIT, CALL_WAIT_MS, OwnerCommands, type BountyDone } from "./gen
 export { BOUNTY_UNIT };
 import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
 
-/** A call the owner runs may walk the site for a fresh session, or learn a broken route again: it can take minutes. */
+/** A call the owner runs may walk the site for a fresh session: it can take minutes. */
 
 export type UnbrowseOwnerOptions = {
   /**

@@ -298,7 +298,7 @@ class CallResultNetwork(TypedDict):
 
 
 class CallResultRelearned(TypedDict):
-    route_id: str
+    route_id: Optional[str]
     was: str
     why: str
     delisted: bool
@@ -934,6 +934,7 @@ class OwnerCallResult(TypedDict):
     error: Optional[str]
     possible_commit: bool
     retry: Optional[Retry]
+    session: Literal["recomputed", "signed_in", "browser"]
 
 
 class OwnerLink(TypedDict):
