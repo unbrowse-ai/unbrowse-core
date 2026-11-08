@@ -189,10 +189,20 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
 6. **Request-shape details the walk's own headers already carry** (client hints, `priority`): keep them as constants,
    never invent them — a hint that disagrees with the transport's TLS/UA is worse than none.
 
-**Live check after the loader:** Trip.com still falls to the page bridge (`browser: true`, 77 itineraries, 61 s), and
-its first signed call (`getConfiguration`) is still the one the sandbox misses — so its producer depends on something
-past a chunk fetch (a module entry with a non-HTTP import, a worker the page starts itself, or a state value the
-sandbox does not get). The loader and the worker are gated; the remaining diagnosis is per-site.
+**Live check after the loader, with the sandbox actually running:** Trip.com still falls to the page bridge
+(`browser: true`, 83 itineraries, 26 s), and the diagnosis is now measured rather than guessed:
+
+- with `SIGNING_PROGRAM` set (the scratch harness's `PATH` has no node), the sandbox runs, reports **0 errors and 0
+  calls**: the scripts it carries execute but make no request. They are the fragments `signing::discover` kept because
+  they *name* a header — not the page's application boot code, which is what makes the calls. A producer fragment in
+  isolation signs nothing.
+- **The next lever is script selection, not the loader.** Carry the page's own site-hosted scripts in load order (up to
+  the 4 MB cap), not only those that name a producer, so the app's start-up runs in the sandbox and issues the call.
+  Trip.com's full bundle is reported at 17 MB, so the cap forces a choice per site (an entry chunk, a module graph
+  reachable from the page) — that is the next design, not a one-line change.
+- **The runtime is the node's environment.** A node whose `PATH` has no `node` has no signing bridge at all; every
+  "sandbox made no matching call" in a harness run without node on `PATH` was "no runtime", not a bad bundle. Set
+  `SIGNING_PROGRAM` (or put node on the node's `PATH`) to judge the sandbox at all.
 
 **The honest ceiling.** "1:1 with the engine, without an engine" is possible for everything a page computes from state,
 samples and its own code; it is not possible for what the engine *paints*, *times* and *scores*. That is why the plan's
