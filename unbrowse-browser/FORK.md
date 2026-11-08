@@ -252,8 +252,11 @@ Upstream's postinstall read a file being there as done. A refused download left 
 one, and the next install called either ready. It also repointed the global command at the binary after a failed
 download, and into a project's `node_modules` on any project install. Now a binary is ready when `--version` runs. A
 download is written beside it and moved into place only once all of it arrived and it runs, and the global command is
-touched only by the global package, after a download that worked. The download itself is still unverified: upstream's
-releases publish no checksums, and this script fetches from upstream, not from this fork's releases.
+touched only by the global package, after a download that worked. The binary comes from this repository's release
+of the package's version (`agent-browser-<platform>`, which the Release workflow attaches), never upstream's, and is kept
+only when its SHA-256 is the one that release's `SHA256SUMS` lists. A release that lists none for the machine, or whose
+list can't be fetched, is skipped with a message and the binary is never asked for: an unchecked download is never
+installed. Upstream's releases publish no checksums.
 ## The chat's right to a session ends with that session's daemon (`native/stream/chat.rs` `chat_grant`)
 A session the chat started stays the chat's only while it is that same daemon: a grant holds the daemon's pid, so the owner's later daemon under the same name is out of reach. A call the chat's timeout gives up on is killed, and an answer the gateway cut off is said to be, with any half-written tool call dropped.
 
