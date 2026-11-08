@@ -72,7 +72,6 @@ pub fn build(b: *std.Build) void {
 /// (src/art.zig).
 fn art(b: *std.Build, m: *std.Build.Module) void {
     m.addAnonymousImport("art_mark", .{ .root_source_file = b.path("src/art/mark.png") });
-    m.addAnonymousImport("art_paper", .{ .root_source_file = b.path("src/art/paper.png") });
     inline for (.{ "neutral", "happy", "sleepy", "nervous", "surprised", "idea", "thinking", "proud", "determined" }) |mood| {
         m.addAnonymousImport("uni_" ++ mood, .{ .root_source_file = b.path("src/art/uni-" ++ mood ++ ".png") });
     }
