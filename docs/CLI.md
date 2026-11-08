@@ -25,7 +25,7 @@ those two (`unbrowse-sdk/typescript/src/cli.ts`).
 
 `unbrowse-node` with no command starts the node: it runs a newer release unpacked under `~/.unbrowse/versions` instead
 if there is one, says on stderr whether passkeys, sharing, telemetry and bug reports are on, starts the chain, joins the peer
-network once its key is unlocked, runs the background pass once a minute, and serves the agent and owner APIs on
+network once its key is unlocked and its owner has acknowledged the terms (`terms::standing`), runs the background pass once a minute, and serves the agent and owner APIs on
 `127.0.0.1:<api_port>` (7788 by default, Settings). It keeps everything under `~/.unbrowse` (`UNBROWSE_HOME` moves
 it). It prints, among its log lines:
 
