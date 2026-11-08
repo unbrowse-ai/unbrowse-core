@@ -16,8 +16,8 @@ mod chain;
 mod commands;
 mod bounty;
 mod erc8004;
-#[cfg(test)]
 mod feeds;
+#[cfg(test)]
 mod formats;
 mod frames;
 mod hands;
