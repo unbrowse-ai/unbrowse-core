@@ -1,4 +1,4 @@
-//! Activity (Activity.tsx): everything the node did, newest first, by kind,
+//! Activity: everything the node did, newest first, by kind,
 //! with an export to CSV. The list is virtual: only rows in view are built.
 const std = @import("std");
 const nanoui = @import("nanoui");

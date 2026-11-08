@@ -1,4 +1,4 @@
-//! Settings (Settings.tsx): two columns per section, what it is on the left
+//! Settings: two columns per section, what it is on the left
 //! and its controls on the right. Every control saves itself.
 const std = @import("std");
 const nanoui = @import("nanoui");
@@ -121,7 +121,7 @@ fn mapping(a: *App, c: *ui.Context, s: anytype) void {
     }
 }
 
-/// What each sharing mode does, in a line (the web window's SHARE_HINTS).
+/// What each sharing mode does, in a line.
 pub fn shareHint(mode: []const u8) []const u8 {
     if (std.mem.eql(u8, mode, "all")) return "Lists every route you learn, once it has run successfully.";
     if (std.mem.eql(u8, mode, "off")) return "Lists nothing by itself. What is listed stays listed until you delist it.";

@@ -1,4 +1,4 @@
-//! Money (Money.tsx): one balance in dollars with Add funds, each agent's
+//! Money: one balance in dollars with Add funds, each agent's
 //! daily limit, earnings with Cash out, and an Advanced fold for the
 //! deposit, the security hold, the price and the addresses.
 const std = @import("std");
@@ -23,7 +23,7 @@ fn num(s: []const u8) f64 {
     return std.fmt.parseFloat(f64, s) catch 0;
 }
 
-/// Money (Money.tsx): one balance in dollars with Add funds and "Add $X to start", each agent's daily limit, earnings
+/// Money: one balance in dollars with Add funds and "Add $X to start", each agent's daily limit, earnings
 /// with Cash out, and an Advanced fold for everything that withdraws or puts money at risk. No control on the main
 /// path withdraws the balance.
 pub fn view(a: *App, c: *ui.Context) void {
@@ -236,7 +236,7 @@ pub fn bullets(c: *ui.Context, lines: []const []const u8) void {
     for (lines) |l| look.small(c, c.print("•  {s}", .{l}));
 }
 
-/// Where earnings come from, as the web window says it (`SOURCES` in Wallet.tsx).
+/// Where earnings come from.
 const Source = struct { label: []const u8, said: []const u8, always: bool, collects: bool };
 const sources = [_]Source{
     .{ .label = "From your routes", .said = "55% of each paid fetch of a route you learned, less the 30% of that its verifiers share", .always = true, .collects = false },

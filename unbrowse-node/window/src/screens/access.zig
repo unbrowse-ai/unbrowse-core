@@ -1,4 +1,4 @@
-//! Agent access (Access.tsx): the agents that can reach this node, and how
+//! Agent access: the agents that can reach this node, and how
 //! an agent connects. No call waits on the owner: the node pays a route's fee
 //! itself, up to the owner's per-fetch maximum (Settings).
 const std = @import("std");

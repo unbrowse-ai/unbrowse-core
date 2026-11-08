@@ -1,4 +1,4 @@
-//! The frame every screen sits in, as App.tsx draws it: the sidebar with
+//! The frame every screen sits in: the sidebar with
 //! the areas and the node's card, the top bar with where you are and the
 //! chain, and the white sheet the work sits on. No agent's call waits on the
 //! owner: the node pays a route's fee itself, up to the owner's maximum.

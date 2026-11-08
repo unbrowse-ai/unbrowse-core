@@ -245,7 +245,7 @@ Already done in the same spirit:
   USDC sent between Settlement's wallets, and agent keys. Standing is earned only by paying strangers. Failures count
   only through the `Personhood` hook, which verifies nobody yet. Canaries are checked against the operator's
   commitment once Settlement records them. Search answers carry `reputation`, and the owner command `entries` feeds
-  "Routes on the network" on both windows' Leaderboard. Formula and parameters are in
+  "Routes on the network" on the window's Leaderboard. Formula and parameters are in
   [SHARING.md §7](SHARING.md#7-which-entry-is-picked-reputation-from-paid-passed-uses). Tests in `rank/reputation.rs`:
   `the_default_follows_passed_independent_use`, `a_sybil_ring_paying_itself_does_not_move_the_default` and
   `unverified_entries_still_get_explored`, with the Anvil test `the_chain_shows_each_use_key_and_send_reputation_reads`

@@ -7,8 +7,8 @@
 #
 #   usage: package-macos.sh <version> <out-dir>
 #
-# Builds first: `cargo build --release` in unbrowse-node and unbrowse-browser/cli, `bun run build` in
-# unbrowse-node/app/ui, and `zig build app -Dversion=<version>` in unbrowse-node/window.
+# Builds first: `cargo build --release` in unbrowse-node and unbrowse-browser/cli, and `zig build app -Dversion=<version>`
+# in unbrowse-node/window.
 #
 # Signed ad hoc unless MACOS_SIGN_IDENTITY names a Developer ID Application identity in the keychain; then the app is
 # signed with it under the hardened runtime, and with APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD (an app-specific

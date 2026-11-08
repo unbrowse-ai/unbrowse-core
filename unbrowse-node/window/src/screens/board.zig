@@ -1,4 +1,4 @@
-//! Leaderboard (Leaderboard.tsx): contributors ranked by the paid fetches
+//! Leaderboard: contributors ranked by the paid fetches
 //! their routes served, read from the chain's own logs. Stake never appears.
 const std = @import("std");
 const nanoui = @import("nanoui");

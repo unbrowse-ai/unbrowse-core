@@ -1,4 +1,4 @@
-//! The node at a glance (Overview.tsx): its name and pause, its city, what
+//! The node at a glance: its name and pause, its city, what
 //! it earned, the agent's eye, what it does, what it learned while you
 //! browsed, and what needs a look.
 const std = @import("std");
@@ -35,7 +35,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     notice(a, c);
     startFunds(a, c);
-    // The web window's grid of three: the city and what it earned across two, the agent's eye beside them; then
+    // A grid of three: the city and what it earned across two, the agent's eye beside them; then
     // what the node does, and what it learned across two; then what needs a look.
     {
         const row = ui.div(c).row().wFull().gap(16).itemsStretch();

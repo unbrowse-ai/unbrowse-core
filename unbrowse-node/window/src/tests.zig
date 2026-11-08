@@ -12,7 +12,6 @@ test {
     _ = @import("links.zig");
     _ = @import("fmt.zig");
     _ = @import("api.zig");
-    _ = @import("door.zig");
     _ = @import("store.zig");
     _ = @import("live.zig");
     _ = @import("burst.zig");

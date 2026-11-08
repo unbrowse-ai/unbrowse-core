@@ -1,4 +1,4 @@
-//! The agent's eye (AgentsEye.tsx): while an agent's learn runs, each
+//! The agent's eye: while an agent's learn runs, each
 //! response as it lands, the calls it weighed, the one it kept and why;
 //! under it, the calls agents made just now. Only what happened moves: a
 //! row slides in once when it arrives.
