@@ -347,11 +347,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             } else {
                 route.fields.clone()
             };
-            // The fields the routes this answer feeds read their values from come back too: `next` points at them.
+            // The fields the routes this answer feeds read their values from come back too, since `next` points at them,
+            // and so does what kind each of those records is, for the caller to pick which to read.
             let mut defaults = defaults;
-            for f in next.iter().flat_map(|n| n.inputs.values()).filter_map(|from| from["field"].as_str()) {
-                if !defaults.iter().any(|d| d == f) {
-                    defaults.push(f.to_string());
+            let fed = next.iter().flat_map(|n| n.inputs.values()).filter_map(|from| from["field"].as_str().map(String::from));
+            for f in fed.chain(crate::feeds::kinds(&v, &next)) {
+                if !defaults.contains(&f) {
+                    defaults.push(f);
                 }
             }
             let (v, s) = unbrowse_learn::fields::shown(&v, &defaults, asked_for);
