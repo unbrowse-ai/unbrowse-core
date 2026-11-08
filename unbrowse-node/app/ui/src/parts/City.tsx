@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
-import { onPayload, type Activity, type Agent, type CallEvent, type Route, type Site } from "../core";
+import { on, type Activity, type Agent, type CallEvent, type Route, type Site } from "../core";
 import { uni, type Mood } from "./art";
 
 // This node as the film's city: every site an agent has walked is a building, every route a door on it with the
@@ -93,7 +93,7 @@ export function City({ sites, routes, agents, activity, className }: { sites: Si
   const figures: Figure[] = names.map((name, i) => ({ name, x: 22 + i * 68 }));
 
   useEffect(() => {
-    const off = onPayload<CallEvent>("call", (e) =>
+    const off = on("call", (e) =>
       setFlights((fs) => {
         const t = performance.now();
         const live = fs.filter((f) => !f.answer || t - f.answer.at < ANSWER_MS);
@@ -104,7 +104,7 @@ export function City({ sites, routes, agents, activity, className }: { sites: Si
         return live.map((f, j) => (j === i ? { ...f, answer } : f));
       }),
     );
-    return () => void off.then((f) => f());
+    return off;
   }, []);
 
   // A frame clock only while something is in the air or a door is still answering; at rest nothing runs.

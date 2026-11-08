@@ -3,7 +3,7 @@ import { Badge } from "@/components/quartz/ui/badge";
 import { Button } from "@/components/quartz/ui/button";
 import { Close, Icon, List } from "@/components/quartz/icon";
 import { cn } from "@/lib/quartz/utils";
-import { hasKey, onPayload, type Hands } from "./core";
+import { hasKey, on, type Hands } from "./core";
 import { useLive, useNode } from "./node";
 import { Mark, Uni } from "./parts/Uni";
 import { Overview } from "./screens/Overview";
@@ -163,10 +163,10 @@ export function App() {
 /** Once, on the first run with sharing on: the node shares what it learns, and where to turn that off. */
 /** An agent waits on the owner for a page, or the owner holds one: one press to it from any screen. */
 function HandsNotice({ go }: { go: (a: AreaId) => void }) {
-  const hands = useLive<Hands>("hands");
+  const hands = useLive("hands");
   useEffect(() => {
-    const off = onPayload("hands", hands.reload);
-    return () => void off.then((f) => f());
+    const off = on("hands", hands.reload);
+    return off;
   }, [hands.reload]);
   const notice = handsNotice(hands.data);
   if (!notice) return null;

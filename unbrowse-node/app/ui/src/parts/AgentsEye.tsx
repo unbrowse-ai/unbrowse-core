@@ -3,7 +3,7 @@ import { Button } from "@/components/quartz/ui/button";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Status } from "@/components/quartz/ui/status";
 import { cn } from "@/lib/quartz/utils";
-import { on, onPayload, type Eye, type Scored, type Sort } from "../core";
+import { on, type Eye, type Scored, type Sort } from "../core";
 
 // The agent's eye: while an agent's learn runs, the node's browser reports each response as it lands, then the calls
 // it weighed, the one it kept and why. Only what happened moves: a row arrives, the kept call lifts out of the stream.
@@ -31,7 +31,7 @@ const none: Record<Sort, number> = { page: 0, data: 0, asset: 0, gate: 0, noise:
 function useEye() {
   const [walk, setWalk] = useState<Walk | null>(null);
   useEffect(() => {
-    const off = onPayload<Eye>("eye", (e) =>
+    const off = on("eye", (e) =>
       setWalk((w) => {
         if (e.kind === "started") return { id: e.walk, url: e.url, goal: e.goal, agent: e.agent, seen: [], total: 0, sorts: { ...none } };
         if (!w || w.id !== e.walk) return w;
@@ -53,8 +53,8 @@ function useEye() {
     // The line came back: whatever a walk under way did meanwhile was said to no one.
     const back = on("open", () => setWalk((w) => (w && !w.saved && !w.failed ? { ...w, lost: true } : w)));
     return () => {
-      off.then((f) => f());
-      back.then((f) => f());
+      off();
+      back();
     };
   }, []);
   return walk;

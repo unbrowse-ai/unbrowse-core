@@ -11,6 +11,7 @@ import { isDevnet, payments } from "../lib/payments";
 import { hasAnswer, keepsOff, termsDue } from "../lib/terms";
 import { usd } from "../lib/money";
 import { CopyButton } from "@/components/quartz/ui/copy-button";
+import { Fail } from "../parts/Fail";
 
 /**
  * First run (US-001, US-028). The left half is the film's city from above at night: every building's side door with
@@ -111,7 +112,7 @@ export function Welcome({ onDone }: { onDone: () => void }) {
  *  small link. */
 function AddToStart() {
   const node = useNode();
-  const m = useLive<Money>("money", undefined, 10000);
+  const m = useLive("money", undefined, 10000);
   const act = useAction();
   const [opened, setOpened] = useState<AddFunds | null>(null);
   const [own, setOwn] = useState(false);
@@ -129,7 +130,7 @@ function AddToStart() {
     <Step n={ready ? "2. Funds added" : `2. Add ${d ? usd(need) : "funds"} to start`} status={ready ? "ok" : "idle"} word={ready ? `Balance ${usd(Number(d?.balance ?? 0))}` : pay === "test" ? "Test mode" : "Needed"}>
       {!ready && (
         <div className="flex flex-wrap items-center gap-3">
-          <Button pending={act.busy === "add"} onClick={async () => setOpened((await act.run<AddFunds>("add", "add_funds")) ?? null)}>Add funds</Button>
+          <Button pending={act.busy === "add"} onClick={async () => setOpened((await act.run("add", "add_funds")) ?? null)}>Add funds</Button>
           <button type="button" className="type-body-sm text-text-2 underline hover:text-text-1" onClick={() => setOwn((v) => !v)}>Already have USDC?</button>
         </div>
       )}
@@ -143,7 +144,7 @@ function AddToStart() {
           </div>
         </div>
       )}
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
     </Step>
   );
 }

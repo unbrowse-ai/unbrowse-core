@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { call, on, type ChainStatus, type Identity, type NodeInfo, type Settings } from "./core";
+import { call, on, said, type ArgsOf, type ChainStatus, type Command, type Identity, type NodeInfo, type ResultOf, type Settings } from "./core";
 import { runningSet } from "./lib/running";
 import { settingsPatcher } from "./lib/settings";
 import { latestOnly, nodeUp } from "./lib/live";
@@ -12,7 +12,8 @@ export type Live<T> = { data: T | null; error: string | null; loading: boolean; 
 
 const EVENTS = ["activity", "chain", "identity", "browser", "update", "open"] as const;
 
-export function useLive<T>(cmd: string, args?: Record<string, unknown>, every?: number): Live<T> {
+export function useLive<C extends Command>(cmd: C, args?: ArgsOf<C>, every?: number): Live<ResultOf<C>> {
+  type T = ResultOf<C>;
   const [state, setState] = useState<{ data: T | null; error: string | null; loading: boolean }>({ data: null, error: null, loading: true });
   const key = JSON.stringify(args ?? {});
   const argsRef = useRef(args);
@@ -20,16 +21,16 @@ export function useLive<T>(cmd: string, args?: Record<string, unknown>, every?: 
   const order = useRef(latestOnly());
   const reload = useCallback(() => {
     const ticket = order.current.ask();
-    call<T>(cmd, argsRef.current)
+    call(cmd, argsRef.current)
       .then((data) => order.current.isLatest(ticket) && setState({ data, error: null, loading: false }))
-      .catch((e) => order.current.isLatest(ticket) && setState((s) => ({ data: s.data, error: String(e), loading: false })));
+      .catch((e) => order.current.isLatest(ticket) && setState((s) => ({ data: s.data, error: said(e), loading: false })));
   }, [cmd, key]);
   useEffect(() => {
     reload();
     const offs = EVENTS.map((e) => on(e, reload));
     const t = every ? setInterval(reload, every) : undefined;
     return () => {
-      offs.forEach((p) => p.then((off) => off()));
+      offs.forEach((off) => off());
       if (t) clearInterval(t);
     };
   }, [reload, every]);
@@ -38,19 +39,20 @@ export function useLive<T>(cmd: string, args?: Record<string, unknown>, every?: 
 
 /** Runs a node command for an action, with its pending state and its error, and refreshes nothing itself:
  *  the node emits "activity" when it changes something, and every live view reloads. An action already running sends
- *  nothing and answers undefined: a second press is not a second chain write. */
+ *  nothing. The answer is undefined when nothing was done (it was already running, or it failed: `error` says why);
+ *  a command that answers null did run, so a caller checks `!== undefined`, never truthiness. */
 export function useAction() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const running = useRef(runningSet());
-  const run = useCallback(async <T,>(label: string, cmd: string, args?: Record<string, unknown>): Promise<T | undefined> => {
+  const run = useCallback(async <C extends Command>(label: string, cmd: C, args?: ArgsOf<C>): Promise<ResultOf<C> | undefined> => {
     if (!running.current.start(label)) return undefined;
     setBusy(label);
     setError(null);
     try {
-      return await call<T>(cmd, args);
+      return await call(cmd, args);
     } catch (e) {
-      setError(String(e));
+      setError(said(e));
       return undefined;
     } finally {
       setBusy(running.current.finish(label));
@@ -76,14 +78,14 @@ const Ctx = createContext<NodeState | null>(null);
 const unknownInfo: NodeInfo = { name: "this node", version: "", api_port: 7788, dev: false, terms_version: "" };
 
 export function NodeProvider({ children }: { children: ReactNode }) {
-  const info = useLive<NodeInfo>("node_info");
-  const identity = useLive<Identity>("identity");
-  const settings = useLive<Settings>("settings");
-  const chain = useLive<ChainStatus>("chain_status", undefined, 5000);
+  const info = useLive("node_info");
+  const identity = useLive("identity");
+  const settings = useLive("settings");
+  const chain = useLive("chain_status", undefined, 5000);
   const saveSettings = useMemo(
     () =>
       settingsPatcher(
-        () => call<Settings>("settings"),
+        () => call("settings"),
         async (s: Settings) => {
           await call("save_settings", { settings: s });
           settings.reload();

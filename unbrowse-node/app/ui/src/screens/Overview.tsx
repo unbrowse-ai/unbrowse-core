@@ -38,12 +38,12 @@ import { isDevnet, payments } from "../lib/payments";
 
 export function Overview({ go }: { go: (a: AreaId) => void }) {
   const node = useNode();
-  const routes = useLive<Route[]>("routes");
-  const sites = useLive<Site[]>("sites");
-  const activity = useLive<Activity[]>("activity", { limit: 300 });
-  const wallet = useLive<Wallet>("wallet", undefined, 15000);
-  const spend = useLive<AgentSpend[]>("agents_spend", undefined, 15000);
-  const agents = useLive<Agent[]>("agents_list");
+  const routes = useLive("routes");
+  const sites = useLive("sites");
+  const activity = useLive("activity", { limit: 300 });
+  const wallet = useLive("wallet", undefined, 15000);
+  const spend = useLive("agents_spend", undefined, 15000);
+  const agents = useLive("agents_list");
   const s = node.settings.data;
   const failing = (routes.data ?? []).filter(
     (r) => r.stats.calls > 0 && r.stats.last_error,

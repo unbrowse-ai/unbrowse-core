@@ -7,6 +7,7 @@ import type { Activity } from "../core";
 import { useLive } from "../node";
 import { Tabs } from "../parts/Tabs";
 import { clock, count, date, short, amount, usd } from "../lib/money";
+import { download } from "../lib/download";
 
 type View = "all" | "calls" | "money" | "node";
 const views: Record<View, (k: string) => boolean> = {
@@ -54,18 +55,13 @@ function toCsv(rows: Activity[]) {
 }
 
 export function ActivityLog() {
-  const log = useLive<Activity[]>("activity", { limit: 500 });
+  const log = useLive("activity", { limit: 500 });
   const [view, setView] = useState<View>("all");
   const all = log.data ?? [];
   const rows = useMemo(() => all.filter((a) => views[view](a.kind)), [all, view]);
   const n = (v: View) => all.filter((a) => views[v](a.kind)).length;
 
-  function exportCsv() {
-    const url = URL.createObjectURL(new Blob([toCsv(rows)], { type: "text/csv" }));
-    const a = Object.assign(document.createElement("a"), { href: url, download: `unbrowse-activity-${view}.csv` });
-    a.click();
-    URL.revokeObjectURL(url);
-  }
+  const exportCsv = () => download(`unbrowse-activity-${view}.csv`, toCsv(rows), "text/csv");
 
   return (
     <>

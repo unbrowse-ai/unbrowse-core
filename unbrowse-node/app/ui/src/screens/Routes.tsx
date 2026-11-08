@@ -6,15 +6,16 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import type { CallResult, Route, RouteChain, ShareRoute, ShareStatus, Wallet as WalletData } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
-import { Field } from "../parts/Input";
-import { ago, count, pct, usd, usd3 } from "../lib/money";
+import { Field } from "../parts/Field";
+import { ago, count, pct, START_FEE, usd, usd3 } from "../lib/money";
 import { mayDelete } from "../lib/routes";
+import { Fail } from "../parts/Fail";
 
 export function Routes() {
-  const routes = useLive<Route[]>("routes");
+  const routes = useLive("routes");
   const node = useNode();
-  const onChain = useLive<RouteChain[]>("routes_on_chain", undefined, 15000);
-  const sharing = useLive<ShareStatus>("share_status", undefined, 15000);
+  const onChain = useLive("routes_on_chain", undefined, 15000);
+  const sharing = useLive("share_status", undefined, 15000);
   const [running, setRunning] = useState<Route | null>(null);
   const [listing, setListing] = useState<Route | null>(null);
   const [removing, setRemoving] = useState<Route | null>(null);
@@ -99,7 +100,7 @@ export function Routes() {
                   </TableCell>
                   <TableCell className="text-end data">{c?.live ? usd(c.fee) : null}</TableCell>
                   <TableCell>
-                    <State route={r} chain={c} share={share} broken={broken} />
+                    <RouteStatus chain={c} share={share} broken={broken} />
                   </TableCell>
                   <TableCell className="text-end">
                     <div className="flex justify-end gap-1.5">
@@ -122,7 +123,7 @@ export function Routes() {
           )}
         </TableBody>
       </Table>
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
 
       {running && <RunDialog route={running} onClose={() => setRunning(null)} />}
       {listing && <ListDialog route={listing} chain={chainOf(listing.id)} onClose={() => setListing(null)} />}
@@ -139,7 +140,7 @@ export function Routes() {
               disabled={!!removing && !deletable(removing)}
               pending={act.busy === "delete"}
               onClick={async () => {
-                await act.run("delete", "delete_route", { id: removing!.id });
+                if ((await act.run("delete", "delete_route", { id: removing!.id })) === undefined) return;
                 setRemoving(null);
                 routes.reload();
               }}
@@ -148,7 +149,9 @@ export function Routes() {
             </Button>
           </>
         }
-      />
+      >
+        <Fail error={act.error} />
+      </Dialog>
     </>
   );
 }
@@ -157,7 +160,7 @@ export function Routes() {
  * One word for where a route stands: a failing last call first, then its listing on the chain, then whether it is
  * shared or waits to be. A note follows only when the owner can act on it.
  */
-function State({ route: r, chain: c, share, broken }: { route: Route; chain: RouteChain | undefined; share: ShareRoute | undefined; broken: boolean }) {
+function RouteStatus({ chain: c, share, broken }: { chain: RouteChain | undefined; share: ShareRoute | undefined; broken: boolean }) {
   if (broken) return <Status status="fail">Last call failed</Status>;
   if (c?.live) return <Status status="ok">{c.held ? "Listed, held here" : "Listed"}</Status>;
   if (c?.listed) return <Status status="idle">Delisted</Status>;
@@ -222,7 +225,7 @@ function RunDialog({ route, onClose }: { route: Route; onClose: () => void }) {
   const act = useAction();
   async function run() {
     setResult(null);
-    const r = await act.run<CallResult>("run", "call_route", { id: route.id, inputs: values });
+    const r = await act.run("run", "call_route", { id: route.id, inputs: values });
     if (r) setResult(r);
   }
   return (
@@ -242,14 +245,14 @@ function RunDialog({ route, onClose }: { route: Route; onClose: () => void }) {
       {route.inputs.map((i) => (
         <Field key={i.name} label={i.name} type={i.secret ? "password" : "text"} value={values[i.name] ?? ""} onChange={(e) => setValues({ ...values, [i.name]: e.target.value })} />
       ))}
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
       {result && (
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-3">
             <Status status={result.ok ? "ok" : "fail"}>{result.ok ? "Passed" : "Failed"}</Status>
             <span className="type-label text-text-2 data">{count(result.ms)} ms</span>
           </div>
-          {result.error && <p className="type-body text-fail-text">{result.error}</p>}
+          <Fail error={result.error} />
           {result.data != null && (
             <pre className="max-h-80 overflow-auto rounded-md bg-well p-3 type-code text-text-1">{JSON.stringify(result.data, null, 2).slice(0, 20000)}</pre>
           )}
@@ -264,7 +267,7 @@ function RunDialog({ route, onClose }: { route: Route; onClose: () => void }) {
  * one for every route it lists: it is set on Money, under Advanced (`set_pricing`), not per route.
  */
 function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain | undefined; onClose: () => void }) {
-  const wallet = useLive<WalletData>("wallet");
+  const wallet = useLive("wallet");
   const act = useAction();
   const live = !!chain?.live;
   const fee = wallet.data?.fee ?? 0;
@@ -278,7 +281,7 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
       footer={
         <>
           {live && (
-            <Button variant="destructive" pending={act.busy === "delist"} onClick={async () => { if (await act.run("delist", "delist_route", { id: route.id })) onClose(); }}>
+            <Button variant="destructive" pending={act.busy === "delist"} onClick={async () => { if ((await act.run("delist", "delist_route", { id: route.id })) !== undefined) onClose(); }}>
               Delist
             </Button>
           )}
@@ -287,7 +290,7 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
             <Button
               pending={act.busy === "save"}
               onClick={async () => {
-                if (await act.run("save", "list_route", { id: route.id })) onClose();
+                if ((await act.run("save", "list_route", { id: route.id })) !== undefined) onClose();
               }}
             >
               List it
@@ -298,8 +301,8 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
     >
       <div className="flex items-center justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-0.5">
-          <span className="type-label font-medium text-text-1 data">{fee > 0 ? `${usd3(fee)} a fetch${auto ? ", following demand" : ""}` : "$0.010 a fetch to start"}</span>
-          {fee > 0 && <span className="type-body-sm text-text-2 data">{usd3(fee * 0.55)} a passed fetch to the route's stakers</span>}
+          <span className="type-label font-medium text-text-1 data">{fee > 0 ? `${usd3(fee)} a fetch${auto ? ", following demand" : ""}` : `${usd3(START_FEE)} a fetch to start`}</span>
+          {fee > 0 && <span className="type-body-sm text-text-2 data">{usd3((fee * (wallet.data?.split.contributor ?? 0)) / 100)} a passed fetch to the route's stakers</span>}
         </div>
         <Button size="sm" variant="secondary" onClick={() => { onClose(); window.location.hash = "money"; }}>Change on Money</Button>
       </div>
@@ -311,7 +314,7 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
           </Button>
         </div>
       )}
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
     </Dialog>
   );
 }
