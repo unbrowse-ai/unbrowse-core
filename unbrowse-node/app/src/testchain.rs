@@ -223,9 +223,13 @@ pub fn sign_in_as(node: &Arc<Node>, owner: &alloy::signers::local::PrivateKeySig
 }
 
 pub fn node(name: &str) -> Arc<Node> {
-    let keys = unbrowse_core::MemoryStore::default();
+    Arc::new(node_of(unbrowse_core::MemoryStore::default(), name))
+}
+
+/// A test node on `keys`, its identity open (made in `keys` if it holds none), named `name`, on no port.
+pub fn node_of(keys: unbrowse_core::MemoryStore, name: &str) -> Node {
     let id = unbrowse_core::load_or_create(&keys).unwrap();
-    Arc::new(Node {
+    Node {
         keys: Box::new(keys),
         identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
         info: crate::node::NodeInfo { name: name.into(), version: "test".into(), api_port: 0, dev: true },
@@ -235,7 +239,7 @@ pub fn node(name: &str) -> Arc<Node> {
         events: crate::api::Events::default(),
         net: std::sync::OnceLock::new(),
         share: crate::share::Share::default(),
-    })
+    }
 }
 
 /// The node's chain as a devnet that forks Arc testnet would be at `anvil`: its chain ID, so the registry is the
