@@ -81,7 +81,7 @@ replay has to keep — not a set of headers to copy.
 
 4. **Verify, and fall back.** After a script-signed call, the site's status is the
    proof: 200 means the producer reproduced what the walk had. A 4xx/challenge
-   marks the producer stale, and the route is learned again from scratch (`needs_browser`
+   marks the producer stale. The route is then learned again from scratch (`needs_browser`
    again for that step), and the eval bank records the slow path rather than hiding it.
 
 ## Feasibility, per site (measured or read from the bundles)

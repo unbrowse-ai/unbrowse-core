@@ -18,7 +18,7 @@ The browser has two parts (`app/src/browsers.rs`):
 
 | Part | What it is | What needs it |
 |---|---|---|
-| A Chromium | Chrome, Brave, Edge or another Chromium installed here, else Chrome for Testing the node downloaded | a walk: `do` with a `url` no route does yet, when a plain request for the page doesn't answer the goal; and a route healing its session |
+| A Chromium | Chrome, Brave, Edge or another Chromium installed here, else Chrome for Testing the node downloaded | a walk: `do` with a `url` no route does yet, when a plain request for the page doesn't answer the goal; and a route walking its page for a fresh session |
 | The browser program | `agent-browser`, the engine's CLI, which drives a page by hand | `browse`, and `do` when the page needs clicks or typing |
 
 `unbrowse browser status` says which the node has. `whoami` tells agents `browser: present | missing | installing`

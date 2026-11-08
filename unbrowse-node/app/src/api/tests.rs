@@ -1921,44 +1921,62 @@ fn two_answers_differing_only_in_the_asked_words_are_one() {
     assert!(!goal::same_answer(&a, &c, &["kindle", "coffee"]));
 }
 
-/// A call the site turns down with the caller's value, on a route that still answers the values it was learned with:
-/// the route works, and nothing is learned again or changed. The caller hears that the values given were the trouble.
+/// A call the ladder couldn't mend, asked with a value the site turns down, on a route that still answers the values it
+/// was learned with: the route works, and nothing is learned again or changed. The caller hears that the values given
+/// were the trouble.
 #[test]
 fn a_route_that_still_answers_its_own_values_is_never_relearned() {
     let home = store::scratch_home("relearn-probe");
     let h = home.clone();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
     let port = crate::run::test_site(vec![("/api/items/lamps", 200, "application/json", r#"{"items":[{"id":1,"name":"Desk lamp"}]}"#.to_string())]);
-    let keys = unbrowse_core::MemoryStore::default();
-    let id = unbrowse_core::load_or_create(&keys).unwrap();
-    let (agent, _) = agents::create(&keys, "agent", 1.0, 30, 7790).unwrap();
-    let node = Arc::new(Node {
-        keys: Box::new(keys),
-        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
-        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-        walks: crate::learn::Walks::default(),
-        chain: chain::Chain::default(),
-        chain_error: std::sync::Mutex::new(None),
-        events: Events::default(),
-        net: std::sync::OnceLock::new(),
-        share: crate::share::Share::default(),
-    });
-    let items: store::Route = serde_json::from_value(json!({
-        "id": "items", "site": "127.0.0.1", "what": "read an item", "method": "GET", "path": "/api/items/{path[2]}",
-        "root": format!("http://127.0.0.1:{port}/api/items/lamps"), "inputs": [{ "name": "item", "secret": false, "default": "lamps" }],
-        "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
-        "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/api/items/{{path[2]}}"),
-            "needs_browser": false, "fields": [{ "loc": { "in": "path", "key": 2 }, "class": "input", "name": "item", "secret": false, "default": "lamps" }] }] }
-    }))
-    .unwrap();
+    let items = item_route(port, "lamps");
     store::save_route(&items).unwrap();
-    let (n, a) = (node.clone(), agent.clone());
-    let r = rt.block_on(async move { call_named(&n, &a, "items".into(), HashMap::from([("item".to_string(), "no-such-item".to_string())]), Vec::new()).await }).expect("a call");
-    assert_eq!(r["ok"], json!(false), "{r}");
-    assert!(r.get("relearned").is_none() && r.get("_mendable").is_none(), "{r}");
-    assert!(r["notes"].as_array().is_some_and(|n| n.iter().any(|x| x.as_str().is_some_and(|s| s.contains("turned down the values given")))), "{r}");
+    let given = HashMap::from([("item".to_string(), "no-such-item".to_string())]);
+    let mut answer = json!({ "ok": false, "error": "the site answered 404" });
+    let found = rt.block_on(async move { super::call::broken("items", &mut answer, true, &given).await.map(|r| r.id).ok_or(answer) });
+    let answer = found.expect_err("not broken");
+    assert!(answer["notes"][0].as_str().is_some_and(|s| s.contains("turned down the values given")), "{answer}");
     let now = store::load_route("items").unwrap();
     assert_eq!(serde_json::to_value(&now.graph).unwrap(), serde_json::to_value(&items.graph).unwrap(), "the route is as it was");
+}
+
+/// A route that reads one item at `/api/items/{item}` on a local site, learned on `default`.
+fn item_route(port: u16, default: &str) -> store::Route {
+    serde_json::from_value(json!({
+        "id": "items", "site": "127.0.0.1", "what": "read an item", "method": "GET", "path": "/api/items/{path[2]}",
+        "root": format!("http://127.0.0.1:{port}/api/items/{default}"), "inputs": [{ "name": "item", "secret": false, "default": default }],
+        "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+        "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/api/items/{{path[2]}}"),
+            "needs_browser": false, "fields": [{ "loc": { "in": "path", "key": 2 }, "class": "input", "name": "item", "secret": false, "default": default }] }] }
+    }))
+    .unwrap()
+}
+
+/// Broken takes evidence: a failure the ladder didn't run out on (a timeout, a rate limit, a busy browser) is none; a
+/// check of the route's own values that can't run whole (an input only a caller fills) convicts nothing; and a route
+/// that holds what no walk brings back (the owner's own, or one with an agent's verdict) is left to the owner.
+#[test]
+fn a_route_is_broken_only_on_evidence_and_never_one_that_stands() {
+    let home = store::scratch_home("relearn-evidence");
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    let port = crate::run::test_site(vec![]);
+    let broke = |route: store::Route, spent: bool, given: Vec<(&str, &str)>| -> (bool, Value) {
+        store::save_route(&route).unwrap();
+        let given: HashMap<String, String> = given.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let mut answer = json!({ "ok": false, "error": "the site answered 404" });
+        rt.block_on(async { (super::call::broken(&route.id, &mut answer, spent, &given).await.is_some(), answer) })
+    };
+    assert!(!broke(item_route(port, "lamps"), false, vec![]).0, "a failure the ladder didn't run out on");
+    assert!(broke(item_route(port, "lamps"), true, vec![("item", "lamps")]).0, "spent on its own values");
+    let mut needs_a_caller = item_route(port, "lamps");
+    needs_a_caller.inputs.push(store::RouteInput { name: "key".into(), secret: true, default: None, file: false, optional: false, options: Vec::new() });
+    assert!(!broke(needs_a_caller, true, vec![("item", "x"), ("key", "k")]).0, "a check that can't run whole convicts nothing");
+    let mut yours = item_route(port, "lamps");
+    yours.yours = true;
+    let (is, said) = broke(yours, true, vec![]);
+    assert!(!is && said["notes"][0].as_str().is_some_and(|s| s.contains("unbrowse_browse")), "{said}");
 }
 
 /// A broken route is purged before its page is learned again: its record is gone, not set aside where its history could

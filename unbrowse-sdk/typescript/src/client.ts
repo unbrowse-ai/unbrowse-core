@@ -5,7 +5,7 @@ import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.j
 import type { StartOptions } from "./start.js";
 import type { LinkPreview, BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
-/** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
+/** `do` may walk a page, and a call may walk it for a fresh session or learn it again: both can take minutes. */
 
 export type UnbrowseNodeOptions = {
   /** The agent token from the setup the Unbrowse app shows when it makes the key. Defaults to `UNBROWSE_AGENT_TOKEN`. */
