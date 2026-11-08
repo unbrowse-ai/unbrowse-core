@@ -18,8 +18,8 @@ import {Listings} from "./Listings.sol";
 ///           which links a fresh payer wallet to the staker only at the claim (§73.5 item 5);
 ///         - `showChecks`: the checks of a `Listings.showAndClaim`, for its payers.
 ///
-///         It also says whose signature speaks for a wallet (`signedFor`), for Listings. It held these rules beside the
-///         fraud court until there was no fraud (Lewis, 8 November 2026); the digests keep the shape they had.
+///         It also says whose signature speaks for a wallet (`signedFor`), for Listings. These rules sat in the fraud
+///         court until fraud went (Lewis, 8 November 2026); the digests keep the shape they had there.
 /// @dev   Made by RouteStakes in its constructor, and the only caller of its `checkFor`. No owner, no admin, no funds.
 contract Checks {
     RouteStakes public immutable stakes;
@@ -123,9 +123,9 @@ contract Checks {
 
     /// @notice The price `entryId`'s signed listing `l` lists, read from its terms in full, `terms`: the canonical bytes
     ///         the listing's `terms` hash commits to (`unbrowse-node/app/src/listing.rs`, `SignedListing::terms_hash`).
-    ///         The listing must be the entry's: of its content, or of the route an entry `listEntry` made is for, and
-    ///         signed by the entry's contributor. A copy signed by anyone else, or terms that aren't the ones signed, are
-    ///         refused, so a check can't name a cheaper price than the listed one.
+    ///         The listing must be the entry's, of its content, and signed by the entry's contributor. A copy signed by
+    ///         anyone else, or terms that aren't the ones signed, are refused, so a check can't name a cheaper price
+    ///         than the listed one.
     function listedPrice(bytes32 entryId, Listings.Listing calldata l, bytes calldata sig, bytes calldata terms)
         public
         view
@@ -147,7 +147,7 @@ contract Checks {
     {
         LeanSettlement s = stakes.settlement();
         Listings L = s.listings();
-        if (L.entryIdOf(l.contentId) != entryId && L.routeKeyOf(l.routeId) != entryId) return 0;
+        if (L.entryIdOf(l.contentId) != entryId) return 0;
         if (keccak256(terms) != l.terms) return 1;
         (address c,,,) = s.entry(entryId);
         if (c == address(0) || L.walletOf(l.agentId) != c || !signedFor(c, L.digest(l), sig, false)) {

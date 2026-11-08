@@ -72,7 +72,7 @@ contract Listings {
     IIdentityRegistry public immutable identity;
 
     /// @notice Where the listing an entry is credited to sits: the block its root was first posted in, and its leaf's
-    ///         index in that root. A `rootBlock` of zero is none: the entry is unknown, or only `listEntry` made it.
+    ///         index in that root. A `rootBlock` of zero is none: the entry is unknown.
     struct Place {
         uint64 rootBlock;
         uint24 leaf;
@@ -83,7 +83,7 @@ contract Listings {
 
     /// @notice Epochs after a content's window opens during which an earlier listing of it may still take the credit
     ///         (R2.18). After them the credit is final, so nobody holding a guessed root can take an entry once its
-    ///         builder is established and earning on it. The window opens at the first claim that pays a use of the entry,
+    ///         builder is established. The window opens at the first claim that pays a use of the entry,
     ///         whichever way it is claimed (`creditPaid`), or when a contest first moves its credit. A `show` opens
     ///         nothing, because it costs nothing: a copier that shows a later copy before the original's first claim
     ///         never makes its credit final by waiting (2026-11-04 review, finding 7). A use somebody paid for does,
@@ -129,8 +129,8 @@ contract Listings {
     }
 
     /// @notice Moves a content's credit to an earlier listing of it (R2.18): one in a root posted at a lower block, or
-    ///         at a lower index in the same block, within `CREDIT_FINAL_EPOCHS` of the content's window opening. Later
-    ///         claims pay its contributor; claims already made stay paid. Anyone may call it. Reverts unless the content
+    ///         at a lower index in the same block, within `CREDIT_FINAL_EPOCHS` of the content's window opening. The
+    ///         entry names its contributor from then on; credit pays nothing. Anyone may call it. Reverts unless the content
     ///         is credited, the listing shown is earlier and the credit isn't final yet.
     function correctCredit(Shown calldata shown) external {
         _offer(shown, true);
@@ -166,7 +166,8 @@ contract Listings {
         }
         settlement.claimBatch(vs, agentSigs, lines, proofs);
         // The checks read the listed prices and record the checks (`Checks.showChecks`), from this call's own
-        // arguments: forwarded as they came, for room under the initcode limit of Settlement, which deploys this.
+        // arguments, forwarded as they came, so `showChecks` takes exactly this function's parameters: nothing is
+        // encoded again, and Settlement's initcode, which carries this contract's, carries no encoder for them.
         (bool ok, bytes memory why) =
             address(settlement.stakes().checks()).call(bytes.concat(Checks.showChecks.selector, msg.data[4:]));
         if (!ok) {
@@ -184,8 +185,7 @@ contract Listings {
         if (at == 0) revert NotPosted();
         if (x.proof.length > MAX_DEPTH || x.index >> x.proof.length != 0) revert BadProof();
         uint24 leaf = uint24(x.index);
-        // Where the credited listing sits; a block of zero is none, or an entry listEntry made, which any listing
-        // shown outranks.
+        // Where the credited listing sits; a block of zero is none, which any listing shown outranks.
         Place memory now_ = _place[id];
         uint64 e = settlement.epoch();
         bool earlier = now_.rootBlock == 0
@@ -229,8 +229,7 @@ contract Listings {
     }
 
     /// @notice The key a route is staked on and pooled under in Settlement (R6.24, R6.25): the id the node lists and holds
-    ///         a route under (`chain::entry_id`), so an entry `listEntry` made for a route and one credited from a
-    ///         listing of it feed one pool.
+    ///         a route under (`chain::entry_id`), so every listing of one route id feeds one pool.
     function routeKeyOf(string calldata routeId) public pure returns (bytes32) {
         return keccak256(abi.encodePacked("unbrowse/entry/", routeId));
     }
