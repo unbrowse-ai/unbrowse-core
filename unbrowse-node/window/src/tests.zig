@@ -1610,3 +1610,31 @@ test "the wallet's earnings and the verifying explanation, as a node answers the
     try std.testing.expect(t.hasText("Earn from routes I use"));
     snap(&t, "settings-verifying");
 }
+
+test "a failing route's error as long as a page is shown cut short, so the Node screen draws at once" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    // A site that answered a failed call with a whole page: the node keeps all of it as the route's last error.
+    const page = try std.testing.allocator.alloc(u8, 300_000);
+    defer std.testing.allocator.free(page);
+    @memset(page, 'x');
+    @memcpy(page[0..10], "<html>The ");
+    const routes = try std.fmt.allocPrint(std.testing.allocator, "[{{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/q\",\"root\":\"crates.io\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{{\"calls\":3,\"passed\":1,\"last_ms\":311,\"last_at\":1,\"last_error\":\"{s}\"}},\"listing\":null}}]", .{page});
+    defer std.testing.allocator.free(routes);
+    a.store.put(.routes, routes);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    a.go(.node);
+    t.settle(1);
+    try std.testing.expect(t.hasText("search Rust crates failed its last call"));
+    try std.testing.expect(t.containsText("<html>The xxx"));
+    const most = @import("look.zig").most_shown;
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .text => |tx| try std.testing.expect(tx.str.len <= most + "\u{2026}".len),
+        else => {},
+    };
+}
