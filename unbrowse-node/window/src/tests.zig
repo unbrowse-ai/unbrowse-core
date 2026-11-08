@@ -12,7 +12,6 @@ test {
     _ = @import("links.zig");
     _ = @import("fmt.zig");
     _ = @import("api.zig");
-    _ = @import("door.zig");
     _ = @import("store.zig");
     _ = @import("live.zig");
     _ = @import("burst.zig");
@@ -249,7 +248,7 @@ test "a field follows the node until the owner types in it" {
     try std.testing.expectEqualStrings("0.7", field.text());
 }
 
-test "an expired agent key says so on Money" {
+test "an expired agent key says so on Agent access, and Money sends the owner there" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -263,6 +262,12 @@ test "an expired agent key says so on Money" {
     a.go(.wallet);
     a.now = 1000;
     t.settle(1);
+    // Money says what agents spent in a line; the keys are on Agent access.
+    try std.testing.expect(t.hasText("No agents can reach this node yet."));
+    try std.testing.expect(!t.hasText("Old key"));
+    try t.clickText("Agent keys");
+    t.settle(1);
+    try std.testing.expectEqual(@import("app.zig").Screen.access, a.screen);
     try std.testing.expect(t.hasText("Old key"));
     try std.testing.expect(t.containsText("Expired: this key is refused"));
 }
@@ -552,7 +557,7 @@ test "a new agent key's setup is shown once and wiped on close" {
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1500 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.access);
     t.settle(1);
     try t.clickText("Add agent");
     t.settle(1);
@@ -1055,6 +1060,119 @@ test "routes waiting to be shared say so, and only pressing lets them go" {
     try std.testing.expectEqualStrings("share_approve {}", a.store.lastLog());
 }
 
+/// `n` routes as the node lists them, "route 00" on: the even ones on crates.io, the odd ones on www.npmjs.com, and
+/// route 07 the one whose input is named `keyword`.
+fn manyRoutes(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '[');
+    for (0..n) |i| {
+        if (i > 0) try out.append(gpa, ',');
+        try out.print(gpa, "{{\"id\":\"r{d}\",\"site\":\"{s}\",\"what\":\"route {d:0>2}\",\"method\":\"GET\",\"path\":\"/p{d}\",\"root\":\"x\"," ++
+            "\"inputs\":[{{\"name\":\"{s}\",\"secret\":false,\"default\":null}}],\"steps\":1,\"browser_assisted\":false,\"write\":false," ++
+            "\"provisional\":false,\"learned_at\":1,\"stats\":{{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null}},\"listing\":null}}", .{
+            i, if (i % 2 == 0) "crates.io" else "www.npmjs.com", i, i, if (i == 7) "keyword" else "q",
+        });
+    }
+    try out.append(gpa, ']');
+    return out.toOwnedSlice(gpa);
+}
+
+const search_hint = "Search by what a route does, its site, path or inputs";
+
+test "My routes shows 25 to a page, and the pager moves through the rest" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const thirty = try manyRoutes(std.testing.allocator, 30);
+    defer std.testing.allocator.free(thirty);
+    a.store.put(.routes, thirty);
+    var t: ui.Tester = undefined;
+    // Tall enough that the pager under the 25 rows is on screen to click.
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 2600 });
+    defer t.deinit();
+    a.go(.routes);
+    t.settle(1);
+    try std.testing.expect(t.containsText("30 routes learned"));
+    try std.testing.expect(t.hasText("route 00") and t.hasText("route 24"));
+    try std.testing.expect(!t.hasText("route 25"));
+    try std.testing.expect(t.hasText("Showing 1\u{2013}25 of 30"));
+    snap(&t, "test-routes-page-1");
+    try t.clickText("2");
+    t.settle(1);
+    try std.testing.expect(!t.hasText("route 00") and !t.hasText("route 24"));
+    try std.testing.expect(t.hasText("route 25") and t.hasText("route 29"));
+    try std.testing.expect(t.hasText("Showing 26\u{2013}30 of 30"));
+    // Routes deleted from under the second page: the last page there is shows, and one page needs no pager.
+    const twenty = try manyRoutes(std.testing.allocator, 20);
+    defer std.testing.allocator.free(twenty);
+    a.store.put(.routes, twenty);
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 0), a.routes_page);
+    try std.testing.expect(t.hasText("route 00") and t.hasText("route 19"));
+    try std.testing.expect(!t.containsText("Showing"));
+}
+
+test "a search on My routes finds every word, starts again on the first page, and says when nothing matches" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const thirty = try manyRoutes(std.testing.allocator, 30);
+    defer std.testing.allocator.free(thirty);
+    a.store.put(.routes, thirty);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 2600 });
+    defer t.deinit();
+    a.go(.routes);
+    t.settle(1);
+    try t.clickText("2");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 1), a.routes_page);
+    // The site, in another case: the 15 on npm, on one page, from the first.
+    try t.clickText(search_hint);
+    t.typeText("NPMJS");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 0), a.routes_page);
+    try std.testing.expect(t.hasText("route 01") and t.hasText("route 29"));
+    try std.testing.expect(!t.hasText("route 00"));
+    try std.testing.expect(t.hasText("15 of 30"));
+    try std.testing.expect(!t.containsText("Showing"));
+    snap(&t, "test-routes-search");
+    // Every word must be found: the site and what the route does.
+    t.typeText(" route 13");
+    t.settle(1);
+    try std.testing.expect(t.hasText("route 13") and !t.hasText("route 01"));
+    try std.testing.expect(t.hasText("1 of 30"));
+    // An input's name finds its route; Clear shows them all again.
+    try t.clickText("Clear");
+    t.settle(1);
+    try std.testing.expect(t.hasText("route 00") and t.hasText("Showing 1\u{2013}25 of 30"));
+    try t.clickText(search_hint);
+    t.typeText("keyword");
+    t.settle(1);
+    try std.testing.expect(t.hasText("route 07") and !t.hasText("route 00"));
+    t.typeText("s");
+    t.settle(1);
+    try std.testing.expect(t.hasText("No route matches \u{201C}keywords\u{201D}."));
+    try std.testing.expect(t.hasText("0 of 30"));
+}
+
+test "a route's search reads what it does, its site, method, path, inputs and id, in any case" {
+    const matches = @import("screens/routes.zig").matches;
+    const r: @import("types.zig").Route = .{ .id = "ab12", .site = "crates.io", .what = "search Rust crates", .method = "GET", .path = "/api/v1/crates?q={q}", .inputs = &.{.{ .name = "query" }} };
+    try std.testing.expect(matches(r, ""));
+    try std.testing.expect(matches(r, "  "));
+    try std.testing.expect(matches(r, "RUST crates.io"));
+    try std.testing.expect(matches(r, "get /api/v1"));
+    try std.testing.expect(matches(r, "query"));
+    try std.testing.expect(matches(r, "AB12"));
+    try std.testing.expect(!matches(r, "rust npm"));
+}
+
 test "a node that can't start yet says the one amount that starts it; sharing is announced once" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
@@ -1304,7 +1422,7 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
     load(a);
     a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0}");
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2400 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2800 });
     defer t.deinit();
     a.go(.settings);
     // Verifying sits under Settings' Advanced fold.
@@ -1408,7 +1526,7 @@ test "the security hold and verifying are explained where their controls are, un
     t.settle(1);
     try std.testing.expect(t.hasText("Security hold"));
     try std.testing.expect(t.hasText("Staked on routes"));
-    try std.testing.expect(t.containsText("Your security hold is the UNB points you stake on routes, behind your identity."));
+    try std.testing.expect(t.containsText("Your security hold is the UNB you stake on routes, behind your identity."));
     try std.testing.expect(t.containsText("Stake you take off a route cools for 30 days, still in the hold, then comes back to you."));
     try std.testing.expect(!t.hasText("Add to the hold"));
     try std.testing.expect(!t.containsText("Join price"));
@@ -1497,4 +1615,140 @@ test "the wallet's earnings and the verifying explanation, as a node answers the
     t.settle(1);
     try std.testing.expect(t.hasText("Earn from routes I use"));
     snap(&t, "settings-verifying");
+}
+
+test "a failing route's error as long as a page is shown cut short, so the Node screen draws at once" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    // A site that answered a failed call with a whole page: the node keeps all of it as the route's last error.
+    const page = try std.testing.allocator.alloc(u8, 300_000);
+    defer std.testing.allocator.free(page);
+    @memset(page, 'x');
+    @memcpy(page[0..10], "<html>The ");
+    const routes = try std.fmt.allocPrint(std.testing.allocator, "[{{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/q\",\"root\":\"crates.io\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{{\"calls\":3,\"passed\":1,\"last_ms\":311,\"last_at\":1,\"last_error\":\"{s}\"}},\"listing\":null}}]", .{page});
+    defer std.testing.allocator.free(routes);
+    a.store.put(.routes, routes);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    a.go(.node);
+    t.settle(1);
+    try std.testing.expect(t.hasText("search Rust crates failed its last call"));
+    try std.testing.expect(t.containsText("<html>The xxx"));
+    const most = @import("look.zig").most_shown;
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .text => |tx| try std.testing.expect(tx.str.len <= most + "\u{2026}".len),
+        else => {},
+    };
+}
+
+test "an agent waiting on the owner leads Needs a look on the Node screen, with its time left and Open" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.now = 1000;
+    a.store.put(.hands, "{\"browsers\":[],\"asks\":[{\"id\":\"k1\",\"site\":\"linkedin.com\",\"why\":\"sign in to LinkedIn\",\"agent\":\"Claude Code\",\"asked_at\":990,\"expires_at\":1290}],\"watching\":null}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
+    defer t.deinit();
+    a.go(.node);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Claude Code asks you to sign in to LinkedIn"));
+    try std.testing.expect(t.hasText("On linkedin.com. Waits 4:50 more"));
+    // Above the fold: the ask sits in the first row, beside the city.
+    const ask = t.findText("Claude Code asks you to sign in to LinkedIn").?;
+    try std.testing.expect(ask.y + ask.h < 900);
+    // The broken route of the canned data follows it, and the count holds both.
+    try std.testing.expect(t.containsText("search npm packages failed its last call"));
+    try std.testing.expect(t.hasText("2"));
+    snap(&t, "test-node-ask");
+    try t.clickText("Open");
+    t.settle(1);
+    try std.testing.expectEqual(@import("app.zig").Screen.hands, a.screen);
+}
+
+test "Command with a digit opens that screen, Command-F finds a route, and a dialog keeps its keys" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
+    defer t.deinit();
+    const Screen = @import("app.zig").Screen;
+    t.settle(1);
+    try std.testing.expect(t.shortcut(.{ .key = '5', .cmd = true }));
+    try std.testing.expectEqual(Screen.wallet, a.screen);
+    try std.testing.expect(t.shortcut(.{ .key = '0', .cmd = true }));
+    try std.testing.expectEqual(Screen.settings, a.screen);
+    // Command-F: to My routes, and typing goes into its search.
+    try std.testing.expect(t.shortcut(.{ .key = 'f', .cmd = true }));
+    t.settle(1);
+    try std.testing.expectEqual(Screen.routes, a.screen);
+    t.typeText("npm");
+    t.settle(1);
+    try std.testing.expectEqualStrings("npm", a.routes_query.text());
+    try std.testing.expect(t.hasText("1 of 2"));
+    // With a dialog open, Command-1 is the dialog's, not a screen change.
+    try t.clickText("Try it");
+    t.settle(1);
+    try std.testing.expect(a.dialog_open);
+    _ = t.shortcut(.{ .key = '1', .cmd = true });
+    try std.testing.expectEqual(Screen.routes, a.screen);
+}
+
+test "a failed route says why in a line and offers Try it, from the Node screen and from My routes" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
+    defer t.deinit();
+    a.go(.node);
+    t.settle(1);
+    try std.testing.expect(t.hasText("the target answered, but not in the recorded shape"));
+    try t.clickText("Try it");
+    t.settle(1);
+    // The route's own dialog, on My routes, where the reason shows under its name too.
+    try std.testing.expectEqual(@import("app.zig").Screen.routes, a.screen);
+    try std.testing.expect(a.dialog_open);
+    try std.testing.expect(t.hasText("Call the route"));
+    try std.testing.expect(t.hasText("the target answered, but not in the recorded shape"));
+}
+
+test "a screen arrives as the landing's do: rising into place, then still; with reduced motion, at once" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
+    defer t.deinit();
+    t.settle(1);
+    a.go(.routes);
+    t.frame();
+    // The first frame: the table is still below its place, rising.
+    const early = t.findText("Routes").?.y;
+    try std.testing.expect(t.ctx.animating);
+    t.settle(2);
+    const rest = t.findText("Routes").?.y;
+    try std.testing.expect(early > rest + 4);
+    // Settled, nothing asks for another frame: an open window at rest draws nothing.
+    try std.testing.expect(!t.ctx.animating);
+    // Reduced motion: the next screen is in place on its first frame.
+    t.ctx.reduced_motion = true;
+    a.go(.access);
+    t.frame();
+    const first = t.findText("How an agent connects").?.y;
+    t.settle(2);
+    try std.testing.expectEqual(first, t.findText("How an agent connects").?.y);
 }

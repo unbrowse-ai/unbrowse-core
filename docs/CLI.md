@@ -81,7 +81,7 @@ Settlement names no bounties (`LeanSettlement.bounties()` zero, the default depl
 | `bounty withdraw <bounty id>` | The first time asks to withdraw (`requestWithdraw`) and prints the epoch it can be done from (30 epochs on); run again then, it takes the UNB back. Refused while a report filed before the ask is unanswered by a batch decline, saying so; reports filed after the ask don't hold it |
 | `bounty list [--mine] [--json]` | Every stake on the network, newest first (`--mine`: the owner's own), each with its amount, state, reports, silence deadline and withdrawal (`bounty_list`) |
 | `bounty show <bounty id> [--json]` | One stake (`bounty_show`): `--json` prints the `BountyView` record |
-| `bounty auto [on\|off]` | Whether the node takes the bounty steps for you (spec §88, `bounty_auto`), off until you turn it on: it reports a route it lists when your agent says the route does an open bounty's intent (skipping an intent whose open stakes all belong to posters with at least 3 declines that are at least 80% of the reports they answered); it releases your bounty when your agent makes a passed paid call to a reported entry and says its answer does the intent, and you allow it in the node's own question, once that call is claimed; it declines a report your agent says doesn't, on your yes too (only the agent the reply asked can answer, after its own call to that entry); it lists an unanswered report with 3 epochs of its window left in your agent's replies (`result.bounties.owed`, never as something to call) and the activity log; and at the window's last epoch it declines what is still unanswered, after trying any release your agent approved, so the stake never burns by silence. `off` stops all of it; the commands above work either way. With no argument it prints the state, which `bounty list` also prints first. Settings in both windows has the same switch (Answer bounties for me) |
+| `bounty auto [on\|off]` | Whether the node takes the bounty steps for you (spec §88, `bounty_auto`), off until you turn it on: it reports a route it lists when your agent says the route does an open bounty's intent (skipping an intent whose open stakes all belong to posters with at least 3 declines that are at least 80% of the reports they answered); it releases your bounty when your agent makes a passed paid call to a reported entry and says its answer does the intent, and you allow it in the node's own question, once that call is claimed; it declines a report your agent says doesn't, on your yes too (only the agent the reply asked can answer, after its own call to that entry); it lists an unanswered report with 3 epochs of its window left in your agent's replies (`result.bounties.owed`, never as something to call) and the activity log; and at the window's last epoch it declines what is still unanswered, after trying any release your agent approved, so the stake never burns by silence. `off` stops all of it; the commands above work either way. With no argument it prints the state, which `bounty list` also prints first. The window's Settings has the same switch (Answer bounties for me) |
 
 What the node asks its agent rides on a passed `unbrowse_do` or `unbrowse_call` result as `result.bounties`
 (`BountyAsks`: `judge`, `release`, `owed`, `next`), and the agent answers with `unbrowse_judge`: `intent` with verdict
@@ -360,7 +360,7 @@ Every request must name this node's own host and port (`own_host_only`).
 
 ## 6. Owner commands
 
-The window, the web window and the SDK's owner client send these as `POST /owner/<cmd>` (the route `/owner/{cmd}`) with a JSON body, using the
+The window and the SDK's owner client send these as `POST /owner/<cmd>` (the route `/owner/{cmd}`) with a JSON body, using the
 owner's token from `~/.unbrowse/owner.token`, minted fresh on every node start (`main.rs` `owner`). `GET /owner/events`
 is a server-sent event stream of what happens on the node; `GET /owner/frame?walk=` is a walk's latest picture, as a
 JPEG. An unknown command is refused.
@@ -369,8 +369,7 @@ Some run only on the owner's yes, asked by the node itself whoever sends them: `
 `wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, `agent_create`, `link_wallet`, `wallet_send`, and `save_settings`
 when it raises `max_fetch_usdc` or `check_budget_usdc` (`commands::asks_the_owner`). A withdrawal to a linked wallet
 the node didn't seal asks too (SECURITY.md, "Linking a wallet"). The node opens a
-dialog, or on a node with no screen waits on the owner passphrase (`confirm`). The web window's bridge asks nothing of
-its own.
+dialog, or on a node with no screen waits on the owner passphrase (`confirm`).
 
 | Command | Body | What it does |
 |---|---|---|
@@ -380,7 +379,7 @@ its own.
 | `link_wallet` | `{owner, nonce, signature}` | Signs the owner in with what their wallet signed |
 | `link_start` | | Opens the `/link` page in the owner's browser, to link a wallet (optional) ([ONBOARDING.md §2](ONBOARDING.md#2-linking-a-wallet-optional)) |
 | `unlink` | | Forgets the owner's signature. The wallet's grants to this node's keys stay on the chain until they run out or the wallet revokes them: only the wallet can |
-| `money` | | The Money screen: `balance`, `available_to_spend`, `needed_to_start` (the smallest top-up that starts the node: registration, deposit floor and network fees, less what it holds), `add_funds_url` (`{site}/fund/#node=…&chain=…&min=…&nonce=…`), `payments` (`test`, `open`, `not_open`, `offline`, `starting`), `parts`, each agent's `daily_limit`, `spent_today` and `pays_from`, and `earnings` (`available`, `on_hold` in USDC, `security_hold` in UNB points). Every sum a decimal string |
+| `money` | | The Money screen: `balance`, `available_to_spend`, `needed_to_start` (the smallest top-up that starts the node: registration, deposit floor and network fees, less what it holds), `add_funds_url` (`{site}/fund/#node=…&chain=…&min=…&nonce=…`), `payments` (`test`, `open`, `not_open`, `offline`, `starting`), `parts`, each agent's `daily_limit`, `spent_today` and `pays_from`, and `earnings` (`available`, `on_hold` in USDC, `security_hold` in UNB). Every sum a decimal string |
 | `add_funds` | | Opens the page that adds funds in the owner's browser; answers `url` and `opened` |
 | `funding` | | On a live chain: what the key lacks for gas, what its identity needs once (`identity_usdc`), its deposit and what to send (`fund_usdc`), and Arc's CCTP and Gateway contracts for USDC from another chain (`other_chains`) |
 | `share_status` | | What `share` prints, as JSON (`autolist::view`) |
@@ -412,8 +411,8 @@ its own.
 | `passkey_enrol` | `{site, cdp?, minutes?}` | Arms enrolment for `minutes` (10 by default) |
 | `passkey_use` | `{site, cdp}` | Loads a site's passkeys into another browser |
 | `wallet_phrase` | | The recovery phrase: 12 seed words, which open this node's wallet in any wallet app, or an older node's 24 words, which bring back this node only |
-| `confirmations` | | The questions a node with no screen waits on the owner's yes for: `id`, `question`, `seconds_left`. Not sent by the web window |
-| `confirm` | `{id, passphrase}` | Allows a waiting question with the owner passphrase, or refuses it with none; 3 wrong refuse it, 5 wrong in a row lock all for 15 minutes. `unbrowse-node confirm` sends it from the terminal. Not sent by the web window |
+| `confirmations` | | The questions a node with no screen waits on the owner's yes for: `id`, `question`, `seconds_left` |
+| `confirm` | `{id, passphrase}` | Allows a waiting question with the owner passphrase, or refuses it with none; 3 wrong refuse it, 5 wrong in a row lock all for 15 minutes. `unbrowse-node confirm` sends it from the terminal |
 | `wallet_export` | `passphrase` | An encrypted backup of the node's key (`address`, `backup`: keystore JSON) |
 | `wallet_import` | `backup`, `passphrase` | Restores the key the backup holds, keeping the one it replaces |
 | `earn_from_use` | `on`, `budget_unb` | Earn from routes I use: on with a budget above 0, or off; on without one is refused by name |
@@ -483,9 +482,6 @@ stay for doing a step by hand, and `fraud_close` can be called again to take up 
 | `update_status` | | The running and newest versions, the channel, and any halt |
 | `update_now` | | `update`: checks now and restarts into a newer release |
 | `restart` | | `restart` |
-
-The native window's bridge (`unbrowse-node/window/src/door.zig`) passes on only commands in this list;
-`every_command_the_bridge_passes_on_is_one_the_node_answers` in `main.rs` checks it.
 
 ---
 

@@ -69,7 +69,7 @@ code is what runs, and these docs describe the code.
 | [unbrowse-node/README.md](../unbrowse-node/README.md) | The node: building it, imports, the owner's hands on a page, what never leaves the node, website passkeys |
 | [unbrowse-node/crates/net/README.md](../unbrowse-node/crates/net/README.md) | The network crate, in short |
 | [unbrowse-node/crates/learn/README.md](../unbrowse-node/crates/learn/README.md), [crates/core/README.md](../unbrowse-node/crates/core/README.md) | The learner; keys |
-| [unbrowse-node/window/README.md](../unbrowse-node/window/README.md), [app/ui/README.md](../unbrowse-node/app/ui/README.md) | The native window; the web window |
+| [unbrowse-node/window/README.md](../unbrowse-node/window/README.md) | The window |
 | [unbrowse-settlement/README.md](../unbrowse-settlement/README.md), [MIGRATION.md](../unbrowse-settlement/MIGRATION.md) | The contracts, and how they came to be as they are |
 | [unbrowse-browser/README.md](../unbrowse-browser/README.md), [FORK.md](../unbrowse-browser/FORK.md) | The browser engine the node links, and what the fork changes |
 | [unbrowse-sdk/README.md](../unbrowse-sdk/README.md) | The TypeScript and Python clients and the `unbrowse` command |
