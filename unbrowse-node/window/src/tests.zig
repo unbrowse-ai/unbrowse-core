@@ -1494,3 +1494,15 @@ test "the wallet's earnings and the earn-from-use explanation, as a node answers
     try std.testing.expect(t.hasText("Earn from routes I use"));
     snap(&t, "settings-verifying");
 }
+
+test "a number field is a finite number or none: what the owner types never reaches a cast as infinity" {
+    const a = try std.testing.allocator.create(App);
+    defer freeApp(a);
+    a.init(std.testing.allocator, null, null);
+    a.fields[0].set("1,250.5");
+    try std.testing.expectEqual(@as(?f64, 1250.5), a.number(0));
+    for ([_][]const u8{ "", "1e400", "-1e400", "nan", "inf", "ten" }) |typed| {
+        a.fields[0].set(typed);
+        try std.testing.expectEqual(@as(?f64, null), a.number(0));
+    }
+}
