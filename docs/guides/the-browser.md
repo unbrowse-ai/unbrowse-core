@@ -76,7 +76,7 @@ before anything is launched.
 `do` takes `browser`: `auto` (the default, as before: the browser when the goal needs it, fetched first when the node
 lacks it and its owner lets it), `if_present` (only a browser the node has already) or `never` (only a route, another
 contributor's route or a plain request; a goal that needs more answers `browser_missing`). `never` keeps the call from
-walking a page or opening one; a route the node holds may still heal its session by walking its page again when the
+walking a page or opening one; a route the node holds may still renew its session by walking its page again when the
 node has a Chromium.
 
 ## 5. Older nodes and older clients

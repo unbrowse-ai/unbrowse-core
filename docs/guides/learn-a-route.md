@@ -22,15 +22,30 @@ eye shows the same in short. The route then appears on **My routes**.
 - **Do it once, cleanly.** A short, direct walk distils best; wandering adds calls the node must weigh and drop.
 - **Let it settle.** The node waits for the page to settle before it weighs the calls.
 
-## Healing
+## When a route stops working
 
-A site changes. When a route's call fails, the node re-walks the route's root page in that site's browser, recomputes
-the chain from what it sees, and retries once (`crates/learn/src/client.rs`; `run.rs` `call_with`). Live shows it as
-"Re-walking". One re-walk runs per site at a time: other calls that fail meanwhile fail rather than open another
-browser. If a read still fails after the heal, `unbrowse_do` learns the goal afresh from its URL and says which route
-broke in `route_failed`.
+A call never changes its route. When a call fails for want of a session, the node renews the session: the page's own
+fresh cookies, a sign-in, or one walk of the route's root page in that site's browser, and the same chain is called
+again (`crates/learn/src/client.rs`). Live shows that walk as "Re-walking". One such walk runs per site at a time:
+other calls that fail meanwhile fail rather than open another browser.
 
-A write the site may already hold is never healed and retried, so it can't be sent twice. The reply's `retry` says
+A route that still fails is learned again from scratch, the way it was learned the first time, never patched from that
+walk:
+
+- First the route is called with the values it was learned with, on the session the ladder left. If those still answer,
+  the route works and the site turned down the values given: the reply's `notes` says so, and nothing is learned.
+- If they fail too, the route is broken. It is **purged** (its record deleted, not set aside) and its page learned again
+  from scratch, so the new route starts clean: none of the old one's stats, verdicts or edges come back with it
+  (`api/call.rs` `broken`, `purge`).
+- `unbrowse_call` learns the page again in the route's own words, calls the new route once with the caller's values, and
+  the reply's `relearned` names both routes. `unbrowse_do` learns the goal afresh from its URL and says which route broke
+  in `route_failed`.
+
+Only working routes are kept: a broken route live on the network is delisted first, the way its owner would delist it,
+since a listing that no longer answers ties up stake and its place for nothing. The route learned in its place is a new
+route, listed again by the usual sharing rules once it runs. A delist that doesn't go through (an entry only the owner's
+wallet can end) leaves the route as it is, and the reply says why. A write, a socket, another contributor's route and a
+call that may have reached the site are never learned again this way. A write the site may already hold is never retried, so it can't be sent twice. The reply's `retry` says
 what to do: `as_is` (run it again), `check_first` (ask the site what it holds) or `never` (it landed).
 
 ## Sharing it

@@ -40,7 +40,7 @@ code is what runs, and these docs describe the code.
 | | [ONBOARDING.md](ONBOARDING.md) | From install to first earnings: the node's address, the Privy or own-wallet sign-in, paying its own way, and when an owner needs USDC of their own |
 | **Guides** | [Connect your agent](guides/connect-your-agent.md) | Claude Code and any MCP client, the tools, and the key's limits |
 | | [Unbrowse a site](guides/unbrowse-a-site.md) | Turning a site into a route, by asking or by driving the browser |
-| | [Learn a route while browsing](guides/learn-a-route.md) | Watching a walk, what makes a good route, healing, and sharing |
+| | [Learn a route while browsing](guides/learn-a-route.md) | Watching a walk, what makes a good route, when a route stops working, and sharing |
 | | [Sessions and passwords](guides/sessions-and-passwords.md) | Every import: passwords, a site's session, passkeys, cards |
 | | [Updates and versions](guides/updates.md) | How a release node updates, and the network's minimum version |
 | | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Symptom, cause, fix |

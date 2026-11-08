@@ -12,6 +12,115 @@ pub(crate) async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: Has
 
 /// The same, handing back `fields` of the answer besides the route's defaults (`*` for the whole of it).
 pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
+    let mut called = call_fields(node, a, id, inputs, fields).await;
+    if let Ok(answer) = called.as_mut() {
+        answer.as_object_mut().map(|o| o.remove(MENDABLE));
+    }
+    called
+}
+
+/// Where a call's answer says, for this module alone, that a fresh walk of the route's page could mend its failure.
+const MENDABLE: &str = "_mendable";
+
+/// Calls route `id` for a caller that named it (`unbrowse_call`), down the whole ladder: the cookies the jar holds, a
+/// session recomputed from the route's page, a sign-in or the browser (`unbrowse_learn::client`, said in `session`), and
+/// last, a route learned again from scratch. A route is never patched by a call. One that fails in a way a fresh walk
+/// could mend, and fails on its own example values too, is learned again, from its page and in its own words, the way
+/// it was learned the first time; the route that comes of it is called once with
+/// the caller's values, and the reply says so (`relearned`). A route that still answers its example values works: the
+/// values given are what the site turned down, and nothing is learned. A write, a socket, another contributor's route
+/// and a call that may have reached the site are never learned again here.
+pub(crate) async fn call_named(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
+    let mut answer = call_fields(node, a, id.clone(), inputs.clone(), fields.clone()).await?;
+    let Some(route) = broken(&id, &mut answer, &inputs).await else { return Ok(answer) };
+    let why = answer["error"].as_str().unwrap_or("its call failed").to_string();
+    let delisted = route.listing.as_ref().is_some_and(|l| l.live);
+    if let Err(e) = purge(node, &route).await {
+        push_note(&mut answer, &format!("the route no longer answers, and it couldn't be purged to learn it again: {e}"));
+        return Ok(answer);
+    }
+    let fresh = match super::goal::learn_again(node, a, &route.root, &route.what).await {
+        Ok(fresh) => fresh,
+        Err(e) => {
+            push_note(&mut answer, &format!("the route no longer answered, so it was purged, and learning its page again found no call that does: {e}"));
+            return Ok(answer);
+        }
+    };
+    // The new route answers only for values it takes: one the caller gave that it doesn't would be answered with its
+    // page's own instead. It is named, with what it takes, and not called.
+    let takes: Vec<&str> = fresh.inputs.iter().map(|i| i.name.as_str()).collect();
+    let mut left: Vec<&str> = inputs.keys().map(String::as_str).filter(|k| !takes.contains(k)).collect();
+    if !left.is_empty() {
+        left.sort_unstable();
+        push_note(&mut answer, &format!("the route no longer answered, so it was purged and its page learned again as route {}, which takes {}; it doesn't take {}, so it wasn't called with them: ask unbrowse_do with the url of the page you want", fresh.id, if takes.is_empty() { "no inputs".to_string() } else { takes.join(", ") }, left.join(", ")));
+        answer["relearned"] = json!({ "route_id": fresh.id, "was": route.id, "why": why, "delisted": delisted });
+        return Ok(answer);
+    }
+    let mut again = do_call_fields(node, a, fresh.id.clone(), inputs, fields).await?;
+    again["relearned"] = json!({ "route_id": fresh.id, "was": route.id, "why": why, "delisted": delisted });
+    Ok(again)
+}
+
+/// The route `id` is, when the call that just answered `answer` says it is broken and the node should learn its page
+/// again; None when it isn't. Broken is a read of the node's own whose call failed in a way a fresh walk could mend
+/// (`MENDABLE`, taken out of `answer` here whatever it says) after every rung of the session ladder, and that fails on
+/// the values it was learned with too. One that still answers those works: the site turned down the values `given`,
+/// and `answer` says so. A route live on the network is broken the same way: a listing that no longer answers holds
+/// stake and a place for nothing (`purge` delists it).
+pub(super) async fn broken(id: &str, answer: &mut Value, given: &HashMap<String, String>) -> Option<store::Route> {
+    let mendable = answer.as_object_mut().and_then(|o| o.remove(MENDABLE)).and_then(|v| v.as_bool()) == Some(true);
+    if !mendable || use_failed_but_may_have_sent(answer) || !store::load_settings().map_while_browsing {
+        return None;
+    }
+    let route = store::load_route(id).filter(|r| r.fetched.is_none() && r.socket.is_none() && !r.write && !store::route_writes(r))?;
+    // The route's own values first: one that still answers them works. On the jar the failed call left, which every
+    // rung of the session ladder has already had its go at: this check opens no browser of its own.
+    let own = |i: &store::RouteInput| i.default.as_ref().map(|d| given.get(&i.name).is_none_or(|v| v == d)).unwrap_or(!given.contains_key(&i.name));
+    if !route.inputs.iter().all(own) {
+        let probed = route.clone();
+        if tokio::task::spawn_blocking(move || crate::run::answers_its_own_values(&probed)).await.unwrap_or(false) {
+            push_note(answer, "the route still answers the values it was learned with, so it works: the site turned down the values given here. Check them; nothing was learned again");
+            return None;
+        }
+    }
+    Some(route)
+}
+
+/// Purges a broken route before its page is learned again: its record is deleted, not set aside, so what is learned
+/// starts clean, with nothing of the old route's history, verdicts or edges. Only working routes are kept: one live on
+/// the network is delisted first, as its owner would (`delist_route`), since a listing that no longer answers ties up
+/// stake and its place for nothing. A delist that doesn't go through (the entry is the owner's wallet's to end) leaves
+/// the record, which is what names the entry: nothing is purged, and why is said.
+pub(super) async fn purge(node: &Arc<Node>, route: &store::Route) -> Result<(), String> {
+    if store::load_route(&route.id).is_some_and(|r| r.listing.is_some_and(|l| l.live)) {
+        crate::delist_route(node, route.id.clone()).await.map_err(|e| format!("it is live on the network and couldn't be delisted: {e}"))?;
+    }
+    match store::delete_route(&route.id) {
+        Err(e) if store::load_route(&route.id).is_some() => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// A call as `do_call_fields` makes it, its answer also saying (`MENDABLE`) whether a fresh walk could mend a failure:
+/// for `broken` to read.
+pub(super) async fn call_fields_for_mending(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
+    call_fields(node, a, id, inputs, fields).await
+}
+
+/// Whether a failed call may have reached the site with a write: such a call is never followed by another.
+fn use_failed_but_may_have_sent(answer: &Value) -> bool {
+    answer["possible_commit"].as_bool() == Some(true)
+}
+
+fn push_note(answer: &mut Value, note: &str) {
+    match answer.get_mut("notes").and_then(Value::as_array_mut) {
+        Some(notes) => notes.push(json!(note)),
+        None => answer["notes"] = json!([note]),
+    }
+}
+
+/// A call as `do_call_fields` makes it, its answer also saying (`MENDABLE`) whether a fresh walk could mend a failure.
+async fn call_fields(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
     if store::load_settings().paused {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
@@ -420,6 +529,12 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     node.events.tell("call", &started.end(&r, paid));
     node.events.emit("activity", ());
     let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated, "fields": r.fields, "browser": r.browser });
+    if r.mendable {
+        out[MENDABLE] = json!(true);
+    }
+    if let Some(s) = r.session {
+        out["session"] = json!(s);
+    }
     if let Some(more) = &r.more {
         out["more"] = json!(more);
     }

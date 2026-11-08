@@ -182,6 +182,8 @@ export type CallResult = {
   more?: Record<string, string>;
   bounties?: BountyAsks;
   browser?: boolean;
+  session?: "recomputed" | "signed_in" | "browser";
+  relearned?: { route_id: string; was: string; why: string; delisted: boolean };
   network?: {
     entry_id: string;
     content_id: string;

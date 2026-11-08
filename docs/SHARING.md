@@ -175,8 +175,8 @@ networks setting says (that setting is for the owner's own routes and their intr
 The rule is passed down with the call (`unbrowse_learn::egress::Egress::Foreign`, `RouteClient::with_egress`), so the
 transport checks it on every request and redirect hop, and its resolver checks the address it connects to, so a name
 rebound inside after the check can't get round it. A step that breaks either rule fails the call before anything is
-sent, and the error says which rule. Such a route never runs in the browser, neither a walled step nor a heal's
-re-walk: the browser connects by itself, out of reach of the per-call rule. The body is checked against the same rule
+sent, and the error says which rule. Such a route never runs in the browser, neither a walled step nor a walk for a
+fresh session: the browser connects by itself, out of reach of the per-call rule. The body is checked against the same rule
 when it is fetched (`recipe::goes_where_it_may`): one that names plain HTTP or a private address is refused before it is
 kept, and set aside by its content identifier (`Share::set_aside`), not marked dark, since it was served. A call the
 rule refuses was never made, so it makes no line, and the entry is skipped.

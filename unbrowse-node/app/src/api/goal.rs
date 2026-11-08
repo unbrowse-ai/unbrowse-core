@@ -51,6 +51,8 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     let mut failed = found.iter().find_map(|r| r.wrong_for(&url).map(|w| json!({ "route_id": r.id, "error": format!("an agent judged its answer wrong for this page: {}", w.why) })));
     // The entry whose cached body was just tried, if one was: the network isn't asked for it again.
     let mut tried = Vec::new();
+    // The routes whose calls broke (`call::broken`): purged before the page is learned again, so it is learned clean.
+    let mut broke: Vec<store::Route> = Vec::new();
     // A stored route with no inputs cannot answer a different value in the
     // requested page's query, even if its HTTP call returns 200. Older walks
     // could save a redirect destination as a fixed path in this situation.
@@ -82,7 +84,10 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             continue;
         }
         let asked = inputs.clone();
-        let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
+        let mut called = super::call::call_fields_for_mending(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
+        if let Ok(r) = called.as_mut() {
+            broke.extend(super::call::broken(&route.id, r, &asked).await);
+        }
         if came_back_empty(&called, &route, &url) {
             called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
         }
@@ -130,6 +135,12 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             why = format!("{why}. {}", u["why"].as_str().unwrap_or_default());
         }
         return Err((StatusCode::FORBIDDEN, why));
+    }
+    // The page is learned again from here: a route whose calls broke goes first, so what is learned starts clean.
+    for route in &broke {
+        if let Err(e) = super::call::purge(node, route).await {
+            eprintln!("   [do] route {} broke and couldn't be purged: {e}", route.id);
+        }
     }
     // A url that answers with data itself is its own route, learned with no browser; a refusal is said as the site
     // said it, and one the browser can't change ends here.
@@ -1013,6 +1024,30 @@ pub(super) fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
 pub(super) async fn learn_plain(who: &str, url: &str, goal: &str) -> learn::Plain {
     let (who, url, goal) = (who.to_string(), url.to_string(), goal.to_string());
     tokio::task::spawn_blocking(move || learn::learn_plain(&url, &goal, &who)).await.unwrap_or(learn::Plain::Page(None))
+}
+
+/// Learns `url`'s route for `goal` from scratch, the way `do_goal` learns a page no route does: the url as a plain
+/// request when it answers with data itself, else the page walked in the node's browser. A write is never what a read
+/// is learned as, and a call that answers the same whatever the url's values are takes nothing from them: either is
+/// dropped, and why is said.
+pub(super) async fn learn_again(node: &Arc<Node>, a: &Agent, url: &str, goal: &str) -> Result<store::Route, String> {
+    let route = match learn_plain(&a.name, url, goal).await {
+        learn::Plain::Route(route) => route,
+        learn::Plain::Refused(why) => return Err(why),
+        learn::Plain::Page(_) => {
+            ready(node, crate::browsers::Need::Walk, crate::browsers::Use::Auto).await.map_err(|(_, e)| e)?;
+            learn_page(node, &a.name, url, goal).await.map_err(|e| e.to_string())?.0
+        }
+    };
+    if route.write && unbrowse_learn::goal::only_reads(goal) {
+        let _ = store::drop_learned(&route.id);
+        return Err("the page's read goal only matched a write call".into());
+    }
+    if let Some(name) = deaf_to(node, a, &route, &inputs_for(&route, url, HashMap::new()), url).await {
+        let _ = store::drop_learned(&route.id);
+        return Err(format!("the call the page makes answers the same whatever {name} is, so it can't do another value"));
+    }
+    Ok(route)
 }
 
 /// Learns the call on `url` that answers `goal`: the node's browser walks the page once, and the call is kept.

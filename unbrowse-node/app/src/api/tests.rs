@@ -1920,3 +1920,86 @@ fn two_answers_differing_only_in_the_asked_words_are_one() {
     assert!(goal::same_answer(&a, &b, &["kindle", "coffee"]));
     assert!(!goal::same_answer(&a, &c, &["kindle", "coffee"]));
 }
+
+/// A call the site turns down with the caller's value, on a route that still answers the values it was learned with:
+/// the route works, and nothing is learned again or changed. The caller hears that the values given were the trouble.
+#[test]
+fn a_route_that_still_answers_its_own_values_is_never_relearned() {
+    let home = store::scratch_home("relearn-probe");
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    let port = crate::run::test_site(vec![("/api/items/lamps", 200, "application/json", r#"{"items":[{"id":1,"name":"Desk lamp"}]}"#.to_string())]);
+    let keys = unbrowse_core::MemoryStore::default();
+    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    let (agent, _) = agents::create(&keys, "agent", 1.0, 30, 7790).unwrap();
+    let node = Arc::new(Node {
+        keys: Box::new(keys),
+        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain: chain::Chain::default(),
+        chain_error: std::sync::Mutex::new(None),
+        events: Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    let items: store::Route = serde_json::from_value(json!({
+        "id": "items", "site": "127.0.0.1", "what": "read an item", "method": "GET", "path": "/api/items/{path[2]}",
+        "root": format!("http://127.0.0.1:{port}/api/items/lamps"), "inputs": [{ "name": "item", "secret": false, "default": "lamps" }],
+        "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+        "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/api/items/{{path[2]}}"),
+            "needs_browser": false, "fields": [{ "loc": { "in": "path", "key": 2 }, "class": "input", "name": "item", "secret": false, "default": "lamps" }] }] }
+    }))
+    .unwrap();
+    store::save_route(&items).unwrap();
+    let (n, a) = (node.clone(), agent.clone());
+    let r = rt.block_on(async move { call_named(&n, &a, "items".into(), HashMap::from([("item".to_string(), "no-such-item".to_string())]), Vec::new()).await }).expect("a call");
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert!(r.get("relearned").is_none() && r.get("_mendable").is_none(), "{r}");
+    assert!(r["notes"].as_array().is_some_and(|n| n.iter().any(|x| x.as_str().is_some_and(|s| s.contains("turned down the values given")))), "{r}");
+    let now = store::load_route("items").unwrap();
+    assert_eq!(serde_json::to_value(&now.graph).unwrap(), serde_json::to_value(&items.graph).unwrap(), "the route is as it was");
+}
+
+/// A broken route is purged before its page is learned again: its record is gone, not set aside where its history could
+/// come back with it. One live on the network is delisted first; while the delist can't go through, the record that
+/// names the entry stays, and nothing is purged.
+#[test]
+fn a_broken_route_is_purged_and_a_listed_one_only_once_delisted() {
+    let home = store::scratch_home("relearn-purge");
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    let keys = unbrowse_core::MemoryStore::default();
+    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    let node = Arc::new(Node {
+        keys: Box::new(keys),
+        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain: chain::Chain::default(),
+        chain_error: std::sync::Mutex::new(None),
+        events: Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    let mut r = route("broke", "shop.example", "read an item", &["item"]);
+    store::save_route(&r).unwrap();
+    let (n, plain) = (node.clone(), r.clone());
+    rt.block_on(async move { super::call::purge(&n, &plain).await }).unwrap();
+    assert!(store::load_route("broke").is_none() && store::load_retired("broke").is_none(), "deleted, not retired");
+    // A listing with no entry on the chain yet is withdrawn between nodes, with nothing to sign: it is purged.
+    r.id = "unclaimed".into();
+    r.listing = Some(store::Listing { entry_id: String::new(), tx: String::new(), listed_at: 1, live: true });
+    store::save_route(&r).unwrap();
+    let (n, unclaimed) = (node.clone(), r.clone());
+    rt.block_on(async move { super::call::purge(&n, &unclaimed).await }).unwrap();
+    assert!(store::load_route("unclaimed").is_none());
+    // An entry on the chain is delisted there first; with no chain to sign on, the record naming it stays.
+    r.id = "listed".into();
+    r.listing = Some(store::Listing { entry_id: format!("0x{}", "11".repeat(32)), tx: "0x2".into(), listed_at: 1, live: true });
+    store::save_route(&r).unwrap();
+    let (n, listed) = (node.clone(), r.clone());
+    let why = rt.block_on(async move { super::call::purge(&n, &listed).await }).unwrap_err();
+    assert!(why.contains("couldn't be delisted"), "{why}");
+    assert!(store::load_route("listed").is_some(), "the record naming a live entry stays");
+}

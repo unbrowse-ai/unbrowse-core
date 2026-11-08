@@ -282,6 +282,8 @@ class CallResult(_CallResultRequired, total=False):
     more: Dict[str, str]
     bounties: BountyAsks
     browser: bool
+    session: Literal["recomputed", "signed_in", "browser"]
+    relearned: CallResultRelearned
     network: CallResultNetwork
 
 
@@ -293,6 +295,13 @@ class CallResultNetwork(TypedDict):
     cached: bool
     listed_as: str
     ran_on: str
+
+
+class CallResultRelearned(TypedDict):
+    route_id: str
+    was: str
+    why: str
+    delisted: bool
 
 
 class Candidate(TypedDict):

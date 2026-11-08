@@ -99,7 +99,7 @@ pub struct Step {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_shape: Option<Value>,
     /// Some value is computed by page code, so no plain call can make it: the step fails with
-    /// `ReplayError::NeedsBrowser`, and a heal's fresh walk is what supplies a value that works for that call.
+    /// `ReplayError::NeedsBrowser`, and a fresh walk of the page is what supplies a value that works for that call.
     pub needs_browser: bool,
     /// The step's recorded answer set a cookie: the site's session bookkeeping, which a write's answer doing means
     /// the write was a sign-in rather than the route's own state change.
