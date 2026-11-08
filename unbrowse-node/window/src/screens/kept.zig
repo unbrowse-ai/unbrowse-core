@@ -8,7 +8,7 @@ const ui = nanoui.ui;
 const motion = ui.motion;
 const look = @import("../look.zig");
 const fmt = @import("../fmt.zig");
-const live = @import("../live.zig");
+const live = @import("../events.zig");
 const types = @import("../types.zig");
 const App = @import("../app.zig").App;
 

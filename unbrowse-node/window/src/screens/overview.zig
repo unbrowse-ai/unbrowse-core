@@ -6,7 +6,7 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const look = @import("../look.zig");
 const fmt = @import("../fmt.zig");
-const live = @import("../live.zig");
+const live = @import("../events.zig");
 const App = @import("../app.zig").App;
 const eye = @import("eye.zig");
 const city = @import("city.zig");
@@ -162,7 +162,7 @@ fn needs(a: *App, c: *ui.Context) void {
         const it = look.item(c, c.print("cap-{d}", .{x.index}), "An agent is near its daily limit", c.print("${s} of ${s} today", .{ fmt.usdc(fa, x.spent), fmt.usdc(fa, x.cap) }));
         defer it.end();
         it.right();
-        if (look.secondary(c, "Open", .{ .size = .xs })) a.go(.wallet);
+        if (look.secondary(c, "Open", .{ .size = .xs })) a.go(.money);
     };
     if (chain_err) |e| {
         sep(c, &first);

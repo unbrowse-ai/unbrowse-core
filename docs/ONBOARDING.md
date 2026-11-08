@@ -74,7 +74,7 @@ itself. When you want it anyway:
 |---|---|
 | A shell | `unbrowse-node wallet` prints the address, your linked account, the network and what the address holds there, and how to add more when it's short. `unbrowse-node wallet address` prints the address alone, to pipe. `--copy` on either puts it on the clipboard with `pbcopy`, `wl-copy` or `xclip`, or `clip` (`main.rs` `wallet_cli`, `copy_to_clipboard`). Both read the key store, so they work with no node running, and print nothing secret |
 | The web window | Money, Advanced: the Identity panel, with your linked account (`screens/Money.tsx`). It has a copy button (`parts/Address.tsx`) |
-| The native window | the sidebar, shortened, with Copy address (`window/src/shell.zig`, `wallet.zig` `shortAddress`); Money's Identity panel (`wallet.zig` `identity`) |
+| The native window | the sidebar, shortened, with Copy address (`window/src/shell.zig` `shortAddress`); Money's Identity panel (`screens/money.zig` `identity`) |
 
 Both windows read it from the `identity` owner command, not the network, so it shows while payments aren't open.
 

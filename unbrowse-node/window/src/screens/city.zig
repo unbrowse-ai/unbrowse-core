@@ -14,7 +14,7 @@ const look = @import("../look.zig");
 const art = @import("../art.zig");
 const fmt = @import("../fmt.zig");
 const types = @import("../types.zig");
-const live = @import("../live.zig");
+const live = @import("../events.zig");
 const App = @import("../app.zig").App;
 
 const street_w: f32 = 1000;

@@ -4,8 +4,13 @@ The node's native window, in Zig on [nanoui](https://github.com/justrach/nanoui)
 with the owner's token, starts the node if nothing answers, and leaves it running when it closes: agents keep working
 without the window.
 
-Screens (`src/screens/`): first run (the terms and keeping the node off the network, before all else), overview, routes, the live walk, the browser (a site's page to click and type on when it
-needs the owner, `hands.zig`), activity, access (agent keys), the vault (logins, card limits) and settings (the per-fetch maximum among them).
+Screens (`src/screens/`), each file named as its web window component: first run (the terms and keeping the node off
+the network, before all else), the overview (`overview.zig`, the sidebar's Node), the live walk, the browser (a site's
+page to click and type on when it needs the owner, `browser.zig`), routes, money (`money.zig`: balance, agent keys,
+earnings, price), the vault (logins, card limits), access (agent keys), activity, the leaderboard (`leaderboard.zig`)
+and settings (the per-fetch maximum and the backup key among them). The parts a screen draws sit beside it: the
+overview's `city.zig` and `eye.zig`, the Live screen's `lanes.zig`, `kept.zig` and `fanout.zig`, and `links.zig`, the
+dialog an `unbrowse://` link opens.
 
 ## Build and run
 
