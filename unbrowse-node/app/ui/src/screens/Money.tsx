@@ -468,7 +468,7 @@ function IdentityPanel({ settlement, meta }: { settlement: string | null; meta: 
         <ItemGroup>
           <Item>
             <ItemContent>
-              <ItemTitle>This node's wallet</ItemTitle>
+              <ItemTitle>This node's wallet, which signs its listings</ItemTitle>
               <ItemDescription className="font-mono break-all">{me ?? node.identity.error ?? "Reading the key"}</ItemDescription>
             </ItemContent>
             <ItemActions>{me && <CopyButton value={me} label="node address" />}</ItemActions>
@@ -824,7 +824,7 @@ function WalletNodes() {
         )}
         {g && g.calls.length > 0 && (
           <div className="flex flex-col gap-2">
-            <p className="type-body text-text-1">Allow this node's agents to pay from {short(g.wallet)}, in your browser or by sending these yourself.</p>
+            <p className="type-body text-text-1">Allow this node's agents to pay from {short(g.wallet)}, in your browser or by sending these yourself. They can only pay, up to their limits: this node still signs its listings with its own key, so a stolen agent key can't put a bond at stake.</p>
             <div>
               <Button size="sm" pending={act.busy === "grant"} onClick={() => act.run("grant", "wallet_renew")}>Allow in my browser</Button>
             </div>
