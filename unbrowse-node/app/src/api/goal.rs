@@ -45,7 +45,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         let sites: Vec<String> = sites.into_iter().collect();
         return Err((StatusCode::CONFLICT, format!("routes on {} do that: give url, a page of the site you mean", sites.join(", "))));
     }
-    // A read that failed even after its page was walked again is learned afresh below; the route that failed is said.
+    // A read whose route failed even on a fresh session is learned afresh below; the route that failed is said.
     // So is a route an agent judged wrong for this page (`unbrowse_judge`): it is passed over, and the page learned
     // afresh or opened for the agent's hands.
     let mut failed = found.iter().find_map(|r| r.wrong_for(&url).map(|w| json!({ "route_id": r.id, "error": format!("an agent judged its answer wrong for this page: {}", w.why) })));

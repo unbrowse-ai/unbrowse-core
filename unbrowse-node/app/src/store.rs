@@ -189,8 +189,8 @@ fn narrow_to(path: &Path) {
 }
 
 /// The first host a route reaches that the owner excluded in Settings: its site, the page it starts from, any step's
-/// host and its socket's. A route never runs, heals or is kept on a host the node never learns from, whichever host
-/// the walk began on.
+/// host and its socket's. A route never runs, walks for a session or is kept on a host the node never learns from,
+/// whichever host the walk began on.
 pub fn excluded_host(route: &Route, excluded: &[String]) -> Option<String> {
     let host_of = |url: &str| {
         let mut parts = url.splitn(4, '/');

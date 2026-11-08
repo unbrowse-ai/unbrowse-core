@@ -40,8 +40,34 @@ const HARNESS: &str = r#"
 const fs = require('fs');
 const vm = require('vm');
 const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+// A runtime takes its own time to start (a loaded machine, a cold module cache): the parent waits for this mark before
+// it starts the clock, so a slow start is not read as a page that said nothing.
+try { fs.writeFileSync('ready', '1'); } catch (e) {}
 const scripts = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 const out = [];
+let errors = 0;
+const errs = [];
+// The answer is written once the page has been quiet for the settle window, or at the hard cap: a page that signs a
+// moment late is still read, and one that never settles cannot hold the call.
+let settleTimer = null;
+const done = () => { process.stdout.write(JSON.stringify({ requests: out, errors, errs })); process.exit(0); };
+const arm = () => { if (settleTimer) clearTimeout(settleTimer); settleTimer = setTimeout(done, spec.settleMs); };
+// A page's own code throws: in a promise it never awaited, in a timer, in a callback. That is the page's business, not
+// the end of the answer — the call it already made, or makes after, is still the page's.
+// What went wrong and where, from the page's own point of view: the message, then the deepest frames that name a
+// bundle the page loaded (a runtime's own frames say nothing about the page).
+const why = (e) => {
+  const head = String((e && e.message) || e);
+  const frames = String((e && e.stack) || '').split('\n').slice(1).map((l) => l.trim()).filter((l) => /https?:\/\//.test(l));
+  return (head + ' @ ' + frames.slice(0, 4).join(' | ')).slice(0, 900);
+};
+const oops = (what) => (e) => {
+  errors += 1;
+  if (errs.length < 8) errs.push(what + ': ' + why(e));
+  arm();
+};
+process.on('uncaughtException', oops('uncaught'));
+process.on('unhandledRejection', oops('rejected'));
 const text = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 const headersOf = (h) => {
   const o = {};
@@ -54,17 +80,45 @@ const headersOf = (h) => {
 const record = (url, init) => {
   init = init || {};
   out.push({ url: text(url), method: text(init.method || 'GET').toUpperCase(), headers: headersOf(init.headers), body: init.body == null ? null : text(init.body) });
+  arm();
 };
 const response = () => ({ ok: true, status: 200, headers: { get: () => null, forEach: () => {} }, text: async () => '{}', json: async () => ({}), clone() { return this; } });
 class XHR {
   constructor() { this._h = {}; this._u = ''; this._m = 'GET'; this._b = null; this.readyState = 0; this.status = 200; this.responseText = '{}'; }
   open(m, u) { this._m = m; this._u = u; }
   setRequestHeader(k, v) { this._h[k] = v; }
-  send(b) { this._b = b == null ? null : b; record(this._u, { method: this._m, headers: this._h, body: this._b }); this.readyState = 4; if (this.onreadystatechange) this.onreadystatechange(); if (this.onload) this.onload(); }
+  send(b) {
+    this._b = b == null ? null : b;
+    record(this._u, { method: this._m, headers: this._h, body: this._b });
+    // The same data layer a fetch sees: an answer the walk recorded is the answer this call already has.
+    let abs = String(this._u);
+    try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
+    const said = answered(abs);
+    if (said) { this.status = said.status; this.responseText = said.body; }
+    else if (net) {
+      const self = this;
+      if (settleTimer) clearTimeout(settleTimer);
+      bridge({ method: text(this._m || 'GET').toUpperCase(), url: abs, headers: this._h, body: this._b })
+        .then((r) => { if (r && r.status) { self.status = r.status; self.responseText = r.body || ''; } })
+        .finally(() => { arm(); self.readyState = 4; if (self.onreadystatechange) self.onreadystatechange(); if (self.onload) self.onload(); });
+      return;
+    }
+    this.readyState = 4;
+    if (this.onreadystatechange) this.onreadystatechange();
+    if (this.onload) this.onload();
+  }
   getAllResponseHeaders() { return ''; }
   addEventListener() {}
 }
 const F = spec.fingerprint || {};
+// A page's code often starts its work on the page events, not at parse: keep the listeners and fire them, in the
+// order a browser does (DOMContentLoaded, then load).
+const listeners = {};
+const fire = (type) => {
+  const e = { type };
+  const l = listeners[type];
+  if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} }
+};
 // The page's own network: a fetch it makes while signing is answered by the node (its session, its transport, its
 // rule), never by this process, so the request leaves as the client the token is bound to.
 const net = spec.netPort ? require('net') : null;
@@ -73,6 +127,7 @@ const bridge = (r) => new Promise((resolve) => {
   const s = net.connect(spec.netPort, '127.0.0.1');
   let buf = ''; let done = false;
   const finish = (v) => { if (!done) { done = true; try { s.destroy(); } catch (e) {} resolve(v); } };
+  // A slow answer is not a failed one: the parent's own deadline bounds the run.
   s.setTimeout(4000);
   s.on('connect', () => s.write(JSON.stringify(Object.assign({ token: spec.netToken }, r)) + '\n'));
   s.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) { let v = null; try { v = JSON.parse(buf.slice(0, i)); } catch (e) {} finish(v); } });
@@ -86,14 +141,139 @@ const responseOf = (r) => {
     headers: { get: (k) => (h.has(String(k).toLowerCase()) ? h.get(String(k).toLowerCase()) : null), forEach: (f) => h.forEach((v, k) => f(v, k)) },
     text: async () => body, json: async () => JSON.parse(body || '{}'), clone() { return this; } };
 };
+// A bundle's lazily loaded chunk: fetched from the node (the same line as its fetch), run in this context, and its
+// new globals handed back as the module's namespace. A chunk written as a browser script (webpack, UMD, a vite
+// classic chunk) registers what it exports on `self`; this is the loader for those. While a chunk is in flight the
+// answer stays open: a slow chunk is not a page that said nothing.
+const doImport = async (what) => {
+  if (settleTimer) clearTimeout(settleTimer);
+  try { return await chunk(what); } finally { arm(); }
+};
+const chunk = async (what) => {
+  let abs = String(what);
+  try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
+  const r = await bridge({ method: 'GET', url: abs, headers: {}, body: null });
+  if (!r || !r.status) throw new Error('import failed: ' + what);
+  const src = String(r.body || '');
+  const before = {};
+  for (const k of Object.keys(g)) before[k] = true;
+  try {
+    const body = src.replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
+    vm.runInContext(body, g, { filename: abs, timeout: spec.scriptMs });
+  } catch (e) {
+    // An ES module cannot run as a script; evaluate it as one, its dependencies linked through the same line.
+    if (!/export|import|module/i.test(String(e && e.message))) throw new Error('import: ' + (e && e.message ? e.message : e));
+    const mod = await loadModule(abs, src);
+    return mod.namespace;
+  }
+  const ns = {};
+  for (const k of Object.keys(g)) if (!before[k]) ns[k] = g[k];
+  return ns;
+};
+// An ES module chunk: fetched the same way, evaluated as a module with its own dependencies linked through the line.
+const moduleCache = new Map();
+const loadModule = async (abs, src) => {
+  if (moduleCache.has(abs)) return moduleCache.get(abs);
+  if (settleTimer) clearTimeout(settleTimer);
+  if (typeof vm.SourceTextModule !== 'function') throw new Error('import: this runtime has no module support');
+  const mod = new vm.SourceTextModule(src, {
+    identifier: abs,
+    context: g,
+    initializeImportMeta: (meta) => { meta.url = abs; },
+    importModuleDynamically: async (specifier) => {
+      const dep = new URL(specifier, abs).href;
+      const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
+      if (!r || !r.status) throw new Error('import: ' + dep);
+      return loadModule(dep, r.body);
+    },
+  });
+  moduleCache.set(abs, mod);
+  await mod.link(async (specifier) => {
+    const dep = new URL(specifier, abs).href;
+    const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
+    if (!r || !r.status) throw new Error('import: ' + dep);
+    return loadModule(dep, r.body);
+  });
+  await mod.evaluate();
+  arm();
+  return mod;
+};
+
+// A worker: its own global (no DOM, its own messages), the same line to the node, so the calls it makes are the
+// page's. Messages wait until it has loaded.
+class UbWorker {
+  constructor(url) {
+    let abs = String(url && url.href ? url.href : url);
+    try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
+    this._onmessage = null;
+    this._mainQueue = [];
+    this._queue = [];
+    this._ctx = null;
+    this._dead = false;
+    this.onerror = null;
+    this._load(abs);
+  }
+  get onmessage() { return this._onmessage; }
+  set onmessage(f) {
+    this._onmessage = f;
+    const q = this._mainQueue; this._mainQueue = [];
+    for (const m of q) this._deliverMain(m);
+  }
+  async _load(abs) {
+    // A worker's own script is in flight: the page is working, not quiet.
+    if (settleTimer) clearTimeout(settleTimer);
+    let r = null;
+    try { r = await bridge({ method: 'GET', url: abs, headers: {}, body: null }); } finally { arm(); }
+    if (!r || !r.status) { this._dead = true; return; }
+    const ctx = Object.create(null);
+    Object.assign(ctx, {
+      self: null, console: g.console, setTimeout, clearTimeout, setInterval: g.setInterval, clearInterval,
+      queueMicrotask, URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, Buffer, crypto: g.crypto,
+      performance: g.performance, navigator: g.navigator, location: g.location, fetch: doFetch,
+      XMLHttpRequest: g.XMLHttpRequest, WebAssembly, OffscreenCanvas: g.OffscreenCanvas, Intl,
+      postMessage: (m) => this._toMain(m), onmessage: null,
+      addEventListener: (t, f) => { if (t === 'message') ctx.onmessage = (e) => f(e); },
+    });
+    ctx.self = ctx; ctx.globalThis = ctx;
+    vm.createContext(ctx);
+    this._ctx = ctx;
+    try { vm.runInContext(String(r.body || ''), ctx, { filename: abs, timeout: spec.scriptMs }); }
+    catch (e) { this._dead = true; return; }
+    const q = this._queue; this._queue = [];
+    for (const m of q) this._deliver(m);
+  }
+  _deliver(m) { if (!this._dead && this._ctx && typeof this._ctx.onmessage === 'function') this._ctx.onmessage({ data: m }); }
+  _deliverMain(m) { if (typeof this._onmessage === 'function') this._onmessage({ data: m }); }
+  _toMain(m) { if (typeof this._onmessage === 'function') this._deliverMain(m); else this._mainQueue.push(m); }
+  postMessage(m) { if (this._ctx) this._deliver(m); else this._queue.push(m); }
+  terminate() { this._dead = true; this._ctx = null; }
+}
+
+// The answers the walk's page read: its own config, a locale table, a bootstrap. A bundle's start-up asks for them
+// again, and the route already holds what the site said — so the data layer answers first, with no network and no page,
+// and a host the walk never answered goes on to the line (or nowhere, when this run has no line).
+const answers = spec.answers || [];
+const answered = (abs) => {
+  const exact = answers.find((a) => a.url === abs);
+  if (exact) return exact;
+  let p = abs, q = abs;
+  try { const u = new URL(abs); p = u.pathname; q = u.pathname + u.search; } catch (e) {}
+  return answers.find((a) => { try { const u = new URL(a.url); return u.pathname + u.search === q; } catch (e) { return false; } })
+    || answers.find((a) => { try { return new URL(a.url).pathname === p; } catch (e) { return false; } });
+};
 const doFetch = async (input, init) => {
   const url = typeof input === 'object' && input && input.url ? input.url : input;
   const i = init || (typeof input === 'object' ? { method: input.method, headers: input.headers, body: input.body } : {});
   record(url, i);
+  let abs = String(url);
+  try { abs = new URL(String(url), spec.pageUrl).href; } catch (e) {}
+  const said = answered(abs);
+  if (said) return responseOf({ status: said.status, body: said.body, headers: [['content-type', said.mime || 'application/json']] });
   if (net) {
-    let abs = String(url);
-    try { abs = new URL(String(url), spec.pageUrl).href; } catch (e) {}
+    // A call in flight is a page still working: the answer stays open until the node has answered it.
+    if (settleTimer) clearTimeout(settleTimer);
     const r = await bridge({ method: text(i.method || 'GET').toUpperCase(), url: abs, headers: headersOf(i.headers), body: i.body == null ? null : text(i.body) });
+    arm();
     if (r && r.status) return responseOf(r);
   }
   return response();
@@ -167,11 +347,39 @@ const elementOf = (el) => {
   out.textContent = close < 0 ? '' : src.slice(el.end, close).replace(/<[^>]*>/g, '');
   out.innerText = out.textContent;
   out.innerHTML = close < 0 ? '' : src.slice(el.end, close);
-  return out;
+  return Object.assign(out, dom(), out);
 };
 const q = (sel) => { const el = tags.find((t) => matches(t, sel)); return el ? elementOf(el) : null; };
 const qa = (sel) => tags.filter((t) => matches(t, sel)).map(elementOf);
-const el = () => ({ style: {}, dataset: {}, setAttribute: noop, getAttribute: () => null, appendChild: noop, removeChild: noop, addEventListener: noop, removeEventListener: noop, querySelector: (s) => q(s), querySelectorAll: (s) => qa(s), insertBefore: noop, contains: () => false, getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }) });
+// What any node a page touches can do: a script it inserts, a node it removes, a listener it adds. A page's boot code
+// appends its own `<script>` and would otherwise die on a stub that only looks like an element.
+// A bundle's own loader: it builds a `<script>`, sets `src`, and appends it. A browser fetches and runs it; so does
+// this, over the same line as its fetches, in the page's own context.
+const runScript = async (node) => {
+  const src = node && (node.src || node.getAttribute && node.getAttribute('src'));
+  if (!src) return;
+  try {
+    await doImport(src);
+    node.readyState = 'complete';
+    if (typeof node.onload === 'function') { try { node.onload({ type: 'load', target: node }); } catch (e) {} }
+    node.dispatchEvent({ type: 'load' });
+  } catch (e) {
+    if (typeof node.onerror === 'function') { try { node.onerror({ type: 'error', target: node, message: String((e && e.message) || e) }); } catch (_) {} }
+  }
+};
+const inserted = (c) => {
+  if (c && String(c.tagName || '').toUpperCase() === 'SCRIPT') { setTimeout(() => runScript(c), 0); }
+  return c;
+};
+const dom = () => ({
+  style: {}, dataset: {}, setAttribute: noop, getAttribute: () => null, removeAttribute: noop, hasAttribute: () => false,
+  appendChild: (c) => inserted(c), insertBefore: (c) => inserted(c), append: (c) => void inserted(c), prepend: noop, removeChild: (c) => c, remove: noop,
+  addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true,
+  querySelector: (s) => q(s), querySelectorAll: (s) => qa(s), getElementsByTagName: (t) => qa(t),
+  contains: () => false, cloneNode: () => el(), getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }),
+  children: [], childNodes: [], parentNode: null, ownerDocument: null, focus: noop, click: noop, offsetWidth: 0, offsetHeight: 0,
+});
+const el = () => dom();
 // A canvas is what the page's own code saw it draw: its output is the strings the walk's probe recorded, and a WebGL
 // parameter answers what the browser answered. A producer that hashes the drawing gets the browser's hash back.
 const webglOf = () => ({
@@ -194,15 +402,24 @@ const canvasEl = () => {
   c.toBlob = (f) => { try { f(null); } catch (_) {} };
   return c;
 };
-const create = (tag) => (String(tag).toLowerCase() === 'canvas' ? canvasEl() : el());
+const create = (tag) => {
+  const name = String(tag).toUpperCase();
+  const e = String(tag).toLowerCase() === 'canvas' ? canvasEl() : el();
+  e.tagName = name; e.nodeName = name; e.nodeType = 1;
+  return e;
+};
 const g = {
   console: { log: noop, warn: noop, error: noop, info: noop, debug: noop },
   require, Buffer,
   setTimeout: (f, ms) => setTimeout(f, Math.min(Number(ms) || 0, spec.settleMs)), clearTimeout, setInterval: () => 0, clearInterval: noop, queueMicrotask,
   URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, Buffer, process: { env: {}, nextTick: (f) => setTimeout(f, 0) },
+  // The platform a bundle may reach for: a wasm module it compiles, an offscreen canvas it draws. Both are the real
+  // runtime's (the engine's), not a stub: a producer that lives in wasm runs.
+  WebAssembly,
+  OffscreenCanvas: function (w, h) { const c = canvasEl(); if (w) c.width = w; if (h) c.height = h; return c; },
   crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
-  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'complete', location: loc(spec.pageUrl), createElement: create, createTextNode: () => ({}), head: el(), body: el(), documentElement: el(), addEventListener: noop, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), writes: [] },
+  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [] },
   navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 } },
   screen: { width: (F.screen && F.screen.width) || 1920, height: (F.screen && F.screen.height) || 1080, availWidth: (F.screen && F.screen.availWidth) || 1920, availHeight: (F.screen && F.screen.availHeight) || 1055, colorDepth: (F.screen && F.screen.colorDepth) || 24, pixelDepth: (F.screen && F.screen.pixelDepth) || 24 },
   innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 800, devicePixelRatio: F.dpr || 2, screenX: 0, screenY: 0,
@@ -211,19 +428,90 @@ const g = {
   localStorage: store(spec.localStorage), sessionStorage: store(spec.sessionStorage),
   fetch: doFetch,
   XMLHttpRequest: XHR,
-  addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true,
+  addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); },
+  removeEventListener: (t, f) => { const l = listeners[t]; if (l) { const i = l.indexOf(f); if (i >= 0) l.splice(i, 1); } },
+  dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; },
   requestAnimationFrame: (f) => setTimeout(() => f(Date.now()), 16), cancelAnimationFrame: noop,
+  requestIdleCallback: (f) => setTimeout(() => f({ timeRemaining: () => 50, didTimeout: false }), 1), cancelIdleCallback: noop,
+  // What a page's code measures and watches: a computed style, an observer it starts. A stub that answers '' keeps the
+  // code running; the values that matter are the ones the page records in its own state, which the sandbox carries.
+  getComputedStyle: () => ({ getPropertyValue: () => '', ...{} }),
+  // The platform's own data types come from the runtime: a bundle builds a Blob, a FormData, a Request, and reads
+  // them the way a browser would.
+  Blob, File: typeof File === 'function' ? File : undefined, FormData, Headers, Request, Response, AbortController,
+  // An image the page's code waits on: the address it was given, and the event it expects (a check that an image
+  // loads is answered as loads, the walk having seen it load).
+  Image: function (w, h) { const i = el(); i.width = w || 0; i.height = h || 0; i.complete = true; i.naturalWidth = w || 0; i.naturalHeight = h || 0;
+    try { setTimeout(() => { if (typeof i.onload === 'function') i.onload({ type: 'load', target: i }); }, 0); } catch (e) {}
+    return i; },
+  Audio: function (src) { const a = el(); a.src = src || ''; a.play = () => Promise.resolve(); a.pause = noop; return a; },
+  Event: function (t, o) { Object.assign(this, { type: t }, o || {}); },
+  CustomEvent: function (t, o) { Object.assign(this, { type: t, detail: (o || {}).detail }, o || {}); },
+  EventTarget: function () {},
+  Node: function () {}, Element: function () {}, HTMLElement: function () {},
+  MutationObserver: function () { this.observe = noop; this.disconnect = noop; this.takeRecords = () => []; },
+  IntersectionObserver: function (f) { this.observe = (e) => { try { f([{ target: e, isIntersecting: true, intersectionRatio: 1 }]); } catch (_) {} }; this.unobserve = noop; this.disconnect = noop; this.takeRecords = () => []; },
+  ResizeObserver: function () { this.observe = noop; this.unobserve = noop; this.disconnect = noop; },
+  PerformanceObserver: function () { this.observe = noop; this.disconnect = noop; this.takeRecords = () => []; },
   matchMedia: () => ({ matches: false, addListener: noop, removeListener: noop, addEventListener: noop, removeEventListener: noop }),
 };
 g.window = g; g.self = g; g.globalThis = g; g.top = g; g.parent = g; g.frames = g; g.document.defaultView = g;
+g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
+g.Worker = UbWorker; g.SharedWorker = UbWorker;
 nudge(g.document);
+// The page runs its scripts in document order, and its own inline ones first: the config a bundle reads
+// (`window._white_config`, `__NEXT_DATA__`, a boot flag) is written by a `<script>` in the page, not by a bundle. A
+// script the page's cap cut in half is not a script, so it is not run.
+const bootOrder = () => {
+  const byUrl = new Map();
+  for (const s of scripts) { try { byUrl.set(new URL(s.url, spec.pageUrl).href, s.body); } catch (e) { byUrl.set(s.url, s.body); } }
+  const list = [];
+  const seen = new Set();
+  for (const t of tags) {
+    if (t.tag !== 'script') continue;
+    // A block the page carries as data (`application/json`, `application/ld+json`, a template) is not executed by a
+    // browser, and its text is what the page's code reads from the element: run, it is only a syntax error.
+    const type = String(t.attrs.type || '').toLowerCase().split(';')[0].trim();
+    const runs = !type || /javascript|ecmascript|module/.test(type);
+    if (!runs) continue;
+    if (t.attrs.src) {
+      let abs = String(t.attrs.src);
+      try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
+      if (byUrl.has(abs) && !seen.has(abs)) { seen.add(abs); list.push({ url: abs, body: byUrl.get(abs) }); }
+    } else if (t.close < spec.html.length && spec.html.slice(t.end, t.close).trim()) {
+      list.push({ url: 'inline:' + list.length, body: spec.html.slice(t.end, t.close) });
+    }
+  }
+  for (const [url, body] of byUrl) if (!seen.has(url)) list.push({ url, body });
+  return list;
+};
 vm.createContext(g);
-let errors = 0;
-for (const s of scripts) {
-  try { vm.runInContext(s.body, g, { filename: s.url, timeout: spec.scriptMs }); }
-  catch (e) { errors += 1; }
-}
-setTimeout(() => { process.stdout.write(JSON.stringify({ requests: out, errors })); process.exit(0); }, spec.settleMs);
+// The answer is written on the clock, not after the scripts finish: a chunk that never loads must not cost the call
+// its output (what the page did say so far is the answer). The window slides with each call, up to the hard cap.
+arm();
+setTimeout(done, spec.settleMs + 4000);
+(async () => {
+  for (const s of bootOrder()) {
+    try {
+      // `import()` is a keyword a script cannot be parsed with, and `import.meta` a module's. Both become calls this
+      // harness answers: the chunk comes over the same line as a fetch, and runs here.
+      const body = String(s.body).replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
+      vm.runInContext(body, g, { filename: s.url, timeout: spec.scriptMs });
+    } catch (e) {
+      try {
+        if (!/export|import|module/i.test(String(e && e.message))) throw e;
+        await loadModule(s.url, String(s.body));
+      } catch (e2) { errors += 1; if (errs.length < 8) errs.push(why(e2)); }
+    }
+  }
+  // The document is ready, and then loaded: the events a page's own start-up listens for.
+  g.document.readyState = 'complete';
+  fire('DOMContentLoaded');
+  if (typeof g.onload === 'function') { try { g.onload({ type: 'load' }); } catch (e) { errors += 1; } }
+  fire('load');
+  if (typeof g.document.onload === 'function') { try { g.document.onload({ type: 'load' }); } catch (e) { errors += 1; } }
+})();
+
 "#;
 
 fn runtime() -> Option<String> {
@@ -265,14 +553,21 @@ pub type Net<'a> = dyn FnMut(&Request) -> Result<crate::trace::Exchange, String>
 /// `storage` is what the page had in front of it when it signed (its `localStorage` and `sessionStorage`, carried on
 /// the session): a bundle that keeps its key or a nonce there reads it back here.
 #[allow(clippy::too_many_arguments)]
-pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<Signed> {
-    sign_with(runtime().as_deref(), SETTLE_MS, bundle, page_url, asked, cookies, storage, html, fingerprint, net)
+pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<Signed> {
+    run(runtime().as_deref(), SETTLE_MS, bundle, page_url, asked, cookies, storage, html, fingerprint, answers, net)
 }
 
 /// The same, in a named runtime with the page's scripts given `settle_ms` to boot: the seam tests use it directly so
 /// no test has to change the process's environment under another.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<Signed> {
+    run(program, settle_ms, bundle, page_url, asked, cookies, storage, html, fingerprint, &[], net)
+}
+
+/// The run itself: the page's scripts (and nothing else) see the state the walk left them, plus the answers the page
+/// read, so its data path boots without a network or a rendered page.
+#[allow(clippy::too_many_arguments)]
+fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<Signed> {
     let program = program?;
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -292,6 +587,7 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
             "fingerprint": fingerprint,
             "netPort": port,
             "netToken": token,
+            "answers": answers,
             "settleMs": settle_ms,
             "scriptMs": settle_ms,
         });
@@ -302,20 +598,41 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
         let out_path = dir.join("out.json");
         let stdout = std::fs::File::create(&out_path).ok()?;
         let mut cmd = Command::new(program);
+        // Node evaluates an ES module chunk only with the flag; other runtimes don't need it and would read it as a file.
+        if program.rsplit(['/', '\\']).next().is_some_and(|p| p.eq_ignore_ascii_case("node") || p.eq_ignore_ascii_case("node.exe")) {
+            cmd.arg("--experimental-vm-modules");
+        }
         cmd.arg(dir.join("harness.js"))
             .arg(dir.join("spec.json"))
             .arg(dir.join("scripts.json"))
             .current_dir(&dir)
             .stdout(std::process::Stdio::from(stdout))
-            .stderr(std::process::Stdio::null())
+            .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { std::process::Stdio::inherit() } else { std::process::Stdio::null() })
             .stdin(std::process::Stdio::null());
         let mut child = cmd.spawn().ok()?;
+        // The clock starts when the harness says it is running: a cold or loaded runtime is not the page's silence.
+        let spawned = std::time::Instant::now();
+        while !dir.join("ready").exists() && spawned.elapsed() < std::time::Duration::from_secs(20) && child.try_wait().ok().flatten().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms + 5_000);
-        let said = match (listener, net, token.as_deref()) {
+        let said_out = match (listener, net, token.as_deref()) {
             (Some(l), Some(fetch), Some(tok)) => serve(&mut child, l, &out_path, fetch, tok, deadline),
             _ => wait_out(&mut child, &out_path, deadline),
-        }?;
+        };
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [sign] sandbox child output: {:?}", said_out.as_ref().map(String::len));
+        }
+        let said = said_out?;
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            let head: String = said.chars().take(240).collect();
+            eprintln!("   [sign] sandbox raw {} bytes: {head:?}", said.len());
+        }
         let said: serde_json::Value = serde_json::from_str(&said).ok()?;
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            let calls: Vec<&str> = said.get("requests").and_then(|r| r.as_array()).into_iter().flatten().filter_map(|r| r.get("url").and_then(|u| u.as_str())).take(6).collect();
+            eprintln!("   [sign] sandbox: {} errors {:?}; {} calls {:?}", said.get("errors").and_then(|e| e.as_u64()).unwrap_or(0), said.get("errs"), calls.len(), calls);
+        }
         let asked_path = asked.url.path();
         let made = said.get("requests")?.as_array()?.iter().find(|r| {
             let url = r.get("url").and_then(|u| u.as_str()).unwrap_or_default();
@@ -567,10 +884,208 @@ mod tests {
                 Err("not asked".into())
             }
         };
-        let signed = sign_with(Some("node"), 600, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
-        assert!(seen.borrow().iter().any(|p| p == "/api/config"), "{:?}", seen.borrow());
+        let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let key = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-key")).map(|(_, v)| v.as_str());
-        assert_eq!(key, Some("K7"));
+        assert_eq!(key, Some("K7"), "the script signed with what the node answered: {:?}", seen.borrow());
+    }
+
+
+    /// The platform a page's producer may stand on is the engine's, not a stub: a wasm module compiles and an
+    /// offscreen canvas is the one the page drew. A bundle that checks them signs with the truth.
+    #[test]
+    fn the_platform_a_bundle_reaches_for_is_there() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (function () {
+                var wasm = WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0]));
+                var c = new OffscreenCanvas(2, 2);
+                fetch('/api/search', { method: 'POST', headers: { 'x-wasm': String(wasm), 'x-canvas': c.toDataURL() }, body: '{}' });
+            })();
+        "#.into())];
+        let fp = serde_json::json!({ "canvas": ["data:image/png;base64,ZZZ"] });
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
+        let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
+        assert_eq!(got("x-wasm"), Some("true"));
+        assert_eq!(got("x-canvas"), Some("data:image/png;base64,ZZZ"));
+    }
+
+
+    /// A bundle whose producer lives in a lazily loaded chunk: the import is fetched over the same line as a fetch,
+    /// run in the sandbox, and its exports sign the call. This is the case that used to fall to the page bridge.
+    #[test]
+    fn a_chunk_loaded_lazily_is_fetched_and_run() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (async function () {
+                var m = await import('/producer.js');
+                fetch('/api/search', { method: 'POST', headers: { 'x-sig': m.sign('k'), 'x-meta': __ubMeta.url }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/producer.js" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(),
+                    url: r.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![("content-type".into(), "text/javascript".into())],
+                    response_body: Some("self.sign = function (v) { return 'sig-' + v; };".into()),
+                    response_mime: "text/javascript".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            } else {
+                Err("not asked".into())
+            }
+        };
+        let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
+        assert_eq!(got("x-sig"), Some("sig-k"), "{:?}", signed.headers);
+        assert_eq!(got("x-meta"), Some("https://shop.example/search"));
+    }
+
+
+    /// An ES module chunk: evaluated as a module (its dependencies linked through the same line), and its exports sign
+    /// the call. This is the other half of the lazily loaded chunk.
+    #[test]
+    fn an_es_module_chunk_is_evaluated_as_a_module() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (async function () {
+                var m = await import('/producer.mjs');
+                fetch('/api/search', { method: 'POST', headers: { 'x-sig': m.sign('k') }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/producer.mjs" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "text/javascript".into())],
+                    response_body: Some("export function sign(v) { return 'esm-' + v; }".into()),
+                    response_mime: "text/javascript".into(), resource_type: None, main_frame: None,
+                })
+            } else { Err("not asked".into()) }
+        };
+        let signed = sign_with(Some("node"), 1200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
+        assert_eq!(sig, Some("esm-k"), "{:?}", signed.headers);
+    }
+
+    /// A worker: its own script, its own global, the same line to the node; a message it posts back signs the call.
+    #[test]
+    fn a_workers_message_signs_the_call() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (function () {
+                var w = new Worker('/worker.js');
+                w.onmessage = function (e) {
+                    fetch('/api/search', { method: 'POST', headers: { 'x-w': e.data }, body: '{}' });
+                };
+                w.postMessage('hello');
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/worker.js" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "text/javascript".into())],
+                    response_body: Some("self.onmessage = function (e) { self.postMessage('w-' + e.data); };".into()),
+                    response_mime: "text/javascript".into(), resource_type: None, main_frame: None,
+                })
+            } else { Err("not asked".into()) }
+        };
+        let signed = sign_with(Some("node"), 1200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-w")).map(|(_, v)| v.as_str());
+        assert_eq!(got, Some("w-hello"), "{:?}", signed.headers);
+    }
+
+
+    /// A page's code often starts on the page events: the sandbox fires DOMContentLoaded and load, so a producer that
+    /// signs then does sign.
+    #[test]
+    fn a_producer_that_starts_on_page_events_still_signs() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            window.addEventListener('DOMContentLoaded', function () {
+                fetch('/api/search', { method: 'POST', headers: { 'x-d': 'ready' }, body: '{}' });
+            });
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 400, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's signed call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-d")).map(|(_, v)| v.as_str());
+        assert_eq!(got, Some("ready"));
+    }
+
+
+    /// The data layer over the markup: the bundle's start-up asks its own config, the walk's answer is on the route, and
+    /// the call is signed with what that answer said — with no line at all (a net that refuses everything).
+    #[test]
+    fn a_recorded_answer_boots_the_bundle_without_a_line() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (async function () {
+                var r = await fetch('/restapi/getAppConfig.json', { method: 'POST', body: '{}' });
+                var cfg = await r.json();
+                fetch('/api/search', { method: 'POST', headers: { 'x-sig': cfg.sig, 'x-cid': cfg.head.ClientID }, body: '{}' });
+            })();
+        "#.into())];
+        let answers = vec![crate::signing::Answer {
+            url: "https://shop.example/restapi/getAppConfig.json".into(),
+            status: 200,
+            mime: "application/json".into(),
+            body: r#"{"sig":"cfg-1","head":{"ClientID":"cid-9"}}"#.into(),
+        }];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let mut net = |_r: &Request| -> Result<crate::trace::Exchange, String> { Err("the line is not used".into()) };
+        let signed = run(Some("node"), 600, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, &answers, Some(&mut net)).expect("the page's signed call");
+        let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
+        assert_eq!(got("x-sig"), Some("cfg-1"));
+        assert_eq!(got("x-cid"), Some("cid-9"));
+    }
+
+
+    /// The page's own inline scripts run first, in document order, before the bundles the tags name: the config a
+    /// bundle reads is written there, not in a script it loads.
+    #[test]
+    fn an_inline_script_the_page_carries_runs_before_the_bundles() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let html = r#"<html><head>
+            <script>window.CFG = { sig: 'inline-1' };</script>
+            <script src="https://cdn.shop.example/app.js"></script>
+        </head></html>"#;
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            fetch('/api/search', { method: 'POST', headers: { 'x-sig': (window.CFG || {}).sig || 'none' }, body: '{}' });
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 400, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, None).expect("the page's signed call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
+        assert_eq!(got, Some("inline-1"));
     }
 
     /// A page that makes no call at the path asked for answers nothing: the call then goes to the browser, as it

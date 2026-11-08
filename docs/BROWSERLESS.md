@@ -72,8 +72,10 @@ The page bridge exists because the sandbox cannot yet be the page. Five gaps, in
    logs a worker's calls under its own session and reads each body on the session that made the request, so a worker
    call is in the walk and a same-numbered request on another session never pairs with the wrong answer. Live proof
    waits on a page whose *API* is worker-driven; the test bank's pages made no worker calls, and none regressed.
-3. **WASM producers.** Carry the wasm modules the page loaded (`Graph.scripts` learns JS today) and instantiate them
-   in the sandbox with the captured imports; a producer implemented in wasm is re-run, never decompiled.
+3. **WASM producers.** *Partly built*: the sandbox is the real `WebAssembly` (a module compiles and runs), and a page
+   that fetches its `.wasm` over the runner bridge can instantiate it. What is missing is carrying a wasm module the
+   page loaded **from the route** when the page's JS would otherwise fetch it with a stale URL, and reading a producer
+   that is *only* in wasm (no JS glue that names it).
 4. **A network in the sandbox.** *Built*: the sandbox's `fetch` records the call (for the signature read-back) and
    asks a loopback bridge the runner serves for the signing call; the runner applies `with_session_cookies`, the
    route's site check and its transport, so the fetch leaves from the pinned address with the session. A per-run token
@@ -99,6 +101,12 @@ load per call:
 - On staleness, reload the warm page rather than relaunch the browser.
 - **Exit:** Trip.com (if any step still needs the bridge) and one other page-bridge site: warm latency < 5 s,
   launches/call ≤ 0.02.
+
+**Phase 2, attempted and reverted.** A stable page session per site and a read of the page's already-recorded calls
+(no clear, no open) was built and measured: it changed which call Trip.com's route answered with and the route
+stopped carrying flights. The page bridge's page is not safely reusable without the state the walk had — the call may
+be made only after the page does something, and a page left open is not a page that just walked. Reverted; the entry
+stands until there is a way to tell a warm page's calls from the walk's.
 
 ### Phase 3 — Request-shape fidelity (stop drawing walls at all)
 
@@ -129,6 +137,131 @@ browserless `refresh_session` before any browser, and `shared_mint` (opt-in, sam
 
 - **Exit (already):** the gates in `docs/GENERALITY.md`; no route body carries a session, storage or sample.
 
+
+## 6. Replicating a browser engine, without one
+
+A page's producer reads a fixed set of surfaces. "1:1 without a browser" means reproducing every one of them exactly;
+anything approximated shows up as a different token. The surfaces, what a browser provides, and what can stand in:
+
+| Surface | What the browser gives | Substitute without a browser | 1:1? |
+|---|---|---|---|
+| JavaScript semantics | V8 / JavaScriptCore | the same engine, embedded (Node's V8, or JSC) | **yes** |
+| DOM, events, modules | DOM + CSSOM + module loader | `jsdom`/`linkedom` + a module loader over the bridge | close; layout missing |
+| Layout (`getBoundingClientRect`, computed style) | a layout engine | nothing faithful standalone (Yoga approximates flexbox) | **no** |
+| Canvas 2D | Skia, the system's fonts, antialiasing | `node-canvas` (Skia/Cairo) with the mint's font set | close; pixels only if fonts and rasterizer match |
+| WebGL | a GPU driver (vendor/renderer strings, shader results) | `headless-gl`/ANGLE/SwiftShader | partial; software rasterisation differs from the real GPU |
+| Audio | WebAudio graph, hardware | `web-audio-engine` | approximate; a hash differs |
+| Workers, service workers | dedicated/shared/SW lifecycles | `worker_threads` for dedicated workers; SW lifecycle missing | partial |
+| Wasm | V8's engine | Node's `WebAssembly` | **yes** |
+| Network, cache, cookies, TLS/H2 | the browser's stack | the node's Chrome-shaped transport, the jar, the runner bridge | **yes** (and pinned) |
+| Timing, event loop, `performance.now` | the browser's scheduler | Node's loop | approximate; a producer that hashes timing differs |
+| Fingerprint surfaces (screen, navigator, fonts, plugins, Intl, timezone, canvas sample) | the real environment | the sample recorded at mint | **yes for the recorded probes**; new drawings need the rasterizer |
+| Behaviour (mouse, keys, navigation order) | a person or a script | synthetic events | **no**; the scoring model sees it |
+
+**What this means.** The layers that are 1:1 without an engine are exactly the ones this plan has been building: the
+transport, the request shape, the session state, the environment *sample*, and the page's own JavaScript. The layers
+that are not are the rendering pipeline (layout, GPU, audio, timing) and behaviour. So:
+
+- A producer that signs from state, headers, storage, a recorded environment sample and its own JS: **browserless,
+  1:1** — that is the sandbox, and 1.1/1.4/1.3 are what make it whole.
+- A producer that reads layout, draws new content into a canvas, needs a real GPU string, or is attested by
+  behaviour: **one real visit per credential** is the floor. Embedding an engine (Servo, WebKitGTK/JSC as a library)
+  is the 1:1 option — it is still an engine, but not a browser application; the cost is fonts, GPU and size.
+
+**What we are missing in this repo, in order:**
+
+1. **Dynamic module loading in the sandbox.** *Built*: `import()` is rewritten to `__ubImport`, which fetches the chunk
+   over the runner bridge and runs it in the same context, handing back the globals it declared as the module's
+   namespace; `import.meta` is `__ubMeta` (the page's URL). An **ES module** chunk is detected (the classic run's
+   `export`/`import` syntax error) and evaluated as a module with `vm.SourceTextModule`, its dependencies linked
+   through the same line. Gate: `a_chunk_loaded_lazily_is_fetched_and_run`,
+   `an_es_module_chunk_is_evaluated_as_a_module`.
+2. **A worker in the sandbox.** *Built*: `new Worker(url)` fetches the worker script over the same line, runs it in
+   its own context (no DOM, its own messages, the page's `fetch`), and the calls it makes join the page's signed map;
+   messages posted before it loads are queued. Gate: `a_workers_message_signs_the_call`. `importScripts` inside a
+   worker is not yet wired.
+3. **A canvas rasterizer with the mint's fonts.** `node-canvas` seeded by the recorded sample: same fonts, same size,
+   same antialiasing. Without it, a producer that draws new content gets a different hash than the browser.
+4. **WebGL strings and pixels.** `headless-gl` with the recorded `UNMASKED_VENDOR/RENDERER`, and a measurement of the
+   shader outputs against the mint; if they differ, keep the recorded sample for the probes that matter.
+5. **A per-visit marker for the page bridge (Phase 2).** A navigation nonce the page carries, so a warm page's calls
+   are known to be this call's. Without it, a page left open is not the page that walked (the reverted attempt).
+6. **Request-shape details the walk's own headers already carry** (client hints, `priority`): keep them as constants,
+   never invent them — a hint that disagrees with the transport's TLS/UA is worse than none.
+
+**Script selection is built, and it changed what the sandbox does.** The lever above was taken: `discover` now keeps
+the scripts the page's own **document** names, in the order the page loaded them, up to the 4 MB cap — a content host's
+bundle is the site's own code, so a CDN is not a third party, and the document is what says so. Gates:
+`signing.rs::the_pages_own_boot_scripts_ride_in_load_order_and_a_third_partys_do_not`,
+`a_document_that_names_no_script_carries_only_the_producer`, `the_boot_scripts_stop_at_the_routes_cap`.
+
+Measured, on one lean walk of the Trip.com flight page: the route carried **15 scripts, 3.9 MB** (foundation, list-main,
+ssr-gateway, searchBox, common, locale…), and the sandbox **ran the page's boot code**:
+
+| Before selection | After selection |
+|---|---|
+| 0 errors, **0 calls** (fragments only) | the app boots; it makes `getAppConfig.json` and `uploadDeviceData` **through the bridge**, with the call's session and the pinned address |
+
+So the sandbox is now executing the page's own application, not a fragment of it. Two facts still keep the Trip.com
+call on the page bridge, and they are the next work rather than a mystery:
+
+- **The boot stops at the config call.** One error remains, thrown inside the app's own generator (`undefined.auto`);
+  the app never reaches the flight-search call the route asks for. Each site's stop is a missing platform piece (here a
+  config/DOM field the app reads), found from the harness's error list — `UNBROWSE_SIGN_DEBUG=1` prints it.
+- **A page error must not cost the answer.** The sandbox now survives `uncaughtException` and `unhandledRejection`,
+  counting the error and sliding the settle window: a page's own throw no longer ends the run with no output. The
+  settle window also slides with each call the page makes, so a slow chunk is not a page that said nothing.
+
+Also fixed, then made moot: **a heal carried the page it boots the scripts on**. A rebuilt chain used to lose
+`page`/`page_origin`, so a route that drifted fell to the browser even with the producer in its scripts — the runner
+printed "no page on the route". A failed call no longer rebuilds its route at all: a read that still fails is learned
+afresh by `unbrowse_do`, which records its page as any walk does.
+
+**The data layer runs first, the markup is the fallback.** A route with scripts now also carries the answers the
+walk's page read — its own calls, JSON, on its own site, bounded to 40 answers and 512 KB (`graph.api`, filled by
+`signing::record`). The sandbox answers its `fetch`/`XMLHttpRequest` from those first, over the bridge second, and the
+page's markup only for a script that paints. Measured on Trip.com: a route carries **28 answers, 245 KB** (its
+`getAppConfig.json`, `getConfiguration`, header and locale data) — so the bundle's start-up boots from what the site
+said, with no network and no page.
+
+Gate: `sandbox.rs::a_recorded_answer_boots_the_bundle_without_a_line` (a bundle reads `getAppConfig.json`, signs with
+what it said, and the runner's line refuses every request), `signing.rs::the_pages_own_data_answers_ride_on_the_route`
+(the page's own data is kept; markup and a third party's answers are not).
+
+The shared-route body is a fresh graph, so a route fetched from the network carries no answers: it is the
+contributor's session data, and a shared route generalizes the route, never the session.
+
+**The page's own scripts, in the page's own order.** The sandbox now runs what a browser would run, and only that:
+
+- the page's **inline** scripts run first, in document order, before the bundles its tags name — the config a bundle
+  reads (`window._white_config`, `__NEXT_DATA__`) is written by a `<script>` in the page, not by a bundle
+  (`an_inline_script_the_page_carries_runs_before_the_bundles`);
+- a block the page carries as **data** (`application/json`, `application/ld+json`, a template) is not executed: its
+  text is what the page's code reads from the element (`a_pages_state_block_past_the_cut_rides_with_its_head`);
+- a bundle's **own loader** works: it builds a `<script>`, sets `src`, appends it, and the chunk is fetched over the
+  line and run in the page's context;
+- the platform's data types are the runtime's (`Blob`, `FormData`, `Headers`, `Request`, `Response`, `AbortController`),
+  and `Image`/`Audio` answer as a browser does.
+
+**The page's state survives the cap.** `page_html` is cut at 128 KB, and the cut now backs off to the last complete
+element (half a script is not a script), then carries the page's `<script type="application/json">` blocks even when
+they sit past the cut — the state a bundle boots from. Markup past the cut stays in the walk.
+
+**HTML is the fallback, in the pick too.** When a walk holds both the page and the call that fills it, the call is the
+route: `rule_pick` ranks a data call above the page that renders it, and the page answers only when no call does
+(`learn.rs::a_data_call_beats_the_page_that_renders_it` — the fixture picks `/search` without the preference and
+`/api/search` with it).
+
+**The runtime is the node's environment.** A node whose `PATH` has no `node` has no signing bridge at all; every "sandbox
+made no matching call" in a harness run without node on `PATH` was "no runtime", not a bad bundle. Set `SIGNING_PROGRAM`
+(or put node on the node's `PATH`) to judge the sandbox at all.
+
+**The honest ceiling.** "1:1 with the engine, without an engine" is possible for everything a page computes from state,
+samples and its own code; it is not possible for what the engine *paints*, *times* and *scores*. That is why the plan's
+floor is one real visit per credential and not a browser on every call, and why the sandbox is judged by the
+`browser` counter: the goal is not to imitate the engine, it is to need it less.
+
+
 ## 5. The line
 
 The engine will not synthesise a vendor's token, extract a per-customer key from an obfuscated bundle, or replay a
@@ -147,6 +280,10 @@ makes that once per TTL, not once per call.
   route's site and the egress rule, and it must never be able to name another host.
 - **Measurement honesty.** The Trip.com call is a page bridge plus an SSE stream; the Phase 0 counters tell the two
   apart, and the plan's targets are stated per cause.
+- **The right tie-break was the record list's length, not its words.** A call that lists 78 itineraries beside a call
+  answering three fare policies: the rule now scores the longest list in an answer (`(n).ln_1p() × 1.5`) and reads an
+  event stream's keys from its last event. That picks Trip.com's SSE (83 itineraries) and Carousell's `/ds/` search
+  (49 titles) in fresh walks; the earlier name/price ratio promoted policies and had to go.
 - **Tie-breaks that cost more than they buy.** A records-shaped score (names/prices beat identifiers) was added to the
   rule and removed: on Trip.com it promoted a list of fare policies over the itinerary stream, and the route stopped
   answering flights. The learner's own bytes-and-words rule picked the right call on both Trip.com (83 itineraries)

@@ -81,8 +81,8 @@ replay has to keep — not a set of headers to copy.
 
 4. **Verify, and fall back.** After a script-signed call, the site's status is the
    proof: 200 means the producer reproduced what the walk had. A 4xx/challenge
-   marks the producer stale, the route heals by re-walking (`needs_browser` again
-   for that step), and the eval bank records the slow path rather than hiding it.
+   marks the producer stale. The page is then learned afresh by `do` (`needs_browser`
+   again for that step), and the eval bank records the slow path rather than hiding it.
 
 ## Feasibility, per site (measured or read from the bundles)
 
@@ -136,12 +136,12 @@ replay has to keep — not a set of headers to copy.
 
 5. **Eval coverage.** The bank's `trip.com` case (SSE + signed call) must pass as a
    `called` route; a regression here means the producer went stale and the route
-   should heal instead of silently falling back.
+   should be learned again instead of silently falling back.
 
 ## Risks to design around
 
 - **Fragility.** A producer is a copy of the site's own code; it rotates. The route
-  must heal (re-walk) on rejection, or a stale producer is worse than the browser
+  must be learned again on rejection, or a stale producer is worse than the browser
   fallback.
 - **Terms and law.** These are anti-bot controls. Keep replay to public, read-only
   data at human rates; never use it for signed-in or paid content, and make it

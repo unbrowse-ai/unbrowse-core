@@ -22,16 +22,21 @@ eye shows the same in short. The route then appears on **My routes**.
 - **Do it once, cleanly.** A short, direct walk distils best; wandering adds calls the node must weigh and drop.
 - **Let it settle.** The node waits for the page to settle before it weighs the calls.
 
-## Healing
+## When a route stops working
 
-A site changes. When a route's call fails, the node re-walks the route's root page in that site's browser, recomputes
-the chain from what it sees, and retries once (`crates/learn/src/client.rs`; `run.rs` `call_with`). Live shows it as
-"Re-walking". One re-walk runs per site at a time: other calls that fail meanwhile fail rather than open another
-browser. If a read still fails after the heal, `unbrowse_do` learns the goal afresh from its URL and says which route
-broke in `route_failed`.
+When a call fails, the node climbs a session ladder, each rung only when the one before didn't answer: the cookies the
+jar holds; the session recomputed from the route's page with no browser; then a sign-in, or one walk of the route's
+page in that site's browser for what only a browser earns. The same chain is called again on each, and the reply's
+`session` says which rung answered (`crates/learn/src/client.rs`). Live shows that walk as "Re-walking". One such walk
+runs per site at a time: other calls that fail meanwhile fail rather than open another browser.
 
-A write the site may already hold is never healed and retried, so it can't be sent twice. The reply's `retry` says
-what to do: `as_is` (run it again), `check_first` (ask the site what it holds) or `never` (it landed).
+A failing call never rebuilds its route from that walk. A route rebuilt from one walk of its page can lose a place its
+caller filled and answer every later call with the walk's own values, still reporting `ok`; so the route stays as it
+was learned, and the call answers what the site said. A read that still fails is learned afresh by `unbrowse_do`, from
+its URL, which says which route broke in `route_failed`.
+
+A write the site may already hold is never retried, so it can't be sent twice. The reply's `retry` says what to do:
+`as_is` (run it again), `check_first` (ask the site what it holds) or `never` (it landed).
 
 ## Sharing it
 

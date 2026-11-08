@@ -48,10 +48,14 @@ pub struct CallResult {
     /// named (`feeds`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<crate::feeds::Next>,
-    /// Whether the call opened the node's browser at all (a heal, a walled step or a signing page). The measure the
-    /// browserless work is judged by: a warm route should answer with this false.
+    /// Whether the call opened the node's browser at all (a fresh session, a walled step or a signing page): the
+    /// measure the browserless work is judged by. A warm route should answer with this false.
     #[serde(default)]
     pub browser: bool,
+    /// The rung of the session ladder the call answered on, when it needed more than the cookies the jar held: a
+    /// session recomputed from the route's page, a sign-in, or the browser (`unbrowse_learn::client::Session`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<unbrowse_learn::client::Session>,
 }
 
 /// How much answer a reply carries. An answer over it is cut down, never silently: the reply's `truncated` says
@@ -141,7 +145,7 @@ impl CallEvent {
     }
 }
 
-/// `route` called with `inputs`, with a heal's re-walk (if the site has drifted) showing its pictures to `frames`.
+/// `route` called with `inputs`, with the walk of a fresh session, if it needs one, showing its pictures to `frames`.
 /// The route runs as the caller was shown it and the vault was checked against: this record, not whatever is on
 /// disk by the time it runs.
 /// `fields` are the answer's fields the caller adds to the route's defaults, by path, or `*` for the whole answer.
@@ -161,8 +165,8 @@ pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<Cal
 /// route runs here too, made from its body (`recipe::into_route`), under this owner's session for the site.
 fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::Node>>) -> Result<CallResult, String> {
     let socket_before = route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok());
-    // A host the owner excluded is one the node never learns from: no call goes there with its session, and no heal
-    // walks it again, whoever calls and whenever the route was learned.
+    // A host the owner excluded is one the node never learns from: no call goes there with its session, and no walk
+    // goes there for one, whoever calls and whenever the route was learned.
     if let Some(host) = store::excluded_host(&route, &store::load_settings().excluded) {
         return Err(format!("{host} is excluded in Settings: the node doesn't call it or walk it"));
     }
@@ -187,9 +191,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         return Err(format!("{} is a login from this node's vault: only its owner or an agent of theirs can call with it", i.name));
     }
     let t0 = Instant::now();
-    // Whether the call failed even after the node walked the route's page again and rebuilt its chain: the site
-    // answered the walk, so the node, not the site, is the likelier fault, and it reports that itself.
-    let mut rewalked = false;
+    // The rung of the session ladder past the jar that answered, if one did.
+    let mut session = None;
     // Whether a route this node didn't learn opened its browser to mint its own session: the owner's setting let it,
     // and the activity log says so.
     let mut foreign_minted = false;
@@ -199,8 +202,6 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // variant and status alone (`failure_variant`), the only words of it a bug report may carry.
     let mut refused = None;
     let mut variant = None;
-    // The chain a heal found and a retry proved: the route from now on.
-    let mut healed = None;
     let (answer, ledger): (Result<serde_json::Value, (String, String)>, unbrowse_learn::Ledger) = if route.socket.is_some() {
         let called = crate::socket::call(&mut route, &values, who);
         let socket_url = route.socket.as_ref().map(|s| s.url.clone()).unwrap_or_default();
@@ -219,23 +220,22 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             }
         }
     } else {
-        let target = route.graph.steps.last().map(|s| (s.method.clone(), fragment(&s.url))).unwrap_or_default();
         // A route learned before graphs said their page goes out from the page it was learned on all the same.
         let mut graph = route.graph.clone();
         graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
-        let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded);
-        // A heal walks the route's root, in the root's own browser.
+        let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes);
+        // A fresh session is the route's root walked, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
         let client = client.with_session_store(store::jars_dir()).with_shared_mint(store::load_settings().shared_mint);
-        // A node with no Chromium calls the route as it is and answers what the site said: there is nothing to heal
-        // it with, and the engine left to pick one would find a browser the owner kept the node off.
+        // A node with no Chromium calls the route as it is and answers what the site said: there is no fresh session to
+        // walk for, and the engine left to pick one would find a browser the owner kept the node off.
         crate::browsers::apply();
         let client = match (crate::browsers::current(), crate::browse::step_program()) {
             (Some(_), Some(program)) => client.with_browser(&program),
             (Some(_), None) => client.with_browser("in-process"),
             _ => client,
         };
-        let mut client = client.with_cdp(crate::browse::cdp_of(&root_host)).with_root(&route.root, &target.0, &target.1);
+        let mut client = client.with_cdp(crate::browse::cdp_of(&root_host)).with_root(&route.root);
         if let Some(sink) = frames {
             client = client.with_frames(sink);
         }
@@ -273,8 +273,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         browser_used = client.used_browser();
         foreign_minted = !own && browser_used;
-        rewalked = answer.is_err() && serde_json::to_value(client.graph()).ok() != serde_json::to_value(&route.graph).ok();
-        healed = client.healed().cloned();
+        session = client.answered_on().filter(|s| *s != unbrowse_learn::client::Session::Stored);
         if let Err(unbrowse_learn::ReplayError::Refused(why) | unbrowse_learn::ReplayError::RefusedHop(why)) = &answer {
             refused = Some(why.clone());
         }
@@ -322,7 +321,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             // A record's ids are made inputs only once a second record answers for them: two calls, made after this
             // one is answered, so the caller doesn't wait on them.
             if !pending.is_empty() {
-                std::thread::spawn(move || pending.into_iter().for_each(|p| drop(crate::feeds::check(p))));
+                std::thread::spawn(move || pending.into_iter().for_each(|p| {
+                    let _ = crate::feeds::check(p);
+                }));
             }
             more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
             // Fields chosen from an answer of another shape than this one (the page's state, before the page answered
@@ -364,12 +365,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
-    record(&route, socket_before, ok, ms, whole.clone(), learned_fields, healed);
+    record(&route, socket_before, ok, ms, whole.clone(), learned_fields);
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
-        if rewalked {
-            crate::report::by_node("failed", "a route still failed after the node walked its page again", None, Some(&route), v);
-        }
     }
     store::log_activity(&Activity {
         at: store::now(),
@@ -383,7 +381,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         tx: None,
         note: whole,
     });
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, next, browser: browser_used })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, next, browser: browser_used, session })
 }
 
 /// Whether a call of `route` may change the site: any step that writes makes it a write, as the client that runs it
@@ -393,19 +391,13 @@ fn writes(route: &store::Route) -> bool {
     route.write || unbrowse_learn::ledger::route_writes(&route.graph)
 }
 
-/// The call's mark on the route as it is on disk now, not as it was when the call began: its stats, the socket a heal
-/// found unless the record's socket changed meanwhile, and the chain a heal found (`chain`) on the same terms, so the
-/// next call starts from it rather than walking again. That goes through this record, not `store::keep_learned`, so
-/// a listed route or the owner's own is repaired too and keeps its place: a listing names a body already published,
-/// which this leaves alone. A route deleted while the call ran stays deleted, and a listing set or ended meanwhile
-/// stays as it was set.
-fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>) {
+/// The call's mark on the route as it is on disk now, not as it was when the call began: its stats, and the socket a
+/// socket call found unless the record's socket changed meanwhile. A failing call never rebuilds the route's chain from
+/// a fresh walk. A route deleted while the call ran stays deleted, and a listing set or ended meanwhile stays as it was
+/// set.
+fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>) {
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
-    let graph_before = serde_json::to_value(&route.graph).ok();
     let kept = store::update_route(&route.id, |now| {
-        if let Some(g) = chain.filter(|_| serde_json::to_value(&now.graph).ok() == graph_before) {
-            now.graph = g;
-        }
         if let Some(f) = fields.filter(|_| !now.judged.fields && (now.fields.is_empty() || now.fields == route.fields)) {
             now.fields = f;
             now.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
@@ -534,18 +526,6 @@ impl Scrub<'_> {
             other => other,
         }
     }
-}
-
-/// A path fragment distinctive enough to find the target again in a fresh walk: the longest constant segment.
-fn fragment(url: &str) -> String {
-    url.splitn(4, '/')
-        .nth(3)
-        .unwrap_or_default()
-        .split(['/', '?'])
-        .filter(|s| !s.contains('{') && !s.is_empty())
-        .max_by_key(|s| s.len())
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// An answer as a reply carries it: whole when it fits `budget`, else cut down to about it, with what was cut. The
@@ -696,35 +676,69 @@ mod tests {
     }
 
     /// Calls running at once each carry their own id, the same on `start` and `end`: a window pairs them by it.
-    /// A heal is paid for once: the chain it found is the route the next call runs, listed or not, and the route's
-    /// place stays. A route someone relearned while the call ran keeps what they learned.
+    /// A call marks its route's stats and never rebuilds its chain: a route listed, called, and failing keeps its chain
+    /// and its place.
     #[test]
-    fn a_healed_chain_becomes_the_route() {
-        store::scratch_home("run-healed-chain");
-        let chain = |url: &str| -> unbrowse_learn::Graph {
-            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
-                { "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }
-            ]}))
-            .unwrap()
-        };
+    fn a_call_never_changes_its_route() {
+        store::scratch_home("run-no-heal");
         let mut r = route();
-        r.id = "healed".into();
-        r.graph = chain("https://shop.example/old");
+        r.id = "kept".into();
+        r.graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/old", "fields": [], "needs_browser": false }
+        ]}))
+        .unwrap();
         r.listing = Some(store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
         store::save_route(&r).unwrap();
-
-        record(&r, None, true, 1, None, None, Some(chain("https://shop.example/new")));
-        let kept = store::load_route("healed").unwrap();
-        assert_eq!(kept.graph.steps[0].url, "https://shop.example/new");
+        record(&r, None, false, 1, Some("the site answered 404".into()), None);
+        record(&r, None, true, 1, None, None);
+        let kept = store::load_route("kept").unwrap();
+        assert_eq!(kept.graph.steps[0].url, "https://shop.example/old");
         assert!(kept.listing.is_some_and(|l| l.live), "the route keeps its place");
+        assert_eq!(kept.stats.calls, 2);
+    }
 
-        // The copy this call ran is older than what's on disk now.
-        record(&r, None, true, 1, None, None, Some(chain("https://shop.example/late")));
-        assert_eq!(store::load_route("healed").unwrap().graph.steps[0].url, "https://shop.example/new", "a route changed meanwhile keeps the change");
-
-        let now = store::load_route("healed").unwrap();
-        record(&now, None, false, 1, None, None, None);
-        assert_eq!(store::load_route("healed").unwrap().graph.steps[0].url, "https://shop.example/new", "a call with no proved heal changes nothing");
+    /// A site whose data answers 404 to a call without the session its page hands out. The jar's cookies fail, and the
+    /// next rung is the page fetched with no browser: its fresh cookie answers, and the call says which rung did. A 404
+    /// was once taken for drift rather than a stale session, and went straight to the browser past the page.
+    #[test]
+    fn a_session_the_page_hands_out_is_recomputed_before_any_browser() {
+        use std::io::{BufRead, Write};
+        store::scratch_home("run-ladder");
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in site.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let (mut first, mut cookie) = (String::new(), String::new());
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("cookie:") {
+                        cookie = line;
+                    }
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, extra, body) = match path.as_str() {
+                    "/page" => (200, "set-cookie: sid=fresh; Path=/\r\n", "<html></html>".to_string()),
+                    "/api/items" if cookie.contains("sid=fresh") => (200, "", r#"{"items":[{"id":1,"name":"Desk lamp"}]}"#.to_string()),
+                    _ => (404, "", "no such page".to_string()),
+                };
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 {status} X\r\ncontent-type: {}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}", if status == 200 && path != "/page" { "application/json" } else { "text/html" }, body.len());
+            }
+        });
+        let mut r = read_route("items", &format!("http://127.0.0.1:{port}/api/items"));
+        r.root = format!("http://127.0.0.1:{port}/page");
+        store::save_route(&r).unwrap();
+        let got = call("items", &HashMap::new(), "You").unwrap();
+        assert!(got.ok, "{:?}", got.error);
+        assert_eq!(got.session, Some(unbrowse_learn::client::Session::Recomputed));
+        assert!(!got.browser, "no browser opened");
+        let again = call("items", &HashMap::new(), "You").unwrap();
+        assert!(again.ok && again.session.is_none(), "the jar holds the fresh session now: {:?}", again.session);
     }
 
     #[test]
@@ -733,7 +747,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, next: Vec::new(), browser: false };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, next: Vec::new(), browser: false, session: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
@@ -865,7 +879,7 @@ mod tests {
         let mut r = read_route("once", url);
         r.provisional = true;
         store::save_route(&r).unwrap();
-        let mark = |ok: bool| record(&r, None, ok, 1, None, None, None);
+        let mark = |ok: bool| record(&r, None, ok, 1, None, None);
         let provisional = || store::load_route("once").unwrap().provisional;
         mark(true);
         mark(true);
@@ -942,12 +956,12 @@ mod tests {
         store::save_route(&r).unwrap();
         // The call began with `r`; meanwhile the owner delisted it.
         store::update_route("r1", |now| now.listing.as_mut().unwrap().live = false).unwrap();
-        record(&r, None, true, 10, None, None, None);
+        record(&r, None, true, 10, None, None);
         let now = store::load_route("r1").unwrap();
         assert!(!now.listing.unwrap().live);
         assert_eq!(now.stats.calls, 1);
         store::delete_route("r1").unwrap();
-        record(&r, None, true, 10, None, None, None);
+        record(&r, None, true, 10, None, None);
         assert!(store::load_route("r1").is_none());
     }
 

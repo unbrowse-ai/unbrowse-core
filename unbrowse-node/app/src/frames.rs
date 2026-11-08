@@ -1,6 +1,7 @@
-//! Pictures of what the node's browser sees while it walks a page (a learn, or a heal's re-walk), for the owner's
-//! window. The engine's screencast hands over a few JPEG frames a second; the node keeps only the latest per walk,
-//! and the last one stays as the walk's poster. Only a few walks' posters are kept: memory stays a few hundred KB.
+//! Pictures of what the node's browser sees while it walks a page (a learn, or a walk for a fresh session), for the
+//! owner's window. The engine's screencast hands over a few JPEG frames a second; the node keeps only the latest per
+//! walk, and the last one stays as the walk's poster. Only a few walks' posters are kept: memory stays a few hundred
+//! KB.
 //!
 //! The window is told a picture is ready with a small `frame` event (the walk, a sequence number, the size) and
 //! fetches the bytes itself with `GET /owner/frame?walk=…`: pictures never ride the event stream.

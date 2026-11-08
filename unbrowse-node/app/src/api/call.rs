@@ -420,6 +420,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     node.events.tell("call", &started.end(&r, paid));
     node.events.emit("activity", ());
     let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated, "fields": r.fields, "browser": r.browser });
+    if let Some(s) = r.session {
+        out["session"] = json!(s);
+    }
     if let Some(more) = &r.more {
         out["more"] = json!(more);
     }
@@ -482,7 +485,8 @@ pub(crate) fn not_run(n: share::NotRun) -> Fail {
     (status, n.why())
 }
 
-/// Where a call's heal (the site's page walked again, if the site has drifted) shows its pictures: walk `heal-…`.
+/// Where a call's walk for a fresh session (the route's page walked in the browser, the ladder's last rung) shows its
+/// pictures: walk `heal-…`, the name the window shows as a re-walk.
 pub fn heal_frames(node: &Arc<Node>, route: &str) -> unbrowse_learn::screencast::FrameSink {
     let events = node.events.clone();
     let walk = format!("heal-{}-{}", route.chars().take(8).collect::<String>(), store::now());
