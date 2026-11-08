@@ -31,6 +31,12 @@ pub struct Storage {
 /// How long the page's scripts get to boot and make their call, in milliseconds.
 const SETTLE_MS: u64 = 2_000;
 
+/// How long the page's scripts are given to boot before the sandbox reads what they made: the constant, or
+/// `UNBROWSE_SIGN_SETTLE_MS` for a page whose bundle is slow to reach its call (measured, not guessed by site).
+fn settle_ms() -> u64 {
+    std::env::var("UNBROWSE_SIGN_SETTLE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(SETTLE_MS)
+}
+
 /// The scripts a walk captured, in the order the page loaded them: (url, body).
 pub type Bundle = Vec<(String, String)>;
 
@@ -44,6 +50,10 @@ const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 // it starts the clock, so a slow start is not read as a page that said nothing.
 try { fs.writeFileSync('ready', '1'); } catch (e) {}
 const scripts = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+// The page's own code, as the route carries it, by absolute address: a chunk the page loads again that is already
+// here runs from the route instead of being fetched again. A browser reads its cache between calls; so does a call.
+const carried = new Map();
+for (const s of scripts) { try { carried.set(new URL(s.url, spec.pageUrl).href, s.body); } catch (e) { carried.set(String(s.url), s.body); } }
 const out = [];
 let errors = 0;
 const errs = [];
@@ -152,9 +162,12 @@ const doImport = async (what) => {
 const chunk = async (what) => {
   let abs = String(what);
   try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
-  const r = await bridge({ method: 'GET', url: abs, headers: {}, body: null });
-  if (!r || !r.status) throw new Error('import failed: ' + what);
-  const src = String(r.body || '');
+  let src = carried.get(abs);
+  if (src == null) {
+    const r = await bridge({ method: 'GET', url: abs, headers: {}, body: null });
+    if (!r || !r.status) throw new Error('import failed: ' + what);
+    src = String(r.body || '');
+  }
   const before = {};
   for (const k of Object.keys(g)) before[k] = true;
   try {
@@ -485,6 +498,9 @@ const g = {
   chrome: { runtime: {}, loadTimes: noop, csi: noop, app: { isInstalled: false } },
   history: { length: 1, state: null, pushState: noop, replaceState: noop, back: noop, forward: noop, go: noop },
   localStorage: store(spec.localStorage), sessionStorage: store(spec.sessionStorage),
+  // The web storage interface itself: a bundle feature-detects it (`typeof Storage !== 'undefined'`) and reaches its
+  // `prototype`; the stores above are the page's own, read back from the walk.
+  Storage: function Storage() {},
   fetch: doFetch,
   XMLHttpRequest: XHR,
   addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); },
@@ -515,6 +531,7 @@ const g = {
   matchMedia: () => ({ matches: false, addListener: noop, removeListener: noop, addEventListener: noop, removeEventListener: noop }),
 };
 g.window = g; g.self = g; g.globalThis = g; g.top = g; g.parent = g; g.frames = g; g.document.defaultView = g;
+g.Storage.prototype = { getItem: () => null, setItem: noop, removeItem: noop, clear: noop, key: () => null, length: 0 };
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;
 nudge(g.document);
@@ -613,7 +630,7 @@ pub type Net<'a> = dyn FnMut(&Request) -> Result<crate::trace::Exchange, String>
 /// the session): a bundle that keeps its key or a nonce there reads it back here.
 #[allow(clippy::too_many_arguments)]
 pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<Signed> {
-    run(runtime().as_deref(), SETTLE_MS, bundle, page_url, asked, cookies, storage, html, fingerprint, answers, net)
+    run(runtime().as_deref(), settle_ms(), bundle, page_url, asked, cookies, storage, html, fingerprint, answers, net)
 }
 
 /// The same, in a named runtime with the page's scripts given `settle_ms` to boot: the seam tests use it directly so
@@ -970,6 +987,49 @@ mod tests {
         assert_eq!(key, Some("K7"), "the script signed with what the node answered: {:?}", seen.borrow());
     }
 
+
+    /// A chunk the page loads again that the route already carries runs from the route, not through the node: a
+    /// browser reads its cache between calls, and a call reads its own code. Only a chunk the route lacks is fetched.
+    #[test]
+    fn a_chunk_the_route_carries_is_not_fetched_again() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![
+            (
+                "https://shop.example/boot.js".into(),
+                r#"
+                    const s = document.createElement('script');
+                    s.src = '/lazy.js';
+                    document.head.appendChild(s);
+                "#.into(),
+            ),
+            (
+                "https://shop.example/lazy.js".into(),
+                r#"
+                    setTimeout(function () {
+                      const x = new XMLHttpRequest();
+                      x.open('POST', '/api/search');
+                      x.setRequestHeader('x-key', 'from-the-route');
+                      x.send('{}');
+                    }, 0);
+                "#.into(),
+            ),
+        ];
+        let html = r#"<html><head><script src="/boot.js"></script></head><body></body></html>"#;
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            seen.borrow_mut().push(r.url.path().to_string());
+            Err("the route carries every chunk the page names".into())
+        };
+        let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let key = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-key")).map(|(_, v)| v.as_str());
+        assert_eq!(key, Some("from-the-route"));
+        // The page's own call goes to the node, as every call does; its code does not.
+        assert!(!seen.borrow().iter().any(|p| p.ends_with(".js")), "fetched a chunk the route carried: {:?}", seen.borrow());
+    }
 
     /// The platform a page's producer may stand on is the engine's, not a stub: a wasm module compiles and an
     /// offscreen canvas is the one the page drew. A bundle that checks them signs with the truth.
