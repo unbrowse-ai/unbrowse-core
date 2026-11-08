@@ -82,3 +82,52 @@ pub(super) fn answer_first(state: &mut DaemonState, cmd: &Value, action: &str, i
         (_, None) => success_response(id, json!({ "named": null })),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::EnvGuard;
+
+    /// The node's own question, with no browser open, is refused rather than launching one without the site's settings.
+    #[test]
+    fn a_node_request_never_launches_a_browser() {
+        let mut state = DaemonState::new();
+        let cmd = json!({ "id": "1", "action": "snapshot", "noLaunch": true });
+        let answer = answer_first(&mut state, &cmd, "snapshot", "1").expect("answered before the command's own work");
+        assert_eq!(answer["success"], false);
+        assert_eq!(answer["error"], "Browser not launched");
+        assert!(state.browser.is_none());
+        // Without the mark, the command goes on to its own work.
+        assert!(answer_first(&mut state, &json!({ "id": "2", "action": "snapshot" }), "snapshot", "2").is_none());
+    }
+
+    /// A forget names a value, and with no walk being recorded there is nothing to name it in.
+    #[test]
+    fn a_forget_needs_a_value_and_names_nothing_without_a_log() {
+        let env = EnvGuard::new(&["UNBROWSE_CAPTURE_DIR"]);
+        env.remove("UNBROWSE_CAPTURE_DIR");
+        let mut state = DaemonState::new();
+        let bare = json!({ "id": "1", "action": "capture_forget" });
+        let refused = answer_first(&mut state, &bare, "capture_forget", "1").unwrap();
+        assert_eq!(refused["error"], "capture_forget needs a value");
+        let forget = json!({ "id": "2", "action": "capture_forget", "value": "123456", "noLaunch": true });
+        let answered = answer_first(&mut state, &forget, "capture_forget", "2").unwrap();
+        assert_eq!(answered["success"], true, "a forget is never refused for want of a browser: {answered}");
+        assert!(answered["data"]["named"].is_null());
+    }
+
+    /// While a command holds the state, a forget is queued for the next one and the tab list is the last one seen.
+    #[test]
+    fn while_busy_queues_forgets_and_answers_from_what_it_last_saw() {
+        let busy = WhileBusy::default();
+        assert!(busy.answer(&json!({ "id": "1", "action": "tab_list" })).is_none(), "nothing seen yet");
+        let queued = busy.answer(&json!({ "id": "2", "action": "capture_forget", "value": "s3cret" })).unwrap();
+        assert_eq!(queued["data"]["queued"], true);
+        assert_eq!(busy.take_forgets(), ["s3cret"]);
+        assert!(busy.take_forgets().is_empty(), "taken once");
+        busy.seen(Some((vec![json!({ "label": "ua" })], "ws://127.0.0.1:1/devtools/browser/x".into())));
+        let tabs = busy.answer(&json!({ "id": "3", "action": "tab_list" })).unwrap();
+        assert_eq!((tabs["data"]["busy"].clone(), tabs["data"]["tabs"][0]["label"].clone()), (json!(true), json!("ua")));
+        assert!(busy.answer(&json!({ "id": "4", "action": "click" })).is_none(), "anything else waits its turn");
+    }
+}
