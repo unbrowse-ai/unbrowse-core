@@ -910,10 +910,48 @@ class NewAgent(TypedDict):
 class Next(TypedDict):
     route: str
     what: str
+    address: str
+    """Where a call of the route goes: each input's place in braces by its name ({item}), and every value it sends as it was learned written out, the same whichever record it reads."""
     reads: str
     records: str
-    inputs: Dict[str, Dict[str, Any]]
+    inputs: Dict[str, NextInput]
+    """Each input of the route, by its name: where in this answer its value is, for any record of records."""
     example: Dict[str, str]
+    """The inputs for the first record that has them all, ready to send."""
+
+
+class NextFitJoined(TypedDict):
+    fit: Literal["joined"]
+
+
+class NextFitNumber(TypedDict):
+    fit: Literal["number"]
+    width: int
+    """The same number written with this many digits, zeros in front; 0 for as few as it takes."""
+
+
+class NextFitPiece(TypedDict):
+    fit: Literal["piece"]
+    of: Union[NextFitPieceOfPath, NextFitPieceOfQuery]
+    """The field is a link to the route's address; the input is its piece here: the path piece at key (0 is the first after the host), or the query value named key."""
+
+
+NextFitPieceOfPath = TypedDict('NextFitPieceOfPath', {'in': 'Literal["path"]', 'key': 'int'})
+
+
+NextFitPieceOfQuery = TypedDict('NextFitPieceOfQuery', {'in': 'Literal["query"]', 'key': 'str'})
+
+
+_NextInputAnswerRequired = TypedDict('_NextInputAnswerRequired', {'in': 'Literal["answer"]', 'field': 'str'})
+NextInputAnswer = TypedDict('NextInputAnswer', {'fit': 'NextFit'}, total=False)  # and _NextInputAnswerRequired's
+
+
+_NextInputAskedRequired = TypedDict('_NextInputAskedRequired', {'in': 'Literal["asked"]', 'input': 'str'})
+NextInputAsked = TypedDict('NextInputAsked', {'fit': 'NextFit'}, total=False)  # and _NextInputAskedRequired's
+
+
+_NextInputRecordRequired = TypedDict('_NextInputRecordRequired', {'in': 'Literal["record"]', 'field': 'str'})
+NextInputRecord = TypedDict('NextInputRecord', {'fit': 'NextFit'}, total=False)  # and _NextInputRecordRequired's
 
 
 class NodeInfo(TypedDict):
@@ -1583,6 +1621,12 @@ DoResult = Union[DoResultCalled, DoResultNetwork, DoResultBrowse, DoResultPages]
 
 
 HandsInput = Union[HandsInputClick, HandsInputScroll, HandsInputText, HandsInputKey]
+
+
+NextFit = Union[NextFitJoined, NextFitNumber, NextFitPiece]
+
+
+NextInput = Union[NextInputRecord, NextInputAnswer, NextInputAsked]
 
 
 Retry = Literal["as_is", "check_first", "never"]

@@ -552,8 +552,7 @@ pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String
         at.iter()
             .map(|&i| {
                 let name = match i.checked_sub(1).filter(|j| !at.contains(j)).map(|j| segs[j].to_lowercase()) {
-                    // A piece with a digit in it is a value (an id, a date), never the word that names the next.
-                    Some(prev) if !prev.is_empty() && prev.chars().all(|c| c.is_ascii_alphabetic() || c == '-' || c == '_') => prev.replace('-', "_"),
+                    Some(prev) if !prev.is_empty() && prev.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => prev.replace('-', "_"),
                     _ => format!("part{i}"),
                 };
                 (name, segs[i].clone())
@@ -673,7 +672,7 @@ pub fn with_other_pages(url: &str, found: Vec<(String, String)>, others: &[Strin
     }
     at.extend(differ);
     let named = |i: usize| match i.checked_sub(1).filter(|j| !at.contains(j)).map(|j| segs[j].to_lowercase()) {
-        Some(word) if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphabetic() || c == '-' || c == '_') => word.replace('-', "_"),
+        Some(word) if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => word.replace('-', "_"),
         _ => format!("part{i}"),
     };
     at.iter().map(|&i| (named(i), segs[i].clone())).collect()

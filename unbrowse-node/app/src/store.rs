@@ -368,8 +368,8 @@ pub struct Route {
     #[serde(default, skip_serializing_if = "Judged::is_empty")]
     pub judged: Judged,
     /// The site's other routes whose answers list the values this route's inputs take (`feeds`): a search whose
-    /// records this route reads one of, by its slug.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// records this route reads one of, by its slug. Each is read on its own: one this node can't read is passed over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::feeds::lenient")]
     pub feeds: Vec<crate::feeds::Feed>,
     pub graph: Graph,
 }

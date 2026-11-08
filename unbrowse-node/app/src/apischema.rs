@@ -112,9 +112,32 @@ pub fn types() -> Map<String, Value> {
         // A route this answer feeds (`feeds::Next`): each of its inputs is read from a field of one of the answer's records.
         (
             "Next",
-            all(json!({ "route": s(), "what": s(), "reads": s(), "records": s(),
-                "inputs": { "type": "object", "additionalProperties": { "type": "object" } },
-                "example": { "type": "object", "additionalProperties": s() } })),
+            all(json!({ "route": s(), "what": s(),
+                "address": { "type": "string", "description": "Where a call of the route goes: each input's place in braces by its name ({item}), and every value it sends as it was learned written out, the same whichever record it reads." },
+                "reads": s(), "records": s(),
+                "inputs": { "type": "object", "additionalProperties": r("NextInput"), "description": "Each input of the route, by its name: where in this answer its value is, for any record of records." },
+                "example": { "type": "object", "additionalProperties": s(), "description": "The inputs for the first record that has them all, ready to send." } })),
+        ),
+        // Where one input of a route `next` names is in the answer (`feeds::Source`, with `feeds::Fit` beside it).
+        (
+            "NextInput",
+            json!({ "anyOf": [
+                variant("in", &["record"], json!({ "field": { "type": "string", "description": "The record's field, by its full path (results[].slug): each record's own value." }, "fit": r("NextFit") }), &["field"], true),
+                variant("in", &["answer"], json!({ "field": { "type": "string", "description": "A field of the answer outside any list (cik): the same for every record." }, "fit": r("NextFit") }), &["field"], true),
+                variant("in", &["asked"], json!({ "input": { "type": "string", "description": "An input this call was asked with: the same value again." }, "fit": r("NextFit") }), &["input"], true),
+            ] }),
+        ),
+        // How the field's value is written into the input's; no fit means as it is.
+        (
+            "NextFit",
+            json!({ "anyOf": [
+                variant("fit", &["joined"], json!({}), &[], true),
+                variant("fit", &["number"], json!({ "width": { "type": "integer", "description": "The same number written with this many digits, zeros in front; 0 for as few as it takes." } }), &["width"], true),
+                variant("fit", &["piece"], json!({ "of": { "anyOf": [
+                    variant("in", &["path"], json!({ "key": int() }), &["key"], true),
+                    variant("in", &["query"], json!({ "key": s() }), &["key"], true),
+                ], "description": "The field is a link to the route's address; the input is its piece here: the path piece at key (0 is the first after the host), or the query value named key." } }), &["of"], true),
+            ], "description": "joined: the value's letters and digits only (1234567890-12-345678 as 123456789012345678). number: the same number, at width. piece: a piece of a link." }),
         ),
         ("RouteFailure", json!({ "anyOf": [all(json!({ "route_id": s(), "error": s_null() })), all(json!({ "entry_id": s(), "error": s_null() }))] })),
         ("PaymentRefused", all(json!({ "entry_id": s(), "error": s(), "why": s() }))),

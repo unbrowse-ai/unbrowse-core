@@ -477,11 +477,46 @@ export type NewAgent = { agent: Agent; setup: string };
 export type Next = {
   route: string;
   what: string;
+  /** Where a call of the route goes: each input's place in braces by its name ({item}), and every value it sends as it was learned written out, the same whichever record it reads. */
+  address: string;
   reads: string;
   records: string;
-  inputs: Record<string, Record<string, unknown>>;
+  /** Each input of the route, by its name: where in this answer its value is, for any record of records. */
+  inputs: Record<string, NextInput>;
+  /** The inputs for the first record that has them all, ready to send. */
   example: Record<string, string>;
 };
+export type NextFit =
+  | { fit: "joined" }
+  | {
+      fit: "number";
+      /** The same number written with this many digits, zeros in front; 0 for as few as it takes. */
+      width: number;
+    }
+  | {
+      fit: "piece";
+      /** The field is a link to the route's address; the input is its piece here: the path piece at key (0 is the first after the host), or the query value named key. */
+      of: { in: "path"; key: number } | { in: "query"; key: string };
+    };
+export type NextInput =
+  | {
+      in: "record";
+      /** The record's field, by its full path (results[].slug): each record's own value. */
+      field: string;
+      fit?: NextFit;
+    }
+  | {
+      in: "answer";
+      /** A field of the answer outside any list (cik): the same for every record. */
+      field: string;
+      fit?: NextFit;
+    }
+  | {
+      in: "asked";
+      /** An input this call was asked with: the same value again. */
+      input: string;
+      fit?: NextFit;
+    };
 export type NodeInfo = { name: string; version: string; api_port: number; dev: boolean; terms_version: string };
 export type OwnerCallResult = {
   ok: boolean;
