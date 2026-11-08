@@ -1319,7 +1319,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         address contributor = e.contributor;
         if (contributor == address(0)) revert UnknownEntry();
         // A line that pays nothing, or less than the contributor's fee, is no use of the entry: it checks nothing, renews
-        // no stake, counts no payer (`stakes.line`) and is none of the payer's paid lines (R4.20).
+        // no stake, counts no payer (`stakes.line`) and is none of the payer's paid lines (R4.20). The fee is read now, at
+        // the claim: a line signed before a raise doesn't count (docs/MONEY.md §7, a known gap; raise fees with notice).
         bool counts = line.passed && amount != 0 && amount >= feeOf[contributor];
         // Counts the line, and lets a failed one be paid only past its payer's cap (R4.20, R4.22). Within it the line is
         // recorded as shown and pays nobody, so a free failure takes nothing from the deposit or the key's cap.
