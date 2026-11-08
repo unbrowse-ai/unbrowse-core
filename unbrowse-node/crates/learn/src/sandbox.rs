@@ -86,6 +86,27 @@ const responseOf = (r) => {
     headers: { get: (k) => (h.has(String(k).toLowerCase()) ? h.get(String(k).toLowerCase()) : null), forEach: (f) => h.forEach((v, k) => f(v, k)) },
     text: async () => body, json: async () => JSON.parse(body || '{}'), clone() { return this; } };
 };
+// A bundle's lazily loaded chunk: fetched from the node (the same line as its fetch), run in this context, and its
+// new globals handed back as the module's namespace. A chunk written as a browser script (webpack, UMD, a vite
+// classic chunk) registers what it exports on `self`; this is the loader for those.
+const doImport = async (what) => {
+  let abs = String(what);
+  try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
+  const r = await bridge({ method: 'GET', url: abs, headers: {}, body: null });
+  if (!r || !r.status) throw new Error('import failed: ' + what);
+  const src = String(r.body || '');
+  const before = {};
+  for (const k of Object.keys(g)) before[k] = true;
+  try {
+    vm.runInContext(src, g, { filename: abs, timeout: spec.scriptMs });
+  } catch (e) {
+    // An ES module chunk cannot run as a script; say so, and let the producer fall to the page bridge.
+    throw new Error('import: ' + (e && e.message ? e.message : e));
+  }
+  const ns = {};
+  for (const k of Object.keys(g)) if (!before[k]) ns[k] = g[k];
+  return ns;
+};
 const doFetch = async (input, init) => {
   const url = typeof input === 'object' && input && input.url ? input.url : input;
   const i = init || (typeof input === 'object' ? { method: input.method, headers: input.headers, body: input.body } : {});
@@ -220,12 +241,17 @@ const g = {
   matchMedia: () => ({ matches: false, addListener: noop, removeListener: noop, addEventListener: noop, removeEventListener: noop }),
 };
 g.window = g; g.self = g; g.globalThis = g; g.top = g; g.parent = g; g.frames = g; g.document.defaultView = g;
+g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 nudge(g.document);
 vm.createContext(g);
 let errors = 0;
 for (const s of scripts) {
-  try { vm.runInContext(s.body, g, { filename: s.url, timeout: spec.scriptMs }); }
-  catch (e) { errors += 1; }
+  try {
+    // `import()` is a keyword a script cannot be parsed with, and `import.meta` a module's. Both become calls this
+    // harness answers: the chunk comes over the same line as a fetch, and runs here.
+    const body = String(s.body).replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
+    vm.runInContext(body, g, { filename: s.url, timeout: spec.scriptMs });
+  } catch (e) { errors += 1; }
 }
 setTimeout(() => { process.stdout.write(JSON.stringify({ requests: out, errors })); process.exit(0); }, spec.settleMs);
 "#;
@@ -311,7 +337,7 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
             .arg(dir.join("scripts.json"))
             .current_dir(&dir)
             .stdout(std::process::Stdio::from(stdout))
-            .stderr(std::process::Stdio::null())
+            .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { std::process::Stdio::inherit() } else { std::process::Stdio::null() })
             .stdin(std::process::Stdio::null());
         let mut child = cmd.spawn().ok()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms + 5_000);
@@ -571,7 +597,7 @@ mod tests {
                 Err("not asked".into())
             }
         };
-        let signed = sign_with(Some("node"), 600, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         assert!(seen.borrow().iter().any(|p| p == "/api/config"), "{:?}", seen.borrow());
         let key = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-key")).map(|(_, v)| v.as_str());
         assert_eq!(key, Some("K7"));
@@ -599,6 +625,46 @@ mod tests {
         let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-wasm"), Some("true"));
         assert_eq!(got("x-canvas"), Some("data:image/png;base64,ZZZ"));
+    }
+
+
+    /// A bundle whose producer lives in a lazily loaded chunk: the import is fetched over the same line as a fetch,
+    /// run in the sandbox, and its exports sign the call. This is the case that used to fall to the page bridge.
+    #[test]
+    fn a_chunk_loaded_lazily_is_fetched_and_run() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (async function () {
+                var m = await import('/producer.js');
+                fetch('/api/search', { method: 'POST', headers: { 'x-sig': m.sign('k'), 'x-meta': __ubMeta.url }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/producer.js" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(),
+                    url: r.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![("content-type".into(), "text/javascript".into())],
+                    response_body: Some("self.sign = function (v) { return 'sig-' + v; };".into()),
+                    response_mime: "text/javascript".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            } else {
+                Err("not asked".into())
+            }
+        };
+        let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
+        assert_eq!(got("x-sig"), Some("sig-k"), "{:?}", signed.headers);
+        assert_eq!(got("x-meta"), Some("https://shop.example/search"));
     }
 
     /// A page that makes no call at the path asked for answers nothing: the call then goes to the browser, as it

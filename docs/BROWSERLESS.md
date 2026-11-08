@@ -72,8 +72,10 @@ The page bridge exists because the sandbox cannot yet be the page. Five gaps, in
    logs a worker's calls under its own session and reads each body on the session that made the request, so a worker
    call is in the walk and a same-numbered request on another session never pairs with the wrong answer. Live proof
    waits on a page whose *API* is worker-driven; the test bank's pages made no worker calls, and none regressed.
-3. **WASM producers.** Carry the wasm modules the page loaded (`Graph.scripts` learns JS today) and instantiate them
-   in the sandbox with the captured imports; a producer implemented in wasm is re-run, never decompiled.
+3. **WASM producers.** *Partly built*: the sandbox is the real `WebAssembly` (a module compiles and runs), and a page
+   that fetches its `.wasm` over the runner bridge can instantiate it. What is missing is carrying a wasm module the
+   page loaded **from the route** when the page's JS would otherwise fetch it with a stale URL, and reading a producer
+   that is *only* in wasm (no JS glue that names it).
 4. **A network in the sandbox.** *Built*: the sandbox's `fetch` records the call (for the signature read-back) and
    asks a loopback bridge the runner serves for the signing call; the runner applies `with_session_cookies`, the
    route's site check and its transport, so the fetch leaves from the pinned address with the session. A per-run token
@@ -168,9 +170,12 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
 
 **What we are missing in this repo, in order:**
 
-1. **Dynamic module loading in the sandbox.** A bundle that `import()`s a chunk cannot run: there is no loader. Add
-   one over the runner bridge (`vm.SourceTextModule` or fetch + `vm.runInContext` with a module shim), and the same for
-   `importScripts` in a worker. This is the single largest cause of "the sandbox made no matching call" today.
+1. **Dynamic module loading in the sandbox.** *Built*: `import()` is rewritten to `__ubImport`, which fetches the chunk
+   over the runner bridge and runs it in the same context, handing back the globals it declared as the module's
+   namespace; `import.meta` is `__ubMeta` (the page's URL). Gate:
+   `sandbox.rs::a_chunk_loaded_lazily_is_fetched_and_run`. An **ES module** chunk (`export`/`import` statements) still
+   cannot run as a script — it needs `vm.SourceTextModule` — and that is the next slice. `importScripts` in a worker
+   comes with item 2.
 2. **A worker in the sandbox.** Run a captured worker script in `worker_threads` with the same globals and its own
    bridge line, and merge the calls it makes into the signed map. We capture worker traffic (1.2) but cannot run it.
 3. **A canvas rasterizer with the mint's fonts.** `node-canvas` seeded by the recorded sample: same fonts, same size,
