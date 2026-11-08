@@ -7,7 +7,7 @@ const std = @import("std");
 const nanoui = @import("nanoui");
 const api = @import("api.zig");
 const store_mod = @import("store.zig");
-const Text = @import("live.zig").Text;
+const Text = @import("text.zig").Text;
 
 pub const Sender = struct {
     gpa: std.mem.Allocator,
@@ -94,7 +94,7 @@ pub const Sender = struct {
     };
 };
 
-pub const Redraw = struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque) void };
+pub const Redraw = @import("store.zig").Redraw;
 
 /// Where a click at `mouse` lands on a picture drawn in `rect`: fractions of
 /// its width and height from its top left, or null off the picture.
