@@ -661,10 +661,7 @@ impl Fetch for Runner {
     fn sign_request(&self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
         let Some(page) = self.page.as_deref() else { eprintln!("   [sign] no page on the route"); return None };
         if self.scripts.is_empty() { eprintln!("   [sign] no scripts on the route"); }
-        let mut page = page.to_string();
-        for (name, value) in inputs {
-            page = page.replace(&format!("{{{name}}}"), value);
-        }
+        let page = page_with(page, inputs);
         let key = format!("{} {}", req.method.to_uppercase(), req.url.path());
         if let Some(found) = self.signed.borrow().get(&key) {
             return Some(found.clone());
@@ -912,7 +909,28 @@ fn a_walk_can_mend(e: &ReplayError) -> bool {
 /// - a target that writes on a cookie an earlier write gave it: alone it falls back to the jar's copy, the state a
 ///   previous call left, and a checkout goes through on the last cart.
 ///
+/// - a step before it that sends the caller's value on to the answer (a search the session keeps, read back by a
+///   target that names nothing of it): alone, the target answers the search the session last held.
+///
 /// A step that sends a secret is a sign-in, the case this path exists for: a warm jar is what it would earn.
+/// The route's page with the caller's values in its address: in each `{name}` it holds, and in each query value whose
+/// key is an input's name (a page kept as the address it was walked on, `?acity=kul`, still says what the page asks
+/// for in that key). Else a page whose code signs the call would sign the walk's search, not the caller's.
+fn page_with(page: &str, inputs: &HashMap<String, String>) -> String {
+    let mut page = page.to_string();
+    for (name, value) in inputs {
+        page = page.replace(&format!("{{{name}}}"), value);
+    }
+    let Ok(mut u) = url::Url::parse(&page) else { return page };
+    if !u.query_pairs().any(|(k, _)| inputs.contains_key(k.as_ref())) {
+        return page;
+    }
+    let pairs: Vec<(String, String)> =
+        u.query_pairs().map(|(k, v)| (k.to_string(), inputs.get(k.as_ref()).cloned().unwrap_or_else(|| v.into_owned()))).collect();
+    u.query_pairs_mut().clear().extend_pairs(pairs);
+    u.to_string()
+}
+
 fn target_may_run_alone(graph: &Graph, judged: bool) -> bool {
     use crate::graph::{Body, Class};
     let Some((target, before)) = graph.steps.split_last() else { return false };
@@ -924,7 +942,14 @@ fn target_may_run_alone(graph: &Graph, judged: bool) -> bool {
             (Loc::Cookie(_), Class::Derived { origin }) => before.iter().any(|s| s.exchange == origin.exchange && crate::ledger::writes(s) && !signs_in(s)),
             _ => false,
         });
-    !before.is_empty() && !tied && !changes_the_site && !writes_on_a_writes_cookie
+    let asks_before = before.iter().filter(|s| !signs_in(s)).any(|s| {
+        s.held.iter().map(|h| h.input.as_str()).chain(s.fields.iter().filter_map(|f| match &f.class {
+            Class::Input { name, .. } => Some(name.as_str()),
+            _ => None,
+        }))
+        .any(|name| crate::graph::reaches_the_answer(graph, name))
+    });
+    !before.is_empty() && !tied && !changes_the_site && !writes_on_a_writes_cookie && !asks_before
 }
 
 fn heals_onto(ex: &Exchange, method: &str, frag: &str, origin: &str) -> bool {
@@ -1144,6 +1169,21 @@ mod tests {
         let mut state = write_chain("POST", "GET", false, none);
         state.steps[0].sets_cookie = false;
         assert!(!target_may_run_alone(&state, false), "a vote before the results: skipped, it was never cast");
+        // A search posted before a read that names nothing of it: alone, the read answers the session's last search.
+        let city = serde_json::json!([{ "loc": { "in": "json", "key": "/to" }, "class": "constant", "value": "KUL" }]);
+        let mut search = write_chain("POST", "POST", false, city);
+        search.steps[0].held.push(crate::graph::Held { loc: Loc::Json("/to".into()), input: "acity".into(), sits: "KUL".into(), written: crate::graph::Written::Upper });
+        assert!(!target_may_run_alone(&search, false), "a search the session keeps is sent, not stood in for");
+    }
+
+    /// The page that signs a call is opened on the caller's search, whether its address was kept as a template or as
+    /// the address it was walked on.
+    #[test]
+    fn the_signing_page_says_the_callers_values() {
+        let asked: HashMap<String, String> = [("acity".to_string(), "tyo".to_string()), ("q".to_string(), "red shoes".to_string())].into();
+        assert_eq!(page_with("https://air.example/fares?dcity=sin&acity=kul&n=1", &asked), "https://air.example/fares?dcity=sin&acity=tyo&n=1");
+        assert_eq!(page_with("https://shop.example/s/{q}", &asked), "https://shop.example/s/red shoes");
+        assert_eq!(page_with("https://air.example/fares?x=1", &asked), "https://air.example/fares?x=1");
     }
 
     /// The whole of it, against a site: a checkout whose cookie comes from the cart step runs the cart step, on a warm
