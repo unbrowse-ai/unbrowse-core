@@ -12,13 +12,11 @@ const App = @import("../app.zig").App;
 
 const cols = [_]look.Col{
     .{ .name = "Route" },
-    .{ .name = "Calls", .w = 48, .end = true },
-    .{ .name = "Passed", .w = 64, .end = true },
+    .{ .name = "Calls", .w = 84, .end = true },
     .{ .name = "Last call", .w = 84, .end = true },
-    .{ .name = "Detail fee", .w = 84, .end = true },
-    .{ .name = "State", .w = 128 },
+    .{ .name = "State", .w = 144 },
     .{ .name = "Sharing", .w = 168 },
-    .{ .name = "", .w = 176, .end = true },
+    .{ .name = "", .w = 152, .end = true },
 };
 
 /// The routes a page shows.
@@ -134,13 +132,9 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
     {
         const cell = look.cellBox(c, cols[0]);
         defer cell.end();
-        {
-            const t = ui.div(c).row().gap(5);
-            defer t.end();
-            ui.text(c, r.what, .{ .size = 13.5, .weight = .medium });
-            ui.text(c, c.print("on {s}", .{r.site}), .{ .size = 13.5, .color = x.text2 });
-        }
-        ui.text(c, c.print("{s} {s}", .{ r.method, r.path }), .{ .size = 12, .mono = true, .wrap = true, .color = x.text3 });
+        ui.text(c, r.what, .{ .size = 13.5, .weight = .medium, .wrap = true });
+        // Where it calls: the site, then the request, so a long site never pushes the name out of its column.
+        ui.text(c, c.print("{s}  {s} {s}", .{ r.site, r.method, r.path }), .{ .size = 12, .mono = true, .wrap = true, .color = x.text3 });
         var ins: std.ArrayList(u8) = .empty;
         for (r.inputs, 0..) |in, i| {
             if (i > 0) ins.appendSlice(fa, ", ") catch {};
@@ -155,17 +149,14 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
         if (r.broken()) ui.text(c, look.clipTo(c, r.stats.last_error orelse "", 160), .{ .size = 11.5, .color = x.fail_text, .wrap = true });
     }
     {
+        // How many calls, and what share passed: one figure and its rate under it.
         const cell = look.cellBox(c, cols[1]);
         defer cell.end();
         look.figure(c, fmt.count(fa, r.stats.calls), false);
+        ui.text(c, if (r.stats.calls > 0) c.print("{s} passed", .{fmt.pct(fa, r.stats.passed / r.stats.calls, 0)}) else "None yet", .{ .size = 11.5, .color = x.text3 });
     }
     {
         const cell = look.cellBox(c, cols[2]);
-        defer cell.end();
-        if (r.stats.calls > 0) look.figure(c, fmt.pct(fa, r.stats.passed / r.stats.calls, 0), false) else look.figure(c, "None yet", true);
-    }
-    {
-        const cell = look.cellBox(c, cols[3]);
         defer cell.end();
         if (r.stats.last_ms) |ms| {
             look.figure(c, c.print("{s} ms", .{fmt.count(fa, ms)}), false);
@@ -173,25 +164,22 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
         } else look.figure(c, "Never", true);
     }
     {
-        const cell = look.cellBox(c, cols[4]);
-        defer cell.end();
-        if (ch != null and ch.?.live) look.figure(c, c.print("${s}", .{fmt.usdcd(fa, ch.?.fee, 3)}), false) else look.figure(c, "Not listed", true);
-    }
-    {
-        const cell = look.cellBox(c, cols[5]);
+        // Where it stands, and its fee once it is listed.
+        const cell = look.cellBox(c, cols[3]);
         defer cell.end();
         if (r.broken()) look.status(c, .fail, "Last call failed") //
         else if (ch != null and ch.?.live) look.status(c, .ok, if (ch.?.held) "Listed, held here" else "Listed") //
         else if (ch != null and ch.?.listed) look.status(c, .idle, "Delisted, unbonding") //
         else if (r.yours) look.status(c, .idle, "Acts as you") //
         else look.status(c, .idle, "Yours only");
+        if (ch != null and ch.?.live) ui.text(c, c.print("${s} a fetch", .{fmt.usdcd(fa, ch.?.fee, 3)}), .{ .size = 11.5, .color = x.text3 });
     }
     {
-        const cell = look.cellBox(c, cols[6]);
+        const cell = look.cellBox(c, cols[4]);
         defer cell.end();
         sharing(a, c, r.id);
     }
-    const cell = look.cellBox(c, cols[7]);
+    const cell = look.cellBox(c, cols[5]);
     defer cell.end();
     const btns = ui.div(c).row().gap(4);
     defer btns.end();

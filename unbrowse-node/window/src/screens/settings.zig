@@ -24,10 +24,10 @@ pub fn view(a: *App, c: *ui.Context) void {
         toggle(a, c, "Paused", "Agents get a clear refusal while paused", s.paused, "paused");
         toggle(a, c, "Join the peer network", "On: the node joins as soon as it sees this. Off: your routes stay on this computer, from the node's next start.", s.peer_network, "peer_network");
         toggle(a, c, "Map while browsing", "Walks the node's browser makes can be kept as routes", s.map_while_browsing, "map_while_browsing");
-        toggle(a, c, "Serve routes for others", c.print("Hold and serve other nodes' routes (up to {d} GB) so you earn the 5% serving share when a seeker routes through you. Your security hold backs it; holding locks nothing.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
+        toggle(a, c, "Serve routes for others", c.print("Keeps up to {d} GB of other nodes' routes and serves them; you earn the 5% serving share on each fetch your node serves. Your security hold backs it, and holding locks none of it.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
         toggle(a, c, "Reach private networks", "Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused.", s.private_network, "private_network");
         toggle(a, c, "Keep up to date", updates(a, c, s.auto_update), s.auto_update, "auto_update");
-        toggle(a, c, "Answer bounties for me", "Your agent judges each bounty; the node reports your routes for them, releases yours when your agent uses a reported route, says it works and you allow it, and declines unanswered reports before a stake can burn.", s.bounty_auto, "bounty_auto");
+        toggle(a, c, "Answer bounties for me", "The node takes the bounty steps, with your agent as the judge: it reports your routes that do an open bounty, releases a bounty of yours once your agent says a reported route works and you allow it, and declines unanswered reports before a stake can burn.", s.bounty_auto, "bounty_auto");
         App.seed(&a.port_field, &a.port_seen, c.print("{d}", .{s.api_port}));
         const f = kit.field(c, "Agent API port", .{ .hint = "Takes effect the next time the node starts." });
         const r = ui.div(c).row().gap(8).itemsCenter();

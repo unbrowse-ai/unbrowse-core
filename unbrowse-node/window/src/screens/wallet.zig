@@ -143,7 +143,7 @@ fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
         defer r.end();
         look.stat(c, "Available", dollars(c, m.earnings.available), "", "Ready to cash out", false);
         look.stat(c, "On hold", dollars(c, m.earnings.on_hold), "", "Available 14 days after it is earned", false);
-        look.stat(c, "Security hold", m.earnings.security_hold, "UNB points", "Stands behind the routes you share; its value can change", false);
+        look.stat(c, "Security hold", m.earnings.security_hold, "UNB points", "Staked behind the routes you share. Only a proven fraud can take it; its value can change", false);
     }
     const r = ui.div(c).row().gap(12).itemsCenter();
     defer r.end();
