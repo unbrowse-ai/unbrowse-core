@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::{handle_tab_new, handle_tab_switch, DaemonState, RefMap};
 
-/// what a labelled tab's session had numbered, parked while another session's command
+/// What a labelled tab's session had numbered, parked while another session's command
 /// runs: its `@e` refs, the frame it was in, and the page they were made on.
 pub(super) struct Parked {
     refs: RefMap,
@@ -19,7 +19,7 @@ pub(super) struct Parked {
     target: String,
 }
 
-/// the tab a command names for itself, when it acts on a page. Tab management, browser
+/// The tab a command names for itself, when it acts on a page. Tab management, browser
 /// lifecycle and commands that touch no page run where they always did.
 pub(super) fn command_tab<'a>(cmd: &'a Value, action: &str, skip_launch: bool) -> Option<&'a str> {
     let label = cmd.get("tab").and_then(Value::as_str).filter(|l| !l.is_empty())?;
@@ -27,7 +27,7 @@ pub(super) fn command_tab<'a>(cmd: &'a Value, action: &str, skip_launch: bool) -
     (!skip_launch && !own_tab).then_some(label)
 }
 
-/// makes the page of the session whose tab is labelled `label` the active one: the
+/// Makes the page of the session whose tab is labelled `label` the active one: the
 /// newest page its tab opened that is still open (a popup, a `target=_blank` page, a 3-D Secure
 /// window, and what those opened), else the tab itself, else the browser's lone blank page, else a
 /// new tab. What the session being left had snapshotted (its `@e` refs) and the frame it was in are
@@ -71,7 +71,7 @@ pub(super) async fn enter_tab(state: &mut DaemonState, label: &str) -> Result<()
     Ok(())
 }
 
-/// gives the active page `now`, a page of the session labelled `label`, the refs and
+/// Gives the active page `now`, a page of the session labelled `label`, the refs and
 /// frame that session parked on it, else none; and drops what was parked for tabs that have closed.
 fn restore_parked(state: &mut DaemonState, label: &str, now: Option<String>) {
     let back = state.parked_tabs.remove(label).filter(|p| Some(&p.target) == now.as_ref());
@@ -88,7 +88,7 @@ fn restore_parked(state: &mut DaemonState, label: &str, now: Option<String>) {
     }
 }
 
-/// the tab a session labelled `label` acts in: the newest still-open page its own tab
+/// The tab a session labelled `label` acts in: the newest still-open page its own tab
 /// opened, or one of those opened, else its tab. None when it has no tab yet.
 fn session_page(state: &DaemonState, label: &str) -> Option<u32> {
     let mgr = state.browser.as_ref()?;
@@ -102,7 +102,7 @@ fn session_page(state: &DaemonState, label: &str) -> Option<u32> {
     Some(opened.unwrap_or(own.tab_id))
 }
 
-/// whether the page `target` was opened by the page `by`, or by a page `by` opened.
+/// Whether the page `target` was opened by the page `by`, or by a page `by` opened.
 fn opened_by(opened_from: &HashMap<String, String>, target: &str, by: &str) -> bool {
     let mut at = target;
     for _ in 0..32 {
@@ -115,7 +115,7 @@ fn opened_by(opened_from: &HashMap<String, String>, target: &str, by: &str) -> b
     false
 }
 
-/// the label of the session whose page `target` is: its own tab's, or the tab's that
+/// The label of the session whose page `target` is: its own tab's, or the tab's that
 /// opened it. None for a page no session's tab opened, or one that has closed.
 fn session_of_page(state: &DaemonState, target: &str) -> Option<String> {
     let mgr = state.browser.as_ref()?;

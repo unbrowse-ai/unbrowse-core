@@ -48,16 +48,27 @@ use super::webmcp;
 
 // Unbrowse fork: what the fork adds to the daemon's commands lives in `actions/`, so this upstream file carries only
 // the calls into it and rebases stay small.
+mod confirmation;
 mod crashed_page;
 mod downloads;
+mod first_document;
 mod har_hops;
+mod history_steps;
+mod located_mark;
 mod login_outcome;
 mod node_requests;
 mod session_tabs;
 mod snapshot_baseline;
+use confirmation::{answered_confirmation, ask_confirmation};
 use crashed_page::{crashed_page_refusal, TAB_CRASHED_PREFIX};
 use downloads::{restore_download_behavior, wait_for_download_to_end};
+use first_document::{
+    merge_init_script_copies, publish_session_setup, ready_target_for_its_first_document,
+    target_runs_before_any_command_reaches_it, target_went_away,
+};
 use har_hops::{HarExtras, HarHop};
+use history_steps::{step_through_history, wait_for_page_to_settle};
+use located_mark::{clear_located_mark, located_mark, located_selector};
 use login_outcome::wait_for_login_outcome;
 pub use node_requests::WhileBusy;
 use session_tabs::{command_tab, enter_tab, Parked};
@@ -94,30 +105,6 @@ pub struct PendingConfirmation {
     pub action: String,
     pub cmd: Value,
     approved_actions: Vec<String>,
-}
-
-/// How long a question waits for its answer. A yes given later was given for a page that has moved on (the help says 60 s).
-const CONFIRMATION_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-
-impl PendingConfirmation {
-    fn new(action: &str, cmd: &Value, approved_actions: Vec<String>) -> Result<Self, String> {
-        let mut bytes = [0u8; 4];
-        getrandom::getrandom(&mut bytes).map_err(|e| format!("Failed to make a confirmation id: {e}"))?;
-        let id = format!("c_{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        Ok(Self { id, asked_at: std::time::Instant::now(), action: action.to_string(), cmd: cmd.clone(), approved_actions })
-    }
-
-    /// Why `answer` doesn't settle this question, if it doesn't.
-    fn refuses(&self, answer: Option<&str>, waited: std::time::Duration) -> Option<String> {
-        if waited >= CONFIRMATION_WAIT {
-            return Some(format!("The confirmation for '{}' expired after {} s: send the command again", self.action, CONFIRMATION_WAIT.as_secs()));
-        }
-        match answer {
-            Some(id) if id == self.id => None,
-            Some(id) => Some(format!("Confirmation {id} is no longer pending: a later command is waiting as {}. Send the command again", self.id)),
-            None => Some(format!("Say which confirmation this answers: {} ('{}') is pending", self.id, self.action)),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -694,7 +681,7 @@ pub struct PerBrowser {
     /// last entered one ([`enter_tab`]); none means the active page's.
     refs_target: Option<String>,
     /// Unbrowse fork: the page that opened each page found by event (target id to its opener's), so
-    /// a popup is its session's ([`session_page`]).
+    /// a popup is its session's (`session_tabs::session_page`).
     opened_from: HashMap<String, String>,
     /// Unbrowse fork: each worker's CDP session and the page session it attached under. A worker's requests are reported on
     /// its own session, so this is how they are told from another tab's.
@@ -4532,77 +4519,6 @@ async fn apply_session_setup(state: &mut DaemonState, session_id: &str) -> Resul
     Ok(())
 }
 
-/// Whether a target starts running on its own, with no command of ours to prepare it first: a page a page opened, and a
-/// document inside one. A worker has no document, and a tab this daemon opened, or a person did, has no opener: the first
-/// waits for [`apply_session_setup`] from the command that made it, and the second has no first load to protect.
-fn target_runs_before_any_command_reaches_it(target: &TargetInfo) -> bool {
-    match target.target_type.as_str() {
-        "iframe" | "other" => true,
-        _ => should_track_target(target) && target.opener_id.as_deref().is_some_and(|opener| !opener.is_empty()),
-    }
-}
-
-/// Whether a CDP failure says the target itself has gone. Pages close at any moment, and one closed between attach and
-/// setup can't have been reached by anything: it is no failure of the controls, and no reason to close a whole browser.
-fn target_went_away(error: &str) -> bool {
-    ["Session with given id not found", "No target with given id", "Target closed", "Not attached to an active page"]
-        .iter()
-        .any(|gone| error.contains(gone))
-}
-
-/// Gives a paused target the session's setup, to be in place for its first document, and answers which init scripts it
-/// took. Setup is per target session and needs the domains on; a target that refuses one still gets the rest.
-async fn ready_target_for_its_first_document(
-    client: &CdpClient,
-    session_id: &str,
-    setup: &SessionSetup,
-) -> Vec<(String, String, String)> {
-    if setup.is_empty() {
-        return Vec::new();
-    }
-    let _ = client.send_command_no_params("Page.enable", Some(session_id)).await;
-    let _ = client.send_command_no_params("Network.enable", Some(session_id)).await;
-    match send_session_setup(client, session_id, setup).await {
-        Ok(scripts) => scripts
-            .into_iter()
-            .map(|(handle, identifier)| (handle, session_id.to_string(), identifier))
-            .collect(),
-        Err(error) => {
-            if !target_went_away(&error) {
-                eprintln!("Warning: failed to give a new target the session's setup: {error}");
-            }
-            Vec::new()
-        }
-    }
-}
-
-/// Keeps what the background task reads in step with the session, after each command. With anything to carry, pages a
-/// page opens have to pause at birth for it, and only browser-level auto-attach does that.
-async fn publish_session_setup(state: &mut DaemonState) {
-    *state.setup_for_new_targets.lock().unwrap_or_else(|e| e.into_inner()) = state.session_setup.clone();
-    merge_init_script_copies(state);
-    if let Some(mgr) = state.browser.as_mut() {
-        mgr.session_user_agent = state.session_setup.user_agent.clone();
-    }
-    if state.session_setup.is_empty() || state.network_auto_attach_installed {
-        return;
-    }
-    let Some(mgr) = state.browser.as_ref().filter(|mgr| !mgr.is_direct_page_connection()) else {
-        return;
-    };
-    state.network_auto_attach_installed = mgr.enable_browser_auto_attach_pub().await.is_ok();
-}
-
-/// Takes in the copies of init scripts the background task made, so each can be removed from where it went.
-fn merge_init_script_copies(state: &mut DaemonState) {
-    let copies = std::mem::take(&mut *state.init_script_copies.lock().unwrap_or_else(|e| e.into_inner()));
-    for (handle, session, identifier) in copies {
-        if let Some(script) = state.session_setup.init_scripts.iter_mut().find(|s| s.identifier == handle) {
-            script.session_identifiers.insert(session, identifier);
-        }
-    }
-}
-
 /// Sends the session's identity and init scripts to one target session, and answers each script's daemon handle with the
 /// identifier that session gave it.
 async fn send_session_setup(
@@ -7565,61 +7481,6 @@ async fn handle_forward(state: &mut DaemonState) -> Result<Value, String> {
         }
     }
     step_through_history(state, 1).await
-}
-
-/// Whether there is a history entry `step` away from `index`, of `entries`: with none, nothing will happen to wait for.
-fn history_has_step(index: i64, entries: usize, step: i64) -> bool {
-    (0..entries as i64).contains(&(index + step))
-}
-
-/// How long a history step or reload is given to finish. Past this the command answers with the page as it stands.
-const PAGE_SETTLE_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(10);
-
-/// Takes the active page `step` through its history, waits for it to get there, and answers where it is. A fixed pause
-/// outlasted a page from cache and not one from the network: the command answered with the old address and the next one
-/// landed mid-navigation.
-async fn step_through_history(state: &mut DaemonState, step: i64) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let history = mgr.client.send_command_no_params("Page.getNavigationHistory", Some(&session_id)).await?;
-    let entries = history["entries"].as_array().map_or(0, Vec::len);
-    let index = history["currentIndex"].as_i64().unwrap_or_default();
-    if !history_has_step(index, entries, step) {
-        let url = mgr.get_url().await.unwrap_or_default();
-        return Ok(json!({ "url": url }));
-    }
-    let mut rx = mgr.client.subscribe();
-    let script = if step < 0 { "history.back()" } else { "history.forward()" };
-    mgr.evaluate(script, None).await?;
-    let replaced = wait_for_page_to_settle(&mut rx, &session_id).await;
-    let url = mgr.get_url().await.unwrap_or_default();
-    if replaced {
-        forget_document(state, Some(&session_id));
-        state.refresh_active_iframe_sessions().await;
-    }
-    Ok(json!({ "url": url }))
-}
-
-/// Waits until a page has gone where it was sent: a load, or a move inside the document. True when the document was
-/// replaced, false when it stayed (its refs still hold) or nothing came in time.
-async fn wait_for_page_to_settle(rx: &mut broadcast::Receiver<CdpEvent>, session_id: &str) -> bool {
-    let mut replaced = false;
-    let _ = tokio::time::timeout(PAGE_SETTLE_TIMEOUT, async {
-        loop {
-            match rx.recv().await {
-                Ok(event) if event.session_id.as_deref() == Some(session_id) => match event.method.as_str() {
-                    "Page.navigatedWithinDocument" if !replaced => return,
-                    "Page.frameNavigated" if event.params["frame"].get("parentId").is_none() => replaced = true,
-                    "Page.loadEventFired" if replaced => return,
-                    _ => {}
-                },
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => return,
-            }
-        }
-    })
-    .await;
-    replaced
 }
 
 async fn handle_reload(state: &mut DaemonState) -> Result<Value, String> {
@@ -11082,43 +10943,6 @@ async fn handle_presentational_getbyrole(
     action_result
 }
 
-/// How long taking a mark off may hold a command. The action it served may have left the page held by a dialog, and an
-/// evaluate there gets no answer until the dialog goes, with the daemon's state lock held all that time. It still runs
-/// then: giving up here only stops waiting for it.
-const LOCATED_MARK_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// A value for the element a locator found, its own to this use. A mark can outlive its command: a click that navigated
-/// takes it off the next page, so the page keeps it, and the back-forward cache brings that page back. A fixed value
-/// would then pick the old element instead of the one just found, and report success.
-fn located_mark() -> (String, String) {
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let mark = format!("'{id}'");
-    (id, mark)
-}
-
-fn located_selector(id: &str) -> String {
-    format!("[data-agent-browser-located='{id}']")
-}
-
-/// Takes the mark off in the document a locator set it in.
-async fn clear_located_mark(state: &DaemonState, id: &str) {
-    let Some(mgr) = state.browser.as_ref() else { return };
-    let Ok(top_session) = mgr.active_session_id() else { return };
-    let selector = located_selector(id);
-    let body = format!(
-        "(root) => {{ root.querySelector({})?.removeAttribute('data-agent-browser-located'); }}",
-        serde_json::to_string(&selector).unwrap_or_default()
-    );
-    let clearing = eval_body_in_active_frame(
-        mgr,
-        state.active_frame_id.as_deref(),
-        top_session,
-        &state.iframe_sessions,
-        &body,
-    );
-    let _ = tokio::time::timeout(LOCATED_MARK_CLEANUP_WAIT, clearing).await;
-}
-
 /// Evaluate a `(root) => {...}` body against the active frame's document, or the
 /// top document when no frame is selected. Runtime.evaluate cannot target a
 /// same-origin child frame, so that case runs the body against the frame owner's
@@ -13905,42 +13729,6 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
 // Confirmation handlers (stub)
 // ---------------------------------------------------------------------------
 
-/// Holds `cmd` until its owner answers, and asks them. A later question takes the place of one not yet answered, whose id
-/// then answers nothing.
-fn ask_confirmation(action: &str, cmd: &Value, request_id: &str, state: &mut DaemonState) -> Value {
-    let approved = state.confirmed_policy_actions.iter().cloned().collect();
-    match PendingConfirmation::new(action, cmd, approved) {
-        Ok(pending) => {
-            let confirmation_id = pending.id.clone();
-            state.pending_confirmation = Some(pending);
-            json!({
-                "id": request_id,
-                "success": true,
-                "data": {
-                    "confirmation_required": true,
-                    "confirmation_id": confirmation_id,
-                    "action": action,
-                },
-            })
-        }
-        Err(e) => error_response(request_id, &e),
-    }
-}
-
-/// The question `cmd` answers, taken from its slot. An answer that names another question leaves the waiting one alone;
-/// one that came too late clears it.
-fn answered_confirmation(cmd: &Value, state: &mut DaemonState) -> Result<PendingConfirmation, String> {
-    let pending = state.pending_confirmation.as_ref().ok_or("No pending confirmation")?;
-    let waited = pending.asked_at.elapsed();
-    if let Some(why) = pending.refuses(cmd.get("confirmationId").and_then(Value::as_str), waited) {
-        if waited >= CONFIRMATION_WAIT {
-            state.pending_confirmation = None;
-        }
-        return Err(why);
-    }
-    state.pending_confirmation.take().ok_or_else(|| "No pending confirmation".to_string())
-}
-
 async fn handle_confirm(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let pending = answered_confirmation(cmd, state)?;
 
@@ -15559,46 +15347,6 @@ mod tests {
         assert_eq!(auth_challenge_answer(Some("Proxy"), None)["response"], "CancelAuth");
     }
 
-    /// With nowhere to go a history step changes nothing, so a command that waited for it would only run out its time.
-    #[test]
-    fn a_history_step_past_either_end_is_nothing_to_wait_for() {
-        assert!(history_has_step(1, 2, -1));
-        assert!(!history_has_step(0, 2, -1));
-        assert!(history_has_step(0, 2, 1));
-        assert!(!history_has_step(1, 2, 1));
-        assert!(!history_has_step(0, 0, 1));
-    }
-
-    /// A page that closes between attach and setup is not a failure of the controls: only a target still there can leak.
-    #[test]
-    fn a_target_that_went_away_is_no_failure_of_the_controls() {
-        assert!(target_went_away("CDP error (Fetch.enable): Session with given id not found."));
-        assert!(target_went_away("CDP error (Target.attachToTarget): No target with given id found"));
-        assert!(!target_went_away("CDP error (Fetch.enable): Invalid parameters"));
-        assert!(!target_went_away("Timeout waiting for Fetch.enable"));
-    }
-
-    /// Who has to prepare a target before it runs: nobody will come for a popup or a frame, and the command that opened
-    /// a tab of ours does that itself, so one prepared twice would run every script twice.
-    #[test]
-    fn only_a_target_nothing_else_prepares_is_readied_when_it_attaches() {
-        let target = |kind: &str, opener: Option<&str>| TargetInfo {
-            target_id: "t".to_string(),
-            target_type: kind.to_string(),
-            title: String::new(),
-            url: "https://example.test/".to_string(),
-            attached: None,
-            browser_context_id: None,
-            opener_id: opener.map(str::to_string),
-        };
-        assert!(target_runs_before_any_command_reaches_it(&target("page", Some("opener"))));
-        assert!(target_runs_before_any_command_reaches_it(&target("iframe", None)));
-        assert!(target_runs_before_any_command_reaches_it(&target("other", None)));
-        assert!(!target_runs_before_any_command_reaches_it(&target("page", None)));
-        assert!(!target_runs_before_any_command_reaches_it(&target("page", Some(""))));
-        assert!(!target_runs_before_any_command_reaches_it(&target("service_worker", None)));
-    }
-
     #[test]
     fn test_autosave_due_requires_interval() {
         let state = DaemonState::new();
@@ -16619,95 +16367,6 @@ mod tests {
         assert!(content.contains("# Account"));
         assert!(content.contains("Signed in."));
         assert_eq!(server.await.unwrap(), 2);
-    }
-
-    fn policy_state(policy: &str) -> (DaemonState, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("policy.json");
-        fs::write(&path, policy).unwrap();
-        let mut state = DaemonState::new();
-        state.policy = Some(ActionPolicy::load(path.to_str().unwrap()).unwrap());
-        (state, dir)
-    }
-
-    /// Two commands wait on the owner; the slot holds the later. A yes to the first must not run the second.
-    #[tokio::test]
-    async fn an_approval_runs_only_the_command_it_was_given_for() {
-        let (mut state, _dir) = policy_state(r#"{"confirm":["session_info"]}"#);
-        let first = execute_command(&json!({ "id": "a", "action": "session_info" }), &mut state).await;
-        let second = execute_command(&json!({ "id": "b", "action": "session_info" }), &mut state).await;
-        let (first, second) = (&first["data"]["confirmation_id"], &second["data"]["confirmation_id"]);
-        assert_ne!(first, second);
-
-        let late = execute_command(&json!({ "id": "y", "action": "confirm", "confirmationId": first }), &mut state).await;
-        assert_eq!(late["success"], false, "{late}");
-        assert_eq!(state.pending_confirmation.as_ref().unwrap().cmd["id"], "b", "the later question still waits");
-
-        let bare = execute_command(&json!({ "id": "y", "action": "confirm" }), &mut state).await;
-        assert_eq!(bare["success"], false, "an answer says what it answers: {bare}");
-        let wrong = execute_command(&json!({ "id": "n", "action": "deny", "confirmationId": first }), &mut state).await;
-        assert_eq!(wrong["success"], false, "a no to one question can't cancel another: {wrong}");
-
-        let yes = execute_command(&json!({ "id": "y", "action": "confirm", "confirmationId": second }), &mut state).await;
-        assert_eq!(yes["data"]["confirmed"], true, "{yes}");
-        assert!(state.pending_confirmation.is_none());
-    }
-
-    /// A client's request id can repeat; a question's id doesn't.
-    #[tokio::test]
-    async fn a_questions_id_is_the_daemons_own() {
-        let (mut state, _dir) = policy_state(r#"{"confirm":["session_info"]}"#);
-        let first = execute_command(&json!({ "id": "same", "action": "session_info" }), &mut state).await;
-        let second = execute_command(&json!({ "id": "same", "action": "session_info" }), &mut state).await;
-        assert_ne!(first["data"]["confirmation_id"], "same");
-        assert_ne!(first["data"]["confirmation_id"], second["data"]["confirmation_id"]);
-    }
-
-    /// The help promises a question goes away after 60 s. An answer after that runs nothing and clears the slot.
-    #[tokio::test]
-    async fn a_yes_after_the_wait_runs_nothing() {
-        let (mut state, _dir) = policy_state(r#"{"confirm":["session_info"]}"#);
-        let asked = execute_command(&json!({ "id": "a", "action": "session_info" }), &mut state).await;
-        let pending = state.pending_confirmation.as_mut().unwrap();
-        pending.asked_at = std::time::Instant::now().checked_sub(CONFIRMATION_WAIT).unwrap();
-
-        let yes = json!({ "id": "y", "action": "confirm", "confirmationId": asked["data"]["confirmation_id"] });
-        let late = execute_command(&yes, &mut state).await;
-        assert_eq!(late["success"], false, "{late}");
-        assert!(late["error"].as_str().unwrap().contains("expired"), "{late}");
-        assert!(state.pending_confirmation.is_none());
-    }
-
-    /// With an allow list the answer isn't on it: the question used to be stuck, with neither yes nor no reaching it.
-    #[tokio::test]
-    async fn a_question_can_be_answered_under_an_allow_list() {
-        let (mut state, _dir) = policy_state(r#"{"allow":["click"],"confirm":["session_info"]}"#);
-        let asked = execute_command(&json!({ "id": "a", "action": "session_info" }), &mut state).await;
-        assert_eq!(asked["data"]["confirmation_required"], true, "{asked}");
-        let no = json!({ "id": "n", "action": "deny", "confirmationId": asked["data"]["confirmation_id"] });
-        let no = execute_command(&no, &mut state).await;
-        assert_eq!(no["data"]["denied"], true, "{no}");
-
-        let asked = execute_command(&json!({ "id": "a", "action": "session_info" }), &mut state).await;
-        let yes = json!({ "id": "y", "action": "confirm", "confirmationId": asked["data"]["confirmation_id"] });
-        let yes = execute_command(&yes, &mut state).await;
-        assert_eq!(yes["data"]["confirmed"], true, "{yes}");
-    }
-
-    /// The file breaks while a question waits: the yes reaches it, and the command it approved is denied as it runs.
-    #[tokio::test]
-    async fn a_policy_broken_at_runtime_stops_commands_and_what_was_approved() {
-        let (mut state, dir) = policy_state(r#"{"confirm":["session_info"]}"#);
-        let asked = execute_command(&json!({ "id": "a", "action": "session_info" }), &mut state).await;
-        fs::write(dir.path().join("policy.json"), "{ not json").unwrap();
-
-        let plain = execute_command(&json!({ "id": "p", "action": "session_info" }), &mut state).await;
-        assert_eq!(plain["success"], false, "{plain}");
-        assert!(plain["error"].as_str().unwrap().contains("can't be used"), "{plain}");
-
-        let yes = json!({ "id": "y", "action": "confirm", "confirmationId": asked["data"]["confirmation_id"] });
-        let yes = execute_command(&yes, &mut state).await;
-        assert_eq!(yes["data"]["result"]["success"], false, "{yes}");
     }
 
     #[tokio::test]
