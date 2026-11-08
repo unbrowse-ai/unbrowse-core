@@ -575,7 +575,6 @@ fn fresh_values(graph: &Graph) -> HashMap<String, String> {
 /// Sends a file to an upload step by its protocol, chunk by chunk, each chunk read from the file as it goes: no
 /// file's bytes are kept or logged. The last chunk's answer is the step's, the one later steps read. A chunk the
 /// server answers 206 is one it is still waiting past; any answer outside 200..400 fails the step.
-#[allow(clippy::too_many_arguments)]
 fn upload(
     n: usize,
     step: &Step,
