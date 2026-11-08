@@ -154,8 +154,9 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
           defaultValue={String(perDay)}
           key={mode}
           onBlur={(e) => {
-            const n = Number(e.target.value.trim());
-            if (Number.isInteger(n) && n >= 0 && n !== perDay) save({ list_per_day: n });
+            // An empty field is no answer, not 0: clearing it must not stop sharing.
+            const n = sumOf(e.target.value);
+            if (n !== null && Number.isInteger(n) && n !== perDay) save({ list_per_day: n });
           }}
         />
       )}
@@ -208,7 +209,7 @@ function EarnSection({ settings: s }: { settings: SettingsData }) {
           if (v) setAsking(true);
           else {
             setAsking(false);
-            void act.run("earn", "earn_from_use", { on: false }).then((r) => r && node.settings.reload());
+            void act.run("earn", "earn_from_use", { on: false }).then((r) => r !== undefined && node.settings.reload());
           }
         }}
       />
@@ -236,8 +237,9 @@ function EarnSection({ settings: s }: { settings: SettingsData }) {
           defaultValue={String(budget)}
           key={budget}
           onBlur={(e) => {
-            const v = Number(e.target.value.trim());
-            if (Number.isFinite(v) && v >= 0 && v !== budget) void act.run("earn", "earn_from_use", { on: v > 0, budget_unb: v > 0 ? v : null }).then((r) => r && node.settings.reload());
+            // An empty field is no answer, not 0: clearing it must not turn earning off. Typing 0 does.
+            const v = sumOf(e.target.value);
+            if (v !== null && v !== budget) void act.run("earn", "earn_from_use", { on: v > 0, budget_unb: v > 0 ? v : null }).then((r) => r !== undefined && node.settings.reload());
           }}
           hint="0 turns it off"
         />
