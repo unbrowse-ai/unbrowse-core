@@ -43,6 +43,8 @@ pub fn view(a: *App, c: *ui.Context) void {
     look.rule(c);
     paying(a, c, s.max_fetch_usdc);
     look.rule(c);
+    cardCodes(a, c, s.keep_card_codes);
+    look.rule(c);
     account(a, c);
     look.rule(c);
     security(a, c);
@@ -165,6 +167,22 @@ fn paying(a: *App, c: *ui.Context, max: f64) void {
     const ok = if (n) |v| v != max else false;
     if ((look.secondary(c, "Save maximum", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("max_fetch_usdc", .{ .float = n.? });
 }
+
+/// Keep card security codes (#185): off by default, as card rules ask. It goes through its own command, never a
+/// settings save: turning it on asks the owner in the node's own dialog, and turning it off forgets every kept code.
+/// What keeping them costs is said beside the button, on or off.
+fn cardCodes(a: *App, c: *ui.Context, on: bool) void {
+    const sec = section(c, "Card security codes", "Agents fill your cards from the vault and never see them. A checkout that asks for the card's security code waits for you to type it on the page, unless the vault keeps it.");
+    defer sec.end();
+    look.label(c, "Keep card security codes");
+    look.status(c, if (on) .warn else .idle, if (on) "On: the vault keeps each card's code, added from now on, and agents pay with it without you, within your card limits." else "Off: the vault keeps no code, and you type it at each checkout.");
+    look.small(c, codesCost);
+    const label = if (on) "Forget every code and stop keeping them" else "Keep the codes";
+    if (look.secondary(c, label, .{ .loading = a.store.isBusy("keep_card_codes") })) a.store.actWith(.generic, "keep_card_codes", "keep_card_codes", .{ .on = !on });
+}
+
+/// What keeping card security codes costs (the node's `vault::KEEPING_CODES_COSTS`).
+pub const codesCost = "Card rules (PCI DSS) forbid keeping a card's security code after a payment is authorised, even encrypted. On, the vault keeps it beside the card so agents can pay where a checkout asks for it without you; off, you type it at each checkout.";
 
 /// Earn from routes I use (spec §74, §76.1 item 3): the most UNB of the bond the node stakes on the routes its agents pay
 /// for, rebalanced by use at each epoch close. The budget starts at 0 (off) and the node never picks one: it goes on
