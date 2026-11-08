@@ -78,6 +78,10 @@ def answer(method, path, query, headers, body):
         return 200, {"routes": [HN]}
     if route == "POST /v1/do":
         goal = body.get("goal")
+        # A node from before pages reads past them: "search HN stories" is answered here as such a node would.
+        if isinstance(body.get("pages"), list) and goal != "search HN stories":
+            pages = [{"url": pg["url"], "how": "called", "ms": 40 + i, "ok": True, "route_id": "coin-price", "data": {"price": i + 1, "goal": pg.get("goal", goal), "inputs": dict(body["inputs"], **pg.get("inputs", {}))}} for i, pg in enumerate(body["pages"])]
+            return 200, {"how": "pages", "ms": 95, "count": {"called": len(pages)}, "pages": pages, "fields": {"coin-price": [{"path": "volume", "kind": "number", "example": "12"}]}, "pending": []}
         if not goal:
             return 400, {"error": "say what you want in goal, e.g. 'search Hacker News stories'"}
         call = {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"].get("q", "rust")}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
@@ -129,6 +133,9 @@ def answer(method, path, query, headers, body):
     if route == "POST /v1/routes/hn-search/judge":
         if body.get("verdict") not in ("right", "wrong"):
             return 400, {"error": "verdict is right or wrong"}
+        if body.get("intent") or body.get("bounty"):
+            answered = {"route_id": "hn-search", "intent_id": body.get("intent"), "bounty": body.get("bounty"), "report": body.get("report"), "does": body["verdict"] == "right"}
+            return 200, {"answered": answered, "next": "Reported for the bounty."}
         hn = {"id": "hn-search", "site": "hn.algolia.com", "what": body.get("what") or "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
         wrong = [{"page": "https://hn.algolia.com/?q=x", "why": body.get("why", "")}] if body["verdict"] == "wrong" and body.get("url") else []
         return 200, {"route": hn, "judged": {"wrong_pages": wrong, "named": bool(body.get("what")), "fields": body.get("fields") or []}, "next": "unbrowse_do with your goal and this url now passes the route over"}
@@ -573,6 +580,80 @@ class ClientTest(unittest.TestCase):
 
     def test_the_mcp_server_config_points_at_mcp_with_the_token(self):
         self.assertEqual(self.node().mcp_server(), {"type": "http", "url": f"{self.base}/mcp", "headers": {"Authorization": f"Bearer {TOKEN}"}})
+
+    def test_do_pages_asks_for_many_pages_in_one_call_and_answers_each_in_the_clients_names(self):
+        r = self.node().do_pages("get a coin's price", ["https://coins.example/btc", {"url": "https://coins.example/eth", "goal": "get ether's price", "inputs": {"days": 7}}], {"currency": "usd"}, fields=["volume"])
+        sent = last()["body"]
+        self.assertEqual(sent["pages"], [{"url": "https://coins.example/btc"}, {"url": "https://coins.example/eth", "goal": "get ether's price", "inputs": {"days": "7"}}])
+        self.assertEqual((sent["inputs"], sent["fields"], "url" in sent), ({"currency": "usd"}, ["volume"], False))
+        self.assertEqual([(pg.url, pg.route_id, pg.data["price"]) for pg in r.pages], [("https://coins.example/btc", "coin-price", 1), ("https://coins.example/eth", "coin-price", 2)])
+        self.assertEqual(r.pages[1].data["inputs"], {"currency": "usd", "days": "7"})
+        self.assertEqual([(f.path, f.kind, f.example) for f in r.fields["coin-price"]], [("volume", "number", "12")])
+        self.assertEqual((r.ms, r.pending, r.pages[0].error, r.pages[0].route_failed), (95, [], None, None))
+
+    def test_do_pages_refuses_a_node_that_answers_one_page_as_do_does(self):
+        with self.assertRaises(UnbrowseError) as e:
+            self.node().do_pages("search HN stories", ["https://hn.algolia.com/?q=x"])
+        self.assertEqual(e.exception.code, "unsupported")
+
+    def test_do_pages_wont_ask_a_node_that_cant_keep_a_call_off_the_browser(self):
+        before = len(SEEN)
+        with self.assertRaises(UnbrowseError) as e:
+            UnbrowseNode(token=OLD_TOKEN, base_url=self.base).do_pages("get a coin's price", ["https://coins.example/btc"], browser="never")
+        self.assertEqual(e.exception.code, "unsupported")
+        self.assertFalse(any(r["url"].startswith("/v1/do") for r in SEEN[before:]))
+
+    def test_a_bounty_is_answered_in_the_nodes_own_record_and_a_judgment_is_never_read_as_one(self):
+        a = self.node().answer_bounty("hn-search", "right", intent="0x0i")
+        self.assertEqual(last()["body"], {"verdict": "right", "intent": "0x0i"})
+        self.assertEqual(a["answered"], {"route_id": "hn-search", "intent_id": "0x0i", "bounty": None, "report": None, "does": True})
+        r = self.node().answer_bounty("hn-search", "wrong", bounty=4, report=9)
+        self.assertEqual((r["answered"]["bounty"], r["answered"]["report"], r["answered"]["does"]), (4, 9, False))
+        with self.assertRaises(UnbrowseError) as e:
+            self.node().answer_bounty("hn-search", "right")
+        self.assertEqual(e.exception.code, "unsupported")
+
+    def test_auto_start_takes_the_clients_own_options_as_start_does(self):
+        n = UnbrowseNode(token=TOKEN, base_url=self.base, auto_start={"timeout": 5, "session": "mine", "program": "/nowhere"})
+        self.assertEqual((n.timeout, n.session), (5, "mine"))
+        self.assertNotIn("timeout", n._find)
+        self.assertNotIn("session", n._find)
+
+    def test_an_answer_that_isnt_json_is_said_where_it_arrives(self):
+        class Page(BaseHTTPRequestHandler):
+            def do_GET(self):
+                data = b"<html>a captive portal</html>"
+                self.send_response(200)
+                self.send_header("content-type", "text/html")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        page = ThreadingHTTPServer(("127.0.0.1", 0), Page)
+        threading.Thread(target=page.serve_forever, daemon=True).start()
+        try:
+            with self.assertRaises(UnbrowseError) as e:
+                UnbrowseNode(token=TOKEN, base_url=f"http://127.0.0.1:{page.server_address[1]}").whoami()
+            self.assertEqual((e.exception.code, e.exception.status), ("unsupported", 200))
+            self.assertIn("captive", e.exception.body)
+        finally:
+            page.shutdown()
+            page.server_close()
+
+    def test_one_message_says_a_token_is_missing_wherever_its_found_missing(self):
+        n = UnbrowseNode(base_url=self.base)
+        said = []
+        for f in (n.whoami, n.mcp_server):
+            try:
+                f()
+            except UnbrowseError as e:
+                said.append(str(e))
+        self.assertEqual(len(said), 2)
+        self.assertEqual(said[0], said[1])
+        self.assertIn("Unbrowse app, Wallet, New agent key", said[0])
 
 
 if __name__ == "__main__":

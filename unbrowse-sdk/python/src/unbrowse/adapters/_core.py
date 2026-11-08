@@ -16,8 +16,8 @@ DEFAULT_TOOLS = ("do", "search", "call", "logins", "whoami")
 
 # A node without a browser can still call the routes it has and other contributors' routes; only walking a page it
 # hasn't learned needs one. A node that has the browser add-on names the case itself (``"code": "browser_missing"`` in
-# its answer, which an SDK that knows the code raises as BrowserMissingError and an older one as a 422) and says how to
-# get the browser (``install``); an older node says it only in its words, which the pattern catches.
+# its answer) and says how to get the browser (``install``); an older node says it only in its words, which the pattern
+# catches.
 _NO_BROWSER = re.compile(r"has no browser|downloading its browser", re.I)
 _STILL = "unbrowse_do still calls the routes the node has, and routes other contributors list for the site"
 
@@ -57,8 +57,8 @@ def chosen(include: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
 def tool_error(e: BaseException) -> Dict[str, Any]:
     """A raised error as the tool's answer, so the model reads what went wrong instead of the run crashing."""
     if isinstance(e, UnbrowseError):
-        named = isinstance(e.body, dict) and e.body.get("code") == "browser_missing"
-        missing = named or type(e).__name__ == "BrowserMissingError" or e.code == "browser_missing" or bool(_NO_BROWSER.search(str(e)))
+        # The node's code, which raises BrowserMissingError; or, from an older node, its words.
+        missing = e.code == "browser_missing" or bool(_NO_BROWSER.search(str(e)))
         out: Dict[str, Any] = {"error": str(e), "code": "browser_missing" if missing else e.code}
         if missing:
             out["hint"] = _browser_hint(e)

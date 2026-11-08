@@ -12,7 +12,7 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(SRC))
 
-from unbrowse.cli import route  # noqa: E402
+from unbrowse.cli import program_for  # noqa: E402
 
 
 def unbrowse(*args, bin_dir=None):
@@ -24,33 +24,33 @@ def unbrowse(*args, bin_dir=None):
 
 class Cli(unittest.TestCase):
     def test_start_and_the_nodes_commands_go_to_the_node_the_rest_to_unb(self):
-        self.assertEqual(route(["start"]), ("unbrowse-node", []))
-        self.assertEqual(route(["vault", "list"]), ("unbrowse-node", ["vault", "list"]))
+        self.assertEqual(program_for(["start"]), ("unbrowse-node", []))
+        self.assertEqual(program_for(["vault", "list"]), ("unbrowse-node", ["vault", "list"]))
         # Bounties are the owner's, signed by the node's key: `unbrowse bounty post "index facebook" 2000`.
-        self.assertEqual(route(["bounty", "show", "7"]), ("unbrowse-node", ["bounty", "show", "7"]))
+        self.assertEqual(program_for(["bounty", "show", "7"]), ("unbrowse-node", ["bounty", "show", "7"]))
         # Imports run on the node from a shell, with no window: passwords under vault, cookies under session, passkeys under passkey.
-        self.assertEqual(route(["vault", "import", "export.csv"]), ("unbrowse-node", ["vault", "import", "export.csv"]))
-        self.assertEqual(route(["session", "import", "github.com", "--from", "cookies.txt"]), ("unbrowse-node", ["session", "import", "github.com", "--from", "cookies.txt"]))
-        self.assertEqual(route(["terms", "accept"]), ("unbrowse-node", ["terms", "accept"]))
+        self.assertEqual(program_for(["vault", "import", "export.csv"]), ("unbrowse-node", ["vault", "import", "export.csv"]))
+        self.assertEqual(program_for(["session", "import", "github.com", "--from", "cookies.txt"]), ("unbrowse-node", ["session", "import", "github.com", "--from", "cookies.txt"]))
+        self.assertEqual(program_for(["terms", "accept"]), ("unbrowse-node", ["terms", "accept"]))
         # The browser add-on is the node's to fetch and keep.
-        self.assertEqual(route(["browser", "install"]), ("unbrowse-node", ["browser", "install"]))
-        self.assertEqual(route(["browser", "status"]), ("unbrowse-node", ["browser", "status"]))
-        self.assertEqual(route(["network", "off"]), ("unbrowse-node", ["network", "off"]))
-        self.assertEqual(route(["share", "all"]), ("unbrowse-node", ["share", "all"]))
-        self.assertEqual(route(["sign-in"]), ("unbrowse-node", ["sign-in"]))
+        self.assertEqual(program_for(["browser", "install"]), ("unbrowse-node", ["browser", "install"]))
+        self.assertEqual(program_for(["browser", "status"]), ("unbrowse-node", ["browser", "status"]))
+        self.assertEqual(program_for(["network", "off"]), ("unbrowse-node", ["network", "off"]))
+        self.assertEqual(program_for(["share", "all"]), ("unbrowse-node", ["share", "all"]))
+        self.assertEqual(program_for(["sign-in"]), ("unbrowse-node", ["sign-in"]))
         # The most the node pays to fetch one route is the owner's setting, shown or set on the node.
-        self.assertEqual(route(["max-fetch"]), ("unbrowse-node", ["max-fetch"]))
-        self.assertEqual(route(["max-fetch", "0.1"]), ("unbrowse-node", ["max-fetch", "0.1"]))
-        self.assertEqual(route(["domain", "prove-http", "shop.example"]), ("unbrowse-node", ["domain", "prove-http", "shop.example"]))
+        self.assertEqual(program_for(["max-fetch"]), ("unbrowse-node", ["max-fetch"]))
+        self.assertEqual(program_for(["max-fetch", "0.1"]), ("unbrowse-node", ["max-fetch", "0.1"]))
+        self.assertEqual(program_for(["domain", "prove-http", "shop.example"]), ("unbrowse-node", ["domain", "prove-http", "shop.example"]))
         # The commands the node tells its owner to run.
-        self.assertEqual(route(["update"]), ("unbrowse-node", ["update"]))
-        self.assertEqual(route(["update", "channel", "canary"]), ("unbrowse-node", ["update", "channel", "canary"]))
-        self.assertEqual(route(["restart"]), ("unbrowse-node", ["restart"]))
+        self.assertEqual(program_for(["update"]), ("unbrowse-node", ["update"]))
+        self.assertEqual(program_for(["update", "channel", "canary"]), ("unbrowse-node", ["update", "channel", "canary"]))
+        self.assertEqual(program_for(["restart"]), ("unbrowse-node", ["restart"]))
         # Which chain the node runs on, and deploying the shared contracts to it, are the node's.
-        self.assertEqual(route(["chain", "arc-testnet"]), ("unbrowse-node", ["chain", "arc-testnet"]))
-        self.assertEqual(route(["chain", "deploy"]), ("unbrowse-node", ["chain", "deploy"]))
-        self.assertEqual(route(["passkey", "import", "bitwarden.json"]), ("unbrowse-node", ["passkey", "import", "bitwarden.json"]))
-        self.assertEqual(route(["do", "search", "--url", "https://x.test"]), ("unb", ["do", "search", "--url", "https://x.test"]))
+        self.assertEqual(program_for(["chain", "arc-testnet"]), ("unbrowse-node", ["chain", "arc-testnet"]))
+        self.assertEqual(program_for(["chain", "deploy"]), ("unbrowse-node", ["chain", "deploy"]))
+        self.assertEqual(program_for(["passkey", "import", "bitwarden.json"]), ("unbrowse-node", ["passkey", "import", "bitwarden.json"]))
+        self.assertEqual(program_for(["do", "search", "--url", "https://x.test"]), ("unb", ["do", "search", "--url", "https://x.test"]))
 
     def test_runs_the_program_it_finds_with_the_callers_arguments_and_exit_code(self):
         with tempfile.TemporaryDirectory() as d:
@@ -132,7 +132,7 @@ if __name__ == "__main__":
 
 class NewestApp(unittest.TestCase):
     def test_the_newest_app_wins(self):
-        from unbrowse.cli import newest_app, app_version
+        from unbrowse._programs import newest_app, app_version
         with tempfile.TemporaryDirectory() as d:
             def app(name, version=None):
                 a = Path(d) / name / "Unbrowse.app"
