@@ -78,6 +78,12 @@ test("with no node running and no node program, start says how to get one", asyn
   }
 });
 
+test("a node program named here that isn't there is said, never swapped for another", async () => {
+  const port = await freePort();
+  const gone = join(dir, "no-such-node");
+  await assert.rejects(Unbrowse.start({ program: gone, home: home("gone"), port }), (e) => e instanceof NodeConnectionError && e.message.includes(gone));
+});
+
 test("a node that exits before it answers is said, with what it wrote", async () => {
   const port = await freePort();
   const broken = join(dir, "broken-node");

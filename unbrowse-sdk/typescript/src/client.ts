@@ -1,11 +1,9 @@
 import { Browser, type BrowserOptions } from "./browser.js";
 import { CALL_WAIT_MS, primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
 import type * as W from "./generated.js";
-import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
-import type { StartOptions } from "./start.js";
-import type { LinkPreview, BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
-
-/** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
+import { DEFAULT_NODE, errorFor, env, noAgentToken, send, trimBase, type Line } from "./http.js";
+import type { Found, StartOptions, Started } from "./start.js";
+import type { AnswerField, LinkPreview, BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
 export type UnbrowseNodeOptions = {
   /** The agent token from the setup the Unbrowse app shows when it makes the key. Defaults to `UNBROWSE_AGENT_TOKEN`. */
@@ -29,9 +27,6 @@ export type UnbrowseNodeOptions = {
   autoStart?: boolean | StartOptions;
 };
 
-/** The node process a client started (`Unbrowse.start`), which `close()` stops. @internal */
-export type Started = { stop(): Promise<void>; exited(): boolean };
-
 // Loaded only when a node is started: it is Node.js's alone, and a page built on this client never loads it.
 const START = "./start.js";
 async function starter(): Promise<typeof import("./start.js")> {
@@ -43,6 +38,12 @@ async function starter(): Promise<typeof import("./start.js")> {
 // undefined; the fallbacks are for a node older than the manifest.
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+
+/** An optional field left empty isn't sent: the node would read it as given. */
+const given = (v: string | undefined) => (v ? v : undefined);
+
+/** A field of the answer `data` leaves out, by its path, as `fields.more` lists it. */
+const toField = (f: W.AnswerField): AnswerField => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) });
 
 function toReputation(r: W.Reputation | undefined): Reputation | undefined {
   if (!r) return undefined;
@@ -109,6 +110,11 @@ function toFailure(f: W.RouteFailure | undefined): RouteFailure | null {
   return { routeId: String("route_id" in f ? f.route_id : f.entry_id), error: str(f.error) };
 }
 
+/** What a `do` that didn't go through the network says about it: routes it passed over, offered, or couldn't pay for. */
+function toNetworkNotes(r: { network_skipped?: W.NetworkSkipped; network_offers?: W.NetworkOffers; payment_refused?: W.PaymentRefused }) {
+  return { networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
+}
+
 function toCall<T>(r: W.CallResult): CallResult<T> {
   // A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
   const paid = typeof r.paid_usdc === "number" ? r.paid_usdc : typeof r.paid_unb === "number" ? r.paid_unb : null;
@@ -125,14 +131,22 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     // Every call runs on this node: a network route's body is fetched and run here (`network.ran_on` says so), so
     // the node sends no `remote` on a call.
     remote: false,
-    fields: r.fields
-      ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
-      : null,
+    fields: r.fields ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map(toField), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true } : null,
     ...(r.bounties && { bounties: r.bounties }),
   };
 }
 
 const inputStrings = (inputs: Record<string, string | number | boolean>) => Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)]));
+
+/** What `do` sends beside its goal and pages, from its options: the inputs, the session, and what's asked of the browser and the answer. */
+function doArgs(opts: DoPagesOptions, session: string) {
+  return {
+    inputs: inputStrings(opts.inputs ?? {}),
+    session,
+    ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }),
+    ...(opts.fields?.length && { fields: opts.fields }),
+  };
+}
 
 function toLearned(r: W.LearnedRoute): LearnedRoute {
   return { routeId: r.route_id, what: r.what ?? "", inputs: r.inputs ?? [], write: r.write === true };
@@ -144,22 +158,22 @@ function toLearned(r: W.LearnedRoute): LearnedRoute {
  * node learns from every step.
  */
 export class UnbrowseNode {
-  baseUrl: string;
   /** The browsing session this client's pages belong to (`session` in the options). */
   readonly session: string;
   private line: Line;
+  /** The node process this client started, which `close()` stops. */
   private started: Started | null = null;
+  /** How to find or start the node when it's gone (`autoStart`, or `start`'s options); null when this never starts one. */
   private autoStart: StartOptions | null;
   private starting: Promise<void> | null = null;
   /** The node `autoStart` found or started, as far as this client has seen, is still there. */
-  private brought = false;
+  private found = false;
   private caps: Promise<Capabilities> | null = null;
 
   constructor(opts: UnbrowseNodeOptions = {}) {
-    this.baseUrl = trimBase(opts.baseUrl ?? env("UNBROWSE_NODE") ?? DEFAULT_NODE);
     this.session = opts.session ?? globalThis.crypto.randomUUID();
     this.line = {
-      baseUrl: this.baseUrl,
+      baseUrl: trimBase(opts.baseUrl ?? env("UNBROWSE_NODE") ?? DEFAULT_NODE),
       token: opts.token ?? env("UNBROWSE_AGENT_TOKEN"),
       timeoutMs: opts.timeoutMs ?? CALL_WAIT_MS,
       fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
@@ -178,16 +192,28 @@ export class UnbrowseNode {
    * A node that goes away later is brought back as `autoStart` does.
    */
   static async start(opts: StartOptions = {}): Promise<UnbrowseNode> {
-    return (await starter()).start(opts);
+    const found = await (await starter()).findOrStart(opts);
+    const node = new UnbrowseNode({ ...opts, baseUrl: found.baseUrl, token: found.token });
+    node.useFound(found);
+    node.autoStart = opts;
+    return node;
   }
 
-  /** @internal Takes over the node `start` found or started, and how to bring one back when it goes. */
-  adopt(baseUrl: string, token: string | undefined, started: Started | null, bring: StartOptions | null = this.autoStart) {
-    this.baseUrl = trimBase(baseUrl);
-    this.line = { ...this.line, baseUrl: this.baseUrl, token: token ?? this.line.token };
-    this.started = started;
-    this.autoStart = bring;
-    this.brought = true;
+  /** The node's address. Setting it sends the next request there. */
+  get baseUrl(): string {
+    return this.line.baseUrl;
+  }
+
+  set baseUrl(url: string) {
+    this.line = { ...this.line, baseUrl: trimBase(url) };
+    this.caps = null;
+  }
+
+  /** Sends to the node `findOrStart` found or started, with its token, and stops its process on `close()`. */
+  private useFound(found: Found) {
+    this.line = { ...this.line, baseUrl: trimBase(found.baseUrl), token: found.token };
+    this.started = found.started;
+    this.found = true;
     this.caps = null;
   }
 
@@ -200,7 +226,7 @@ export class UnbrowseNode {
     await this.starting?.catch(() => {});
     const s = this.started;
     this.started = null;
-    this.brought = false;
+    this.found = false;
     if (s) await s.stop();
   }
 
@@ -215,43 +241,52 @@ export class UnbrowseNode {
    * write, and the node that takes the next request is a new one.
    */
   private async ensureStarted(): Promise<void> {
-    if (!this.autoStart || (this.brought && !this.started?.exited())) return;
+    if (!this.autoStart || (this.found && !this.started?.exited())) return;
     this.starting ??= (async () => {
       // Its process has gone; this takes it off the list of what ends with the script.
       await this.started?.stop();
       this.started = null;
-      // A token given in the options goes with it; one in the environment is for bring to weigh (it may be another node's).
+      // A token given in the options goes with it; one in the environment is for findOrStart to weigh (it may be another node's).
       const opts: StartOptions = { ...this.autoStart, fetch: this.line.fetch };
-      const found = await (await starter()).bring(opts);
-      this.adopt(found.baseUrl, found.token, found.started);
+      this.useFound(await (await starter()).findOrStart(opts));
     })().finally(() => {
       this.starting = null;
     });
     await this.starting;
   }
 
-  /** @internal */
-  async request(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<any> {
+  /** @internal One request to the node, with this client's token, answering what the node sends as `T`. */
+  async request<T = unknown>(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
     await this.ensureStarted();
-    if (!this.line.token) {
-      throw errorFor(
-        "no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
-        401,
-        "unauthorized",
-      );
-    }
+    if (!this.line.token) throw noAgentToken();
     try {
-      return await send(this.line, method, path, { body, signal, timeoutMs });
+      return await send<T>(this.line, method, path, { body, signal, timeoutMs });
     } catch (e) {
-      if ((e as { code?: unknown }).code === "unreachable" && !this.started) this.brought = false;
+      if ((e as { code?: unknown }).code === "unreachable" && !this.started) this.found = false;
       throw e;
     }
   }
 
-  /** One agent primitive, as its `/v1` route takes it, answering the node's wire record. */
-  private async primitive<P extends keyof AgentPrimitives>(tool: P, args: PrimitiveArgs<P>, signal?: AbortSignal, timeoutMs?: number): Promise<PrimitiveResult<P>> {
+  /**
+   * @internal One agent primitive, as its `/v1` route takes it, answering the node's wire record. The framework tools
+   * call through here too, so what holds for `do` holds for theirs: `browser: "never"` is never sent to a node that
+   * can't keep it.
+   */
+  async primitive<P extends keyof AgentPrimitives>(tool: P, args: PrimitiveArgs<P>, signal?: AbortSignal, timeoutMs?: number): Promise<PrimitiveResult<P>> {
+    if (tool === "unbrowse_do" && (args as { browser?: unknown }).browser === "never") await this.mayKeepOffBrowser();
     const req = primitiveRequest(tool, args);
-    return this.request(req.method, req.path, req.body, signal, timeoutMs);
+    return this.request<PrimitiveResult<P>>(req.method, req.path, req.body, signal, timeoutMs);
+  }
+
+  /** Throws unless the node takes `do`'s `browser` option: one from before it reads past it and may open its browser. */
+  private async mayKeepOffBrowser(): Promise<void> {
+    this.caps ??= this.capabilities().catch((e) => {
+      this.caps = null;
+      throw e;
+    });
+    if (!(await this.caps).browserOption) {
+      throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
+    }
   }
 
   /** Which agent key this client holds, and the node it's live on. A cheap way to check the setup. */
@@ -311,31 +346,30 @@ export class UnbrowseNode {
    * answered as it failed, never retried another way: read `result.retry`.
    */
   async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
-    if (opts.browser === "never") {
-      // A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
-      this.caps ??= this.capabilities().catch((e) => {
-        this.caps = null;
-        throw e;
-      });
-      if (!(await this.caps).browserOption) {
-        throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
-      }
-    }
-    const r = await this.primitive(
-      "unbrowse_do",
-      { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
-      opts.signal,
-    );
+    const r = await this.primitive("unbrowse_do", { goal, url: opts.url ?? "", ...doArgs(opts, this.session) }, opts.signal);
     // One url asked is never answered as several pages.
     if (r.how === "pages") throw errorFor("the node answered several pages to one", 0, "unsupported");
     const routeFailed = toFailure(r.route_failed);
-    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
+    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, ...toNetworkNotes(r) };
     if (r.how === "network") {
       const e = r.entry;
-      const entry = { id: String(e?.id ?? ""), contributor: e?.contributor ?? "", fee: Number(e?.fee ?? 0), listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" }, ...(e?.reputation && { reputation: toReputation(e.reputation) }) };
+      const entry = {
+        id: String(e?.id ?? ""),
+        contributor: e?.contributor ?? "",
+        fee: Number(e?.fee ?? 0),
+        listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" },
+        ...(e?.reputation && { reputation: toReputation(e.reputation) }),
+      };
       return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }) };
     }
-    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
+    return {
+      how: r.how === "learned" ? "learned" : "called",
+      route: toRoute(r.route),
+      result: toCall<T>(r.result),
+      pickedBy: str(r.picked_by),
+      routeFailed,
+      ...toNetworkNotes(r),
+    };
   }
 
   /**
@@ -346,11 +380,7 @@ export class UnbrowseNode {
    */
   async doPages<T = Json>(goal: string, pages: PageAsk[], opts: DoPagesOptions = {}): Promise<PagesResult<T>> {
     const asked = pages.map((p) => (typeof p === "string" ? { url: p } : { url: p.url, ...(p.goal && { goal: p.goal }), ...(p.inputs && { inputs: inputStrings(p.inputs) }) }));
-    const r = await this.primitive(
-      "unbrowse_do",
-      { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
-      opts.signal,
-    );
+    const r = await this.primitive("unbrowse_do", { goal, pages: asked, ...doArgs(opts, this.session) }, opts.signal);
     if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported");
     return {
       ms: r.ms,
@@ -366,7 +396,7 @@ export class UnbrowseNode {
         why: p.why ?? null,
         routeFailed: toFailure(p.route_failed),
       })),
-      fields: Object.fromEntries(Object.entries(r.fields).map(([id, f]) => [id, f.map((x) => ({ path: x.path, kind: x.kind, ...(x.example !== undefined && { example: x.example }) }))])),
+      fields: Object.fromEntries(Object.entries(r.fields).map(([id, f]) => [id, f.map(toField)])),
       pending: r.pending ?? [],
     };
   }
@@ -420,8 +450,6 @@ export class UnbrowseNode {
    * down, and never with personal data. `report` in the result says whether it was sent, queued or off.
    */
   async report(r: Report, opts: { signal?: AbortSignal } = {}): Promise<ReportResult> {
-    // An optional field left empty isn't sent, as the node would read it as not given.
-    const given = (v: string | undefined) => (v ? v : undefined);
     const x = await this.primitive(
       "unbrowse_report",
       {
@@ -457,12 +485,13 @@ export class UnbrowseNode {
    * `right` with `fields`: those paths are the answer, kept as the route's defaults.
    */
   async judge(j: Judgment, opts: { signal?: AbortSignal } = {}): Promise<JudgeResult> {
-    const given = (v: string | undefined) => (v ? v : undefined);
-    const x = (await this.primitive(
+    const x = await this.primitive(
       "unbrowse_judge",
       { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: j.fields?.length ? j.fields : undefined, writes: j.writes },
       opts.signal,
-    )) as W.JudgeResult;
+    );
+    // A judgment names no bounty, so the node answers with the route as it now stands, never a bounty's answer.
+    if (!("route" in x)) throw errorFor("the node answered a judgment as a bounty's", 0, "unsupported");
     return {
       route: toRoute(x.route),
       wrongPages: (x.judged?.wrong_pages ?? []).map((w) => ({ page: w.page, why: w.why })),
@@ -482,7 +511,8 @@ export class UnbrowseNode {
    */
   async answerBounty(a: { routeId: string; verdict: "right" | "wrong"; intent?: string; bounty?: number; report?: number }, opts: { signal?: AbortSignal } = {}): Promise<W.BountyAnswer> {
     const x = await this.primitive("unbrowse_judge", { route_id: a.routeId, verdict: a.verdict, intent: a.intent, bounty: a.bounty, report: a.report }, opts.signal);
-    return x as W.BountyAnswer;
+    if (!("answered" in x)) throw errorFor("the node answered a bounty's answer as a judgment: is it from before bounties?", 0, "unsupported");
+    return x;
   }
 
   /**
@@ -510,11 +540,12 @@ export class UnbrowseNode {
   }
 
   /**
-   * The node as an MCP server (Streamable HTTP), for agent frameworks that take one: tools `unbrowse_do`,
-   * `unbrowse_browse`, `unbrowse_search`, `unbrowse_call` and `unbrowse_report`. Carries the token: keep it out of logs.
+   * The node as an MCP server (Streamable HTTP), for agent frameworks that take one: every agent tool the node serves
+   * (`unbrowse_do`, `unbrowse_browse`, `unbrowse_search`, `unbrowse_call` and the rest). Carries the token: keep it out
+   * of logs.
    */
   mcpServer(): { type: "http"; url: string; headers: Record<string, string> } {
-    if (!this.line.token) throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
+    if (!this.line.token) throw noAgentToken();
     return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: `Bearer ${this.line.token}` } };
   }
 }

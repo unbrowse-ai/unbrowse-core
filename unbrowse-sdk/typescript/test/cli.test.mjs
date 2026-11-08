@@ -7,45 +7,46 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { route, platformPackage, appBundle, binDir, newestApp, appVersion } from "../dist/cli.js";
+import { programFor } from "../dist/cli.js";
+import { platformPackage, appBundle, binDir, newestApp, appVersion } from "../dist/programs.js";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
 test("start and the node's own commands go to the node; the rest to unb", () => {
-  assert.deepEqual(route(["start"]), { program: "unbrowse-node", args: [] });
-  assert.deepEqual(route(["wallet", "show"]), { program: "unbrowse-node", args: ["wallet", "show"] });
+  assert.deepEqual(programFor(["start"]), { program: "unbrowse-node", args: [] });
+  assert.deepEqual(programFor(["wallet", "show"]), { program: "unbrowse-node", args: ["wallet", "show"] });
   // Bounties are the owner's, signed by the node's key: `unbrowse bounty post "index facebook" 2000`.
-  assert.deepEqual(route(["bounty", "post", "index facebook", "2000"]), { program: "unbrowse-node", args: ["bounty", "post", "index facebook", "2000"] });
+  assert.deepEqual(programFor(["bounty", "post", "index facebook", "2000"]), { program: "unbrowse-node", args: ["bounty", "post", "index facebook", "2000"] });
   // Imports run on the node from a shell, with no window: passwords under vault, cookies under session, passkeys under passkey.
-  assert.deepEqual(route(["vault", "import", "export.csv"]), { program: "unbrowse-node", args: ["vault", "import", "export.csv"] });
-  assert.deepEqual(route(["session", "import", "github.com", "--from", "cookies.txt"]), {
+  assert.deepEqual(programFor(["vault", "import", "export.csv"]), { program: "unbrowse-node", args: ["vault", "import", "export.csv"] });
+  assert.deepEqual(programFor(["session", "import", "github.com", "--from", "cookies.txt"]), {
     program: "unbrowse-node",
     args: ["session", "import", "github.com", "--from", "cookies.txt"],
   });
-  assert.deepEqual(route(["terms", "accept"]), { program: "unbrowse-node", args: ["terms", "accept"] });
+  assert.deepEqual(programFor(["terms", "accept"]), { program: "unbrowse-node", args: ["terms", "accept"] });
   // The browser add-on is the node's to fetch and keep.
-  assert.deepEqual(route(["browser", "install"]), { program: "unbrowse-node", args: ["browser", "install"] });
-  assert.deepEqual(route(["browser", "remove", "--chromium"]), { program: "unbrowse-node", args: ["browser", "remove", "--chromium"] });
-  assert.deepEqual(route(["network", "off"]), { program: "unbrowse-node", args: ["network", "off"] });
-  assert.deepEqual(route(["share", "used"]), { program: "unbrowse-node", args: ["share", "used"] });
-  assert.deepEqual(route(["sign-in"]), { program: "unbrowse-node", args: ["sign-in"] });
+  assert.deepEqual(programFor(["browser", "install"]), { program: "unbrowse-node", args: ["browser", "install"] });
+  assert.deepEqual(programFor(["browser", "remove", "--chromium"]), { program: "unbrowse-node", args: ["browser", "remove", "--chromium"] });
+  assert.deepEqual(programFor(["network", "off"]), { program: "unbrowse-node", args: ["network", "off"] });
+  assert.deepEqual(programFor(["share", "used"]), { program: "unbrowse-node", args: ["share", "used"] });
+  assert.deepEqual(programFor(["sign-in"]), { program: "unbrowse-node", args: ["sign-in"] });
   // Which chain the node runs on, and deploying the shared contracts to it, are the node's.
-  assert.deepEqual(route(["chain", "arc-testnet"]), { program: "unbrowse-node", args: ["chain", "arc-testnet"] });
-  assert.deepEqual(route(["chain", "deploy"]), { program: "unbrowse-node", args: ["chain", "deploy"] });
-  assert.deepEqual(route(["passkey", "import", "bitwarden.json"]), { program: "unbrowse-node", args: ["passkey", "import", "bitwarden.json"] });
-  assert.deepEqual(route(["passkey", "list"]), { program: "unbrowse-node", args: ["passkey", "list"] });
-  assert.deepEqual(route(["session", "import", "github.com"]), { program: "unbrowse-node", args: ["session", "import", "github.com"] });
-  assert.deepEqual(route(["telemetry", "off"]), { program: "unbrowse-node", args: ["telemetry", "off"] });
-  assert.deepEqual(route(["reports", "off"]), { program: "unbrowse-node", args: ["reports", "off"] });
+  assert.deepEqual(programFor(["chain", "arc-testnet"]), { program: "unbrowse-node", args: ["chain", "arc-testnet"] });
+  assert.deepEqual(programFor(["chain", "deploy"]), { program: "unbrowse-node", args: ["chain", "deploy"] });
+  assert.deepEqual(programFor(["passkey", "import", "bitwarden.json"]), { program: "unbrowse-node", args: ["passkey", "import", "bitwarden.json"] });
+  assert.deepEqual(programFor(["passkey", "list"]), { program: "unbrowse-node", args: ["passkey", "list"] });
+  assert.deepEqual(programFor(["session", "import", "github.com"]), { program: "unbrowse-node", args: ["session", "import", "github.com"] });
+  assert.deepEqual(programFor(["telemetry", "off"]), { program: "unbrowse-node", args: ["telemetry", "off"] });
+  assert.deepEqual(programFor(["reports", "off"]), { program: "unbrowse-node", args: ["reports", "off"] });
   // The commands the node tells its owner to run.
-  assert.deepEqual(route(["update"]), { program: "unbrowse-node", args: ["update"] });
-  assert.deepEqual(route(["update", "channel", "canary"]), { program: "unbrowse-node", args: ["update", "channel", "canary"] });
-  assert.deepEqual(route(["restart"]), { program: "unbrowse-node", args: ["restart"] });
+  assert.deepEqual(programFor(["update"]), { program: "unbrowse-node", args: ["update"] });
+  assert.deepEqual(programFor(["update", "channel", "canary"]), { program: "unbrowse-node", args: ["update", "channel", "canary"] });
+  assert.deepEqual(programFor(["restart"]), { program: "unbrowse-node", args: ["restart"] });
   // The most the node pays to fetch one route is the owner's setting, shown or set on the node.
-  assert.deepEqual(route(["max-fetch"]), { program: "unbrowse-node", args: ["max-fetch"] });
-  assert.deepEqual(route(["max-fetch", "0.1"]), { program: "unbrowse-node", args: ["max-fetch", "0.1"] });
-  assert.deepEqual(route(["domain", "prove-http", "shop.example"]), { program: "unbrowse-node", args: ["domain", "prove-http", "shop.example"] });
-  assert.deepEqual(route(["do", "search", "--url", "https://x.test"]), {
+  assert.deepEqual(programFor(["max-fetch"]), { program: "unbrowse-node", args: ["max-fetch"] });
+  assert.deepEqual(programFor(["max-fetch", "0.1"]), { program: "unbrowse-node", args: ["max-fetch", "0.1"] });
+  assert.deepEqual(programFor(["domain", "prove-http", "shop.example"]), { program: "unbrowse-node", args: ["domain", "prove-http", "shop.example"] });
+  assert.deepEqual(programFor(["do", "search", "--url", "https://x.test"]), {
     program: "unb",
     args: ["do", "search", "--url", "https://x.test"],
   });

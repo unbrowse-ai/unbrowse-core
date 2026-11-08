@@ -16,11 +16,11 @@
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
 
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
+import { chmodSync, cpSync, existsSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { appBundle, binDir, exe, platformPackage } from "./programs.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
@@ -29,81 +29,8 @@ const NODE_COMMANDS = new Set([
   "vault", "wallet",
 ]);
 
-/** A program's file name here: Windows' end in .exe. */
-function exe(program: string, platform = process.platform): string {
-  return platform === "win32" ? `${program}.exe` : program;
-}
-
-/** The platform package's name for this machine. */
-export function platformPackage(platform = process.platform, arch = process.arch): string {
-  return `@unbrowse/${platform}-${arch}`;
-}
-
-/** The platform package's folder, when it is installed for this machine. */
-function platformDir(): string | undefined {
-  try {
-    return dirname(createRequire(import.meta.url).resolve(`${platformPackage()}/package.json`));
-  } catch {
-    return undefined;
-  }
-}
-
-/** An app's version from its Info.plist (`CFBundleShortVersionString`), as numbers; empty when it has none. */
-export function appVersion(app: string): number[] {
-  try {
-    const plist = readFileSync(join(app, "Contents", "Info.plist"), "utf8");
-    const m = plist.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]*)<\/string>/);
-    return m ? (m[1].match(/\d+/g) ?? []).slice(0, 3).map(Number) : [];
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Of the apps that exist, the newest by version; the earlier one on a tie. An app the platform package brought can
- * be older than one the owner installed or updated in Applications, and running the older one's programs against the
- * newer running node fails (its node tries to start a second node on the same port).
- */
-export function newestApp(places: string[]): string | undefined {
-  const apps = places.filter((a) => existsSync(join(a, "Contents", "MacOS", "unbrowse-window")));
-  const cmp = (a: number[], b: number[]) => {
-    for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) - (b[i] ?? 0);
-    return 0;
-  };
-  let best: string | undefined;
-  for (const a of apps) if (best === undefined || cmp(appVersion(a), appVersion(best)) > 0) best = a;
-  return best;
-}
-
-/**
- * The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the newest of the one the platform package brings and those
- * installed in Applications. `undefined` when there is none.
- */
-export function appBundle(): string | undefined {
-  const env = process.env.UNBROWSE_APP;
-  if (!env && process.platform !== "darwin") return undefined;
-  if (env) return newestApp([env]);
-  const pkg = platformDir();
-  const places = [pkg && join(pkg, "Unbrowse.app"), "/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")];
-  return newestApp(places.filter((a): a is string => !!a));
-}
-
-/**
- * Where the programs are: `UNBROWSE_BIN`, else inside the Unbrowse app (the platform package's, else an installed one),
- * else the platform package's `bin`. `undefined` when none has them, and the programs are then looked up on PATH.
- */
-export function binDir(): string | undefined {
-  const env = process.env.UNBROWSE_BIN;
-  if (env) return env;
-  const app = appBundle();
-  const pkg = platformDir();
-  return [app && join(app, "Contents", "MacOS"), pkg && join(pkg, "bin")]
-    .filter((d): d is string => !!d)
-    .find((d) => existsSync(join(d, exe("unbrowse-node"))));
-}
-
 /** What to say when the programs aren't here. */
-function missing(what: string): string {
+function notInstalled(what: string): string {
   return (
     `${what} comes in ${platformPackage()}, which isn't installed for this machine. ` +
     "Reinstall unbrowse on a supported machine (macOS, Linux or Windows on x64 or arm64 as released), or set UNBROWSE_BIN."
@@ -118,7 +45,7 @@ export function skillDir(): string | undefined {
 }
 
 /** Which program a command goes to, and with what. */
-export function route(args: string[]): { program: string; args: string[] } {
+export function programFor(args: string[]): { program: string; args: string[] } {
   if (args[0] === "start") return { program: "unbrowse-node", args: args.slice(1) };
   if (NODE_COMMANDS.has(args[0])) return { program: "unbrowse-node", args };
   return { program: "unb", args };
@@ -148,7 +75,7 @@ function openApp(): number {
   const dir = binDir();
   const window = dir && join(dir, exe("unbrowse-window"));
   if (!dir || !window || !existsSync(window)) {
-    console.error(`unbrowse: there's no Unbrowse app here. ${missing("The window")}`);
+    console.error(`unbrowse: there's no Unbrowse app here. ${notInstalled("The window")}`);
     return 1;
   }
   makeRunnable(dir, [...PROGRAMS, "unbrowse-window"]);
@@ -172,7 +99,7 @@ function run(program: string, args: string[]): number {
   if (dir) makeRunnable(dir, PROGRAMS);
   const r = spawnSync(path, args, { stdio: "inherit" });
   if (r.error) {
-    console.error(`unbrowse: can't run ${program} (${r.error.message}). ${missing(program)}`);
+    console.error(`unbrowse: can't run ${program} (${r.error.message}). ${notInstalled(program)}`);
     return 127;
   }
   return r.status ?? 1;
@@ -201,7 +128,12 @@ function main(args: string[]): number {
     case "app":
       return openApp();
     case "skill":
-      console.log(`the unbrowse skill is in ${installSkill(args[1])}`);
+      try {
+        console.log(`the unbrowse skill is in ${installSkill(args[1])}`);
+      } catch (e) {
+        console.error(`unbrowse: ${(e as Error).message}`);
+        return 1;
+      }
       return 0;
     case "postinstall":
       // A global install puts the skill where Claude Code reads skills, when Claude Code is here. It never fails the
@@ -213,7 +145,7 @@ function main(args: string[]): number {
       }
       return 0;
     default: {
-      const { program, args: rest } = route(args);
+      const { program, args: rest } = programFor(args);
       return run(program, rest);
     }
   }
