@@ -312,7 +312,7 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
     defer p.end();
     look.panelBody(c);
     {
-        const it = look.item(c, "node-address", "This node's wallet", "An Arc wallet made from this node's own key. The node joins the network with it, pays its network fees and earns into it, with no sign-in. USDC sent here counts in your balance.");
+        const it = look.item(c, "node-address", "This node's wallet", "An Arc wallet made from this node's own key. The node joins the network with it, signs its listings with it, pays its network fees and earns into it, with no sign-in. USDC sent here counts in your balance.");
         defer it.end();
         const me = if (a.store.get(.identity)) |i| i.address else "";
         look.mono(c, if (me.len > 0) me else "Reading the key", null);

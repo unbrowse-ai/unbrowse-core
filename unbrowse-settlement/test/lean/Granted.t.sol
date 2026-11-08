@@ -7,8 +7,9 @@ import {FraudCourt} from "../../src/lean/FraudCourt.sol";
 import {Listings} from "../../src/lean/Listings.sol";
 import {ListingsBase} from "./Listings.t.sol";
 
-/// Spec §76.2 items 1, 2 and 7: keys a wallet granted sign listings for its one identity, a line paid from a wallet's
-/// deposit is the wallet's check whichever key signed it, and a skill whose body calls a website is fraud.
+/// Issue #184, as the owner decided it (R1.20): a key a wallet granted spends within its cap and signs nothing else, no
+/// listing and no evidence. Spec §76.2 items 2 and 7: a line paid from a wallet's deposit is the wallet's check whichever
+/// key signed it, and a skill whose body calls a website is fraud.
 contract GrantedKeysTest is ListingsBase {
     /// A key Alice's wallet granted, as a node of hers holds one.
     uint256 constant NODE_PK = 0x90DE;
@@ -42,47 +43,42 @@ contract GrantedKeysTest is ListingsBase {
         ls.showAndClaim(_one(x), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
     }
 
-    // ── item 1: granted keys sign listings
+    // ── issue #184: a payment key signs no listing and no evidence
 
-    /// A listing signed by a key the wallet granted, live, is the wallet's: its entry, its earnings, its bond.
-    function test_aGrantedKeySignsForTheWalletsIdentity() public {
-        Listings.Shown memory x = _postBy(NODE_PK, "sha256:by-a-node", SITE);
-        _claimWith(_one(x), _id("sha256:by-a-node"), 10 ether);
-        (address c,,, bool live) = s.entry(_id("sha256:by-a-node"));
-        assertEq(c, alice, "credited to the wallet, under its one identity");
-        assertTrue(live);
-        assertEq(earned(alice), 5.5 ether);
-        assertEq(earned(node), 0, "the key earns nothing of its own");
-    }
-
-    /// A key the wallet never granted, one it revoked, and one whose grant expired don't sign for it.
-    function test_aKeyNotGrantedNowDoesntSign() public {
+    /// A listing signed by a key the wallet granted, live, is refused, as is one by a key it never granted: only the
+    /// wallet's own key speaks for its identity.
+    function test_aPaymentKeySignsNoListing() public {
+        _refused(_postBy(NODE_PK, "sha256:by-a-node", SITE));
         _refused(_postBy(0xBAD, "sha256:stranger", SITE));
-        vm.prank(alice);
-        s.revokeAgent(node);
-        _refused(_postBy(NODE_PK, "sha256:revoked", SITE));
-        uint256 later = 0x1A7E;
-        vm.prank(alice);
-        s.authorizeAgent(vm.addr(later), 1 ether, uint64(vm.getBlockNumber() + EPOCH));
-        vm.roll(vm.getBlockNumber() + 2 * EPOCH);
-        nextIndex = 0;
-        _refused(_postBy(later, "sha256:expired", SITE));
+        (address c,,,) = s.entry(_id("sha256:by-a-node"));
+        assertEq(c, address(0), "nothing is credited");
     }
 
-    /// A fraud a granted key signed is the wallet's (R6.15): two bodies under one version convict Alice, even after she
-    /// revokes the key.
-    function test_anEquivocationSignedByAGrantedKeyConvictsTheWallet() public {
-        _claimWith(_one(_postBy(NODE_PK, CONTENT, SITE)), _id(CONTENT), 10 ether);
-        Listings.Listing memory a = _listing(alice, CONTENT);
-        Listings.Listing memory b = _listing(alice, "sha256:another-body");
-        vm.prank(alice);
-        s.revokeAgent(node);
+    /// Whoever steals the node's key can spend its cap and no more. Two bodies it signs under one version are no proof
+    /// against the wallet: the bond stands, and nobody collects the reporter's quarter of it.
+    function test_aStolenPaymentKeyCantForfeitTheBond() public {
+        _claimWith(_one(_postBy(ALICE_PK, CONTENT, SITE)), _id(CONTENT), 10 ether);
         (uint256 before,,,,) = s.bondOf(alice);
         assertGt(before, 0);
-        court.reveal(a, _sig(NODE_PK, ls.digest(a)), b, _sig(NODE_PK, ls.digest(b)));
-        (, uint256 filled,,, bool left) = s.bondOf(alice);
-        assertEq(filled, 0, "the wallet's bond is forfeited");
-        assertTrue(left);
+        Listings.Listing memory a = _listing(alice, CONTENT);
+        Listings.Listing memory b = _listing(alice, "sha256:another-body");
+        bytes memory sa = _sig(NODE_PK, ls.digest(a));
+        bytes memory sb = _sig(NODE_PK, ls.digest(b));
+        vm.prank(reporter);
+        vm.expectRevert(FraudCourt.BadSignature.selector);
+        court.reveal(a, sa, b, sb);
+        (uint256 after_,,,,) = s.bondOf(alice);
+        assertEq(after_, before, "the bond stands");
+        assertEq(st.frauds(alice), 0, "not convicted");
+    }
+
+    /// The same two listings signed by the wallet itself are fraud, as ever (R6.15).
+    function test_anEquivocationTheWalletSignedConvictsIt() public {
+        _claimWith(_one(_postBy(ALICE_PK, CONTENT, SITE)), _id(CONTENT), 10 ether);
+        Listings.Listing memory a = _listing(alice, CONTENT);
+        Listings.Listing memory b = _listing(alice, "sha256:another-body");
+        court.reveal(a, _sig(ALICE_PK, ls.digest(a)), b, _sig(ALICE_PK, ls.digest(b)));
+        assertEq(st.frauds(alice), 1, "convicted");
     }
 
     // ── item 2: a line paid from the wallet's deposit is the wallet's check
@@ -189,18 +185,6 @@ contract GrantedKeysTest is ListingsBase {
         vm.prank(reporter);
         vm.expectRevert(FraudCourt.Closed_.selector);
         court.revealSkill(x.listing, x.sig, body, 1);
-    }
-
-    /// A key Alice's wallet granted signed the skill's listing: the proof is against her, as any fraud a granted key
-    /// signed is (R6.15).
-    function test_aSkillListedByAGrantedKeyIsTheWallets() public {
-        string memory cid = _skillId();
-        Listings.Shown memory x = _postBy(NODE_PK, cid, "");
-        _claimWith(_one(x), _id(cid), 10 ether);
-        court.revealSkill(x.listing, x.sig, bytes(SKILL_BODY), 1);
-        (, uint256 filled,,,) = s.bondOf(alice);
-        assertEq(filled, 0, "the wallet's bond is forfeited");
-        assertTrue(st.takenDown(keccak256(abi.encode(alice, ls.routeKeyOf("a1b2c3")))));
     }
 
     /// A route, which names its site, is no skill: the proof doesn't reach it.
