@@ -42,3 +42,18 @@ pub(super) async fn clear_located_mark(state: &DaemonState, id: &str) {
     let _ = tokio::time::timeout(LOCATED_MARK_CLEANUP_WAIT, clearing).await;
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each use marks with a value of its own, so a mark a page kept from an earlier use never picks the old element.
+    #[test]
+    fn every_use_of_a_locator_marks_with_its_own_value() {
+        let (first, first_mark) = located_mark();
+        let (second, _) = located_mark();
+        assert_ne!(first, second);
+        assert_eq!(first_mark, format!("'{first}'"));
+        assert_eq!(located_selector(&first), format!("[data-agent-browser-located='{first}']"));
+    }
+}
