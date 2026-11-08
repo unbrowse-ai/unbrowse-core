@@ -58,7 +58,8 @@ function lastLines(child: ChildProcess): () => string {
 async function agentToken(program: string, nodeEnv: NodeJS.ProcessEnv, deadline: number): Promise<string> {
   for (;;) {
     const { code, out, err } = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
-      const p = spawn(program, ["agent", "token"], { env: nodeEnv, stdio: ["ignore", "pipe", "pipe"] });
+      // Each run gets what's left of the wait, so a program that hangs can't outlast it.
+      const p = spawn(program, ["agent", "token"], { env: nodeEnv, stdio: ["ignore", "pipe", "pipe"], timeout: Math.max(1_000, deadline - Date.now()) });
       let out = "";
       let err = "";
       p.stdout.on("data", (b) => (out += b));
