@@ -30,6 +30,11 @@ appears for sites whose door the headless browser clears. The swap's two renames
 are recorded first (`.<profile>.replacing`), and the next launch of that profile
 finishes one a process died in (`core/src/session.rs` `finish_replacing`).
 
+A profile under `refused/` is never removed by the engine, `doctor --fix` included: any one may hold a sign-in. The
+engine notes each `refused/` folder it uses in `~/.agent-browser/set-aside` (`paths::set_aside_index`), and `doctor`
+lists every profile kept there with its size and age (`cli/src/doctor/profiles.rs`), so the owner can remove the ones
+they don't want.
+
 ## What the fork adds
 
 | Change | Where | Why |

@@ -25,6 +25,15 @@ pub fn get_browsers_dir() -> PathBuf {
         .join("browsers")
 }
 
+/// Where the engine notes each `refused/` folder it set a profile aside in, one path a line, so `doctor` can list what
+/// is kept there for the owner. The profiles themselves live wherever the engine's caller keeps them.
+pub fn set_aside_index() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".agent-browser")
+        .join("set-aside")
+}
+
 /// The newest Chrome in the cache, if one is installed: the engines's own
 /// downloaded build (`chrome-*` version directories).
 pub fn find_installed_chrome() -> Option<PathBuf> {
