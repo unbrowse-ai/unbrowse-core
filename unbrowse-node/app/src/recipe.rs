@@ -398,6 +398,11 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
                     add_param(name, *secret, type_at(step, &f.loc));
                     Source::Param { name: name.clone() }
                 }
+                // A piece of the caller's value: the caller's own input, sliced the way the walk sliced it.
+                Class::Piece { input, .. } => {
+                    add_param(input, false, type_at(step, &f.loc));
+                    Source::Param { name: input.clone() }
+                }
                 Class::Minted { name } => Source::Session { name: name.clone() },
                 Class::Derived { origin } => Source::Response { origin: project_origin(origin, &templates) },
                 Class::Computed => Source::Browser,

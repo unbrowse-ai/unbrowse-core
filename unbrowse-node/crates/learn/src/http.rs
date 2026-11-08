@@ -19,9 +19,63 @@ pub struct ChromeFetch {
     client: wreq::Client,
     rt: tokio::runtime::Runtime,
     user_agent: Option<String>,
+    /// What the minting browser said about itself in `sec-ch-ua*`: Chrome sends these low-entropy hints on every
+    /// request, so a call without them is a Chrome that isn't one. Read from the browser at mint, never guessed.
+    hints: Option<ClientHints>,
     /// Whose rule every request, hop and answer is held to.
     egress: crate::egress::Egress,
 }
+
+/// The low-entropy client hints Chrome sends on every request, as the minting browser reported them
+/// (`navigator.userAgentData`). A site that checks the transport against the profile reads these; one that asked for
+/// high-entropy hints through `Accept-CH` is a per-site shape the walk's own headers carry instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientHints {
+    /// Brand and version, in the browser's own order — the grease brand included, because the browser sent it.
+    pub brands: Vec<(String, String)>,
+    pub mobile: bool,
+    pub platform: String,
+}
+
+impl ClientHints {
+    /// The hints a fingerprint sample carries (`jars/<host>.json.fp`), when the browser reported them. A sample from
+    /// an older mint has no `uaData`, and then there is nothing honest to send.
+    pub fn of(sample: &serde_json::Value) -> Option<Self> {
+        let data = sample.get("uaData")?.as_object()?;
+        let mut brands = Vec::new();
+        for b in data.get("brands")?.as_array()? {
+            let (Some(brand), Some(version)) = (b.get("brand").and_then(|v| v.as_str()), b.get("version").and_then(|v| v.as_str())) else { continue };
+            brands.push((brand.to_string(), version.to_string()));
+        }
+        let platform = data.get("platform").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        if brands.is_empty() || platform.is_empty() {
+            return None;
+        }
+        Some(Self { brands, mobile: data.get("mobile").and_then(|v| v.as_bool()).unwrap_or(false), platform })
+    }
+
+    /// The headers a browser sends for these hints, in the browser's shape: one quoted brand list, `?0`/`?1` for the
+    /// mobile flag, and the platform quoted.
+    pub fn headers(&self) -> Vec<(&'static str, String)> {
+        let brands = self.brands.iter().map(|(b, v)| format!("\"{b}\";v=\"{v}\"")).collect::<Vec<_>>().join(", ");
+        vec![
+            ("sec-ch-ua", brands),
+            ("sec-ch-ua-mobile", if self.mobile { "?1" } else { "?0" }.to_string()),
+            ("sec-ch-ua-platform", format!("\"{}\"", self.platform)),
+        ]
+    }
+
+    /// Added to a request's headers unless the route already set them: what the site said when it was learned is the
+    /// more specific word, and a hint that disagrees with the walk is worse than the browser's default.
+    pub fn add_to(&self, headers: &mut Vec<(String, String)>) {
+        for (name, value) in self.headers() {
+            if !headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(name)) {
+                headers.push((name.to_string(), value));
+            }
+        }
+    }
+}
+
 
 impl ChromeFetch {
     pub fn new() -> Result<Self, ReplayError> {
@@ -82,7 +136,7 @@ impl ChromeFetch {
             None => builder,
         };
         let client = builder.build().map_err(|e| ReplayError::BadUrl(e.to_string()))?;
-        Ok(Self { client, rt, user_agent: None, egress })
+        Ok(Self { client, rt, user_agent: None, hints: None, egress })
     }
 
 }
@@ -110,6 +164,13 @@ impl ChromeFetch {
     /// The node's own identity, kept honest next to the Chrome-shaped transport.
     pub fn with_identity(mut self, ua: &str) -> Self {
         self.user_agent = Some(ua.to_string());
+        self
+    }
+
+    /// The client hints the minting browser sent, so the transport and the profile agree: a Chrome-shaped ClientHello
+    /// with no `sec-ch-ua` is a shape no Chrome has.
+    pub fn with_client_hints(mut self, hints: Option<ClientHints>) -> Self {
+        self.hints = hints;
         self
     }
 }
@@ -240,7 +301,13 @@ impl ChromeFetch {
             other => wreq::Method::from_bytes(other.as_bytes()).map_err(|e| ReplayError::BadUrl(e.to_string()))?,
         };
         let mut builder = self.client.request(method, req.url.as_str());
-        for (k, v) in &req.headers {
+        // What the browser sends on every request, and this call's own headers win: a route learned under a shape
+        // keeps that shape.
+        let mut headers = req.headers.clone();
+        if let Some(hints) = &self.hints {
+            hints.add_to(&mut headers);
+        }
+        for (k, v) in &headers {
             if let (Ok(name), Ok(value)) = (
                 wreq::header::HeaderName::from_bytes(k.as_bytes()),
                 wreq::header::HeaderValue::from_str(v),
@@ -260,7 +327,7 @@ impl ChromeFetch {
         }
         // What goes on the wire, by name only: values carry the session and stay out of logs.
         if std::env::var("UNBROWSE_WIRE_DEBUG").is_ok() {
-            let names: Vec<&str> = req.headers.iter().map(|(k, _)| k.as_str()).collect();
+            let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
             eprintln!("[wire] {} {} headers={names:?} body={}b", req.method, req.url, req.body.as_ref().map_or(0, |b| b.len()));
         }
         let resp = self.rt.block_on(builder.send()).map_err(|e| match crate::egress::refusal_in(&e) {
@@ -518,6 +585,47 @@ fn with_causes(e: &dyn std::error::Error) -> String {
 mod tests {
     use super::*;
     use crate::egress::Egress::{Foreign, Own};
+
+    /// The client hints a browser sends are the ones it reported at mint: the greet brands in the browser's own
+    /// order, the mobile flag, and the platform, in Chrome's shape. A sample from a mint that recorded none sends
+    /// nothing rather than a guess.
+    #[test]
+    fn the_client_hints_are_the_browsers_own() {
+        let sample = serde_json::json!({
+            "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
+            "uaData": {
+                "brands": [
+                    { "brand": "Chromium", "version": "156" },
+                    { "brand": "Not.A/Brand", "version": "99" },
+                    { "brand": "Google Chrome", "version": "156" }
+                ],
+                "mobile": false,
+                "platform": "macOS"
+            }
+        });
+        let hints = ClientHints::of(&sample).expect("the sample carries the browser's own hints");
+        let h: Vec<(String, String)> = hints.headers().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let got = |n: &str| h.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        assert_eq!(got("sec-ch-ua"), Some("\"Chromium\";v=\"156\", \"Not.A/Brand\";v=\"99\", \"Google Chrome\";v=\"156\""));
+        assert_eq!(got("sec-ch-ua-mobile"), Some("?0"));
+        assert_eq!(got("sec-ch-ua-platform"), Some("\"macOS\""));
+        // A sample without them, or one that never had them recorded, says nothing.
+        assert_eq!(ClientHints::of(&serde_json::json!({ "ua": "Mozilla/5.0" })), None);
+        assert_eq!(ClientHints::of(&serde_json::Value::Null), None);
+    }
+
+    /// What the route itself said wins: a walk learned with its own hint shape keeps that shape, and the browser's
+    /// default fills only what the route left open.
+    #[test]
+    fn a_routes_own_hint_shape_wins_over_the_browsers_default() {
+        let hints = ClientHints { brands: vec![("Chromium".into(), "156".into())], mobile: true, platform: "Android".into() };
+        let mut headers = vec![("sec-ch-ua-platform".to_string(), "\"Windows\"".to_string())];
+        hints.add_to(&mut headers);
+        let all = |n: &str| headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+        assert_eq!(all("sec-ch-ua-platform"), vec!["\"Windows\""], "the route's own word, not a second one");
+        assert_eq!(all("sec-ch-ua-mobile"), vec!["?1"], "what the route left open is filled");
+        assert_eq!(all("sec-ch-ua").len(), 1);
+    }
 
     /// An event stream's answer is what it has said so far: `[DONE]` ends it, and half a line the site was still
     /// writing is not data.
