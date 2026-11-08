@@ -66,8 +66,8 @@ answer `needs_owner: true` with `next: ["ask_owner", …]`.
 ## Keeping a site out
 
 Add a site to **Settings**, **Mapping** (the `excluded` setting) and the node never learns from it: a walk or a browse
-there is refused before the browser opens (`browse.rs` `excluded`, `learn.rs`), no route calls it, and no heal walks
-it again (`run.rs` `call_with`). A host excludes its whole site's browser. A route that reaches an excluded site is
-never shared ([SHARING.md §4](../SHARING.md#4-automatic-sharing)).
+there is refused before the browser opens (`browse.rs` `excluded`, `learn.rs`), no route calls it, and no walk for a
+fresh session goes there (`run.rs` `call_with`). A host excludes its whole site's browser. A route that reaches an
+excluded site is never shared ([SHARING.md §4](../SHARING.md#4-automatic-sharing)).
 
 Related: [Learn a route while browsing](learn-a-route.md) · [The agent skill](../reference/the-skill.md).

@@ -8,7 +8,7 @@
 
 /** The port a node listens on until its owner names another. */
 export const DEFAULT_PORT = 7788;
-/** How long a client waits for one call: `do` may walk a page, and a call may heal by walking it again. */
+/** How long a client waits for one call: `do` may walk a page, and a call may walk it for a fresh session. */
 export const CALL_WAIT_MS = 330000;
 /** A bounty stake is a whole number of this many UNB. */
 export const BOUNTY_UNIT = 1000;
@@ -182,6 +182,7 @@ export type CallResult = {
   more?: Record<string, string>;
   bounties?: BountyAsks;
   browser?: boolean;
+  session?: "recomputed" | "signed_in" | "browser";
   network?: {
     entry_id: string;
     content_id: string;
@@ -480,6 +481,7 @@ export type OwnerCallResult = {
   error: string | null;
   possible_commit: boolean;
   retry: Retry | null;
+  session?: "recomputed" | "signed_in" | "browser";
 };
 export type OwnerLink = { owner: string | null; waiting: boolean; error: string | null };
 export type OwnerNodes = {

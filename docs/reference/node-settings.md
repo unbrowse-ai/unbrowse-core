@@ -16,7 +16,7 @@ again on every pass; the table says which wait for the next start. A field an ol
 | `storage_gb` | `4` | The bound on routes held for others (`peers::max_held`) | no control |
 | `auto_update` | `true` | Fetch newer releases and restart into them, in a release build ([updates.md](../guides/updates.md)) | Settings, Keep up to date |
 | `api_port` | `7788` | The port agents and the window reach the node on, on `127.0.0.1`. Next start | Settings, Agent API port |
-| `excluded` | `[]` | Sites the node never learns from, calls or heals ([unbrowse-a-site.md](../guides/unbrowse-a-site.md#keeping-a-site-out)) | Settings, Mapping |
+| `excluded` | `[]` | Sites the node never learns from, calls or walks ([unbrowse-a-site.md](../guides/unbrowse-a-site.md#keeping-a-site-out)) | Settings, Mapping |
 | `share_routes` | `used` (the build's `UNBROWSE_SHARE_DEFAULT`) | Which routes the node lists by itself: `used`, `all` or `off` (`autolist.rs`). An old file's `true` reads `used`, `false` reads `off` | Settings, Share routes I learn; `share used\|all\|off` |
 | `list_per_day` | unset: 5 for `used`, 20 for `all` | The most routes the node lists by itself in a day. Listing costs no gas (a signed listing under the reserve's root), so this paces what is shared, not what is spent | Settings, Most routes listed in a day; `share per-day <n>` |
 | `share_notice_seen` | `false` | Whether the owner was told once that the node shares what it learns | the window |

@@ -493,6 +493,10 @@ fn checkable(route: &Route) -> bool {
 /// anchor's values and with the other record's. Both must answer, alike in shape and different in what they say, for
 /// the route to take the ids from then on; either way the edge keeps how it went. Two calls, once per edge.
 pub fn check(p: Pending) -> Check {
+    // A host the owner excluded is one the node never calls, as for any call (`run::call_with`).
+    if store::excluded_host(&p.route, &store::load_settings().excluded).is_some() {
+        return Check::Failed;
+    }
     let Some((graph, added)) = promoted(&p.route, &p.feed) else { return Check::Failed };
     let named = |values: &Values| -> HashMap<String, String> {
         let mut out: HashMap<String, String> = p.route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
@@ -503,7 +507,6 @@ pub fn check(p: Pending) -> Check {
         let mut client = unbrowse_learn::RouteClient::new(graph.clone())
             .with_chrome_transport()
             .with_egress(crate::share::egress(&p.route))
-            .with_excluded(store::load_settings().excluded)
             .with_session_store(store::jars_dir());
         client.call(&values).ok()
     };

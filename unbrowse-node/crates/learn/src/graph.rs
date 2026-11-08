@@ -99,7 +99,7 @@ pub struct Step {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_shape: Option<Value>,
     /// Some value is computed by page code, so no plain call can make it: the step fails with
-    /// `ReplayError::NeedsBrowser`, and a heal's fresh walk is what supplies a value that works for that call.
+    /// `ReplayError::NeedsBrowser`, and a fresh walk of the page is what supplies a value that works for that call.
     pub needs_browser: bool,
     /// The step's recorded answer set a cookie: the site's session bookkeeping, which a write's answer doing means
     /// the write was a sign-in rather than the route's own state change.
@@ -301,10 +301,15 @@ pub struct Graph {
     /// page's scripts against, so the page reads what this call was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<String>,
-    /// The scripts that produce a step's computed values (`Class::Script`): the page's own code, kept so a signing
-    /// bridge can run it. Only the scripts that name a producer, and only up to a size a route can carry.
+    /// The scripts that produce a step's computed values (`Class::Script`), and the ones the page's own document
+    /// names: the page's code, kept so a signing bridge can run it. In load order, only when a step needs one, and
+    /// only up to a size a route can carry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<crate::signing::Script>,
+    /// The data the page read while the walk ran it — its own calls' answers — kept so a signing bridge boots the
+    /// page's scripts on what they read: the data layer, not the markup. Only a route with scripts carries them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api: Vec<crate::signing::Answer>,
     /// The page as the walk saw it, its head whole: what the page's scripts read when the bridge runs them again (a
     /// `<meta>` token, a `<script type="application/json">` config). Bounded, and only on a route with scripts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -486,9 +491,9 @@ impl Door {
         let named = |n: &str| cookies.iter().any(|c| c == n);
         let body = ex.response_body.as_deref().unwrap_or_default().to_ascii_lowercase();
         let says = |needle: &str| body.contains(needle);
-        Some(if header("server").contains("cloudflare") || header("cf-ray") != "" || named("cf_clearance") || says("cf-chl") || says("just a moment") {
+        Some(if header("server").contains("cloudflare") || !header("cf-ray").is_empty() || named("cf_clearance") || says("cf-chl") || says("just a moment") {
             DoorKind::Cloudflare
-        } else if named("_abck") || named("bm_sz") || named("ak_bmsc") || header("x-akamai") != "" || says("reference #") {
+        } else if named("_abck") || named("bm_sz") || named("ak_bmsc") || !header("x-akamai").is_empty() || says("reference #") {
             DoorKind::Akamai
         } else if named("reese84") || says("reese84") {
             DoorKind::Radware

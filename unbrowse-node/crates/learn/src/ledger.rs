@@ -1,6 +1,6 @@
 //! What a call did to the site, and whether it may be run again.
 //!
-//! A read changes nothing, so a failed read may always be healed and retried. A
+//! A read changes nothing, so a failed read may always be retried. A
 //! write may have changed the site before it failed, and running it again would
 //! buy twice, book twice or send twice. Each write step is a commit mark, read
 //! from the route's own shape rather than declared by hand: the target of a
@@ -241,7 +241,8 @@ impl Ledger {
         }
     }
 
-    /// The ledger of a call made twice (a heal's retry): a call that may have committed in either attempt did.
+    /// The ledger of a call made twice (a retry on a fresh session): a call that may have committed in either attempt
+    /// did.
     pub fn fold(mut self, other: Ledger) -> Ledger {
         let rank = |s: MarkState| match s {
             MarkState::NotSent => 0,
@@ -270,7 +271,7 @@ impl Ledger {
     }
 
     /// What the call did, for a route that writes (`writes`) or only reads. A mark is a write whatever the caller read
-    /// of the route: `writes` is read before the call, and a heal can hand it a chain that writes.
+    /// of the route: `writes` is read before the call, from the route as the caller holds it.
     pub fn effect(&self, writes: bool) -> Effect {
         if !writes && self.marks.is_empty() {
             return Effect::ReadOnly;
@@ -296,7 +297,7 @@ impl Ledger {
     }
 }
 
-/// Whether a route changes state on the site anywhere: a read route may always be healed and retried.
+/// Whether a route changes state on the site anywhere: a read route may always be retried.
 pub fn route_writes(graph: &Graph) -> bool {
     graph.steps.iter().any(writes)
 }
@@ -336,7 +337,7 @@ mod tests {
         ]))
     }
 
-    /// The money rule: a write whose request may have reached the site is never healed and retried, and the caller is
+    /// The money rule: a write whose request may have reached the site is never retried, and the caller is
     /// told the site may hold it.
     #[test]
     fn a_write_that_may_have_committed_is_not_retried() {
@@ -418,7 +419,8 @@ mod tests {
         assert_eq!(l.effect(true), Effect::MaybeCommitted);
     }
 
-    /// `writes` is read before the call; a heal may hand it a chain that writes, and the marks of that run stand.
+    /// `writes` is read before the call, from the route as the caller holds it; the marks of the run stand whatever it
+    /// read.
     #[test]
     fn a_mark_counts_though_the_route_was_read_as_a_read() {
         let mut l = write_route();
@@ -440,9 +442,9 @@ mod tests {
         assert_eq!(untouched.retry(true), Retry::AsIs);
     }
 
-    /// A read heals and retries as it always has, whatever its statuses.
+    /// A read is retried as it always has been, whatever its statuses.
     #[test]
-    fn a_read_heals_and_retries_as_today() {
+    fn a_read_is_retried_as_today() {
         let mut ledger = Ledger::of(&read_graph());
         ledger.sending(1);
         ledger.answered(1, 500);
@@ -451,7 +453,7 @@ mod tests {
     }
 
     /// A route an agent saw change the site is held to the write rules though the rule reads its request as a read: a
-    /// call that sent its target is never advised to run again as it was, so a retry or a heal can't send it twice.
+    /// call that sent its target is never advised to run again as it was, so a retry can't send it twice.
     #[test]
     fn a_target_someone_saw_write_is_a_commit_whatever_its_request_reads() {
         let g = graph(vec![step(0, "GET", "https://shop.example/api/unsubscribe?id={id}", false)]);
@@ -502,7 +504,7 @@ mod tests {
         assert_eq!(frame.retry(true), Retry::Never);
         // A frame the site never received (the socket refused) sent nothing.
         assert_eq!(Ledger::frame("wss://chat.example/socket", true).retry(true), Retry::AsIs);
-        // A read route's ledger holds no marks, and a read heals as it always has.
+        // A read route's ledger holds no marks, and a read is retried as it always has been.
         assert!(Ledger::frame("wss://chat.example/socket", false).marks.is_empty());
     }
 
@@ -510,7 +512,7 @@ mod tests {
         graph(vec![step(0, "GET", "https://shop.example/api/orders/1", false)])
     }
 
-    /// Asking is a read: a search POST and a GraphQL query are not commits, so their routes heal and retry.
+    /// Asking is a read: a search POST and a GraphQL query are not commits, so their routes are retried.
     #[test]
     fn a_call_that_only_asks_is_a_read() {
         for url in ["https://shop.example/api/search", "https://shop.example/1/indexes/products/query"] {

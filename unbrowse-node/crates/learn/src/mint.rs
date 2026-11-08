@@ -589,8 +589,8 @@ impl BrowserMint {
 }
 
 /// One fresh passive walk of a page: the exchange trace it produced, plus the
-/// session values (cookies, tokens) it minted. What a route heals from when
-/// the site has drifted: the current truth, root to target.
+/// session values (cookies, tokens) it minted: a fresh session for a call whose
+/// own has gone stale.
 pub struct Sighting {
     pub trace: crate::trace::Trace,
     pub session: MintedSession,
