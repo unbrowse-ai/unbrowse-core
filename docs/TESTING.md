@@ -139,7 +139,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `a_socket_never_follows_a_public_name_inside` | `app/src/socket.rs` | DNS | |
 | `the_node_s_clients_refuse_a_name_pointed_inside` | `crates/learn/src/egress.rs` | DNS | |
 | `someone_elses_route_reaches_a_public_https_host` | `crates/learn/src/egress.rs` | the internet | |
-| `learns_and_calls_a_real_route`, `learns_the_goal_without_a_human` | `app/src/main.rs` | the internet and Chrome | |
+| `learns_and_calls_a_real_route`, `learns_the_goal_without_a_human` | `app/src/commands/local.rs` | the internet and Chrome | |
 | `measure_false_positives` | `app/src/leak.rs` | a node's real routes and bodies and the test banks (`UNBROWSE_MEASURE_ROUTES`, `_BODIES`, `_BANKS`); prints counts and shapes, never a value: the detector README's rates | |
 | `drive_route_with_a_synthetic_credential` | `app/src/leak.rs` | `UNBROWSE_DRIVE_ROUTE`: writes a route record holding a made-up credential, for a devnet drive of the leak path | |
 | `pick_from_a_recorded_walk` | `app/src/learn.rs` | `UNBROWSE_WALK`, `UNBROWSE_URL`, `UNBROWSE_GOAL`; returns at once without them | |
