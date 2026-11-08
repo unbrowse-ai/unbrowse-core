@@ -17,6 +17,9 @@ import Default, {
   UnprocessableEntityError,
 } from "../dist/index.js";
 
+// The suite sets what it needs: a developer's own UNBROWSE_* settings would change what it checks.
+for (const k of Object.keys(process.env)) if (k.startsWith("UNBROWSE_")) delete process.env[k];
+
 const TOKEN = "agent-token";
 const seen = [];
 let server;
@@ -62,7 +65,8 @@ function answer(req, body) {
     case "POST /v1/do": {
       // A node from before pages reads past them: "search HN stories" is answered here as such a node would.
       if (Array.isArray(body.pages) && body.goal !== "search HN stories") {
-        const pages = body.pages.map((p, i) => ({ url: p.url, how: "called", ms: 40 + i, ok: true, route_id: "coin-price", data: { price: i + 1, goal: p.goal ?? body.goal, inputs: { ...body.inputs, ...p.inputs } } }));
+        const cut = { kept_bytes: 100, total_bytes: 900, cuts: [], whole: null, note: "cut" };
+        const pages = body.pages.map((p, i) => ({ url: p.url, how: "called", ms: 40 + i, ok: true, route_id: "coin-price", data: { price: i + 1, goal: p.goal ?? body.goal, inputs: { ...body.inputs, ...p.inputs } }, ...(i === 1 && { truncated: cut }) }));
         return [200, { how: "pages", ms: 95, count: { called: pages.length }, pages, fields: { "coin-price": [{ path: "volume", kind: "number", example: "12" }] }, pending: [] }];
       }
       if (!body.goal) return [400, { error: "say what you want in goal, e.g. 'search Hacker News stories'" }];
@@ -74,6 +78,7 @@ function answer(req, body) {
         const entry = { id: "0x" + "b".repeat(64), contributor: "0xfed", fee: 0.02, listed_as: { site: "example-air.com", what: "Search flights" } };
         return [200, { how: "network", entry, result: { ...call, paid_usdc: 0.02, paid_unb: 0.02, network: { entry_id: entry.id, cached: false } } }];
       }
+      if (body.goal === "an empty answer") return [200, null];
       if (body.goal === "search hotels") {
         const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, why: "1 route other contributors list for this site do this, but the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch" };
         return [200, { how: "browse", site: "hotels.example", page: "- searchbox [ref=e1]", why: "no call on the page answers the goal", network_skipped: skipped }];
@@ -543,7 +548,8 @@ test("doPages asks for many pages in one call and answers each in the client's n
   assert.deepEqual(r.pages.map((p) => [p.url, p.routeId, p.data.price]), [["https://coins.example/btc", "coin-price", 1], ["https://coins.example/eth", "coin-price", 2]]);
   assert.deepEqual(r.pages[1].data.inputs, { currency: "usd", days: "7" });
   assert.deepEqual(r.fields, { "coin-price": [{ path: "volume", kind: "number", example: "12" }] });
-  assert.deepEqual([r.ms, r.pending, r.pages[0].error, r.pages[0].routeFailed], [95, [], null, null]);
+  assert.deepEqual([r.ms, r.pending, r.pages[0].error, r.pages[0].routeFailed, r.pages[0].truncated], [95, [], null, null, null]);
+  assert.deepEqual([r.pages[1].truncated.keptBytes, r.pages[1].truncated.totalBytes], [100, 900]);
 });
 
 test("doPages refuses a node that answers one page as do does", async () => {
@@ -605,5 +611,41 @@ test("an answer that isn't JSON is said where it arrives, not as a TypeError lat
   } finally {
     page.closeAllConnections();
     page.close();
+  }
+});
+
+test("an empty answer to a primitive is refused, not read as an empty list", async () => {
+  // The fake writes the JSON null, which reads as nothing, as an empty body does.
+  await assert.rejects(node().do("an empty answer"), (e) => e.code === "unsupported" && /with nothing/.test(e.message));
+});
+
+test("an answer that breaks part way is said as one that never came", async () => {
+  const broken = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json", "content-length": "1000" });
+    res.write('{"agent": "cl');
+    setTimeout(() => res.socket.destroy(), 20);
+  });
+  await new Promise((r) => broken.listen(0, "127.0.0.1", r));
+  try {
+    const n = new UnbrowseNode({ token: TOKEN, baseUrl: `http://127.0.0.1:${broken.address().port}` });
+    await assert.rejects(n.whoami(), (e) => e instanceof NodeConnectionError && e.code === "unreachable");
+  } finally {
+    broken.closeAllConnections();
+    broken.close();
+  }
+});
+
+test("a page that needs hands says what to do next", async () => {
+  const r = await node().do("send a chat message", { url: "https://chat.example.com" });
+  assert.equal(r.how, "browse");
+  assert.equal(r.next, "drive it with unbrowse_browse");
+});
+
+test("an empty UNBROWSE_NODE counts as unset", () => {
+  process.env.UNBROWSE_NODE = "";
+  try {
+    assert.equal(new UnbrowseNode({ token: TOKEN }).baseUrl, "http://127.0.0.1:7788");
+  } finally {
+    delete process.env.UNBROWSE_NODE;
   }
 });

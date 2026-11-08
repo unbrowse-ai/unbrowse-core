@@ -8,8 +8,8 @@ import { TOOLS, type ToolName, type ToolSpec } from "./tools.js";
 export { TOOLS, type ToolName, type ToolSpec, type InputSchema } from "./tools.js";
 
 /**
- * The tools an adapter gives when `include` is left out. `browse` (driving the node's browser by hand) and `report`
- * come only when `include` names them.
+ * The tools an adapter gives when `include` is left out. The rest (`browse`, driving the node's browser by hand;
+ * `open`, `judge`, `report`, `verify_candidates` and `verify`) come only when `include` names them.
  */
 export const DEFAULT_TOOLS: readonly ToolName[] = ["do", "search", "call", "logins", "whoami"];
 

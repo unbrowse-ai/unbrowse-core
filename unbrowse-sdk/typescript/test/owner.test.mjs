@@ -9,6 +9,9 @@ import { fileURLToPath } from "node:url";
 import { UnbrowseOwner, UnbrowseError, BadRequestError, BOUNTY_UNIT, checkBountyAmount } from "../dist/index.js";
 import { nodeAddress, nodePort, ownerToken } from "../dist/local.js";
 
+// The suite sets what it needs: a developer's own UNBROWSE_* settings would change what it checks.
+for (const k of Object.keys(process.env)) if (k.startsWith("UNBROWSE_")) delete process.env[k];
+
 // The node's key waits on the Keychain until a test says it is unlocked.
 let keyLocked = true;
 const TOKEN = "owner-token";

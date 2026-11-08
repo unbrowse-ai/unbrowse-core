@@ -1,4 +1,4 @@
-import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, type Connection } from "./http.js";
+import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, unanswered, type Connection } from "./http.js";
 import { BOUNTY_UNIT, CALL_WAIT_MS, OwnerCommands, type BountyDone } from "./generated.js";
 import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
 
@@ -24,7 +24,8 @@ export type UnbrowseOwnerOptions = {
  * stake the bounties take. `bountyPost` checks it before anything is sent.
  */
 export function checkBountyAmount(amount: number): void {
-  if (!Number.isFinite(amount) || amount <= 0 || !Number.isInteger(amount) || amount % BOUNTY_UNIT !== 0) {
+  // Number.isInteger is false for NaN and the infinities too.
+  if (!Number.isInteger(amount) || amount <= 0 || amount % BOUNTY_UNIT !== 0) {
     const n = (k: number) => (BOUNTY_UNIT * k).toLocaleString("en-US");
     throw errorFor(`a bounty stake is a whole number of ${n(1)} UNB (${n(1)}, ${n(2)}, ${n(3)}, …); ${amount} isn't one`, 0, "bad_request");
   }
@@ -50,10 +51,10 @@ function reportUncaught(e: unknown) {
  */
 export class EventStream {
   private listeners = new Map<string, Set<Listener>>();
-  private stop = new AbortController();
+  private hangUp = new AbortController();
 
   constructor(
-    private line: Connection,
+    private conn: Connection,
     private onError?: (e: UnbrowseError) => void,
     /** The token is text, so a refusal is final. A token read each time can change, and a proxy can mend its own. */
     private fixedToken = false,
@@ -73,12 +74,12 @@ export class EventStream {
 
   /** Close the connection for good. */
   close(): void {
-    this.stop.abort();
+    this.hangUp.abort();
     this.listeners.clear();
   }
 
   get closed(): boolean {
-    return this.stop.signal.aborted;
+    return this.hangUp.signal.aborted;
   }
 
   private emit(name: string, payload: unknown) {
@@ -93,12 +94,12 @@ export class EventStream {
 
   /**
    * Tells `onError` what broke. Without one, a line that comes back is not worth a word, and only an end that no retry
-   * mends is logged (`stop`); a throwing `onError` is reported as a listener's would be.
+   * mends is logged (`final`); a throwing `onError` is reported as a listener's would be.
    */
-  private tell(e: UnbrowseError, stop = false) {
+  private tell(e: UnbrowseError, final = false) {
     try {
       if (this.onError) this.onError(e);
-      else if (stop) console.error(e);
+      else if (final) console.error(e);
     } catch (thrown) {
       reportUncaught(thrown);
     }
@@ -108,7 +109,7 @@ export class EventStream {
     let wait = 500;
     while (!this.closed) {
       try {
-        const res = await send<Response>(this.line, "GET", "/owner/events", { raw: true, accept: "text/event-stream", signal: this.stop.signal, timeoutMs: 0 });
+        const res = await send<Response>(this.conn, "GET", "/owner/events", { raw: true, accept: "text/event-stream", signal: this.hangUp.signal, timeoutMs: 0 });
         if (!res.body) throw errorFor("the node's event stream had no body", 0, "unreachable");
         wait = 500;
         this.emit("open", null);
@@ -185,18 +186,18 @@ export class EventStream {
  */
 export class UnbrowseOwner extends OwnerCommands {
   readonly baseUrl: string;
-  private line: Connection;
+  private conn: Connection;
   private fixedToken: boolean;
 
   constructor(opts: UnbrowseOwnerOptions = {}) {
     super();
     this.baseUrl = trimBase(opts.baseUrl ?? env("UNBROWSE_NODE") ?? DEFAULT_NODE);
-    const given = opts.token ?? env("UNBROWSE_OWNER_TOKEN");
-    this.fixedToken = typeof given === "string" && given !== "";
-    this.line = {
+    const tokenOption = opts.token ?? env("UNBROWSE_OWNER_TOKEN");
+    this.fixedToken = typeof tokenOption === "string" && tokenOption !== "";
+    this.conn = {
       baseUrl: this.baseUrl,
       get token() {
-        return typeof given === "function" ? given() : given;
+        return typeof tokenOption === "function" ? tokenOption() : tokenOption;
       },
       timeoutMs: opts.timeoutMs ?? CALL_WAIT_MS,
       fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
@@ -205,18 +206,24 @@ export class UnbrowseOwner extends OwnerCommands {
 
   /** Any owner command by name, with its arguments as the node takes them: `command("activity", { limit: 50 })`. */
   command<T = unknown>(cmd: string, args: Record<string, unknown> = {}, opts: { signal?: AbortSignal } = {}): Promise<T> {
-    return send<T>(this.line, "POST", `/owner/${encodeURIComponent(cmd)}`, { body: args, signal: opts.signal });
+    return send<T>(this.conn, "POST", `/owner/${encodeURIComponent(cmd)}`, { body: args, signal: opts.signal });
   }
 
   /** The node's live events. One connection per stream: share it. */
   events(opts: { onError?: (e: UnbrowseError) => void } = {}): EventStream {
-    return new EventStream(this.line, opts.onError, this.fixedToken);
+    return new EventStream(this.conn, opts.onError, this.fixedToken);
   }
 
   /** The latest picture of a walk as a JPEG; the newest walk's when `walk` is left out. */
   async frame(walk = "", opts: { signal?: AbortSignal } = {}): Promise<Blob> {
-    const res = await send<Response>(this.line, "GET", `/owner/frame?walk=${encodeURIComponent(walk)}`, { raw: true, signal: opts.signal });
-    return res.blob();
+    const res = await send<Response>(this.conn, "GET", `/owner/frame?walk=${encodeURIComponent(walk)}`, { raw: true, signal: opts.signal });
+    try {
+      return await res.blob();
+    } catch (e) {
+      // The picture stopped part way: said as a request that got no answer is.
+      if (opts.signal?.aborted) throw e;
+      throw unanswered(this.conn, this.conn.timeoutMs, undefined, e);
+    }
   }
 
   /** This node's own address alone: where to send it gas (`identity`). */
