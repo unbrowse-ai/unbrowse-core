@@ -55,6 +55,14 @@ pub fn routeHost(r: types.Route) []const u8 {
     return bare(if (std.mem.indexOf(u8, r.root, "://") != null) authority(r.root) else r.site);
 }
 
+/// Where a walk stands, in the dot and word the agent's eye and the Live screen both show.
+pub fn standing(w: ?*const Walk) struct { status: types.Status, word: []const u8 } {
+    const k = w orelse return .{ .status = .idle, .word = "Idle" };
+    const status: types.Status = if (k.failed != null) .fail else if (k.saved != null) .ok else .running;
+    const word = if (k.lost) "Lost sight of this walk" else if (k.failed != null) "Failed" else if (k.saved != null) "Kept a route" else if (k.picked != null) "Keeping" else if (k.scored != null) "Weighing" else "Walking";
+    return .{ .status = status, .word = word };
+}
+
 pub const Walk = struct {
     arena: std.heap.ArenaAllocator,
     id: []const u8,
