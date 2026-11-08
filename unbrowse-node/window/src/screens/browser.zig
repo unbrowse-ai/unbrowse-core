@@ -15,7 +15,6 @@ const App = @import("../app.zig").App;
 const live_screen = @import("live.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
-    const x = look.x(c);
     {
         const h = look.header(c, "Browser", "Your node's browsers, one for each site agents use. Click and type on the page to use it yourself: sign in, enter a code, pass a check. Agents wait while you have the page, and never see what you type.");
         h.end();
@@ -39,7 +38,6 @@ pub fn view(a: *App, c: *ui.Context) void {
         return;
     }
     page(a, c, site, b orelse .{ .site = site });
-    _ = x;
 }
 
 /// The site shown: the one already chosen while it's listed, else the one an agent asked about, else the first.

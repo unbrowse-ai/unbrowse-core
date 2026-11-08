@@ -6,6 +6,7 @@ const ui = nanoui.ui;
 const kit = nanoui.kit;
 const look = @import("../look.zig");
 const Text = @import("../text.zig").Text;
+const types = @import("../types.zig");
 const App = @import("../app.zig").App;
 const money = @import("money.zig");
 
@@ -182,7 +183,7 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
 }
 
 /// Sites the node never learns from.
-fn mapping(a: *App, c: *ui.Context, s: anytype) void {
+fn mapping(a: *App, c: *ui.Context, s: types.Settings) void {
     const sec = section(c, "Mapping", "Sites your node never learns from: a walk there is refused before the browser opens.");
     defer sec.end();
     {

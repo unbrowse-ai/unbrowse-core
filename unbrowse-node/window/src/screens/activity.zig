@@ -110,12 +110,11 @@ pub fn view(a: *App, c: *ui.Context) void {
         return look.emptyOr(c, a.store.failedToLoad(.activity), "Nothing here yet.");
     }
     var list = ui.list(c, .{ .count = rows.items.len, .row_height = row_h });
-    while (list.next()) |i| row(a, c, rows.items[i]);
+    while (list.next()) |i| row(c, rows.items[i]);
     list.end();
 }
 
-fn row(a: *App, c: *ui.Context, r: types.Activity) void {
-    _ = a;
+fn row(c: *ui.Context, r: types.Activity) void {
     const fa = c.alloc();
     const x = look.x(c);
     const failed = std.mem.eql(u8, r.result, "failed");

@@ -13,7 +13,7 @@ const types = @import("../types.zig");
 const App = @import("../app.zig").App;
 
 pub fn view(a: *App, c: *ui.Context, w: *live.Walk, width: f32) void {
-    if (w.saved != null) return card(a, c, w, width);
+    if (w.saved != null) return card(a, c, w);
     if (w.scored) |sc| weighed(c, w, sc.candidates, sc.exchanges, width);
 }
 
@@ -62,8 +62,7 @@ fn reasons(c: *ui.Context, by: []const u8, rs: []const []const u8) void {
 }
 
 
-fn card(a: *App, c: *ui.Context, w: *live.Walk, width: f32) void {
-    _ = width;
+fn card(a: *App, c: *ui.Context, w: *live.Walk) void {
     const x = look.x(c);
     const fa = c.alloc();
     const sv = w.saved.?;
