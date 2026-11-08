@@ -277,6 +277,19 @@ fn edge(called: &Route, other: &Route, read: &Read, base: Option<&url::Url>, ask
         if !binds.iter().any(|b| matches!(b.from, Source::Record { .. })) {
             continue;
         }
+        // Every value that says which record the route reads is the list's to fill, or the list's own: a value its
+        // record or its answer holds (a store every record is in, a year a post's link carries). One shaped like an id
+        // that the list neither fills nor holds (a company's number learned on another company's page) would answer
+        // for that other record whatever the list holds: such a route isn't what the list feeds.
+        let holds = |want: &str| {
+            let in_link = |v: &str| link(base, v).is_some_and(|u| segments(&u).iter().any(|p| p == want));
+            let in_record = anchor.and_then(|r| list.records.get(r)).is_some_and(|rec| rec.iter().any(|(_, v)| Fit::of(v, want).is_some() || in_link(v)));
+            in_record || read.top.iter().any(|(_, v)| Fit::of(v, want).is_some())
+        };
+        let unfilled = |sl: &Slot| !binds.iter().any(|b| b.step == sl.step && b.at == sl.at);
+        if slots.iter().any(|sl| unfilled(sl) && sl.value.as_deref().is_some_and(|v| id_like(v) && !holds(v))) {
+            continue;
+        }
         if best.as_ref().is_none_or(|(f, a)| (anchor.is_some(), binds.len()) > (a.is_some(), f.binds.len())) {
             best = Some((Feed { route: called.id.clone(), records: list.at.clone(), binds, shown: Vec::new(), check: Check::None }, anchor));
         }
@@ -946,6 +959,31 @@ mod tests {
             "form": ["8-K", "10-Q", "10-Q"],
             "primaryDocument": ["net-8k.htm", "cloud-20260930.htm", "cloud-20260630.htm"] } } });
         (doc, subs, answer)
+    }
+
+    /// A search of a company's filings by form, learned on another company's: it takes the form a list's record holds,
+    /// and keeps the other company's number.
+    fn search_by_form(port: u16) -> Route {
+        let query = |key: &str, name: &str, default: &str| json!({ "loc": { "in": "query", "key": key }, "class": "input", "name": name, "secret": false, "default": default });
+        route(
+            "search",
+            "127.0.0.1",
+            &format!("http://127.0.0.1:{port}/cgi-bin/browse-edgar?action={{action}}&CIK={{CIK}}&type={{type}}"),
+            json!([query("action", "action", "getcompany"), query("CIK", "CIK", "0001318605"), query("type", "type", "10-Q")]),
+            json!([input("action", "getcompany"), input("CIK", "0001318605"), input("type", "10-Q")]),
+        )
+    }
+
+    /// A route that a list's record fills only in part, leaving a value shaped like an id as it was learned (another
+    /// company's number), would answer for that other record whatever the list holds: the list doesn't feed it.
+    #[test]
+    fn a_route_left_holding_another_records_id_is_never_fed() {
+        store::scratch_home("feeds-another-id");
+        let (_, subs, answer) = filings(9);
+        store::save_route(&search_by_form(9)).unwrap();
+        let (next, pending) = follow(&subs, &answer, &asked_for_cloudflare());
+        assert!(next.is_empty() && pending.is_empty(), "{next:?}");
+        assert!(store::load_route("search").unwrap().feeds.is_empty());
     }
 
     fn asked_for_cloudflare() -> HashMap<String, String> {
