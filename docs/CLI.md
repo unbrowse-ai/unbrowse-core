@@ -248,7 +248,8 @@ password is the window's alone.
 | `vault rotate <site> <account>` | A new derived password; the old one is gone, and the site isn't told |
 | `vault code <site> <account>` | The one-time code key from stdin (`otpauth://` or the secret) |
 | `vault import <export \| ->` | A browser's or password manager's export: passwords from a CSV or JSON, passkeys from a JSON that holds them. A login saved in an Android app comes in under the website whose `assetlinks.json` names the app, once the owner allows the app-to-site list the node shows (a site claims an app on its own). Prints counts and what it left out; says to delete the export |
-| `vault card add <label>` | A card from stdin, one line each: number, expiry (MM/YY), security code, name. Never from the command line |
+| `vault card add <label>` | A card from stdin, one line each: number, expiry (MM/YY), name, and the security code before the name only while the vault keeps codes. Never from the command line |
+| `vault card codes [on \| off]` | Whether the vault keeps cards' security codes, off by default. Card rules (PCI DSS) forbid keeping a code after a payment is authorised, even encrypted. Off, you type the code at each checkout; on (asks you first), a card added from then on keeps it and agents pay with it without you. Off forgets every kept code at once |
 | `vault card limit <card> <site> <per payment> [per day]` | What agents may pay with a card on a site without asking; asks you first. A `<per payment>` of 0 takes the limit away |
 | `vault card limits` | Each limit, and what went out today |
 | `vault card remove <label>` | Removes the card |
