@@ -61,10 +61,10 @@ export class Browser {
 
   /** Any command the node's browser takes, word by word: `run("get", "attr", "@e2", "href")`. */
   async run(...args: string[]): Promise<BrowseReply> {
-    return this.runWaiting(args);
+    return this.runWithin(args);
   }
 
-  private async runWaiting(args: string[], timeoutMs?: number): Promise<BrowseReply> {
+  private async runWithin(args: string[], timeoutMs?: number): Promise<BrowseReply> {
     const reply = await this.node.browse(args, { site: this.site, goal: this.goal, session: this.session, timeoutMs });
     if (reply.site) this.site = reply.site;
     for (const r of reply.learned) {
@@ -215,7 +215,7 @@ export class Browser {
    */
   eval(js: string, opts: { timeoutMs?: number } = {}): Promise<BrowseReply> {
     if (opts.timeoutMs === undefined) return this.run("eval", js);
-    return this.runWaiting(["eval", "--timeout", String(opts.timeoutMs), js], opts.timeoutMs + 60_000);
+    return this.runWithin(["eval", "--timeout", String(opts.timeoutMs), js], opts.timeoutMs + 60_000);
   }
 
   /** A screenshot, saved on the node's machine; the reply's `output` says where. */
@@ -237,7 +237,7 @@ export class Browser {
     const args = ["ask_owner", why];
     if (opts.timeoutS !== undefined) args.push("--timeout", String(opts.timeoutS));
     // The node answers once the owner does: the request waits a little longer than the ask.
-    return this.runWaiting(args, (Math.min(opts.timeoutS ?? 300, 1800) + 30) * 1000);
+    return this.runWithin(args, (Math.min(opts.timeoutS ?? 300, 1800) + 30) * 1000);
   }
 
   /** Close the site's browser. The node learns the flow first, while the browser still holds its session. */

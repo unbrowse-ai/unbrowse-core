@@ -1,7 +1,7 @@
 import { Browser, type BrowserOptions } from "./browser.js";
 import { CALL_WAIT_MS, primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
 import type * as W from "./generated.js";
-import { DEFAULT_NODE, errorFor, env, noAgentToken, send, trimBase, type Line } from "./http.js";
+import { DEFAULT_NODE, errorFor, env, noAgentToken, send, trimBase, type Connection } from "./http.js";
 import type { Found, StartOptions, Started } from "./start.js";
 import type { AnswerField, LinkPreview, BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
@@ -160,7 +160,7 @@ function toLearned(r: W.LearnedRoute): LearnedRoute {
 export class UnbrowseNode {
   /** The browsing session this client's pages belong to (`session` in the options). */
   readonly session: string;
-  private line: Line;
+  private line: Connection;
   /** The node process this client started, which `close()` stops. */
   private started: Started | null = null;
   /** How to find or start the node when it's gone (`autoStart`, or `start`'s options); null when this never starts one. */
@@ -315,13 +315,14 @@ export class UnbrowseNode {
    * Routes this agent could verify to earn from their pools (spec §74), when the owner turned on Earn from routes I
    * use: ranked by what a UNB staked there can expect from the pool over the next window, less one check
    * (`net_per_unb`), each with the live entries to check through. The entry picked is the one the wallet answers for.
+   * The node's record as it sends it, in its snake case.
    */
-  async candidates() {
+  async candidates(): Promise<W.Candidates> {
     return this.primitive("unbrowse_verify_candidates", {});
   }
 
   /** Stakes `amount` UNB of the owner's bond on `route` and checks it through `entry`; `amount` 0 takes it off. */
-  async verify(route: string, entry: string, amount: number) {
+  async verify(route: string, entry: string, amount: number): Promise<W.Verified> {
     return this.primitive("unbrowse_verify", { route, entry, amount });
   }
 

@@ -406,11 +406,13 @@ try {
 | `NodeUnavailableError` | `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
 | `NodeConnectionError` | `unreachable` | 0 | The node isn't running at `baseUrl` |
 | `NodeTimeoutError` | `timeout` | 0 | No answer within `timeoutMs` |
+| `UnbrowseError` | `unsupported` | 0 | The client's own: the node is too old for what was asked (`do`'s `browser: "never"`, `doPages`), or answered in a shape the method can't read. Nothing is sent once it's known |
 
 ## HTTP
 
 Each method is one request to the node's agent API, authenticated with `Authorization: Bearer <token>`. Request
-bodies use the API's snake case; results come back camel-cased.
+bodies use the API's snake case; results come back camel-cased, except where they are the node's own records, handed
+on as it sends them (`wire.*`): `candidates()`, `verify()`, `answerBounty()` and a call's `bounties`.
 
 | Method | Route |
 |---|---|
