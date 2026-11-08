@@ -147,6 +147,10 @@ pub enum Written {
     Percent,
     /// In an address, with a plus for each space.
     Plus,
+    /// In capitals: a code the page's address writes small (`dcity=sin`) and the call sends the site's way (`SIN`).
+    Upper,
+    /// In small letters, where the page writes it in capitals.
+    Lower,
 }
 
 impl Written {
@@ -157,6 +161,8 @@ impl Written {
             Written::Json => serde_json::to_string(value).ok().and_then(|s| Some(s.strip_prefix('"')?.strip_suffix('"')?.to_string())).unwrap_or_default(),
             Written::Percent => percent_encoding::utf8_percent_encode(value, ADDRESS).to_string(),
             Written::Plus => percent_encoding::utf8_percent_encode(value, ADDRESS).to_string().replace("%20", "+"),
+            Written::Upper => value.to_uppercase(),
+            Written::Lower => value.to_lowercase(),
         }
     }
 }
@@ -238,6 +244,12 @@ fn held_in(slot: &Slot, inputs: &[crate::trace::Input]) -> Vec<Held> {
         if address {
             forms.push((i.value.clone(), Written::Percent));
         }
+        // A site may write a caller's code its own way (case aside, as a path piece is read): the call then sends it so.
+        if !json && !address {
+            forms.push((Written::Upper.write(&i.value), Written::Upper));
+            forms.push((Written::Lower.write(&i.value), Written::Lower));
+        }
+        forms.retain(|(sits, w)| !matches!(w, Written::Upper | Written::Lower) || *sits != i.value);
         forms.dedup_by(|a, b| a.0 == b.0);
         for (sits, written) in forms {
             if !stands_in(&slot.value, &sits).is_empty() && !out.iter().any(|h: &Held| h.sits == sits) {
@@ -1697,6 +1709,11 @@ mod held_tests {
         assert_eq!((page[0].sits.as_str(), page[0].written), ("tiny%20house", Written::Percent));
         let plus = held_in(&slot(Loc::Query("from".into()), "/s?k=tiny+house"), &asked("tiny house"));
         assert_eq!((plus[0].sits.as_str(), plus[0].written), ("tiny+house", Written::Plus));
+        // A code the page's address writes small, sent in capitals, is the caller's, and goes in in capitals.
+        let code = held_in(&slot(Loc::Json("/journey/0/departCode".into()), "SIN"), &asked("sin"));
+        assert_eq!((code[0].sits.as_str(), code[0].written), ("SIN", Written::Upper));
+        assert_eq!(code[0].written.write("kul"), "KUL");
+        assert!(held_in(&slot(Loc::Json("/note".into()), "Sin City"), &asked("sin")).is_empty(), "only a value in one case is the caller's code");
     }
 
     /// A value is found only where it stands whole, and never where it could be anything or must not stay.
