@@ -25,7 +25,8 @@ export type UnbrowseOwnerOptions = {
  */
 export function checkBountyAmount(amount: number): void {
   if (!Number.isFinite(amount) || amount <= 0 || !Number.isInteger(amount) || amount % BOUNTY_UNIT !== 0) {
-    throw errorFor(`a bounty stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); ${amount} isn't one`, 0, "bad_request");
+    const n = (k: number) => (BOUNTY_UNIT * k).toLocaleString("en-US");
+    throw errorFor(`a bounty stake is a whole number of ${n(1)} UNB (${n(1)}, ${n(2)}, ${n(3)}, …); ${amount} isn't one`, 0, "bad_request");
   }
 }
 
