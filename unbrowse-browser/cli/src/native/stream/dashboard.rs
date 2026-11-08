@@ -344,7 +344,7 @@ fn access_token_matches(request: &str, local_port: u16) -> bool {
 /// loopback session cookie; anything else is refused.
 fn local_login_response(request: &str, local_port: u16) -> Option<String> {
     let (method, target) = parse_request_method_and_path(request);
-    let (path, Some(query)) = super::super::secrets::split_target(&target) else {
+    let (path, Some(query)) = super::super::secrets::split_target(target) else {
         return None;
     };
     if method != "GET" || path != "/" {
