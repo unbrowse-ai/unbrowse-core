@@ -532,7 +532,7 @@ pub const App = struct {
         return if (a.store.get(.chain_status)) |ch| std.mem.eql(u8, ch.network, "devnet") else false;
     }
 
-    /// The header's word for payments (App.tsx's badge), as the node says they stand (`money::payments`): none while a
+    /// The header's word for payments, as the node says they stand (`money::payments`): none while a
     /// live network's payments run.
     pub fn paymentsWord(a: *App) ?[]const u8 {
         const ch = a.store.get(.chain_status) orelse return "Starting";
@@ -548,7 +548,7 @@ pub const App = struct {
     }
 
     /// Why the money isn't up, as the Money and Home screens say it: the devnet's local chain, or a live network's
-    /// payments (Wallet.tsx `notUp`).
+    /// payments.
     pub fn chainDownWord(a: *App) []const u8 {
         const ch = a.store.get(.chain_status) orelse return "Starting";
         if (a.devnet()) return if (ch.@"error" != null) "The local chain didn't start" else "Starting the local chain…";

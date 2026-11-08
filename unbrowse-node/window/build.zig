@@ -13,22 +13,16 @@ pub fn build(b: *std.Build) void {
     }) });
     // A window of its own on Windows, without a console window beside it.
     if (target.result.os.tag == .windows) exe.subsystem = .windows;
-    // The web window's build (app/ui/dist), for `--web` in a build run from this tree.
-    const options = b.addOptions();
-    options.addOptionPathUntracked("ui_dist", b.path("../app/ui/dist"));
-    exe.root_module.addOptions("build_options", options);
     // The U-magnet (app/icons, drawn by make.sh): the Dock's icon while the window runs.
     exe.root_module.addAnonymousImport("app_icon", .{ .root_source_file = b.path("../app/icons/icon.png") });
     art(b, exe.root_module);
     b.installArtifact(exe);
 
-    // `zig build app`: Unbrowse.app in zig-out, for the Dock and Finder: the window, its icon, and the web window's
-    // build in Resources (run `bun run build` in app/ui first), since an app the Finder or `open` starts runs from /.
+    // `zig build app`: Unbrowse.app in zig-out, for the Dock and Finder: the window and its icon.
     // `-Dversion=1.2.3` stamps the bundle; the release workflow passes the tag's version.
     const version = b.option([]const u8, "version", "The version Unbrowse.app reports (default 0.1.0)") orelse "0.1.0";
     const bundle = b.addWriteFiles();
     _ = bundle.addCopyFile(exe.getEmittedBin(), "Contents/MacOS/unbrowse-window");
-    _ = bundle.addCopyDirectory(b.path("../app/ui/dist"), "Contents/Resources/ui", .{});
     _ = bundle.addCopyFile(b.path("../app/icons/AppIcon.icns"), "Contents/Resources/AppIcon.icns");
     _ = bundle.add("Contents/Info.plist", b.fmt(
         \\<?xml version="1.0" encoding="UTF-8"?>
@@ -74,11 +68,11 @@ pub fn build(b: *std.Build) void {
     b.step("test", "Run the tests").dependOn(&run_tests.step);
 }
 
-/// The web window's art (app/ui/src/art), the one copy both windows draw: the U mark and Uni in each of the film's
-/// moods, as `art_mark` and `uni_<mood>` (src/art.zig).
+/// The window's art (src/art): the U mark and Uni in each of the film's moods, as `art_mark` and `uni_<mood>`
+/// (src/art.zig).
 fn art(b: *std.Build, m: *std.Build.Module) void {
-    m.addAnonymousImport("art_mark", .{ .root_source_file = b.path("../app/ui/src/art/mark.png") });
+    m.addAnonymousImport("art_mark", .{ .root_source_file = b.path("src/art/mark.png") });
     inline for (.{ "neutral", "happy", "sleepy", "nervous", "surprised", "idea", "thinking", "proud", "determined" }) |mood| {
-        m.addAnonymousImport("uni_" ++ mood, .{ .root_source_file = b.path("../app/ui/src/art/uni-" ++ mood ++ ".png") });
+        m.addAnonymousImport("uni_" ++ mood, .{ .root_source_file = b.path("src/art/uni-" ++ mood ++ ".png") });
     }
 }

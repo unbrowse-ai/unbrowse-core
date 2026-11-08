@@ -391,7 +391,7 @@ node holds. An entry it holds none of stands alone (`route_of_entry`) until it r
 - `unbrowse_search` gives every network route a `reputation` object: `default`, `unverified`, `counted_uses`,
   `pass_rate`, `unavailable` (off the ranking, R7.12) and `version`.
 - Within one route the default fills the first place its entries won.
-- The owner command `entries` (both windows show it on the Leaderboard, under "Routes on the network") lists every
+- The owner command `entries` (the window shows it on the Leaderboard, under "Routes on the network") lists every
   route on the chain with its live entries, the default first.
 
 **What this means today.** No failure reaches the chain, so `F` is 0 everywhere, and the pass rate measures decayed,

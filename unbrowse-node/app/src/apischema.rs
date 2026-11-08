@@ -1,6 +1,6 @@
 //! The shapes the node's two APIs answer with, as JSON Schema: the agent API's primitives (`api::PRIMITIVES`) and the
 //! owner's commands (`commands::OWNER_COMMANDS`) name these by `{"$ref": "#/types/<Name>"}`. `agent-api.json` carries
-//! them, so the SDKs and the web window's allowlist can be written from that one file. Each type keeps the name the
+//! them, so the SDKs can be written from that one file. Each type keeps the name the
 //! TypeScript SDK exports it under, and the fields as the node sends them (snake case, as on the wire): where the two
 //! differ, the node is the truth, and the tests check real answers against these (`check`).
 // The node itself reads none of this: `api::manifest` writes it out, from a test.

@@ -30,7 +30,6 @@ input schemas: `unbrowse/ai-sdk`, `unbrowse/langchain`, `unbrowse/mastra` and `u
 for each.
 
 Both also have the owner's client (`UnbrowseOwner`): everything the Unbrowse window does, with the owner's token.
-The node's web window (`unbrowse-node/app/ui`) is built on the TypeScript one.
 
 For the hosted API at unbrowse.ai, use [`@unbrowse/sdk`](https://www.npmjs.com/package/@unbrowse/sdk) instead.
 

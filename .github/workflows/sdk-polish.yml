@@ -78,8 +78,8 @@ jobs:
           prompt: |
             The node's machine-readable API, unbrowse-node/agent-api.json, changed on main (commit ${{ github.sha }}).
             The generator (unbrowse-sdk/codegen/generate.py) has already rewritten the files it owns:
-            unbrowse-sdk/typescript/src/generated.ts, unbrowse-sdk/python/src/unbrowse/_generated.py and
-            unbrowse-node/window/src/door_commands.zig. Those files are the generator's: never edit them by hand.
+            unbrowse-sdk/typescript/src/generated.ts and unbrowse-sdk/python/src/unbrowse/_generated.py. Those files
+            are the generator's: never edit them by hand.
             If one looks wrong, the fix belongs in the node's registries or in generate.py, and you say so in the
             pull request rather than patching the output.
 
