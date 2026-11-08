@@ -1,5 +1,5 @@
 //! Every dial a behaviour asks for by peer opens a port of its own (`OwnPort`), as every dial the node makes itself
-//! does (`node.rs`).
+//! does (`node/`).
 //!
 //! libp2p dials over TCP from the port the node listens on unless told otherwise. Two dials between the same pair of
 //! listening ports are then the same connection: two nodes that dial each other at the same moment open one TCP

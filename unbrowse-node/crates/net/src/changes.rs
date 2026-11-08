@@ -9,7 +9,7 @@
 //!   (`wire.rs`).
 //! - A notice (`Change`) names the site, what changed, the entries and when. Gossipsub signs it with the publishing
 //!   node's key, and only signed notices are read (`ValidationMode::Strict`); its source must count, as a provider
-//!   record's must (`node.rs`).
+//!   record's must (`node/`).
 //! - The topic scores its peers with gossipsub's own peer scoring (`score`), tuned for a topic that carries a few notices
 //!   a day: see `topic_score` for each parameter and why.
 
