@@ -350,7 +350,6 @@ fn every_class_the_report_names_has_its_gate() {
         // credential and the calls that spend it are the same client.
         // A route that names its contributor goes out as the caller's to fill, and a shared route mints only on its
         // own site, only when the owner allows it.
-        ("app/src/learn.rs", "an_answer_of_records_beats_one_of_identifiers"),
         ("app/src/recipe.rs", "a_value_that_names_the_contributor_goes_out_as_the_callers"),
         ("app/src/recipe.rs", "a_route_shares_an_account_key_as_a_parameter"),
         ("crates/learn/src/client.rs", "a_shared_route_mints_only_on_its_own_site_and_only_when_allowed"),

@@ -13,6 +13,7 @@
 //! bundle on disk. A machine without one answers `None`, and the call goes to the browser as it always did.
 
 use std::collections::HashMap;
+use std::io::BufRead;
 use std::process::Command;
 
 use crate::replay::Request;
@@ -64,6 +65,39 @@ class XHR {
   addEventListener() {}
 }
 const F = spec.fingerprint || {};
+// The page's own network: a fetch it makes while signing is answered by the node (its session, its transport, its
+// rule), never by this process, so the request leaves as the client the token is bound to.
+const net = spec.netPort ? require('net') : null;
+const bridge = (r) => new Promise((resolve) => {
+  if (!net) { resolve(null); return; }
+  const s = net.connect(spec.netPort, '127.0.0.1');
+  let buf = ''; let done = false;
+  const finish = (v) => { if (!done) { done = true; try { s.destroy(); } catch (e) {} resolve(v); } };
+  s.setTimeout(4000);
+  s.on('connect', () => s.write(JSON.stringify(Object.assign({ token: spec.netToken }, r)) + '\n'));
+  s.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) { let v = null; try { v = JSON.parse(buf.slice(0, i)); } catch (e) {} finish(v); } });
+  s.on('timeout', () => finish(null));
+  s.on('error', () => finish(null));
+});
+const responseOf = (r) => {
+  const h = new Map((r && r.headers) || []);
+  const body = (r && r.body) || '';
+  return { ok: !!(r && r.status >= 200 && r.status < 300), status: (r && r.status) || 0,
+    headers: { get: (k) => (h.has(String(k).toLowerCase()) ? h.get(String(k).toLowerCase()) : null), forEach: (f) => h.forEach((v, k) => f(v, k)) },
+    text: async () => body, json: async () => JSON.parse(body || '{}'), clone() { return this; } };
+};
+const doFetch = async (input, init) => {
+  const url = typeof input === 'object' && input && input.url ? input.url : input;
+  const i = init || (typeof input === 'object' ? { method: input.method, headers: input.headers, body: input.body } : {});
+  record(url, i);
+  if (net) {
+    let abs = String(url);
+    try { abs = new URL(String(url), spec.pageUrl).href; } catch (e) {}
+    const r = await bridge({ method: text(i.method || 'GET').toUpperCase(), url: abs, headers: headersOf(i.headers), body: i.body == null ? null : text(i.body) });
+    if (r && r.status) return responseOf(r);
+  }
+  return response();
+};
 const store = (seed) => {
   const m = new Map(Object.entries(seed || {}));
   return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => void m.set(k, text(v)), removeItem: (k) => void m.delete(k), clear: () => m.clear(), key: (i) => Array.from(m.keys())[i] ?? null, get length() { return m.size; } };
@@ -175,7 +209,7 @@ const g = {
   chrome: { runtime: {}, loadTimes: noop, csi: noop, app: { isInstalled: false } },
   history: { length: 1, state: null, pushState: noop, replaceState: noop, back: noop, forward: noop, go: noop },
   localStorage: store(spec.localStorage), sessionStorage: store(spec.sessionStorage),
-  fetch: async (input, init) => { record(typeof input === 'object' && input && input.url ? input.url : input, init || (typeof input === 'object' ? { method: input.method, headers: input.headers, body: null } : {})); return response(); },
+  fetch: doFetch,
   XMLHttpRequest: XHR,
   addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true,
   requestAnimationFrame: (f) => setTimeout(() => f(Date.now()), 16), cancelAnimationFrame: noop,
@@ -220,21 +254,35 @@ pub struct Signed {
 /// whole request travels back, not just its headers. None when the runtime is missing or no such call is made.
 /// `storage` is what the page had in front of it when it signed (its `localStorage` and `sessionStorage`, carried on
 /// the session): a bundle that keeps its key or a nonce there reads it back here.
+/// A fetch a page's script makes while it signs, served by the caller: the node answers it with the call's session,
+/// its transport and its rule, so the script's network is the client the token is bound to. A sandbox that fetched by
+/// itself would leave from another address and without the jar.
+pub type Net<'a> = dyn FnMut(&Request) -> Result<crate::trace::Exchange, String> + 'a;
+
+/// The request the page's scripts make when booted at `page_url`, read as the answer to `asked`: the call at the same
+/// method and path. Its body is the page's own (a signature is bound to it, and the page's ids are in it), so the
+/// whole request travels back, not just its headers. None when the runtime is missing or no such call is made.
+/// `storage` is what the page had in front of it when it signed (its `localStorage` and `sessionStorage`, carried on
+/// the session): a bundle that keeps its key or a nonce there reads it back here.
 #[allow(clippy::too_many_arguments)]
-pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value) -> Option<Signed> {
-    sign_with(runtime().as_deref(), SETTLE_MS, bundle, page_url, asked, cookies, storage, html, fingerprint)
+pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<Signed> {
+    sign_with(runtime().as_deref(), SETTLE_MS, bundle, page_url, asked, cookies, storage, html, fingerprint, net)
 }
 
 /// The same, in a named runtime with the page's scripts given `settle_ms` to boot: the seam tests use it directly so
 /// no test has to change the process's environment under another.
 #[allow(clippy::too_many_arguments)]
-pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value) -> Option<Signed> {
+pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<Signed> {
     let program = program?;
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("unbrowse-sign-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
     let written = (|| -> Option<Signed> {
+        // The line the page's own fetches come back through: loopback only, one run, one token.
+        let listener = net.as_ref().and_then(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).ok());
+        let port = listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port());
+        let token = port.map(|_| format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
         let spec = serde_json::json!({
             "pageUrl": page_url,
             "cookies": cookies,
@@ -242,6 +290,8 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
             "sessionStorage": storage.session,
             "html": html,
             "fingerprint": fingerprint,
+            "netPort": port,
+            "netToken": token,
             "settleMs": settle_ms,
             "scriptMs": settle_ms,
         });
@@ -249,14 +299,23 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
         std::fs::write(dir.join("harness.js"), HARNESS).ok()?;
         std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
         std::fs::write(dir.join("scripts.json"), serde_json::Value::Array(scripts).to_string()).ok()?;
-        let out = Command::new(program)
-            .arg(dir.join("harness.js"))
+        let out_path = dir.join("out.json");
+        let stdout = std::fs::File::create(&out_path).ok()?;
+        let mut cmd = Command::new(program);
+        cmd.arg(dir.join("harness.js"))
             .arg(dir.join("spec.json"))
             .arg(dir.join("scripts.json"))
             .current_dir(&dir)
-            .output()
-            .ok()?;
-        let said: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+            .stdout(std::process::Stdio::from(stdout))
+            .stderr(std::process::Stdio::null())
+            .stdin(std::process::Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms + 5_000);
+        let said = match (listener, net, token.as_deref()) {
+            (Some(l), Some(fetch), Some(tok)) => serve(&mut child, l, &out_path, fetch, tok, deadline),
+            _ => wait_out(&mut child, &out_path, deadline),
+        }?;
+        let said: serde_json::Value = serde_json::from_str(&said).ok()?;
         let asked_path = asked.url.path();
         let made = said.get("requests")?.as_array()?.iter().find(|r| {
             let url = r.get("url").and_then(|u| u.as_str()).unwrap_or_default();
@@ -276,6 +335,85 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
     })();
     let _ = std::fs::remove_dir_all(&dir);
     written
+}
+
+/// Runs the child, answering the page's own fetches on `listener`, until it exits or `deadline` passes.
+fn serve(child: &mut std::process::Child, listener: std::net::TcpListener, out: &std::path::Path, net: &mut Net<'_>, token: &str, deadline: std::time::Instant) -> Option<String> {
+    listener.set_nonblocking(true).ok()?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {}
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+        match listener.accept() {
+            Ok((mut s, _)) => {
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let mut line = String::new();
+                let cloned = s.try_clone().ok();
+                let read = cloned.map(|c| std::io::BufReader::new(c).read_line(&mut line));
+                if read.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|n| *n > 0)) {
+                    let reply = answer(&line, token, net);
+                    let _ = std::io::Write::write_all(&mut s, reply.as_bytes());
+                    let _ = std::io::Write::write_all(&mut s, b"\n");
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    std::fs::read_to_string(out).ok()
+}
+
+/// Runs the child to its end, or kills it at `deadline`.
+fn wait_out(child: &mut std::process::Child, out: &std::path::Path, deadline: std::time::Instant) -> Option<String> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    std::fs::read_to_string(out).ok()
+}
+
+/// One fetch from the page: the caller makes it, and this answers the sandbox with what came back. A line without the
+/// run's token, or one that doesn't parse, is answered empty: the script gets nothing rather than someone else's call.
+fn answer(line: &str, token: &str, net: &mut Net<'_>) -> String {
+    let empty = || "{\"status\":0,\"headers\":[],\"body\":\"\"}".to_string();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { return empty() };
+    if v.get("token").and_then(|t| t.as_str()) != Some(token) {
+        return empty();
+    }
+    let Some(url) = v.get("url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok()) else { return empty() };
+    let req = Request {
+        method: v.get("method").and_then(|m| m.as_str()).unwrap_or("GET").to_string(),
+        url,
+        exchange: usize::MAX,
+        headers: v
+            .get("headers")
+            .and_then(|h| h.as_object())
+            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
+            .unwrap_or_default(),
+        body: v.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
+    };
+    match net(&req) {
+        Ok(ex) => serde_json::json!({
+            "status": ex.status,
+            "headers": ex.response_headers.iter().map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect::<Vec<_>>(),
+            "body": ex.response_body.unwrap_or_default(),
+        })
+        .to_string(),
+        Err(why) => serde_json::json!({ "status": 0, "headers": [], "body": "", "error": why }).to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -303,7 +441,7 @@ mod tests {
             })();
         "#.into())];
         let asked = request("POST", "https://shop.example/api/search", Some(r#"{"q":"kettle"}"#));
-        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's signed call");
         assert_eq!(signed.url, "https://shop.example/api/search");
         assert_eq!(signed.body.as_deref(), Some(&b"{\"q\":\"kettle\"}".to_vec()[..]));
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
@@ -330,7 +468,7 @@ mod tests {
         "#.into())];
         let storage = Storage { local: [("sign_key".to_string(), "k-9".to_string())].into(), session: Default::default() };
         let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "sid=1; nid=n-7", &storage, "", &serde_json::Value::Null).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "sid=1; nid=n-7", &storage, "", &serde_json::Value::Null, None).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str()).unwrap_or_default();
         // The key and the nonce are what the page had in front of it; the last part says the page wrote a cookie of
         // its own and could read it back (an offset into the jar, never -1).
@@ -357,7 +495,7 @@ mod tests {
         "#.into())];
         let html = r#"<html><head><meta name="csrf-token" content="m-1"></head><body><script id="cfg" type="application/json">{"build":"b-2"}</script></body></html>"#;
         let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, None).expect("the page's signed call");
         let got = |name: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-token"), Some("m-1"));
         assert_eq!(got("x-build"), Some("b-2"));
@@ -387,9 +525,52 @@ mod tests {
             "cores": 10
         });
         let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-fp")).map(|(_, v)| v.as_str()).unwrap_or_default();
         assert_eq!(sig, "data:image/png;base64,AAAA|Apple GPU|1440|10", "{:?}", signed.headers);
+    }
+
+
+    /// A page's script fetches while it signs: the node answers it (the caller here), and the script signs with what
+    /// came back. The sandbox never makes the request itself, so the fetch leaves as the client the token is bound to.
+    #[test]
+    fn a_script_that_fetches_while_it_signs_gets_the_nodes_answer() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (async function () {
+                var r = await fetch('/api/config', { method: 'GET' });
+                var c = await r.json();
+                fetch('/api/search', { method: 'POST', headers: { 'x-key': c.key }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            seen.borrow_mut().push(r.url.path().to_string());
+            if r.url.path() == "/api/config" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(),
+                    url: r.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(r#"{"key":"K7"}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            } else {
+                Err("not asked".into())
+            }
+        };
+        let signed = sign_with(Some("node"), 600, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        assert!(seen.borrow().iter().any(|p| p == "/api/config"), "{:?}", seen.borrow());
+        let key = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-key")).map(|(_, v)| v.as_str());
+        assert_eq!(key, Some("K7"));
     }
 
     /// A page that makes no call at the path asked for answers nothing: the call then goes to the browser, as it
@@ -404,7 +585,7 @@ mod tests {
             fetch('/api/elsewhere', { method: 'POST', headers: { 'x-sig': 'other' }, body: '{}' });
         "#.into())];
         let asked = request("POST", "https://shop.example/api/search", Some(r#"{"q":"kettle"}"#));
-        assert!(sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null).is_none());
+        assert!(sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
     }
 
     /// No runtime, no answer: the bridge says so rather than guessing, and the step keeps going to the browser.
@@ -412,7 +593,7 @@ mod tests {
     fn no_runtime_answers_nothing() {
         let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), "fetch('/api/search')".into())];
         let asked = request("GET", "https://shop.example/api/search", None);
-        assert!(sign_with(None, 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null).is_none());
-        assert!(sign_with(Some("/nonexistent/signing-program"), 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null).is_none());
+        assert!(sign_with(None, 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
+        assert!(sign_with(Some("/nonexistent/signing-program"), 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
     }
 }

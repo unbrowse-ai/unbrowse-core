@@ -74,14 +74,13 @@ The page bridge exists because the sandbox cannot yet be the page. Five gaps, in
    waits on a page whose *API* is worker-driven; the test bank's pages made no worker calls, and none regressed.
 3. **WASM producers.** Carry the wasm modules the page loaded (`Graph.scripts` learns JS today) and instantiate them
    in the sandbox with the captured imports; a producer implemented in wasm is re-run, never decompiled.
-4. **A network in the sandbox.** `fetch`/`XHR` currently return `{}`. Give the producer a real fetch to the route's
-   own site, mediated by the egress rule and the jar (no new hosts), so a bundle that loads a config, a chunk, or a
-   challenge key at signing time can finish. Design: the sandbox child asks a loopback bridge that the *runner* serves
-   for the duration of the signing call; the runner applies the jar, the route's site check and the transport, so the
-   fetch leaves from the pinned address and with the session. A direct fetch from the sandbox would leave from the
-   machine's address and without cookies, which is the divergence the door model exists to remove. Needs
-   `Fetch::sign_request` to take `&mut self` (the bridge updates the jar), a loopback line with a per-run token, and a
-   harness `fetch` that records the call for the signature read-back *and* performs it.
+4. **A network in the sandbox.** *Built*: the sandbox's `fetch` records the call (for the signature read-back) and
+   asks a loopback bridge the runner serves for the signing call; the runner applies `with_session_cookies`, the
+   route's site check and its transport, so the fetch leaves from the pinned address with the session. A per-run token
+   guards the line; a host off the route's site is refused. `Fetch::sign_request` now takes `&mut self`. Gate:
+   `sandbox.rs::a_script_that_fetches_while_it_signs_gets_the_nodes_answer`.
+   What it does not yet cover: an `import()` of a lazily loaded chunk (the sandbox has no module loader), which is
+   why Trip.com's producer still falls to the page bridge.
 5. **Taint-based producer discovery.** `signing::discover` finds a producer by a quoted header name. Generalise:
    from each request field, walk backwards through bodies, headers, storage, DOM and the captured scripts/wasm to
    the code that wrote it (`Class::Script`), including values assembled across several scripts.
@@ -146,5 +145,12 @@ makes that once per TTL, not once per call.
   is 4 MB today).
 - **Sandbox network.** A real fetch from the sandbox widens what a route's scripts can reach; it must be held to the
   route's site and the egress rule, and it must never be able to name another host.
-- **Measurement honesty.** The 22 s Trip.com call is a page bridge plus an SSE stream; the Phase 0 counters will tell
-  the two apart, and the plan's targets are stated per cause.
+- **Measurement honesty.** The Trip.com call is a page bridge plus an SSE stream; the Phase 0 counters tell the two
+  apart, and the plan's targets are stated per cause.
+- **Tie-breaks that cost more than they buy.** A records-shaped score (names/prices beat identifiers) was added to the
+  rule and removed: on Trip.com it promoted a list of fare policies over the itinerary stream, and the route stopped
+  answering flights. The learner's own bytes-and-words rule picked the right call on both Trip.com (83 itineraries)
+  and Carousell (49 titles) once the paging fix was in; the score was not needed.
+- **A stream's completeness beats its latency.** The event-stream read stops on `[DONE]`, the stream's end, 120 s, or
+  60 s of silence — not on a short quiet mark. Trip.com computes the flight list for tens of seconds after its first
+  event; a 2 s quiet cut the answer to the policy list alone.

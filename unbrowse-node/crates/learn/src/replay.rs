@@ -133,7 +133,7 @@ pub trait Fetch {
     /// page kept warm, `crate::signing`) answers with them, and one that can't answers None — the step then goes to
     /// the browser as a step with a computed value always has. `inputs` are the caller's values, which the page is
     /// booted with so its own code asks for what this call asks.
-    fn sign_request(&self, _req: &Request, _inputs: &std::collections::HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+    fn sign_request(&mut self, _req: &Request, _inputs: &std::collections::HashMap<String, String>) -> Option<crate::sandbox::Signed> {
         None
     }
 
@@ -1212,7 +1212,7 @@ mod signing_tests {
             })
         }
 
-        fn sign_request(&self, req: &Request, _inputs: &std::collections::HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+        fn sign_request(&mut self, req: &Request, _inputs: &std::collections::HashMap<String, String>) -> Option<crate::sandbox::Signed> {
             self.signed.borrow_mut().push(req.clone());
             Some(crate::sandbox::Signed {
                 url: req.url.to_string(),
