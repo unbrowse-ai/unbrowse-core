@@ -177,7 +177,8 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // (a strip of featured cards beside the results) is judged wrong for the page, as an agent would, and the page is
     // walked once more: the learner passes that call over and keeps its next pick.
     let mut learned = learned;
-    let mut again = true;
+    // Walks a page is given after its first, once it is judged wrong: more only wake a site's guard.
+    let mut again = 1;
     let learned = loop {
         let deafened = match learned {
             Ok((route, by)) if unbrowse_learn::goal::only_reads(&goal) && !route.write => match deaf_to(node, a, &route, &inputs_for(&route, &url, body.inputs.clone()), &url).await {
@@ -220,8 +221,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             }
             Err(why) => Err(why),
         };
-        let (Some((id, said)), true, Some(page)) = (not_this_page, again, store::page_key(&url)) else { break answered };
-        again = false;
+        let (Some((id, said)), true, Some(page)) = (not_this_page, again > 0, store::page_key(&url)) else { break answered };
         let judged = store::update_route(&id, |r| {
             let kept: Vec<store::WrongPage> = r.judged.wrong.iter().filter(|w| !r.same_page(&w.page, &page)).cloned().collect();
             r.judged.wrong = kept;
@@ -230,10 +230,18 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         if !matches!(judged, Ok(Some(_))) {
             break answered;
         }
-        learned = match learn_page(node, &a.name, &url, &goal).await {
-            // The walk found the same call again: nothing else on the page answers it.
-            Ok((route, _)) if route.wrong_for(&url).is_some() => break answered,
-            other => other,
+        learned = loop {
+            again -= 1;
+            match learn_page(node, &a.name, &url, &goal).await {
+                // The walk found the same call again: walk once more while walks are left, else nothing on the page
+                // answers it.
+                Ok((route, _)) if route.wrong_for(&url).is_some() => {
+                    if again == 0 {
+                        break Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {said}")));
+                    }
+                }
+                other => break other,
+            }
         };
     };
     let mut reply = match learned {
@@ -714,12 +722,18 @@ pub(super) fn says_none_asked(data: &Value, given: &HashMap<String, String>, url
     let path = path.to_lowercase();
     let pieces: Vec<String> = url::Url::parse(url).ok().and_then(|u| u.path_segments().map(|s| s.map(str::to_lowercase).collect())).unwrap_or_default();
     let asked = given.values().cloned().chain(page_values(url));
-    let words: Vec<String> = asked
-        .flat_map(|v| v.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).collect::<Vec<_>>())
-        .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic))
-        .filter(|w| !path.contains(w.as_str()) && !pieces.contains(w))
+    // Each value's words, said together: a value is said where one string says more than half its words (`macbook air`
+    // by `MacBook Air M1`, not by every `Air Purifier`; a sentence by a page that leaves out one code of it).
+    let words: Vec<Vec<String>> = asked
+        .map(|v| {
+            v.split(|c: char| !c.is_alphanumeric())
+                .map(str::to_lowercase)
+                .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic))
+                .filter(|w| !path.contains(w.as_str()) && !pieces.contains(w))
+                .collect::<Vec<_>>()
+        })
+        .filter(|ws| !ws.is_empty())
         .collect();
-    let text = data.to_string().to_lowercase();
     // An empty list says nothing either way: the site may hold nothing for the ask.
     fn lists(v: &Value) -> bool {
         match v {
@@ -728,7 +742,50 @@ pub(super) fn says_none_asked(data: &Value, given: &HashMap<String, String>, url
             _ => false,
         }
     }
-    !words.is_empty() && lists(data) && !words.iter().any(|w| text.contains(w.as_str()))
+    if words.is_empty() || !lists(data) {
+        return false;
+    }
+    // The ask said back whole (a page's record of what it was searched for) is the page repeating its address, not an
+    // answer that says it. It counts when it is a record's, one that holds a number beside it (an item and its id or
+    // price), or when three records of a list or more say it (places each in the city asked for). A word is said where
+    // a word of the string starts with it (`hair` doesn't say `air`).
+    let wholes: Vec<String> = given.values().cloned().chain(page_values(url)).map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()).collect();
+    let mut said = Vec::new();
+    strings(data, false, &mut said);
+    !said.into_iter().map(|(s, counted)| (s.trim().to_lowercase(), counted)).filter(|(s, counted)| *counted || !wholes.contains(s) || records_saying(data, s) >= 3).any(|(s, _)| {
+        let tokens: Vec<&str> = s.split(|c: char| !c.is_alphanumeric()).collect();
+        words.iter().any(|ws| 2 * ws.iter().filter(|w| tokens.iter().any(|t| t.starts_with(w.as_str()))).count() > ws.len())
+    })
+}
+
+/// Every string value in `v`, never its keys, each with whether the object holding it also holds a number.
+fn strings(v: &Value, numbered: bool, out: &mut Vec<(String, bool)>) {
+    match v {
+        Value::String(s) => out.push((s.clone(), numbered)),
+        Value::Array(a) => a.iter().for_each(|x| strings(x, false, out)),
+        Value::Object(o) => {
+            let numbered = o.values().any(Value::is_number);
+            o.values().for_each(|x| strings(x, numbered && x.is_string(), out))
+        }
+        _ => {}
+    }
+}
+
+/// The most records of any one list in `v` that hold the string `s` (compared without case).
+fn records_saying(v: &Value, s: &str) -> usize {
+    fn holds(v: &Value, s: &str) -> bool {
+        match v {
+            Value::String(x) => x.trim().to_lowercase() == s,
+            Value::Array(a) => a.iter().any(|x| holds(x, s)),
+            Value::Object(o) => o.values().any(|x| holds(x, s)),
+            _ => false,
+        }
+    }
+    match v {
+        Value::Array(a) => a.iter().filter(|x| holds(x, s)).count().max(a.iter().map(|x| records_saying(x, s)).max().unwrap_or(0)),
+        Value::Object(o) => o.values().map(|x| records_saying(x, s)).max().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Whether `data` answers the walk rather than this call: an input was given a new value, the answer says the old one,
