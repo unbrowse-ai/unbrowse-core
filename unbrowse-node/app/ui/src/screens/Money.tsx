@@ -9,7 +9,7 @@ import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/componen
 import { Status } from "@/components/quartz/ui/status";
 import { Switch } from "@/components/quartz/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { AddFunds, Agent, Earnings, EarningsLine, Money as MoneyData, OwnerNodes, Restored, WalletGrant, WalletRenew, Wallet as WalletData } from "../core";
+import type { AddFunds, Agent, Earnings, EarningsLine, ListingsSign, ListingToSign, Money as MoneyData, OwnerNodes, Restored, WalletGrant, WalletRenew, Wallet as WalletData } from "../core";
 import { call } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
@@ -56,6 +56,7 @@ export function Money() {
       {m.error && <p className="type-body text-fail-text">{m.error}</p>}
       {/* Above the fold: past that date agents quietly pay from this node's own balance instead. */}
       <RenewBanner />
+      <SignListings />
       <Balance money={d} arrived={arrived} test={state === "test"} />
       <Agents money={d} />
       <EarningsSummary money={d} />
@@ -468,7 +469,7 @@ function IdentityPanel({ settlement, meta }: { settlement: string | null; meta: 
         <ItemGroup>
           <Item>
             <ItemContent>
-              <ItemTitle>This node's wallet, which signs its listings</ItemTitle>
+              <ItemTitle>This node's wallet</ItemTitle>
               <ItemDescription className="font-mono break-all">{me ?? node.identity.error ?? "Reading the key"}</ItemDescription>
             </ItemContent>
             <ItemActions>{me && <CopyButton value={me} label="node address" />}</ItemActions>
@@ -782,6 +783,40 @@ export function RenewBanner() {
 }
 
 /**
+ * The listings this node keeps for the owner's wallet to sign (`listings_to_sign`): it lists under the wallet's identity
+ * and doesn't hold its key, and no agent key signs for it, so the wallet signs each one on the sign-in page, as it sends
+ * its grants. Each is said as the node words it; nothing spreads before it is signed.
+ */
+export function SignListings() {
+  const waiting = useLive<ListingToSign[]>("listings_to_sign", undefined, 30000);
+  const act = useAction();
+  const [sent, setSent] = useState<ListingsSign | null>(null);
+  const all = waiting.data ?? [];
+  if (all.length === 0) return null;
+  return (
+    <Panel>
+      <PanelHeader>
+        <PanelTitle>{all.length === 1 ? "A listing for your wallet to sign" : `${all.length} listings for your wallet to sign`}</PanelTitle>
+        <PanelMeta>Only your wallet signs them; no agent key can</PanelMeta>
+      </PanelHeader>
+      <PanelBody className="gap-2 p-4">
+        {all.map((l) => (
+          <p key={l.id} className="type-body-sm text-text-2">{l.what}</p>
+        ))}
+        <p className="type-body text-text-1">Your wallet signs each one in your browser. Signing sends no transaction and costs nothing. Until you sign, nobody else can find these routes.</p>
+        <div>
+          {sent && sent.asked > 0 ? (
+            <p className="type-body-sm text-text-2">{sent.opened ? "Sign them in the page that opened in your browser." : `Open ${sent.url} to sign them.`}</p>
+          ) : (
+            <Button size="sm" pending={act.busy === "sign"} onClick={async () => setSent((await act.run<ListingsSign>("sign", "listings_sign")) ?? null)}>Sign in my browser</Button>
+          )}
+        </div>
+      </PanelBody>
+    </Panel>
+  );
+}
+
+/**
  * One wallet owning several nodes (spec §76.1): the owner's wallet, its deposit, and every agent key it granted, on this
  * node and its others, each spending from that one deposit up to its own cap. While the wallet hasn't granted this
  * node's keys, the calls it sends to do so: the node can't send them, since a grant is the wallet's own.
@@ -824,7 +859,7 @@ function WalletNodes() {
         )}
         {g && g.calls.length > 0 && (
           <div className="flex flex-col gap-2">
-            <p className="type-body text-text-1">Allow this node's agents to pay from {short(g.wallet)}, in your browser or by sending these yourself. They can only pay, up to their limits: this node still signs its listings with its own key, so a stolen agent key can't put a bond at stake.</p>
+            <p className="type-body text-text-1">Allow this node's agents to pay from {short(g.wallet)}, in your browser or by sending these yourself. They can only pay, up to their limits: your wallet signs every listing itself, so a stolen agent key can't put a bond at stake.</p>
             <div>
               <Button size="sm" pending={act.busy === "grant"} onClick={() => act.run("grant", "wallet_renew")}>Allow in my browser</Button>
             </div>

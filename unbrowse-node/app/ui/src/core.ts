@@ -208,6 +208,10 @@ export type {
   Browsers,
 } from "unbrowse";
 
+/** A listing this node keeps for the owner's wallet to sign, and what opening the signing page answered. */
+export type ListingToSign = import("unbrowse").wire.ListingToSign;
+export type ListingsSign = import("unbrowse").wire.ListingsSign;
+
 /** What agents may pay with a card on a site without asking, and what went out on the day kept (spec §103). */
 export type CardLimit = import("unbrowse").wire.CardLimit;
 

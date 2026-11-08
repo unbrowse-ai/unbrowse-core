@@ -2767,6 +2767,30 @@
       ],
       "additionalProperties": false
     },
+    "ListingsSign": {
+      "title": "ListingsSign",
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "opened": {
+          "type": "boolean"
+        },
+        "asked": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "url",
+        "opened",
+        "asked"
+      ],
+      "additionalProperties": false
+    },
     "Login": {
       "title": "Login",
       "type": "object",
@@ -4412,7 +4436,8 @@
                 "opted_out",
                 "not_run_yet",
                 "queued",
-                "preview"
+                "preview",
+                "unsigned"
               ]
             }
           },
@@ -7305,6 +7330,23 @@
       "sdk": {
         "ts": "signListing",
         "py": "listing_sign"
+      }
+    },
+    {
+      "command": "listings_sign",
+      "description": "Has the owner's wallet sign the listings listings_to_sign names, as it sends its grants: opens the sign-in page in the owner's browser in its signing mode, where the wallet's provider signs each one, and takes each signature back through the site's relay. The node keeps only the wallet's own signature. Up to 8 a page; answers the page's url and how many it asks.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/ListingsSign"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "listingsSign",
+        "py": "listings_sign"
       }
     },
     {

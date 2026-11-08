@@ -188,6 +188,8 @@ function shareWords(r: ShareRoute): ["ok" | "idle" | "warn" | "running" | "waiti
   switch (r.why) {
     case "listed":
       return ["ok", "Shared", null];
+    case "unsigned":
+      return ["waiting", "Waiting for your wallet", "Sign it under Money: until your wallet signs it, nobody else can find it"];
     case "unspread":
       return ["waiting", "Waiting to spread", r.poster ? "Waiting for the reserve's next root" : "Needs a few cents for network fees to post its root"];
     case "local":

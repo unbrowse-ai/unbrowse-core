@@ -66,6 +66,7 @@ pub const sent = [_][]const u8{
     "link_wallet",
     "list_route",
     "listing_sign",
+    "listings_sign",
     "listings_to_sign",
     "mark_broken",
     "money",

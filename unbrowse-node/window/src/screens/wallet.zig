@@ -79,6 +79,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     // Above the fold: past that date agents quietly pay from this node's own balance instead.
     renewBanner(a, c);
+    signBanner(a, c);
     keys(a, c, m);
     earningsSummary(a, c, m);
     advancedFold(a, c);
@@ -304,6 +305,22 @@ fn renewBanner(a: *App, c: *ui.Context) void {
     if (look.primary(c, "Renew", .{ .loading = a.store.isBusy("renew") })) a.store.act(.generic, "renew", "wallet_renew", "{}");
 }
 
+/// The listings this node keeps for the owner's wallet to sign (`listings_to_sign`): it lists under the wallet's
+/// identity and doesn't hold its key, and no agent key signs for it, so the wallet signs each one on the sign-in page,
+/// as it sends its grants. Each is said as the node words it, and nothing spreads before it is signed.
+fn signBanner(a: *App, c: *ui.Context) void {
+    const all = a.store.get(.listings_to_sign) orelse return;
+    if (all.len == 0) return;
+    const p = look.panel(c, if (all.len == 1) "A listing for your wallet to sign" else c.print("{d} listings for your wallet to sign", .{all.len}), "Only your wallet signs them; no agent key can");
+    defer p.end();
+    look.panelBody(c);
+    const b = look.pad(c);
+    defer b.end();
+    for (all) |l| look.small(c, l.what);
+    look.small(c, "Your wallet signs each one in your browser. Signing sends no transaction and costs nothing. Until you sign, nobody else can find these routes.");
+    if (look.primary(c, "Sign in my browser", .{ .loading = a.store.isBusy("sign_listings") })) a.store.act(.generic, "sign_listings", "listings_sign", "{}");
+}
+
 /// The node's own address (the key that signs its writes and pays their gas) and the owner's wallet linked to it,
 /// read from `identity` and `link_status` rather than the chain's wallet reply, so both show while Settlement isn't
 /// deployed: when the owner needs the address to fund it. Settlement's address, once there is one.
@@ -312,7 +329,7 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
     defer p.end();
     look.panelBody(c);
     {
-        const it = look.item(c, "node-address", "This node's wallet", "An Arc wallet made from this node's own key. The node joins the network with it, signs its listings with it, pays its network fees and earns into it, with no sign-in. USDC sent here counts in your balance.");
+        const it = look.item(c, "node-address", "This node's wallet", "An Arc wallet made from this node's own key. The node joins the network with it and pays its network fees from it, with no sign-in. With no wallet of yours linked, it also signs its listings and earns into it; once you link one, it lists and earns under your wallet, which signs each listing. USDC sent here counts in your balance.");
         defer it.end();
         const me = if (a.store.get(.identity)) |i| i.address else "";
         look.mono(c, if (me.len > 0) me else "Reading the key", null);

@@ -482,6 +482,75 @@ pub async fn renew(node: St<'_>) -> Result<Value, String> {
     Ok(json!({ "url": url, "opened": opened, "calls": calls }))
 }
 
+/// The most listings one signing page asks the owner's wallet for: the page's address carries them all.
+const SIGN_AT_ONCE: usize = 8;
+
+/// The sign-in page in its signing mode (`unbrowse-landing` `src/link/sign.ts`): for each listing, the relay's nonce
+/// its signature comes back under, its site, what signing it does and the typed data the wallet signs, as JSON in the
+/// fragment, so none of it reaches a server's log. `wallet` is the one that must sign: the page refuses another.
+pub fn sign_page(site: &str, node: &str, wallet: &str, items: &[(String, crate::listing::ToSign)]) -> String {
+    let list: Vec<Value> = items.iter().map(|(nonce, t)| json!({ "nonce": nonce, "site": t.site, "what": t.what, "typed_data": t.typed_data })).collect();
+    let text = serde_json::to_string(&list).unwrap_or_default();
+    let sign = percent_encoding::utf8_percent_encode(&text, percent_encoding::NON_ALPHANUMERIC);
+    format!("{site}/link/#node={}&wallet={}&sign={sign}", node.to_lowercase(), wallet.to_lowercase())
+}
+
+/// `listings_sign`: has the owner's wallet sign the listings this node keeps for it (`listings_to_sign`), the way it
+/// sends its grants (`renew`): the sign-in page opens in the owner's browser in its signing mode, the wallet's provider
+/// signs each listing there, and each signature comes back through the site's relay under a nonce of its own. The node
+/// takes only the wallet's own signature (`listing::sign_waiting`), so the page, or whoever serves it, can't sign for
+/// the wallet. A wallet of the owner's own signs the typed data `listings_to_sign` gives and hands it to `listing_sign`.
+pub async fn sign_listings(node: St<'_>) -> Result<Value, String> {
+    let me = crate::identity(node)?.address;
+    let waiting = crate::owner_nodes::to_sign(node).await?;
+    let Some(wallet) = waiting.first().map(|t| t.wallet.clone()) else {
+        return Ok(json!({ "url": null, "opened": false, "asked": 0 }));
+    };
+    let mut items = Vec::new();
+    for t in waiting.into_iter().take(SIGN_AT_ONCE) {
+        items.push((nonce()?, t));
+    }
+    let site = reachable_site().await;
+    let url = sign_page(&site, &me, &wallet, &items);
+    let opened = open(&url).is_ok();
+    let asked = items.len();
+    let n = node.clone();
+    let wanted: Vec<(String, String)> = items.into_iter().map(|(nonce, t)| (nonce, t.id)).collect();
+    tokio::spawn(async move { collect_signatures(&n, &site, wanted, WAIT).await });
+    Ok(json!({ "url": url, "opened": opened, "asked": asked }))
+}
+
+/// Asks the site's relay for each listing's signature, `(nonce, listing id)`, until every one is in or `wait` runs
+/// out, and hands each to the node (`owner_nodes::sign_listing`), which takes only the wallet's own. A relay answer
+/// that isn't one is said, and that listing keeps waiting for the owner.
+async fn collect_signatures(node: St<'_>, site: &str, mut wanted: Vec<(String, String)>, wait: Duration) {
+    let client = reqwest::Client::new();
+    let started = Instant::now();
+    while !wanted.is_empty() && started.elapsed() < wait {
+        let mut left = Vec::new();
+        for (nonce, id) in wanted {
+            let got = client.get(format!("{site}/relay/{nonce}")).timeout(Duration::from_secs(10)).send().await;
+            let signed = match got.ok().filter(|r| r.status().is_success()) {
+                Some(r) => r.json::<Signed>().await.ok(),
+                None => None,
+            };
+            match signed {
+                Some(s) => {
+                    if let Err(e) = crate::owner_nodes::sign_listing(node, &id, &s.signature).await {
+                        eprintln!("listing: the signature the sign-in page handed back for {id} wasn't taken: {e}");
+                    }
+                }
+                None => left.push((nonce, id)),
+            }
+        }
+        wanted = left;
+        if !wanted.is_empty() {
+            tokio::time::sleep(Duration::from_secs(2).min(wait)).await;
+        }
+    }
+    node.events.emit("activity", ());
+}
+
 /// What follows a link, by the site or by the owner's own wallet: the node is on the network from now on, if it wasn't (R1.35).
 /// It tells the site (with telemetry on), says once what signing in does, and wakes what waited on it: joining the peer
 /// network, which registers the identity; the agents' spending keys, granted on the chain; and listing.
@@ -695,6 +764,35 @@ mod tests {
 
     /// Held by a test that waits on the relay: the sign-in under way is one for the whole process.
     static RELAY_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The signing page carries each listing with a nonce of its own, the typed data its wallet signs whole, and the
+    /// wallet that must sign, all in the fragment, which no server logs.
+    #[test]
+    fn the_signing_page_carries_each_listing_under_a_nonce_of_its_own() {
+        let item = |id: &str| crate::listing::ToSign {
+            id: id.into(),
+            route_id: "r1".into(),
+            site: "shop.example".into(),
+            description: "Search & find: \"items\"".into(),
+            version: 1,
+            price_usdc: None,
+            wallet: "0xFEED".into(),
+            what: "Share your route".into(),
+            typed_data: json!({ "primaryType": "Listing", "message": { "version": "4294967297" } }),
+        };
+        let items = vec![(nonce().unwrap(), item("0x01")), (nonce().unwrap(), item("0x02"))];
+        let url = sign_page("https://unbrowse.ai", "0xABC", "0xFEED", &items);
+        let (page, fragment) = url.split_once('#').unwrap();
+        assert_eq!(page, "https://unbrowse.ai/link/");
+        let field = |k: &str| fragment.split('&').find_map(|p| p.strip_prefix(&format!("{k}="))).unwrap().to_string();
+        assert_eq!((field("node"), field("wallet")), ("0xabc".to_string(), "0xfeed".to_string()));
+        let sign: Vec<Value> = serde_json::from_str(&percent_encoding::percent_decode_str(&field("sign")).decode_utf8().unwrap()).unwrap();
+        assert_eq!(sign.len(), 2);
+        assert_ne!(sign[0]["nonce"], sign[1]["nonce"], "one nonce each: the relay keeps one answer under each");
+        assert_eq!(sign[0]["typed_data"], items[0].1.typed_data);
+        assert_eq!(sign[0]["nonce"], items[0].0.as_str());
+        assert!(!fragment.contains('"') && !fragment.contains(' '), "nothing in it that a browser reads otherwise");
+    }
 
     fn signed(owner: &PrivateKeySigner, node: &str, nonce: &str) -> String {
         let sig = owner.sign_message_sync(message(node, &owner.address().to_string(), nonce).as_bytes()).unwrap();
