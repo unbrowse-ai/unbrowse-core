@@ -491,9 +491,9 @@ impl Door {
         let named = |n: &str| cookies.iter().any(|c| c == n);
         let body = ex.response_body.as_deref().unwrap_or_default().to_ascii_lowercase();
         let says = |needle: &str| body.contains(needle);
-        Some(if header("server").contains("cloudflare") || header("cf-ray") != "" || named("cf_clearance") || says("cf-chl") || says("just a moment") {
+        Some(if header("server").contains("cloudflare") || !header("cf-ray").is_empty() || named("cf_clearance") || says("cf-chl") || says("just a moment") {
             DoorKind::Cloudflare
-        } else if named("_abck") || named("bm_sz") || named("ak_bmsc") || header("x-akamai") != "" || says("reference #") {
+        } else if named("_abck") || named("bm_sz") || named("ak_bmsc") || !header("x-akamai").is_empty() || says("reference #") {
             DoorKind::Akamai
         } else if named("reese84") || says("reese84") {
             DoorKind::Radware

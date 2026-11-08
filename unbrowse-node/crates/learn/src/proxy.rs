@@ -107,7 +107,7 @@ async fn serve(mut client: TcpStream) {
     };
     // A pinned site leaves through its upstream: the address is the one resolved and checked here, while the public
     // address the site sees is the upstream's.
-    let mut target = match pinned(&host) {
+    let target = match pinned(&host) {
         Some(upstream) => match chain(&upstream, &addrs).await {
             Some(t) => Some(t),
             None => {
