@@ -297,22 +297,66 @@ pub(crate) struct PeerKey {
     key: String,
 }
 
-/// The key for this identity's slot: the saved one if it still sits there, else a new one, ground once.
-fn key_for(identity: &str, anchor: [u8; 32], bits: u32) -> Result<Keypair, String> {
-    let path = store::home().join("peer-key.json");
+/// Where the node keeps its key for its own identity's slot.
+const OWN_KEY: &str = "peer-key.json";
+/// Where it keeps its key for its place in its owner's wallet's identity (`shared_place`), apart from its own: until
+/// the wallet lists that place it joins under its own, and neither key is ground again for the other.
+const SHARED_KEY: &str = "peer-key-wallet.json";
+
+/// The key for slot `index` of this identity, kept in `file`: the saved one if it still sits there, else a new one,
+/// ground once.
+fn key_for(file: &str, identity: &str, anchor: [u8; 32], index: u32, bits: u32) -> Result<Keypair, String> {
+    let path = store::home().join(file);
     let saved: PeerKey = store::read_json(&path, &unbrowse_files::PEER_KEY);
-    if saved.identity == identity && saved.anchor == hex::encode(anchor) && saved.index == INDEX && saved.bits == bits {
+    if saved.identity == identity && saved.anchor == hex::encode(anchor) && saved.index == index && saved.bits == bits {
         if let Some(k) = hex::decode(&saved.key).ok().and_then(|b| Keypair::from_protobuf_encoding(&b).ok()) {
-            if unbrowse_net::placed(&k.public().to_peer_id(), identity, &anchor, INDEX, bits) {
+            if unbrowse_net::placed(&k.public().to_peer_id(), identity, &anchor, index, bits) {
                 return Ok(k);
             }
         }
     }
-    let k = unbrowse_net::grind(identity, &anchor, INDEX, bits);
+    let k = unbrowse_net::grind(identity, &anchor, index, bits);
     let bytes = k.to_protobuf_encoding().map_err(|e| e.to_string())?;
-    let saved = PeerKey { identity: identity.into(), anchor: hex::encode(anchor), index: INDEX, bits, key: hex::encode(bytes) };
+    let saved = PeerKey { identity: identity.into(), anchor: hex::encode(anchor), index, bits, key: hex::encode(bytes) };
     store::write_json(&path, &unbrowse_files::PEER_KEY, &saved)?;
     Ok(k)
+}
+
+/// This node's place in its owner's wallet's identity (R1.15, R7.22), when it lists under that wallet (`listing::lister`)
+/// on a chain with a registry and the wallet holds an identity: the place, the key ground for it, whether the wallet's
+/// metadata lists that key there yet, and the addresses the node published last.
+pub struct SharedPlace {
+    pub registration: erc8004::Registration,
+    pub index: u32,
+    pub key: Keypair,
+    pub listed: bool,
+    pub addrs: Vec<String>,
+}
+
+/// `SharedPlace`, read from the chain: the place the wallet's list already gives this node's key, else the next one
+/// (`erc8004::place_of`). `None` for a node that lists as itself, on a chain with no registry, under a wallet with no
+/// identity yet (`owner_nodes::identity_calls` asks it to register one), or one that runs its 16 nodes already.
+pub async fn shared_place(node: &Node) -> Result<Option<SharedPlace>, String> {
+    let keys = node.key()?;
+    let own = chain::owner_address(keys)?;
+    let Some(w) = listing::shared_wallet(own, crate::link::confirmed(keys)) else { return Ok(None) };
+    let Some(net) = erc8004::registry_of(&node.chain) else { return Ok(None) };
+    let Some(r) = erc8004::held_registration(&node.chain, w).await? else { return Ok(None) };
+    let (peers, _) = erc8004::nodes_of(net.identity, &r.agent_id).await?;
+    let saved: PeerKey = store::read_json(&store::home().join(SHARED_KEY), &unbrowse_files::PEER_KEY);
+    let mine = (saved.identity == r.agent_id && saved.anchor == hex::encode(r.anchor.0))
+        .then(|| hex::decode(&saved.key).ok().and_then(|b| Keypair::from_protobuf_encoding(&b).ok()))
+        .flatten()
+        .map(|k| k.public().to_peer_id().to_string())
+        .unwrap_or_default();
+    let Some(index) = erc8004::place_of(&peers, &mine) else { return Ok(None) };
+    let index = index as u32;
+    let bits = Config::new(Claim { identity: r.agent_id.clone(), index }).rules.position_bits;
+    let (identity, anchor) = (r.agent_id.clone(), r.anchor.0);
+    let key = tokio::task::spawn_blocking(move || key_for(SHARED_KEY, &identity, anchor, index, bits)).await.map_err(|e| e.to_string())??;
+    let listed = peers.get(index as usize).is_some_and(|p| *p == key.public().to_peer_id().to_string());
+    let published: Published = store::read_json(&store::home().join("peer-published.json"), &unbrowse_files::PEER_PUBLISHED);
+    Ok(Some(SharedPlace { registration: r, index, key, listed, addrs: published.addrs }))
 }
 
 /// The peer port, chosen once: the one `UNBROWSE_PEER_PORT` names, else the one saved last time while it is free,
@@ -425,15 +469,26 @@ pub async fn start(node: Arc<Node>) -> Result<Net, String> {
 /// The same, answering asks for bodies from `bodies`.
 pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc<B>) -> Result<Net, String> {
     let me = format!("{:#x}", chain::owner_address(node.keys.as_ref())?);
-    let (identity, anchor, registration) = match erc8004::registry_of(&node.chain) {
-        Some(_) => {
-            let r = erc8004::ensure(&node.chain, node.keys.as_ref(), &node.info.name).await?;
-            (r.agent_id.clone(), r.anchor.0, Some(r))
+    // A node under its owner's wallet joins as its node at its place in the wallet's identity once the wallet's metadata
+    // lists it there (R7.22); until then, and for every other node, under its own identity at index 0. A place the
+    // wallet lists later is taken at the node's next start.
+    let shared = match shared_place(&node).await {
+        Ok(s) => s.filter(|s| s.listed),
+        Err(e) => {
+            eprintln!("peers: couldn't read this node's place in your wallet's identity, so it joins under its own: {e}");
+            None
         }
-        None => (me.clone(), anchor(&me), None),
+    };
+    let (identity, anchor, registration, index, shared_key) = match (erc8004::registry_of(&node.chain), shared) {
+        (Some(_), Some(s)) => (s.registration.agent_id.clone(), s.registration.anchor.0, None, s.index, Some(s.key)),
+        (Some(_), None) => {
+            let r = erc8004::ensure(&node.chain, node.keys.as_ref(), &node.info.name).await?;
+            (r.agent_id.clone(), r.anchor.0, Some(r), INDEX, None)
+        }
+        (None, _) => (me.clone(), anchor(&me), None, INDEX, None),
     };
     let registry = registry(&node)?;
-    let mut cfg = Config::new(Claim { identity: identity.clone(), index: INDEX });
+    let mut cfg = Config::new(Claim { identity: identity.clone(), index });
     // A node in light mode only asks the table (R7.23); it seeds nothing it fetched either (`share::provide`).
     if store::load_settings().light {
         cfg.serve = unbrowse_net::Serve::Client;
@@ -458,7 +513,10 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     cfg.version = crate::update::RUNNING.into();
     cfg.min_peer_version = crate::update::network_minimum();
     let bits = cfg.rules.position_bits;
-    let key = tokio::task::spawn_blocking(move || key_for(&identity, anchor, bits)).await.map_err(|e| e.to_string())??;
+    let key = match shared_key {
+        Some(k) => k,
+        None => tokio::task::spawn_blocking(move || key_for(OWN_KEY, &identity, anchor, INDEX, bits)).await.map_err(|e| e.to_string())??,
+    };
     let net = Net::start_with(key, cfg, Arc::new(registry), Arc::new(ServedListings(node.clone())), bodies, Arc::new(crate::watchtower::Watch(node.clone()))).await?;
     // Change notices from the nodes on the topics it watches make it read the chain again for their entries.
     crate::share::hear_changes(node.clone(), &net);
@@ -1049,6 +1107,8 @@ mod tests {
         std::env::set_var("UNBROWSE_HOME", &scratch);
         std::env::set_var("UNBROWSE_NETWORK_DIR", scratch.join("network"));
         std::env::set_var("UNBROWSE_DEVNET_PORT", "8598");
+        // The owner has answered for the terms: listing needs a node that may join.
+        store::save_settings(&crate::terms::acknowledged(store::load_settings(), false)).unwrap();
 
         let a = node(unbrowse_core::MemoryStore::default(), "a");
         let b = node(unbrowse_core::MemoryStore::default(), "b");
@@ -1069,10 +1129,16 @@ mod tests {
                            { "loc": { "in": "cookie", "key": "sid" }, "class": "minted", "name": "sid" }] }] }
         }))
         .unwrap();
-        // Learned after a went on the network: listing needs that (R1.35), and a wallet linked to a changes nothing.
-        crate::testchain::sign_in(&a);
+        // Learned after a went on the network: listing needs that (R1.35). a lists under the wallet linked to it, and the
+        // wallet signs the listing before it spreads (R1.12).
+        let owner = crate::testchain::sign_in(&a);
         store::save_route(&store::Route { local: Some(false), ..route.clone() }).unwrap();
         crate::list_route(&a, "route-flights".into()).await.expect("a lists its route");
+        let waiting = listing::to_sign(&a.chain, a.keys.as_ref()).await.unwrap();
+        assert_eq!(waiting.len(), 1, "the listing waits for the wallet");
+        let kept = listing::load_book(&a.chain).latest("route-flights").unwrap().listing.clone();
+        let sig = kept.signed(&owner, &chain::domain(&a.chain.deployed().unwrap())).unwrap().sig;
+        crate::owner_nodes::sign_listing(&a, &waiting[0].id, &sig).await.expect("the wallet signs it");
         let body = crate::recipe::canonical(&crate::recipe::of_route(&route).unwrap());
         let content_id = crate::recipe::content_id(&body);
         assert_eq!(crate::recipe::load_body(&content_id).as_deref(), Some(body.as_slice()), "a keeps the body it lists, to serve it");

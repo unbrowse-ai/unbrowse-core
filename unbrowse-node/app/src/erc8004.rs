@@ -186,6 +186,89 @@ pub async fn identity_of(chain: &chain::Chain, owner: Address) -> Result<Option<
     Ok(held_by(net.identity, owner, chain.registry_from()?).await?.map(|(id, _, _)| id.to_string()))
 }
 
+/// The identity `owner` holds on this chain's registry, as a registration read from the chain: a wallet that isn't this
+/// node's, whose identity this node lists under (`listing::lister`). `None` when it holds none, or there's no registry.
+pub async fn held_registration(chain: &chain::Chain, owner: Address) -> Result<Option<Registration>, String> {
+    let Some(net) = registry_of(chain) else { return Ok(None) };
+    let chain_id = chain.chain_id()?;
+    let found = held_by(net.identity, owner, chain.registry_from()?).await?;
+    Ok(found.map(|(id, block, anchor)| Registration { chain_id, registry: format!("{:#x}", net.identity), owner: format!("{owner:#x}"), agent_id: id.to_string(), block, anchor }))
+}
+
+/// The most nodes one identity runs (R7.22): the peer network counts no node past this place in its list.
+pub const MAX_NODES: usize = 16;
+
+/// The place of node `me` (a peer ID) in an identity's list `peers` (R1.15): where the list has it already, else the
+/// next place, `None` when the identity runs its most nodes already.
+pub fn place_of(peers: &[String], me: &str) -> Option<usize> {
+    match peers.iter().position(|p| p == me) {
+        Some(i) => Some(i),
+        None => (peers.len() < MAX_NODES).then_some(peers.len()),
+    }
+}
+
+/// An identity's node list, `peers` and `addrs`, with node `me` at `index` (at most the list's length, `place_of`) and
+/// its addresses `mine`. Every other node keeps its place: a node's position follows its index (`unbrowse_net::placed`),
+/// so moving one would leave it where it no longer counts.
+pub fn with_node(peers: &[String], addrs: &[Vec<String>], index: usize, me: &str, mine: &[String]) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut p = peers.to_vec();
+    match p.get_mut(index) {
+        Some(at) => *at = me.to_string(),
+        None => p.push(me.to_string()),
+    }
+    let mut a = addrs.to_vec();
+    a.resize(p.len(), Vec::new());
+    if let Some(at) = a.get_mut(index.min(p.len() - 1)) {
+        *at = mine.to_vec();
+    }
+    (p, a)
+}
+
+/// The identity `agent_id`'s node list as its metadata holds it now: peer IDs and their addresses, by place. A value
+/// that doesn't read is an empty list.
+pub async fn nodes_of(registry: Address, agent_id: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+    let id: U256 = agent_id.parse().map_err(|_| format!("{agent_id} isn't an agentId"))?;
+    let p = provider();
+    let reg = IdentityRegistry::new(registry, &p);
+    let peers = reg.getMetadata(id, PEER_ID.into()).call().await.map_err(|e| e.to_string())?;
+    let addrs = reg.getMetadata(id, ADDRS.into()).call().await.map_err(|e| e.to_string())?;
+    Ok((serde_json::from_slice(&peers).unwrap_or_default(), serde_json::from_slice(&addrs).unwrap_or_default()))
+}
+
+/// The call a wallet sends to register its one identity (R1.14), named `name`: a node can't register for a wallet
+/// whose key it doesn't hold, since the identity is the sender's.
+pub fn register_call(registry: Address, name: &str) -> (Address, alloy::primitives::Bytes) {
+    use alloy::sol_types::SolCall;
+    (registry, IdentityRegistry::registerCall { agentURI: registration_file(name, None) }.abi_encode().into())
+}
+
+/// The calls the identity's wallet sends so its metadata lists node `me` at `index` with addresses `mine` (R1.15,
+/// R7.22), and points to the block that registered it, which every reader checks: one `setMetadata` for each value
+/// that changes. The registry takes metadata from the identity's owner alone, so a node under the owner's wallet asks
+/// the wallet to send them.
+pub async fn list_node_calls(r: &Registration, index: usize, me: &str, mine: &[String]) -> Result<Vec<(Address, alloy::primitives::Bytes)>, String> {
+    use alloy::sol_types::SolCall;
+    let registry: Address = r.registry.parse().map_err(|e| format!("{e}"))?;
+    let id: U256 = r.agent_id.parse().map_err(|_| format!("{} isn't an agentId", r.agent_id))?;
+    let (peers, addrs) = nodes_of(registry, &r.agent_id).await?;
+    let (peers, addrs) = with_node(&peers, &addrs, index, me, mine);
+    let p = provider();
+    let reg = IdentityRegistry::new(registry, &p);
+    let want = [
+        (REGISTERED_AT, r.block.to_string().into_bytes()),
+        (PEER_ID, serde_json::to_vec(&peers).map_err(|e| e.to_string())?),
+        (ADDRS, serde_json::to_vec(&addrs).map_err(|e| e.to_string())?),
+    ];
+    let mut calls = Vec::new();
+    for (key, value) in want {
+        let now = reg.getMetadata(id, key.into()).call().await.map_err(|e| e.to_string())?;
+        if now.as_ref() != value.as_slice() {
+            calls.push((registry, IdentityRegistry::setMetadataCall { agentId: id, metadataKey: key.into(), metadataValue: value.into() }.abi_encode().into()));
+        }
+    }
+    Ok(calls)
+}
+
 async fn held_by(registry: Address, owner: Address, from: u64) -> Result<Option<(U256, u64, B256)>, String> {
     let p = provider();
     let reg = IdentityRegistry::new(registry, &p);
@@ -218,7 +301,9 @@ fn registration_file(name: &str, libp2p: Option<&str>) -> String {
 }
 
 /// Says where the owner's node is: the block its identity was registered in, its peer ID and addresses at index 0, its
-/// client's version, and its libp2p endpoint in the registration file. A value already on chain is not written again.
+/// client's version, and its libp2p endpoint in the registration file. The identity's other nodes, the nodes under the
+/// owner's wallet that list them (`list_node_calls`), keep their places (`with_node`). A value already on chain is not
+/// written again.
 /// What changed goes as one write (`rpc::batch`, through Multicall3From where the chain runs it).
 pub async fn publish(keys: &(dyn KeyStore + Sync), r: &Registration, name: &str, peer: &PeerId, addrs: &[String]) -> Result<(), String> {
     use alloy::sol_types::SolCall;
@@ -226,12 +311,14 @@ pub async fn publish(keys: &(dyn KeyStore + Sync), r: &Registration, name: &str,
     let registry: Address = r.registry.parse().map_err(|e| format!("{e}"))?;
     let reg = IdentityRegistry::new(registry, &p);
     let id: U256 = r.agent_id.parse().map_err(|e| format!("{e}"))?;
+    let (peers, addr_lists) = nodes_of(registry, &r.agent_id).await?;
+    let (peers, addr_lists) = with_node(&peers, &addr_lists, 0, &peer.to_string(), addrs);
     // The pointer to the registering block is written with the rest; an identity found on the chain may have been left
     // without it by a write that failed.
     let want = [
         (REGISTERED_AT, r.block.to_string().into_bytes()),
-        (PEER_ID, serde_json::to_vec(&[peer.to_string()]).map_err(|e| e.to_string())?),
-        (ADDRS, serde_json::to_vec(&[addrs]).map_err(|e| e.to_string())?),
+        (PEER_ID, serde_json::to_vec(&peers).map_err(|e| e.to_string())?),
+        (ADDRS, serde_json::to_vec(&addr_lists).map_err(|e| e.to_string())?),
         (VERSION, env!("CARGO_PKG_VERSION").as_bytes().to_vec()),
     ];
     let mut calls = Vec::new();
@@ -529,6 +616,28 @@ mod tests {
         assert_eq!(registrations(registry, them).await, 0);
         drop(anvil);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Each node under one wallet takes a place of its own in the wallet's identity (R7.22): the one listed keeps
+    /// its place, a new one takes the next, at most 16, and writing one node's place keeps every other node's.
+    #[test]
+    fn two_nodes_under_one_wallet_take_their_own_places_in_its_identity() {
+        let list = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let peers = list(&["wallet-node"]);
+        assert_eq!(place_of(&peers, "wallet-node"), Some(0));
+        assert_eq!(place_of(&peers, "b"), Some(1), "a new node takes the next place");
+        let (peers, addrs) = with_node(&peers, &[vec!["/ip4/1.1.1.1/tcp/1".into()]], 1, "b", &["/ip4/2.2.2.2/tcp/2".into()]);
+        assert_eq!((peers.clone(), addrs.len()), (list(&["wallet-node", "b"]), 2));
+        assert_eq!(addrs[0], vec!["/ip4/1.1.1.1/tcp/1".to_string()], "the wallet's own node keeps its addresses");
+        assert_eq!(place_of(&peers, "c"), Some(2));
+        // The wallet's own node writes its place, 0, and keeps b where it is.
+        let (again, _) = with_node(&peers, &addrs, 0, "wallet-node-2", &[]);
+        assert_eq!(again, list(&["wallet-node-2", "b"]));
+        let full: Vec<String> = (0..MAX_NODES).map(|i| format!("n{i}")).collect();
+        assert_eq!(place_of(&full, "late"), None, "16 nodes at most");
+        assert_eq!(place_of(&full, "n15"), Some(15));
+        // A list with no node yet: the first takes place 0, whichever node it is.
+        assert_eq!(with_node(&[], &[], 0, "b", &[]), (list(&["b"]), vec![Vec::new()]));
     }
 
     #[test]

@@ -119,8 +119,38 @@ pub async fn grant(node: St<'_>) -> Result<Grant, String> {
         let (to, data) = chain::authorize_call(&node.chain, agent, a.cap_usdc, a.expires).await?;
         calls.push(Call { to: format!("{to:#x}"), data: format!("{data}"), what: format!("Lets {} on this node pay up to {} USDC an epoch from your wallet's deposit, and nothing else: it signs no listing", a.name, a.cap_usdc) });
     }
+    calls.extend(identity_calls(node, w).await?);
     let deposit_usdc = chain::spendable_usdc(&node.chain, w).await?;
     Ok(Grant { wallet: w.to_checksum(None), settlement: format!("{:#x}", d.settlement), deposit_usdc, calls })
+}
+
+/// What the owner's wallet sends so this node lists, serves and is found under the wallet's one identity (R1.12,
+/// R1.15, R7.22), on a chain with a registry: a registration while the wallet holds no identity, and then the metadata
+/// that lists this node's peer ID and addresses at its own place (`peers::shared_place`). The registry takes both from
+/// the identity's owner alone, so the node can't send them. None for the node that holds the wallet's key, which
+/// registers and lists itself, or once the metadata already says it all.
+async fn identity_calls(node: St<'_>, w: Address) -> Result<Vec<Call>, String> {
+    let Some(net) = crate::erc8004::registry_of(&node.chain) else { return Ok(vec![]) };
+    if crate::listing::shared_wallet(chain::owner_address(node.key()?)?, Some(w)).is_none() {
+        return Ok(vec![]);
+    }
+    if crate::erc8004::held_registration(&node.chain, w).await?.is_none() {
+        let (to, data) = crate::erc8004::register_call(net.identity, &node.info.name);
+        return Ok(vec![Call { to: format!("{to:#x}"), data: format!("{data}"), what: identity_said(None) }]);
+    }
+    let Some(place) = crate::peers::shared_place(node).await? else { return Ok(vec![]) };
+    let me = place.key.public().to_peer_id().to_string();
+    let calls = crate::erc8004::list_node_calls(&place.registration, place.index as usize, &me, &place.addrs).await?;
+    Ok(calls.into_iter().map(|(to, data)| Call { to: format!("{to:#x}"), data: format!("{data}"), what: identity_said(Some(place.index)) }).collect())
+}
+
+/// What an identity call does, said plainly: registering the wallet's identity (`None`), or listing this node at
+/// place `index` of it.
+fn identity_said(index: Option<u32>) -> String {
+    match index {
+        None => "Registers your wallet's identity: every node of yours then lists and earns under it, with one reputation, bond and earnings. It moves no money".into(),
+        Some(i) => format!("Lists this node at place {i} of your wallet's identity, so other nodes find it and count it as yours. It moves no money; the node joins as it at its next start"),
+    }
 }
 
 /// `listings_to_sign`: the listings this node keeps for the owner's wallet to sign, each in plain words and as the
@@ -360,6 +390,13 @@ mod tests {
 
     /// A key pays from the wallet's deposit only while the wallet grants it and the deposit can cover a call at the
     /// owner's per-fetch maximum; otherwise it pays from the node's own.
+    /// What the wallet is asked to send for its identity says what it does and that it moves no money.
+    #[test]
+    fn the_wallets_identity_calls_say_what_they_do() {
+        assert!(identity_said(None).contains("Registers your wallet's identity") && identity_said(None).contains("moves no money"));
+        assert!(identity_said(Some(2)).contains("place 2") && identity_said(Some(2)).contains("next start"));
+    }
+
     #[test]
     fn a_key_pays_from_a_deposit_that_can_cover_it() {
         assert!(pays_from_wallet(true, 10.0, 0.05), "granted, and the deposit covers a call");
