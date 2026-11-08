@@ -1695,7 +1695,7 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
         return Err(format!("the owner hasn't approved paying with {} on {on}: fill it through the node's agent API, which asks them", r.shown()?));
     }
     let keep = crate::vault_keep(Ok(keys))?;
-    let value = crate::vault::card_value(&keep, &r)?;
+    let value = crate::vault::card_value(&keep, &r, settings.keep_card_codes)?;
     // The number, code and expiry go in under their reference, so the walk record and every request after say it
     // instead. A month, a year or a name goes in as itself: naming it would rename every "12" the record holds.
     let mut cmd = serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": value.as_str(), "site": on, "tab": tab });
