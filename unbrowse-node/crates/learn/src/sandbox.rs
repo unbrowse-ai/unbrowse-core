@@ -98,15 +98,92 @@ const doImport = async (what) => {
   const before = {};
   for (const k of Object.keys(g)) before[k] = true;
   try {
-    vm.runInContext(src, g, { filename: abs, timeout: spec.scriptMs });
+    const body = src.replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
+    vm.runInContext(body, g, { filename: abs, timeout: spec.scriptMs });
   } catch (e) {
-    // An ES module chunk cannot run as a script; say so, and let the producer fall to the page bridge.
-    throw new Error('import: ' + (e && e.message ? e.message : e));
+    // An ES module cannot run as a script; evaluate it as one, its dependencies linked through the same line.
+    if (!/export|import|module/i.test(String(e && e.message))) throw new Error('import: ' + (e && e.message ? e.message : e));
+    const mod = await loadModule(abs, src);
+    return mod.namespace;
   }
   const ns = {};
   for (const k of Object.keys(g)) if (!before[k]) ns[k] = g[k];
   return ns;
 };
+// An ES module chunk: fetched the same way, evaluated as a module with its own dependencies linked through the line.
+const moduleCache = new Map();
+const loadModule = async (abs, src) => {
+  if (moduleCache.has(abs)) return moduleCache.get(abs);
+  if (typeof vm.SourceTextModule !== 'function') throw new Error('import: this runtime has no module support');
+  const mod = new vm.SourceTextModule(src, {
+    identifier: abs,
+    context: g,
+    initializeImportMeta: (meta) => { meta.url = abs; },
+    importModuleDynamically: async (specifier) => {
+      const dep = new URL(specifier, abs).href;
+      const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
+      if (!r || !r.status) throw new Error('import: ' + dep);
+      return loadModule(dep, r.body);
+    },
+  });
+  moduleCache.set(abs, mod);
+  await mod.link(async (specifier) => {
+    const dep = new URL(specifier, abs).href;
+    const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
+    if (!r || !r.status) throw new Error('import: ' + dep);
+    return loadModule(dep, r.body);
+  });
+  await mod.evaluate();
+  return mod;
+};
+
+// A worker: its own global (no DOM, its own messages), the same line to the node, so the calls it makes are the
+// page's. Messages wait until it has loaded.
+class UbWorker {
+  constructor(url) {
+    let abs = String(url && url.href ? url.href : url);
+    try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
+    this._onmessage = null;
+    this._mainQueue = [];
+    this._queue = [];
+    this._ctx = null;
+    this._dead = false;
+    this.onerror = null;
+    this._load(abs);
+  }
+  get onmessage() { return this._onmessage; }
+  set onmessage(f) {
+    this._onmessage = f;
+    const q = this._mainQueue; this._mainQueue = [];
+    for (const m of q) this._deliverMain(m);
+  }
+  async _load(abs) {
+    const r = await bridge({ method: 'GET', url: abs, headers: {}, body: null });
+    if (!r || !r.status) { this._dead = true; return; }
+    const ctx = Object.create(null);
+    Object.assign(ctx, {
+      self: null, console: g.console, setTimeout, clearTimeout, setInterval: g.setInterval, clearInterval,
+      queueMicrotask, URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, Buffer, crypto: g.crypto,
+      performance: g.performance, navigator: g.navigator, location: g.location, fetch: doFetch,
+      XMLHttpRequest: g.XMLHttpRequest, WebAssembly, OffscreenCanvas: g.OffscreenCanvas, Intl,
+      postMessage: (m) => this._toMain(m), onmessage: null,
+      addEventListener: (t, f) => { if (t === 'message') ctx.onmessage = (e) => f(e); },
+    });
+    ctx.self = ctx; ctx.globalThis = ctx;
+    vm.createContext(ctx);
+    this._ctx = ctx;
+    try { vm.runInContext(String(r.body || ''), ctx, { filename: abs, timeout: spec.scriptMs }); }
+    catch (e) { this._dead = true; return; }
+    const q = this._queue; this._queue = [];
+    for (const m of q) this._deliver(m);
+  }
+  _deliver(m) { if (!this._dead && this._ctx && typeof this._ctx.onmessage === 'function') this._ctx.onmessage({ data: m }); }
+  _deliverMain(m) { if (typeof this._onmessage === 'function') this._onmessage({ data: m }); }
+  _toMain(m) { if (typeof this._onmessage === 'function') this._deliverMain(m); else this._mainQueue.push(m); }
+  postMessage(m) { if (this._ctx) this._deliver(m); else this._queue.push(m); }
+  terminate() { this._dead = true; this._ctx = null; }
+}
+
 const doFetch = async (input, init) => {
   const url = typeof input === 'object' && input && input.url ? input.url : input;
   const i = init || (typeof input === 'object' ? { method: input.method, headers: input.headers, body: input.body } : {});
@@ -242,17 +319,25 @@ const g = {
 };
 g.window = g; g.self = g; g.globalThis = g; g.top = g; g.parent = g; g.frames = g; g.document.defaultView = g;
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
+g.Worker = UbWorker; g.SharedWorker = UbWorker;
 nudge(g.document);
 vm.createContext(g);
 let errors = 0;
-for (const s of scripts) {
-  try {
-    // `import()` is a keyword a script cannot be parsed with, and `import.meta` a module's. Both become calls this
-    // harness answers: the chunk comes over the same line as a fetch, and runs here.
-    const body = String(s.body).replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
-    vm.runInContext(body, g, { filename: s.url, timeout: spec.scriptMs });
-  } catch (e) { errors += 1; }
-}
+(async () => {
+  for (const s of scripts) {
+    try {
+      // `import()` is a keyword a script cannot be parsed with, and `import.meta` a module's. Both become calls this
+      // harness answers: the chunk comes over the same line as a fetch, and runs here.
+      const body = String(s.body).replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
+      vm.runInContext(body, g, { filename: s.url, timeout: spec.scriptMs });
+    } catch (e) {
+      try {
+        if (!/export|import|module/i.test(String(e && e.message))) throw e;
+        await loadModule(s.url, String(s.body));
+      } catch (e2) { errors += 1; }
+    }
+  }
+})();
 setTimeout(() => { process.stdout.write(JSON.stringify({ requests: out, errors })); process.exit(0); }, spec.settleMs);
 "#;
 
@@ -332,6 +417,10 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
         let out_path = dir.join("out.json");
         let stdout = std::fs::File::create(&out_path).ok()?;
         let mut cmd = Command::new(program);
+        // Node evaluates an ES module chunk only with the flag; other runtimes don't need it and would read it as a file.
+        if program.rsplit(['/', '\\']).next().is_some_and(|p| p.eq_ignore_ascii_case("node") || p.eq_ignore_ascii_case("node.exe")) {
+            cmd.arg("--experimental-vm-modules");
+        }
         cmd.arg(dir.join("harness.js"))
             .arg(dir.join("spec.json"))
             .arg(dir.join("scripts.json"))
@@ -665,6 +754,69 @@ mod tests {
         let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-sig"), Some("sig-k"), "{:?}", signed.headers);
         assert_eq!(got("x-meta"), Some("https://shop.example/search"));
+    }
+
+
+    /// An ES module chunk: evaluated as a module (its dependencies linked through the same line), and its exports sign
+    /// the call. This is the other half of the lazily loaded chunk.
+    #[test]
+    fn an_es_module_chunk_is_evaluated_as_a_module() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (async function () {
+                var m = await import('/producer.mjs');
+                fetch('/api/search', { method: 'POST', headers: { 'x-sig': m.sign('k') }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/producer.mjs" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "text/javascript".into())],
+                    response_body: Some("export function sign(v) { return 'esm-' + v; }".into()),
+                    response_mime: "text/javascript".into(), resource_type: None, main_frame: None,
+                })
+            } else { Err("not asked".into()) }
+        };
+        let signed = sign_with(Some("node"), 1200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
+        assert_eq!(sig, Some("esm-k"), "{:?}", signed.headers);
+    }
+
+    /// A worker: its own script, its own global, the same line to the node; a message it posts back signs the call.
+    #[test]
+    fn a_workers_message_signs_the_call() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (function () {
+                var w = new Worker('/worker.js');
+                w.onmessage = function (e) {
+                    fetch('/api/search', { method: 'POST', headers: { 'x-w': e.data }, body: '{}' });
+                };
+                w.postMessage('hello');
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/worker.js" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "text/javascript".into())],
+                    response_body: Some("self.onmessage = function (e) { self.postMessage('w-' + e.data); };".into()),
+                    response_mime: "text/javascript".into(), resource_type: None, main_frame: None,
+                })
+            } else { Err("not asked".into()) }
+        };
+        let signed = sign_with(Some("node"), 1200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-w")).map(|(_, v)| v.as_str());
+        assert_eq!(got, Some("w-hello"), "{:?}", signed.headers);
     }
 
     /// A page that makes no call at the path asked for answers nothing: the call then goes to the browser, as it

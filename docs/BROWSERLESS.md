@@ -172,12 +172,14 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
 
 1. **Dynamic module loading in the sandbox.** *Built*: `import()` is rewritten to `__ubImport`, which fetches the chunk
    over the runner bridge and runs it in the same context, handing back the globals it declared as the module's
-   namespace; `import.meta` is `__ubMeta` (the page's URL). Gate:
-   `sandbox.rs::a_chunk_loaded_lazily_is_fetched_and_run`. An **ES module** chunk (`export`/`import` statements) still
-   cannot run as a script — it needs `vm.SourceTextModule` — and that is the next slice. `importScripts` in a worker
-   comes with item 2.
-2. **A worker in the sandbox.** Run a captured worker script in `worker_threads` with the same globals and its own
-   bridge line, and merge the calls it makes into the signed map. We capture worker traffic (1.2) but cannot run it.
+   namespace; `import.meta` is `__ubMeta` (the page's URL). An **ES module** chunk is detected (the classic run's
+   `export`/`import` syntax error) and evaluated as a module with `vm.SourceTextModule`, its dependencies linked
+   through the same line. Gate: `a_chunk_loaded_lazily_is_fetched_and_run`,
+   `an_es_module_chunk_is_evaluated_as_a_module`.
+2. **A worker in the sandbox.** *Built*: `new Worker(url)` fetches the worker script over the same line, runs it in
+   its own context (no DOM, its own messages, the page's `fetch`), and the calls it makes join the page's signed map;
+   messages posted before it loads are queued. Gate: `a_workers_message_signs_the_call`. `importScripts` inside a
+   worker is not yet wired.
 3. **A canvas rasterizer with the mint's fonts.** `node-canvas` seeded by the recorded sample: same fonts, same size,
    same antialiasing. Without it, a producer that draws new content gets a different hash than the browser.
 4. **WebGL strings and pixels.** `headless-gl` with the recorded `UNMASKED_VENDOR/RENDERER`, and a measurement of the
@@ -186,6 +188,11 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
    are known to be this call's. Without it, a page left open is not the page that walked (the reverted attempt).
 6. **Request-shape details the walk's own headers already carry** (client hints, `priority`): keep them as constants,
    never invent them — a hint that disagrees with the transport's TLS/UA is worse than none.
+
+**Live check after the loader:** Trip.com still falls to the page bridge (`browser: true`, 77 itineraries, 61 s), and
+its first signed call (`getConfiguration`) is still the one the sandbox misses — so its producer depends on something
+past a chunk fetch (a module entry with a non-HTTP import, a worker the page starts itself, or a state value the
+sandbox does not get). The loader and the worker are gated; the remaining diagnosis is per-site.
 
 **The honest ceiling.** "1:1 with the engine, without an engine" is possible for everything a page computes from state,
 samples and its own code; it is not possible for what the engine *paints*, *times* and *scores*. That is why the plan's
