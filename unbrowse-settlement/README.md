@@ -46,7 +46,7 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the DNSSEC proofs, and reads the wallet a proven record names and a domain's canonical form (`walletOf`, `canonicalDomain`) | by `Domains`'s own constructor |
 | `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the route pool's running sum and the capacity (the name stays for the proofs that cite it) | inlined into `LeanSettlement` and `RouteStakes` |
 | `RoutePool` | [`src/lean/RoutePool.sol`](src/lean/RoutePool.sol) | a library: the route pools' books, checks, the early weight, the warm-up, cooling and each route's held income | inlined into `RouteStakes` |
-| `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the six calls Settlement makes of a UNB/USDC pool | (an interface) |
+| `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the five calls Settlement makes of a UNB/USDC pool | (an interface) |
 | `UnbPool` | [`src/lean/Pool.sol`](src/lean/Pool.sol) | a stand-in constant-product pool with a 4% fee | unless the network file names a pool |
 | `UNB` | [`src/lean/UNB.sol`](src/lean/UNB.sol) | a test UNB with an owner-only faucet | unless the network file names a UNB |
 | `USDC` | [`src/lean/USDC.sol`](src/lean/USDC.sol) | a test USDC with an owner-only faucet and decimals set at deploy | unless the network file names a USDC |
@@ -271,7 +271,8 @@ read. A swap that can't be made reverts with the reason (`Refused(NoPool)`, `Ref
 `Refused(PriceImpact)`, `Refused(PoolFailed)`), so nothing moves. A claim never swaps.
 
 **The burn batch (R4.6).** `burnBatch()` swaps the burn buffer for UNB once an epoch and burns the UNB
-(`IBurnable.burn`), or sends it to `0x…dEaD` if the token can't burn. Anyone may call it. It is refused (`TooEarly`)
+(`Burn.burn`: the token's own `burn`), or sends it to `0x…dEaD` if the token can't burn. Bounties and Domains burn UNB
+the same way. Anyone may call it. It is refused (`TooEarly`)
 before `nextBurnEpoch`. Its caller's repayment is `BATCH_GAS` gas at `block.basefee`, plus the 10% batch margin,
 counted in the native unit (18 decimals) and divided into the USDC token's own; a buffer no bigger than it is refused
 (`ZeroAmount`) and waits. It reports `BurnBatched(epoch, caller, usdcIn, unbBurned, reimbursed, left)`. The node runs
@@ -311,9 +312,9 @@ pays out only through `payEscrow`.
 | `BountyFunded(route, usdcIn, unbOut)` | `fundBounty` |
 | `Listings.Credited(entryId, contributor, root, rootBlock, leaf, previous)` | a claim or `show` credited an entry to a listing: the chain's registry of entries |
 | `FeeSet(contributor, fee)` | `setFee` |
-| `EntryDelisted(entryId, contributor, releaseAt)` | `delistEntry`; `releaseAt` is always 0 |
+| `EntryDelisted(entryId, contributor)` | `delistEntry` |
 | `EntryRelisted(entryId, contributor)` | `relistEntry` |
-| `HoldStarted(holder, routeId)`, `HoldReleased(holder, routeId, releaseAt)` | the hold calls; `releaseAt` is always 0 |
+| `HoldStarted(holder, routeId)`, `HoldReleased(holder, routeId)` | the hold calls |
 | `Claimed(payer, agent, entryId, amount, index, passed)` | each line claimed; `passed` false for a failed line claimed past its payer's free-failure cap (R4.22, R5.2) |
 | `PoolCollected(wallet, route, amount)`, `EarnedWithdrawn(who, amount)` | `collectPool`, `withdrawEarned` |
 | `RootPosted(root, poster, blockNumber)` | a root's first post |
@@ -393,7 +394,7 @@ no re-check open (`NotSeasoned`). `policyOf(domain)` reads it back; a change of 
 **Views.** `siteOf(domain)` (wallet, release epoch, DNSSEC inception, zero for HTTP), `bindingOf(domain)` (`http`,
 the binding round, `backlog`, `checking`, `seasoned`), `roundOf(id)`, `depositsOf(id)` (pledges, answer deposits, USDC
 and UNB in), `openOf(domainHash)`, `rounds`, `tickets(i)`, `ticketCount`, `weight`, `witnessOf(wallet)` (pledge,
-capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `answerDeposit(pledge)`, `locked`,
+capacity, last enlisting block, on), `ownCounted(wallet, routes)`, `answerDeposit(pledge)`, `locked`,
 `deposit`, `witnessFee`, `epoch()`, and the constants above.
 
 | Event | When |
@@ -485,11 +486,10 @@ of the reporter and the builder recovers nothing; an owner that is also the post
 
 [`src/lean/Bond.sol`](src/lean/Bond.sol) is a library of pure functions, matched to the machine-checked proofs in the
 papers' `formal/UnbPool.lean` (not in this repository). It keeps its name for the proofs that cite it: there is no bond,
-withholding, vesting or forfeit any more, and their functions are gone. Shares are basis points, rounded down.
+withholding, vesting or forfeit any more, and their functions are gone. Amounts round down.
 
 | Function | What it gives |
 |---|---|
-| `capacity(k0, gamma, clean)` | proved and tested, not called by `LeanSettlement` yet |
 | `accStep(p, total)`, `accPay(s, delta)` | the running sum's step `⌊p·10³⁶/total⌋` (zero with no stake: then the route holds `p` for its bounty), and a stake's earnings `⌊s·delta/10³⁶⌋` (`UnbPool.accPay`, `acc_payouts_within_pool`) |
 
 ---
@@ -570,7 +570,7 @@ and Settlement's address checks are unchanged; `Checks.check` calls Settlement's
 
 ## 4. IUnbPool and UnbPool
 
-**`IUnbPool`** is all Settlement asks of a pool: `usdc()`, `unb()`, `quoteUnbOut(usdcIn)`, `quoteUsdcIn(unbOut)`,
+**`IUnbPool`** is all Settlement asks of a pool: `usdc()`, `unb()`, `quoteUnbOut(usdcIn)`,
 `swapUsdcForUnb(usdcIn, minUnbOut, to)`, and `reserveUsdc()`, which caps a burn batch. Settlement only ever buys UNB
 with an exact amount of USDC. Any pool can stand behind it through an adapter.
 
@@ -590,7 +590,7 @@ with an exact amount of USDC. Any pool can stand behind it through an adapter.
 | `removeLiquidity(shares, minUsdc, minUnb, to)` | a share holder | pays out its part of both reserves, fees included |
 | `swapUsdcForUnb(usdcIn, minUnbOut, to)` | anyone | the swap Settlement makes |
 | `swapUnbForUsdc(unbIn, minUsdcOut, to)` | anyone | the other way |
-| `quoteUnbOut`, `quoteUsdcIn`, `quoteUsdcOut` | view | quotes after the fee; `quoteUsdcIn` is `type(uint256).max` when the pool can't pay that much |
+| `quoteUnbOut`, `quoteUsdcOut` | view | quotes after the fee |
 | `usdc()`, `unb()` | view | the pair |
 
 Events: `LiquidityAdded(provider, to, usdcIn, unbIn, shares)`, `LiquidityRemoved(provider, to, usdcOut, unbOut,
@@ -651,7 +651,7 @@ deposit up when it runs low, so every run gets stake checked and earning. Every 
 
 | Invariant | What must hold |
 |---|---|
-| `invariant_settlementUnbCoversEveryBond` | Settlement's UNB is at least every wallet's own UNB, staked or cooled off |
+| `invariant_settlementUnbCoversEveryStake` | Settlement's UNB is at least every wallet's own UNB, staked or cooled off |
 | `invariant_settlementUsdcEqualsItsLiabilities` | Settlement's USDC is exactly its deposits, escrow, earnings not yet withdrawn, burn buffer and what the route pools hold, for their stakers and for each route's bounty |
 | `invariant_aClaimDrawsExactlyItsLinesFromTheDeposit` | a claim draws on its payer's deposit exactly the lines' total |
 | `invariant_aWalletWithdrawsExactlyWhatItHeld` | a wallet withdraws exactly the own UNB that cooled off its routes, and exactly what it earned, never more |
@@ -660,7 +660,7 @@ deposit up when it runs low, so every run gets stake checked and earning. Every 
 | `invariant_aPayerNeverEarnsTheServingShare` | a payer naming itself or its agent as server earns nothing |
 | `invariant_theBurnBatchesOnceAnEpochWithinItsCap` | a burn batch swaps at most 0.5% of the pool's USDC, never twice an epoch, and one that can't swap moves nothing |
 | `invariant_routePoolsPayWithinThePool` | on every route, what the stakers can collect is never more than the pool holds |
-| `invariant_stakeStaysWithinTheBond` | what a wallet has assigned is the sum of its route stakes and its cooling stake, its stake is never more than the UNB it holds, and collecting pays exactly what it had earned |
+| `invariant_stakeIsWhatItHolds` | what a wallet has assigned is the sum of its route stakes and its cooling stake, its stake is never more than the UNB it holds, and collecting pays exactly what it had earned |
 | `invariant_freeFailuresAreNeverCharged` | a failed line is charged only past the free-failure cap, and every one past it can be |
 | `invariant_theRouteStakesHoldNoUnb` | the route stakes hold no UNB at all: every stake is in Settlement, as the wallet's own |
 
@@ -678,7 +678,7 @@ for), releases, witnesses unstaking, and quiet epochs.
 |---|---|
 | `invariant_settlementUsdcEqualsItsLiabilities` | with domain proofs in play, Settlement's USDC is still exactly its deposits, escrow, earnings, burn buffer and route pools |
 | `invariant_escrowIsWhatAccruedLessWhatWasReleased` | each domain's escrow is every site share claimed while it had no payee, less what was released |
-| `invariant_witnessingNeverTouchesABond` | no request, draw, answer, settle, re-check or release ever moves a witness's own UNB in Settlement |
+| `invariant_witnessingNeverTouchesStake` | no request, draw, answer, settle, re-check or release ever moves a witness's own UNB in Settlement |
 | `invariant_theBacklogMovesOnlyOnDnssec` | an HTTP-bound domain's escrow never falls below its backlog, and a release to an HTTP-bound wallet leaves exactly the backlog |
 | `invariant_domainsHoldsExactlyTheOpenDeposits` | `Domains` holds exactly the deposits of open rounds and the answer deposits still at stake, and nothing else |
 
@@ -829,8 +829,8 @@ skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and not
 - Proof of personhood (R1.33), which the spec uses only for shared reputation.
 - What happens to escrow never claimed (R4.16, OPEN).
 - The real UNB/USDC pool. `UnbPool` stands in; a deployment's pool is fixed, so the real one comes with a new deployment.
-- Capacity limits per wallet (`Bond.capacity` is proved and not enforced). When they are, clean fees count the full
-  contributor share of a wallet's lines, whatever the route pool took (R6.12, R6.26).
+- Capacity limits per wallet (R6.12; proved in `formal/`, not built). When they are, clean fees count the full
+  contributor share of a wallet's lines, whatever the route pool took (R6.26).
 - Checking the free-failure counts (R4.21): `lines` and `passedLines` are the payer's own signed word. A payer that
   signs a high `passedLines` hides its failures; only clients' estimates (R5.11) and servers declining such payers
   (the τ gate) bound it.
