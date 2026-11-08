@@ -538,6 +538,16 @@ Found while measuring.
   - *Left open:* a server sees a stream only as far as the latest voucher it holds. Lines the payer signs after it,
     on that key or on another, can still be claimed first, so a server can lose the lines it holds, bounded by what it
     served since the vouchers it checked. Issue #181 stays open for that.
+- **A fee raised between signing and claiming turns a paid named call into nothing** (audit CHAIN-10 hazard 3). A line
+  counts (R4.33) only when it pays at least its contributor's fee, and the chain reads that fee when the line is
+  claimed, not when it was signed (`feeOf` in `LeanSettlement._claim`). A line signed at the old fee and claimed after
+  a raise is still paid, but it is no use of the route: `Bounties.named` returns without releasing the stake, the
+  report stays live and the poster's stake can burn on silence if the poster doesn't notice. The same line credits no
+  listing (`Listings.creditPaid`), renews no stake and counts for no payer. The contracts stay as they are: fixing it
+  needs the fee as it stood at the voucher's epoch, or a rule that a line that doesn't count still answers a report,
+  and R8.26 and R8.28 say otherwise. So a contributor should raise its fee only with notice, and a poster waiting on a
+  named call should claim it before a raise lands. Auto pricing raises the fee by up to a tenth an epoch with no notice
+  (`main.rs` `reprice`), so a route that a bounty names is better priced by hand until its call is claimed.
 
 ---
 
