@@ -1943,7 +1943,7 @@ fn money_cli() -> i32 {
                 println!("  {}: ${} of a ${} daily limit spent today", a["name"].as_str().unwrap_or_default(), s(&a["spent_today"]), s(&a["daily_limit"]));
             }
             let e = &v["earnings"];
-            println!("Earnings: ${} available, ${} on hold; security hold {} UNB points", s(&e["available"]), s(&e["on_hold"]), s(&e["security_hold"]));
+            println!("Earnings: ${} available, ${} on hold; security hold {} UNB", s(&e["available"]), s(&e["on_hold"]), s(&e["security_hold"]));
             if let Some(url) = v["add_funds_url"].as_str() {
                 println!("Add funds: {url}");
             }

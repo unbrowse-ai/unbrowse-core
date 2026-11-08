@@ -69,7 +69,7 @@ Toolchain, the versions CI pins ([.github/workflows/ci.yml](.github/workflows/ci
 | Rust | stable | the node, `unb`, the browser |
 | [Foundry](https://getfoundry.sh) (`anvil`) | latest (`foundryup`) | test mode, the node's local payment chain |
 | Zig | 0.17.0 | the window |
-| Bun | 1.4.3 | the web window (macOS) and the TypeScript SDK |
+| Bun | 1.4.3 | the browser dashboard's tests |
 | Node | 22 | the TypeScript SDK and skill |
 
 ```bash

@@ -1,6 +1,6 @@
-//! My routes (Routes.tsx): what agents learned, how each call went, and
-//! listing on the chain; a route can be tried with its inputs, priced,
-//! held, delisted or deleted.
+//! My routes: what agents learned, how each call went, and listing on the
+//! chain; a route can be tried with its inputs, priced, held, delisted or
+//! deleted. A search narrows them, and they show a page at a time.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
@@ -12,14 +12,37 @@ const App = @import("../app.zig").App;
 
 const cols = [_]look.Col{
     .{ .name = "Route" },
-    .{ .name = "Calls", .w = 48, .end = true },
-    .{ .name = "Passed", .w = 64, .end = true },
+    .{ .name = "Calls", .w = 84, .end = true },
     .{ .name = "Last call", .w = 84, .end = true },
-    .{ .name = "Detail fee", .w = 84, .end = true },
-    .{ .name = "State", .w = 128 },
+    .{ .name = "State", .w = 144 },
     .{ .name = "Sharing", .w = 168 },
-    .{ .name = "", .w = 176, .end = true },
+    .{ .name = "", .w = 152, .end = true },
 };
+
+/// The routes a page shows.
+pub const per_page = 25;
+
+/// Whether the owner's search `query` finds `r`: every word of it, in any case, somewhere in what the route does, its
+/// site, its method and path, an input's name or its id. A search of no words finds every route.
+pub fn matches(r: types.Route, query: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, query, " \t\r\n");
+    while (words.next()) |w| {
+        const has = struct {
+            fn f(s: []const u8, word: []const u8) bool {
+                return std.ascii.findIgnoreCase(s, word) != null;
+            }
+        }.f;
+        var found = has(r.what, w) or has(r.site, w) or has(r.method, w) or has(r.path, w) or has(r.id, w);
+        for (r.inputs) |in| found = found or has(in.name, w);
+        if (!found) return false;
+    }
+    return true;
+}
+
+/// How many pages `n` routes take: none for none.
+pub fn pages(n: usize) usize {
+    return (n + per_page - 1) / per_page;
+}
 
 fn find(a: *App, id: []const u8) ?types.Route {
     for (a.store.list(.routes)) |r| if (std.mem.eql(u8, r.id, id)) return r;
@@ -42,19 +65,62 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     howRoutesArrive(a, c);
     waitingToShare(a, c);
-    const t = look.tableHead(c, "Routes", fmt.count(fa, @floatFromInt(list.len)), &cols);
-    defer t.end();
-    if (a.store.err(.routes)) |e| if (!a.store.loaded(.routes)) {
-        look.rule(c);
-        const d = ui.div(c).wFull().p(16);
-        defer d.end();
-        return look.failText(c, e);
-    };
-    if (list.len == 0) {
-        look.rule(c);
-        return look.empty(c, "Nothing learned yet.");
+    if (list.len > 0) search(a, c);
+    const query = std.mem.trim(u8, a.routes_query.text(), " \t\r\n");
+    var found: std.ArrayList(types.Route) = .empty;
+    for (list) |r| if (matches(r, query)) found.append(fa, r) catch {};
+    const shown = found.items;
+    // A page past the end (a delete, a narrower search) is the last one there is.
+    a.routes_page = @min(a.routes_page, pages(shown.len) -| 1);
+    const from = a.routes_page * per_page;
+    const to = @min(from + per_page, shown.len);
+    {
+        const t = look.tableHead(c, "Routes", if (query.len > 0) c.print("{s} of {s}", .{ fmt.count(fa, @floatFromInt(shown.len)), fmt.count(fa, @floatFromInt(list.len)) }) else fmt.count(fa, @floatFromInt(list.len)), &cols);
+        defer t.end();
+        if (a.store.err(.routes)) |e| if (!a.store.loaded(.routes)) {
+            look.rule(c);
+            const d = ui.div(c).wFull().p(16);
+            defer d.end();
+            return look.failText(c, e);
+        };
+        if (list.len == 0) {
+            look.rule(c);
+            return look.empty(c, "Nothing learned yet.");
+        }
+        if (shown.len == 0) {
+            look.rule(c);
+            return look.empty(c, c.print("No route matches \u{201C}{s}\u{201D}.", .{query}));
+        }
+        for (shown[from..to]) |r| row(a, c, r);
     }
-    for (list) |r| row(a, c, r);
+    if (pages(shown.len) > 1) pager(a, c, from, to, shown.len);
+}
+
+/// The search over the routes: typing narrows them and goes back to the first page.
+fn search(a: *App, c: *ui.Context) void {
+    const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+    defer r.end();
+    ui.key(c, "routes-search");
+    if (a.routes_find) {
+        c.focus = c.peekId(null);
+        a.routes_find = false;
+    }
+    if (ui.textField(c, &a.routes_query, .{ .width = .{ .px = 420 }, .placeholder = "Search by what a route does, its site, path or inputs" }).changed) a.routes_page = 0;
+    if (a.routes_query.len > 0 and look.ghost(c, "Clear", .{ .size = .sm })) {
+        a.routes_query.clear();
+        a.routes_page = 0;
+    }
+}
+
+/// Which routes this page shows, of how many, and the pages to move to.
+fn pager(a: *App, c: *ui.Context, from: usize, to: usize, n: usize) void {
+    const fa = c.alloc();
+    const r = ui.div(c).row().wFull().gap(12).itemsCenter();
+    defer r.end();
+    look.small(c, c.print("Showing {s}\u{2013}{s} of {s}", .{ fmt.count(fa, @floatFromInt(from + 1)), fmt.count(fa, @floatFromInt(to)), fmt.count(fa, @floatFromInt(n)) }));
+    ui.spacer(c);
+    ui.key(c, "routes-pages");
+    _ = kit.pagination(c, &a.routes_page, pages(n));
 }
 
 fn row(a: *App, c: *ui.Context, r: types.Route) void {
@@ -66,13 +132,9 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
     {
         const cell = look.cellBox(c, cols[0]);
         defer cell.end();
-        {
-            const t = ui.div(c).row().gap(5);
-            defer t.end();
-            ui.text(c, r.what, .{ .size = 13.5, .weight = .medium });
-            ui.text(c, c.print("on {s}", .{r.site}), .{ .size = 13.5, .color = x.text2 });
-        }
-        ui.text(c, c.print("{s} {s}", .{ r.method, r.path }), .{ .size = 12, .mono = true, .wrap = true, .color = x.text3 });
+        ui.text(c, r.what, .{ .size = 13.5, .weight = .medium, .wrap = true });
+        // Where it calls: the site, then the request, so a long site never pushes the name out of its column.
+        ui.text(c, c.print("{s}  {s} {s}", .{ r.site, r.method, r.path }), .{ .size = 12, .mono = true, .wrap = true, .color = x.text3 });
         var ins: std.ArrayList(u8) = .empty;
         for (r.inputs, 0..) |in, i| {
             if (i > 0) ins.appendSlice(fa, ", ") catch {};
@@ -83,19 +145,18 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
             if (r.browser_assisted) ", one step in the browser" else "",
             if (r.provisional) ", one sighting so far" else "",
         }), .{ .size = 11.5, .color = x.text3 });
+        // Why the last call failed, in a line: Try it calls it again with its inputs.
+        if (r.broken()) ui.text(c, look.clipTo(c, r.stats.last_error orelse "", 160), .{ .size = 11.5, .color = x.fail_text, .wrap = true });
     }
     {
+        // How many calls, and what share passed: one figure and its rate under it.
         const cell = look.cellBox(c, cols[1]);
         defer cell.end();
         look.figure(c, fmt.count(fa, r.stats.calls), false);
+        ui.text(c, if (r.stats.calls > 0) c.print("{s} passed", .{fmt.pct(fa, r.stats.passed / r.stats.calls, 0)}) else "None yet", .{ .size = 11.5, .color = x.text3 });
     }
     {
         const cell = look.cellBox(c, cols[2]);
-        defer cell.end();
-        if (r.stats.calls > 0) look.figure(c, fmt.pct(fa, r.stats.passed / r.stats.calls, 0), false) else look.figure(c, "None yet", true);
-    }
-    {
-        const cell = look.cellBox(c, cols[3]);
         defer cell.end();
         if (r.stats.last_ms) |ms| {
             look.figure(c, c.print("{s} ms", .{fmt.count(fa, ms)}), false);
@@ -103,25 +164,22 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
         } else look.figure(c, "Never", true);
     }
     {
-        const cell = look.cellBox(c, cols[4]);
-        defer cell.end();
-        if (ch != null and ch.?.live) look.figure(c, c.print("${s}", .{fmt.usdcd(fa, ch.?.fee, 3)}), false) else look.figure(c, "Not listed", true);
-    }
-    {
-        const cell = look.cellBox(c, cols[5]);
+        // Where it stands, and its fee once it is listed.
+        const cell = look.cellBox(c, cols[3]);
         defer cell.end();
         if (r.broken()) look.status(c, .fail, "Last call failed") //
         else if (ch != null and ch.?.live) look.status(c, .ok, if (ch.?.held) "Listed, held here" else "Listed") //
         else if (ch != null and ch.?.listed) look.status(c, .idle, "Delisted, unbonding") //
         else if (r.yours) look.status(c, .idle, "Acts as you") //
         else look.status(c, .idle, "Yours only");
+        if (ch != null and ch.?.live) ui.text(c, c.print("${s} a fetch", .{fmt.usdcd(fa, ch.?.fee, 3)}), .{ .size = 11.5, .color = x.text3 });
     }
     {
-        const cell = look.cellBox(c, cols[6]);
+        const cell = look.cellBox(c, cols[4]);
         defer cell.end();
         sharing(a, c, r.id);
     }
-    const cell = look.cellBox(c, cols[7]);
+    const cell = look.cellBox(c, cols[5]);
     defer cell.end();
     const btns = ui.div(c).row().gap(4);
     defer btns.end();
@@ -147,7 +205,7 @@ fn shareOf(a: *App, id: []const u8) ?types.ShareRoute {
 
 /// Whether the route is shared, why it waits if it isn't yet, and a toggle to share it or keep it off.
 fn sharing(a: *App, c: *ui.Context, id: []const u8) void {
-    const r = shareOf(a, id) orelse return look.figure(c, "…", true);
+    const r = shareOf(a, id) orelse return look.figure(c, "Reading\u{2026}", true);
     const w = struct {
         status: look.Status,
         word: []const u8,

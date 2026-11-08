@@ -1,4 +1,4 @@
-//! The agent's eye (AgentsEye.tsx): while an agent's learn runs, each
+//! The agent's eye: while an agent's learn runs, each
 //! response as it lands, the calls it weighed, the one it kept and why;
 //! under it, the calls agents made just now. Only what happened moves: a
 //! row slides in once when it arrives.
@@ -31,10 +31,11 @@ pub fn view(a: *App, c: *ui.Context) void {
     const w = a.eye.walk;
     const st: look.Status = if (w == null) .idle else if (w.?.failed != null) .fail else if (w.?.saved != null) .ok else .running;
     const word = if (w) |k| (if (k.lost) "Lost sight of this walk" else if (k.failed != null) "Failed" else if (k.saved != null) "Kept a route" else if (k.picked != null) "Keeping" else if (k.scored != null) "Weighing" else "Walking") else "Idle";
-    const p = look.panelFill(c, "Agent's eye", "");
+    // A walk fills the column beside the city; at rest the panel is only as tall as what it says.
+    const p = if (w != null) look.panelFill(c, "Agent's eye", "") else look.panel(c, "Agent's eye", "");
     defer p.end();
     look.status(c, st, word);
-    look.panelBodyFill(c);
+    if (w != null) look.panelBodyFill(c) else look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
     const walk = w orelse {
