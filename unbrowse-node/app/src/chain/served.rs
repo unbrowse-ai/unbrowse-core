@@ -397,6 +397,13 @@ pub async fn withdraw_vested_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to:
         return Ok(None);
     }
     let tx = paid_out(&p, &d, Bytes::from(alloy::sol_types::SolCall::abi_encode(&LeanSettlement::withdrawVestedCall {})), vested, to, "withdrawing vested earnings").await?;
+    // Kept from `top_up` until it is sent on (`send_usdc`). The payout went either way, so a book that can't be written
+    // is said and fails nothing.
+    if to.is_none() {
+        if let Err(e) = note_paid_out(vested, U256::ZERO) {
+            eprintln!("withdraw: couldn't note what stays at the node's address: {e}");
+        }
+    }
     store::log_activity(&Activity {
         at: store::now(),
         who: "Node".into(),

@@ -2740,6 +2740,67 @@ async fn a_line_whose_window_closed_is_said_once() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A top-up fills the deposit to its floor from the USDC the wallet holds, never from what was paid out to it.
+#[test]
+fn a_top_up_never_takes_what_was_paid_out_to_the_node() {
+    let u = U256::from;
+    assert_eq!(to_deposit(u(0), u(100), u(250), u(0)), u(100), "up to the floor");
+    assert_eq!(to_deposit(u(40), u(100), u(250), u(0)), u(60));
+    assert_eq!(to_deposit(u(0), u(100), u(100), u(100)), u(0), "all of it paid out here: none moves");
+    assert_eq!(to_deposit(u(0), u(100), u(130), u(100)), u(30), "the owner's fresh USDC beside it does");
+    assert_eq!(to_deposit(u(0), u(100), u(60), u(100)), u(0), "gas spent some of it: still none");
+    assert_eq!(to_deposit(u(120), u(100), u(250), u(0)), u(0), "over the floor");
+}
+
+/// A withdrawal with no linked wallet is paid to the node's own address. The top-up used to move it straight back into
+/// the deposit, and nothing could send it anywhere else; now it stays until the owner sends it on, and the top-up
+/// leaves it alone. `cargo test -p unbrowse-node-app a_withdrawal_paid_to_the_node -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_withdrawal_paid_to_the_node_stays_there_until_the_owner_sends_it_on() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("paid-out-stays");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    let net = &arc::ARC_TESTNET;
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { existing: Existing::default(), ..network_file(net).unwrap() }).unwrap();
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    anvil.fund(owner_address(&operator).unwrap()).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed");
+    let d = file.deployment.unwrap();
+    let node = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&node).unwrap();
+    let me = owner_address(&node).unwrap();
+    anvil.fund(me).await;
+    let chain = Chain::default();
+    chain.start().await.expect("the node on its live chain");
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+    let faucet = async |amount: f64| {
+        let op = as_signer(owner_signer(&operator).unwrap()).await.unwrap();
+        let _ = crate::rpc::mined!(USDC::new(d.usdc, &op).faucet(me, d.usdc_units(amount)), "the faucet's USDC");
+        Ok::<(), String>(())
+    };
+    let held = async || d.usdc_f(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap());
+    faucet(1.0).await.unwrap();
+    assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), Some(1.0));
+    request_withdraw(&chain, &node, 1.0).await.unwrap();
+    mine_epochs(&p, d.blocks_per_epoch(), 2).await.unwrap();
+    withdraw_to(&chain, &node, None).await.unwrap();
+    assert_eq!(held().await, 1.0, "paid to the node's own address");
+    assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), None, "and left there");
+    let mine = Address::repeat_byte(0x42);
+    send_usdc(&chain, &node, mine, 0.6).await.unwrap();
+    assert_eq!(d.usdc_f(USDC::new(d.usdc, &p).balanceOf(mine).call().await.unwrap()), 0.6, "sent on to the owner's address");
+    assert!(send_usdc(&chain, &node, mine, 0.6).await.is_err(), "no more than the node holds");
+    faucet(0.5).await.unwrap();
+    let topped = top_up(&chain, &node, 1.0, 0.25).await.unwrap().expect("the owner's fresh USDC goes in");
+    assert!((topped - 0.5).abs() < 1e-9, "that alone, and not the 0.4 still paid out here: {topped}");
+    assert!((held().await - 0.4).abs() < 1e-9);
+    forget_live();
+}
+
 /// What the node's lines can be drawn on is the deposit less a withdrawal asked for, the figure Money shows, so that is what
 /// a top-up fills. Read as the balance, a partial withdrawal leaves agents short with the USDC to pay them in the wallet.
 /// `cargo test -p unbrowse-node-app a_top_up_fills_what -- --ignored`
