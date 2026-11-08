@@ -33,6 +33,8 @@ builds, so wall times run high.
 | TypeScript SDK | `unbrowse-sdk/typescript/` | `npm ci && npm test` | 48 passed | `sdk-typescript` |
 | Python SDK | `unbrowse-sdk/python/` | `python -m unittest discover -s tests -v` | 34 passed | `sdk-python` (3.9, 3.13) |
 | The web window | `unbrowse-node/app/ui/` | `bun install --frozen-lockfile && bun run build` | builds | `ui` |
+| The browser's dashboard | `unbrowse-browser/packages/dashboard/` | `bun run test`, `bun run typecheck`, `bun run build` (§6) | 68 passed, typed, builds on 8 November | `dashboard` |
+| The browser's launcher | `unbrowse-browser/` | `node --test test/launcher.test.mjs` | 14 passed on 8 November | `launcher` |
 | The native window | `unbrowse-node/window/` | `zig build test && zig build` | not run here: no Zig 0.17.0 | `window`; `elsewhere` builds it |
 | Telemetry worker | `unbrowse-telemetry/` | `node --test test/*.test.mjs` | 9 passed | `telemetry` |
 | Landing worker | the unbrowse-landing repository | `npm test` | 41 passed, the Anvil ones included (31 October 2026, the watchtower's included) | not here |
@@ -267,6 +269,19 @@ bun run typecheck      # tsc -b only
 
 It builds, with one warning that the main chunk is over 500 kB.
 
+**The browser's dashboard**, `unbrowse-browser/packages/dashboard` (Next.js), installs from the browser's pnpm
+workspace. Its rules are plain modules under `src/lib`, tested with bun. `next build` type-checks only the app, so
+`typecheck` also checks the tests against bun's types (`tsconfig.test.json`):
+
+```sh
+cd unbrowse-browser
+npx --yes pnpm@11.1.3 install --frozen-lockfile --filter dashboard --ignore-scripts
+cd packages/dashboard
+bun run test           # bun test src
+bun run typecheck      # the app, then the tests
+bun run build          # next build, a static export
+```
+
 **The native window**, `unbrowse-node/window` (Zig, on nanoui v0.6.4), needs Zig 0.17.0 (`minimum_zig_version` in
 `build.zig.zon`; CI installs it with `mlugg/setup-zig@v2`).
 
@@ -305,13 +320,13 @@ pays anyone (no faucet, no sponsor, spec §76) and that it takes no route on unb
 - Lundy's bank, nightly: `bank.yml` runs `test-banks/popular-sites/regression.json` through `run_bank.py` on a scratch node
   (`scratch-node.sh`) and holds each site to the checks it passed (`run_bank.py compare`), then Claude works through
   `.github/qa/writes.md`. It never gates a pull request: live sites change on their own.
-- `unbrowse-browser`: `npm run test:launcher` (4 passed). Its `evals/`, `benchmarks/` and nested `.github/workflows/`
-  come from upstream; GitHub doesn't run that folder.
+- `unbrowse-browser`: its `evals/`, `benchmarks/` and nested `.github/workflows/` come from upstream; GitHub doesn't
+  run that folder. The root CI runs its dashboard and launcher tests (§1).
 - `.github/qa/checklist.md`: eight checks an agent runs against a built node through its MCP tools, in `qa.yml` on
   pull requests, when `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` is set.
 
-CI ([OPERATIONS.md](OPERATIONS.md) §6) runs none of the ignored tests, the gas scripts, the test bank, the browser's
-launcher test, the landing worker or the Antithesis harness.
+CI ([OPERATIONS.md](OPERATIONS.md) §6) runs none of the ignored tests, the gas scripts, the test bank, the landing
+worker or the Antithesis harness.
 
 ---
 
