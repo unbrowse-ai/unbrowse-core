@@ -13,7 +13,7 @@ base64 = "0.22"
 percent-encoding = "2"
 psl = "2"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "socks"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
@@ -25,7 +25,7 @@ url = "2"
 dirs = "5"
 # A browser always asks for a compressed body, and so does the replay: the profile's accept-encoding with the
 # decoders behind it. A body asked for uncompressed is a different client, and some sites send it at a crawl.
-wreq = { version = "6.0.0-rc.31", features = ["gzip", "deflate", "brotli", "zstd", "stream"] }
+wreq = { version = "6.0.0-rc.31", features = ["gzip", "deflate", "brotli", "zstd", "stream", "socks"] }
 wreq-util = { version = "3.0.0-rc.14", features = ["emulation-compression"] }
 scraper = "0.20"
 # The bundled roots the test CA is added to (feature `test-roots` only).

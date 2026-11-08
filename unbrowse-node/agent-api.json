@@ -4068,6 +4068,15 @@
             "type": "string"
           }
         },
+        "proxies": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "shared_mint": {
+          "type": "boolean"
+        },
         "share_routes": {
           "$ref": "#/types/ShareMode"
         },
@@ -4166,6 +4175,8 @@
         "api_port",
         "storage_gb",
         "excluded",
+        "proxies",
+        "shared_mint",
         "share_routes",
         "share_notice_seen",
         "share_previewed",
@@ -7584,6 +7595,15 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "proxies": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "shared_mint": {
+                "type": "boolean"
               },
               "share_routes": {
                 "anyOf": [

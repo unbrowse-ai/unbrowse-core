@@ -31,6 +31,11 @@ pub enum ReplayError {
     BreaksBody { step: usize, url: String, part: String },
     #[error("step {step} ({url}) answered {status}: {}", crate::answer::site_said(.body))]
     Failed { step: usize, url: String, status: u16, body: String },
+    /// The site's door answered instead of its page: the credential it wants is not one this call holds. The route
+    /// says which class the wall is and what earns a fresh credential, so the caller can recompute, open a browser,
+    /// or hand the page to its owner — instead of treating the refusal as the site drifting.
+    #[error("step {step} ({url}) met the site's door: answered {status}")]
+    Door { step: usize, url: String, status: u16, door: crate::graph::Door },
     #[error("the target answered, but not in the recorded shape")]
     ShapeMismatch { expected: Value, got: Value },
     /// The target answered, but with no answer: a refusal, an error said in the site's words, a challenge, nothing,
@@ -67,6 +72,7 @@ impl ReplayError {
     pub fn is_stale(&self) -> bool {
         match self {
             ReplayError::Failed { status, .. } => *status == 403 || *status == 401,
+            ReplayError::Door { .. } => true,
             ReplayError::SourceMissing { .. } => true,
             ReplayError::ShapeMismatch { .. } => true,
             ReplayError::MissingMinted(_) => true,
@@ -175,15 +181,24 @@ impl HttpFetch {
 
     /// Plain HTTP for a call under `egress`, its answers and requests checked as the Chrome-shaped transport's are.
     pub fn held_to(egress: crate::egress::Egress) -> Result<Self, ReplayError> {
-        let mut client = crate::tls::blocking_for(egress)
+        Self::held_to_proxy(egress, None)
+    }
+
+    /// [`HttpFetch::held_to`] through `proxy` when the call's site is pinned: the node's own local proxy, so the
+    /// browser and the call leave from one public address.
+    pub fn held_to_proxy(egress: crate::egress::Egress, proxy: Option<&str>) -> Result<Self, ReplayError> {
+        let mut builder = crate::tls::blocking_for(egress)
             // The client identifies itself (Phase 1 spec §12): sites such as
             // Wikimedia answer 403 to callers with no user-agent at all.
             .user_agent(concat!("unbrowse-node/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none());
-        if let Some(t) = egress.timeout() {
-            client = client.timeout(t);
+        if let Some(p) = proxy {
+            builder = builder.proxy(reqwest::Proxy::all(p)?);
         }
-        Ok(Self { egress, client: client.build()? })
+        if let Some(t) = egress.timeout() {
+            builder = builder.timeout(t);
+        }
+        Ok(Self { egress, client: builder.build()? })
     }
 }
 
@@ -215,10 +230,15 @@ impl Fetch for HttpFetch {
         let response_headers: Vec<(String, String)> =
             res.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string())).collect();
         let response_mime = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-        // Someone else's route gets an answer of bounded size; the node's own reads its site's as it comes.
-        let body = match self.egress.answer_max() {
-            Some(max) => String::from_utf8_lossy(&crate::egress::read_capped(res, max).map_err(ReplayError::Transport)?).into_owned(),
-            None => res.text()?,
+        // The events an event stream has sent are its answer: the stream is the site's to keep open, not the call's
+        // to wait on. Someone else's route gets an answer of bounded size; the node's own reads its site's as it comes.
+        let body = if response_mime.to_ascii_lowercase().contains("text/event-stream") {
+            String::from_utf8_lossy(&crate::http::read_event_stream_blocking(res)).into_owned()
+        } else {
+            match self.egress.answer_max() {
+                Some(max) => String::from_utf8_lossy(&crate::egress::read_capped(res, max).map_err(ReplayError::Transport)?).into_owned(),
+                None => res.text()?,
+            }
         };
         Ok(Exchange {
             method: req.method.clone(),
@@ -377,6 +397,25 @@ pub fn replay_ledgered(
             Err(e) => return Err(e),
         };
         let url = request_url(step, &values)?;
+        // What this step's values are and where each came from, by name only: a 403 is then diagnosed (a token with
+        // no producer, a value from a step that moved) rather than guessed at. Never a value: a route holds secrets.
+        if std::env::var_os("UNBROWSE_REPLAY_DEBUG").is_some() {
+            eprintln!("   [debug] step {n} {} {}", step.method, step.url);
+            for f in &step.fields {
+                let what = match &f.class {
+                    Class::Input { name, .. } => format!("input {name}"),
+                    Class::Constant { .. } => "constant".to_string(),
+                    Class::Derived { origin } => format!("from exchange {} at {:?}", origin.exchange, origin.at),
+                    Class::Minted { name } => format!("jar {name}"),
+                    Class::Unconfirmed { .. } => "unconfirmed (replayed as seen)".to_string(),
+                    Class::Fresh { id, .. } => format!("fresh {id}"),
+                    Class::Computed => "computed (browser)".to_string(),
+                    Class::Script { producer } => format!("script {}", producer.script),
+                    Class::File { name, .. } => format!("file {name}"),
+                };
+                eprintln!("   [debug]   {:?}: {what}", f.loc);
+            }
+        }
         let mut headers: Vec<(String, String)> = Vec::new();
         let mut cookies = Vec::new();
         for (loc, value) in &values {
@@ -450,6 +489,14 @@ pub fn replay_ledgered(
         let expected = (200..400).contains(&ex.status) || ex.status == step.status;
         let found_nothing = n == graph.steps.len() && crate::answer::found_nothing(step, inputs, &ex);
         if !expected && !found_nothing {
+            // The site's door, told apart from drift: the route knows one, or this answer shows one. A refusal with
+            // no vendor's mark is the site's own (its scripts, its rule), and stays a plain failure for the values to
+            // diagnose.
+            let known = graph.door.as_ref().filter(|d| d.statuses.contains(&ex.status)).cloned();
+            let met = known.or_else(|| crate::graph::Door::answered(&ex));
+            if let Some(door) = met {
+                return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door });
+            }
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: ex.response_body.clone().unwrap_or_default() });
         }
         // A page the chain reads a value from that comes back as the site's check for a person (a challenge page, served
@@ -457,6 +504,9 @@ pub fn replay_ledgered(
         // than at the next for a value that was never going to be there.
         let body = ex.response_body.as_deref().unwrap_or_default();
         if n < graph.steps.len() && body.trim_start().starts_with('<') && crate::page::a_door(ex.status, body, &req.url) {
+            if let Some(door) = graph.door.clone().or_else(|| crate::graph::Door::answered(&ex)) {
+                return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door });
+            }
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: body.to_string() });
         }
         steps.push((req.url.to_string(), ex.status));
@@ -887,6 +937,55 @@ mod tests {
     use super::*;
     use crate::graph::build;
     use std::cell::RefCell;
+
+    /// A refusal from a wall the route knows is said as a door, with the class and what earns a credential: not the
+    /// site drifting, and not a value the page never had.
+    #[test]
+    fn a_known_door_is_said_as_a_door() {
+        let page = |status: u16| Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/search?q=lamp".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let mut g = build(&[crate::trace::Trace { exchanges: vec![page(200)], inputs: vec![] }], |_| true).unwrap();
+        g.door = Some(crate::graph::Door {
+            kind: crate::graph::DoorKind::Akamai,
+            statuses: crate::trace::REFUSED.to_vec(),
+            credential: Some("_abck".into()),
+            ttl: Some(3600),
+            earn: crate::graph::Earn::BrowserOrOwner,
+        });
+        struct Gated;
+        impl Fetch for Gated {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 403,
+                    response_headers: vec![],
+                    response_body: Some("<html>no</html>".into()),
+                    response_mime: "text/html".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+        }
+        let r = replay(&g, &HashMap::new(), &mut Gated);
+        assert!(matches!(r, Err(ReplayError::Door { status: 403, .. })), "{:?}", r.as_ref().err());
+        // A refusal the route doesn't know is still a plain failure: nothing is called a wall that showed no sign of one.
+        g.door = None;
+        let r = replay(&g, &HashMap::new(), &mut Gated);
+        assert!(matches!(r, Err(ReplayError::Failed { status: 403, .. })), "{:?}", r.as_ref().err());
+    }
 
     /// A server-rendered page as the target: its answer is the state embedded in its HTML, read the same way the
     /// recording was, so a fresh page with fresh data passes and a block page still doesn't.

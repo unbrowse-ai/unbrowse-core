@@ -31,6 +31,12 @@ impl ChromeFetch {
     /// The transport for a call under `egress`: its resolver refuses an answer the rule doesn't allow, so the
     /// address checked is the address connected to, and every request and redirect hop is checked before it is sent.
     pub fn held_to(egress: crate::egress::Egress) -> Result<Self, ReplayError> {
+        Self::held_to_proxy(egress, None)
+    }
+
+    /// [`ChromeFetch::held_to`] through `proxy` when the call's site is pinned: the node's own local proxy, so the
+    /// pin that carries the browser carries the call too and both leave from one public address.
+    pub fn held_to_proxy(egress: crate::egress::Egress, proxy: Option<&str>) -> Result<Self, ReplayError> {
         let rt = tokio::runtime::Runtime::new().map_err(|e| ReplayError::BadUrl(e.to_string()))?;
         // The latest Chrome profile the crate ships, then aligned with the
         // browser actually minting our sessions: measured against the minting
@@ -57,7 +63,8 @@ impl ChromeFetch {
             }
             emulation.tls_options = Some(tls);
         }
-        let builder = wreq::Client::builder()
+        #[allow(unused_mut)]
+        let mut builder = wreq::Client::builder()
             .emulation(emulation)
             // A public name that resolves inside the owner's network is refused before anything is sent, and the
             // client connects to what it resolved itself: no proxy from the environment resolves a name unchecked.
@@ -65,6 +72,10 @@ impl ChromeFetch {
             .dns_resolver(crate::egress::Resolver(egress))
             // Redirects are followed by `send`, hop by hop, so each hop decides what the request still carries.
             .redirect(wreq::redirect::Policy::none());
+        if let Some(p) = proxy {
+            // The node's own proxy: it resolves and checks the name, and carries a pinned site through its upstream.
+            builder = builder.proxy(wreq::Proxy::all(p).map_err(|e| ReplayError::BadUrl(e.to_string()))?);
+        }
         #[cfg(feature = "test-roots")]
         let builder = match test_roots()? {
             Some(store) => builder.tls_cert_store(store),
@@ -264,7 +275,17 @@ impl ChromeFetch {
                 response_headers.push((k.as_str().to_string(), v.to_string()));
             }
         }
-        let response_body = match self.egress.answer_max() {
+        let event_stream = resp
+            .headers()
+            .get(wreq::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|m| m.to_ascii_lowercase().contains("text/event-stream"));
+        let response_body = if event_stream {
+            // The events it has sent are the answer: the stream is the site's to keep open, not the call's to wait on.
+            let body = self.rt.block_on(read_event_stream(resp.bytes_stream()));
+            String::from_utf8_lossy(&body).into_owned()
+        } else {
+            match self.egress.answer_max() {
             // Someone else's route gets an answer of bounded size, refused as soon as it says or sends more.
             Some(max) => {
                 if resp.content_length().is_some_and(|n| n > max as u64) {
@@ -274,9 +295,98 @@ impl ChromeFetch {
                 String::from_utf8_lossy(&self.rt.block_on(read).map_err(ReplayError::Transport)?).into_owned()
             }
             None => self.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
+            }
         };
         Ok((status, response_headers, response_body))
     }
+}
+
+
+/// How long an event stream may go quiet before what arrived is the answer, how much of it a call keeps, and how long
+/// a stream may hold the call at most. An SSE answer is a stream the site may keep open for as long as it likes:
+/// waiting for its end is waiting for the site to hang up, and a call would pay for every second of that.
+pub(crate) const STREAM_QUIET: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const STREAM_MOST: std::time::Duration = std::time::Duration::from_secs(45);
+pub(crate) const STREAM_CAP: usize = 2 * 1024 * 1024;
+
+/// Reads an event stream's answer: the events it sent, until it goes quiet, says `[DONE]`, sends more than a call
+/// carries, or holds the call longer than it may. What the site has said so far is the data an SSE endpoint answers
+/// with; the reader is the site's to end, not the call's.
+pub(crate) async fn read_event_stream<S, B, E>(body: S) -> Vec<u8>
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    read_event_stream_with(STREAM_QUIET, STREAM_MOST, STREAM_CAP, body).await
+}
+
+/// [`read_event_stream`] with the marks given, so a test needn't wait out the real ones.
+pub(crate) async fn read_event_stream_with<S, B, E>(quiet: std::time::Duration, most: std::time::Duration, cap: usize, mut body: S) -> Vec<u8>
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    use futures_util::StreamExt;
+    let start = std::time::Instant::now();
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < cap && start.elapsed() < most {
+        match tokio::time::timeout(quiet, body.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                out.extend_from_slice(chunk.as_ref());
+                if out.windows(6).any(|w| w.eq_ignore_ascii_case(b"[DONE]")) {
+                    break;
+                }
+            }
+            Ok(Some(Err(_))) | Ok(None) => break,
+            // Nothing for `quiet`: the site has said all it is going to say now.
+            Err(_) => break,
+        }
+    }
+    finished_events(out)
+}
+
+/// [`read_event_stream`] for a blocking body: a reader thread fills a channel, and the call stops at the same quiet
+/// mark. The thread ends when the stream does, or at its next chunk after the call stopped listening.
+pub(crate) fn read_event_stream_blocking(mut body: impl std::io::Read + Send + 'static) -> Vec<u8> {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match body.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let start = std::time::Instant::now();
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < STREAM_CAP && start.elapsed() < STREAM_MOST {
+        match rx.recv_timeout(STREAM_QUIET) {
+            Ok(chunk) => {
+                out.extend_from_slice(&chunk);
+                if out.windows(6).any(|w| w.eq_ignore_ascii_case(b"[DONE]")) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    finished_events(out)
+}
+
+/// `out` up to its last finished event: half a line the site was still writing is not data, and an answer that
+/// stops mid-event is read as one that ended.
+fn finished_events(mut out: Vec<u8>) -> Vec<u8> {
+    if let Some(end) = out.windows(2).rposition(|w| w == b"\n\n") {
+        out.truncate(end + 2);
+    }
+    out
 }
 
 /// A cookie a site set on a redirect, kept for the hops after it the way a browser keeps it: by the host (or the
@@ -408,6 +518,40 @@ fn with_causes(e: &dyn std::error::Error) -> String {
 mod tests {
     use super::*;
     use crate::egress::Egress::{Foreign, Own};
+
+    /// An event stream's answer is what it has said so far: `[DONE]` ends it, and half a line the site was still
+    /// writing is not data.
+    #[test]
+    fn an_event_streams_answer_is_what_it_said_so_far() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let parts = |p: Vec<&'static str>| futures_util::stream::iter(p.into_iter().map(|s| Ok::<_, String>(s.as_bytes().to_vec())));
+        let quick = std::time::Duration::from_millis(30);
+        let done = rt.block_on(read_event_stream_with(quick, std::time::Duration::from_secs(1), 4096, parts(vec!["data: {\"a\":1}\n\n", "data: [DONE]\n\n", "data: after"])));
+        assert_eq!(String::from_utf8_lossy(&done), "data: {\"a\":1}\n\ndata: [DONE]\n\n");
+        let cut = rt.block_on(read_event_stream_with(quick, std::time::Duration::from_secs(1), 4096, parts(vec!["data: 1\n\ndata: 2"])));
+        assert_eq!(String::from_utf8_lossy(&cut), "data: 1\n\n", "half an event is not data");
+    }
+
+    /// The blocking reader stops the same way: the stream ends, and the call has its answer rather than waiting for
+    /// the site to hang up.
+    #[test]
+    fn a_blocking_event_streams_answer_is_what_it_said_so_far() {
+        struct Trickle(bool);
+        impl std::io::Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    return Ok(0);
+                }
+                self.0 = true;
+                let bytes = b"data: 1\n\n";
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+        let out = read_event_stream_blocking(Trickle(false));
+        assert_eq!(String::from_utf8_lossy(&out), "data: 1\n\n");
+    }
 
     fn req(method: &str, url: &str, body: Option<&str>) -> Request {
         Request {

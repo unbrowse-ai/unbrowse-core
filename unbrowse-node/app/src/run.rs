@@ -182,6 +182,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // Whether the call failed even after the node walked the route's page again and rebuilt its chain: the site
     // answered the walk, so the node, not the site, is the likelier fault, and it reports that itself.
     let mut rewalked = false;
+    // Whether a route this node didn't learn opened its browser to mint its own session: the owner's setting let it,
+    // and the activity log says so.
+    let mut foreign_minted = false;
     // A failure comes back twice: as the caller is told it, and whole, for the owner's log; and a third time as its
     // variant and status alone (`failure_variant`), the only words of it a bug report may carry.
     let mut refused = None;
@@ -213,7 +216,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded);
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
-        let client = client.with_session_store(store::jars_dir());
+        let client = client.with_session_store(store::jars_dir()).with_shared_mint(store::load_settings().shared_mint);
         // A node with no Chromium calls the route as it is and answers what the site said: there is nothing to heal
         // it with, and the engine left to pick one would find a browser the owner kept the node off.
         crate::browsers::apply();
@@ -258,6 +261,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let asks_again = answer.as_ref().ok().is_some_and(|v| crate::setups::load(&site).iter().any(|s| s.asked_by(v)));
             crate::setups::judged_by_the_call(&site, who, answer.is_ok() && !asks_again);
         }
+        foreign_minted = !own && client.used_browser();
         rewalked = answer.is_err() && serde_json::to_value(client.graph()).ok() != serde_json::to_value(&route.graph).ok();
         healed = client.healed().cloned();
         if let Err(unbrowse_learn::ReplayError::Refused(why) | unbrowse_learn::ReplayError::RefusedHop(why)) = &answer {
@@ -268,6 +272,20 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         (answer.map_err(|e| (told(&e, steps), e.to_string())), ledger)
     };
     let ms = t0.elapsed().as_millis() as u64;
+    if foreign_minted {
+        store::log_activity(&Activity {
+            at: store::now(),
+            who: who.to_string(),
+            site: route.site.clone(),
+            what: format!("Ran shared route `{}` in this node's browser to mint its own session", route.what),
+            kind: "call".into(),
+            result: if answer.is_ok() { "done" } else { "failed" }.into(),
+            ms: Some(ms),
+            unb: None,
+            tx: None,
+            note: Some(route.id.clone()),
+        });
+    }
 
     let writes = writes(&route);
     let possible_commit = ledger.possible_commit();
@@ -409,6 +427,8 @@ fn told(e: &unbrowse_learn::ReplayError, steps: usize) -> String {
             format!("step {step} of {steps} answered {status} with the site's challenge for a person, not its page")
         }
         E::Failed { step, status, .. } => format!("step {step} of {steps} answered {status}"),
+        // The site's door, said as what it is and what would earn a way through: not drift, not a missing value.
+        E::Door { step, status, door, .. } => format!("step {step} of {steps} answered {status}: the site's door — {}", door.said()),
         E::NeedsBrowser { step, .. } => format!("step {step} of {steps} needs a browser: the page computes a value it sends"),
         E::MissingInput(name) => format!("no value given for input `{name}`"),
         E::MissingMinted(name) => format!("the node's session holds no `{name}`; the site's page must be walked again"),
@@ -433,6 +453,7 @@ pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String 
     use unbrowse_learn::ReplayError as E;
     match e {
         E::Failed { step, status, .. } => format!("Failed: step {step} of {steps} answered {status}"),
+        E::Door { step, status, door, .. } => format!("Door: step {step} of {steps} answered {status} ({:?})", door.kind),
         E::NotAnAnswer { status, .. } => format!("NotAnAnswer: the target answered {status}, not with an answer"),
         E::NeedsBrowser { step, .. } => format!("NeedsBrowser: step {step} of {steps}"),
         E::SourceMissing { step, .. } => format!("SourceMissing: step {step} of {steps}"),

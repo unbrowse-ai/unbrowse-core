@@ -475,6 +475,8 @@ pub fn settings(taking: bool) -> Value {
     let props = json!({
         "map_while_browsing": yes, "hold_routes": yes, "signed_in_calls": yes, "paused": yes, "api_port": int, "storage_gb": num,
         "excluded": list(s.clone()),
+        "proxies": { "type": "object", "additionalProperties": { "type": "string" } },
+        "shared_mint": yes,
         "share_routes": if taking { json!({ "anyOf": [r("ShareMode"), yes] }) } else { r("ShareMode") },
         "share_notice_seen": yes,
         "share_previewed": yes,

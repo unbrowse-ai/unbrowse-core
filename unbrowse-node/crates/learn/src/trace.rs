@@ -10,6 +10,45 @@ pub enum TraceError {
 }
 
 #[derive(Clone, Debug)]
+pub struct CookieChange {    pub name: String,
+    /// Its new value, or None for a cookie taken out (set empty, or set to expire).
+    pub value: Option<String>,
+    /// The `Domain` the site set it for, when it said one (`None`: this host alone).
+    pub domain: Option<String>,
+    /// The path it goes to, `/` when the line said none.
+    pub path: String,
+    /// When it runs out, from `Max-Age`, in Unix seconds.
+    pub expires: Option<f64>,
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// The page a route was learned on, as the walk saw it: the last main document on `host`'s site, its head kept whole
+/// (a signing bundle reads a `<meta>` or a `<script>` from it). Capped: a route travels to other nodes, and a page's
+/// state blob can be megabytes. None when the walk saw no such document.
+pub fn page_html_of(trace: &Trace, host: &str) -> Option<String> {
+    const CAP: usize = 128 * 1024;
+    let doc = trace.exchanges.iter().rev().find(|e| {
+        e.is_main_document() && e.url.host_str().is_some_and(|h| crate::identity::same_site(h, host))
+    })?;
+    let body = doc.response_body.as_deref()?.trim_start();
+    if !body.starts_with('<') {
+        return None;
+    }
+    if body.len() <= CAP {
+        return Some(body.to_string());
+    }
+    // A cut at a character boundary: the page's head (where its meta and config tags are) comes first.
+    let mut end = CAP;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(body[..end].to_string())
+}
+
+#[derive(Clone, Debug)]
 pub struct Exchange {
     pub method: String,
     pub url: Url,
@@ -241,13 +280,28 @@ impl Exchange {
     /// jar keeps the reach beside the value, so a later call sends the cookie where a browser would — a cookie set
     /// for the site's whole domain rides every host of the site under it, and a host-only one stays on its host.
     pub fn cookie_changes_scoped(&self) -> Vec<(String, Option<String>, Option<String>)> {
+        self.cookie_changes_whole().into_iter().map(|c| (c.name, c.value, c.domain)).collect()
+    }
+
+    /// Every cookie a response set or took out, with what its line said about it: the path it goes to, and when it
+    /// runs out (`Max-Age`, counted from now). A browser sends a request's cookies longest-path first, then oldest
+    /// first, and a site that binds a token to a request reads that order; the jar keeps enough to send them so.
+    pub fn cookie_changes_whole(&self) -> Vec<CookieChange> {
         self.response_headers
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
             .filter_map(|(_, line)| {
                 let (k, v) = line.split(';').next()?.trim().split_once('=')?;
                 let value = (!v.is_empty() && !crate::http::ends_the_cookie(line)).then(|| v.to_string());
-                Some((k.to_string(), value, agent_browser_core::session::set_cookie_domain(line)))
+                let attr = |name: &str| {
+                    line.split(';').skip(1).find_map(|a| {
+                        let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
+                        k.eq_ignore_ascii_case(name).then(|| v.to_string())
+                    })
+                };
+                let path = attr("path").filter(|p| p.starts_with('/')).unwrap_or_else(|| "/".to_string());
+                let expires = attr("max-age").and_then(|v| v.parse::<i64>().ok()).map(|s| now_secs() + s as f64);
+                Some(CookieChange { name: k.to_string(), value, domain: agent_browser_core::session::set_cookie_domain(line), path, expires })
             })
             .collect()
     }
@@ -618,7 +672,7 @@ struct HarHeader {
 
 #[cfg(test)]
 mod tests {
-    use super::{carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, Exchange};
+    use super::{carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
 
     fn script(url: &str, body: &str) -> Exchange {
         Exchange {
@@ -745,5 +799,38 @@ mod tests {
         assert!(!carries_whole(r#"{"ok":true,"expires":12345}"#, "1234"));
         assert!(carries_whole("q=blue+chair&page=1", "blue chair"));
         assert!(!carries_whole("q=blue+chairs", "blue chair"));
+    }
+
+    /// The page a route was learned on is the walk's last main document on its own site: another site's page is not
+    /// it, and a page longer than a route carries keeps its head (where the meta and config tags are).
+    #[test]
+    fn a_routes_page_is_the_walks_own_document() {
+        let doc = |url: &str, body: String| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let trace = Trace {
+            exchanges: vec![
+                doc("https://ads.other.example/frame", "<html>ad</html>".into()),
+                doc("https://www.shop.example/search?q=lamp", r#"<html><head><meta name="csrf" content="x"></head></html>"#.into()),
+            ],
+            inputs: vec![],
+        };
+        let html = page_html_of(&trace, "shop.example").expect("the walk's own page");
+        assert!(html.contains("csrf"), "{html}");
+        assert!(page_html_of(&trace, "elsewhere.example").is_none(), "another site's document is not the route's page");
+        // A page over the cap keeps its start, where the tags a bundle reads are.
+        let big = format!("<html><head><meta name=\"csrf\" content=\"x\"></head><body>{}</body></html>", "a".repeat(200 * 1024));
+        let long = Trace { exchanges: vec![doc("https://www.shop.example/", big)], inputs: vec![] };
+        let kept = page_html_of(&long, "www.shop.example").expect("a page");
+        assert!(kept.len() <= 128 * 1024 && kept.contains("csrf"), "{}", kept.len());
     }
 }

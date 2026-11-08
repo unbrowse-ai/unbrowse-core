@@ -1222,6 +1222,8 @@ class _SaveSettingsSettingsRequired(TypedDict):
 
 
 class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
+    proxies: Dict[str, str]
+    shared_mint: bool
     share_routes: Union[ShareMode, bool]
     share_notice_seen: bool
     share_previewed: bool
@@ -1274,6 +1276,8 @@ class _SettingsRequired(TypedDict):
     api_port: int
     storage_gb: float
     excluded: List[str]
+    proxies: Dict[str, str]
+    shared_mint: bool
     share_routes: ShareMode
     share_notice_seen: bool
     share_previewed: bool

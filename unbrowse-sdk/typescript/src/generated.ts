@@ -641,6 +641,8 @@ export type Settings = {
   api_port: number;
   storage_gb: number;
   excluded: string[];
+  proxies: Record<string, string>;
+  shared_mint: boolean;
   share_routes: ShareMode;
   share_notice_seen: boolean;
   share_previewed: boolean;
@@ -1269,6 +1271,8 @@ export interface OwnerCommandTypes {
         api_port: number;
         storage_gb: number;
         excluded: string[];
+        proxies?: Record<string, string>;
+        shared_mint?: boolean;
         share_routes?: ShareMode | boolean;
         share_notice_seen?: boolean;
         share_previewed?: boolean;

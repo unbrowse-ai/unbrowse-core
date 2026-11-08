@@ -255,10 +255,25 @@ pub fn option_value(body: &str, label: &str) -> Option<String> {
     found.and_then(|o| o.value().attr("value")).filter(|v| !v.is_empty()).map(String::from)
 }
 
+/// The `content` of the page's `<meta name="…">` (or `property="…"`): a token a page states in its head and a route
+/// sends as a header (an anti-forgery token, a build id). None when the page says no such thing.
+pub fn meta_content(body: &str, name: &str) -> Option<String> {
+    let selector = Selector::parse("meta").expect("static selector");
+    let doc = Html::parse_document(body);
+    doc.select(&selector)
+        .find(|m| {
+            let said = m.value().attr("name").or_else(|| m.value().attr("property")).unwrap_or_default();
+            said.eq_ignore_ascii_case(name)
+        })
+        .and_then(|m| m.value().attr("content"))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(String::from)
+}
+
 /// Whether a page offers `key` as a select, by the control's name or its id: what a form sends under that key is a choice
 /// the page holds out, whether or not anyone moved it.
-pub fn offers_a_choice(body: &str, key: &str) -> bool {
-    let select = Selector::parse("select").expect("static selector");
+pub fn offers_a_choice(body: &str, key: &str) -> bool {    let select = Selector::parse("select").expect("static selector");
     let doc = Html::parse_document(body);
     let offered = doc.select(&select).any(|s| s.value().attr("name") == Some(key) || s.value().id() == Some(key));
     offered
@@ -632,6 +647,17 @@ mod tests {
         assert!(a_check_not_the_page(&results, &["coral reef bleaching"]).is_none());
         // A route asked nothing worth looking for is never judged by it.
         assert!(a_check_not_the_page(&check, &["ab"]).is_none() && a_check_not_the_page(&check, &[]).is_none());
+    }
+
+    /// A page's `<meta name="…">` is read by that name, in either attribute order: it is where a page states a token
+    /// its own calls carry (an anti-forgery token, a build id), and a route sends it as a header.
+    #[test]
+    fn a_pages_meta_tag_is_read_by_its_name() {
+        let body = r#"<html><head><meta name="csrf-token" content="tok-123"><meta content="b-7" property="build"><meta name="other" content="no"></head></html>"#;
+        assert_eq!(meta_content(body, "csrf-token").as_deref(), Some("tok-123"));
+        assert_eq!(meta_content(body, "build").as_deref(), Some("b-7"), "a property is read too, and the order doesn't matter");
+        assert_eq!(meta_content(body, "missing"), None);
+        assert_eq!(meta_content("<html><meta name='csrf-token' content='q'><html>", "csrf-token").as_deref(), Some("q"), "either quote");
     }
 
 }
