@@ -575,7 +575,6 @@ fn fresh_values(graph: &Graph) -> HashMap<String, String> {
 /// Sends a file to an upload step by its protocol, chunk by chunk, each chunk read from the file as it goes: no
 /// file's bytes are kept or logged. The last chunk's answer is the step's, the one later steps read. A chunk the
 /// server answers 206 is one it is still waiting past; any answer outside 200..400 fails the step.
-#[allow(clippy::too_many_arguments)]
 fn upload(
     n: usize,
     step: &Step,
@@ -913,10 +912,7 @@ mod tests {
         struct Page(String);
         impl Fetch for Page {
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-                Ok(Exchange { url: req.url.clone(), response_body: Some(self.0.clone()), ..Exchange {
-                    method: "GET".into(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
-                    response_headers: vec![], response_body: None, response_mime: "text/html".into(), resource_type: None, main_frame: None,
-                } })
+                Ok(Exchange { url: req.url.clone(), response_body: Some(self.0.clone()), ..Exchange::answered("GET", req.url.as_str(), 200, "text/html", None) })
             }
         }
         let fresh = page(r#"{"props":{"results":[{"title":"blue chair"},{"title":"red chair"}],"total":2}}"#);
@@ -992,31 +988,19 @@ mod tests {
         assert!(!shape_matches(&recorded, &serde_json::json!({ "crates": [{ "name": "number" }] })));
     }
 
+    /// The shop's page, as the walk's main document.
+    pub(super) fn shop_page() -> Exchange {
+        Exchange { resource_type: Some("Document".into()), ..Exchange::answered("GET", "https://shop.example/app", 200, "text/html", Some("<html>shop</html>")) }
+    }
+
+    /// The shop's list call, sending the session cookie `_pxhd` the walk held.
+    pub(super) fn shop_list(pxhd: &str) -> Exchange {
+        let list = Exchange::answered("GET", "https://shop.example/api/p/list", 200, "application/json", Some(r#"{"items":[]}"#));
+        Exchange { request_headers: vec![("cookie".into(), format!("_pxhd={pxhd}"))], ..list }
+    }
+
     fn traces() -> Vec<crate::trace::Trace> {
-        let page = Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/app".parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some("<html>shop</html>".into()),
-            response_mime: "text/html".into(),
-            resource_type: Some("Document".into()),
-            main_frame: None,
-        };
-        let api = |pxhd: &str| Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/api/p/list".parse().unwrap(),
-            request_headers: vec![("cookie".into(), format!("_pxhd={pxhd}"))],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some(r#"{"items":[]}"#.into()),
-            response_mime: "application/json".into(),
-            resource_type: None,
-            main_frame: None,
-        };
+        let (page, api) = (shop_page(), shop_list);
         vec![
             crate::trace::Trace { exchanges: vec![page.clone(), api("px_aaa_111111")], inputs: vec![] },
             crate::trace::Trace { exchanges: vec![page, api("px_bbb_222222")], inputs: vec![] },
@@ -1032,18 +1016,7 @@ mod tests {
     impl Fetch for Stub {
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             self.seen.borrow_mut().push(req.clone());
-            Ok(Exchange {
-                method: req.method.clone(),
-                url: req.url.clone(),
-                request_headers: vec![],
-                request_body: None,
-                status: 200,
-                response_headers: vec![],
-                response_body: Some(r#"{"items":[]}"#.into()),
-                response_mime: "application/json".into(),
-                resource_type: None,
-                main_frame: None,
-            })
+            Ok(Exchange::answered(&req.method, req.url.as_str(), 200, "application/json", Some(r#"{"items":[]}"#)))
         }
 
         fn minted(&self, name: &str) -> Option<String> {
@@ -1099,18 +1072,7 @@ mod signing_tests {
     impl Fetch for Signs {
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             self.seen.borrow_mut().push(req.clone());
-            Ok(Exchange {
-                method: req.method.clone(),
-                url: req.url.clone(),
-                request_headers: vec![],
-                request_body: None,
-                status: 200,
-                response_headers: vec![],
-                response_body: Some(r#"{"items":[]}"#.into()),
-                response_mime: "application/json".into(),
-                resource_type: None,
-                main_frame: None,
-            })
+            Ok(Exchange::answered(&req.method, req.url.as_str(), 200, "application/json", Some(r#"{"items":[]}"#)))
         }
 
         fn sign_request(&self, req: &Request, _inputs: &std::collections::HashMap<String, String>) -> Option<crate::sandbox::Signed> {
@@ -1145,11 +1107,7 @@ mod signing_tests {
         impl Fetch for Sends {
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.0.borrow_mut().push(req.clone());
-                Ok(Exchange {
-                    method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
-                    response_headers: vec![], response_body: Some(r#"{"items":[]}"#.into()), response_mime: "application/json".into(),
-                    resource_type: None, main_frame: None,
-                })
+                Ok(Exchange::answered(&req.method, req.url.as_str(), 200, "application/json", Some(r#"{"items":[]}"#)))
             }
         }
         let mut stub = Sends(RefCell::new(vec![]));
@@ -1189,11 +1147,7 @@ mod signing_tests {
     impl Fetch for Sent0 {
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             self.0.borrow_mut().push(req.clone());
-            Ok(Exchange {
-                method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
-                response_headers: vec![], response_body: Some("{}".into()), response_mime: "application/json".into(),
-                resource_type: None, main_frame: None,
-            })
+            Ok(Exchange::answered(&req.method, req.url.as_str(), 200, "application/json", Some("{}")))
         }
     }
 
@@ -1284,30 +1238,7 @@ mod reseed_tests {
     use std::cell::Cell;
 
     fn traces() -> Vec<crate::trace::Trace> {
-        let page = Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/app".parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some("<html>shop</html>".into()),
-            response_mime: "text/html".into(),
-            resource_type: Some("Document".into()),
-            main_frame: None,
-        };
-        let api = |pxhd: &str| Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/api/p/list".parse().unwrap(),
-            request_headers: vec![("cookie".into(), format!("_pxhd={pxhd}"))],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some(r#"{"items":[]}"#.into()),
-            response_mime: "application/json".into(),
-            resource_type: None,
-            main_frame: None,
-        };
+        let (page, api) = (super::tests::shop_page(), super::tests::shop_list);
         vec![
             crate::trace::Trace { exchanges: vec![page, api("px_aaa_111111")], inputs: vec![] },
             crate::trace::Trace { exchanges: vec![api("px_bbb_222222")], inputs: vec![] },
@@ -1323,18 +1254,7 @@ mod reseed_tests {
     impl Fetch for Flap {
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             let status = if req.url.path() == "/api/p/list" && !self.reseeded.get() { 403 } else { 200 };
-            Ok(Exchange {
-                method: req.method.clone(),
-                url: req.url.clone(),
-                request_headers: vec![],
-                request_body: None,
-                status,
-                response_headers: vec![],
-                response_body: Some(r#"{"items":[]}"#.into()),
-                response_mime: "application/json".into(),
-                resource_type: None,
-                main_frame: None,
-            })
+            Ok(Exchange::answered(&req.method, req.url.as_str(), status, "application/json", Some(r#"{"items":[]}"#)))
         }
 
         fn minted(&self, name: &str) -> Option<String> {
@@ -1360,18 +1280,7 @@ mod reseed_tests {
         impl Fetch for Refuses {
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.sent.set(self.sent.get() + 1);
-                Ok(Exchange {
-                    method: req.method.clone(),
-                    url: req.url.clone(),
-                    request_headers: vec![],
-                    request_body: None,
-                    status: 500,
-                    response_headers: vec![],
-                    response_body: None,
-                    response_mime: String::new(),
-                    resource_type: None,
-                    main_frame: None,
-                })
+                Ok(Exchange::answered(&req.method, req.url.as_str(), 500, "", None))
             }
         }
         // A stale verdict on an answer that may have landed: a shape the recording never saw.
@@ -1461,7 +1370,7 @@ mod rekey_tests {
         impl Fetch for Sees<'_> {
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 *self.0 = Some(req.url.clone());
-                Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![], response_body: Some("{}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+                Ok(Exchange::answered(&req.method, req.url.as_str(), 200, "application/json", Some("{}")))
             }
         }
         replay(&graph, &HashMap::from([("q".to_string(), "tiny \"house\"".to_string())]), &mut Sees(&mut seen)).unwrap();

@@ -1242,30 +1242,9 @@ mod tests {
     }
 
     fn page_and_api(pxhd: &str) -> Trace {
-        let page = Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/app".parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some("<html>shop</html>".into()),
-            response_mime: "text/html".into(),
-            resource_type: None,
-            main_frame: None,
-        };
-        let api = Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/api/p/list".parse().unwrap(),
-            request_headers: vec![("cookie".into(), format!("_pxhd={pxhd}"))],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some(r#"{"items":[]}"#.into()),
-            response_mime: "application/json".into(),
-            resource_type: None,
-            main_frame: None,
-        };
+        let page = Exchange::answered("GET", "https://shop.example/app", 200, "text/html", Some("<html>shop</html>"));
+        let api = Exchange::answered("GET", "https://shop.example/api/p/list", 200, "application/json", Some(r#"{"items":[]}"#));
+        let api = Exchange { request_headers: vec![("cookie".into(), format!("_pxhd={pxhd}"))], ..api };
         Trace { exchanges: vec![page, api], inputs: vec![] }
     }
 
@@ -1376,18 +1355,7 @@ mod tests {
             resource_type: None,
             main_frame: None,
         };
-        let api = Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/api/list".parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some(r#"{"items":[]}"#.into()),
-            response_mime: "application/json".into(),
-            resource_type: None,
-            main_frame: None,
-        };
+        let api = Exchange::answered("GET", "https://shop.example/api/list", 200, "application/json", Some(r#"{"items":[]}"#));
         let a = Trace { exchanges: vec![page("AAA"), api.clone()], inputs: vec![] };
         let b = Trace { exchanges: vec![api, page("BBB")], inputs: vec![] };
         let g = build(&[a, b], |e| e.url.path() == "/api/list").unwrap();
@@ -1406,18 +1374,7 @@ mod header_minted_tests {
     /// (Carousell's csrf-token) is minted, not computed: the step stays replayable.
     #[test]
     fn a_session_header_token_is_minted() {
-        let page = Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/app".parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some("<html>shop</html>".into()),
-            response_mime: "text/html".into(),
-            resource_type: None,
-            main_frame: None,
-        };
+        let page = Exchange::answered("GET", "https://shop.example/app", 200, "text/html", Some("<html>shop</html>"));
         let api = |csrf: &str| Exchange {
             method: "POST".into(),
             url: "https://shop.example/api/p/list".parse().unwrap(),

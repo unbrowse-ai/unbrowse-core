@@ -362,38 +362,6 @@ impl Runner {
     }
 }
 
-/// The cookie jar from `agent-browser cookies get`, as name -> value. Accepts the
-/// CLI's JSON output or plain `name=value` lines.
-#[allow(dead_code)]
-fn parse_cookie_jar(out: &str) -> HashMap<String, String> {
-    let mut jar = HashMap::new();
-    let trimmed = out.trim();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            let list = match &v {
-                serde_json::Value::Object(m) => m.get("cookies").cloned().unwrap_or(v.clone()),
-                _ => v.clone(),
-            };
-            if let Some(items) = list.as_array() {
-                for item in items {
-                    if let (Some(n), Some(val)) =
-                        (item.get("name").and_then(|x| x.as_str()), item.get("value").and_then(|x| x.as_str()))
-                    {
-                        jar.insert(n.to_string(), val.to_string());
-                    }
-                }
-                return jar;
-            }
-        }
-    }
-    for line in trimmed.lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            jar.insert(k.trim().to_string(), v.trim().to_string());
-        }
-    }
-    jar
-}
-
 fn usage(note: &str) -> ExitCode {
     eprintln!("{note}\nusage: route-probe <log1.jsonl> [<log2.jsonl>] --target <url-substring> [--input name=value]... [--browser <agent-browser>] [--browser-step <n>]...");
     ExitCode::FAILURE
