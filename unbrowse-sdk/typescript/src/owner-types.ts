@@ -23,7 +23,7 @@ export type Funding = W.Funding;
 /**
  * The Money screen, in dollars: one balance, what agents can spend, the smallest top-up that starts the node, each
  * agent's daily limit and spend today, earnings, and the page that adds funds. Every sum is a decimal string of USDC,
- * but `earnings.security_hold`, in UNB points.
+ * but `earnings.security_hold`, in UNB.
  */
 export type Money = W.Money;
 /** The page that adds funds, opened in the owner's browser. */

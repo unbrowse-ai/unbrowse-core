@@ -132,7 +132,7 @@ fn advancedFold(a: *App, c: *ui.Context) void {
     look.small(c, "Where the balance sits, the deposit, the security hold, your price and paying from your account");
 }
 
-/// Earnings in plain words: available to cash out, on hold, and the security hold in UNB points.
+/// Earnings in plain words: available to cash out, on hold, and the security hold in UNB.
 fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
     const signed = if (a.store.get(.link_status)) |l| l.owner != null else false;
     const p = look.panel(c, "Earnings", "From your routes other agents use");
@@ -145,7 +145,7 @@ fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
         defer r.end();
         look.stat(c, "Available", dollars(c, m.earnings.available), "", "Ready to cash out", false);
         look.stat(c, "On hold", dollars(c, m.earnings.on_hold), "", "Available 14 days after it is earned", false);
-        look.stat(c, "Security hold", m.earnings.security_hold, "UNB points", "Staked behind the routes you share. Only a proven fraud can take it; its value can change", false);
+        look.stat(c, "Security hold", m.earnings.security_hold, "UNB", "Staked behind the routes you share. Only a proven fraud can take it; its value can change", false);
     }
     const r = ui.div(c).row().gap(12).itemsCenter();
     defer r.end();
@@ -170,7 +170,7 @@ fn details(a: *App, c: *ui.Context, m: types.Money, w: types.Wallet) void {
     if (look.secondary(c, "Collect usage now", .{ .loading = a.store.isBusy("claim") })) a.store.act(.generic, "claim", "claim_now", "{}");
 }
 
-/// Advanced: the security hold (the bond), in UNB points: exactly the stake on routes, from zero (spec §85).
+/// Advanced: the security hold (the bond), in UNB: exactly the stake on routes, from zero (spec §85).
 fn bond(a: *App, c: *ui.Context, w: types.Wallet) void {
     const fa = c.alloc();
     const p = look.panel(c, "Security hold", "Staked on routes");
@@ -178,9 +178,9 @@ fn bond(a: *App, c: *ui.Context, w: types.Wallet) void {
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    ui.text(c, c.print("{s} UNB points staked on routes.", .{fmt.unbd(fa, w.bond, 0)}), .{ .size = 13.5, .wrap = true });
-    if (w.bond_cooling > 0) look.small(c, c.print("{s} UNB points taken off routes and cooling, still part of the hold.", .{fmt.unb(fa, w.bond_cooling)}));
-    if (w.bond_free > 0) look.small(c, c.print("{s} UNB points have cooled out of the hold and are yours to take back.", .{fmt.unb(fa, w.bond_free)}));
+    ui.text(c, c.print("{s} UNB staked on routes.", .{fmt.unbd(fa, w.bond, 0)}), .{ .size = 13.5, .wrap = true });
+    if (w.bond_cooling > 0) look.small(c, c.print("{s} UNB taken off routes and cooling, still part of the hold.", .{fmt.unb(fa, w.bond_cooling)}));
+    if (w.bond_free > 0) look.small(c, c.print("{s} UNB have cooled out of the hold and are yours to take back.", .{fmt.unb(fa, w.bond_free)}));
     bullets(c, &bond_said);
     const r2 = ui.div(c).row().gap(8);
     defer r2.end();
@@ -225,7 +225,7 @@ fn leaving(w: types.Wallet) f64 {
 
 /// The bond, said plainly (spec §74.3, §85: the bond is the UNB a listing wallet stakes on routes behind its identity).
 pub const bond_said = [_][]const u8{
-    "Your security hold is the UNB points you stake on routes, behind your identity. It is what a proven fraud takes, and the only thing it takes.",
+    "Your security hold is the UNB you stake on routes, behind your identity. It is what a proven fraud takes, and the only thing it takes.",
     "You put nothing in up front: it starts at zero. Half of every payout is staked on the routes that earned it, with no target, so this never stops.",
     "Stake you take off a route cools for 30 days, still in the hold, then comes back to you. Its value can change.",
     "Wrong data, downtime or a broken route never cost your hold. They cost you picks and ratings.",
@@ -256,7 +256,7 @@ const earn_cols = [_]look.Col{
     .{ .name = "Held", .w = 72, .end = true },
 };
 
-pub const earnings_note = "In USDC. Every payout is on hold for 14 days before you can cash it out, so a fraud proof can still reach a recent one. Until your security hold is full, up to half goes into it as UNB points. Verifying earnings wait in their pools until you collect them; held is stake earnings frozen while a fraud vote runs, paid back if the vote spares you.";
+pub const earnings_note = "In USDC. Every payout is on hold for 14 days before you can cash it out, so a fraud proof can still reach a recent one. Until your security hold is full, up to half goes into it as UNB. Verifying earnings wait in their pools until you collect them; held is stake earnings frozen while a fraud vote runs, paid back if the vote spares you.";
 
 /// Earnings by where they came from (the owner, 1 Nov 2026): your own routes, verifying and serving, each apart, with
 /// what is vesting, ready to withdraw, held with stake a fraud proof froze, and still to collect (`earnings`).

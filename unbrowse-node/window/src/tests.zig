@@ -1526,7 +1526,7 @@ test "the security hold and verifying are explained where their controls are, un
     t.settle(1);
     try std.testing.expect(t.hasText("Security hold"));
     try std.testing.expect(t.hasText("Staked on routes"));
-    try std.testing.expect(t.containsText("Your security hold is the UNB points you stake on routes, behind your identity."));
+    try std.testing.expect(t.containsText("Your security hold is the UNB you stake on routes, behind your identity."));
     try std.testing.expect(t.containsText("Stake you take off a route cools for 30 days, still in the hold, then comes back to you."));
     try std.testing.expect(!t.hasText("Add to the hold"));
     try std.testing.expect(!t.containsText("Join price"));

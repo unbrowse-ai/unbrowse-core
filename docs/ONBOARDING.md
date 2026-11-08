@@ -200,7 +200,7 @@ Arc's own CCTP v2 or Gateway (`other_chains`). A write the node can't pay for is
 6. **Earn.** Another node's agent fetches your route and its use passes, and the usage is collected automatically. The
    fee splits: 55% to you as contributor, 5% to the node that served the route, which is you when you served it. Your
    share shows on Money in three parts: **On hold** for 14 days, then **Available**, which Cash out sends to your
-   account; and part of it first fills your **Security hold**, in UNB points, which stands behind the routes you list
+   account; and part of it first fills your **Security hold**, in UNB, which stands behind the routes you list
    ([MONEY.md §3](MONEY.md#3-where-money-flows)).
 
 **Advanced: the same, in the contract's terms.** The fetching node claims its receipts once a claim is worth its gas,
