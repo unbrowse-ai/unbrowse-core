@@ -2457,40 +2457,10 @@ fn cli_tool_args(
     append_common_global_args(&mut args, arguments, session)?;
     args.extend(command_args);
     args.extend(extra_args);
-    check_owner_safety_settings(&args)?;
-    Ok(args)
-}
-
-/// The owner's safety settings (action policy, confirmation gate, file
-/// access, domain allowlist) come from the MCP server's own environment and
-/// config. A tool call's argv, wherever a flag appears in it, must parse to
-/// those same settings; it may only add a domain allowlist the owner left
-/// unset.
-fn check_owner_safety_settings(args: &[String]) -> Result<(), ProtocolError> {
-    // parse_flags exits on a config file it cannot load; refuse that here
-    // so a tool call never stops the server.
-    crate::flags::load_config(args).map_err(ProtocolError::invalid_params)?;
-    let owner = crate::flags::parse_flags(&[]);
-    let call = crate::flags::parse_flags(args);
-    let changed = if call.action_policy != owner.action_policy {
-        Some("--action-policy")
-    } else if call.confirm_actions != owner.confirm_actions {
-        Some("--confirm-actions")
-    } else if call.confirm_interactive != owner.confirm_interactive {
-        Some("--confirm-interactive")
-    } else if call.allow_file_access != owner.allow_file_access {
-        Some("--allow-file-access")
-    } else if owner.allowed_domains.is_some() && call.allowed_domains != owner.allowed_domains {
-        Some("--allowed-domains")
-    } else {
-        None
-    };
-    match changed {
-        Some(flag) => Err(ProtocolError::invalid_params(format!(
-            "{flag} is the owner's setting and cannot be changed by a tool call"
-        ))),
-        None => Ok(()),
-    }
+    // Unbrowse fork: the argv passes the agent gate (`agent_gate`), which keeps the owner's safety settings.
+    crate::agent_gate::read_call(args)
+        .map(|call| call.args)
+        .map_err(ProtocolError::invalid_params)
 }
 
 fn command_parts(command: &str) -> Vec<String> {

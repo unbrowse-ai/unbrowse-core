@@ -1,4 +1,5 @@
 use agent_browser_core::ca_bundle;
+mod agent_gate;
 mod chat;
 mod color;
 mod commands;
