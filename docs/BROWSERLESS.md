@@ -68,13 +68,20 @@ The page bridge exists because the sandbox cannot yet be the page. Five gaps, in
    hashes, screen, `hardwareConcurrency`, languages, timezone, plugins, `navigator` fields at mint (one
    `Runtime.evaluate`), and feed them to the sandbox so a producer that samples the environment computes the same
    values the browser did. A sample is not a secret; it lives in the jar (0600), never in a route.
-2. **Worker and iframe capture.** Attach CDP to every target (`Target.setAutoAttach`, flatten) and merge worker
-   traffic and worker scripts into the trace. Anti-bot calls are often made from a worker; today they are invisible.
+2. **Worker and iframe capture.** *Built* (`Target.setAutoAttach`, flattened, workers run without waiting): the mint
+   logs a worker's calls under its own session and reads each body on the session that made the request, so a worker
+   call is in the walk and a same-numbered request on another session never pairs with the wrong answer. Live proof
+   waits on a page whose *API* is worker-driven; the test bank's pages made no worker calls, and none regressed.
 3. **WASM producers.** Carry the wasm modules the page loaded (`Graph.scripts` learns JS today) and instantiate them
    in the sandbox with the captured imports; a producer implemented in wasm is re-run, never decompiled.
 4. **A network in the sandbox.** `fetch`/`XHR` currently return `{}`. Give the producer a real fetch to the route's
    own site, mediated by the egress rule and the jar (no new hosts), so a bundle that loads a config, a chunk, or a
-   challenge key at signing time can finish.
+   challenge key at signing time can finish. Design: the sandbox child asks a loopback bridge that the *runner* serves
+   for the duration of the signing call; the runner applies the jar, the route's site check and the transport, so the
+   fetch leaves from the pinned address and with the session. A direct fetch from the sandbox would leave from the
+   machine's address and without cookies, which is the divergence the door model exists to remove. Needs
+   `Fetch::sign_request` to take `&mut self` (the bridge updates the jar), a loopback line with a per-run token, and a
+   harness `fetch` that records the call for the signature read-back *and* performs it.
 5. **Taint-based producer discovery.** `signing::discover` finds a producer by a quoted header name. Generalise:
    from each request field, walk backwards through bodies, headers, storage, DOM and the captured scripts/wasm to
    the code that wrote it (`Class::Script`), including values assembled across several scripts.
