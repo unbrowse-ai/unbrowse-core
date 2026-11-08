@@ -52,9 +52,8 @@ fn browser(a: *App, c: *ui.Context, width: f32) void {
     const box = (if (width >= contentW(c)) ui.div(c).column().wFull() else ui.div(c).column().w(width)).bg(c.theme.surface).border(x.frame).rounded(12).clip();
     defer box.end();
     {
-        const head = ui.div(c).row().wFull().px(16).h(44).gap(10).itemsCenter();
+        const head = look.sheetHead(c, "Browser");
         defer head.end();
-        ui.text(c, "Browser", .{ .size = 14, .weight = .semibold });
         ui.spacer(c);
         if (walking) look.status(c, .running, "Walking") else if (healing and !pic.settled) look.status(c, .running, "Re-walking") else if (pic.bgra.len > 0) look.status(c, .idle, "Settled") else look.status(c, .idle, "Idle");
     }
@@ -89,9 +88,8 @@ fn walk(a: *App, c: *ui.Context, width: f32) void {
     const box = (if (width >= contentW(c)) ui.div(c).column().wFull() else ui.div(c).column().w(width)).bg(c.theme.surface).border(x.frame).rounded(12).clip();
     defer box.end();
     {
-        const head = ui.div(c).row().wFull().px(16).h(44).gap(10).itemsCenter();
+        const head = look.sheetHead(c, "The walk");
         defer head.end();
-        ui.text(c, "The walk", .{ .size = 14, .weight = .semibold });
         if (w) |k| ui.text(c, c.print("{s} on {s}", .{ fmt.plural(fa, k.total, "response"), live.hostOf(k.url) }), .{ .size = 12.5, .color = x.text3 });
         ui.spacer(c);
         look.status(c, st.status, st.word);

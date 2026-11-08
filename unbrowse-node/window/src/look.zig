@@ -454,6 +454,14 @@ pub fn kvRow(c: *ui.Context, k: []const u8, v: []const u8) void {
     ui.text(c, v, .{ .size = 13, .mono = true });
 }
 
+/// The 44px header of a white sheet (the Live screen's cards, the Browser's page): its title, then whatever the caller
+/// adds; `end` it.
+pub fn sheetHead(c: *ui.Context, t: []const u8) ui.Div {
+    const row = ui.div(c).row().wFull().px(16).h(44).gap(10).itemsCenter();
+    ui.text(c, t, .{ .size = 14, .weight = .semibold });
+    return row;
+}
+
 /// A dialog's row of buttons, at its foot and to the right.
 pub fn footer(c: *ui.Context) ui.Div {
     return ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
