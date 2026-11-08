@@ -746,30 +746,17 @@ pub struct List {
     pub records: Vec<Vec<(String, String)>>,
 }
 
-/// The fields a list's records are told apart by, for each list `next` reads further: what kind each record is, so the
-/// caller can pick which one to read (a filing's form, a listing's category). A field is one when most records hold it
-/// as a short value, some of its values have letters in them, and its values repeat: fewer kinds than records, more
-/// than one. An id, a date or a title differs from record to record, and a column of numbers or flags names no kind.
-pub fn kinds(answer: &Value, next: &[Next]) -> Vec<String> {
-    let read = read(answer);
-    let mut out = Vec::new();
-    for list in read.lists.iter().filter(|l| next.iter().any(|n| n.records == l.at)) {
-        let mut by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for record in &list.records {
-            for (rel, v) in record {
-                by.entry(rel.as_str()).or_default().push(v.as_str());
-            }
-        }
-        for (rel, values) in by {
-            let n = values.len();
-            if n * 2 < list.records.len() || values.iter().any(|v| v.chars().count() > 32) {
-                continue;
-            }
-            let worded = values.iter().any(|v| v.chars().any(char::is_alphabetic));
-            let distinct: std::collections::BTreeSet<&str> = values.iter().copied().collect();
-            if worded && distinct.len() >= 2 && distinct.len() < n && distinct.len() * 2 <= n.max(4) {
-                out.push(full(&list.at, rel));
-            }
+/// The lists `next` reads further, each by the path a caller names it with, for the reply to hold whole: the caller's
+/// next step is to choose among their records, and which of a record's fields it chooses by is its own to judge.
+/// A table written as columns is its path (`filings.recent`), a list of records its path without the brackets
+/// (`results`), and a list that is the whole answer is the whole answer.
+pub fn lists_read_further(next: &[Next]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in next {
+        let path = n.records.trim_end_matches("[]").trim_end_matches("{}");
+        let path = if path.is_empty() || path == "." { unbrowse_learn::fields::ALL.to_string() } else { path.to_string() };
+        if !out.contains(&path) {
+            out.push(path);
         }
     }
     out
@@ -1127,23 +1114,15 @@ mod tests {
         assert_eq!(next[0].reads, "one record of filings.recent, by accessionNumber, cik, primaryDocument");
     }
 
-    /// A list `next` reads further shows what kind each record is, for the caller to pick one by: a filing's form, which
-    /// repeats, and never its number, its document or its date, which differ from filing to filing.
+    /// The lists `next` reads further come back whole, by the paths a caller names them with: whatever the caller
+    /// picks a record by is in them, with nothing chosen for it.
     #[test]
-    fn a_fed_lists_records_show_what_kind_each_is() {
-        let (_, _, answer) = filings(9);
-        let next = vec![Next { route: "doc".into(), what: String::new(), reads: String::new(), records: "filings.recent".into(), inputs: BTreeMap::new(), example: BTreeMap::new() }];
-        assert_eq!(kinds(&answer, &next), ["filings.recent.form"]);
-        assert!(kinds(&answer, &[]).is_empty(), "a list nothing reads further shows only its defaults");
-        let slugs = json!({ "results": [{ "slug": "maple-house", "kind": "cafe" }, { "slug": "spruce-cafe", "kind": "cafe" }, { "slug": "oak-bar", "kind": "bar" }] });
-        let next = vec![Next { records: "results[]".into(), ..next[0].clone() }];
-        assert_eq!(kinds(&slugs, &next), ["results[].kind"]);
-        // Most of a company's filings are a form named by a number alone; its act is a column of numbers, no kind.
-        let insider = json!({ "filings": { "recent": {
-            "accessionNumber": ["a1", "a2", "a3", "a4", "a5", "a6"], "form": ["4", "4", "10-Q", "4", "8-K", "4"],
-            "act": ["34", "34", "34", "", "34", "33"], "isXBRL": [0, 0, 1, 0, 1, 0] } } });
-        let next = vec![Next { records: "filings.recent".into(), ..next[0].clone() }];
-        assert_eq!(kinds(&insider, &next), ["filings.recent.form"]);
+    fn a_list_read_further_comes_back_whole() {
+        let n = |records: &str| Next { route: "r".into(), what: String::new(), reads: String::new(), records: records.into(), inputs: BTreeMap::new(), example: BTreeMap::new() };
+        assert_eq!(lists_read_further(&[n("filings.recent"), n("filings.recent")]), ["filings.recent"]);
+        assert_eq!(lists_read_further(&[n("results[]"), n("data.items{}")]), ["results", "data.items"]);
+        assert_eq!(lists_read_further(&[n("[]")]), [unbrowse_learn::fields::ALL]);
+        assert!(lists_read_further(&[]).is_empty());
     }
 
     /// A second filing the site doesn't answer for says the numbers aren't the record's: the route stays as it is.
