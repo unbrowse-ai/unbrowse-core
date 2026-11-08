@@ -234,7 +234,7 @@ impl RouteClient {
             return;
         }
         let Ok(on_disk) = unbrowse_files::JAR.read_at(&path) else { return };
-        let Some(jar) = jar_after(on_disk, self.loaded.as_ref(), &self.jar) else {
+        let Some(jar) = jar_after(on_disk.clone(), self.loaded.as_ref(), &self.jar) else {
             eprintln!("   [call] the session for {host} was dropped during the call; it stays dropped");
             self.jar.clear();
             self.loaded = None;
@@ -242,25 +242,39 @@ impl RouteClient {
             self.loaded_scope = None;
             return;
         };
-        if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&jar) {
-            let _ = unbrowse_files::private::write(&path, &json);
-            let _ = unbrowse_files::private::narrow(&dir);
+        // A jar that didn't reach the disk is still this client's, but not what it read: the file keeps what it held,
+        // so the next save measures against that and writes the change again, instead of taking the missing file for
+        // a sign-out.
+        let saved = write_jar(&path, &jar);
+        if let Err(e) = unbrowse_files::private::narrow(&dir) {
+            eprintln!("   [call] the jar folder for {host} was not narrowed to the owner: {e}");
         }
         self.jar = jar.clone();
-        self.loaded = Some(jar);
+        match saved {
+            Ok(()) => self.loaded = Some(jar),
+            Err(e) => {
+                eprintln!("   [call] the session for {host} was not saved: {e}");
+                self.loaded = on_disk;
+            }
+        }
         let scope_file = scope_path(&dir, &host);
         let on_scope: Option<HashMap<String, String>> = unbrowse_files::JAR.read_at(&scope_file).ok().flatten();
         let had_file = on_scope.is_some();
-        if let Some(scope) = jar_after(on_scope, self.loaded_scope.as_ref(), &self.jar_domains) {
+        if let Some(scope) = jar_after(on_scope.clone(), self.loaded_scope.as_ref(), &self.jar_domains) {
             // No scope file and nothing to put in it is no file to make; anything else is written the way the jar is
             // (the folder was narrowed with it).
+            let mut saved = Ok(());
             if (had_file || !scope.is_empty()) && unbrowse_files::JAR.writable(&scope_file).is_ok() {
-                if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&scope) {
-                    let _ = unbrowse_files::private::write(&scope_file, &json);
-                }
+                saved = write_jar(&scope_file, &scope);
             }
             self.jar_domains = scope.clone();
-            self.loaded_scope = Some(scope);
+            match saved {
+                Ok(()) => self.loaded_scope = Some(scope),
+                Err(e) => {
+                    eprintln!("   [call] how far {host}'s cookies go was not saved: {e}");
+                    self.loaded_scope = on_scope;
+                }
+            }
         } else {
             // The scope file went while this ran, as a sign-out takes both: its reach stays gone too.
             self.jar_domains.clear();
@@ -811,6 +825,12 @@ fn merge_sighting(
         domains.extend(session.domains);
     }
     jar.extend(session.tokens);
+}
+
+/// Writes a jar, or the reach of its cookies, as the owner's private file.
+fn write_jar(path: &std::path::Path, jar: &HashMap<String, String>) -> std::io::Result<()> {
+    let json = unbrowse_files::JAR.to_vec_pretty(jar).map_err(std::io::Error::other)?;
+    unbrowse_files::private::write(path, &json)
 }
 
 /// One save at a time, process-wide: a save reads the jar, changes it and writes it back.
@@ -1551,6 +1571,35 @@ mod tests {
         client.save_jar();
         assert!(!path.exists(), "the owner signed out");
         assert!(client.jar.is_empty(), "the rest of the call doesn't send it either");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save that doesn't reach the disk leaves the client measuring against what the disk holds: the next save
+    /// writes the session, where it used to take the jar it never wrote for one the owner had since dropped.
+    #[cfg(unix)]
+    #[test]
+    fn a_jar_that_did_not_save_is_saved_by_the_next_call() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("route-client-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shop.example.json");
+        let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        let mut client = RouteClient::new(g).with_session_store(&dir);
+        client.jar.insert("sid".into(), "first".into());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        client.save_jar();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if path.exists() {
+            // Running as a user the folder's mode doesn't hold back: there was no failed write to test.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(client.jar.get("sid").map(String::as_str), Some("first"), "the call keeps its session in hand");
+        client.save_jar();
+        assert_eq!(client.jar.get("sid").map(String::as_str), Some("first"), "an unsaved jar is not a sign-out");
+        let on_disk: Option<HashMap<String, String>> = unbrowse_files::JAR.read_at(&path).unwrap();
+        assert_eq!(on_disk.and_then(|j| j.get("sid").cloned()).as_deref(), Some("first"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
