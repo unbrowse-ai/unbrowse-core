@@ -7,9 +7,12 @@
  * its retry could reopen the old port and take input from the new session.
  */
 
-/** The part of a WebSocket the link uses. `any` so the DOM's handler types fit it. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type Handler = ((event: any) => unknown) | null;
+/**
+ * A handler slot of the part of a WebSocket the link uses. The link only fills
+ * these and never calls them, so the event is `never`: any handler fits,
+ * the DOM's included.
+ */
+type Handler = ((event: never) => unknown) | null;
 
 export interface SocketLike {
   readyState: number;

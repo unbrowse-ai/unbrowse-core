@@ -23,23 +23,33 @@ export interface StorageEntry {
 
 export type CliRead<T> = { ok: true; value: T } | { ok: false; error: string };
 
+type CliResponse = { success?: unknown; data?: unknown; error?: unknown } | null;
+
 /**
- * The `data` of a finished command. A failed command says why, so a panel never
- * shows "No cookies" for a store it could not read. A refusal by the dashboard
- * server itself has no stdout, only `error`.
+ * What the command printed, parsed. A refusal by the dashboard server itself
+ * has no stdout, only `error`.
  */
-function readData(res: ExecResult): CliRead<Record<string, unknown>> {
-  const refused = (res as { error?: unknown }).error;
+function parseResponse(res: ExecResult): CliRead<CliResponse> {
   if (!res.stdout) {
+    const refused = (res as { error?: unknown }).error;
     const why = res.stderr || (typeof refused === "string" ? refused : "");
     return { ok: false, error: why || "The command printed nothing" };
   }
-  let response: { success?: unknown; data?: unknown; error?: unknown } | null;
   try {
-    response = JSON.parse(res.stdout);
+    return { ok: true, value: JSON.parse(res.stdout) };
   } catch {
     return { ok: false, error: res.stderr || "The command's output could not be read" };
   }
+}
+
+/**
+ * The `data` of a finished command. A failed command says why, so a panel never
+ * shows "No cookies" for a store it could not read.
+ */
+function readData(res: ExecResult): CliRead<Record<string, unknown>> {
+  const parsed = parseResponse(res);
+  if (!parsed.ok) return parsed;
+  const response = parsed.value;
   if (!res.success || !response || response.success !== true) {
     const why = typeof response?.error === "string" ? response.error : res.stderr;
     return { ok: false, error: why || "The command failed" };
