@@ -44,7 +44,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         const h = look.header(c, "Money", description);
         defer h.end();
         if (test_mode and look.secondary(c, "Add test funds", .{ .size = .md })) openMove(a, .faucet, w);
-        if (look.primary(c, "Add funds", .{ .size = .md, .loading = a.store.isBusy("add") })) a.store.act(.generic, "add", "add_funds", "{}");
+        if (look.primary(c, "Add funds", .{ .size = .md, .loading = a.store.isBusy("add_funds") })) a.store.act(.generic, "add_funds", "{}");
     }
     if (a.store.err(.money)) |e| if (!a.store.keychain) look.failText(c, e);
     // A rise in the balance between two reads is a top-up that landed: said for a minute.
@@ -147,7 +147,7 @@ fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
     }
     const r = ui.div(c).row().gap(12).itemsCenter();
     defer r.end();
-    if (look.primary(c, "Cash out", .{ .disabled = num(m.earnings.available) <= 0, .loading = a.store.isBusy("out") })) a.store.act(.cash_out, "out", "withdraw_earned", "{}");
+    if (look.primary(c, "Cash out", .{ .disabled = num(m.earnings.available) <= 0, .loading = a.store.isBusy("withdraw_earned") })) a.store.act(.cash_out, "withdraw_earned", "{}");
     look.small(c, if (signed) "Cash out sends it to your linked wallet." else "Cash out sends it to this node's own wallet.");
 }
 
@@ -165,7 +165,7 @@ fn details(a: *App, c: *ui.Context, m: types.Money, w: types.Wallet) void {
     if (m.parts.account_deposit) |d| kvRow(c, "In your account's deposit", c.print("{s} USDC", .{d}));
     kvRow(c, "Used by agents, collected automatically", c.print("{s} USDC", .{m.parts.signed}));
     kvRow(c, c.print("Today (epoch {d}) ends in", .{w.epoch}), fmt.duration(fa, w.epoch_ends_in));
-    if (look.secondary(c, "Collect usage now", .{ .loading = a.store.isBusy("claim") })) a.store.act(.generic, "claim", "claim_now", "{}");
+    if (look.secondary(c, "Collect usage now", .{ .loading = a.store.isBusy("claim_now") })) a.store.act(.generic, "claim_now", "{}");
 }
 
 /// Advanced: the stake on routes, in UNB points, cooling included, and the UNB off every route, free to take back.
@@ -182,7 +182,7 @@ fn stake(a: *App, c: *ui.Context, w: types.Wallet) void {
     bullets(c, &stake_said);
     const r2 = ui.div(c).row().gap(8);
     defer r2.end();
-    if (w.unb_free > 0 and look.primary(c, "Take back free points", .{ .loading = a.store.isBusy("unb") })) a.store.act(.generic, "unb", "withdraw_unb", "{}");
+    if (w.unb_free > 0 and look.primary(c, "Take back free points", .{ .loading = a.store.isBusy("withdraw_unb") })) a.store.act(.generic, "withdraw_unb", "{}");
 }
 
 /// Advanced: withdrawing from the Settlement deposit, which takes two days. The main path never offers it.
@@ -200,9 +200,9 @@ fn withdrawPanel(a: *App, c: *ui.Context, w: types.Wallet) void {
     defer r2.end();
     if (look.secondary(c, "Move to the deposit", .{ .disabled = w.held <= 0 })) openMove(a, .deposit, w);
     if (look.secondary(c, "Ask to withdraw", .{ .disabled = askable(w) <= 0 })) openMove(a, .withdraw, w);
-    if (withdraw_ready and look.primary(c, "Complete withdrawal", .{ .loading = a.store.isBusy("withdraw") })) a.store.act(.generic, "withdraw", "withdraw", "{}");
+    if (withdraw_ready and look.primary(c, "Complete withdrawal", .{ .loading = a.store.isBusy("withdraw") })) a.store.act(.generic, "withdraw", "{}");
     const dev = if (a.store.get(.node_info)) |i| i.dev else false;
-    if (dev and look.ghost(c, "Advance a day (devnet)", .{ .size = .sm })) a.store.act(.generic, "day", "advance_day", "{}");
+    if (dev and look.ghost(c, "Advance a day (devnet)", .{ .size = .sm })) a.store.act(.generic, "advance_day", "{}");
 }
 
 /// Whether a withdrawal asked for can be completed now.
@@ -284,8 +284,8 @@ fn earnings(a: *App, c: *ui.Context) void {
     look.small(c, earnings_note);
     const r = ui.div(c).row().gap(8);
     defer r.end();
-    if (look.secondary(c, if (to_collect > 0) c.print("Collect {s} USDC", .{fmt.usdcd(fa, to_collect, 4)}) else "Collect", .{ .disabled = to_collect <= 0, .loading = a.store.isBusy("collect") })) a.store.act(.generic, "collect", "collect_earnings", "{}");
-    if (look.primary(c, "Cash out", .{ .disabled = e.withdrawable <= 0, .loading = a.store.isBusy("out") })) a.store.act(.cash_out, "out", "withdraw_earned", "{}");
+    if (look.secondary(c, if (to_collect > 0) c.print("Collect {s} USDC", .{fmt.usdcd(fa, to_collect, 4)}) else "Collect", .{ .disabled = to_collect <= 0, .loading = a.store.isBusy("collect_earnings") })) a.store.act(.generic, "collect_earnings", "{}");
+    if (look.primary(c, "Cash out", .{ .disabled = e.withdrawable <= 0, .loading = a.store.isBusy("withdraw_earned") })) a.store.act(.cash_out, "withdraw_earned", "{}");
 }
 
 /// Asked before the wallet's grant to this node's agents runs out (§76.2 item 3): renew it in one step.
@@ -297,7 +297,7 @@ fn renewBanner(a: *App, c: *ui.Context) void {
     const r = ui.div(c).row().wFull().gap(12).itemsCenter();
     defer r.end();
     look.status(c, .warn, c.print("Your account's permission for this node's agents to spend from it runs out on {s}. After that they pay from this node's own balance.", .{fmt.date(c.alloc(), by)}));
-    if (look.primary(c, "Renew", .{ .loading = a.store.isBusy("renew") })) a.store.act(.generic, "renew", "wallet_renew", "{}");
+    if (look.primary(c, "Renew", .{ .loading = a.store.isBusy("wallet_renew") })) a.store.act(.generic, "wallet_renew", "{}");
 }
 
 /// The node's own address (the key that signs its writes and pays their gas) and the owner's wallet linked to it,
@@ -324,7 +324,7 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
         it.right();
         copyButton(a, c, "Copy", owner, "Copied the linked wallet's address");
         if (owner.len > 0) {
-            if (look.ghost(c, "Unlink", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+            if (look.ghost(c, "Unlink", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "{}");
         }
     }
     signIn(a, c);
@@ -358,8 +358,8 @@ pub fn signIn(a: *App, c: *ui.Context) void {
     defer r.end();
     const busy = a.store.isBusy("link_start");
     if (l.waiting) {
-        if (look.secondary(c, "Start again", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
-    } else if (look.secondary(c, "Link a wallet", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
+        if (look.secondary(c, "Start again", .{ .loading = busy })) a.store.act(.generic, "link_start", "{}");
+    } else if (look.secondary(c, "Link a wallet", .{ .loading = busy })) a.store.act(.generic, "link_start", "{}");
 }
 
 /// A copy button labelled `label` for `value`, when there is one: it goes to the clipboard and a toast says so.
@@ -429,7 +429,7 @@ pub fn recovery(a: *App, c: *ui.Context) void {
     defer r.end();
     if (a.phrase != null) {
         if (look.secondary(c, "Hide", .{})) a.hidePhrase();
-    } else if (look.secondary(c, "Show the words", .{ .loading = a.store.isBusy("phrase") })) a.store.act(.wallet_phrase, "phrase", "wallet_phrase", "{}");
+    } else if (look.secondary(c, "Show the words", .{ .loading = a.store.isBusy("wallet_phrase") })) a.store.act(.wallet_phrase, "wallet_phrase", "{}");
     if (look.ghost(c, "Restore from the words", .{})) a.open(.restore_key);
 }
 
@@ -451,8 +451,8 @@ fn restoreKey(a: *App, c: *ui.Context) void {
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const words = a.field(0);
-        if (look.danger(c, "Replace this node's key", .{ .disabled = words.len == 0, .loading = a.store.isBusy("restore") }))
-            a.store.actWith(.wallet_restore, "restore", "wallet_restore", .{ .words = words });
+        if (look.danger(c, "Replace this node's key", .{ .disabled = words.len == 0, .loading = a.store.isBusy("wallet_restore") }))
+            a.store.actWith(.wallet_restore, "wallet_restore", .{ .words = words });
     }
     _ = d.end();
 }
@@ -520,8 +520,8 @@ fn pricingDialog(a: *App, c: *ui.Context) void {
         const f = footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
-        if (look.primary(c, "Save price", .{ .size = .md, .disabled = !(fee > 0) or bad_bounds, .loading = a.store.isBusy("price") }))
-            a.store.actWith(.close, "price", "set_pricing", .{ .fee = fee, .auto = a.auto_fee, .floor = if (a.auto_fee) floor else 0.01, .ceiling = if (a.auto_fee) ceiling else 1 });
+        if (look.primary(c, "Save price", .{ .size = .md, .disabled = !(fee > 0) or bad_bounds, .loading = a.store.isBusy("set_pricing") }))
+            a.store.actWith(.close, "set_pricing", .{ .fee = fee, .auto = a.auto_fee, .floor = if (a.auto_fee) floor else 0.01, .ceiling = if (a.auto_fee) ceiling else 1 });
     }
     _ = d.end();
 }
@@ -666,7 +666,7 @@ fn moveDialog(a: *App, c: *ui.Context) void {
         const f = footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
-        if (look.primary(c, m.button, .{ .size = .md, .disabled = !(n > 0) or too_much, .loading = a.store.isBusy("go") })) a.store.actWith(.close, "go", m.cmd, .{ .amount = n });
+        if (look.primary(c, m.button, .{ .size = .md, .disabled = !(n > 0) or too_much, .loading = a.store.isBusy(m.cmd) })) a.store.actWith(.close, m.cmd, .{ .amount = n });
     }
     _ = d.end();
 }
@@ -712,9 +712,9 @@ fn newKey(a: *App, c: *ui.Context) void {
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const name = a.field(0);
-        if (look.primary(c, "Add the agent", .{ .size = .md, .disabled = name.len == 0, .loading = a.store.isBusy("create") })) {
+        if (look.primary(c, "Add the agent", .{ .size = .md, .disabled = name.len == 0, .loading = a.store.isBusy("agent_create") })) {
             a.target.set(name);
-            a.store.actWith(.agent_create, "create", "agent_create", .{
+            a.store.actWith(.agent_create, "agent_create", .{
                 .name = name,
                 .cap_usdc = a.number(1) orelse 0,
                 .days = @as(u64, @intFromFloat(@max(0, a.number(2) orelse 0))),
@@ -732,7 +732,7 @@ fn revoke(a: *App, c: *ui.Context) void {
         const f = footer(c);
         defer f.end();
         if (look.secondary(c, "Keep the key", .{ .size = .md })) a.close();
-        if (look.danger(c, c.print("Remove {s}", .{name}), .{ .loading = a.store.isBusy("revoke") })) a.store.actWith(.close, "revoke", "agent_revoke", .{ .index = a.index });
+        if (look.danger(c, c.print("Remove {s}", .{name}), .{ .loading = a.store.isBusy("agent_revoke") })) a.store.actWith(.close, "agent_revoke", .{ .index = a.index });
     }
     _ = d.end();
 }

@@ -278,7 +278,7 @@ pub const App = struct {
     pub fn openLink(a: *App, link: []const u8) void {
         a.open(.open_link);
         a.target.set(link);
-        a.store.actWith(.open_link, "link", "open_link", .{ .link = link });
+        a.store.actWith(.open_link, "open_link", .{ .link = link });
     }
 
     pub fn close(a: *App) void {
@@ -580,7 +580,7 @@ pub const App = struct {
     }
 
     pub fn acceptTerms(a: *App) void {
-        a.store.actWith(.settings, "accept_terms", "accept_terms", .{ .keep_off = a.keepOff() });
+        a.store.actWith(.settings, "accept_terms", .{ .keep_off = a.keepOff() });
     }
 
     /// Saves one setting (`Store.patchSettings`).

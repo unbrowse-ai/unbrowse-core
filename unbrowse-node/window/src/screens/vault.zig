@@ -98,7 +98,7 @@ pub fn view(a: *App, c: *ui.Context) void {
                 if (shown) a.hideReveal() else {
                     a.hideReveal();
                     a.revealed_key.set(k);
-                    a.store.actWith(.vault_reveal, k, "vault_reveal", .{ .site = l.site, .account = l.account });
+                    a.store.actWithAs(.vault_reveal, k, "vault_reveal", .{ .site = l.site, .account = l.account });
                 }
             }
             if (look.ghost(c, if (l.code) "Replace code key" else "Add code key", .{})) {
@@ -184,7 +184,7 @@ fn cardLimits(a: *App, c: *ui.Context) void {
         }
         const cell = look.cellBox(c, limit_cols[5]);
         defer cell.end();
-        if (look.ghost(c, "Remove", .{})) a.store.actWith(.card_limit, "limit", "card_limit", .{ .card = l.card, .site = l.site, .per_payment = @as(f64, 0), .per_day = @as(f64, 0) });
+        if (look.ghost(c, "Remove", .{})) a.store.actWith(.card_limit, "card_limit", .{ .card = l.card, .site = l.site, .per_payment = @as(f64, 0), .per_day = @as(f64, 0) });
     }
 }
 
@@ -209,8 +209,8 @@ fn cardLimit(a: *App, c: *ui.Context) void {
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const ready = a.field(0).len > 0 and a.field(1).len > 0 and one > 0 and day >= one;
-        if (look.primary(c, "Add limit", .{ .size = .md, .disabled = !ready, .loading = a.store.isBusy("limit") }))
-            a.store.actWith(.card_limit, "limit", "card_limit", .{ .card = a.field(0), .site = a.field(1), .per_payment = one, .per_day = day });
+        if (look.primary(c, "Add limit", .{ .size = .md, .disabled = !ready, .loading = a.store.isBusy("card_limit") }))
+            a.store.actWith(.card_limit, "card_limit", .{ .card = a.field(0), .site = a.field(1), .per_payment = one, .per_day = day });
     }
     _ = d.end();
 }
@@ -267,8 +267,8 @@ fn addLogin(a: *App, c: *ui.Context) void {
         const site = a.field(0);
         const account = a.field(1);
         const pw = a.fields[2].text();
-        if (look.primary(c, "Add login", .{ .size = .md, .disabled = site.len == 0 or account.len == 0 or (stored and pw.len == 0), .loading = a.store.isBusy("add") })) {
-            a.store.actWith(.close, "add", "vault_add", .{ .site = site, .account = account, .kind = if (stored) "stored" else "derived", .password = if (stored) @as(?[]const u8, pw) else null });
+        if (look.primary(c, "Add login", .{ .size = .md, .disabled = site.len == 0 or account.len == 0 or (stored and pw.len == 0), .loading = a.store.isBusy("vault_add") })) {
+            a.store.actWith(.close, "vault_add", .{ .site = site, .account = account, .kind = if (stored) "stored" else "derived", .password = if (stored) @as(?[]const u8, pw) else null });
         }
     }
     _ = d.end();
@@ -297,8 +297,8 @@ fn codeKey(a: *App, c: *ui.Context) void {
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const key = a.field(0);
-        if (look.primary(c, "Keep code key", .{ .size = .md, .disabled = key.len == 0, .loading = a.store.isBusy("code") }))
-            a.store.actWith(.close, "code", "vault_code", .{ .site = site, .account = account, .key = key });
+        if (look.primary(c, "Keep code key", .{ .size = .md, .disabled = key.len == 0, .loading = a.store.isBusy("vault_code") }))
+            a.store.actWith(.close, "vault_code", .{ .site = site, .account = account, .key = key });
     }
     _ = d.end();
 }
@@ -315,9 +315,9 @@ fn rotateLogin(a: *App, c: *ui.Context) void {
         const f = footer(c);
         defer f.end();
         if (look.secondary(c, "Keep this password", .{ .size = .md })) a.close();
-        if (look.danger(c, "Rotate password", .{ .loading = a.store.isBusy("rotate") })) {
+        if (look.danger(c, "Rotate password", .{ .loading = a.store.isBusy("vault_rotate") })) {
             a.hideReveal();
-            a.store.actWith(.close, "rotate", "vault_rotate", .{ .site = site, .account = account });
+            a.store.actWith(.close, "vault_rotate", .{ .site = site, .account = account });
         }
     }
     _ = d.end();
@@ -337,7 +337,7 @@ fn removeLogin(a: *App, c: *ui.Context) void {
         const f = footer(c);
         defer f.end();
         if (look.secondary(c, "Keep it", .{ .size = .md })) a.close();
-        if (look.danger(c, "Remove login", .{ .loading = a.store.isBusy("remove") })) a.store.actWith(.close, "remove", "vault_remove", .{ .site = site, .account = account });
+        if (look.danger(c, "Remove login", .{ .loading = a.store.isBusy("vault_remove") })) a.store.actWith(.close, "vault_remove", .{ .site = site, .account = account });
     }
     _ = d.end();
 }
@@ -355,7 +355,7 @@ fn forget(a: *App, c: *ui.Context) void {
         const f = footer(c);
         defer f.end();
         if (look.secondary(c, "Keep session", .{ .size = .md })) a.close();
-        if (look.danger(c, c.print("Sign out of {s}", .{host}), .{ .loading = a.store.isBusy("forget") })) a.store.actWith(.close, "forget", "forget_session", .{ .host = host });
+        if (look.danger(c, c.print("Sign out of {s}", .{host}), .{ .loading = a.store.isBusy("forget_session") })) a.store.actWith(.close, "forget_session", .{ .host = host });
     }
     _ = d.end();
 }
@@ -401,7 +401,7 @@ fn importLogins(a: *App, c: *ui.Context) void {
             if (look.primary(c, "Done", .{ .size = .md })) a.close();
         } else {
             if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
-            if (look.primary(c, "Choose export file", .{ .size = .md, .loading = a.store.isBusy("import") })) nanoui.App.onMain(a, pickExportLater);
+            if (look.primary(c, "Choose export file", .{ .size = .md, .loading = a.store.isBusy("vault_import") })) nanoui.App.onMain(a, pickExportLater);
         }
     }
     _ = d.end();
@@ -427,8 +427,8 @@ fn importSession(a: *App, c: *ui.Context) void {
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const host = a.field(0);
-        if (look.primary(c, "Import session", .{ .size = .md, .disabled = host.len == 0, .loading = a.store.isBusy("importsession") }))
-            a.store.actWith(.close, "importsession", "import_session", .{ .host = host });
+        if (look.primary(c, "Import session", .{ .size = .md, .disabled = host.len == 0, .loading = a.store.isBusy("import_session") }))
+            a.store.actWith(.close, "import_session", .{ .host = host });
     }
     _ = d.end();
 }
@@ -462,5 +462,5 @@ fn pickExport(a: *App) void {
 pub fn importText(a: *App, name: []const u8, text: []const u8) void {
     a.err.len = 0;
     a.target.set(name);
-    a.store.actWith(.vault_import, "import", "vault_import", .{ .csv = text });
+    a.store.actWith(.vault_import, "vault_import", .{ .csv = text });
 }

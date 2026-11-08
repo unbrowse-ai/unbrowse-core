@@ -179,7 +179,7 @@ fn sharing(a: *App, c: *ui.Context, id: []const u8) void {
     if (is(r.why, "not_shareable") or is(r.why, "excluded") or is(r.why, "local") or is(r.why, "listed")) return;
     const shared = !(is(r.why, "off") or is(r.why, "opted_out"));
     const label = c.print("share-{s}", .{id});
-    if (look.ghost(c, if (shared) "Keep off the network" else "Share it", .{})) a.store.actWith(.generic, label, "share_route", .{ .id = id, .on = !shared });
+    if (look.ghost(c, if (shared) "Keep off the network" else "Share it", .{})) a.store.actWithAs(.generic, label, "share_route", .{ .id = id, .on = !shared });
 }
 
 /// The routes waiting on the owner's look: they go by themselves within a day, or now if the owner says so. Opening
@@ -196,7 +196,7 @@ fn waitingToShare(a: *App, c: *ui.Context) void {
         defer w.end();
         look.body(c, c.print("{d} route{s} will be shared within a day. Keep any of them off below, or share them now.", .{ n, if (n == 1) "" else "s" }));
     }
-    if (look.secondary(c, "Share them now", .{ .loading = a.store.isBusy("share_approve") })) a.store.act(.generic, "share_approve", "share_approve", "{}");
+    if (look.secondary(c, "Share them now", .{ .loading = a.store.isBusy("share_approve") })) a.store.act(.generic, "share_approve", "{}");
 }
 
 pub fn openRun(a: *App, r: types.Route) void {
@@ -261,11 +261,11 @@ fn runDialog(a: *App, c: *ui.Context, r: types.Route) void {
         const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
         defer f.end();
         if (look.secondary(c, "Close", .{ .size = .md })) a.close();
-        if (look.primary(c, if (a.store.isBusy("run")) "Calling" else "Call the route", .{ .size = .md, .loading = a.store.isBusy("run") })) {
+        if (look.primary(c, if (a.store.isBusy("call_route")) "Calling" else "Call the route", .{ .size = .md, .loading = a.store.isBusy("call_route") })) {
             var m: std.json.ObjectMap = .empty;
             for (r.inputs[0..@min(r.inputs.len, a.fields.len)], 0..) |in, i| m.put(fa, in.name, .{ .string = a.fields[i].text() }) catch {};
             a.err.len = 0;
-            a.store.actWith(.call_route, "run", "call_route", .{ .id = r.id, .inputs = std.json.Value{ .object = m } });
+            a.store.actWith(.call_route, "call_route", .{ .id = r.id, .inputs = std.json.Value{ .object = m } });
         }
     }
     _ = d.end();
@@ -304,17 +304,17 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
         look.label(c, "Hold this route for the network");
         look.small(c, c.print("Your node keeps the body and serves it, earning the {d}% serving share. Holding locks nothing.", .{split.serving}));
         w.end();
-        if (look.secondary(c, if (ch.?.held) "Stop holding" else "Hold it", .{ .loading = a.store.isBusy("hold") })) a.store.actWith(.close, "hold", "hold_route", .{ .id = r.id, .on = !ch.?.held });
+        if (look.secondary(c, if (ch.?.held) "Stop holding" else "Hold it", .{ .loading = a.store.isBusy("hold_route") })) a.store.actWith(.close, "hold_route", .{ .id = r.id, .on = !ch.?.held });
     }
     if (a.err.len > 0) look.failText(c, a.err.get());
     if (a.devnet()) look.chip(c, "Test mode", false);
     {
         const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
         defer f.end();
-        if (live and look.danger(c, "Delist", .{ .loading = a.store.isBusy("delist") })) a.store.actWith(.close, "delist", "delist_route", .{ .id = r.id });
+        if (live and look.danger(c, "Delist", .{ .loading = a.store.isBusy("delist_route") })) a.store.actWith(.close, "delist_route", .{ .id = r.id });
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
-        if (!live and look.primary(c, "List it", .{ .size = .md, .disabled = !(n > 0), .loading = a.store.isBusy("save") }))
-            a.store.actWith(.close, "save", "list_route", .{ .id = r.id });
+        if (!live and look.primary(c, "List it", .{ .size = .md, .disabled = !(n > 0), .loading = a.store.isBusy("list_route") }))
+            a.store.actWith(.close, "list_route", .{ .id = r.id });
     }
     _ = d.end();
 }
@@ -338,7 +338,7 @@ fn deleteDialog(a: *App, c: *ui.Context, r: types.Route) void {
         const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
         defer f.end();
         if (look.secondary(c, "Keep it", .{ .size = .md })) a.close();
-        if (look.danger(c, c.print("Delete {s}", .{r.what}), .{ .disabled = !may, .loading = a.store.isBusy("delete") })) a.store.actWith(.close, "delete", "delete_route", .{ .id = r.id });
+        if (look.danger(c, c.print("Delete {s}", .{r.what}), .{ .disabled = !may, .loading = a.store.isBusy("delete_route") })) a.store.actWith(.close, "delete_route", .{ .id = r.id });
     }
     _ = d.end();
 }

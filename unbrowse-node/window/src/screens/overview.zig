@@ -211,7 +211,7 @@ fn startFunds(a: *App, c: *ui.Context) void {
     look.body(c, "By card, Apple Pay or bank. It pays your node's one-time registration and what your agents spend on other people's routes; network fees are included in each price.");
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
-    if (look.primary(c, "Add funds", .{ .loading = a.store.isBusy("add") })) a.store.act(.generic, "add", "add_funds", "{}");
+    if (look.primary(c, "Add funds", .{ .loading = a.store.isBusy("add_funds") })) a.store.act(.generic, "add_funds", "{}");
     if (look.ghost(c, "Already have USDC?", .{})) a.money_own = !a.money_own;
     if (a.money_own) nodeAddress(a, c);
 }
