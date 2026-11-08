@@ -199,7 +199,7 @@ export type PagesResult<T = Json> = {
   count: Record<string, number>;
   pages: PageAnswer<T>[];
   /** The other fields each route can hand back (by route id), to add with `fields` on the next call. */
-  fields: Record<string, { path: string; kind: string; example?: string }[]>;
+  fields: Record<string, AnswerField[]>;
   /** Pages still being learned when the reply came (within 40 seconds): they go on learning, so ask again for them. */
   pending: string[];
 };

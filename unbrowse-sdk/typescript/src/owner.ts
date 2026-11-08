@@ -1,4 +1,4 @@
-import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, type Line } from "./http.js";
+import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, type Connection } from "./http.js";
 import { BOUNTY_UNIT, CALL_WAIT_MS, OwnerCommands, type BountyDone } from "./generated.js";
 import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
 
@@ -52,7 +52,7 @@ export class EventStream {
   private stop = new AbortController();
 
   constructor(
-    private line: Line,
+    private line: Connection,
     private onError?: (e: UnbrowseError) => void,
     /** The token is text, so a refusal is final. A token read each time can change, and a proxy can mend its own. */
     private fixedToken = false,
@@ -184,7 +184,7 @@ export class EventStream {
  */
 export class UnbrowseOwner extends OwnerCommands {
   readonly baseUrl: string;
-  private line: Line;
+  private line: Connection;
   private fixedToken: boolean;
 
   constructor(opts: UnbrowseOwnerOptions = {}) {

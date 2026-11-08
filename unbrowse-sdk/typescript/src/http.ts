@@ -1,4 +1,4 @@
-import { DEFAULT_PORT, ERRORS } from "./generated.js";
+import { DEFAULT_PORT, ERRORS, type BrowserState } from "./generated.js";
 
 export const DEFAULT_NODE = `http://127.0.0.1:${DEFAULT_PORT}`;
 
@@ -47,7 +47,7 @@ export class UnprocessableEntityError extends UnbrowseError {}
  */
 export class BrowserMissingError extends UnprocessableEntityError {
   /** The browser as the node saw it: `missing`, `installing` (fetching it now: try again in a minute) or `present`. */
-  get browser(): "present" | "missing" | "installing" {
+  get browser(): BrowserState {
     const b = (this.body as { browser?: unknown } | undefined)?.browser;
     return b === "present" || b === "installing" ? b : "missing";
   }
@@ -113,7 +113,7 @@ export function env(name: string): string | undefined {
 }
 
 /** Where a client sends, and with what. */
-export type Line = {
+export type Connection = {
   baseUrl: string;
   /**
    * Sent as a Bearer token. Absent: sent without one, for a proxy in front of the node that adds it. Only the owner's
@@ -134,7 +134,7 @@ export function trimBase(url: string): string {
  * as long as the caller's signal lets it (a stream of events). `T` is what the caller knows the node answers (its
  * wire record, generated from agent-api.json): nothing here checks it.
  */
-export async function send<T = unknown>(line: Line, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number } = {}): Promise<T> {
+export async function send<T = unknown>(line: Connection, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number } = {}): Promise<T> {
   const limit = opts.timeoutMs ?? line.timeoutMs;
   const timeout = limit > 0 ? AbortSignal.timeout(limit) : undefined;
   const signals = [opts.signal, timeout].filter((s): s is AbortSignal => !!s);
