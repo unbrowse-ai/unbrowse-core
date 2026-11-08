@@ -6,7 +6,7 @@ const ui = nanoui.ui;
 const kit = nanoui.kit;
 const look = @import("../look.zig");
 const App = @import("../app.zig").App;
-const wallet = @import("wallet.zig");
+const money = @import("money.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     const s = a.store.get(.settings) orelse {
@@ -74,7 +74,7 @@ fn account(a: *App, c: *ui.Context) void {
         look.mono(c, c.print("Wallet {s}", .{@import("../fmt.zig").short(c.alloc(), owner)}), null);
         ui.spacer(c);
         if (look.secondary(c, "Unlink", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "{}");
-    } else wallet.signIn(a, c);
+    } else money.signIn(a, c);
 }
 
 /// Security: the node's backup key, folded away until the owner opens it.

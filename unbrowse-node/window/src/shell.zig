@@ -16,13 +16,13 @@ const overview = @import("screens/overview.zig");
 const routes = @import("screens/routes.zig");
 const activity = @import("screens/activity.zig");
 const access = @import("screens/access.zig");
-const wallet = @import("screens/wallet.zig");
+const money = @import("screens/money.zig");
 const vault = @import("screens/vault.zig");
 const links = @import("screens/links.zig");
 const settings = @import("screens/settings.zig");
-const board = @import("screens/board.zig");
+const leaderboard = @import("screens/leaderboard.zig");
 const live_screen = @import("screens/live.zig");
-const hands_screen = @import("screens/hands.zig");
+const browser = @import("screens/browser.zig");
 const first_run = @import("screens/first_run.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
@@ -48,11 +48,11 @@ pub fn view(a: *App, c: *ui.Context) void {
         const sheet = ui.div(c).column().grow().wFull().minW(0).bg(c.theme.surface).border(x.frame).rounded(12).clip();
         defer sheet.end();
         // Activity scrolls its own list, and Browser's wheel goes to the page it shows; the rest scroll the page.
-        if (a.screen == .activity or a.screen == .hands) {
+        if (a.screen == .activity or a.screen == .browser) {
             const page = ui.div(c).column().sizeFull().px(28).pt(24).gap(18);
             defer page.end();
             banners(a, c);
-            if (a.screen == .activity) activity.view(a, c) else hands_screen.view(a, c);
+            if (a.screen == .activity) activity.view(a, c) else browser.view(a, c);
         } else {
             const sc = ui.div(c).column().sizeFull().scrollY().px(28).py(24).gap(18);
             defer sc.end();
@@ -61,18 +61,18 @@ pub fn view(a: *App, c: *ui.Context) void {
                 .node => overview.view(a, c),
                 .live => live_screen.view(a, c),
                 .routes => routes.view(a, c),
-                .wallet => wallet.view(a, c),
+                .money => money.view(a, c),
                 .vault => vault.view(a, c),
                 .access => access.view(a, c),
-                .board => board.view(a, c),
+                .board => leaderboard.view(a, c),
                 .settings => settings.view(a, c),
-                .activity, .hands => {},
+                .activity, .browser => {},
             }
         }
     }
     a.showWaitingSetup();
     routes.dialogs(a, c);
-    wallet.dialogs(a, c);
+    money.dialogs(a, c);
     vault.dialogs(a, c);
     links.dialogs(a, c);
     settings.dialogs(a, c);
@@ -99,7 +99,7 @@ fn sidebar(a: *App, c: *ui.Context) void {
         if (item.clicked()) a.go(s);
         ui.text(c, label, .{ .size = 13.5, .weight = if (on) .semibold else .medium, .color = if (on) c.theme.text else x.text2 });
         ui.spacer(c);
-        if (s == .hands and a.asks().len > 0) look.chip(c, c.print("{d}", .{a.asks().len}), true);
+        if (s == .browser and a.asks().len > 0) look.chip(c, c.print("{d}", .{a.asks().len}), true);
         // Something started while Live was closed: a quiet dot, no motion.
         if (s == .live and !on and a.live_news) {
             const dot = ui.div(c).w(7).h(7).roundedFull().bg(x.run);
@@ -142,7 +142,7 @@ fn topbar(a: *App, c: *ui.Context) void {
     ui.spacer(c);
     if (a.paymentsWord()) |word| look.chip(c, word, a.chainError() != null);
     // An agent waits on the owner for a page, or the owner holds one: one click to it from anywhere.
-    if (a.screen != .hands) {
+    if (a.screen != .browser) {
         const asks = a.asks();
         if (asks.len > 0) {
             if (look.primary(c, c.print("{s} needs you on {s}", .{ asks[0].agent, asks[0].site }), .{})) a.show(asks[0].site);

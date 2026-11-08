@@ -8,12 +8,12 @@ const ui = nanoui.ui;
 const kit = nanoui.kit;
 const types = @import("types.zig");
 const store_mod = @import("store.zig");
-const live = @import("live.zig");
+const live = @import("events.zig");
 const burst_mod = @import("burst.zig");
 const picture_mod = @import("picture.zig");
 const hands_mod = @import("hands.zig");
 const text = @import("text.zig");
-const links = @import("links.zig");
+const link_scheme = @import("link_scheme.zig");
 const Res = types.Res;
 const unread_text = @import("api.zig").unread_text;
 
@@ -21,9 +21,9 @@ fn is(x: []const u8, y: []const u8) bool {
     return std.mem.eql(u8, x, y);
 }
 
-pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
+pub const Screen = enum { node, live, browser, routes, money, vault, access, activity, board, settings };
 /// Each screen's name in the sidebar, in its order: a screen left out of this list doesn't compile.
-pub const screen_labels: std.enums.EnumArray(Screen, []const u8) = .init(.{ .node = "Node", .live = "Live", .hands = "Browser", .routes = "My routes", .wallet = "Money", .vault = "Vault", .access = "Agent access", .activity = "Activity", .board = "Leaderboard", .settings = "Settings" });
+pub const screen_labels: std.enums.EnumArray(Screen, []const u8) = .init(.{ .node = "Node", .live = "Live", .browser = "Browser", .routes = "My routes", .money = "Money", .vault = "Vault", .access = "Agent access", .activity = "Activity", .board = "Leaderboard", .settings = "Settings" });
 
 pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
@@ -68,7 +68,7 @@ pub const App = struct {
     dialog: Dialog = .none,
     dialog_open: bool = false,
     /// What the dialog acts on: a route's id, a site and account, a host.
-    target: text.Fixed(links.max_link) = .{},
+    target: text.Fixed(link_scheme.max_link) = .{},
     target2: Text = .{},
     index: u32 = 0,
     move: Move = .faucet,
@@ -157,11 +157,11 @@ pub const App = struct {
         return switch (s) {
             .node => &.{ .routes, .sites, .activity, .wallet, .agents_spend, .agents_list, .money, .link_status },
             .live => &.{.routes},
-            .hands => &.{.hands},
+            .browser => &.{.hands},
             .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet, .share_status },
             .activity => &.{.activity},
             .access => &.{.agents_list},
-            .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .owner_nodes },
+            .money => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .owner_nodes },
             .vault => &.{ .sessions, .vault_list, .card_limits },
             .board => &.{ .board, .entries, .wallet },
             .settings => &.{ .browsers, .update_status, .link_status },
@@ -178,7 +178,7 @@ pub const App = struct {
         if (a.screen == s) return;
         a.hidePhrase();
         // Leaving the Browser screen stops its picture; a page the owner holds stays theirs.
-        if (a.screen == .hands) a.hands.send("hands_stop", struct {}{});
+        if (a.screen == .browser) a.hands.send("hands_stop", struct {}{});
         a.screen = s;
         a.err.len = 0;
         for (wants(s)) |r| a.store.fetch(r);
@@ -186,7 +186,7 @@ pub const App = struct {
             a.live_news = false;
             a.fetchPicture();
         }
-        if (s == .hands and a.hands_site.len > 0) a.watch(a.hands_site.get());
+        if (s == .browser and a.hands_site.len > 0) a.watch(a.hands_site.get());
     }
 
     // ---- the owner's hands on a site's browser ----
@@ -206,9 +206,9 @@ pub const App = struct {
 
     /// The Browser screen opened on `site`'s page, from anywhere.
     pub fn show(a: *App, site: []const u8) void {
-        if (a.screen == .hands) return a.watch(site);
+        if (a.screen == .browser) return a.watch(site);
         a.choose(site);
-        a.go(.hands);
+        a.go(.browser);
     }
 
     /// `site` is the one the Browser screen shows; another site's picture goes.
@@ -248,7 +248,7 @@ pub const App = struct {
 
     /// The Browser screen's newest picture, fetched while it is open.
     pub fn fetchHandsPicture(a: *App) void {
-        if (a.screen != .hands) return;
+        if (a.screen != .browser) return;
         a.hands_pic.fetch(a.store.net, .{ .ctx = a, .f = redraw });
     }
 
@@ -413,7 +413,7 @@ pub const App = struct {
                 const why = if (ev.ask) |k| k.why else "";
                 const who = if (ev.ask) |k| k.agent else "An agent";
                 a.toaster.push(.{ .status = .info, .title = std.fmt.allocPrint(scratch, "{s} needs you on {s}", .{ who, ev.site }) catch "An agent needs you", .message = why, .duration = 10 });
-                if (a.screen == .hands) a.watch(ev.site) else a.choose(ev.site);
+                if (a.screen == .browser) a.watch(ev.site) else a.choose(ev.site);
                 a.forward();
             }
         } else if (is(name, "browser")) {

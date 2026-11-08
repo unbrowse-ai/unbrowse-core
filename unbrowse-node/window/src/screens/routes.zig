@@ -291,7 +291,7 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
         col.end();
         if (look.secondary(c, "Change on Money", .{})) {
             a.close();
-            a.go(.wallet);
+            a.go(.money);
         }
     }
     if (live) {

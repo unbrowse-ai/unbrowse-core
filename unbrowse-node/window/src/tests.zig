@@ -10,12 +10,12 @@ const shell = @import("shell.zig");
 test {
     _ = @import("types.zig");
     _ = @import("text.zig");
-    _ = @import("links.zig");
+    _ = @import("link_scheme.zig");
     _ = @import("fmt.zig");
     _ = @import("api.zig");
     _ = @import("door.zig");
     _ = @import("store.zig");
-    _ = @import("live.zig");
+    _ = @import("events.zig");
     _ = @import("burst.zig");
     _ = @import("picture.zig");
     _ = @import("png.zig");
@@ -169,7 +169,7 @@ test "asking to withdraw offers what isn't leaving already, and says the two day
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3000 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.money);
     t.settle(1);
     try t.clickText("Ask to withdraw");
     t.settle(1);
@@ -188,7 +188,7 @@ test "a withdrawal ready to complete is said before asking again would move it" 
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3000 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.money);
     t.settle(1);
     try t.clickText("Ask to withdraw");
     t.settle(1);
@@ -206,7 +206,7 @@ test "a withdrawal says what is really left to go" {
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3000 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.money);
     t.settle(1);
     try std.testing.expect(t.containsText("what's left to go"));
 }
@@ -261,7 +261,7 @@ test "an expired agent key says so on Money" {
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2000 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.money);
     a.now = 1000;
     t.settle(1);
     try std.testing.expect(t.hasText("Old key"));
@@ -285,7 +285,7 @@ test "a grant running out is said on Money without opening Advanced" {
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2000 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.money);
     t.settle(1);
     try std.testing.expect(!a.money_advanced);
     try std.testing.expect(t.containsText("After that they pay from this node's own balance."));
@@ -553,7 +553,7 @@ test "a new agent key's setup is shown once and wiped on close" {
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1500 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.money);
     t.settle(1);
     try t.clickText("Add agent");
     t.settle(1);
@@ -853,7 +853,7 @@ test "an agent's ask brings the owner to the page: clicks and keys on its pictur
     try std.testing.expect(t.hasText("Claude Code needs you on linkedin.com"));
     try t.clickText("Claude Code needs you on linkedin.com");
     t.settle(1);
-    try std.testing.expect(a.screen == .hands);
+    try std.testing.expect(a.screen == .browser);
     try std.testing.expectEqualStrings("hands_watch {\"site\":\"linkedin.com\"}", a.store.lastLog());
     try std.testing.expect(t.hasText("Claude Code asks you to sign in to LinkedIn"));
     try std.testing.expect(t.containsText("waits 4:50 more"));
@@ -912,7 +912,7 @@ test "Browser with no browser open says how one opens" {
     a.store.put(.hands, "{\"browsers\":[],\"asks\":[],\"watching\":null}");
     try t.clickText("Browser");
     t.settle(1);
-    try std.testing.expect(a.screen == .hands);
+    try std.testing.expect(a.screen == .browser);
     try std.testing.expect(t.containsText("A site's browser opens when an agent browses it"));
 }
 
@@ -1108,7 +1108,7 @@ test "the node's address shows and copies with no Settlement deployed, from Mone
     try t.clickText("Copy address");
     t.settle(0.5);
     try std.testing.expectEqualStrings(me, t.clipboard.items);
-    a.go(.wallet);
+    a.go(.money);
     a.money_advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("This node's wallet"));
@@ -1132,7 +1132,7 @@ test "the price dialog quotes the split the node states, fees in USDC" {
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.money);
     a.money_advanced = true;
     t.settle(1);
     try std.testing.expect(t.containsText("0.500 USDC a fetch"));
@@ -1248,7 +1248,7 @@ test "a route call's payment has no page: the ask shows what the call sends, and
     t.settle(1);
     try t.clickText("Claude Code needs you on shop.example");
     t.settle(1);
-    try std.testing.expect(a.screen == .hands);
+    try std.testing.expect(a.screen == .browser);
     try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "hands_watch") == null);
     try std.testing.expect(t.hasText("The call: buy tickets"));
     try std.testing.expect(t.hasText("qty: 2"));
@@ -1273,7 +1273,7 @@ test "a node with no linked wallet says it is on the network with its own, and o
     try std.testing.expect(!t.hasText("Sign in with email or Google"));
     try std.testing.expect(!t.hasText("Link a wallet"));
     // Money's Advanced names the node's own wallet, says no link is needed, and offers one.
-    a.go(.wallet);
+    a.go(.money);
     a.money_advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("This node's wallet"));
@@ -1346,7 +1346,7 @@ test "earnings show staking, serving and positions apart, and one tap collects w
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.money);
     a.money_advanced = true;
     a.store.put(.earnings, earnings_some);
     t.settle(1);
@@ -1393,7 +1393,7 @@ test "stake and earning from use are explained where their controls are, under A
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2800 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.money);
     t.settle(1);
     try std.testing.expect(!t.hasText("Staked on routes"));
     a.money_advanced = true;
@@ -1431,7 +1431,7 @@ test "before the account's permission runs out, Money's Advanced asks to renew i
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.money);
     a.money_advanced = true;
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
     a.store.put(.owner_nodes, "{\"wallet\":\"0xfeed\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":1796090401}");
@@ -1480,7 +1480,7 @@ test "the wallet's earnings and the earn-from-use explanation, as a node answers
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3200 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.money);
     a.money_advanced = true;
     a.store.put(.earnings, real_earnings);
     loadReal(a);

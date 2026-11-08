@@ -11,7 +11,7 @@ import { useLive } from "../node";
 import { Tabs } from "../parts/Tabs";
 import { askTitle, pageless, payNote } from "../lib/hands";
 
-// Browser (the native window's hands.zig): the node's site browsers, run with no window, shown here as a live picture
+// Browser (the native window's screens/browser.zig): the node's site browsers, run with no window, shown here as a live picture
 // the owner can use. A click on the picture is a click at the same point on the page; typed keys go to the page. For
 // what only the owner can do (sign in, a two-step code, a check that wants a person), whether an agent asked or not.
 // Agents' commands on the site wait while the owner has the page, and never see what was typed.
