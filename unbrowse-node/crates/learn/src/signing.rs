@@ -54,9 +54,12 @@ const ANSWERS_CAP: usize = 512 * 1024;
 /// An answer a bundle boots from is a document of data, not a page: nothing above this is a config a script reads.
 const ANSWER_MAX: usize = 256 * 1024;
 
-/// How much of a page's scripts a route carries. A page's bundle runs to megabytes (Trip.com's is 17 MB); the ones a
-/// producer is written in are far smaller, and a route stays small enough to list and share.
-const SCRIPTS_CAP: usize = 4_000_000;
+/// How much of a page's scripts a route carries: its document's own scripts, in load order. A page's boot set is
+/// everything its document names, not only the fragments that name a signature. Measured on Trip.com's results page:
+/// 21 scripts, **7.8 MB** — `vendor`, `biz-common`, `list-ssr-gateway` and `list-main` are its entry bundles, and a
+/// 4 MB cap cut exactly those, leaving the sandbox with three start-up calls and no flight list (0 errors, no call).
+/// A route is bigger for it, and signs without a page.
+const SCRIPTS_CAP: usize = 8_000_000;
 
 /// The scripts a walk fetched that could hold a producer: site code, not a stylesheet or an image.
 fn scripts(trace: &Trace) -> impl Iterator<Item = (&str, &str)> {
