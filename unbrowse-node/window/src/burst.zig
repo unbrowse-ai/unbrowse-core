@@ -54,15 +54,13 @@ pub const Burst = struct {
     pub fn apply(b: *Burst, ev: types.CallEvent) void {
         const at = if (ev.at_ms > 0) ev.at_ms else ev.at * 1000;
         const end = std.mem.eql(u8, ev.phase, "end");
-        if (end) {
-            for (b.lanes[0..b.len]) |*l| if (l.end == 0 and l.id == ev.id and ev.id != 0) {
-                l.end = @max(at, l.start);
-                l.ok = ev.ok orelse false;
-                l.ms = ev.ms orelse (l.end - l.start);
-                b.last_end = @max(b.last_end, l.end);
-                return;
-            };
-        }
+        if (end) if (b.leaving(ev)) |l| {
+            l.end = @max(at, l.start);
+            l.ok = ev.ok orelse false;
+            l.ms = ev.ms orelse (l.end - l.start);
+            b.last_end = @max(b.last_end, l.end);
+            return;
+        };
         // A new call (or an answer to one this window never saw leave).
         const start = if (end) at - (ev.ms orelse 0) else at;
         if (b.len + b.more == 0 or (b.inFlight(at) == 0 and at - b.last_end > quiet_ms)) b.reset(start);
@@ -90,6 +88,19 @@ pub const Burst = struct {
         b.t0 = @min(b.t0, start);
         b.lanes[b.len] = l;
         b.len += 1;
+    }
+
+    /// The running lane an answer is for: by its id, or, from an older node that sends none, the newest call to the
+    /// same route still out (as live.Calls pairs them).
+    fn leaving(b: *Burst, ev: types.CallEvent) ?*Lane {
+        var i = b.len;
+        while (i > 0) {
+            i -= 1;
+            const l = &b.lanes[i];
+            if (l.end != 0) continue;
+            if (if (ev.id != 0) l.id == ev.id else std.mem.eql(u8, b.groups[l.group].route.get(), ev.route)) return l;
+        }
+        return null;
     }
 
     fn reset(b: *Burst, t0: f64) void {
@@ -202,4 +213,16 @@ test "a burst of calls at once: in flight, done, wall time against the sum" {
     try std.testing.expectEqual(@as(usize, 1), b.len);
     // A call never answered stops counting as in flight.
     try std.testing.expectEqual(@as(usize, 0), b.inFlight(9000 + lost_ms));
+}
+
+test "an older node's answer, with no id, closes the call it answers instead of opening another" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b: Burst = .{};
+    b.apply(try types.parse(types.CallEvent, a, "{\"phase\":\"start\",\"route\":\"r\",\"at_ms\":1000}"));
+    b.apply(try types.parse(types.CallEvent, a, "{\"phase\":\"end\",\"route\":\"r\",\"ok\":true,\"ms\":200,\"at_ms\":1200}"));
+    try std.testing.expectEqual(@as(usize, 1), b.len);
+    try std.testing.expectEqual(@as(usize, 0), b.inFlight(1300));
+    try std.testing.expectEqual(@as(usize, 1), b.answered());
 }
