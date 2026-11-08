@@ -256,9 +256,6 @@ class CallResult:
     """Set when the answer was too big for a reply and was cut down; None when ``data`` is the whole answer."""
     fields: Optional[AnswerFields] = None
     """Which of the answer's fields ``data`` holds, and the rest by path; None from a node from before fields."""
-    bounties: Optional[Dict[str, Any]] = None
-    """What the node asks about bounties beside a passed call (spec §88): ``judge``, ``release`` and ``owed``, with
-    ``next``; answer with ``answer_bounty``. None when it asks nothing."""
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -283,7 +280,6 @@ class CallResult:
             remote=False,
             truncated=Truncated.of(d.get("truncated")),
             fields=AnswerFields.of(d.get("fields")),
-            bounties=d.get("bounties") if isinstance(d.get("bounties"), dict) else None,
         )
 
 

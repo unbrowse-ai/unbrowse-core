@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from unbrowse import BOUNTY_UNIT, AuthenticationError, BadRequestError, NotFoundError, OwnerCommands, UnbrowseError, UnbrowseOwner, check_bounty_amount  # noqa: E402
+from unbrowse import AuthenticationError, BadRequestError, NotFoundError, OwnerCommands, UnbrowseError, UnbrowseOwner, check_bounty_amount  # noqa: E402
 from unbrowse.local import node_address, node_port, owner_token  # noqa: E402
 
 TOKEN = "owner-token"
@@ -51,24 +51,21 @@ COMMANDS = {
     "set_pricing": lambda a: {"auto": a["auto"], "floor": a["floor"], "ceiling": a["ceiling"], "epoch": 3, "block": 120, "lines": 0},
     "money": lambda a: {"balance": "12.50", "available_to_spend": "11.75", "needed_to_start": "0.00", "add_funds_url": "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", "payments": "open", "parts": {"at_address": "0.75", "kept_for_fees": "0.25", "deposit": "11.75", "account_deposit": None, "signed": "0.00"}, "agents": [{"index": 0, "name": "Your agents", "daily_limit": "5.00", "spent_today": "0.03", "pays_from": "node"}], "earnings": {"available": "1.10", "staked": "0.00"}},
     "wallet": lambda a: (_ for _ in ()).throw(Refused(400, "the chain isn't up")),
-    # Bounties, as the node answers them (a BountyDone, a BountyView): no chain behind them.
-    "bounty_post": lambda a: {"id": 7, "did": "posted", "txs": ["0xpost"], "note": f'{a["amount"]} UNB on "{a["intent"]}"'},
-    "bounty_report": lambda a: {"id": a["id"], "did": "reported", "txs": ["0xreport"], "note": f'report 2: {a["route"]}'},
-    "bounty_verify": lambda a: {"id": a["id"], "did": "released", "txs": ["0xrelease"], "note": "released on report 2"},
-    "bounty_decline": lambda a: {"id": a["id"], "did": "declined", "txs": ["0xd1", "0xd2"], "note": "Declined"},
-    "bounty_withdraw": lambda a: {"id": a["id"], "did": "withdraw_requested", "txs": ["0xask"], "note": "Withdrawable from epoch 40"},
-    "bounty_show": lambda a: _bounty_view(a["id"]),
-    "bounty_list": lambda a: [_bounty_view(7)] if a.get("mine") else [_bounty_view(8), _bounty_view(7)],
-    "bounty_auto": lambda a: {"on": True if a.get("on") is None else a["on"]},
+    # Bounties, as the node answers them (a BountyDone, a PledgeView, a SiteBounty): no chain behind them.
+    "bounty_pledge": lambda a: {"site": a["site"], "did": "pledged", "txs": ["0xpledge"], "note": f'{a["amount"]} UNB on {a["site"]}'},
+    "bounty_withdraw": lambda a: {"site": a["site"], "did": "withdrawn", "txs": ["0xback"], "note": "2000 UNB back to the wallet"},
+    "bounty_show": lambda a: {
+        "site": a["site"], "site_id": "0xs", "open": 4000.0, "live_entries": 0,
+        "pledges": [_pledge_view("0xP", True), _pledge_view("0xQ", False)],
+    },
+    "bounty_list": lambda a: [_pledge_view("0xP", True)] if a.get("mine") else [_pledge_view("0xQ", False), _pledge_view("0xP", True)],
 }
 
 
-def _bounty_view(i):
+def _pledge_view(pledger, mine):
     return {
-        "id": i, "intent": "index facebook", "intent_id": "0xi", "poster": "0xP", "mine": i == 7, "state": "open", "amount": 2000.0,
-        "open_on_intent": 4000.0, "since": 3, "epoch": 10, "withdraw": "waiting", "exit_at": 33, "unanswered": 1, "silence_deadline": 39,
-        "burnable": False, "entry": None, "route": None, "builder": None,
-        "reports": [{"id": 2, "entry": "0xE", "builder": "0xB", "at": 9, "respond_by": 39, "counted": True, "declined": False}],
+        "site": "facebook.com", "site_id": "0xs", "payer": "0xW", "pledger": pledger, "mine": mine, "open": 2000.0,
+        "withdrawable": mine,
     }
 
 
@@ -159,39 +156,34 @@ class OwnerTest(unittest.TestCase):
 
     def test_each_bounty_method_posts_its_command_with_the_arguments_the_node_takes(self):
         o = self.owner()
-        self.assertEqual(o.bounty_post("index facebook", 2000)["id"], 7)
-        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_post", {"intent": "index facebook", "amount": 2000}))
-        o.bounty_report(7, "kept-route")
-        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_report", {"id": 7, "route": "kept-route"}))
-        self.assertEqual(o.bounty_verify(7, 2)["did"], "released")
-        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_verify", {"id": 7, "report": 2}))
-        self.assertEqual(o.bounty_decline(7)["txs"], ["0xd1", "0xd2"])
-        self.assertEqual(last()["body"]["id"], 7)
-        o.bounty_decline(7, 2)
-        self.assertEqual(last()["body"], {"id": 7, "report": 2})
-        self.assertEqual(o.bounty_withdraw(7)["did"], "withdraw_requested")
-        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_withdraw", {"id": 7}))
-        one = o.bounty_show(7)
-        self.assertEqual((one["amount"], one["silence_deadline"], one["withdraw"], one["reports"][0]["respond_by"]), (2000.0, 39, "waiting", 39))
-        self.assertEqual([d["id"] for d in o.bounty_list()], [8, 7])
-        self.assertEqual([d["id"] for d in o.bounty_list(True)], [7])
+        pledged = o.bounty_pledge("facebook.com", 250)
+        self.assertEqual((pledged["site"], pledged["did"]), ("facebook.com", "pledged"))
+        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_pledge", {"site": "facebook.com", "amount": 250}))
+        self.assertEqual(o.bounty_withdraw("facebook.com")["did"], "withdrawn")
+        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_withdraw", {"site": "facebook.com"}))
+        one = o.bounty_show("facebook.com")
+        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_show", {"site": "facebook.com"}))
+        self.assertEqual((one["open"], one["live_entries"], len(one["pledges"]), one["pledges"][0]["withdrawable"]), (4000.0, 0, 2, True))
+        self.assertEqual([p["pledger"] for p in o.bounty_list()], ["0xQ", "0xP"])
+        self.assertEqual([p["pledger"] for p in o.bounty_list(True)], ["0xP"])
         self.assertEqual(last()["body"], {"mine": True})
-        self.assertEqual(o.bounty_auto(False)["on"], False)
-        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_auto", {"on": False}))
-        self.assertEqual(o.bounty_auto()["on"], True)
 
-    def test_a_bounty_stake_that_isnt_whole_thousands_is_refused_before_anything_is_sent(self):
-        self.assertEqual(BOUNTY_UNIT, 1000)
+    def test_a_bounty_names_a_site_and_nothing_is_left_to_verify_or_decline(self):
+        o = self.owner()
+        for gone in ("bounty_verify", "bounty_decline", "bounty_post", "bounty_report", "bounty_auto"):
+            self.assertFalse(hasattr(o, gone), gone)
+
+    def test_a_pledge_of_nothing_below_it_or_not_a_number_is_refused_before_anything_is_sent(self):
         sent = len(SEEN)
-        for bad in (1500, 0, -1000, 999, 1000.5, float("nan"), float("inf"), True):
+        for bad in (0, -1, -1000, float("nan"), float("inf"), float("-inf"), True, "1000"):
             with self.assertRaises(BadRequestError) as e:
-                self.owner().bounty_post("index facebook", bad)
-            self.assertIn("whole number of 1,000 UNB", str(e.exception))
+                self.owner().bounty_pledge("facebook.com", bad)
+            self.assertIn("above nothing", str(e.exception))
             with self.assertRaises(BadRequestError):
                 check_bounty_amount(bad)
         self.assertEqual(len(SEEN), sent, "nothing reached the node")
-        check_bounty_amount(20_000)
-        check_bounty_amount(3000.0)
+        for ok in (1, 0.5, 1500, 20_000, 3000.0):
+            check_bounty_amount(ok)
 
     def test_reads_the_token_and_address_from_the_environment(self):
         env = {"UNBROWSE_NODE": self.base, "UNBROWSE_OWNER_TOKEN": TOKEN}

@@ -115,16 +115,7 @@ export type CallResult<T = Json> = {
    * you want in `fields` on your next call, or `["*"]` for the whole answer. Null from a node from before fields.
    */
   fields: AnswerFields | null;
-  /**
-   * What the node asks you about bounties beside a passed call (spec §88): intents to judge for this route (`judge`),
-   * your owner's reports on the entry you called (`release`), and reports owed an answer soon (`owed`). Answer with
-   * `answerBounty`. Absent when it asks nothing.
-   */
-  bounties?: BountyAsks;
 };
-
-/** What a call's result asks about bounties (spec §88), as the node sends it. */
-export type BountyAsks = W.BountyAsks;
 
 /** A field of an answer, by its path (`items[].price`), with the kind of value it holds and one of its values. */
 export type AnswerField = { path: string; kind: string; example?: string };
