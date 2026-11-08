@@ -232,6 +232,12 @@ With the cap at 8 MB the route carries the page's own code, and the sandbox **ru
 |---|---|
 | 0 errors, **3 calls** (`getAppConfig`, `uploadDeviceData`, `userRecognize`), no flight list | the app's bundles run (`list-main` included); the remaining error is inside the app, not the harness |
 
+The boot set is downloaded **once**, at learn time (the walk fetched it anyway) and carried on the route; a call runs
+it from there. A chunk the page loads later that the route already carries runs from the route too — only a chunk it
+doesn't carry goes over the loopback bridge. The page's own data calls are answered from `graph.api` first and go to
+the site only when the route has no answer. A shared `Recipe` carries no scripts (`browser_assisted: true`), so a
+listing never ships a page's code.
+
 Two platform pieces the bundles needed are now there: `Storage` (the web storage interface a bundle feature-detects;
 its stores were already the page's) and `UNBROWSE_SIGN_SETTLE_MS` (a page whose boot is slow to reach its call gets
 longer than the 2 s constant — Trip.com's route needs ≥ 10 s). The debug line (`[sign] sandbox: N errors [...]`) names
