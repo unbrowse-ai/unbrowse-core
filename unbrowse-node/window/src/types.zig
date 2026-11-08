@@ -267,6 +267,17 @@ pub const HandsEvent = struct { kind: []const u8 = "", site: []const u8 = "", ur
 
 /// Where one route stands for sharing (autolist.rs), flattened as the node sends it: `why` names the standing, and
 /// the fields it carries are filled.
+/// Why a route is or isn't shared, as the node says it (`share_status`); a word this build doesn't know is `other`.
+pub const ShareWhy = enum { listed, preview, local, queued, unspread, below_threshold, not_run_yet, cap_reached, blocked, failed, off, opted_out, excluded, not_shareable, other };
+
+/// How the network's payments stand (`money::payments`); a word this build doesn't know is `other`.
+pub const Payments = enum { open, @"test", not_open, offline, starting, other };
+
+/// A closed set of the node's words, read with a fallback: an unknown word must not fail the whole answer.
+pub fn word(comptime E: type, s: []const u8) E {
+    return std.meta.stringToEnum(E, s) orelse .other;
+}
+
 pub const ShareRoute = struct {
     id: []const u8 = "",
     why: []const u8 = "",

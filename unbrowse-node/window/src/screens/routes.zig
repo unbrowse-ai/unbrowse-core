@@ -21,10 +21,6 @@ const cols = [_]look.Col{
     .{ .name = "", .w = 176, .end = true },
 };
 
-fn is(x: []const u8, y: []const u8) bool {
-    return std.mem.eql(u8, x, y);
-}
-
 
 fn chainOf(a: *App, id: []const u8) ?types.RouteChain {
     for (a.store.list(.routes_on_chain)) |r| if (std.mem.eql(u8, r.id, id)) return r;
@@ -148,31 +144,37 @@ fn shareOf(a: *App, id: []const u8) ?types.ShareRoute {
 /// Whether the route is shared, why it waits if it isn't yet, and a toggle to share it or keep it off.
 fn sharing(a: *App, c: *ui.Context, id: []const u8) void {
     const r = shareOf(a, id) orelse return look.figure(c, "…", true);
-    const w = struct {
+    const Standing = struct {
         status: look.Status,
         word: []const u8,
         note: []const u8 = "",
     };
-    const s: w = if (is(r.why, "listed")) .{ .status = .ok, .word = "Shared", .note = "On the network until you delist it, under Manage" } //
-        else if (is(r.why, "preview")) .{ .status = .idle, .word = "Will be shared", .note = "Within a day, unless you keep it off" } //
-        else if (is(r.why, "local")) .{ .status = .idle, .word = "On this computer", .note = "Learned before this node joined the network, so it stays here" } //
-        else if (is(r.why, "queued")) .{ .status = .running, .word = "Listing next" } //
-        else if (is(r.why, "unspread")) .{ .status = .warn, .word = "Waiting", .note = if (r.poster) "Listed, and waiting for the reserve's next root before anyone can find it" else "Listed, and needs a few cents for network fees to post its root before anyone can find it" } //
-        else if (is(r.why, "below_threshold")) .{ .status = .idle, .word = "Not yet", .note = c.print("Shared once used on {d} days or {d} times: {d} days, {d} runs so far", .{ @as(u64, @intFromFloat(r.days_needed)), @as(u64, @intFromFloat(r.runs_needed)), @as(u64, @intFromFloat(r.days)), @as(u64, @intFromFloat(r.runs)) }) } //
-        else if (is(r.why, "not_run_yet")) .{ .status = .idle, .word = "Not yet", .note = "Shared once it has run successfully" } //
-        else if (is(r.why, "cap_reached")) .{ .status = .warn, .word = "Waiting", .note = c.print("Today's {d} listings are made; it goes tomorrow", .{@as(u64, @intFromFloat(r.per_day))}) } //
-        else if (is(r.why, "blocked")) .{ .status = .warn, .word = "Waiting", .note = "The node can't list now: it needs a few cents for network fees (add funds on Money), or payments aren't open on this network yet" } //
-        else if (is(r.why, "failed")) .{ .status = .warn, .word = "Waiting", .note = r.@"error" } //
-        else if (is(r.why, "off")) .{ .status = .idle, .word = "Not shared", .note = "Sharing is off in Settings" } //
-        else if (is(r.why, "opted_out")) .{ .status = .idle, .word = "Kept off" } //
-        else if (is(r.why, "excluded")) .{ .status = .idle, .word = "Not shared", .note = c.print("{s} is excluded", .{r.host}) } //
-        else .{ .status = .idle, .word = "Can't be shared", .note = if (r.reason == .string) r.reason.string else "" };
+    const why = types.word(types.ShareWhy, r.why);
+    const s: Standing = switch (why) {
+        .listed => .{ .status = .ok, .word = "Shared", .note = "On the network until you delist it, under Manage" },
+        .preview => .{ .status = .idle, .word = "Will be shared", .note = "Within a day, unless you keep it off" },
+        .local => .{ .status = .idle, .word = "On this computer", .note = "Learned before this node joined the network, so it stays here" },
+        .queued => .{ .status = .running, .word = "Listing next" },
+        .unspread => .{ .status = .warn, .word = "Waiting", .note = if (r.poster) "Listed, and waiting for the reserve's next root before anyone can find it" else "Listed, and needs a few cents for network fees to post its root before anyone can find it" },
+        .below_threshold => .{ .status = .idle, .word = "Not yet", .note = c.print("Shared once used on {d} days or {d} times: {d} days, {d} runs so far", .{ @as(u64, @intFromFloat(r.days_needed)), @as(u64, @intFromFloat(r.runs_needed)), @as(u64, @intFromFloat(r.days)), @as(u64, @intFromFloat(r.runs)) }) },
+        .not_run_yet => .{ .status = .idle, .word = "Not yet", .note = "Shared once it has run successfully" },
+        .cap_reached => .{ .status = .warn, .word = "Waiting", .note = c.print("Today's {d} listings are made; it goes tomorrow", .{@as(u64, @intFromFloat(r.per_day))}) },
+        .blocked => .{ .status = .warn, .word = "Waiting", .note = "The node can't list now: it needs a few cents for network fees (add funds on Money), or payments aren't open on this network yet" },
+        .failed => .{ .status = .warn, .word = "Waiting", .note = r.@"error" },
+        .off => .{ .status = .idle, .word = "Not shared", .note = "Sharing is off in Settings" },
+        .opted_out => .{ .status = .idle, .word = "Kept off" },
+        .excluded => .{ .status = .idle, .word = "Not shared", .note = c.print("{s} is excluded", .{r.host}) },
+        else => .{ .status = .idle, .word = "Can't be shared", .note = if (r.reason == .string) r.reason.string else "" },
+    };
     look.status(c, s.status, s.word);
     if (s.note.len > 0) ui.text(c, s.note, .{ .size = 11.5, .color = look.x(c).text3, .wrap = true });
     // A listed route stays listed whatever is said of it here (R2.16): the only way off is its signed delist, under
     // Manage, so no button here promises one.
-    if (is(r.why, "not_shareable") or is(r.why, "excluded") or is(r.why, "local") or is(r.why, "listed")) return;
-    const shared = !(is(r.why, "off") or is(r.why, "opted_out"));
+    switch (why) {
+        .not_shareable, .excluded, .local, .listed => return,
+        else => {},
+    }
+    const shared = !(why == .off or why == .opted_out);
     const label = c.print("share-{s}", .{id});
     if (look.ghost(c, if (shared) "Keep off the network" else "Share it", .{})) a.store.actWithAs(.generic, label, "share_route", .{ .id = id, .on = !shared });
 }
