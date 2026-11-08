@@ -181,6 +181,14 @@ The key file is made only when no key exists anywhere. A mistyped `AGENT_BROWSER
 ## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
 A plain refusal or a page that never answered closes the walk's tab: it shows a person nothing to do.
 
+## A window left open for a person closes when they are through (`core/src/session.rs` `leave_open_for_a_person`, `run_handoff`)
+
+A headed browser left for a person is watched over a connection of its own: once the walked tab reads as the site's
+own page, the window is closed through Chrome. Closed by the person, through or not, or past `HANDOFF_TTL`, the
+throwaway profile it was opened in is removed with it. What a person finished in a throwaway is never adopted; a window
+opened in the remembered profile leaves that profile as the person left it. Before, a person finishing changed nothing:
+the window stayed until the timeout and every throwaway folder stayed for good.
+
 ## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
 
 A plain refusal or a page that never answered closes the walk's tab: it shows a person nothing to do.
