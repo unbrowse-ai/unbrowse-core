@@ -365,6 +365,6 @@ makes that once per TTL, not once per call.
   (its source moved, or the site's state no longer holds it) used to go out as `null` in the list: OpenTable reads a
   `restaurantIds` list with a hole as a malformed call and answers **400**, and the edge's refusal looked like the
   client's. The body builder now refuses the step and names the value and the response that should have held it
-  (`SourceMissing`), so the route heals or goes to the browser instead of sending a request the walk never made. An
+  (`SourceMissing`), so the call tries a fresh session or fails, never sending a request the walk never made. An
   object key left null still goes as the template had it (a site may read it as absent). Gate:
   `replay.rs::a_hole_in_a_list_is_not_the_request_the_walk_sent`.
