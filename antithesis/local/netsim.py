@@ -665,16 +665,18 @@ def solvency(chain, network, nodes, W):
 
     wallets = [n.address for n in nodes] + [chain.address(chain.key(0))]
     deposits = sum(num(call(S, "account(address)(uint256,uint256,uint256)", w)[0]) for w in wallets)
-    vest = sum(num(call(S, "vestingOf(address)(uint256)", w)[0]) + num(call(S, "vestedOf(address)(uint256)", w)[0]) for w in wallets)
+    earned = sum(num(call(S, "earnedOf(address)(uint256)", w)[0]) for w in wallets)
     every = {**W.entries, **W.gone}
     hosts = {e["route"]["site"] for e in every.values()} | set(every)
     escrow = {h: num(call(S, "escrow(bytes32)(uint256)", chain.cast("keccak", h))[0]) for h in hosts}
     stakes = call(S, "stakes()(address)")[0]
-    pooled = sum(num(call(stakes, "routePool(bytes32)(uint256,uint256,uint256,uint256)", call(S, "entryRoute(bytes32)(bytes32)", e["entry"])[0])[3]) for e in every.values())
-    burn, held = num(call(S, "burnBuffer()(uint256)")[0]), num(call(S, "heldBuffer()(uint256)")[0])
+    # Each route once: two entries can serve one route, and its pool is one pool.
+    routes = {call(S, "entryRoute(bytes32)(bytes32)", e["entry"])[0] for e in every.values()}
+    pooled = sum(num(call(stakes, "routePool(bytes32)(uint256,uint256,uint256,uint256)", r)[3]) for r in routes)
+    burn = num(call(S, "burnBuffer()(uint256)")[0])
     platform = num(call(S, "platformOwed()(uint256)")[0])
     usdc = chain.usdc_of(S)
-    parts = {"deposits": deposits, "vesting": vest, "escrow": sum(escrow.values()), "pooled": pooled, "burn": burn, "held": held, "platform": platform}
+    parts = {"deposits": deposits, "earned": earned, "escrow": sum(escrow.values()), "pooled": pooled, "burn": burn, "platform": platform}
     return usdc, parts, escrow
 
 
@@ -744,7 +746,7 @@ def s_money(a, chain, network, nodes):
     check("money: after claims, Settlement holds exactly what it owes", usdc2 == sum(after.values()), {"held": usdc2, **after})
     moved = before["deposits"] - after["deposits"]
     fee_units = 250000
-    log("paid out of deposits", moved / 1e6, "USDC; escrow", after["escrow"] / 1e6, "platform", after["platform"] / 1e6, "burn", after["burn"] / 1e6, "pooled", after["pooled"] / 1e6, "vesting", after["vesting"] / 1e6, "held", after["held"] / 1e6)
+    log("paid out of deposits", moved / 1e6, "USDC; escrow", after["escrow"] / 1e6, "platform", after["platform"] / 1e6, "burn", after["burn"] / 1e6, "pooled", after["pooled"] / 1e6, "earned", after["earned"] / 1e6)
     expected = fee_units * len(paid) + W.paid_units
     check("money: every paid line left a deposit", moved == expected, f"{moved} of {expected}")
     if moved:
