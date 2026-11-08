@@ -82,7 +82,85 @@ fn security(a: *App, c: *ui.Context) void {
     const sec = section(c, "Security", "Your node's backup key brings it back on a new computer with everything on it: its balance, earnings and agents. Keep it off this computer.");
     defer sec.end();
     if (look.ghost(c, if (a.security_open) "Backup key  ▾" else "Backup key  ›", .{})) a.security_open = !a.security_open;
-    if (a.security_open) wallet.recovery(a, c);
+    if (a.security_open) recovery(a, c);
+}
+
+/// The node's recovery phrase: 12 seed words for a node made from them, which open its wallet in any wallet app, or 24
+/// words for an older node, which bring back this node only. The word count says which. Shown only while asked for,
+/// never kept anywhere but on screen, wiped on hide.
+fn recovery(a: *App, c: *ui.Context) void {
+    const p = look.panel(c, "Recovery phrase", "Settings, Security");
+    defer p.end();
+    look.panelBody(c);
+    const b = look.pad(c);
+    defer b.end();
+    look.body(c, "These words are your node's backup key. Everything comes from it: its balance, every agent, every derived password. Write them down and keep them off this computer: anyone with them has all of it.");
+    var all: [24][]const u8 = undefined;
+    var n: usize = 0;
+    if (a.phrase) |words| {
+        var it = std.mem.tokenizeScalar(u8, words, ' ');
+        while (it.next()) |w| : (n += 1) {
+            if (n == all.len) break;
+            all[n] = w;
+        }
+        look.small(c, if (n == 12)
+            "These 12 words are a standard wallet's seed words. They open this node's wallet, the same address, in MetaMask, Rabby or any other wallet app, and bring this node back here or on another computer."
+        else
+            "These 24 words are an older node's key. They bring back this node only: another wallet app reading them makes a different address. To open this node's wallet in a wallet app, export an encrypted backup of its key and import that.");
+    } else look.small(c, "A node made with seed words shows 12, which open its wallet in any wallet app. An older node shows 24, which bring back this node only.");
+    if (a.phrase != null) {
+        const grid = ui.div(c).row().wFull().gap(12).p(12).rounded(10).border(look.x(c).frame);
+        defer grid.end();
+        c.node(grid.index).style.selectable = true;
+        const rows = (n + 3) / 4;
+        for (0..4) |col_i| {
+            const col = ui.div(c).column().grow().gap(6);
+            defer col.end();
+            for (0..rows) |r| {
+                const i = col_i * rows + r;
+                if (i >= n) break;
+                const line = ui.div(c).row().gap(8);
+                defer line.end();
+                ui.text(c, c.print("{d}", .{i + 1}), .{ .size = 12, .color = look.x(c).text3, .mono = true });
+                ui.text(c, all[i], .{ .size = 13, .mono = true });
+            }
+        }
+    }
+    const r = ui.div(c).row().gap(8);
+    defer r.end();
+    if (a.phrase != null) {
+        if (look.secondary(c, "Hide", .{})) a.hidePhrase();
+    } else if (look.secondary(c, "Show the words", .{ .loading = a.store.isBusy("wallet_phrase") })) a.store.act(.wallet_phrase, "wallet_phrase", "{}");
+    if (look.ghost(c, "Restore from the words", .{})) a.open(.restore_key);
+}
+
+fn restoreKey(a: *App, c: *ui.Context) void {
+    const d = kit.dialog(c, "restorekey", &a.dialog_open, .{
+        .title = "Restore from your words",
+        .description = "Restoring replaces this node's key. The current one is kept in this computer's keychain, not deleted.",
+        .ok = "",
+        .cancel = "",
+    }) orelse return;
+    {
+        const f = look.field(c, "Your 12 or 24 words", .{});
+        _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .multiline = true, .max_lines = 4, .placeholder = "word word word …" });
+        f.end();
+    }
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = look.footer(c);
+        defer f.end();
+        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
+        const words = a.field(0);
+        if (look.danger(c, "Replace this node's key", .{ .disabled = words.len == 0, .loading = a.store.isBusy("wallet_restore") }))
+            a.store.actWith(.wallet_restore, "wallet_restore", .{ .words = words });
+    }
+    _ = d.end();
+}
+
+/// Settings' dialog: restoring the node's key from its words.
+pub fn dialogs(a: *App, c: *ui.Context) void {
+    if (a.dialog == .restore_key) restoreKey(a, c);
 }
 
 /// Sites the node never learns from.
