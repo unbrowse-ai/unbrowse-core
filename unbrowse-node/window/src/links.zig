@@ -20,14 +20,13 @@ pub fn isLink(s: []const u8) bool {
 var target: ?*App = null;
 
 extern "c" fn object_getClass(obj: objc.Object) objc.Class;
-extern "c" fn sel_registerName(name: [*:0]const u8) objc.SEL;
 extern "c" fn class_replaceMethod(cls: objc.Class, name: objc.SEL, imp: *const anyopaque, types: [*:0]const u8) ?*const anyopaque;
 
 /// Takes the links the system sends to `app` for `a`. Call before `app.run`, which delivers the one that launched it.
 pub fn listen(app: *nanoui.App, a: *App) void {
     if (!mac) return;
     target = a;
-    _ = class_replaceMethod(object_getClass(app.delegate), sel_registerName("application:openURLs:"), &openURLs, "v@:@@");
+    _ = class_replaceMethod(object_getClass(app.delegate), objc.sel("application:openURLs:"), &openURLs, "v@:@@");
 }
 
 fn openURLs(_: objc.Object, _: objc.SEL, _: objc.Object, urls: objc.Object) callconv(.c) void {

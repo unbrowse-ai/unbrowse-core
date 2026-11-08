@@ -22,7 +22,8 @@ fn is(x: []const u8, y: []const u8) bool {
 }
 
 pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
-pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
+/// Each screen's name in the sidebar, in its order: a screen left out of this list doesn't compile.
+pub const screen_labels: std.enums.EnumArray(Screen, []const u8) = .init(.{ .node = "Node", .live = "Live", .hands = "Browser", .routes = "My routes", .wallet = "Money", .vault = "Vault", .access = "Agent access", .activity = "Activity", .board = "Leaderboard", .settings = "Settings" });
 
 pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
@@ -280,9 +281,6 @@ pub const App = struct {
         for (&a.fields) |*f| f.clear();
     }
 
-    pub fn wipeLink(a: *App) void {
-        a.wipe(&a.link);
-    }
 
     /// Shows what an `unbrowse://` link names. A link can come from any page, so this only ever asks the node what's
     /// there: nothing here calls a route or pays, and what the dialog shows offers neither.
@@ -334,7 +332,8 @@ pub const App = struct {
         a.run = null;
     }
 
-    fn wipe(a: *App, s: *?[]u8) void {
+    /// Zeroes and frees a secret or an answer kept for a dialog.
+    pub fn wipe(a: *App, s: *?[]u8) void {
         if (s.*) |v| {
             std.crypto.secureZero(u8, v);
             a.gpa.free(v);
@@ -420,7 +419,7 @@ pub const App = struct {
         } else if (is(name, "update")) {
             a.store.fetch(.update_status);
         } else if (is(name, "identity") or is(name, "chain")) {
-            for ([_]Res{ .identity, .chain_status, .wallet, .agents_spend, .routes_on_chain, .funding, .link_status }) |r| a.store.fetch(r);
+            for ([_]Res{ .identity, .chain_status, .wallet, .agents_spend, .routes_on_chain, .link_status }) |r| a.store.fetch(r);
         }
     }
 
@@ -585,10 +584,6 @@ pub const App = struct {
         a.store.actWith(.settings, "accept_terms", .{ .keep_off = a.keepOff() });
     }
 
-    /// Saves one setting (`Store.patchSettings`).
-    pub fn saveSetting(a: *App, key: []const u8, value: std.json.Value) void {
-        a.store.patchSettings(key, value);
-    }
 
     /// Shows the node's value in a field the owner is typing into only until they change it: what the node says wins
     /// over what the field last showed, what they typed wins over both. `seen` is the value last shown.
@@ -598,9 +593,6 @@ pub const App = struct {
         seen.set(value);
     }
 
-    pub fn setPaused(a: *App, on: bool) void {
-        a.saveSetting("paused", .{ .bool = on });
-    }
 
     /// The text of field `i`, trimmed.
     pub fn field(a: *App, i: usize) []const u8 {

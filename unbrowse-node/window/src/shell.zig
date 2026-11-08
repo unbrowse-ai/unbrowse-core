@@ -89,8 +89,8 @@ fn sidebar(a: *App, c: *ui.Context) void {
         art.mark(c, 24);
         ui.text(c, "Unbrowse", .{ .size = 17, .weight = .semibold });
     }
-    for (app_mod.screen_labels, 0..) |label, i| {
-        const s: app_mod.Screen = @enumFromInt(i);
+    for (std.enums.values(app_mod.Screen)) |s| {
+        const label = app_mod.screen_labels.get(s);
         const on = a.screen == s;
         ui.key(c, label);
         var item = ui.div(c).row().wFull().h(32).px(8).gap(8).itemsCenter().rounded(7).control();
@@ -138,7 +138,7 @@ fn topbar(a: *App, c: *ui.Context) void {
     defer bar.end();
     ui.text(c, a.nodeName(), .{ .size = 13, .color = x.text3 });
     ui.text(c, "/", .{ .size = 13, .color = x.text3 });
-    ui.text(c, app_mod.screen_labels[@intFromEnum(a.screen)], .{ .size = 13, .weight = .medium });
+    ui.text(c, app_mod.screen_labels.get(a.screen), .{ .size = 13, .weight = .medium });
     ui.spacer(c);
     if (a.paymentsWord()) |word| look.chip(c, word, a.chainError() != null);
     // An agent waits on the owner for a page, or the owner holds one: one click to it from anywhere.
@@ -154,7 +154,7 @@ fn topbar(a: *App, c: *ui.Context) void {
 
 fn banners(a: *App, c: *ui.Context) void {
     if (a.store.conn == .down) {
-        const found = if (a.store.net) |n| n.found.load(.acquire) else false;
+        const found = a.store.foundRunning();
         const how = if (found) "This window found the node already running, so it waits for it to come back rather than start a second one" else "The window started unbrowse-node and keeps trying";
         _ = kit.alert(c, .{ .status = .warning, .title = "Can't reach the node", .description = c.print("Nothing answers on 127.0.0.1:{d}. {s}; agents need it running.", .{ a.port(), how }) });
     } else if (a.store.keychain) {

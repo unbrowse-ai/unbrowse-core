@@ -31,7 +31,7 @@ pub fn view(a: *App, c: *ui.Context) void {
             c.print("{s} routes learned. {s} calls today, {s} passed. Agents reach this node at 127.0.0.1:{d}.", .{ fmt.count(fa, @floatFromInt(rs.len)), fmt.count(fa, today), fmt.count(fa, passed), a.port() });
         const h = look.header(c, a.nodeName(), desc);
         defer h.end();
-        if (look.secondary(c, if (a.paused()) "Resume node" else "Pause node", .{ .disabled = s == null, .size = .md })) a.setPaused(!a.paused());
+        if (look.secondary(c, if (a.paused()) "Resume node" else "Pause node", .{ .disabled = s == null, .size = .md })) a.store.patchSettings("paused", .{ .bool = !a.paused() });
     }
     notice(a, c);
     startFunds(a, c);
@@ -190,10 +190,10 @@ fn notice(a: *App, c: *ui.Context) void {
     const r = ui.div(c).row().gap(8);
     defer r.end();
     if (look.secondary(c, "Settings", .{})) {
-        a.saveSetting("share_notice_seen", .{ .bool = true });
+        a.store.patchSettings("share_notice_seen", .{ .bool = true });
         a.go(.settings);
     }
-    if (look.primary(c, "Got it", .{})) a.saveSetting("share_notice_seen", .{ .bool = true });
+    if (look.primary(c, "Got it", .{})) a.store.patchSettings("share_notice_seen", .{ .bool = true });
 }
 
 /// Step 2 of two: one amount that starts the node, "Add $X to start" (`money`'s `needed_to_start`), sent to its own
@@ -255,5 +255,5 @@ pub fn toggleRow(c: *ui.Context, t: []const u8, hint: []const u8, on: bool, enab
     var v = on;
     const sw = ui.div(c).opacity(if (enabled) 1 else 0.45);
     defer sw.end();
-    if (look.toggle(c, &v) and enabled and setting.len > 0) a.saveSetting(setting, .{ .bool = if (inverted) !v else v });
+    if (look.toggle(c, &v) and enabled and setting.len > 0) a.store.patchSettings(setting, .{ .bool = if (inverted) !v else v });
 }
