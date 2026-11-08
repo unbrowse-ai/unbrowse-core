@@ -105,6 +105,7 @@ pub const sent = [_][]const u8{
     "wallet_phrase",
     "wallet_renew",
     "wallet_restore",
+    "wallet_send",
     "withdraw",
     "withdraw_vested",
 };
