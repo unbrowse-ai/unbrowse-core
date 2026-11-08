@@ -148,6 +148,18 @@ impl Drop for ClosesWithTheWalk<'_> {
     }
 }
 
+/// Closes the browser a signing bridge's visit launched for itself when the visit ends, however it ends. A visit in the
+/// site's own browser is none of this guard's: `None` closes nothing.
+struct ClosesWithTheVisit<'a>(Option<&'a dyn Fn(&[&str]) -> Option<String>>);
+
+impl Drop for ClosesWithTheVisit<'_> {
+    fn drop(&mut self) {
+        if let Some(ab) = self.0 {
+            ab(&["close"]);
+        }
+    }
+}
+
 /// The browser the engine launches on its own: the Chrome for Testing it downloaded, else a Chrome installed here.
 pub fn engine_chromium() -> Option<std::path::PathBuf> {
     agent_browser_core::cdp::chrome::find_chrome()
@@ -240,6 +252,22 @@ fn cli_at(browser: &str, session: &str, profile: Option<&str>, cdp: Option<&str>
 }
 
 pub use agent_browser_core::session::SeedCookie;
+
+/// Reads the page's storages through the browser program (the fallback mint, for a machine where the engine can't
+/// launch Chrome): one expression, so both come back in one round trip.
+const STORAGE_JS: &str = "JSON.stringify({local:Object.fromEntries(Object.entries(localStorage).slice(0,200)),session:Object.fromEntries(Object.entries(sessionStorage).slice(0,200))})";
+
+/// The map `which` names in what the program said. The program may say a line before its JSON, and may wrap it, so
+/// the object is taken from the first `{"local"` to the last `}`; anything else is no storage rather than an error.
+fn storage_map(said: &str, which: &str) -> std::collections::HashMap<String, String> {
+    let Some(start) = said.find("{\"local\"").or_else(|| said.find('{')) else { return Default::default() };
+    let Some(end) = said.rfind('}') else { return Default::default() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&said[start..=end]) else { return Default::default() };
+    v.get(which)
+        .and_then(|m| m.as_object())
+        .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+        .unwrap_or_default()
+}
 
 
 /// The fork's browser as the door-passer: it opens `url` (challenge included,
@@ -355,13 +383,18 @@ impl BrowserMint {
         Vec::new()
     }
 
-    /// One visit of `page_url` in the browser `cdp` names, or one launched in `profile`, and the calls it makes.
+    /// One visit of `page_url` in the browser `cdp` names, or one launched in `profile`, and the calls it makes. A
+    /// browser the visit launched itself is closed when the visit ends, however it ends: nothing else works in it, and
+    /// one left open holds its profile and its processes for an hour (the Eden report's leftover browsers).
     fn visit(&self, page_url: &str, cdp: Option<&str>, profile: Option<&str>) -> Vec<(String, crate::sandbox::Signed)> {
         let ab = |args: &[&str]| -> Option<String> {
             let mut cmd = cli_at(&self.browser, &self.session, profile, cdp);
             cmd.args(args);
             bounded(cmd, CLI_WAIT)
         };
+        // A visit in the site's own browser (a cdp endpoint, or the site's profile) is not this visit's to close: the
+        // profile opens in one browser at a time, and the calls around it are working there.
+        let mut _closes = ClosesWithTheVisit((cdp.is_none() && profile.is_none()).then_some(&ab as &dyn Fn(&[&str]) -> Option<String>));
         // The CLI records requests only once it is asked to list them, and a clear on its own returns before it turns
         // recording on: ask for the list first, so the visit after it is recorded.
         ab(&["--json", "network", "requests"]);
@@ -851,6 +884,11 @@ impl BrowserMint {
             session.cookies.extend(cookies_sent_to(&jar, host));
             session.domains.extend(scopes_of(&cookies_of(&jar), host));
         }
+        // What the page kept for its own code, as the walk left it: a signing bridge boots the page's scripts again
+        // with it in front of them.
+        let said = ab(&["eval", STORAGE_JS]).unwrap_or_default();
+        session.local_storage = storage_map(&said, "local");
+        session.session_storage = storage_map(&said, "session");
         Ok(session)
     }
 }

@@ -26,6 +26,14 @@ pub struct MintedSession {
     /// for the walked host alone (host-only), and goes to that host and nowhere else.
     #[serde(default)]
     pub domains: HashMap<String, String>,
+    /// The page's `localStorage`, name -> value, as the walk left it: where a page's own code keeps a signing key, a
+    /// nonce it made up, or a flag it reads on the next visit. A signing bridge that boots the page's scripts again
+    /// needs what the page had in front of it.
+    #[serde(default)]
+    pub local_storage: HashMap<String, String>,
+    /// The page's `sessionStorage`, the same way.
+    #[serde(default)]
+    pub session_storage: HashMap<String, String>,
 }
 
 impl MintedSession {
@@ -39,6 +47,8 @@ impl MintedSession {
         self.cookies.extend(other.cookies);
         self.tokens.extend(other.tokens);
         self.domains.extend(other.domains);
+        self.local_storage.extend(other.local_storage);
+        self.session_storage.extend(other.session_storage);
     }
 }
 
@@ -1333,12 +1343,48 @@ async fn walk_tab(
         return Err(format!("mint unresolved ({state}); {handoff}"));
     }
 
+    // What the page kept for its own code: a signing key, a nonce it made up, a flag. A signing bridge that runs the
+    // page's scripts again boots them with this in front of it, or the bundle signs for a page it never saw.
+    let storage = client
+        .send_command(
+            "Runtime.evaluate",
+            Some(serde_json::json!({
+                "expression": "(()=>{const m=(s)=>{try{return Object.fromEntries(Object.entries(s).slice(0,200))}catch(_){return {}}};return JSON.stringify({local:m(localStorage),session:m(sessionStorage)})})()",
+                "returnByValue": true,
+            })),
+            Some(&session_id),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or_default();
+    // A bundle may write its whole state into storage: a route carries a bounded sample of it, the keys a signing
+    // script is likeliest to read (everything up to the cap, in page order).
+    const STORAGE_CAP: usize = 64 * 1024;
+    let pairs = |k: &str| -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let mut bytes = 0usize;
+        for (name, value) in storage.get(k).and_then(|m| m.as_object()).into_iter().flatten() {
+            let Some(value) = value.as_str() else { continue };
+            bytes += name.len() + value.len();
+            if bytes > STORAGE_CAP {
+                break;
+            }
+            out.insert(name.clone(), value.to_string());
+        }
+        out
+    };
+    let (local_storage, session_storage) = (pairs("local"), pairs("session"));
+
     // Harvest: the cookies the browser would send are the session.
     let cookies = client
         .send_command("Network.getAllCookies", Some(serde_json::json!({})), Some(&session_id))
         .await
         .map_err(|e| format!("cookies: {e}"))?;
     let mut session = MintedSession::default();
+    session.local_storage = local_storage;
+    session.session_storage = session_storage;
     // Only the cookies the browser would send to the walked page: the browser also holds every frame's and every
     // other site's, and sent along they swell the request past what the site accepts.
     let host = url::Url::parse(&opts.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();

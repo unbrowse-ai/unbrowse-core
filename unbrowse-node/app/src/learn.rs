@@ -265,9 +265,33 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         done.store(true, Ordering::Relaxed);
         jar
     })
-    .map_err(|e| format!("the walk failed: {e}"))?;
+    .map_err(|e| {
+        // What the browser met, said as a door when it met one: a walk refused at a wall names the wall, so the
+        // caller hears which one instead of only "refused". The refusal is in the capture the walk wrote before it
+        // stopped; a site this node met before keeps its door when this capture says nothing.
+        let walked = site_of(&host);
+        let door = trace_from_walk(&capture_dir, &session)
+            .and_then(|t| unbrowse_learn::graph::Door::met(&t, &walked))
+            .or_else(|| store::known_door(&walked));
+        match door {
+            Some(d) => {
+                store::note_door(&walked, &d);
+                format!("the walk failed: {e}; the door is {}", d.said())
+            }
+            None => format!("the walk failed: {e}"),
+        }
+    })?;
     if !jar.cookies.is_empty() {
         walked_into_jar(&host, jar.cookies.iter().chain(jar.tokens.iter()).map(|(k, v)| (k.clone(), v.clone())).collect(), jar.domains.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    }
+    // What the page had in front of it when its scripts signed (its storages): kept beside the session, so a route
+    // learned here signs the same way without a browser (`sandbox::Storage`). A walk that read neither leaves no file.
+    let stored = unbrowse_learn::sandbox::Storage { local: jar.local_storage.clone(), session: jar.session_storage.clone() };
+    let storage_file = unbrowse_learn::client::storage_path(&store::jars_dir(), &host);
+    if stored.local.is_empty() && stored.session.is_empty() {
+        let _ = std::fs::remove_file(&storage_file);
+    } else {
+        let _ = store::write_json(&storage_file, &unbrowse_files::JAR, &stored);
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let site = walked_site(&trace.exchanges, &host);
@@ -729,6 +753,14 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     // A header the page's own code writes is a value with a producer the walk recorded, not one only a browser can
     // make: the walk's scripts name it, and replay asks the transport to run it (`Class::Script`).
     unbrowse_learn::signing::discover(&mut route.graph, walked);
+    // The page itself, for the bridge: a bundle that reads a `<meta>` or a config `<script>` when it signs finds what
+    // this walk saw. Only a route the bridge runs carries it.
+    if !route.graph.scripts.is_empty() {
+        route.graph.page_html = unbrowse_learn::trace::page_html_of(walked, target.url.host_str().unwrap_or_default());
+    }
+    // The wall the walk met, if it met one: a call that meets it again is told what it is (and what earns a fresh
+    // credential) instead of treating it as the site drifting.
+    route.graph.door = unbrowse_learn::graph::Door::met(walked, &unbrowse_learn::identity::site_of(target.url.host_str().unwrap_or_default()));
     // The page a signing bridge boots the scripts against, with the caller's values as `{name}` where the walk's own
     // rode: the page then reads what this call asks, not what the walk asked. Only a query value is templated, and
     // only where it is the whole value: a value that is part of the path (`ow` in `showfarefirst`) stays the path.

@@ -137,14 +137,28 @@ fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
 /// rebuild of a dev binary, and the first read moves the old Keychain item into the file so the identity stays the
 /// same. A Linux machine with no desktop session has no Secret Service to keep the key, so it is kept the same way;
 /// once that file exists it is the key, so the identity never moves between the two.
+///
+/// A file is chosen before a keychain item is made: a home of the node's own (a scratch `UNBROWSE_HOME`, a test's)
+/// has no default keychain to make one in, and making one to find that out would refuse a node that never needed it.
 fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
-    let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
     if root_in_file() {
         let file = if DEV { store::home().join("devnet").join("root.key") } else { store::home().join("root.key") };
-        let migrate = takes_keychain_key(&store::home(), &account_home()).then_some(keychain);
+        // The old item is taken over only from the owner's own folder: reading it is a convenience, so a keychain
+        // that can't be opened here is passed over rather than refusing the file the key is already in.
+        let migrate = if takes_keychain_key(&store::home(), &account_home()) {
+            match KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+                Ok(keychain) => Some(keychain),
+                Err(e) => {
+                    eprintln!("unbrowse-node: reading the system's keystore: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         return Ok(Box::new(FileStore::new(file, migrate)));
     }
-    Ok(Box::new(keychain))
+    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?))
 }
 
 const HEADLESS_ON: &str = "on: nothing opens a window; a walk that would need one answers how: browse or says why it can't";
@@ -179,14 +193,24 @@ fn takes_keychain_key(home: &std::path::Path, user_home: &std::path::Path) -> bo
     home == user_home.join(".unbrowse")
 }
 
-/// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, or a Linux machine
-/// with no Secret Service to keep it (and, once that file exists, always there).
+/// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, a node in a folder of
+/// its own (a scratch `UNBROWSE_HOME`, a test's), or a Linux machine with no Secret Service to keep it (and, once that
+/// file exists, always there).
 fn root_in_file() -> bool {
     // Decided once a run: on Linux the answer reads the keystore, and the vault asks on every sign-in. A file is used
     // when one is already there, or when the keystore can't round-trip a secret (it corrupts the key, or is absent) --
     // otherwise the node would write a root key it can never read back, with no way to notice or recover.
     static IN_FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IN_FILE.get_or_init(|| DEV || (cfg!(target_os = "linux") && (store::home().join("root.key").exists() || !KeychainStore::reliable(KEYCHAIN_SERVICE))))
+    *IN_FILE.get_or_init(|| {
+        // A folder that isn't the owner's own (`~/.unbrowse`) keeps its key in itself: the system's keystore item is one
+        // per user, not per folder, so a node under another folder that read it would be the owner's node under a second
+        // name (`takes_keychain_key`), and a machine with no default keychain in that folder refuses it outright — a
+        // scratch node that never needed the keystore would not start.
+        let the_owners = takes_keychain_key(&store::home(), &account_home());
+        DEV
+            || !the_owners
+            || (cfg!(target_os = "linux") && (store::home().join("root.key").exists() || !KeychainStore::reliable(KEYCHAIN_SERVICE)))
+    })
 }
 
 /// Where the vault keeps logins' secrets: beside the root key (`vault::Keep`). Sealing needs the root key; the
@@ -3949,6 +3973,8 @@ fn main() {
         // fetched the first time something needs it (`browsers::ensure`) or by `unbrowse browser install`, and the
         // node serves everything else without it.
         browsers::apply();
+        // The owner's per-site egress pins: the browser and the browserless calls leave through one address each.
+        store::apply_proxies();
         update::run(node.clone());
         // The first Keychain read can wait on a macOS dialog for as long as the owner takes, so it runs on its own
         // thread and nothing else holds for it.

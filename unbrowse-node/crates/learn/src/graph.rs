@@ -305,12 +305,201 @@ pub struct Graph {
     /// bridge can run it. Only the scripts that name a producer, and only up to a size a route can carry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<crate::signing::Script>,
+    /// The page as the walk saw it, its head whole: what the page's scripts read when the bridge runs them again (a
+    /// `<meta>` token, a `<script type="application/json">` config). Bounded, and only on a route with scripts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_html: Option<String>,
+    /// The wall the walk met, when it met one: what a later call that meets it again is told instead of treating the
+    /// refusal as the site drifting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door: Option<Door>,
 }
 
 /// The origin (scheme and host, and a port that isn't the scheme's) of `page`, if it is a web address.
 pub fn origin_of(page: &str) -> Option<String> {
     let u = url::Url::parse(page).ok()?;
     matches!(u.scheme(), "http" | "https").then(|| u.origin().ascii_serialization())
+}
+
+/// The class of wall a site's door belongs to, read from what it answered with — its headers, the cookies it issues,
+/// the page it served — never from a host: the same vendor's wall answers the same shape wherever it is deployed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoorKind {
+    Cloudflare,
+    Akamai,
+    Radware,
+    DataDome,
+    PerimeterX,
+    /// The site's own scripts check the caller, with a value this engine produces (`Class::Script`): no vendor's
+    /// wall. A 403 from one of these is diagnosed by the replay's value provenance, not by a door's cookie.
+    OwnSigning,
+    Unknown,
+}
+
+impl DoorKind {
+    /// The cookie this vendor's door issues when it lets a browser through, by its published name.
+    pub fn credential(self) -> Option<&'static str> {
+        match self {
+            DoorKind::Cloudflare => Some("cf_clearance"),
+            DoorKind::Akamai => Some("_abck"),
+            DoorKind::Radware => Some("reese84"),
+            DoorKind::DataDome => Some("datadome"),
+            DoorKind::PerimeterX => Some("_px3"),
+            DoorKind::OwnSigning | DoorKind::Unknown => None,
+        }
+    }
+
+    /// Whether the credential is bound to the browser that earned it (a device and behaviour sample, scored at the
+    /// edge): the site's own answers never re-issue a working one, so only a browser earns a fresh one.
+    pub fn device_bound(self) -> bool {
+        !matches!(self, DoorKind::OwnSigning | DoorKind::Unknown)
+    }
+}
+
+/// What earns a door's credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Earn {
+    /// The site's own answers re-issue it: the route fetches its page again and takes the cookie from that answer. No
+    /// browser is needed, only the recompute.
+    Recompute,
+    /// A browser in the site's profile earns it, headless first.
+    Browser,
+    /// A browser, and a person in the node's window if the site says so.
+    BrowserOrOwner,
+}
+
+/// The wall a site put in front of its calls, as the walk met it, kept on the route so a call that meets it again
+/// knows what it is instead of treating it as drift: the class, the statuses, the credential, its life, and what earns
+/// it. The class, never the site.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Door {
+    pub kind: DoorKind,
+    /// The statuses the wall answers with.
+    #[serde(default = "refused")]
+    pub statuses: Vec<u16>,
+    /// The cookie it issues when it lets a browser through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    /// How long that credential lives, in seconds, from the `Max-Age` its line gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u64>,
+    /// What earns a fresh one.
+    pub earn: Earn,
+}
+
+fn refused() -> Vec<u16> {
+    crate::trace::REFUSED.to_vec()
+}
+
+impl Door {
+    /// The wall a walk met on `site`: a refusal or a door page that carries a vendor's mark, classified, with the
+    /// credential the walk saw issued and its life. None when the walk met no vendor's wall — a refusal with no mark
+    /// is the site's own rule, and the values are what diagnose it.
+    pub fn met(trace: &Trace, site: &str) -> Option<Door> {
+        let gated = trace.exchanges.iter().find(|e| {
+            let refused = e.is_refused() && e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site));
+            let challenge = crate::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url);
+            (refused || challenge) && Door::kind_of(e).is_some()
+        })?;
+        let kind = Door::kind_of(gated).or_else(|| trace.exchanges.iter().find_map(Door::kind_of))?;
+        Some(Door::classified(trace, kind))
+    }
+
+    /// The wall one answer a call just got belongs to: the same classification, over the response alone. None when
+    /// the answer shows no vendor's mark.
+    pub fn answered(ex: &Exchange) -> Option<Door> {
+        let kind = Door::kind_of(ex)?;
+        Some(Door::classified(&Trace { exchanges: vec![ex.clone()], inputs: Vec::new() }, kind))
+    }
+
+    fn classified(trace: &Trace, kind: DoorKind) -> Door {
+        // The credential the walk saw issued, or the vendor's published name when it saw none yet.
+        let credential = trace
+            .exchanges
+            .iter()
+            .filter_map(|e| Door::issued(e, kind))
+            .next()
+            .map(|(name, _)| name)
+            .or_else(|| kind.credential().map(String::from));
+        let ttl = trace
+            .exchanges
+            .iter()
+            .filter_map(|e| Door::issued(e, kind))
+            .next()
+            .and_then(|(_, ttl)| ttl);
+        let earn = match kind {
+            // A device-bound credential is never re-issued on the site's own word: recompute alone would loop.
+            k if k.device_bound() => Earn::BrowserOrOwner,
+            _ => Earn::Recompute,
+        };
+        Door { kind, statuses: refused(), credential, ttl, earn }
+    }
+
+    /// The door in a sentence, for a person or an agent reading why a call or a walk stopped: what the wall is, the
+    /// credential it issues, and what earns a fresh one.
+    pub fn said(&self) -> String {
+        let credential = self.credential.as_ref().map(|c| format!(" its `{c}`")).unwrap_or_default();
+        let how = match self.earn {
+            Earn::Recompute => "the site's own page re-issues it",
+            Earn::Browser => "a browser in the site's profile earns it",
+            Earn::BrowserOrOwner => "a browser in the site's profile earns it, and the owner's hand if the site asks",
+        };
+        format!("{:?}'s wall, which {how}{credential}", self.kind)
+    }
+
+    /// The credential of `kind` an answer issued, with the `Max-Age` its line gave, if that answer issued one.
+    fn issued(ex: &Exchange, kind: DoorKind) -> Option<(String, Option<u64>)> {
+        let wanted = kind.credential();
+        ex.response_headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .filter_map(|(_, line)| {
+                let name = line.split(';').next()?.split_once('=')?.0.trim().to_ascii_lowercase();
+                let matches = wanted.is_some_and(|w| name == w) || (wanted.is_none() && Door::names_a_wall_cookie(&name));
+                if !matches {
+                    return None;
+                }
+                let ttl = line.split(';').skip(1).find_map(|a| {
+                    let (k, v) = a.split_once('=')?;
+                    k.trim().eq_ignore_ascii_case("max-age").then(|| v.trim().parse::<u64>().ok()).flatten()
+                });
+                Some((name, ttl))
+            })
+            .next()
+    }
+
+    fn names_a_wall_cookie(name: &str) -> bool {
+        matches!(name, "cf_clearance" | "_abck" | "bm_sz" | "reese84" | "datadome" | "_px3" | "_px2")
+    }
+
+    /// The class of wall `ex` shows: its headers, its cookies, or the page it served. None when nothing marks a vendor.
+    fn kind_of(ex: &Exchange) -> Option<DoorKind> {
+        let header = |name: &str| ex.response_header(name).unwrap_or_default().to_ascii_lowercase();
+        let cookies: Vec<String> = ex
+            .response_headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .filter_map(|(_, line)| Some(line.split(';').next()?.split_once('=')?.0.trim().to_ascii_lowercase()))
+            .collect();
+        let named = |n: &str| cookies.iter().any(|c| c == n);
+        let body = ex.response_body.as_deref().unwrap_or_default().to_ascii_lowercase();
+        let says = |needle: &str| body.contains(needle);
+        Some(if header("server").contains("cloudflare") || header("cf-ray") != "" || named("cf_clearance") || says("cf-chl") || says("just a moment") {
+            DoorKind::Cloudflare
+        } else if named("_abck") || named("bm_sz") || named("ak_bmsc") || header("x-akamai") != "" || says("reference #") {
+            DoorKind::Akamai
+        } else if named("reese84") || says("reese84") {
+            DoorKind::Radware
+        } else if named("datadome") || says("captcha-delivery") {
+            DoorKind::DataDome
+        } else if named("_px3") || named("_px2") || says("px-captcha") {
+            DoorKind::PerimeterX
+        } else {
+            return None;
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1220,6 +1409,52 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wall is read from what it answered with, never from its host: the vendor's cookie, header or page names the
+    /// class; the credential it issued is kept with the life its line gave; and a device-bound one is a browser's to
+    /// earn, since the site's own answers never re-issue a working one.
+    #[test]
+    fn a_wall_is_classed_from_what_it_answered() {
+        let answer = |status: u16, headers: Vec<(&str, &str)>, body: &str| Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/search?q=lamp".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: headers.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            response_body: Some(body.into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let akamai = Trace {
+            exchanges: vec![answer(403, vec![("set-cookie", "_abck=abc; Path=/; Max-Age=3600"), ("set-cookie", "bm_sz=x; Max-Age=3600")], "<html></html>")],
+            inputs: vec![],
+        };
+        let door = Door::met(&akamai, "shop.example").expect("a wall");
+        assert_eq!(door.kind, DoorKind::Akamai);
+        assert_eq!(door.credential.as_deref(), Some("_abck"));
+        assert_eq!(door.ttl, Some(3600), "the line's own life");
+        assert_eq!(door.earn, Earn::BrowserOrOwner, "a device-bound credential is a browser's");
+        assert_eq!(door.statuses, crate::trace::REFUSED.to_vec());
+
+        let cloudflare = Trace {
+            exchanges: vec![answer(403, vec![("cf-ray", "8a1b")], "<html><title>Just a moment...</title></html>")],
+            inputs: vec![],
+        };
+        let door = Door::met(&cloudflare, "shop.example").expect("a wall");
+        assert_eq!(door.kind, DoorKind::Cloudflare);
+
+        // A refusal with no vendor's mark is the site's own rule: no door is claimed, and the values are what the
+        // replay has to diagnose.
+        let own = Trace { exchanges: vec![answer(403, vec![], "{\"error\":\"forbidden\"}")], inputs: vec![] };
+        assert!(Door::met(&own, "shop.example").is_none(), "no vendor's mark is no vendor's door");
+
+        // A call's own answer classifies the same way, without a walk.
+        let answered = Door::answered(&answer(403, vec![("set-cookie", "reese84=t; Max-Age=60")], "")).expect("a wall");
+        assert_eq!(answered.kind, DoorKind::Radware);
+        assert_eq!(answered.ttl, Some(60));
+    }
 
     /// A call is the page's own only when no step after it reads its answer: one a later step takes a value from is
     /// not optional, and the route cannot go on without it.

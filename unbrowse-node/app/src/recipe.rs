@@ -153,6 +153,101 @@ fn refuse(why: impl std::fmt::Display) -> String {
     format!("this route can't be shared: {why}")
 }
 
+
+/// The account a value names, when it is the caller's rather than the route's: an identifier under a key that names a
+/// person or their basket (`userId`, `account_id`, `customer`, `cart`…), or a path segment straight after such a key
+/// (`/users/12345/orders`). A word is not an identifier — `me`, `orders`, `login`, `premium` — and a value with a
+/// space is a name, not an id: neither is anyone's account.
+fn identity_param(loc: &Loc, value: &str, url_template: &str) -> Option<String> {
+    const PEOPLE: &[&str] = &["user", "account", "customer", "member", "profile", "cart", "tenant", "buyer", "seller", "uid"];
+    let names_a_person = |key: &str| {
+        let k: String = key.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        PEOPLE.iter().any(|p| k.contains(p))
+    };
+    let digits = value.chars().any(|c| c.is_ascii_digit());
+    let id_like = !value.is_empty()
+        && value.chars().count() <= 128
+        && !value.chars().any(char::is_whitespace)
+        && !value.contains("://")
+        && (digits || value.chars().count() >= 10);
+    if !id_like {
+        return None;
+    }
+    match loc {
+        Loc::Query(k) | Loc::Form(k) | Loc::Header(k) => names_a_person(k).then(|| k.clone()),
+        Loc::Json(pointer) | Loc::Part(_, pointer) => {
+            let key = pointer.rsplit('/').next()?;
+            names_a_person(key).then(|| key.to_string())
+        }
+        Loc::Path(i) => {
+            // The segment before it, which is the key: `/users/12345` is `?userId=12345` written in the address.
+            let path = url_template.split(['?', '#']).next()?;
+            let segments: Vec<&str> = path.split('/').collect();
+            let previous = segments.get(2 + i)?;
+            let key: String = previous.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+            names_a_person(&key).then(|| {
+                // A route's address says `users`; the caller knows it as `user`.
+                let singular = key.strip_suffix('s').filter(|s| s.len() > 3).unwrap_or(&key);
+                singular.to_string()
+            })
+        }
+        _ => None,
+    }
+}
+
+
+/// Takes a promoted value out of the step's address and body, where it stood as a constant: the path segment becomes
+/// `{path[i]}`, the query pair `{k}`, the JSON leaf `null` (its type kept, so a number stays a number) and the form
+/// field empty. What is left is what the caller fills.
+fn promote(url: &mut String, body: &mut Option<Body>, loc: &Loc, value: &str) {
+    let (head, query) = match url.split_once('?') {
+        Some((h, q)) => (h.to_string(), Some(q.to_string())),
+        None => (url.clone(), None),
+    };
+    let mut segments: Vec<String> = head.split('/').map(String::from).collect();
+    match loc {
+        Loc::Path(i) => {
+            if let Some(seg) = segments.get_mut(3 + i).filter(|s| s.as_str() == value) {
+                *seg = format!("{{path[{i}]}}");
+            }
+            *url = segments.join("/");
+            if let Some(q) = query {
+                url.push('?');
+                url.push_str(&q);
+            }
+        }
+        Loc::Query(k) => {
+            // The call builds its query from the fields, so this is the body's own text: the pair stands as a
+            // placeholder rather than carrying the contributor's value to whoever reads the body.
+            let enc = |v: &str| url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>();
+            let pair = format!("{}={}", enc(k), enc(value));
+            let replaced = query.as_deref().unwrap_or_default().split('&').map(|p| if p == pair { format!("{}={{{k}}}", enc(k)) } else { p.to_string() }).collect::<Vec<_>>().join("&");
+            *url = format!("{head}?{replaced}");
+        }
+        Loc::Json(pointer) => {
+            if let Some(Body::Json { template, types }) = body.as_mut() {
+                if let Some(slot) = template.pointer_mut(pointer).filter(|v| v.as_str() == Some(value)) {
+                    let kind = match slot {
+                        serde_json::Value::Number(_) => "number",
+                        serde_json::Value::Bool(_) => "bool",
+                        _ => "string",
+                    };
+                    *slot = serde_json::Value::Null;
+                    types.insert(pointer.clone(), kind.to_string());
+                }
+            }
+        }
+        Loc::Form(k) => {
+            if let Some(Body::Form { fields }) = body.as_mut() {
+                if let Some(field) = fields.iter_mut().find(|(name, held)| name == k && held.as_deref() == Some(value)) {
+                    field.1 = None;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// HTTP's own credential fields (RFC 9110 §11.6.2, §11.7.2): whatever sits in them is a credential, whoever set it.
 fn credential_field(loc: &Loc) -> bool {
     matches!(loc, Loc::Header(h) if h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("proxy-authorization"))
@@ -279,6 +374,10 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     let mut steps = Vec::with_capacity(route.graph.steps.len());
     for (n, step) in route.graph.steps.iter().enumerate() {
         let mut fields = Vec::with_capacity(step.fields.len());
+        // The step as the body says it: a value that becomes the caller's moves out of the address and the body too,
+        // or the Contributor's id would ride in the template even though a field names it.
+        let mut url = step.url.clone();
+        let mut body = step.body.clone();
         for f in &step.fields {
             let at = format!("step {} {}", n + 1, f.loc);
             let from = match &f.class {
@@ -318,7 +417,17 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
                         if origin.is_none() {
                             unsourced(&at, loc, value, detect)?;
                         }
-                        Source::Constant { value: value.clone(), seen_in: origin.as_ref().map(|o| project_origin(o, &templates)) }
+                        // A value that names the contributor's own account — their user id in the path, an account key
+                        // in a query or a body — is not the route's: on another machine it would read that account.
+                        // It goes out as an input the caller fills, so the route runs for whoever calls it.
+                        if let Some(name) = identity_param(loc, value, &step.url) {
+                            removed.push((value.clone(), at.clone()));
+                            add_param(&name, false, type_at(step, &f.loc));
+                            promote(&mut url, &mut body, loc, value);
+                            Source::Param { name }
+                        } else {
+                            Source::Constant { value: value.clone(), seen_in: origin.as_ref().map(|o| project_origin(o, &templates)) }
+                        }
                     }
                 },
                 // Seen once with no source: never the route's. A header or cookie is the session's, as the learner
@@ -342,9 +451,9 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
             exchange: step.exchange,
             method: step.method.clone(),
             status: step.status,
-            url: step.url.clone(),
+            url,
             fields,
-            body: step.body.as_ref().map(|b| serde_json::to_string(b).unwrap_or_default()),
+            body: body.as_ref().map(|b| serde_json::to_string(b).unwrap_or_default()),
             response_shape: step.response_shape.clone(),
             needs_browser: step.needs_browser,
             sets_cookie: step.sets_cookie,
@@ -683,6 +792,10 @@ fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result
     if route.site != recipe.site || route.site != listing.site {
         return Err("the body calls another site than its listing names".into());
     }
+    // Its target is the listing's site; every step of it must be: a chain that reaches another site could carry what
+    // one call read to a host its contributor chose. Its own subdomains are the same site; another site is not, and a
+    // host built at call time is never.
+    only_its_site(&route.graph.steps, &listing.site)?;
     route.paging = recipe.paging.clone();
     for i in &mut route.inputs {
         i.options = recipe.params.iter().find(|p| p.name == i.name).map(|p| p.options.clone()).unwrap_or_default();
@@ -700,6 +813,20 @@ fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result
     // Someone else's body writes when any of its steps does, not only its target (`store::route_writes`).
     route.write = store::route_writes(&route);
     Ok(route)
+}
+
+
+/// Refuses a body with a step off the site it was listed for: a route is the site's own API surface, and someone
+/// else's body may not send what it read to a host its contributor picked.
+fn only_its_site(steps: &[Step], site: &str) -> Result<(), String> {
+    for (n, step) in steps.iter().enumerate() {
+        match unbrowse_learn::replay::step_host(&step.url) {
+            Some(host) if unbrowse_learn::identity::same_site(&host, site) => {}
+            Some(host) => return Err(format!("step {} of the body is on {host}, not the site its listing names", n + 1)),
+            None => return Err(format!("step {} of the body builds its host at call time: a shared route goes only to the site it names", n + 1)),
+        }
+    }
+    Ok(())
 }
 
 /// Where bodies this node published or fetched are kept, by content identifier: the bytes it serves, and the cache it
@@ -1205,6 +1332,88 @@ mod tests {
         r.params[0].secret = true;
         r.params[0].default = Some("hunter2".into());
         assert!(check(&r).unwrap_err().contains("secret"));
+    }
+
+
+    /// A value that names the contributor's account goes out as the caller's input, not as the route's constant: the
+    /// same route then reads whoever calls it. A route's own words (`orders`, `page`, `q`) stay constants.
+    #[test]
+    fn a_value_that_names_the_contributor_goes_out_as_the_callers() {
+        let at = |loc: Loc, value: &str, url: &str| identity_param(&loc, value, url);
+        assert_eq!(at(Loc::Query("accountId".into()), "123456", "https://x.example/a"), Some("accountId".into()));
+        assert_eq!(at(Loc::Path(1), "12345", "https://x.example/users/12345/orders"), Some("user".into()));
+        assert_eq!(at(Loc::Json("/owner/userId".into()), "u_8891", "https://x.example/a"), Some("userId".into()));
+        assert_eq!(at(Loc::Path(0), "orders", "https://x.example/orders/12345"), None);
+        assert_eq!(at(Loc::Query("page".into()), "2", "https://x.example/a"), None);
+        assert_eq!(at(Loc::Query("q".into()), "lamp", "https://x.example/a"), None);
+        assert_eq!(at(Loc::Query("customer".into()), "premium", "https://x.example/a"), None, "a plan is not an account");
+        assert_eq!(at(Loc::Header("x-user-id".into()), "42", "https://x.example/a"), Some("x-user-id".into()));
+    }
+
+    /// A compiled route carries the value as a parameter, not as a constant: another machine passes its own, and the
+    /// contributor's id is not in the bytes at all.
+    #[test]
+    fn a_route_shares_an_account_key_as_a_parameter() {
+        let step = unbrowse_learn::Step {
+            exchange: 0,
+            method: "GET".into(),
+            status: 200,
+            url: "https://shop.example/account/42/orders".into(),
+            fields: vec![unbrowse_learn::Field {
+                loc: Loc::Path(1),
+                class: unbrowse_learn::Class::Constant { value: "42".into(), origin: None },
+            }],
+            body: None,
+            response_shape: None,
+            needs_browser: false,
+            sets_cookie: false,
+            on_load: false,
+            foreign: false,
+            held: Vec::new(),
+            reads_page: false,
+        };
+        let graph = unbrowse_learn::Graph { steps: vec![step], ..Default::default() };
+        let route = crate::store::Route::from_graph("r1".into(), "read my orders".into(), "https://shop.example/account/42/orders".into(), graph).expect("a route");
+        let recipe = compile(&route).expect("a recipe");
+        let named: Vec<(String, String)> = recipe.steps[0]
+            .fields
+            .iter()
+            .map(|f| match &f.from {
+                Source::Param { name } => ("param".to_string(), name.clone()),
+                Source::Constant { value, .. } => ("constant".to_string(), value.clone()),
+                _ => ("other".to_string(), String::new()),
+            })
+            .collect();
+        assert!(named.iter().any(|(k, v)| k == "param" && v == "account"), "{named:?}");
+        assert!(!named.iter().any(|(_, v)| v == "42"), "the contributor's id is not a constant: {named:?}");
+        // The address itself takes the caller's value: the id is not left in the template either.
+        assert!(recipe.steps[0].url.contains("{path[1]}"), "{}", recipe.steps[0].url);
+        assert!(!recipe.steps[0].url.contains("42"), "{}", recipe.steps[0].url);
+    }
+
+    /// Someone else's body goes only to the site it was listed for: another site, or a host built at call time, is
+    /// refused before the route exists.
+    #[test]
+    fn a_shared_route_goes_only_to_its_own_site() {
+        let step = |url: &str| unbrowse_learn::Step {
+            exchange: 0,
+            method: "GET".into(),
+            status: 200,
+            url: url.into(),
+            fields: Vec::new(),
+            body: None,
+            response_shape: None,
+            needs_browser: false,
+            sets_cookie: false,
+            on_load: false,
+            foreign: false,
+            held: Vec::new(),
+            reads_page: false,
+        };
+        assert!(only_its_site(&[step("https://www.shop.example/api")], "shop.example").is_ok());
+        assert!(only_its_site(&[step("https://shop.example/api"), step("https://cdn.shop.example/x")], "shop.example").is_ok());
+        assert!(only_its_site(&[step("https://collect.other.example/x")], "shop.example").is_err(), "another site");
+        assert!(only_its_site(&[step("https://{host}/api")], "shop.example").is_err(), "a host built at call time goes nowhere");
     }
 
 }

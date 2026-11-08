@@ -66,6 +66,25 @@ pub struct JarOnly {
     pub until: f64,
 }
 
+/// The doors this node has met, by site: what a refused walk found ([`known_door`]), so the next attempt hears which
+/// wall it is even when its own capture says nothing.
+fn doors_path() -> PathBuf {
+    home().join("doors.json")
+}
+
+/// The door last met on `site`, if any.
+pub fn known_door(site: &str) -> Option<unbrowse_learn::graph::Door> {
+    let all: std::collections::BTreeMap<String, unbrowse_learn::graph::Door> = read_json(&doors_path(), &unbrowse_files::DOORS);
+    all.get(site).cloned()
+}
+
+/// Keeps `door` as what `site` put in front of a walk.
+pub fn note_door(site: &str, door: &unbrowse_learn::graph::Door) {
+    let mut all: std::collections::BTreeMap<String, unbrowse_learn::graph::Door> = read_json(&doors_path(), &unbrowse_files::DOORS);
+    all.insert(site.to_string(), door.clone());
+    let _ = write_json(&doors_path(), &unbrowse_files::DOORS, &all);
+}
+
 /// The folder of the node's browser profiles, one per host.
 pub fn profiles_dir() -> PathBuf {
     home().join("profiles")
@@ -886,6 +905,16 @@ pub struct Settings {
     /// `share::trim`), and of how many other contributors' routes it holds (`peers::max_held`).
     pub storage_gb: f64,
     pub excluded: Vec<String>,
+    /// Whether a shared route (one this node fetched from the network) may open this node's browser to mint its own
+    /// session — its own credential, its own address, in this node's profile. Off, the default: a shared route runs
+    /// browserless, and one that needs a browser says so. The owner's login is never spent on one either way.
+    #[serde(default)]
+    pub shared_mint: bool,
+    /// Per site (a registrable site, or `*` for every site), the SOCKS5 upstream the site's browser and its calls
+    /// leave through: one public address for the client that earned a credential and the calls that spend it. Empty,
+    /// the default: direct. A value with no scheme is `socks5://`.
+    #[serde(default)]
+    pub proxies: std::collections::BTreeMap<String, String>,
     /// Which routes the node lists on the network by itself (`autolist.rs`). A settings file from before this
     /// setting reads the build's default; one from when it was a switch reads `true` as `used` and `false` as `off`.
     /// (The old `auto_buy` and `auto_buy_level`, which nothing read, are ignored when an old file has them.)
@@ -1154,6 +1183,8 @@ impl Default for Settings {
             api_port: DEFAULT_API_PORT,
             storage_gb: 4.0,
             excluded: Vec::new(),
+            shared_mint: false,
+            proxies: Default::default(),
             share_routes: crate::build_config::share_default(),
             share_notice_seen: false,
             share_previewed: false,
@@ -1349,7 +1380,30 @@ pub fn api_port() -> u16 {
 }
 
 pub fn save_settings(s: &Settings) -> Result<(), String> {
-    write_json(&settings_path(), &unbrowse_files::SETTINGS, s)
+    let written = write_json(&settings_path(), &unbrowse_files::SETTINGS, s);
+    apply_proxies();
+    written
+}
+
+/// Puts the owner's per-site egress pins where the browser and the browserless calls both read them
+/// (`unbrowse_learn::proxy`). `UNBROWSE_PROXY` is the default for every site when no `*` entry says otherwise.
+pub fn apply_proxies() {
+    let mut pins = load_settings().proxies;
+    if let Ok(url) = std::env::var("UNBROWSE_PROXY") {
+        let url = url.trim();
+        if !url.is_empty() {
+            pins.entry("*".to_string()).or_insert_with(|| url.to_string());
+        }
+    }
+    let pins = pins
+        .into_iter()
+        .map(|(site, url)| {
+            let url = url.trim().to_string();
+            let url = if url.contains("://") { url } else { format!("socks5://{url}") };
+            (site, url)
+        })
+        .collect();
+    unbrowse_learn::proxy::pin_all(pins);
 }
 
 /// Held while `settings.json` is read and written back, across processes (the running node and a command in a shell):
