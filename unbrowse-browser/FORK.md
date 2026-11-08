@@ -25,8 +25,8 @@ the upstream file keeps one block that declares the modules (marked `Unbrowse fo
 `cli/src/native/actions/` (the daemon's commands), `cli/src/native/browser/` (the browser manager, its fork tests in
 `browser/tests/fork.rs`), `core/src/cdp/chrome/` and `core/src/cdp/client/` (the engine's transport). A new fork
 feature in one of those files starts as such a module. Files the fork added whole sit beside upstream's
-(`unbrowse_policy.rs`, `native/capture.rs`, `native/file_root.rs`, and the engine's `session.rs`, `capture.rs`,
-`fingerprint.rs`, `intercept.rs`, `screencast.rs`).
+(`unbrowse_policy.rs`, `native/capture.rs`, `native/file_root.rs`, and the engine's `session.rs` with `session/`,
+`capture.rs`, `fingerprint.rs`, `intercept.rs`, `screencast.rs`).
 
 ## Headless by default, headed when a person is needed
 
@@ -38,7 +38,7 @@ kept under `refused/`). Only a refusal does that: a page that never answered
 asked again with a window in the same profile, and the profile stays. No window
 appears for sites whose door the headless browser clears. The swap's two renames
 are recorded first (`.<profile>.replacing`), and the next launch of that profile
-finishes one a process died in (`core/src/session.rs` `finish_replacing`).
+finishes one a process died in (`core/src/session/profile.rs` `finish_replacing`).
 
 ## What the fork adds
 
@@ -179,7 +179,7 @@ A browser that dies comes back from the `launch` command it came from, with its 
 
 The key file is made only when no key exists anywhere. A mistyped `AGENT_BROWSER_ENCRYPTION_KEY`, or a damaged or unreadable key file, is an error, where upstream wrote a new key over the good one and left every saved login sealed with a key that was gone. A new key is written owner-only beside the file and linked into place, so it is whole from its first byte and never replaces one another process placed first.
 
-## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
+## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `unresolved_walk`)
 
 A plain refusal or a page that never answered closes the walk's tab: it shows a person nothing to do.
 
@@ -314,7 +314,7 @@ through `CdpClient::relay()`, which keeps what the browser said until it is read
 
 An anti-forgery token a page sends is kept for the session whether the walk keeps a log or not (`note_header_tokens`).
 
-## A walk that asked for interception never goes without it (`core/src/session.rs` `walk_tab`)
+## A walk that asked for interception never goes without it (`core/src/session.rs` `open_walk`)
 
 With `intercept` set, every request is checked to resolve to a public address and pinned there (`core/src/intercept.rs`).
 A browser that refused `Fetch.enable` used to get a line on stderr while the walk went on over its own connections. The
