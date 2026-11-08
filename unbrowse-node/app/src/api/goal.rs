@@ -1,8 +1,21 @@
 //! Doing a goal on a page: the route that does it, here or on the network, or one learned from the page, with the
 //! inputs the page's address gives it.
 
-use super::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use serde_json::{json, Value};
+
+use crate::agents::Agent;
 use crate::learn::Unlearned;
+use crate::node::Node;
+use crate::{chain, learn, rank, store};
+use super::browse::{do_browse, ready};
+use super::call::{call_entry, do_call_fields, use_failed};
+use super::pages::{has_value, records};
+use super::search::{NETWORK_WAIT_ALONE, Ranking, STANDINGS_WAIT, listed_text, reputation_json, standings};
+use super::{DoBody, Fail, route_json};
 
 /// What an agent wants, done the fastest way there is: the route that does it, called; else the call the page makes
 /// for it, learned from one walk of the page and called; else the page itself, open in the node's browser for the

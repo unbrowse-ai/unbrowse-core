@@ -34,9 +34,11 @@ use serde_json::{json, Value};
 
 use crate::agents::{self, Agent};
 use crate::apischema::{list, r};
-use crate::{chain, learn, network, rank, report, run, share, store, telemetry, update, vault};
+use crate::{report, store, telemetry, update, vault};
 use crate::node::Node;
-use crate::sync::Locked;
+
+#[cfg(test)]
+use crate::{chain, learn, network, rank};
 
 mod search;
 mod browse;
@@ -48,16 +50,41 @@ mod open;
 mod peers;
 mod mcp;
 mod window;
+pub(crate) use search::entries;
+use search::do_search;
+use browse::do_browse;
+pub(crate) use goal::do_goal;
+use pages::{do_pages, pages_arg, pages_unread};
+pub(crate) use call::{call_entry, heal_frames};
+use call::do_call_fields;
+use judge::do_judge;
 pub(crate) use open::do_open;
-pub(crate) use search::*;
-use browse::*;
-pub(crate) use goal::*;
-use pages::*;
-pub use call::*;
-use judge::*;
-use peers::*;
-use mcp::*;
-pub use window::*;
+use peers::{node_proof, reserve_leaf, reserve_roots, retired_remote_call, serve_remote_receipt};
+use mcp::{mcp, strings};
+pub(crate) use window::owner_token;
+use window::{Door, owner_command, owner_events, owner_frame, write_owner_token};
+#[cfg(test)]
+use search::merged;
+#[cfg(test)]
+use search::{Ranking, network_route_json, with_network};
+#[cfg(test)]
+use browse::browse_session;
+#[cfg(test)]
+use goal::{Asked, fits, over_max, payment_refused};
+#[cfg(test)]
+use goal::{Skipped, bind_inputs, ends_the_goal, holds_goal, inputs_for, lacks_value, page_routes, path_inputs, reads_only, route_can_reuse_for_url, routes_for, superseded, takes_all, unanswered, unreached};
+#[cfg(test)]
+use pages::{Ask, LATE_KEPT, Walks, in_flight, pages_run};
+#[cfg(test)]
+pub(crate) use call::do_call;
+#[cfg(test)]
+use call::input_notes;
+#[cfg(test)]
+use mcp::tools;
+#[cfg(test)]
+use mcp::{in_mcp_session, mcp_answer};
+#[cfg(test)]
+use window::{FrameQuery, picture_type};
 
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,17 @@
 //! Many pages at once (`unbrowse_do` with `pages`): each run side by side and answered compactly.
 
-use super::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use serde_json::{json, Value};
+
+use crate::agents::Agent;
+use crate::node::Node;
+use crate::sync::Locked;
+use super::goal::{do_goal};
+use super::mcp::{strings};
+use super::{DoBody, Fail, decoded, text_arg};
 
 /// An answer as a reply of several pages shows it: no empty values, and a chain of objects with one key each
 /// (`appContext.initialProps.ssrData.detail.priceInfo`) as its last key (`priceInfo`); the paths in fields stay whole.
