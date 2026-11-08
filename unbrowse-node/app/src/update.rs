@@ -45,7 +45,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::store;
-use crate::sync::Locked;
+use crate::sync::{Locked, Shared};
 
 /// The public half of Unbrowse's release key (Ed25519): every role of the built-in root.
 const RELEASE_KEY: &str = "45e1a25e4ea96bb07b65176cb2d4a2eb754ce8b8eeb4b1b2164ceaf5fce4b0c6";
@@ -270,17 +270,20 @@ pub fn newer(a: &str, b: &str) -> bool {
     matches!((version(a), version(b)), (Some(a), Some(b)) if a > b)
 }
 
-fn verify_key(bytes: &[u8], sig: &str, key: &str) -> Result<(), String> {
+/// Whether `key` (hex) signed exactly `bytes` with `sig` (hex); an error when the key or the signature isn't one.
+fn verify_key(bytes: &[u8], sig: &str, key: &str) -> Result<bool, String> {
     let key: [u8; 32] = hex::decode(key).ok().and_then(|k| k.try_into().ok()).ok_or("the key isn't a key")?;
     let key = ed25519_dalek::VerifyingKey::from_bytes(&key).map_err(|e| e.to_string())?;
     let sig = hex::decode(sig.trim()).map_err(|_| "the signature isn't hex")?;
     let sig = ed25519_dalek::Signature::from_slice(&sig).map_err(|_| "the signature isn't one")?;
-    key.verify_strict(bytes, &sig).map_err(|_| "the signature isn't the key's".to_string())
+    Ok(key.verify_strict(bytes, &sig).is_ok())
 }
 
 /// Reads a manifest of the format before the metadata, if `key` signed exactly these bytes (`sig` in hex).
 pub fn verify(manifest: &[u8], sig: &str, key: &str) -> Result<Manifest, String> {
-    verify_key(manifest, sig, key).map_err(|e| if e.contains("key's") { "the manifest isn't signed by Unbrowse's release key".into() } else { e })?;
+    if !verify_key(manifest, sig, key)? {
+        return Err("the manifest isn't signed by Unbrowse's release key".into());
+    }
     serde_json::from_slice(manifest).map_err(|e| format!("the manifest can't be read: {e}"))
 }
 
@@ -337,7 +340,7 @@ fn signed_by(file: &Signed, role: &Role, what: &str) -> Result<(), String> {
     let mut good = BTreeSet::new();
     for s in &file.signatures {
         let id = s.keyid.to_ascii_lowercase();
-        if role.keys.iter().any(|k| k.eq_ignore_ascii_case(&id)) && !good.contains(&id) && verify_key(&bytes, &s.sig, &id).is_ok() {
+        if role.keys.iter().any(|k| k.eq_ignore_ascii_case(&id)) && !good.contains(&id) && verify_key(&bytes, &s.sig, &id) == Ok(true) {
             good.insert(id);
         }
     }
@@ -1101,18 +1104,14 @@ pub fn browser_package() -> Result<Vec<u8>, String> {
         return Err("this node was built from source, so no release holds its browser: build it (cargo build --release in unbrowse-browser/cli) and run `unbrowse browser install --from <the program it built>`".into());
     }
     let machine = platform().ok_or("there is no released browser for this machine")?;
-    browser_tarball(&registry(), &builtin_root(), RELEASE_KEY, RUNNING, machine, &versions(), now())
-}
-
-fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    browser_tarball(&registry(), &builtin_root(), RELEASE_KEY, RUNNING, machine, &versions(), store::now())
 }
 
 /// The node's place for a rollout: its owner's channel, and its identity once the key is open.
 fn place(node: Option<&crate::node::Node>) -> Place {
     let chosen = store::load_settings().update_channel.as_deref().and_then(Channel::parse);
-    let seed = node.and_then(|n| n.identity.read().ok()?.as_ref()?.as_ref().ok().map(|v| v.address.clone()));
-    Place { chosen, seed, now: now() }
+    let seed = node.and_then(|n| n.identity.reading().as_ref()?.as_ref().ok().map(|v| v.address.clone()));
+    Place { chosen, seed, now: store::now() }
 }
 
 /// A check under way, said in the status for as long as it lasts, a panic in it included.

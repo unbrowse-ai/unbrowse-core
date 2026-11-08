@@ -354,109 +354,119 @@ pub fn run() {
         // node serves everything else without it.
         browsers::apply();
         update::run(node.clone());
-        // The first Keychain read can wait on a macOS dialog for as long as the owner takes, so it runs on its own
-        // thread and nothing else holds for it.
-        let n = node.clone();
-        std::thread::spawn(move || {
-            keep_opening(
-                || root_store().and_then(|k| open_identity(k.as_ref())),
-                |read| {
-                    *n.identity.writing() = Some(read);
-                    n.events.emit("identity", ());
-                },
-                std::thread::sleep,
-            );
-        });
-        // Once the key is readable, the node says it started: signed by that key, and naming its owner if linked.
-        let n = node.clone();
-        tokio::spawn(async move {
-            while !n.unlocked() {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-            if n.unlocked() {
-                if let Ok(me) = identity(&n) {
-                    link::note_joined(&me.address);
-                }
-                link::tell(&n, "node_started");
-                // The first agent key, made by the node itself so agents connect with no key for the owner to make
-                // (`unb connect`); local, no chain write. Then its grants kept current, hourly.
-                if let Ok(keys) = n.key() {
-                    match agents::ensure_first(keys, n.info.api_port) {
-                        Ok(Some(a)) => eprintln!("agents: made the first agent key, {} (`unbrowse connect` registers it with Claude Code)", a.name),
-                        Ok(None) => {}
-                        Err(e) => eprintln!("agents: couldn't make the first agent key: {e}"),
-                    }
-                }
-                sync::keep_running("agents", move || {
-                    let n = n.clone();
-                    async move {
-                        loop {
-                            agents::keep_granted(&n).await;
-                            // A copy's credit goes final a week after its first paid use: an hourly look is ample.
-                            if let Ok(keys) = n.key() {
-                                if let Err(e) = listing::contest(&n.chain, keys).await {
-                                    eprintln!("listing: contesting a credit: {e}");
-                                }
-                            }
-                            tokio::select! {
-                                _ = tokio::time::sleep(std::time::Duration::from_secs(3_600)) => {}
-                                _ = link::SIGNED_IN.notified() => {}
-                            }
-                        }
-                    }
-                })
-                .await;
-            }
-        });
-        // Pages agents left open close once they go idle, whatever the chain is doing: a node whose chain doesn't answer
-        // still runs browsers. Closing one waits on the site's browser, so it stays off the runtime's threads.
-        tokio::spawn(async {
-            loop {
-                tokio::time::sleep(browse::SWEEP_EVERY).await;
-                let _ = tokio::task::spawn_blocking(browse::sweep_idle).await;
-            }
-        });
-        // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
-        // batched, always inside the payer's window). Each step that can fail at boot is tried again until it
-        // works, so a node that booted while its chain didn't answer comes all the way up once it does.
-        let n = node.clone();
-        tokio::spawn(async move {
-            start_chain(&n).await;
-            let peers = n.clone();
-            tokio::spawn(sync::keep_running("peers", move || join_peers(peers.clone(), port)));
-            let watched = n.clone();
-            tokio::spawn(sync::keep_running("what the node took", move || {
-                let n = watched.clone();
-                async move { watch_what_it_took(&n).await }
-            }));
-            sync::keep_running("claims", move || {
-                let n = n.clone();
-                async move { claim_loop(&n).await }
-            })
-            .await;
-        });
+        open_the_key(node.clone());
+        tokio::spawn(once_unlocked(node.clone()));
+        tokio::spawn(close_idle_pages());
+        tokio::spawn(run_the_chain(node.clone(), port));
         eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
         telemetry::start(&node.info.version, DEV);
         report::start(&node.info.version, DEV, &node.info.name);
-        // A stop the owner or the system asks for (SIGTERM from a service stop or a logout, SIGINT from the terminal,
-        // SIGHUP when it closes) is a clean one: the node tells its peers it is leaving before it goes, so it drops
-        // out of every lookup at once rather than when its records lapse. A crash says nothing; the records' short
-        // life covers it.
-        tokio::select! {
-            served = api::serve(node.clone(), port, owner_token) => {
-                if let Err(e) = served {
-                    eprintln!("agent API: {e}");
-                    peers::leave(&node).await;
-                    std::process::exit(1);
+        serve_until_stopped(node, port, owner_token).await;
+    });
+}
+
+/// The first Keychain read can wait on a macOS dialog for as long as the owner takes, so it runs on its own thread
+/// and nothing else holds for it.
+fn open_the_key(n: Arc<Node>) {
+    std::thread::spawn(move || {
+        keep_opening(
+            || root_store().and_then(|k| open_identity(k.as_ref())),
+            |read| {
+                *n.identity.writing() = Some(read);
+                n.events.emit("identity", ());
+            },
+            std::thread::sleep,
+        );
+    });
+}
+
+/// Once the key is readable, the node says it started: signed by that key, and naming its owner if linked. Then it
+/// makes the first agent key, and keeps the agents' grants current.
+async fn once_unlocked(n: Arc<Node>) {
+    while !n.unlocked() {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    if let Ok(me) = identity(&n) {
+        link::note_joined(&me.address);
+    }
+    link::tell(&n, "node_started");
+    // The first agent key, made by the node itself so agents connect with no key for the owner to make
+    // (`unb connect`); local, no chain write. Then its grants kept current, hourly.
+    if let Ok(keys) = n.key() {
+        match agents::ensure_first(keys, n.info.api_port) {
+            Ok(Some(a)) => eprintln!("agents: made the first agent key, {} (`unbrowse connect` registers it with Claude Code)", a.name),
+            Ok(None) => {}
+            Err(e) => eprintln!("agents: couldn't make the first agent key: {e}"),
+        }
+    }
+    sync::keep_running("agents", move || {
+        let n = n.clone();
+        async move {
+            loop {
+                agents::keep_granted(&n).await;
+                // A copy's credit goes final a week after its first paid use: an hourly look is ample.
+                if let Ok(keys) = n.key() {
+                    if let Err(e) = listing::contest(&n.chain, keys).await {
+                        eprintln!("listing: contesting a credit: {e}");
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(3_600)) => {}
+                    _ = link::SIGNED_IN.notified() => {}
                 }
             }
-            why = stop_asked() => {
-                eprintln!("unbrowse-node: {why}: leaving the peer network and stopping");
+        }
+    })
+    .await;
+}
+
+/// Pages agents left open close once they go idle, whatever the chain is doing: a node whose chain doesn't answer
+/// still runs browsers. Closing one waits on the site's browser, so it stays off the runtime's threads.
+async fn close_idle_pages() {
+    loop {
+        tokio::time::sleep(browse::SWEEP_EVERY).await;
+        let _ = tokio::task::spawn_blocking(browse::sweep_idle).await;
+    }
+}
+
+/// The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically, batched, always
+/// inside the payer's window). Each step that can fail at boot is tried again until it works, so a node that booted
+/// while its chain didn't answer comes all the way up once it does.
+async fn run_the_chain(n: Arc<Node>, port: u16) {
+    start_chain(&n).await;
+    let peers = n.clone();
+    tokio::spawn(sync::keep_running("peers", move || join_peers(peers.clone(), port)));
+    let watched = n.clone();
+    tokio::spawn(sync::keep_running("what the node took", move || {
+        let n = watched.clone();
+        async move { watch_what_it_took(&n).await }
+    }));
+    sync::keep_running("claims", move || {
+        let n = n.clone();
+        async move { claim_loop(&n).await }
+    })
+    .await;
+}
+
+/// Serves the agent API until it fails or a stop is asked for. A stop the owner or the system asks for (SIGTERM from
+/// a service stop or a logout, SIGINT from the terminal, SIGHUP when it closes) is a clean one: the node tells its
+/// peers it is leaving before it goes, so it drops out of every lookup at once rather than when its records lapse. A
+/// crash says nothing; the records' short life covers it.
+async fn serve_until_stopped(node: Arc<Node>, port: u16, owner_token: String) {
+    tokio::select! {
+        served = api::serve(node.clone(), port, owner_token) => {
+            if let Err(e) = served {
+                eprintln!("agent API: {e}");
                 peers::leave(&node).await;
-                std::process::exit(0);
+                std::process::exit(1);
             }
         }
-    });
+        why = stop_asked() => {
+            eprintln!("unbrowse-node: {why}: leaving the peer network and stopping");
+            peers::leave(&node).await;
+            std::process::exit(0);
+        }
+    }
 }
 
 #[cfg(test)]

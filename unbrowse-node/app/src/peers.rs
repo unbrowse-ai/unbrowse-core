@@ -509,7 +509,6 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     let seeder = node.clone();
     // The sites of the routes it lists live: what it announces itself a provider of. Read from its own book, never the
     // chain, which learns of a listing only at its first claim (R2.18).
-    let _: Address = me.parse().map_err(|e| format!("{e}"))?;
     // And of the routes it keeps, so a seeker finds them while their contributor is offline (spec §103).
     let light = store::load_settings().light;
     let sites: std::collections::BTreeSet<String> = store::load_routes()
@@ -555,7 +554,7 @@ pub async fn leave(node: &Node) {
 }
 
 /// The node listed or delisted an entry: the next seeker is answered from the chain as it is now.
-pub async fn listings_changed() {
+pub fn listings_changed() {
     KEPT.locked().take();
     OWN_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *OWN.locked() = None;
@@ -564,7 +563,7 @@ pub async fn listings_changed() {
 /// Announces a site the node has just listed a route for, and watches it: the node's own notices for it go out on
 /// its topic.
 pub async fn provide(node: &Node, domain: &str) {
-    listings_changed().await;
+    listings_changed();
     let (Some(net), Some(site)) = (node.net.get(), unbrowse_net::site_of(domain)) else { return };
     if let Err(e) = net.provide(&site).await {
         eprintln!("peers: couldn't announce {site}: {e}");
@@ -631,7 +630,7 @@ pub async fn hold_tick(node: &Arc<Node>) {
         let before = held.len();
         held = release_all(node, me, held).await;
         if held.len() != before || changed {
-            let _ = store::save_held(&held);
+            store::keep_held(&held);
         }
         return;
     }
@@ -672,7 +671,7 @@ pub async fn hold_tick(node: &Arc<Node>) {
                 held_at: store::now(),
             });
             // Kept at once: a hold on the chain is never left without its record by a later step of the tick.
-            let _ = store::save_held(&held);
+            store::keep_held(&held);
             changed = true;
             store::log_activity(&store::Activity {
                 at: store::now(),
@@ -697,7 +696,7 @@ pub async fn hold_tick(node: &Arc<Node>) {
         changed = true;
     }
     if changed {
-        let _ = store::save_held(&held);
+        store::keep_held(&held);
     }
     // Make this node findable as a provider for the sites it now serves.
     if let Some(net) = node.net.get() {

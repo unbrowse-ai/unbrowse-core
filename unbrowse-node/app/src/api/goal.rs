@@ -423,6 +423,12 @@ impl Skipped {
     }
 }
 
+/// Whether a pick may explore an unverified entry (R3.4): never for a goal that changes state, and only while the payer's
+/// next failed line is free under its free-failure cap, so a failed exploration costs it nothing.
+pub(super) fn explores(writes: bool, fail_free: bool) -> bool {
+    !writes && fail_free
+}
+
 /// Tries the entries other contributors listed for `url`'s site that do `goal`, the route's default first
 /// (`rank::reputation::order`): their listings name the goal's words, as a route of this node's must (`routes_for`), and
 /// are signed and under a posted root. For a goal that only reads, a small share of picks tries an unverified entry
@@ -432,12 +438,6 @@ impl Skipped {
 /// (`tried`) or off the ranking is skipped, and one whose fee is over the owner's per-fetch maximum is passed over as if
 /// it weren't offered (it comes back in `Skipped`). The failures come back so the agent hears what was tried before the
 /// browser.
-/// Whether a pick may explore an unverified entry (R3.4): never for a goal that changes state, and only while the payer's
-/// next failed line is free under its free-failure cap, so a failed exploration costs it nothing.
-pub(super) fn explores(writes: bool, fail_free: bool) -> bool {
-    !writes && fail_free
-}
-
 pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: &DoBody, tried: &[String]) -> Result<(Option<Value>, Vec<Value>, Skipped), Fail> {
     let mut found = match tokio::time::timeout(NETWORK_WAIT_ALONE, crate::peers::find_signed(node, url)).await {
         Ok(Some((found, _))) => found,

@@ -11,16 +11,16 @@ use crate::{learn, store, vault};
 use super::goal::route_matches_site;
 use super::{Fail, browser_missing};
 
-/// One command in the node's browser, for an agent that has to act on a page by hand. The node learns from it
-/// mechanically, off the agent's path (`learn::learn_auto`): a call that sent what was typed as soon as it lands,
-/// and a page that was only read when the agent leaves it. Closing the browser ends the flow first, while the
-/// browser still holds the session the route will run with.
 /// The browser made ready for `need` as `how` allows (`browsers::ensure`), else the failure saying what it lacks.
 pub(super) async fn ready(node: &Arc<Node>, need: crate::browsers::Need, how: crate::browsers::Use) -> Result<(), Fail> {
     let n = node.clone();
     tokio::task::spawn_blocking(move || crate::browsers::ensure(&n, need, how)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(browser_missing)
 }
 
+/// One command in the node's browser, for an agent that has to act on a page by hand. The node learns from it
+/// mechanically, off the agent's path (`learn::learn_auto`): a call that sent what was typed as soon as it lands,
+/// and a page that was only read when the agent leaves it. Closing the browser ends the flow first, while the
+/// browser still holds the session the route will run with.
 pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
     // Every command runs in the node's browser: none here is `browser_missing`, after fetching it when the owner lets
     // the node.

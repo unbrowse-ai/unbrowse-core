@@ -117,7 +117,7 @@ static MEMORY: Mutex<()> = Mutex::new(());
 
 /// Changes the owner's memory as the file holds it now, and writes it back.
 fn edit<T>(me: Address, change: impl FnOnce(&mut Memory) -> T) -> Result<T, String> {
-    let _one = MEMORY.lock().map_err(|e| e.to_string())?;
+    let _one = MEMORY.locked();
     let mut m = load(me)?;
     let out = change(&mut m);
     store::write_json(&memory_path(me), &unbrowse_files::BOUNTY_AUTO, &m)?;
@@ -142,7 +142,7 @@ pub fn naming_for(me: Address, payer: Address, entry: FixedBytes<32>) -> Option<
     if payer != me {
         return None;
     }
-    let _one = MEMORY.lock().ok()?;
+    let _one = MEMORY.locked();
     load(me).ok()?.named.values().filter(|n| n.entry == entry && n.line.is_none()).min_by_key(|n| (n.at, n.bounty, n.report)).map(|n| [n.bounty, n.report])
 }
 
@@ -308,7 +308,7 @@ pub struct Plan {
 /// to answer them: what the owner hears with the steps off. A report filed after a withdrawal request can't burn it.
 fn silent(board: &Board, lead: u64) -> Vec<Owed> {
     let mut out = Vec::new();
-    for s in board.stakes.iter().filter(|s| s.state == 1 && s.poster == board.me) {
+    for s in board.stakes.iter().filter(|s| s.state == chain::STATE_OPEN && s.poster == board.me) {
         for r in board.unanswered(s).filter(|r| !s.late(r)) {
             let left = match due(board.epoch, r.respond_by(), lead) {
                 Due::Nothing => continue,
@@ -336,7 +336,7 @@ pub fn plan(board: &Board, listed: &[Listed], said: &Memory, on: bool, lead: u64
     let skipped = |p: &Address| records.get(p).is_some_and(|(d, a)| skips(*d, *a));
     // ---- as a builder: the open stakes of others, by intent (R8.32) ----
     let mut intents: BTreeMap<FixedBytes<32>, Vec<&Stake>> = BTreeMap::new();
-    for s in board.stakes.iter().filter(|s| s.state == 1 && s.poster != me) {
+    for s in board.stakes.iter().filter(|s| s.state == chain::STATE_OPEN && s.poster != me) {
         intents.entry(s.intent).or_default().push(s);
     }
     for (intent, stakes) in &intents {
@@ -358,7 +358,7 @@ pub fn plan(board: &Board, listed: &[Listed], said: &Memory, on: bool, lead: u64
         }
     }
     // ---- as a poster: the reports on the owner's open stakes (R8.33, R8.34) ----
-    for s in board.stakes.iter().filter(|s| s.state == 1 && s.poster == me) {
+    for s in board.stakes.iter().filter(|s| s.state == chain::STATE_OPEN && s.poster == me) {
         let un: Vec<&Rep> = board.unanswered(s).collect();
         let word = |r: &Rep| said.reports.get(&report_key(s.id, r.rid)).map(|w| w.does);
         let named = |r: &Rep| said.named.contains_key(&report_key(s.id, r.rid));
@@ -390,7 +390,7 @@ pub fn plan(board: &Board, listed: &[Listed], said: &Memory, on: bool, lead: u64
 /// The owner's namings: claimed at once while they can release, forgotten once they can't.
 fn namings(board: &Board, said: &Memory, out: &mut Plan) {
     for n in said.named.values() {
-        let open = board.stakes.iter().any(|s| s.id == n.bounty && s.state == 1);
+        let open = board.stakes.iter().any(|s| s.id == n.bounty && s.state == chain::STATE_OPEN);
         let live = board.reports.iter().any(|r| r.rid == n.report && r.id == n.bounty && r.status == chain::REPORT_LIVE);
         match (open && live, n.line) {
             (false, _) => out.forget.push((n.bounty, n.report)),
@@ -473,7 +473,7 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), listed: &
             if let Err(e) = chain::claim(chain_, keys, agent, epoch, chain::ClaimWhen::Now).await {
                 errors.push(format!("claiming the call naming bounty {id}'s report {rid}: {e}"));
             }
-            if chain::bounty_state(chain_, *id).await.is_ok_and(|s| s == 2) {
+            if chain::bounty_state(chain_, *id).await.is_ok_and(|s| s == chain::STATE_RELEASED) {
                 done.released.push(*id);
                 edit(me, |m| m.named.remove(&report_key(*id, *rid)))?;
                 note("A bounty was released by your named call", "done", format!("Bounty {id}: the node claimed your paid call naming report {rid}, so the stake was released to its builder; the rest stays staked on the route in your name (spec §84, R8.26)."));
@@ -565,7 +565,8 @@ pub async fn pass(node: &Arc<Node>) {
     // Off, the node asks nothing and answers nothing (R8.35), and watches the owner's stakes at a slower pace.
     let on = store::load_settings().bounty_auto;
     if !on {
-        if let Ok(mut n) = NOW.lock() {
+        {
+        let mut n = NOW.locked();
             *n = None;
         }
     }
@@ -589,7 +590,8 @@ pub async fn pass(node: &Arc<Node>) {
             return;
         }
     };
-    if let Ok(mut n) = NOW.lock() {
+    {
+        let mut n = NOW.locked();
         *n = kept;
     }
 }
@@ -599,7 +601,7 @@ pub async fn pass(node: &Arc<Node>) {
 /// What a passed call's reply asks the agent about bounties, when anything: the intents to judge for the route it
 /// called (`route_id`), the owner's reports on the entry it called (`entry`), and every report owed an answer soon.
 pub fn asks(route_id: Option<&str>, entry: Option<&str>) -> Option<Value> {
-    let now = NOW.lock().ok()?;
+    let now = NOW.locked();
     let plan = &now.as_ref()?.plan;
     let entry: Option<FixedBytes<32>> = entry.and_then(|e| e.parse().ok());
     let judge: Vec<&JudgeAsk> = plan.judge.iter().filter(|a| Some(a.route_id.as_str()) == route_id).collect();
@@ -649,7 +651,8 @@ pub fn attach(tool: &str, args: &Value, agent: u32, reply: &mut Value) {
         return;
     }
     if let Some(b) = asks(route.as_deref(), entry.as_deref()) {
-        if let Ok(mut asked) = ASKED.lock() {
+        {
+            let mut asked = ASKED.locked();
             for r in b["release"].as_array().into_iter().flatten() {
                 if let (Some(id), Some(rid)) = (r["bounty"].as_u64(), r["report"].as_u64()) {
                     asked.insert((agent, id, rid));
@@ -670,7 +673,7 @@ fn release_question(a: &Agent, id: u64, rid: u64, does: bool) -> Result<String, 
             format!("no reply asked you about report {rid} on bounty {id}: answer one only from the reply to your own passed call to its entry (result.bounties.release)"),
         ));
     }
-    let now = NOW.lock().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let now = NOW.locked();
     let n = now.as_ref().ok_or((StatusCode::SERVICE_UNAVAILABLE, "the node hasn't read the bounties yet".to_string()))?;
     let s = n.board.stakes.iter().find(|s| s.id == id).ok_or((StatusCode::NOT_FOUND, format!("bounty {id} isn't an open bounty of your owner's")))?;
     let entry = n.board.unanswered(s).find(|r| r.rid == rid).map(|r| r.entry).ok_or((StatusCode::NOT_FOUND, format!("report {rid} isn't a report on bounty {id} that still owes an answer")))?;
@@ -692,7 +695,7 @@ const REFUSED_FOR: u64 = 24 * 60 * 60;
 /// Forgets every refusal, so a test can have the owner answer again at once.
 #[cfg(test)]
 pub(crate) fn forget_refusals() {
-    REFUSED.lock().unwrap().clear();
+    REFUSED.locked().clear();
 }
 
 /// Whether an `unbrowse_judge` call answers a bounty ask rather than judging a route's answer for a page.
@@ -735,11 +738,11 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
         }
         ASKED.locked().remove(&(a.index, id, rid));
     }
-    let mut now = NOW.lock().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut now = NOW.locked();
     let Some(n) = now.as_mut() else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node hasn't read the bounties yet, or this network has none: answer once a reply asks you".into()));
     };
-    let _one = MEMORY.lock().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _one = MEMORY.locked();
     let mut memory = load(me).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let mut named = None;
     let (what, next, answered) = match (intent, id, rid) {
@@ -758,7 +761,7 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
             (format!("Judged {route_id} for the bounty \"{}\"", ask.intent), next.to_string(), json!({ "route_id": route_id, "intent_id": ask.intent_id, "bounty": null, "report": null, "does": does }))
         }
         (None, Some(id), Some(rid)) => {
-            let s = n.board.stakes.iter().find(|s| s.id == id && s.poster == me && s.state == 1).ok_or((StatusCode::NOT_FOUND, format!("bounty {id} isn't an open bounty of your owner's")))?;
+            let s = n.board.stakes.iter().find(|s| s.id == id && s.poster == me && s.state == chain::STATE_OPEN).ok_or((StatusCode::NOT_FOUND, format!("bounty {id} isn't an open bounty of your owner's")))?;
             if !n.board.unanswered(s).any(|r| r.rid == rid) {
                 return Err((StatusCode::NOT_FOUND, format!("report {rid} isn't a report on bounty {id} that still owes an answer")));
             }
@@ -821,7 +824,7 @@ pub fn remember(me: Address, route: Option<(&str, FixedBytes<32>)>, report: Opti
 /// Puts a board and its plan where the agents' replies read them, for tests of the replies and the answer.
 #[cfg(test)]
 pub fn set_now(board: Board, plan: Plan) {
-    *NOW.lock().unwrap() = Some(Now { board, plan });
+    *NOW.locked() = Some(Now { board, plan });
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::node::{Node, St};
 use crate::{chain, leak, link, listing, peers, recipe, share, store, terms};
-use super::funds::done;
+use super::funds::with_activity;
 
 /// The fee a node starts at when its owner hasn't set one: the client's suggested detail fee (`fees.suggested_detail`).
 /// The protocol sets no price (R3.30); auto pricing moves it from here.
@@ -87,7 +87,7 @@ pub(crate) async fn set_pricing(node: St<'_>, fee: f64, auto: bool, floor: f64, 
         p.ceiling = ceiling;
     }
     if (chain::fee_of(&node.chain, node.key()?).await? - fee).abs() > 1e-9 {
-        done(node, chain::set_fee(&node.chain, node.key()?, fee, None).await).await?;
+        with_activity(node, chain::set_fee(&node.chain, node.key()?, fee, None).await)?;
         share::announce_reprice(node);
     }
     store::save_pricing(&p)?;
@@ -157,7 +157,7 @@ pub(crate) async fn delist_route(node: St<'_>, id: String) -> Result<store::Rout
         }
     })?
     .ok_or("the entry is delisted; the route was deleted meanwhile")?;
-    peers::listings_changed().await;
+    peers::listings_changed();
     // The nodes that keep a copy or serve the site hear of it in seconds, and read the chain again.
     if let Some(e) = entry {
         share::announce_delist(node, &route.site, e).await;
