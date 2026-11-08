@@ -145,6 +145,12 @@ never signalled. The dashboard holds a claim named `dashboard`, so no session ma
 out worked; a failed one is tried again at the next open. The rewrite's copy is this user's alone from its first byte. A
 value `forget` is told is secret is replaced however short it is, where it stands on its own. Another handle on the log follows a rewrite to the new file before its next line.
 
+The secrets a daemon's log is naming are kept beside it, sealed with the engine's at-rest key (`AGENT_BROWSER_ENCRYPTION_KEY`
+or `~/.agent-browser/.encryption-key`, AES-256-GCM, as saved logins are) in `<session>.secrets`, so a daemon that restarts
+in the session reads them back and goes on naming them (`core/src/capture.rs` `Sealer`, `native/auth.rs` `capture_sealer`).
+The list is never written in the clear, and `close` wipes it. Before, a reopened log named nothing it had met before the
+restart, and a password sent again went into the log as typed. A walk the node runs in process keeps its list in memory.
+
 ## Walks that start together share one identity (`core/src/fingerprint.rs` `asked_elsewhere`, `Asking`)
 
 What a build says about itself is asked once per process, and the mark that it is being asked is process-wide. A page

@@ -9,6 +9,10 @@
 //! in the action and in every request that sends it. The learner still sees
 //! where it went, and the file, readable by anything running as this user,
 //! holds no password. Only this user can read the file.
+//!
+//! The secrets a log is naming outlive the process that met them only sealed: with a [`Sealer`] (the CLI's holds the
+//! engine's at-rest key), the list is kept beside the log as ciphertext, read back when the log opens again, and wiped
+//! when the session ends ([`CaptureLog::end`]). Without one, the list lives in memory, as it did before.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -29,6 +33,14 @@ pub const LOGGED_ACTIONS: &[&str] = &[
     "uncheck",
 ];
 
+/// Seals and opens the list of secrets a log keeps across a restart. Core holds no key and no cipher: the caller brings
+/// the key material it already encrypts at rest with, so there is one key scheme, not two. `open` answers `None` for
+/// bytes it didn't seal (another key, a damaged file), and the list is then started again.
+pub trait Sealer: Send + Sync {
+    fn seal(&self, plain: &[u8]) -> Option<Vec<u8>>;
+    fn open(&self, sealed: &[u8]) -> Option<Vec<u8>>;
+}
+
 pub struct CaptureLog {
     file: File,
     /// Finished requests waiting to settle, by request ID.
@@ -39,11 +51,21 @@ pub struct CaptureLog {
     named: usize,
     count: PathBuf,
     path: PathBuf,
+    /// Where the sealed list of secrets is kept, and what seals it; `None`: the list is kept in memory only.
+    kept: PathBuf,
+    sealer: Option<Box<dyn Sealer>>,
 }
 
 impl CaptureLog {
-    /// Opens (or appends to) the session's log inside `dir`.
+    /// Opens (or appends to) the session's log inside `dir`, its secrets kept in memory only.
     pub fn open_in(dir: &Path, session: &str) -> Option<Self> {
+        Self::open_in_sealed(dir, session, None)
+    }
+
+    /// Opens (or appends to) the session's log inside `dir`. With a `sealer`, the secrets an earlier process named in
+    /// this log are read back from their sealed file, so a restart goes on naming them, and each new one is sealed
+    /// there too (ENGINE-10.2): the list itself is never written in the clear.
+    pub fn open_in_sealed(dir: &Path, session: &str, sealer: Option<Box<dyn Sealer>>) -> Option<Self> {
         std::fs::create_dir_all(dir).ok()?;
         let name: String = session
             .chars()
@@ -60,7 +82,7 @@ impl CaptureLog {
         // Settled before it is opened: the rewrite replaces the file, and a handle opened first would write to the
         // one it replaced. A log settled once keeps its count of names beside it, and isn't read again.
         let count = dir.join(format!("{name}.named"));
-        let (secrets, named) = match std::fs::read_to_string(&count).ok().and_then(|n| n.trim().parse().ok()) {
+        let (mut secrets, mut named) = match std::fs::read_to_string(&count).ok().and_then(|n| n.trim().parse().ok()) {
             Some(n) => (Vec::new(), n),
             None => {
                 let (secrets, n, settled) = settle_past(&path);
@@ -72,6 +94,15 @@ impl CaptureLog {
                 (secrets, n)
             }
         };
+        let kept = dir.join(format!("{name}.secrets"));
+        if let Some(sealer) = sealer.as_deref() {
+            for (value, name) in read_kept(&kept, sealer) {
+                named = named.max(used_names(&name));
+                if !secrets.iter().any(|(v, _)| *v == value) {
+                    secrets.push((value, name));
+                }
+            }
+        }
         let file = open.open(&path).ok()?;
         // A log made before logs were this user's alone becomes so.
         #[cfg(unix)]
@@ -79,14 +110,51 @@ impl CaptureLog {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
-        Some(Self { file, pending: Vec::new(), secrets, named, count, path })
+        let log = Self { file, pending: Vec::new(), secrets, named, count, path, kept, sealer };
+        // What an older log settled, or another handle kept, is sealed beside it from now on.
+        log.keep_sealed();
+        Some(log)
     }
 
     /// The session's log inside the configured capture directory
     /// (`UNBROWSE_CAPTURE_DIR`), if capture is on.
     pub fn open(session: &str) -> Option<Self> {
+        Self::open_sealed(session, None)
+    }
+
+    /// [`Self::open`], with the secrets sealed beside the log by `sealer` ([`Self::open_in_sealed`]).
+    pub fn open_sealed(session: &str, sealer: Option<Box<dyn Sealer>>) -> Option<Self> {
         let dir = PathBuf::from(std::env::var_os(CAPTURE_DIR_ENV)?);
-        Self::open_in(&dir, session)
+        Self::open_in_sealed(&dir, session, sealer)
+    }
+
+    /// The session this log belongs to has ended: its sealed list of secrets is wiped, since no later process of
+    /// that session will write to the log. This handle goes on naming what it knows, in memory only.
+    pub fn end(&mut self) {
+        self.sealer = None;
+        let _ = std::fs::remove_file(&self.kept);
+    }
+
+    /// Seals the secrets this log is naming beside it, together with any another handle on the log sealed there.
+    /// Only ciphertext is written, through a private file moved into place, so the file is never part-written.
+    fn keep_sealed(&self) {
+        let Some(sealer) = self.sealer.as_deref() else { return };
+        if self.secrets.is_empty() {
+            return;
+        }
+        let mut all = read_kept(&self.kept, sealer);
+        for pair in &self.secrets {
+            if !all.iter().any(|(v, _)| *v == pair.0) {
+                all.push(pair.clone());
+            }
+        }
+        let Ok(plain) = serde_json::to_vec(&all) else { return };
+        let Some(sealed) = sealer.seal(&plain) else { return };
+        let tmp = self.kept.with_extension("secrets.sealing");
+        let written = create_private(&tmp).and_then(|mut f| f.write_all(&sealed).and_then(|()| f.sync_all()));
+        if written.and_then(|()| std::fs::rename(&tmp, &self.kept)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     /// The configured capture directory, if capture is on.
@@ -138,6 +206,7 @@ impl CaptureLog {
         let named = name.map(String::from).unwrap_or_else(|| format!("secret:{}", self.named));
         if !value.is_empty() && (value.chars().count() >= MIN_SECRET || name.is_some()) {
             self.secrets.push((value.to_string(), named.clone()));
+            self.keep_sealed();
         }
         named
     }
@@ -206,6 +275,15 @@ fn settle_past(path: &Path) -> (Vec<(String, String)>, usize, bool) {
     }
     let settled = rewrite(path, &secrets).is_ok();
     (secrets, named, settled)
+}
+
+/// The secrets sealed at `kept`, each with its name. Nothing there, or nothing this sealer opens, is an empty list.
+fn read_kept(kept: &Path, sealer: &dyn Sealer) -> Vec<(String, String)> {
+    std::fs::read(kept)
+        .ok()
+        .and_then(|sealed| sealer.open(&sealed))
+        .and_then(|plain| serde_json::from_slice::<Vec<(String, String)>>(&plain).ok())
+        .unwrap_or_default()
 }
 
 /// A file only this user can read from its first byte: what is written to it is a copy of the log.
@@ -500,6 +578,83 @@ mod tests {
         assert!(!text.contains("\"735\""), "{text}");
         assert_eq!(text.matches(&name).count(), 2, "{text}");
         assert!(text.contains("order 17350"), "the same digits inside a longer number stay: {text}");
+    }
+
+    /// A stand-in for the CLI's AES-GCM: a keyed byte stream, so a test can tell sealed bytes from plain ones and a
+    /// wrong key from the right one without a cipher in core.
+    struct Keyed(u8);
+
+    impl Sealer for Keyed {
+        fn seal(&self, plain: &[u8]) -> Option<Vec<u8>> {
+            let mut out = vec![self.0];
+            out.extend(plain.iter().enumerate().map(|(i, b)| b ^ self.0.wrapping_add(i as u8)));
+            Some(out)
+        }
+        fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+            let (key, body) = sealed.split_first()?;
+            (*key == self.0).then(|| body.iter().enumerate().map(|(i, b)| b ^ self.0.wrapping_add(i as u8)).collect())
+        }
+    }
+
+    fn sealed(dir: &Path) -> CaptureLog {
+        CaptureLog::open_in_sealed(dir, "s", Some(Box::new(Keyed(0x5a)))).unwrap()
+    }
+
+    /// A password typed before the daemon restarts is still named in what the log is sent after it: the new process
+    /// reads the list back from its sealed file.
+    #[test]
+    fn a_secret_sent_before_a_restart_is_scrubbed_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut before = sealed(dir.path());
+        assert_eq!(before.keep_secret("hunter2-before", None), "secret:1");
+        before.write(serde_json::json!({ "type": "action", "action": "fill", "value": "secret:1", "secret": true }));
+        // The process goes without ending the session: a crash, or a daemon idling out.
+        drop(before);
+
+        let mut after = sealed(dir.path());
+        after.write(serde_json::json!({ "type": "exchange", "entry": { "request": {
+            "postData": { "text": "user=me&password=hunter2-before" } } } }));
+        assert_eq!(after.keep_secret("another-one", None), "secret:2", "names go on from the last one kept");
+        let text = std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap();
+        assert!(!text.contains("hunter2-before"), "{text}");
+        assert!(text.contains("password=secret:1"), "{text}");
+    }
+
+    /// The kept list is ciphertext, this user's alone, and only its key opens it.
+    #[test]
+    fn the_kept_secrets_file_holds_no_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = sealed(dir.path());
+        log.keep_secret("hunter2-sealed", Some("vault:example.com:me"));
+        let kept = std::fs::read(dir.path().join("s.secrets")).unwrap();
+        let text = String::from_utf8_lossy(&kept);
+        assert!(!text.contains("hunter2-sealed") && !text.contains("vault:example.com"), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join("s.secrets")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(Keyed(0x11).open(&kept).is_none(), "another key opens nothing");
+        let other = CaptureLog::open_in_sealed(dir.path(), "s", Some(Box::new(Keyed(0x11)))).unwrap();
+        assert!(other.secrets.is_empty(), "a list another key sealed is not read");
+        drop(other);
+        let unsealed = CaptureLog::open_in(dir.path(), "s").unwrap();
+        assert!(unsealed.secrets.is_empty(), "with no sealer the list is memory only");
+        assert!(!dir.path().join("s.secrets.sealing").exists());
+    }
+
+    /// The session ending wipes the kept list, and a later open of its log starts with none.
+    #[test]
+    fn ending_the_session_removes_the_kept_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = sealed(dir.path());
+        log.keep_secret("hunter2-ended", None);
+        assert!(dir.path().join("s.secrets").exists());
+        log.end();
+        assert!(!dir.path().join("s.secrets").exists());
+        drop(log);
+        assert!(sealed(dir.path()).secrets.is_empty());
     }
 
     #[test]
