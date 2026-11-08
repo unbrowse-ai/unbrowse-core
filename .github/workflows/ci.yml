@@ -104,6 +104,9 @@ jobs:
       - name: Generated files match agent-api.json
         working-directory: ${{ github.workspace }}
         run: python unbrowse-sdk/codegen/generate.py --check
+      - name: The generator's own tests
+        working-directory: ${{ github.workspace }}
+        run: python -m unittest discover -s unbrowse-sdk/codegen -p 'test_*.py' -v
 
   ui:
     name: Web window
