@@ -12,6 +12,6 @@
     "isolatedModules": true,
     "paths": { "@/*": ["./src/*"], "unbrowse": ["../../../unbrowse-sdk/typescript/src/index.ts"] }
   },
-  "include": ["src", "vite.config.ts"],
-  "exclude": ["src/**/*.test.ts"]
+  "include": ["src", "vite.config.ts", "owner-door.ts"],
+  "exclude": ["src/**/*.test.ts", "*.test.ts"]
 }

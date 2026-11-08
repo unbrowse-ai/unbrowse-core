@@ -1,10 +1,12 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import react from "@vitejs/plugin-react";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, type Plugin, type ProxyOptions } from "vite";
 import { nodeAddress, ownerToken } from "../../../unbrowse-sdk/typescript/src/local.ts";
+import { fromThisWindow, hasKey, OWNER, sends } from "./owner-door.ts";
+import { KEY_HEADER } from "./src/lib/door.ts";
 
 const SDK = path.resolve(import.meta.dirname, "../../../unbrowse-sdk/typescript/src");
 
@@ -13,40 +15,6 @@ const SDK = path.resolve(import.meta.dirname, "../../../unbrowse-sdk/typescript/
  * every /owner request: a port on this machine is open to every user and process on it, a printed link is not.
  */
 const KEY = randomBytes(24).toString("hex");
-export const KEY_HEADER = "x-unbrowse-window";
-
-function hasKey(req: IncomingMessage): boolean {
-  const sent = Buffer.from(String(req.headers[KEY_HEADER] ?? ""));
-  const key = Buffer.from(KEY);
-  return sent.length === key.length && timingSafeEqual(sent, key);
-}
-
-/** The names this machine answers to: a request by any other host name is a page rebound onto this port. */
-const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
-
-/**
- * Whether a request to /owner comes from this window itself. The proxy below signs it with the owner's token, which
- * can do anything on the node, the vault included. So the request must carry this server's key (another user or
- * process on this machine doesn't have it), the host must be this machine by name (a site rebound onto this port isn't
- * this window), and the browser's own word on where the request came from (Origin, Sec-Fetch-Site), whenever it gives
- * one, must be this page (a site open in the same browser isn't either).
- */
-export function fromThisWindow(req: IncomingMessage): boolean {
-  if (!hasKey(req)) return false;
-  const host = req.headers.host ?? "";
-  if (!LOOPBACK.has(host.replace(/:\d+$/, ""))) return false;
-  const origin = req.headers.origin;
-  if (origin !== undefined && origin !== `http://${host}`) return false;
-  const site = req.headers["sec-fetch-site"];
-  if (site !== undefined && site !== "same-origin" && site !== "none") return false;
-  return true;
-}
-
-/**
- * What the proxy below sends on, signed: Vite's proxy takes every URL that starts with its key. The guard checks the
- * same prefix, so nothing the proxy signs (`/owner?…`, `/ownerx`) passes unchecked.
- */
-const OWNER = "/owner";
 
 /**
  * The owner commands this window sends: the same list the app's door judges by (`window/src/door_commands.zig`), read
@@ -57,27 +25,17 @@ const SENT = new Set(
     .filter((c) => c.web === "sent" || c.web === "asked")
     .map((c) => c.command),
 );
-/** What a page reads by GET: a walk's picture, and here the live events, which in the app come over its own line. */
-const READS = new Set(["/owner/frame", "/owner/events"]);
-
-/** What the app's door (`window/src/door.zig` `judge`) lets a page send: the sent commands by POST, and the reads by GET. */
-export function sends(method: string | undefined, url: string): boolean {
-  const at = url.split(/[?#]/)[0];
-  if (method === "GET") return READS.has(at);
-  if (method !== "POST" || !at.startsWith(`${OWNER}/`)) return false;
-  return SENT.has(at.slice(OWNER.length + 1));
-}
 
 /** Refuses /owner requests that aren't this window's, or that the app's window would never send, before the proxy can sign them. */
 function ownerDoor(): Plugin {
   const guard = (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     if (!req.url?.startsWith(OWNER)) return next();
-    if (fromThisWindow(req) && sends(req.method, req.url)) return next();
+    if (fromThisWindow(req, KEY) && sends(req.method, req.url, SENT)) return next();
     res.statusCode = 403;
     res.setHeader("content-type", "application/json");
-    const why = !hasKey(req)
+    const why = !hasKey(req, KEY)
       ? "open this window from the link its server printed: it carries the window's key"
-      : fromThisWindow(req)
+      : fromThisWindow(req, KEY)
         ? "the window never sends this: only the owner's own tools (the SDK, unbrowse-node) do"
         : "the owner's door answers this window only";
     res.end(JSON.stringify({ error: why }));
@@ -106,17 +64,18 @@ function ownerDoor(): Plugin {
 }
 
 /**
- * /owner goes to the node with the owner's token, read fresh for each request: the node writes a new one every start.
- * The page never holds it.
+ * /owner goes to the node with the owner's token, both read fresh for each request: the node writes a new token every
+ * start, and may come back on another port. The page never holds the token.
  */
-const owner = {
+const owner: Record<string, ProxyOptions> = {
   [OWNER]: {
     target: nodeAddress(),
     changeOrigin: true,
-    configure: (proxy: {
-      on(event: "proxyReq", fn: (req: { setHeader: (k: string, v: string) => void; removeHeader: (k: string) => void }) => void): void;
-      on(event: "proxyRes", fn: (res: IncomingMessage, req: IncomingMessage, out: ServerResponse) => void): void;
-    }) => {
+    configure: (proxy) => {
+      // Options given per request override the ones the proxy was made with: the address the node answers on now.
+      // Vite calls web(req, res, options) on every request, with no callback.
+      const web = proxy.web.bind(proxy) as (req: IncomingMessage, res: ServerResponse, opts: { target: string }) => void;
+      Object.assign(proxy, { web: (req: IncomingMessage, res: ServerResponse, opts?: object) => web(req, res, { ...opts, target: nodeAddress() }) });
       // An event stream's headers go out at once, as the node sends them: held until its first event, the window
       // would wait for the node's keep-alive (up to 15 s) to learn it's connected.
       proxy.on("proxyRes", (res, _req, out) => {
