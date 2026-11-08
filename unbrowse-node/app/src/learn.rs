@@ -1037,10 +1037,54 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         }
         score += (c.bytes as f64 / 1024.0).ln_1p();
         reasons.push(format!("{} of data", if c.bytes >= 1024 { format!("{} KB", c.bytes / 1024) } else { format!("{} bytes", c.bytes) }));
+        // The same site often offers both: a call that answers with records a reader came for (names, prices) and one
+        // that answers with identifiers. The first is the answer; the second is a hint at it.
+        let parsed = serde_json::from_str::<serde_json::Value>(&answer_of(e)).ok();
+        let records = parsed.as_ref().map(records_score).unwrap_or(0.0);
+        if records > 0.0 {
+            score += 3.0 * records;
+            reasons.push("its answer reads like records a person came for, not identifiers".to_string());
+        }
         out.push((score, c.index, false, reasons));
     }
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
     out
+}
+
+
+/// How much an answer looks like records a person reads: the strings inside its lists that read as a name or a price,
+/// against all the strings there. An answer of ids and image URLs earns nothing; a search of titles and prices earns
+/// a lot. A page's embedded state counts the same way — it is only ever compared with another answer's.
+fn records_score(v: &serde_json::Value) -> f64 {
+    fn count(v: &serde_json::Value, in_list: bool, out: &mut (usize, usize)) {
+        match v {
+            serde_json::Value::String(s) => {
+                if !in_list {
+                    return;
+                }
+                out.1 += 1;
+                let t = s.trim();
+                let url = t.starts_with("http") || t.contains("://");
+                let letters = t.chars().filter(|c| c.is_alphabetic()).count();
+                let digits = t.chars().filter(|c| c.is_ascii_digit()).count();
+                let name = letters >= 4 && t.chars().count() >= 8;
+                let price = digits >= 2 && (t.contains('.') || t.contains(',') || t.contains('$') || t.contains("S$"));
+                if !url && (name || price) {
+                    out.0 += 1;
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| count(x, true, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| count(x, in_list, out)),
+            _ => {}
+        }
+    }
+    let mut out = (0usize, 0usize);
+    count(v, false, &mut out);
+    if out.0 == 0 {
+        0.0
+    } else {
+        out.0 as f64 / out.1.max(1) as f64 * (out.0 as f64).ln_1p()
+    }
 }
 
 /// Whether a call the page made as it loaded, with nothing typed, answers `goal`: it sends a value the url asked
@@ -3101,6 +3145,17 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 
 #[cfg(test)]
 mod tests {
+
+    /// An answer of records a reader came for (names, prices) beats one of identifiers, when the same site offers
+    /// both: ids and image URLs are a hint at the answer, not the answer.
+    #[test]
+    fn an_answer_of_records_beats_one_of_identifiers() {
+        let records = serde_json::json!({"results":[{"name":"Canon Autoboy 2","price":"$149.98"},{"name":"Contax T2","price":"$2,600.00"}]});
+        let ids = serde_json::json!({"results":[{"productCard":{"cgproductId":"P203534","cardUi":{"imageUrl":"https://cdn.example/a.png"}}}]});
+        assert!(records_score(&records) > 0.0, "{}", records_score(&records));
+        assert_eq!(records_score(&ids), 0.0, "ids and image URLs are no one's answer");
+        assert_eq!(records_score(&serde_json::json!({"a":"plain"})), 0.0, "a string outside a list is not a record");
+    }
     /// A try that read nothing says nothing of the page: the route stays to be tried, but a site that refuses an empty
     /// profile costs a browser `PAGE_TRIES` times at most, however often the route is called.
     #[test]
