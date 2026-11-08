@@ -726,7 +726,7 @@ pub(crate) mod tests {
         let pp = as_signer(payer_key.clone()).await.unwrap();
         let amount = d.fee_units(1.0);
         for i in 0..n {
-            let line = LeanSettlement::Line { index: U256::from(1_000 + i), entryId: test_entry(&route(i)), amount, passed: true, holders: vec![], bounty: U256::ZERO };
+            let line = LeanSettlement::Line { index: U256::from(1_000 + i), entryId: test_entry(&route(i)), amount, passed: true, holders: vec![] };
             let v = LeanSettlement::Voucher {
                 payer: payer_key.address(),
                 agent: agent.address(),
@@ -854,7 +854,7 @@ pub(crate) mod tests {
         let epoch = current_epoch(&chain).await.unwrap();
         let payer_key = owner_signer(&payer).unwrap();
         let agent = agent_signer(&payer, 0).unwrap();
-        let line = LeanSettlement::Line { index: U256::ZERO, entryId: test_entry("site-route"), amount: d.fee_units(1.0), passed: true, holders: vec![], bounty: U256::ZERO };
+        let line = LeanSettlement::Line { index: U256::ZERO, entryId: test_entry("site-route"), amount: d.fee_units(1.0), passed: true, holders: vec![] };
         let leaf = line_leaf(&line);
         let v = LeanSettlement::Voucher { payer: payer_key.address(), agent: agent.address(), epoch, cumulative: d.fee_units(1.0), lines: 1, passedLines: 1, receiptsRoot: leaf };
         let sig = agent.sign_hash_sync(&voucher_digest(&d, &v)).unwrap();

@@ -3,8 +3,7 @@
   "version": 2,
   "local": {
     "default_port": 7788,
-    "call_wait_secs": 330,
-    "bounty_unit_unb": 1000
+    "call_wait_secs": 330
   },
   "errors": [
     {
@@ -367,186 +366,17 @@
       ],
       "additionalProperties": false
     },
-    "BountyAnswer": {
-      "title": "BountyAnswer",
-      "type": "object",
-      "properties": {
-        "answered": {
-          "type": "object",
-          "properties": {
-            "route_id": {
-              "type": "string"
-            },
-            "intent_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "bounty": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "report": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "does": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "route_id",
-            "intent_id",
-            "bounty",
-            "report",
-            "does"
-          ],
-          "additionalProperties": false
-        },
-        "next": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "answered",
-        "next"
-      ],
-      "additionalProperties": false
-    },
-    "BountyAsks": {
-      "title": "BountyAsks",
-      "type": "object",
-      "properties": {
-        "judge": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "route_id": {
-                "type": "string"
-              },
-              "intent_id": {
-                "type": "string"
-              },
-              "intent": {
-                "type": "string"
-              },
-              "open_unb": {
-                "type": "number"
-              }
-            },
-            "required": [
-              "route_id",
-              "intent_id",
-              "intent",
-              "open_unb"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "release": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "bounty": {
-                "type": "integer"
-              },
-              "report": {
-                "type": "integer"
-              },
-              "intent": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "bounty",
-              "report",
-              "intent"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "owed": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "bounty": {
-                "type": "integer"
-              },
-              "report": {
-                "type": "integer"
-              },
-              "intent": {
-                "type": "string"
-              },
-              "entry": {
-                "type": "string"
-              },
-              "answer_by": {
-                "type": "integer"
-              },
-              "epochs_left": {
-                "type": "integer"
-              }
-            },
-            "required": [
-              "bounty",
-              "report",
-              "intent",
-              "entry",
-              "answer_by",
-              "epochs_left"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "next": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "judge",
-        "release",
-        "owed",
-        "next"
-      ],
-      "additionalProperties": false
-    },
-    "BountyAuto": {
-      "title": "BountyAuto",
-      "type": "object",
-      "properties": {
-        "on": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "on"
-      ],
-      "additionalProperties": false
-    },
     "BountyDone": {
       "title": "BountyDone",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "integer"
+        "site": {
+          "type": "string"
         },
         "did": {
           "type": "string",
           "enum": [
-            "posted",
-            "reported",
-            "named",
-            "declined",
-            "withdraw_requested",
+            "pledged",
             "withdrawn"
           ]
         },
@@ -561,168 +391,10 @@
         }
       },
       "required": [
-        "id",
+        "site",
         "did",
         "txs",
         "note"
-      ],
-      "additionalProperties": false
-    },
-    "BountyReport": {
-      "title": "BountyReport",
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "integer"
-        },
-        "entry": {
-          "type": "string"
-        },
-        "builder": {
-          "type": "string"
-        },
-        "at": {
-          "type": "integer"
-        },
-        "respond_by": {
-          "type": "integer"
-        },
-        "status": {
-          "type": "string",
-          "enum": [
-            "live",
-            "declined",
-            "void",
-            "answered",
-            "released"
-          ]
-        },
-        "late": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "id",
-        "entry",
-        "builder",
-        "at",
-        "respond_by",
-        "status",
-        "late"
-      ],
-      "additionalProperties": false
-    },
-    "BountyView": {
-      "title": "BountyView",
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "integer"
-        },
-        "intent": {
-          "type": "string"
-        },
-        "intent_id": {
-          "type": "string"
-        },
-        "poster": {
-          "type": "string"
-        },
-        "mine": {
-          "type": "boolean"
-        },
-        "state": {
-          "type": "string",
-          "enum": [
-            "none",
-            "open",
-            "released",
-            "withdrawn",
-            "burned"
-          ]
-        },
-        "amount": {
-          "type": "number"
-        },
-        "open_on_intent": {
-          "type": "number"
-        },
-        "since": {
-          "type": "integer"
-        },
-        "epoch": {
-          "type": "integer"
-        },
-        "withdraw": {
-          "type": "string",
-          "enum": [
-            "none",
-            "waiting",
-            "blocked",
-            "ready",
-            "closed"
-          ]
-        },
-        "exit_at": {
-          "type": "integer"
-        },
-        "unanswered": {
-          "type": "integer"
-        },
-        "silence_deadline": {
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "burnable": {
-          "type": "boolean"
-        },
-        "reports": {
-          "type": "array",
-          "items": {
-            "$ref": "#/types/BountyReport"
-          }
-        },
-        "entry": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "route": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "builder": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "id",
-        "intent",
-        "intent_id",
-        "poster",
-        "mine",
-        "state",
-        "amount",
-        "open_on_intent",
-        "since",
-        "epoch",
-        "withdraw",
-        "exit_at",
-        "unanswered",
-        "silence_deadline",
-        "burnable",
-        "reports",
-        "entry",
-        "route",
-        "builder"
       ],
       "additionalProperties": false
     },
@@ -956,9 +628,6 @@
           "additionalProperties": {
             "type": "string"
           }
-        },
-        "bounties": {
-          "$ref": "#/types/BountyAsks"
         },
         "network": {
           "type": "object",
@@ -3253,6 +2922,43 @@
       ],
       "additionalProperties": false
     },
+    "PledgeView": {
+      "title": "PledgeView",
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string"
+        },
+        "site_id": {
+          "type": "string"
+        },
+        "payer": {
+          "type": "string"
+        },
+        "pledger": {
+          "type": "string"
+        },
+        "mine": {
+          "type": "boolean"
+        },
+        "open": {
+          "type": "number"
+        },
+        "withdrawable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "site",
+        "site_id",
+        "payer",
+        "pledger",
+        "mine",
+        "open",
+        "withdrawable"
+      ],
+      "additionalProperties": false
+    },
     "Position": {
       "title": "Position",
       "type": "object",
@@ -4077,9 +3783,6 @@
         },
         "witness": {
           "type": "boolean"
-        },
-        "bounty_auto": {
-          "type": "boolean"
         }
       },
       "required": [
@@ -4111,8 +3814,7 @@
         "check_budget_usdc",
         "gas_reserve_usdc",
         "claim_gas_share",
-        "witness",
-        "bounty_auto"
+        "witness"
       ],
       "additionalProperties": false
     },
@@ -4470,6 +4172,38 @@
       "required": [
         "host",
         "walked"
+      ],
+      "additionalProperties": false
+    },
+    "SiteBounty": {
+      "title": "SiteBounty",
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string"
+        },
+        "site_id": {
+          "type": "string"
+        },
+        "open": {
+          "type": "number"
+        },
+        "live_entries": {
+          "type": "integer"
+        },
+        "pledges": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/PledgeView"
+          }
+        }
+      },
+      "required": [
+        "site",
+        "site_id",
+        "open",
+        "live_entries",
+        "pledges"
       ],
       "additionalProperties": false
     },
@@ -5316,7 +5050,7 @@
     },
     {
       "tool": "unbrowse_judge",
-      "description": "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page: what you searched is yours, not the page, so a verdict on one search holds for every value the route takes there. Bounties (spec §88): when a call's result.bounties asks, answer in a call of its own: intent (an intent_id from bounties.judge) with verdict right when this route does that intent, and the node reports it for the bounty; or bounty and report (from bounties.release, in the reply to your own call to the reported entry) with verdict right when the answer you got from it does your owner's bounty, or wrong when it doesn't: the node asks your owner, and releases the bounty to the builder or declines the report only on their yes. Never call a reported entry only to answer: calls are paid. Each is asked once.",
+      "description": "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page: what you searched is yours, not the page, so a verdict on one search holds for every value the route takes there.",
       "method": "POST",
       "path": "/v1/routes/{id}/judge",
       "renamed": [
@@ -5326,10 +5060,7 @@
         }
       ],
       "args": [
-        "bounty",
         "fields",
-        "intent",
-        "report",
         "route_id",
         "url",
         "verdict",
@@ -5382,18 +5113,6 @@
           "writes": {
             "type": "boolean",
             "description": "true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true."
-          },
-          "intent": {
-            "type": "string",
-            "description": "A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)."
-          },
-          "bounty": {
-            "type": "integer",
-            "description": "Your owner's bounty, from result.bounties.release, with report: verdict right says the reported route's answer does its intent, wrong that it doesn't; the node releases or declines only on your owner's yes."
-          },
-          "report": {
-            "type": "integer",
-            "description": "The report on that bounty, with bounty."
           }
         },
         "required": [
@@ -5402,14 +5121,7 @@
         ]
       },
       "returns": {
-        "anyOf": [
-          {
-            "$ref": "#/types/JudgeResult"
-          },
-          {
-            "$ref": "#/types/BountyAnswer"
-          }
-        ]
+        "$ref": "#/types/JudgeResult"
       }
     },
     {
@@ -5841,62 +5553,8 @@
       }
     },
     {
-      "command": "bounty_auto",
-      "description": "Whether the node takes the bounty steps for the owner (spec §88), off until the owner turns them on: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route, says it does and the owner allows it, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "on": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          }
-        },
-        "required": []
-      },
-      "returns": {
-        "$ref": "#/types/BountyAuto"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "bountyAuto",
-        "py": "bounty_auto"
-      }
-    },
-    {
-      "command": "bounty_decline",
-      "description": "Declines one live report on one of the owner's open bounty stakes, or, when `report` is null, every live report on it in one batch decline: one transaction, free, final, public, and it stops those reports' silence burn.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "report": {
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "id"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/BountyDone"
-      },
-      "web": "asked",
-      "sdk": {
-        "ts": "bountyDecline",
-        "py": "bounty_decline"
-      }
-    },
-    {
       "command": "bounty_list",
-      "description": "Every bounty stake on the network, newest first, each with its amount, state, reports, silence deadline and withdrawal; `mine` keeps the owner's own.",
+      "description": "Every pledge on the network, newest first, each with its site, the payer wallet whose use releases it, what is open and whether it can be withdrawn now; `mine` keeps the owner's own.",
       "input": {
         "type": "object",
         "properties": {
@@ -5912,7 +5570,7 @@
       "returns": {
         "type": "array",
         "items": {
-          "$ref": "#/types/BountyView"
+          "$ref": "#/types/PledgeView"
         }
       },
       "web": "sent",
@@ -5922,12 +5580,12 @@
       }
     },
     {
-      "command": "bounty_post",
-      "description": "Stakes UNB from the wallet on an intent no route answers yet (\"index facebook\"), a whole number of 1,000 UNB, with no fee and no deadline. Only the owner's own passed paid call to a route a builder reports for it releases it: half to that builder, the rest staked on the route in the owner's name. Each report must be verified or declined within 30 epochs, or anyone may burn the stake.",
+      "command": "bounty_pledge",
+      "description": "Pledges any amount of UNB from the wallet on a site (`facebook.com`), with no fee and no deadline. The owner's own passed paid call to a route for the site releases it, as that call is claimed: 40% to the route's builder as its stake there, 5% burned, 5% to the platform, and half staked on the route in the owner's name. Builders do nothing beyond listing.",
       "input": {
         "type": "object",
         "properties": {
-          "intent": {
+          "site": {
             "type": "string"
           },
           "amount": {
@@ -5935,7 +5593,7 @@
           }
         },
         "required": [
-          "intent",
+          "site",
           "amount"
         ]
       },
@@ -5944,55 +5602,26 @@
       },
       "web": "sent",
       "sdk": {
-        "ts": "bountyPost",
-        "py": "bounty_post"
-      }
-    },
-    {
-      "command": "bounty_report",
-      "description": "Reports a route this node lists (or an entry id of the wallet's) against one bounty stake, as the answer to its intent. It posts nothing and nobody judges it; the wallet holds one live report on a stake. Only the stake's poster's own named call to the entry releases the stake.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "route": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "route"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/BountyDone"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "bountyReport",
-        "py": "bounty_report"
+        "ts": "bountyPledge",
+        "py": "bounty_pledge"
       }
     },
     {
       "command": "bounty_show",
-      "description": "One bounty stake: its intent, amount, state, the reports on its intent and which still owe an answer, the epoch after which silence lets anyone burn it, and where its withdrawal stands.",
+      "description": "One site's bounty: the UNB pledged on it, each pledge, and how many routes for it are listed.",
       "input": {
         "type": "object",
         "properties": {
-          "id": {
-            "type": "integer",
-            "minimum": 1
+          "site": {
+            "type": "string"
           }
         },
         "required": [
-          "id"
+          "site"
         ]
       },
       "returns": {
-        "$ref": "#/types/BountyView"
+        "$ref": "#/types/SiteBounty"
       },
       "web": "sent",
       "sdk": {
@@ -6001,47 +5630,17 @@
       }
     },
     {
-      "command": "bounty_verify",
-      "description": "The owner's word to release one of its open bounty stakes on a live report: the node's next passed paid call from the owner's wallet to that report's entry names the stake and the report in its receipt line, and the stake is released when that line is claimed. Nothing is sent now. A declined report never releases; calls that name nothing, and anyone else's, never count.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "report": {
-            "type": "integer",
-            "minimum": 1
-          }
-        },
-        "required": [
-          "id",
-          "report"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/BountyDone"
-      },
-      "web": "asked",
-      "sdk": {
-        "ts": "bountyVerify",
-        "py": "bounty_verify"
-      }
-    },
-    {
       "command": "bounty_withdraw",
-      "description": "Withdraws one of the owner's open bounty stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once a batch decline answers every report filed before the ask. Reports filed after the ask neither hold it up nor can burn it; a release inside the wait still pays.",
+      "description": "Takes the owner's open pledge on a site back, at once, while no route for the site is listed. Once one is, the pledge stays until the owner's own paid call to it releases it.",
       "input": {
         "type": "object",
         "properties": {
-          "id": {
-            "type": "integer",
-            "minimum": 1
+          "site": {
+            "type": "string"
           }
         },
         "required": [
-          "id"
+          "site"
         ]
       },
       "returns": {
@@ -7474,9 +7073,6 @@
                 "type": "number"
               },
               "witness": {
-                "type": "boolean"
-              },
-              "bounty_auto": {
                 "type": "boolean"
               }
             },

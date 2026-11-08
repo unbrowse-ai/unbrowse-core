@@ -22,10 +22,9 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
     }
     let entry = entry_called(&id, route.as_ref());
     let called = match route {
-        // A body this node keeps runs free, unless the owner gave its word to release a bounty on a report of this
-        // entry: then the call is paid again, so its line can be the named call that releases it (R8.26, spec §88).
-        Some(route) if !named_call_due(node, a, &id).await => run_route(node, a, route, inputs, None, fields).await,
-        _ => call_entry(node, a, &id, inputs, "", false, fields).await,
+        // A body this node keeps runs free.
+        Some(route) => run_route(node, a, route, inputs, None, fields).await,
+        None => call_entry(node, a, &id, inputs, "", false, fields).await,
     };
     // A use that ran and failed demotes the entry in this node only (R5.4), as one a goal picked does.
     if let (Some(entry), Ok(answer)) = (entry, &called) {
@@ -50,22 +49,6 @@ fn entry_called(id: &str, route: Option<&store::Route>) -> Option<alloy::primiti
     }
 }
 
-/// Whether a call by `a` to the network entry `id` should be paid for even from a kept body: the owner gave its word to
-/// release one of its bounty stakes on a report of this entry, no line names it yet, and this agent's calls are paid
-/// from the owner's own wallet, the stake's poster (`autobounty::naming_for`).
-async fn named_call_due(node: &Arc<Node>, a: &Agent, id: &str) -> bool {
-    if !is_network_entry(id) || store::load_route(id).is_some() {
-        return false;
-    }
-    let (Ok(entry), Ok(keys)) = (id.parse::<alloy::primitives::FixedBytes<32>>(), node.key()) else { return false };
-    let Ok(me) = chain::owner_address(keys) else { return false };
-    if !crate::autobounty::wants_named_call(me, entry) {
-        return false;
-    }
-    let Ok(epoch) = chain::current_epoch(&node.chain).await else { return false };
-    chain::payer_of(keys, a.index, epoch).is_ok_and(|p| p == me)
-}
-
 /// The use of another contributor's entry this call pays for: its line names the node that served the body, in the
 /// place the call reserved under the cap and the deposit before it fetched the body, and the body is kept only once
 /// that line passed.
@@ -85,8 +68,9 @@ pub(super) struct Use {
 /// note: this node's own claim pays it.
 pub(super) async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<(chain::Receipt, Option<String>), Fail> {
     let held = u.held.take().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "the use's line was written already".into()))?;
-    // A passed use of an entry the owner gave its word to release a bounty on is its named call (R8.26).
-    let line = crate::autobounty::write_use(node.keys.as_ref(), held, a.index, u.epoch, u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
+    // A passed use paid from the payer's own deposit releases its pledge on the entry's site once claimed, if the
+    // entry's builder reported it (docs/STAKE-ROUTES.md rule 2): the line names nothing for it.
+    let line = held.network_line(u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
     let mut note = None;
     // To the node that served the body, which keeps and claims it (R3.22); the contributor's own when none is named. A
     // contributor that is an owner's wallet runs no node of its own: its nodes serve and claim for it (spec §76.2 item 1).

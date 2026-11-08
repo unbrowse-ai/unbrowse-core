@@ -11,11 +11,10 @@
 //! running vouchers: each paid detail fetch adds a receipt line, the agent's key signs the voucher, and the node
 //! claims the passed lines from the contract, which splits each one 55% contributor, 30% the site's escrow, 5%
 //! platform, 5% the node that served the use and 5% bought and burned (spec §47.2). All of the contributor's 55% goes to
-//! the pool of the line's route, paid pro rata to the stake counted there (docs/STAKE-ROUTES.md rule 1; `RouteStakes`),
-//! and the entry's lister is paid none of it; what a route earns while no stake counts there is bought as UNB for the
-//! route's bounty (`fundBounty`, rule 6). Earnings are paid in full in USDC and withdrawn at once (`withdrawEarned`),
-//! and stake is in UNB (spec §41); the two meet only in the pool Settlement names, where a route's idle income and,
-//! once an epoch, the burn buffer buy UNB (`fundBounty`, `burnBatch`).
+//! the pool of the line's route, paid pro rata to the stake counted there (`RouteStakes`), and the entry's lister is
+//! paid none of it; what a route earns while no stake counts there waits in its pool for the first stake that counts.
+//! Earnings are paid in full in USDC and withdrawn at once (`withdrawEarned`), and stake is in UNB (spec §41); the two
+//! meet only in the pool Settlement names, where, once an epoch, the burn buffer buys UNB (`burnBatch`).
 //! Arc testnet is the same contracts at another RPC URL.
 //!
 //! A node can instead run on a live Arc network (`chain` in Settings, or `UNBROWSE_CHAIN`): then no Anvil is started,
@@ -93,7 +92,6 @@ sol! {
             uint256 amount;
             bool passed;
             address[] holders;
-            uint256 bounty;
         }
         function check(
             Voucher calldata v, bytes calldata agentSig, Line calldata l, bytes32[] calldata proof, address staker,
@@ -143,9 +141,9 @@ sol! {
 }
 sol! {
     /// What the node calls of `Listings` (made by Settlement's own constructor, at `listings()`): the EIP-712 digest a
-    /// listing's contributor signs; showing listings at their first claim (`showAndClaim`), which credits an entry to
-    /// the earliest listing of its content (R2.18); and where an entry's credited listing sits. The public note that a
-    /// node serves an entry (`holdRoute`) is on `RouteStakes`, for room in Settlement's creation code.
+    /// listing's contributor signs; and showing listings at their first claim (`showAndClaim`), which credits an entry
+    /// to the first listing of its content shown (R2.18). The public note that a node serves an entry (`holdRoute`) is
+    /// on `RouteStakes`, for room in Settlement's creation code.
     #[sol(rpc)]
     #[allow(clippy::too_many_arguments)]
     interface ListingsDigest {
@@ -180,18 +178,15 @@ sol! {
             uint256 amount;
             bool passed;
             address[] holders;
-            uint256 bounty;
         }
         function digest(Listing calldata l) external view returns (bytes32);
         function show(Shown[] calldata shown) external;
-        function correctCredit(Shown calldata shown) external;
         function showAndClaim(
             Shown[] calldata shown, bytes[] calldata terms, Voucher[] calldata vs, bytes[] calldata agentSigs,
             Line[] calldata lines, bytes32[][] calldata proofs
         ) external;
-        function placeOf(bytes32 entryId) external view returns (address contributor, uint64 rootBlock, uint24 leaf);
         function entryIdOf(string calldata contentId) external pure returns (bytes32);
-        event Credited(bytes32 indexed entryId, address indexed contributor, bytes32 indexed root, uint64 rootBlock, uint24 leaf, address previous);
+        event Credited(bytes32 indexed entryId, address indexed contributor, bytes32 indexed root, uint24 leaf);
     }
 }
 sol! {

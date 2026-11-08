@@ -46,11 +46,10 @@ sol! {
         function implementation() external view returns (address);
         function positions() external view returns (address);
     }
-    /// What the bounties settle in, and the books of their break reports.
+    /// What the bounties settle in.
     #[sol(rpc)]
     interface BountiesLinks {
         function unb() external view returns (address);
-        function breaks() external view returns (address);
     }
     /// The pair a pool trades.
     #[sol(rpc)]
@@ -170,9 +169,6 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
         names(net, "The bounties' Settlement", read!(net, "the bounties' Settlement", NamesSettlement::new(bounties, p).settlement()), me)?;
         let links = BountiesLinks::new(bounties, p);
         names(net, "The bounties' UNB", read!(net, "the bounties' UNB", links.unb()), unb)?;
-        let breaks = read!(net, "the bounties' break reports", links.breaks());
-        same_code(p, net, "The bounties' break reports", "Breaks", breaks).await?;
-        names(net, "The break reports' Settlement", read!(net, "the break reports' Settlement", NamesSettlement::new(breaks, p).settlement()), me)?;
     }
     if pool != Address::ZERO {
         let code = code_at(p, net, "Settlement's pool", pool).await?;

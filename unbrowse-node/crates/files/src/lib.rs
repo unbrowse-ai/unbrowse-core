@@ -282,15 +282,6 @@ fn risky_defaults_off(mut contents: Value) -> Result<Value, String> {
     Ok(contents)
 }
 
-/// Bounty memory version 2 drops the releases named before a release needed the owner's yes and that no line carries
-/// yet: those were named on an agent's word alone. A naming a line already carries is history, and stays.
-fn unasked_namings_dropped(mut contents: Value) -> Result<Value, String> {
-    if let Some(named) = contents.get_mut("named").and_then(Value::as_object_mut) {
-        named.retain(|_, n| n.get("line").is_some_and(|l| !l.is_null()));
-    }
-    Ok(contents)
-}
-
 // The node's own records (`app/src/store.rs`).
 pub const SETTINGS: Format = Format { name: "settings", file: "settings.json", shape: Shape::Fields, steps: &[as_it_was, risky_defaults_off] };
 pub const ROUTE: Format = fields("route", "routes/<id>.json");
@@ -340,8 +331,6 @@ pub const WATCHING: Format = items("watching", "<chain>/watching.json");
 pub const SENDING: Format = items("sending", "<chain>/sending.json");
 /// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
 pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
-/// What the owner's agent said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec §88).
-pub const BOUNTY_AUTO: Format = Format { name: "bounty-auto", file: "<chain>/bounty-auto-<wallet>.json", shape: Shape::Fields, steps: &[as_it_was, unasked_namings_dropped] };
 pub const HANDED: Format = items("handed", "<chain>/handed.json");
 pub const ERC8004: Format = fields("erc8004", "erc8004-<owner>.json");
 // The peer network (`app/src/peers.rs`, `crates/net`).
@@ -400,7 +389,6 @@ pub const ALL: &[&Format] = &[
     &WATCHING,
     &SENDING,
     &WITNESS,
-    &BOUNTY_AUTO,
     &HANDED,
     &ERC8004,
     &PEER_KEY,
@@ -572,19 +560,6 @@ mod tests {
         assert_eq!(SETTINGS.decode(br#"{"paused": true}"#).unwrap(), json!({ "paused": true }), "a setting a file never had stays unset");
         let chosen = SETTINGS.to_vec(&json!({ "witness": true, "bounty_auto": true })).unwrap();
         assert_eq!(SETTINGS.decode(&chosen).unwrap(), json!({ "witness": true, "bounty_auto": true }), "turned on again after the upgrade");
-    }
-
-    /// A release named on an agent's word before releases needed the owner's yes is dropped on upgrade; one a line
-    /// already carries stays, as does everything else the memory holds.
-    #[test]
-    fn an_upgraded_node_drops_releases_named_on_an_agents_word() {
-        let old = json!({ "v": 1, "told": ["4:2"], "named": {
-            "4:2": { "bounty": 4, "report": 2, "entry": "0x00", "line": null, "by": "agent-1", "at": 1 },
-            "5:1": { "bounty": 5, "report": 1, "entry": "0x00", "by": "agent-1", "at": 2 },
-            "6:3": { "bounty": 6, "report": 3, "entry": "0x00", "line": [1, 9, 0], "by": "agent-1", "at": 3 } } });
-        let read = BOUNTY_AUTO.decode(old.to_string().as_bytes()).unwrap();
-        assert_eq!(read["told"], json!(["4:2"]));
-        assert_eq!(read["named"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["6:3"]);
     }
 
     /// Every format the node writes has one entry, a version, and a fixture of its oldest form that reads.

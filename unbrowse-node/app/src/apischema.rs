@@ -102,7 +102,7 @@ pub fn types() -> Map<String, Value> {
                 json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "paid_usdc": num_null(),
                     "paid_unb": { "type": ["number", "null"], "description": "@deprecated The same as paid_usdc, under its name from before fees were USDC." },
                     "possible_commit": yes(), "retry": or_null(r("Retry")), "truncated": or_null(r("Truncated")), "fields": or_null(r("Fields")),
-                    "ignored_inputs": list(s()), "inputs": list(s()), "also_sends": list(r("RouteStep")), "notes": list(s()), "more": { "type": "object", "additionalProperties": s() }, "bounties": r("BountyAsks"),
+                    "ignored_inputs": list(s()), "inputs": list(s()), "also_sends": list(r("RouteStep")), "notes": list(s()), "more": { "type": "object", "additionalProperties": s() },
                     "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
                         "listed_as": s(), "ran_on": s() })) }),
                 &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry", "truncated"],
@@ -179,25 +179,6 @@ pub fn types() -> Map<String, Value> {
         ("WrongPage", all(json!({ "page": s(), "why": s() }))),
         ("Judged", all(json!({ "wrong_pages": list(r("WrongPage")), "named": yes(), "fields": list(s()), "writes": yes() }))),
         ("JudgeResult", all(json!({ "route": r("Route"), "judged": r("Judged"), "next": s() }))),
-        // What a passed call's result asks the agent about bounties (spec §88): intents to judge for the route it
-        // called, the owner's reports on the entry it called, and reports owed an answer soon.
-        (
-            "BountyAsks",
-            all(json!({
-                "judge": list(all(json!({ "route_id": s(), "intent_id": s(), "intent": s(), "open_unb": num() }))),
-                "release": list(all(json!({ "bounty": int(), "report": int(), "intent": s() }))),
-                "owed": list(all(json!({ "bounty": int(), "report": int(), "intent": s(), "entry": s(), "answer_by": int(), "epochs_left": int() }))),
-                "next": s()
-            })),
-        ),
-        // The agent's answer to a bounty ask, as the node kept it (`unbrowse_judge` with intent, or bounty and report).
-        (
-            "BountyAnswer",
-            all(json!({
-                "answered": all(json!({ "route_id": s(), "intent_id": s_null(), "bounty": int_null(), "report": int_null(), "does": yes() })),
-                "next": s()
-            })),
-        ),
         ("Login", obj(json!({ "ref": s(), "site": s(), "code": s() }), &["ref", "site"])),
         (
             "Card",
@@ -401,20 +382,13 @@ pub fn types() -> Map<String, Value> {
         ),
         ("Split", all(json!({ "contributor": int(), "site": int(), "platform": int(), "serving": int(), "burn": int() }))),
         ("Pricing", all(json!({ "auto": yes(), "floor": num(), "ceiling": num(), "epoch": int(), "block": int(), "lines": int() }))),
+        // A pledge on a site, released by one payer wallet's own use.
         (
-            "BountyReport",
-            all(json!({ "id": int(), "entry": s(), "builder": s(), "at": int(), "respond_by": int(),
-                "status": one_of(&["live", "declined", "void", "answered", "released"]), "late": yes() })),
+            "PledgeView",
+            all(json!({ "site": s(), "site_id": s(), "payer": s(), "pledger": s(), "mine": yes(), "open": num(), "withdrawable": yes() })),
         ),
-        (
-            "BountyView",
-            all(json!({ "id": int(), "intent": s(), "intent_id": s(), "poster": s(), "mine": yes(), "state": one_of(&["none", "open", "released", "withdrawn", "burned"]),
-                "amount": num(), "open_on_intent": num(), "since": int(), "epoch": int(),
-                "withdraw": one_of(&["none", "waiting", "blocked", "ready", "closed"]), "exit_at": int(), "unanswered": int(),
-                "silence_deadline": int_null(), "burnable": yes(), "reports": list(r("BountyReport")), "entry": s_null(), "route": s_null(), "builder": s_null() })),
-        ),
-        ("BountyAuto", all(json!({ "on": yes() }))),
-        ("BountyDone", all(json!({ "id": int(), "did": one_of(&["posted", "reported", "named", "declined", "withdraw_requested", "withdrawn"]), "txs": list(s()), "note": s() }))),
+        ("SiteBounty", all(json!({ "site": s(), "site_id": s(), "open": num(), "live_entries": int(), "pledges": list(r("PledgeView")) }))),
+        ("BountyDone", all(json!({ "site": s(), "did": one_of(&["pledged", "withdrawn"]), "txs": list(s()), "note": s() }))),
         ("BoardRow", all(json!({ "contributor": s(), "entries": int(), "lines": int(), "pooled": num(), "sites": int() }))),
         (
             "EntryStanding",
@@ -478,7 +452,7 @@ pub fn settings(taking: bool) -> Value {
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes, "fetch_browser": yes, "headless_only": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "auto_stake_unb": num, "check_budget_usdc": num,
-        "gas_reserve_usdc": num, "claim_gas_share": num, "witness": yes, "bounty_auto": yes
+        "gas_reserve_usdc": num, "claim_gas_share": num, "witness": yes
     });
     if taking {
         return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);

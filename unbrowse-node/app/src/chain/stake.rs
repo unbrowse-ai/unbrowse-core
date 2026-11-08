@@ -1,8 +1,8 @@
 //! Stake on routes (R6.24 to R6.27, docs/STAKE-ROUTES.md).
 //!
 //! A wallet's UNB in Settlement (`unbOf`) is its stake on routes, stake cooling off a route included (`assigned`), and
-//! what has cooled off and is free to withdraw or stake again (`freeUnbOf`). Stake comes from the builder's part of a
-//! released bounty and from UNB the wallet stakes on routes it names; there is no bond to fill and nothing withheld
+//! what has cooled off and is free to withdraw or stake again (`freeUnbOf`). Stake comes from a released pledge
+//! (the builder's part and the pledger's) and from UNB the wallet stakes on routes it names; there is no bond to fill and nothing withheld
 //! from claims (Lewis, 8 November 2026). Stake taken off a route stops earning at once and cools one epoch.
 
 use super::*;
@@ -127,8 +127,7 @@ pub async fn route_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: 
     })
 }
 
-/// The entries `who`'s checks on route `r` went through, from its `Checked` events and the record the stakes keep per
-/// entry (spec §91): what a break report on the route reads (R8.36).
+/// The entries `who`'s checks on route `r` went through, from its `Checked` events (spec §91).
 pub(super) async fn checked_through<P: Provider>(
     p: &P,
     st: &RouteStakes::RouteStakesInstance<&P>,
@@ -145,10 +144,7 @@ pub(super) async fn checked_through<P: Provider>(
     let mut out = Vec::new();
     for l in logs(p, f, from, None).await? {
         let Ok(ev) = RouteStakes::Checked::decode_log(&l.inner) else { continue };
-        if out.contains(&ev.entry) {
-            continue;
-        }
-        if st.checkedAtOf(r, who, ev.entry).call().await.map_err(|e| e.to_string())? != 0 {
+        if !out.contains(&ev.entry) {
             out.push(ev.entry);
         }
     }

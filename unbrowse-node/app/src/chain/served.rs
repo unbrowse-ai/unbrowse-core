@@ -26,10 +26,6 @@ pub struct PaidLine {
     pub amount: U256,
     pub passed: bool,
     pub holders: Vec<Address>,
-    /// The bounty stake and report the line names (`Bounties.naming`), zero for none (R3.14). A line kept from before
-    /// lines named bounties names none.
-    #[serde(default, skip_serializing_if = "U256::is_zero")]
-    pub bounty: U256,
     pub proof: Vec<FixedBytes<32>>,
 }
 
@@ -51,7 +47,6 @@ impl PaidLine {
             amount: l.amount,
             passed: l.passed,
             holders: l.holders.clone(),
-            bounty: l.bounty,
             proof: proof.clone(),
         })
     }
@@ -69,7 +64,7 @@ impl PaidLine {
     }
 
     pub fn line(&self) -> LeanSettlement::Line {
-        LeanSettlement::Line { index: self.index, entryId: self.entry_id, amount: self.amount, passed: self.passed, holders: self.holders.clone(), bounty: self.bounty }
+        LeanSettlement::Line { index: self.index, entryId: self.entry_id, amount: self.amount, passed: self.passed, holders: self.holders.clone() }
     }
 }
 
