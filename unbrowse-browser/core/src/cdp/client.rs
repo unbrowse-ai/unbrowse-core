@@ -19,6 +19,12 @@ use tokio_tungstenite::Connector;
 
 use super::types::{CdpCommand, CdpError, CdpEvent, CdpMessage};
 
+// Unbrowse fork: what the fork adds to the connection lives in child modules, so this upstream file carries only calls.
+mod in_flight;
+mod relay;
+use in_flight::RequestsInFlight;
+pub use relay::Relay;
+
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<CdpMessage>>>>;
 type WsTx = Arc<
     Mutex<
@@ -155,110 +161,8 @@ fn extract_command_id(msg: &str) -> Option<u64> {
     envelope.id.filter(|id| *id > 0)
 }
 
-/// What a walk reads from the browser: every message, however long it goes without reading. A broadcast keeps its
-/// newest few thousand and drops from the front, and the front of a walk is its document, so this reads the broadcast
-/// as fast as it comes, and holds what it read until asked. It ends when the line closes, which a broadcast never says:
-/// the client keeps its sender for as long as it lives.
-pub struct Relay {
-    rx: mpsc::UnboundedReceiver<Result<RawCdpMessage, u64>>,
-    task: JoinHandle<()>,
-}
-
-impl Relay {
-    pub fn new(mut raw: broadcast::Receiver<RawCdpMessage>, mut closed: watch::Receiver<bool>) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    // What the browser said before the line closed comes first.
-                    biased;
-                    message = raw.recv() => match message {
-                        Ok(message) => {
-                            if tx.send(Ok(message)).is_err() {
-                                return;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(n)) => {
-                            if tx.send(Err(n)).is_err() {
-                                return;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => return,
-                    },
-                    gone = closed.wait_for(|closed| *closed) => {
-                        let _ = gone;
-                        return;
-                    }
-                }
-            }
-        });
-        Self { rx, task }
-    }
-
-    /// Whether the line has closed. What it said before that can still be read.
-    pub fn line_closed(&self) -> bool {
-        self.task.is_finished()
-    }
-
-    /// The next message, `Err` with how many went by unread, or None once the line has closed and all it said is read.
-    pub async fn recv(&mut self) -> Option<Result<RawCdpMessage, u64>> {
-        self.rx.recv().await
-    }
-}
-
-impl Drop for Relay {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
 /// How long a DevTools command waits for its answer by default.
 pub const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// The requests each page has sent and not yet had answered, as seen from the connection's start. CDP has no way to ask
-/// for them, so a network-idle wait subscribing after a click would never hear of the call that click sent.
-#[derive(Default)]
-struct RequestsInFlight(HashMap<String, HashMap<String, std::time::Instant>>);
-
-impl RequestsInFlight {
-    /// How long a request counts as a page still loading. Past this it is a long poll or a stream the page keeps open
-    /// for as long as it lives, and a wait that counted it would never end.
-    const STILL_LOADING: std::time::Duration = std::time::Duration::from_secs(10);
-
-    fn note(&mut self, event: &CdpEvent, now: std::time::Instant) {
-        let request = || event.params.get("requestId").and_then(|id| id.as_str());
-        match (event.method.as_str(), event.session_id.as_deref()) {
-            // A stream has no end to wait for.
-            ("Network.requestWillBeSent", Some(_)) if event.params.get("type").and_then(|t| t.as_str()) == Some("EventSource") => {}
-            ("Network.requestWillBeSent", Some(session)) => {
-                let Some(id) = request() else { return };
-                let page = self.0.entry(session.to_string()).or_default();
-                // A redirect comes under the same id, and is the same wait.
-                page.entry(id.to_string()).or_insert(now);
-                page.retain(|_, sent| now.duration_since(*sent) < Self::STILL_LOADING);
-            }
-            ("Network.loadingFinished" | "Network.loadingFailed", Some(session)) => {
-                if let (Some(page), Some(id)) = (self.0.get_mut(session), request()) {
-                    page.remove(id);
-                }
-            }
-            ("Target.detachedFromTarget", _) => {
-                if let Some(session) = event.params.get("sessionId").and_then(|id| id.as_str()) {
-                    self.0.remove(session);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn of(&self, session_id: &str, now: std::time::Instant) -> std::collections::HashSet<String> {
-        let Some(page) = self.0.get(session_id) else { return Default::default() };
-        page.iter()
-            .filter(|(_, sent)| now.duration_since(**sent) < Self::STILL_LOADING)
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-}
 
 pub struct CdpClient {
     ws_tx: WsTx,
@@ -869,73 +773,7 @@ fn underlying_tcp_stream(
 
 #[cfg(test)]
 mod tests {
-    /// What the page is waiting on, and only that: what ended, what never will, and what went with its page don't count.
-    #[test]
-    fn requests_in_flight_are_those_the_page_still_waits_on() {
-        use super::RequestsInFlight;
-        let event = |method: &str, session: Option<&str>, params: Value| CdpEvent {
-            method: method.to_string(),
-            params,
-            session_id: session.map(String::from),
-        };
-        let sent = |id: &str| event("Network.requestWillBeSent", Some("page"), json!({ "requestId": id, "type": "Fetch" }));
-        let now = std::time::Instant::now();
-        let mut seen = RequestsInFlight::default();
-
-        seen.note(&sent("call"), now);
-        seen.note(&sent("done"), now);
-        seen.note(&event("Network.loadingFinished", Some("page"), json!({ "requestId": "done" })), now);
-        seen.note(&event("Network.requestWillBeSent", Some("page"), json!({ "requestId": "feed", "type": "EventSource" })), now);
-        seen.note(&event("Network.requestWillBeSent", Some("other"), json!({ "requestId": "theirs" })), now);
-        assert_eq!(seen.of("page", now).into_iter().collect::<Vec<_>>(), ["call"]);
-
-        let later = now + RequestsInFlight::STILL_LOADING;
-        assert!(seen.of("page", later).is_empty(), "a call open this long is a long poll");
-
-        seen.note(&event("Target.detachedFromTarget", None, json!({ "sessionId": "other" })), now);
-        assert!(seen.of("other", now).is_empty(), "the page has gone");
-    }
-
     use super::*;
-
-    fn raw(n: usize) -> RawCdpMessage {
-        RawCdpMessage { text: n.to_string(), session_id: None }
-    }
-
-    /// A walk waiting at a page's door reads nothing for seconds. The first thing the browser said, the document, is
-    /// still there when it starts reading, where a broadcast read that late has dropped it.
-    #[tokio::test]
-    async fn a_reader_that_waits_keeps_the_first_thing_the_browser_said() {
-        let (tx, late) = broadcast::channel(16);
-        let (_closed_tx, closed) = watch::channel(false);
-        let mut relay = Relay::new(tx.subscribe(), closed);
-        for n in 0..100 {
-            tx.send(raw(n)).unwrap();
-            tokio::task::yield_now().await;
-        }
-        let mut late = late;
-        assert!(matches!(late.recv().await, Err(broadcast::error::RecvError::Lagged(_))), "a broadcast drops the front");
-        for n in 0..100 {
-            let got = relay.recv().await.unwrap().unwrap();
-            assert_eq!(got.text, n.to_string());
-        }
-    }
-
-    /// A broadcast's sender lives as long as the client, so only this says the line went. What came first is read first.
-    #[tokio::test]
-    async fn a_reader_is_told_the_line_closed_after_what_it_said() {
-        let (tx, _keep) = broadcast::channel(16);
-        let (closed_tx, closed) = watch::channel(false);
-        let mut relay = Relay::new(tx.subscribe(), closed);
-        tx.send(raw(1)).unwrap();
-        tokio::task::yield_now().await;
-        closed_tx.send(true).unwrap();
-        assert_eq!(relay.recv().await.unwrap().unwrap().text, "1");
-        assert!(relay.recv().await.is_none());
-        tokio::task::yield_now().await;
-        assert!(relay.line_closed());
-        drop(tx);
-    }
     use base64::Engine;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use serde_json::json;
