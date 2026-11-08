@@ -347,7 +347,7 @@ route clears it, since the void weight comes out of what its own stake earns (`c
 | Another contributor's fee for a route body | `max_fetch_usdc`, 0.05 USDC a fetch by default; a dearer route is passed over. A body already paid for is reused with no new payment | Settings, or `unbrowse-node max-fetch <usdc>` (0 pays for nothing) |
 | An agent's fees in an epoch, for fetches of other contributors' bodies (the node's own routes count nothing) | the key's cap (`capPerEpoch`), and its expiry | When making the key: the node's own key, the window and `agent new <name> [cap] [days]` start at 5 USDC an epoch (`agent.key_cap`) and 30 days; the owner raises it with `agent cap <index> <usdc>` |
 
-**What a wallet earned, by source** (`earnings`, `app/src/earnings.rs`; both windows' Wallet, Earnings; `unbrowse-node
+**What a wallet earned, by source** (`earnings`, `app/src/earnings.rs`; the window's Money, Earnings; `unbrowse-node
 earnings`). Settlement vests each earner's take of a claim once, so the node splits it back out from the chain's own
 events: from your routes, the contributor share of each `Claimed` line on the wallet's entries, `amount × 55 / 100`
 less that line's `Pooled`, or a skill author's 90%; from serving, the rest of a claim's take; from verifying, each

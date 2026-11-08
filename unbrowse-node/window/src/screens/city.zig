@@ -1,10 +1,10 @@
-//! This node as the film's city (City.tsx): every site an agent has walked
+//! This node as the film's city: every site an agent has walked
 //! is a building, every route a door on it with the chalk U beside it, lit
 //! in Uni's blue once it is listed. Nothing moves on its own. When an agent
 //! calls a route a light leaves that agent for that door, and the door
 //! answers with the call's status and time.
 //!
-//! Drawn in the web window's own units (a 1000-wide street) and scaled to
+//! Drawn in units of its own (a 1000-wide street) and scaled to
 //! the panel, from boxes: nanoui has no paths, so a line is a thin box and a
 //! dotted arc is dots set along the same curve.
 const std = @import("std");
@@ -115,7 +115,7 @@ fn doorOf(buildings: []const Building, route: []const u8) ?Door {
 }
 
 /// The arc a call flies along, up out of the agent's hands, over the street, down onto the door: a cubic Bézier, as
-/// the web window's path.
+/// an SVG path draws it.
 const Arc = struct {
     p: [4][2]f32,
     fn of(fig: Figure, d: Door) Arc {
@@ -215,7 +215,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     for (street.buildings) |b| top = @min(top, GROUND - b.h - 44);
     top = @max(0, top);
 
-    // Scaled to the box's width last frame, as the web window's viewBox scales it; a new width draws once more.
+    // Scaled to the box's width last frame; a new width draws once more.
     const k = a.city_width / W;
     const area = ui.div(c).wFull().h(@round((H - top) * k) + 16).p(8);
     defer area.end();

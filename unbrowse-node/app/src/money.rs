@@ -103,7 +103,7 @@ fn points(x: f64) -> String {
     format!("{x:.2}")
 }
 
-/// Whether the node can take and make payments: the one answer `chain_status`, `money` and so both windows give. The
+/// Whether the node can take and make payments: the one answer `chain_status`, `money` and so the window give. The
 /// devnet is test mode: its money is minted on this machine. A live network pays for real once it has a Settlement to
 /// use; until then payments aren't open there.
 pub fn payments(live: bool, up: bool, settlement_missing: bool, error: bool) -> &'static str {

@@ -22,8 +22,8 @@ an ordinary Arc wallet (§1). It joins the network with that wallet; nobody sign
    puts part of the security hold at risk. It starts at a budget of 0: turning it on asks the owner for one, and the
    node never picks it (spec §76.1 item 3).
 
-The web window's **Welcome** takes a new owner through the start in two steps: 1. Your node is ready. 2. Add $X to
-start.
+The window opens first on the terms, with the choice to keep the node off the network; the node joins only once the
+owner presses Open my node (`window/src/screens/first_run.zig`).
 
 - [1. Install and start](#1-install-and-start)
 - [2. Linking a wallet, optional](#2-linking-a-wallet-optional)
@@ -73,10 +73,9 @@ itself. When you want it anyway:
 | Where | How |
 |---|---|
 | A shell | `unbrowse-node wallet` prints the address, your linked account, the network and what the address holds there, and how to add more when it's short. `unbrowse-node wallet address` prints the address alone, to pipe. `--copy` on either puts it on the clipboard with `pbcopy`, `wl-copy` or `xclip`, or `clip` (`main.rs` `wallet_cli`, `copy_to_clipboard`). Both read the key store, so they work with no node running, and print nothing secret |
-| The web window | Money, Advanced: the Identity panel, with your linked account (`screens/Money.tsx`). It has a copy button (`parts/Address.tsx`) |
-| The native window | the sidebar, shortened, with Copy address (`window/src/shell.zig`, `wallet.zig` `shortAddress`); Money's Identity panel (`wallet.zig` `identity`) |
+| The window | the sidebar, shortened, with Copy address (`window/src/shell.zig`, `wallet.zig` `shortAddress`); Money's Identity panel (`wallet.zig` `identity`) |
 
-Both windows read it from the `identity` owner command, not the network, so it shows while payments aren't open.
+The window reads it from the `identity` owner command, not the network, so it shows while payments aren't open.
 
 ---
 
@@ -120,7 +119,7 @@ draw on its deposit; `unbrowse-node nodes`, run before unlinking, lists them.
   in place of an API key. These events name the node's address and your account's address, never a site, route or
   input. A node with no link sends none. [PRIVACY.md](../PRIVACY.md) says the same.
 
-**Where to link one.** The web window: Settings, "Linked wallet". The native window: Money, Advanced, "Link a wallet".
+**Where to link one.** The window: Money, Advanced, "Link a wallet".
 A shell: `unbrowse-node sign-in`.
 
 **Advanced: the account underneath, and bringing your own.** The account is a wallet Privy keeps for you, and the

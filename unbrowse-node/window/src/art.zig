@@ -1,5 +1,5 @@
-//! The web window's art, drawn here too: the U mark and Uni, the film's
-//! robot, in its moods (app/ui/src/art, embedded by build.zig). Uni is the
+//! The window's art: the U mark and Uni, the film's robot, in its moods
+//! (src/art, embedded by build.zig). Uni is the
 //! face of what the node is doing; the word beside it carries the meaning.
 const std = @import("std");
 const nanoui = @import("nanoui");

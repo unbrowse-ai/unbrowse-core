@@ -72,8 +72,8 @@ jobs:
           VERSION: ${{ steps.next.outputs.version }}
         run: node .github/scripts/npm-preflight.mjs "$VERSION"
 
-  # The programs for each machine, built on it: the node, `unb`, the browser and the window. A Mac's are Unbrowse.app
-  # (with the web window's build inside); Linux's and Windows' the four programs in one folder.
+  # The programs for each machine, built on it: the node, `unb`, the browser and the window. A Mac's are Unbrowse.app;
+  # Linux's and Windows' the four programs in one folder.
   programs:
     name: Programs (${{ matrix.platform }})
     needs: version
@@ -148,14 +148,6 @@ jobs:
         working-directory: unbrowse-browser/cli
         run: cargo build --release --locked
 
-      - if: startsWith(matrix.platform, 'darwin')
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.3
-      - if: startsWith(matrix.platform, 'darwin')
-        name: Build the web window
-        working-directory: unbrowse-node/app/ui
-        run: bun install --frozen-lockfile && bun run build
       - if: startsWith(matrix.platform, 'darwin')
         name: Build Unbrowse.app
         working-directory: unbrowse-node/window
