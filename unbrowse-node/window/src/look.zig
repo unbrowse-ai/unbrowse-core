@@ -150,14 +150,20 @@ pub fn header(c: *ui.Context, t: []const u8, description: []const u8) Header {
     return .{ .row = r };
 }
 
+/// Ends `d` and whatever is still open inside it, so a builder closes what it opened whichever of its steps ran.
+fn endThrough(d: ui.Div) void {
+    const stack = &d.c.stack;
+    while (stack.items.len > 1 and stack.items[stack.items.len - 1] != d.index) d.c.end();
+    d.end();
+}
+
 /// A panel, as Quartz's: a grey frame with its header on the grey and the
 /// content in one white group 4px inside it. Draw the body, then `end`.
 pub const Panel = struct {
     box: ui.Div,
-    /// Ends the body `panelBody` opened, then the frame.
+    /// Ends the body `panelBody` opened (or the header, if none was), then the frame.
     pub fn end(p: Panel) void {
-        p.box.c.end();
-        p.box.end();
+        endThrough(p.box);
     }
 };
 
@@ -221,8 +227,9 @@ pub const Item = struct {
     pub fn right(it: Item) void {
         it.words.end();
     }
+    /// Ends the item, its words too if `right` never did.
     pub fn end(it: Item) void {
-        it.row.end();
+        endThrough(it.row);
     }
 };
 
@@ -291,20 +298,27 @@ pub fn toggle(c: *ui.Context, v: *bool) bool {
 
 // ---- buttons ----
 
-pub fn primary(c: *ui.Context, s: []const u8, opts: struct { disabled: bool = false, loading: bool = false, size: kit.Size = .sm }) bool {
-    return kit.button(c, s, .{ .variant = .primary, .size = opts.size, .disabled = opts.disabled, .loading = opts.loading }).clicked;
+/// What every button takes. With no size, each kind has its own: small, a ghost extra small.
+pub const Button = struct { disabled: bool = false, loading: bool = false, size: ?kit.Size = null };
+
+fn press(c: *ui.Context, s: []const u8, variant: kit.Variant, default: kit.Size, opts: Button) bool {
+    return kit.button(c, s, .{ .variant = variant, .size = opts.size orelse default, .disabled = opts.disabled, .loading = opts.loading }).clicked;
 }
 
-pub fn secondary(c: *ui.Context, s: []const u8, opts: struct { disabled: bool = false, loading: bool = false, size: kit.Size = .sm }) bool {
-    return kit.button(c, s, .{ .variant = .default, .size = opts.size, .disabled = opts.disabled, .loading = opts.loading }).clicked;
+pub fn primary(c: *ui.Context, s: []const u8, opts: Button) bool {
+    return press(c, s, .primary, .sm, opts);
 }
 
-pub fn ghost(c: *ui.Context, s: []const u8, opts: struct { disabled: bool = false, size: kit.Size = .xs }) bool {
-    return kit.button(c, s, .{ .variant = .ghost, .size = opts.size, .disabled = opts.disabled }).clicked;
+pub fn secondary(c: *ui.Context, s: []const u8, opts: Button) bool {
+    return press(c, s, .default, .sm, opts);
 }
 
-pub fn danger(c: *ui.Context, s: []const u8, opts: struct { disabled: bool = false, loading: bool = false }) bool {
-    return kit.button(c, s, .{ .variant = .danger, .size = .sm, .disabled = opts.disabled, .loading = opts.loading }).clicked;
+pub fn ghost(c: *ui.Context, s: []const u8, opts: Button) bool {
+    return press(c, s, .ghost, .xs, opts);
+}
+
+pub fn danger(c: *ui.Context, s: []const u8, opts: Button) bool {
+    return press(c, s, .danger, .sm, opts);
 }
 
 // ---- tables ----
@@ -415,9 +429,9 @@ pub fn bullets(c: *ui.Context, lines: []const []const u8) void {
     for (lines) |l| small(c, c.print("•  {s}", .{l}));
 }
 
-/// A copy button labelled `button` for `value`, when there is one: it goes to the clipboard and a toast says so.
-pub fn copyButton(c: *ui.Context, toaster: *kit.Toaster, button: []const u8, value: []const u8, said: []const u8) void {
-    if (value.len > 0 and ghost(c, button, .{})) {
+/// A copy button labelled `name` for `value`, when there is one: it goes to the clipboard and a toast says so.
+pub fn copyButton(c: *ui.Context, toaster: *kit.Toaster, name: []const u8, value: []const u8, said: []const u8) void {
+    if (value.len > 0 and ghost(c, name, .{})) {
         c.clipboard.write(c.clipboard.ctx, value);
         toaster.push(.{ .status = .success, .title = said, .duration = 2 });
     }
