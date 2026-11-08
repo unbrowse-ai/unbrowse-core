@@ -701,9 +701,9 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
         }
         route.judged = old.judged;
         route.write |= route.judged.writes;
-        // What feeds the call's inputs is the site's, not the walk's: kept for each input the call still takes.
-        let feeds = old.feeds.into_iter().filter(|f| route.inputs.iter().any(|i| i.name == f.input));
-        route.feeds = feeds.collect();
+        // What lists the call's records is the site's, not the walk's: kept while each value it fills is still in the call.
+        let still = |f: &crate::feeds::Feed| f.binds.iter().all(|b| route.graph.steps.get(b.step).is_some_and(|s| s.fields.iter().any(|x| x.loc == b.at)));
+        route.feeds = old.feeds.into_iter().filter(still).collect();
     }
     write_route(&route)?;
     Ok((route, true))
