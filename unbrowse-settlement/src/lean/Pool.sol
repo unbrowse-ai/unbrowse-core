@@ -119,10 +119,6 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
         return _out(usdcIn, reserveUsdc, reserveUnb);
     }
 
-    function quoteUsdcIn(uint256 unbOut) external view returns (uint256) {
-        return _in(unbOut, reserveUsdc, reserveUnb);
-    }
-
     /// @notice The USDC `swapUnbForUsdc(unbIn, …)` would pay right now, after the fee.
     function quoteUsdcOut(uint256 unbIn) external view returns (uint256) {
         return _out(unbIn, reserveUnb, reserveUsdc);
@@ -134,14 +130,6 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
         if (amountIn == 0 || rIn == 0 || rOut == 0) return 0;
         uint256 net = amountIn * (BPS - FEE_BPS);
         return net * rOut / (rIn * BPS + net);
-    }
-
-    /// @dev The least `amountIn` whose `_out` is at least `amountOut` (Uniswap v2's getAmountIn), or the largest number
-    ///      when the pool doesn't hold that much.
-    function _in(uint256 amountOut, uint256 rIn, uint256 rOut) private pure returns (uint256) {
-        if (amountOut == 0) return 0;
-        if (rIn == 0 || amountOut >= rOut) return type(uint256).max;
-        return rIn * amountOut * BPS / ((rOut - amountOut) * (BPS - FEE_BPS)) + 1;
     }
 
     // ─────────────────────────────────────────────────────────────── swaps

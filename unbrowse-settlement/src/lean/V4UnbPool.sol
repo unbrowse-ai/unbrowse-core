@@ -140,31 +140,11 @@ contract V4UnbPool is IUnbPool {
     /// @notice The UNB `swapUsdcForUnb(usdcIn, …)` pays right now: the hook's share comes off first, the rest swaps at
     ///         the LP fee across the pool's ticks. Zero when nothing would be bought, or when the pool can't take all
     ///         of `usdcIn` (the swap then reverts).
-    function quoteUnbOut(uint256 usdcIn) public view returns (uint256 unbOut) {
+    function quoteUnbOut(uint256 usdcIn) external view returns (uint256 unbOut) {
         uint256 net = usdcIn - _hookCut(usdcIn);
         if (net == 0 || net > uint256(type(int256).max)) return 0;
-        (uint256 used, uint256 out) = _walk(-int256(net));
+        (uint256 used, uint256 out) = _walk(net);
         return used == net ? out : 0;
-    }
-
-    /// @notice The least USDC whose `quoteUnbOut` is at least `unbOut`: the USDC an exact-output swap of `unbOut`
-    ///         takes, grossed up by the hook's share; `type(uint256).max` when the pool can't pay that much UNB.
-    function quoteUsdcIn(uint256 unbOut) external view returns (uint256 usdcIn) {
-        if (unbOut == 0) return 0;
-        if (unbOut > uint256(type(int256).max)) return type(uint256).max;
-        (uint256 net, uint256 out) = _walk(int256(unbOut));
-        if (out < unbOut) return type(uint256).max;
-        // The least x with x − ⌈x·f⌉ ≥ net: x − ⌈x·f⌉ = ⌊x·(1 − f)⌋, so x = ⌈net / (1 − f)⌉.
-        usdcIn = FullMath.mulDivRoundingUp(net, BPS, BPS - inFeeBps);
-        // Exact-output and exact-input round apart by a unit at most a step; settle it against the swap's own quote,
-        // upwards so the answer always buys `unbOut`, and down so it is the least that does.
-        for (uint256 i; i < 4 && quoteUnbOut(usdcIn) < unbOut; ++i) {
-            ++usdcIn;
-        }
-        if (quoteUnbOut(usdcIn) < unbOut) return type(uint256).max;
-        for (uint256 i; i < 4 && usdcIn > 1 && quoteUnbOut(usdcIn - 1) >= unbOut; ++i) {
-            --usdcIn;
-        }
     }
 
     /// @dev What the hook takes of `usdcIn`, rounded up as it rounds.
@@ -224,17 +204,16 @@ contract V4UnbPool is IUnbPool {
         uint256 amountOut;
     }
 
-    /// @dev v4's swap loop (`Pool.swap`) for a buy of UNB, without writing anything: `amountSpecified` below zero is
-    ///      exact USDC in after the hook's share, above zero exact UNB out. Returns the USDC the swap takes (fees in)
-    ///      and the UNB it pays. The swap runs to v4's price bound, as `swapUsdcForUnb` does; a swap that reaches it
-    ///      first takes less than it was given, or pays less than it was asked.
-    function _walk(int256 amountSpecified) private view returns (uint256 amountIn, uint256 amountOut) {
+    /// @dev v4's swap loop (`Pool.swap`) for a buy of UNB with exactly `netIn` USDC, the hook's share already off,
+    ///      without writing anything. Returns the USDC the swap takes (fees in) and the UNB it pays. The swap runs to
+    ///      v4's price bound, as `swapUsdcForUnb` does; a swap that reaches it first takes less than it was given.
+    function _walk(uint256 netIn) private view returns (uint256 amountIn, uint256 amountOut) {
         bool zeroForOne = _usdcIs0;
         (uint160 sqrtP, int24 tick, uint24 protocolFee) = _slot0();
         uint256 pFee = zeroForOne ? protocolFee.getZeroForOneFee() : protocolFee.getOneForZeroFee();
         uint24 swapFee = pFee == 0 ? lpFee : ProtocolFeeLibrary.calculateSwapFee(uint16(pFee), lpFee);
         uint160 limit = zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1;
-        Step memory s = Step(sqrtP, tick, _liquidity(), amountSpecified, 0, 0);
+        Step memory s = Step(sqrtP, tick, _liquidity(), -int256(netIn), 0, 0);
         int24 spacing = _tickSpacing;
         while (s.remaining != 0 && s.sqrtP != limit) {
             uint160 start = s.sqrtP;
@@ -249,8 +228,7 @@ contract V4UnbPool is IUnbPool {
                 s.sqrtP, SwapMath.getSqrtPriceTarget(zeroForOne, sqrtNext, limit), s.liquidity, s.remaining, swapFee
             );
             unchecked {
-                if (amountSpecified > 0) s.remaining -= int256(stepOut);
-                else s.remaining += int256(stepIn + feeAmount);
+                s.remaining += int256(stepIn + feeAmount);
             }
             s.amountIn += stepIn + feeAmount;
             s.amountOut += stepOut;
