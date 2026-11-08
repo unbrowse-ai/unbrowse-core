@@ -347,11 +347,12 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             } else {
                 route.fields.clone()
             };
-            // The fields the routes this answer feeds read their values from come back too, since `next` points at them,
-            // and so does what kind each of those records is, for the caller to pick which to read.
+            // A list `next` reads further comes back whole: the caller's next step is to pick one of its records, by
+            // whatever it judges, and `next` points at its fields. The fields the routes it feeds read from outside any
+            // list (a company's number over its filings) come back too.
             let mut defaults = defaults;
-            let fed = next.iter().flat_map(|n| n.inputs.values()).filter_map(|from| from["field"].as_str().map(String::from));
-            for f in fed.chain(crate::feeds::kinds(&v, &next)) {
+            let outside = next.iter().flat_map(|n| n.inputs.values()).filter(|from| from["in"] == "answer").filter_map(|from| from["field"].as_str().map(String::from));
+            for f in crate::feeds::lists_read_further(&next).into_iter().chain(outside) {
                 if !defaults.contains(&f) {
                     defaults.push(f);
                 }
