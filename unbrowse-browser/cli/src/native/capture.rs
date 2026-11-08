@@ -5,18 +5,13 @@
 //! entry, cookies included) and one per agent action, with the values it typed. Nothing has to
 //! be started or stopped; the node reads the log.
 
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
 use serde_json::{json, Value};
 
 use super::actions::{har_entry_to_json, DaemonState, HarContentMode};
 
 // The engine's capture primitives live in agent-browser-core: the node links
 // the same library instead of driving a daemon over a socket.
-pub use agent_browser_core::capture::{now_secs, CaptureLog, CAPTURE_DIR_ENV, LOGGED_ACTIONS, SETTLE};
+pub use agent_browser_core::capture::{now_secs, CaptureLog, LOGGED_ACTIONS};
 
 /// Opens the session's log on the first command when capture is configured, and keeps request
 /// recording on, with text bodies, for as long as it is.

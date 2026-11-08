@@ -7,7 +7,7 @@ use std::process::{exit, Command, ExitStatus, Stdio};
 const LAST_KNOWN_GOOD_URL: &str =
     "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 
-pub use agent_browser_core::paths::{find_installed_chrome, get_browsers_dir};
+pub use agent_browser_core::paths::get_browsers_dir;
 
 fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
