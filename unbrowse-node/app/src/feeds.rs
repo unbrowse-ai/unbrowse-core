@@ -11,8 +11,8 @@
 //!
 //! - **as values**: a field of the record holds one of the route's values, whole, with its separators dropped
 //!   (`0001477333-26-000061` for `000147733326000061`), or as the same number (`0001477333` for `1477333`). The values
-//!   looked for are the route's input defaults and its constants shaped like ids (with a digit, or long, and never a
-//!   plain word). A value the call was itself asked with doesn't anchor a record: an answer that says back what it was
+//!   looked for are the route's input defaults and its constants shaped like ids (with a digit in them: a piece made
+//!   of words, `best-of`, says what the address is, not which record). A value the call was itself asked with doesn't anchor a record: an answer that says back what it was
 //!   asked is no list of what to ask next.
 //! - **as an address**: a field holds a link to the route's own address, with every fixed word of it the same. An
 //!   address made only of values fixes nothing, so it never matches on shape alone.
@@ -245,11 +245,11 @@ fn slots(route: &Route) -> Vec<Slot> {
     out
 }
 
-/// A value shaped like an id: no spaces, not an address, three characters or more with a digit or six or more, and
-/// never a plain word (`listing`, `Archives`), which an address uses for what it is, not for which record.
+/// A constant shaped like an id: three characters or more with a digit in them, no spaces, not an address. A piece of an
+/// address made of words (`listing`, `best-of`, `Archives`) says what the address is, not which record.
 fn id_like(v: &str) -> bool {
     let n = v.chars().count();
-    (3..=128).contains(&n) && !v.contains(char::is_whitespace) && !v.contains("://") && !a_plain_word(v) && (v.chars().any(|c| c.is_ascii_digit()) || n >= MIN_TRACEABLE)
+    (3..=128).contains(&n) && !v.contains(char::is_whitespace) && !v.contains("://") && !a_plain_word(v) && v.chars().any(|c| c.is_ascii_digit())
 }
 
 type Values = HashMap<(usize, Loc), String>;
@@ -283,7 +283,8 @@ fn edge(called: &Route, other: &Route, read: &Read, base: Option<&url::Url>, ask
     }
     let (mut feed, anchor) = best?;
     let list = read.lists.iter().find(|l| l.at == feed.records)?;
-    let values = |r: usize| -> Option<Values> { feed.binds.iter().map(|b| Some(((b.step, b.at.clone()), value_of(b, list, r, read, base, asked)?))).collect() };
+    let bound = feed.clone();
+    let values = |r: usize| -> Option<Values> { bound.binds.iter().map(|b| Some(((b.step, b.at.clone()), value_of(other, &bound, b, list, r, read, base, asked)?))).collect() };
     let Some(anchor) = anchor else { return Some((feed, Values::new(), None)) };
     let first = values(anchor).unwrap_or_default();
     if public {
@@ -296,7 +297,7 @@ fn edge(called: &Route, other: &Route, read: &Read, base: Option<&url::Url>, ask
             })
             .collect();
     }
-    let ids = constants_bound(other, &feed);
+    let ids = constants_bound(other, &bound);
     let differs = |v: &Values| ids.iter().any(|b| v.get(&(b.step, b.at.clone())) != first.get(&(b.step, b.at.clone())));
     let second = (!first.is_empty()).then(|| (0..list.records.len()).filter(|r| *r != anchor).filter_map(values).find(differs)).flatten();
     Some((feed, first, second))
@@ -371,13 +372,21 @@ fn by_link(step: usize, shape: &Shape, list: &List, base: Option<&url::Url>) -> 
     best
 }
 
-/// The value `b` takes from record `r` of `list`.
-fn value_of(b: &Bind, list: &List, r: usize, read: &Read, base: Option<&url::Url>, asked: &HashMap<String, String>) -> Option<String> {
+/// The value `b` takes from record `r` of `list`, for `feed` into `route`. A link gives one only when it is an address
+/// of the step's shape, its ids the step's own but for those the feed fills: a record's other links (a tag's page, a
+/// label's) say nothing of the record the route reads.
+#[allow(clippy::too_many_arguments)]
+fn value_of(route: &Route, feed: &Feed, b: &Bind, list: &List, r: usize, read: &Read, base: Option<&url::Url>, asked: &HashMap<String, String>) -> Option<String> {
     let raw = match &b.from {
         Source::Record { field } => list.records.get(r)?.iter().find(|(k, _)| full(&list.at, k) == *field).map(|(_, v)| v.clone())?,
         Source::Answer { field } => read.top.iter().find(|(k, _)| k == field)?.1.clone(),
         Source::Asked { input } => asked.get(input)?.clone(),
     };
+    if matches!(b.fit, Fit::Piece { .. }) {
+        let shape = Shape::of(route, b.step, &route.graph.steps.get(b.step)?.url)?;
+        let filled: Vec<usize> = feed.binds.iter().filter(|x| x.step == b.step).filter_map(|x| if let Loc::Path(k) = x.at { Some(k) } else { None }).collect();
+        shape.fits(&link(base, &raw)?).filter(|got| shape.ids_but(got, &filled))?;
+    }
     b.fit.read(&raw, base).filter(|v| !v.is_empty())
 }
 
@@ -405,11 +414,11 @@ fn constant_at(route: &Route, step: usize, at: &Loc) -> Option<String> {
 /// inputs, or a constant this answer holds as it is. A list's other records are never read through one record's ids.
 fn offer(route: &Route, f: &Feed, read: &Read, base: Option<&url::Url>, asked: &HashMap<String, String>) -> Option<Next> {
     let list = read.lists.iter().find(|l| l.at == f.records)?;
-    let first = (0..list.records.len()).find(|r| f.binds.iter().all(|b| value_of(b, list, *r, read, base, asked).is_some()))?;
+    let first = (0..list.records.len()).find(|r| f.binds.iter().all(|b| value_of(route, f, b, list, *r, read, base, asked).is_some()))?;
     let mut inputs = BTreeMap::new();
     let mut example = BTreeMap::new();
     for b in &f.binds {
-        let v = value_of(b, list, first, read, base, asked)?;
+        let v = value_of(route, f, b, list, first, read, base, asked)?;
         match input_at(&route.graph, b.step, &b.at) {
             Some(name) => {
                 let mut said = serde_json::to_value(&b.from).ok()?;
@@ -631,7 +640,12 @@ impl Shape {
     }
 
     fn same_ids(&self, got: &[String]) -> bool {
-        got.iter().zip(&self.pieces).all(|(g, p)| !matches!(p, Piece::Id(v) if v != g))
+        self.ids_but(got, &[])
+    }
+
+    /// Whether `got` has the step's own ids at every piece but those at `filled`.
+    fn ids_but(&self, got: &[String], filled: &[usize]) -> bool {
+        got.iter().zip(&self.pieces).enumerate().all(|(k, (g, p))| filled.contains(&k) || !matches!(p, Piece::Id(v) if v != g))
     }
 }
 
@@ -1011,6 +1025,34 @@ mod tests {
         assert_eq!(feed.binds, vec![Bind { step: 0, at: Loc::Path(2), from: Source::Record { field: "data.results[].card.id".into() }, fit: Fit::Same }]);
         assert_eq!(pending[0].second[&(0, Loc::Path(2))], "1468000001");
         assert_eq!(name_for(&feed.binds[0], &one.graph.steps[0].url), "id");
+    }
+
+    /// An archive's links include its labels' pages, as many pieces long as a post's. Only a post's own address says
+    /// which post: a label's page never fills the post's input.
+    #[test]
+    fn a_link_of_another_shape_fills_nothing() {
+        store::scratch_home("feeds-other-shape");
+        let post = route("post", "blog.example", "https://blog.example/2021/04/{path[2]}", json!([constant(0, "2021"), constant(1, "04"), path_input(2, "post", "dog-cafes.html")]), json!([input("post", "dog-cafes.html")]));
+        store::save_route(&post).unwrap();
+        let archive = route("archive", "blog.example", "https://blog.example/2021/04/", json!([]), json!([]));
+        let answer = json!({ "links": [{ "url": "https://blog.example/search/label/Europe%20with%20a%20Dog" }, { "url": "/2021/04/dog-cafes.html" }, { "url": "/2021/04/beach-days.html" }] });
+        let (next, _) = follow(&archive, &answer, &none());
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert_eq!(next[0].example, BTreeMap::from([("post".into(), "dog-cafes.html".into())]));
+    }
+
+    /// A hyphenated word in an address (`best-of`) is the address's own word, and the address keeps its shape.
+    #[test]
+    fn a_word_with_a_hyphen_is_no_id() {
+        store::scratch_home("feeds-hyphen");
+        let guide = route("guide", "dogs.example", "https://dogs.example/best-of/{path[1]}", json!([constant(0, "best-of"), path_input(1, "guide", "dog-parks-2026")]), json!([input("guide", "dog-parks-2026")]));
+        store::save_route(&guide).unwrap();
+        let index = route("index", "dogs.example", "https://dogs.example/best-of", json!([]), json!([]));
+        let answer = json!({ "links": [{ "url": "https://dogs.example/best-of/dog-cafes-2026" }, { "url": "https://dogs.example/adopt" }] });
+        let (next, _) = follow(&index, &answer, &none());
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert_eq!(next[0].example, BTreeMap::from([("guide".into(), "dog-cafes-2026".into())]));
+        assert!(!id_like("best-of") && id_like("1477333") && id_like("0001477333-26-000061") && !id_like("04"));
     }
 
     /// The same value in every record is the list's, not a record's id: it stays the route's own.
