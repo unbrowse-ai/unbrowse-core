@@ -2129,9 +2129,7 @@ mod tests {
         assert_eq!(sent_to_sibling(true), None, "someone else's step on a sibling host");
         assert_eq!(sent_to_sibling(false).as_deref(), Some("sid=host-only-secret"), "the node's own walk of the site");
     }
-    /// A stand-in for a site that walls every plain request, and a browser, as a script, whose page's fetch answers 200
-    /// or fails: it logs each request the browser was told to make.
-    #[cfg(unix)]
+
     /// A credential the jar holds, still inside the life its line gave, is not what a refusal is about: the call does
     /// not open a browser to earn the same cookie again. One that lapsed (or is absent) is the visit's.
     #[test]
@@ -2156,6 +2154,8 @@ mod tests {
         assert!(holds_the_credential(&jar, &meta, &door), "a session cookie");
     }
 
+    /// A stand-in for a site that walls every plain request, and a browser, as a script, whose page's fetch answers 200
+    /// or fails: it logs each request the browser was told to make.
     #[cfg(unix)]
     fn a_walled_site(answer: &str, name: &str) -> (Runner, std::path::PathBuf, std::sync::Arc<std::sync::Mutex<usize>>) {
         use std::os::unix::fs::PermissionsExt;
