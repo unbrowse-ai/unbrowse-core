@@ -27,7 +27,8 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::store::{self, Route, Settings, ShareMode};
-use crate::{chain, recipe, Node};
+use crate::{chain, recipe};
+use crate::node::Node;
 use crate::sync::Locked;
 
 /// In `used` mode, a route that passed on this many different days has earned a listing.
@@ -230,7 +231,7 @@ async fn blocked(node: &Node) -> Option<Blocked> {
     if !node.unlocked() {
         return Some(Blocked::Locked);
     }
-    if !crate::network_on() {
+    if !crate::terms::network_on() {
         return Some(Blocked::NetworkOff);
     }
     if let Err(error) = node.chain.deployed() {
@@ -295,7 +296,7 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
             store::tell_once(&today_path(), &format!("sharing: nothing more is listed by itself until today's count can be kept: {e}"));
             break;
         }
-        match crate::list_route(node, id.clone()).await {
+        match crate::commands::list_route(node, id.clone()).await {
             Ok(_) => {
                 state().failed.remove(&id);
                 listed.push(id);
@@ -489,7 +490,7 @@ pub async fn delist_all(node: &std::sync::Arc<Node>) -> Result<Vec<String>, Stri
     let mut done = Vec::new();
     let mut failed = None;
     for r in store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)) {
-        match crate::delist_route(node, r.id.clone()).await {
+        match crate::commands::delist_route(node, r.id.clone()).await {
             Ok(_) => done.push(r.id),
             Err(e) => {
                 failed.get_or_insert(format!("delisting {}: {e}", r.id));

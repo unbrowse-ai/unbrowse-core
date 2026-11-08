@@ -1694,7 +1694,7 @@ pub fn learn_goal(walks: &Walks, url: &str, goal: &str) -> Result<(Route, &'stat
 
 /// The same, for agent `who`, with the walk reported to `eye` as it happens.
 /// `node` opens the vault, should the walk find the site asking for a sign-in the node knows.
-pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str), Unlearned> {
+pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::node::Node>) -> Result<(Route, &'static str), Unlearned> {
     let id = walk_id(url);
     eye(Eye::Started { walk: id.clone(), url: url.to_string(), goal: goal.to_string(), agent: who.to_string() });
     let mut r = pick_and_keep(walks, url, goal, who, &id, eye, node);
@@ -1814,7 +1814,7 @@ fn sign_in_asked(trace: &Trace, url: &str, site: &str) -> Option<unbrowse_learn:
     crate::setups::load(site).into_iter().find(|s| s.kind == unbrowse_learn::setup::Kind::SignIn && url::Url::parse(&s.page).ok().is_some_and(|p| same(&p, &landed.url)))
 }
 
-fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str), Unlearned> {
+fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink, node: Option<&crate::node::Node>) -> Result<(Route, &'static str), Unlearned> {
     if let Some(why) = unwalkable(url, &store::load_settings().excluded) {
         return Err(Unlearned::Unwalkable(why));
     }

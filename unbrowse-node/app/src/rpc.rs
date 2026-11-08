@@ -632,7 +632,7 @@ pub(crate) mod tests {
     use crate::{chain, store, testchain};
 
     /// A devnet of the test's own, started the way a node starts one, forking nothing.
-    async fn devnet(name: &str) -> (std::path::PathBuf, std::sync::Arc<crate::Node>) {
+    async fn devnet(name: &str) -> (std::path::PathBuf, std::sync::Arc<crate::node::Node>) {
         let home = testchain::home(name);
         std::env::set_var("UNBROWSE_DEVNET_PORT", testchain::free_port().to_string());
         std::env::set_var("UNBROWSE_DEVNET_FORK", "none");
@@ -705,7 +705,7 @@ pub(crate) mod tests {
         cut.set(false);
         let booting = tokio::spawn({
             let n = n.clone();
-            async move { crate::start_chain(&n).await }
+            async move { crate::boot::start_chain(&n).await }
         });
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(n.chain_error.locked().is_some(), "the chain's status says why it isn't up");

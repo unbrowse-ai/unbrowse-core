@@ -744,7 +744,7 @@ fn say_stayed(why: String) {
 /// it), so its peers hear it is going and the program it becomes is admitted afresh when it connects. Leaving can't be
 /// undone in a running process, so a release is checked before the node leaves; if starting it still fails, the node
 /// starts this same program over, which joins again. Only when that fails too does it stay up off the network, saying so.
-fn restart_when_idle(node: &crate::Node, rt: &tokio::runtime::Handle, exe: PathBuf, into: String) {
+fn restart_when_idle(node: &crate::node::Node, rt: &tokio::runtime::Handle, exe: PathBuf, into: String) {
     let started = std::time::Instant::now();
     while waits_on(IN_FLIGHT.load(Ordering::SeqCst), crate::hands::owner_busy(), started.elapsed()) {
         std::thread::sleep(Duration::from_secs(5));
@@ -783,7 +783,7 @@ fn at_its_path(exe: PathBuf) -> PathBuf {
 
 /// The owner's restart: into the newest version unpacked here, else this same program, once no call is in flight.
 /// The version it restarts into.
-pub fn restart(node: &Arc<crate::Node>) -> Result<String, String> {
+pub fn restart(node: &Arc<crate::node::Node>) -> Result<String, String> {
     let (into, exe) = match waiting().filter(|_| released()) {
         Some(w) => w,
         None => (RUNNING.to_string(), at_its_path(std::env::current_exe().map_err(|e| format!("this node's program: {e}"))?)),
@@ -1109,7 +1109,7 @@ fn now() -> u64 {
 }
 
 /// The node's place for a rollout: its owner's channel, and its identity once the key is open.
-fn place(node: Option<&crate::Node>) -> Place {
+fn place(node: Option<&crate::node::Node>) -> Place {
     let chosen = store::load_settings().update_channel.as_deref().and_then(Channel::parse);
     let seed = node.and_then(|n| n.identity.read().ok()?.as_ref()?.as_ref().ok().map(|v| v.address.clone()));
     Place { chosen, seed, now: now() }
@@ -1132,7 +1132,7 @@ impl Drop for Checking {
 }
 
 /// One check, its result said in the status: the version unpacked, if there was a newer one for this node.
-pub fn check_now(node: Option<&crate::Node>) -> Result<Option<(String, PathBuf)>, String> {
+pub fn check_now(node: Option<&crate::node::Node>) -> Result<Option<(String, PathBuf)>, String> {
     let machine = platform().ok_or("this machine has no released package")?;
     let checking = Checking::started();
     let r = check(&registry(), &builtin_root(), RUNNING, machine, &versions(), &place(node));
@@ -1159,7 +1159,7 @@ pub fn check_now(node: Option<&crate::Node>) -> Result<Option<(String, PathBuf)>
 
 /// The owner's `unbrowse update`: checks now, whether or not updates are on, and restarts into a newer release once no
 /// call is in flight. A build the release didn't make never updates itself.
-pub fn update_now(node: &Arc<crate::Node>) -> Result<Status, String> {
+pub fn update_now(node: &Arc<crate::node::Node>) -> Result<Status, String> {
     if !released() {
         return Err("this node was built from source, so it doesn't update itself".into());
     }
@@ -1175,7 +1175,7 @@ pub fn update_now(node: &Arc<crate::Node>) -> Result<Status, String> {
 }
 
 /// Checks now and every six hours; restarts into a newer version once no call is in flight.
-pub fn run(node: Arc<crate::Node>) {
+pub fn run(node: Arc<crate::node::Node>) {
     if platform().is_none() {
         return;
     }

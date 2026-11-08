@@ -26,7 +26,8 @@
 use alloy::primitives::Address;
 use serde::Serialize;
 
-use crate::{agents, chain, link, store, St};
+use crate::{agents, chain, link, store};
+use crate::node::St;
 
 /// A call the owner's wallet sends, as any wallet takes one: where to, and the calldata.
 #[derive(Serialize)]
@@ -365,7 +366,7 @@ mod tests {
         let attacker_keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::KeyStore::set(&attacker_keys, &attacker.credential().to_bytes()).unwrap();
         let n = testchain::node("forged");
-        let me = crate::identity(&n).unwrap().address;
+        let me = crate::node::identity(&n).unwrap().address;
         link::set_node(&me);
         n.chain.start().await.expect("the devnet");
         chain::faucet(&n.chain, &attacker_keys, 20.0).await.unwrap();
@@ -427,7 +428,7 @@ mod tests {
         };
 
         let a = testchain::node("a");
-        link::set_node(&crate::identity(&a).unwrap().address);
+        link::set_node(&crate::node::identity(&a).unwrap().address);
         a.chain.start().await.expect("the devnet");
         chain::faucet(&a.chain, &wallet_keys, 20.0).await.unwrap();
         let ka = agents::ensure_first(a.keys.as_ref(), 0).unwrap().unwrap();
@@ -461,7 +462,7 @@ mod tests {
             let _ = std::fs::copy(home_a.join("devnet").join(f), home_b.join("devnet").join(f));
         }
         let b = testchain::node("b");
-        link::set_node(&crate::identity(&b).unwrap().address);
+        link::set_node(&crate::node::identity(&b).unwrap().address);
         b.chain.start().await.expect("the same devnet");
         let kb = agents::ensure_first(b.keys.as_ref(), 0).unwrap().unwrap();
         assert_ne!(ka.address, kb.address, "each node has its own key");

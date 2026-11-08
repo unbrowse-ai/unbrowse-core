@@ -115,9 +115,16 @@ pub fn cli(args: &[String]) -> i32 {
     }
 }
 
+
+/// Whether the node joins the peer network: the current terms acknowledged, and the owner not keeping it off.
+pub fn network_on() -> bool {
+    standing(&store::load_settings()) == Standing::Joins
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::local::accept_terms;
 
     fn settings(terms_accepted: Option<&str>, peer_network: bool) -> Settings {
         Settings { terms_accepted: terms_accepted.map(Into::into), peer_network, ..Settings::default() }
@@ -151,5 +158,15 @@ mod tests {
     #[test]
     fn the_version_asked_about_is_the_latest_the_documents_carry() {
         assert_eq!(TERMS_VERSION, version_of(TERMS).max(version_of(PRIVACY)));
+    }
+
+    #[test]
+    fn a_node_is_on_the_network_only_once_its_owner_answers_and_doesnt_keep_it_off() {
+        store::scratch_home("terms-answer");
+        assert!(!network_on(), "a new node holds off");
+        accept_terms(true).unwrap();
+        assert!(!network_on(), "kept off");
+        accept_terms(false).unwrap();
+        assert!(network_on());
     }
 }

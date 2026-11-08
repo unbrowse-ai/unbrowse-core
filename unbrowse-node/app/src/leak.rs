@@ -17,7 +17,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::store::{self, Activity};
-use crate::{recipe, Node};
+use crate::{recipe};
+use crate::node::Node;
 use crate::sync::Locked;
 
 /// The bodies this node's detector flagged, or that the chain once proved to leak (`taken_down`): none is ever fetched,

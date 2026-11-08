@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{store, telemetry, Node};
+use crate::{store, telemetry};
+use crate::node::Node;
 use crate::sync::Locked;
 
 /// Where reports go, unless `UNBROWSE_REPORTS_URL` says otherwise.

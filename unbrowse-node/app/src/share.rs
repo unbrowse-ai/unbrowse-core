@@ -29,7 +29,8 @@ use unbrowse_learn::egress::Egress;
 use unbrowse_learn::Class;
 use unbrowse_net::{Bodies, Change, ChangeKind, FetchError, Heard, PeerId, Providers, Registry, Standing};
 
-use crate::{chain, listing, network, peers, recipe, store, Node};
+use crate::{chain, listing, network, peers, recipe, store};
+use crate::node::Node;
 use crate::sync::Locked;
 
 /// What one node keeps in memory about other nodes' bodies.
@@ -1299,8 +1300,8 @@ mod tests {
         let id = unbrowse_core::load_or_create(&keys).unwrap();
         let node = Node {
             keys: Box::new(keys),
-            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
-            info: crate::NodeInfo { name: "n".into(), version: "test".into(), api_port: 0, dev: true },
+            identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::node::NodeInfo { name: "n".into(), version: "test".into(), api_port: 0, dev: true },
             walks: crate::learn::Walks::default(),
             chain: chain::Chain::default(),
             chain_error: std::sync::Mutex::new(None),
@@ -2065,8 +2066,8 @@ mod tests {
             let id = unbrowse_core::load_or_create(&keys).unwrap();
             Arc::new(Node {
                 keys: Box::new(keys),
-                identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
-                info: crate::NodeInfo { name: name.into(), version: "test".into(), api_port, dev: true },
+                identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
+                info: crate::node::NodeInfo { name: name.into(), version: "test".into(), api_port, dev: true },
                 walks: crate::learn::Walks::default(),
                 chain: chain::Chain::default(),
                 chain_error: std::sync::Mutex::new(None),
@@ -2349,8 +2350,8 @@ mod tests {
             x.on(|n| async move {
                 crate::testchain::sign_in(&n);
                 // A node the window opens on is one that has run before: its key wasn't made this run.
-                let me = crate::identity(&n).unwrap().address;
-                *n.identity.writing() = Some(Ok(crate::IdentityView { address: me, created: false }));
+                let me = crate::node::identity(&n).unwrap().address;
+                *n.identity.writing() = Some(Ok(crate::node::IdentityView { address: me, created: false }));
                 tokio::spawn(async move { crate::api::serve(n, door, "owner".into()).await });
             });
             let secs = std::env::var("UNBROWSE_HOLD_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
@@ -2672,7 +2673,7 @@ mod tests {
         // the entry live moments ago, which it would take for LIVE_FOR: it hears of the delist and reads the chain at
         // once instead, and drops the copy within seconds. Its next call sends the shop nothing.
         let t = std::time::Instant::now();
-        a.on(|n| async move { crate::delist_route(&n, "route-items".into()).await.unwrap() });
+        a.on(|n| async move { crate::commands::delist_route(&n, "route-items".into()).await.unwrap() });
         let dropped = {
             let entry = entry.clone();
             d.on(move |_| async move {
