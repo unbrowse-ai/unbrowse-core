@@ -1,7 +1,6 @@
-//! The look: the film's paper and ink, as the painted landing page wears them (landing-painted's styles.css): paper
-//! for the ground, ink for text and outlines, one tone step up for a surface with no shadow, the film's night for the
-//! dark appearance with Uni's cyan for what is running. As a nanoui theme, its dark twin, and the few parts every
-//! screen is made of: page headers, panels, rows, status words, wells and tables.
+//! The look: Quartz's light palette (the film's ink #1F2550 on white, a cool canvas behind) as a nanoui theme, its
+//! dark twin, the painted landing page's motion, and the few parts every screen is made of: page headers, panels,
+//! rows, status words, wells and tables.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
@@ -50,46 +49,43 @@ pub const Extra = struct {
     warn: Color,
     fail_text: Color,
     selected: Color,
-    /// A panel's outer frame, the tone its header sits on: a step between the sheet and the paper.
+    /// A panel's outer frame, the grey its header sits on: lighter than the well (Quartz's --surface-frame).
     panel: Color,
 };
 
-/// The film's ink and paper, and its night.
-const ink = Color.hex(0x2b2233);
-const paper = Color.hex(0xf3ebdc);
-const cream = Color.hex(0xfff5e2);
-const night = Color.hex(0x0b1024);
+const ink = Color.hex(0x1f2550);
+const cream = Color.hex(0xfbf8f0);
 
 pub const light: ui.Theme = .{
     .dark = false,
-    .background = paper,
-    .surface = .hex(0xfffbf3),
+    .background = .hex(0xf4f6fb),
+    .surface = .white,
     .surface_hover = ink.alpha(0.05),
     .text = ink,
-    .muted = .hex(0x675d6e),
-    .border = .hex(0xdccfb8),
+    .muted = ink.alpha(0.66),
+    .border = ink.alpha(0.16),
     .accent = ink,
-    .accent_hover = .hex(0x463c4f),
-    .accent_text = .hex(0xfffbf3),
-    .track = .hex(0xdccfb8),
-    .knob = .hex(0xfffbf3),
-    .danger = .hex(0xb3302a),
-    .success = .hex(0x1f6e46),
-    .shadow = ink.alpha(0.10),
+    .accent_hover = .hex(0x323a6e),
+    .accent_text = .white,
+    .track = .hex(0xd5d8e4),
+    .knob = .white,
+    .danger = .hex(0xd9412f),
+    .success = .hex(0x2c8a62),
+    .shadow = ink.alpha(0.12),
 };
 
 pub const dark: ui.Theme = .{
     .dark = true,
-    .background = night,
-    .surface = .hex(0x18204a),
+    .background = .hex(0x14183b),
+    .surface = .hex(0x1f2550),
     .surface_hover = cream.alpha(0.08),
     .text = cream,
-    .muted = .hex(0xaaa4c4),
-    .border = .hex(0x3a4380),
+    .muted = cream.alpha(0.66),
+    .border = cream.alpha(0.18),
     .accent = cream,
-    .accent_hover = .hex(0xe6dcc6),
-    .accent_text = night,
-    .track = .hex(0x2a3366),
+    .accent_hover = .hex(0xe6e2d6),
+    .accent_text = ink,
+    .track = .hex(0x3a4176),
     .knob = cream,
     .danger = .hex(0xec5a48),
     .success = .hex(0x4cc08e),
@@ -97,35 +93,35 @@ pub const dark: ui.Theme = .{
 };
 
 const extra_light: Extra = .{
-    .canvas = paper,
-    .well = .hex(0xefe4cf),
-    .frame = .hex(0xdccfb8),
-    .hair = .hex(0xe9dfcb),
-    .text2 = .hex(0x4f4558),
-    .text3 = .hex(0x675d6e),
-    .run = .hex(0x1f5eff),
-    .warn = .hex(0x92400e),
+    .canvas = .hex(0xf4f6fb),
+    .well = .hex(0xeef1f8),
+    .frame = ink.alpha(0.14),
+    .hair = ink.alpha(0.08),
+    .text2 = ink.alpha(0.80),
+    .text3 = ink.alpha(0.66),
+    .run = .hex(0x2f55d8),
+    .warn = .hex(0x8a5a0a),
     .fail_text = .hex(0xb3302a),
-    .selected = ink.alpha(0.08),
-    .panel = .hex(0xf7f0e2),
+    .selected = ink.alpha(0.09),
+    .panel = .hex(0xf5f7fb),
 };
 
 const extra_dark: Extra = .{
-    .canvas = night,
-    .well = .hex(0x1f2766),
-    .frame = .hex(0x2a3366),
-    .hair = .hex(0x232b5a),
-    .text2 = .hex(0xd8d2e6),
-    .text3 = .hex(0xaaa4c4),
-    .run = .hex(0x3fe0f2),
+    .canvas = .hex(0x14183b),
+    .well = .hex(0x272e63),
+    .frame = cream.alpha(0.20),
+    .hair = cream.alpha(0.10),
+    .text2 = cream.alpha(0.80),
+    .text3 = cream.alpha(0.66),
+    .run = .hex(0x7fa4ff),
     .warn = .hex(0xe8b45a),
     .fail_text = .hex(0xf08a7c),
-    .selected = cream.alpha(0.10),
-    .panel = .hex(0x141b3f),
+    .selected = cream.alpha(0.12),
+    .panel = .hex(0x232a5a),
 };
 
 /// The palette for the system's appearance: the window's theme follows it,
-/// and the view swaps in the film's colors at the top of every frame.
+/// and the view swaps in Quartz's colors at the top of every frame.
 pub fn apply(c: *ui.Context) void {
     c.theme = if (c.theme.dark) dark else light;
 }

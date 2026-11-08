@@ -42,7 +42,6 @@ pub fn view(a: *App, c: *ui.Context) void {
     const root = ui.div(c).row().sizeFull().bg(x.canvas);
     {
         defer root.end();
-        paper(c);
         sidebar(a, c);
         const main = ui.div(c).column().grow().hFull().minW(0);
         defer main.end();
@@ -118,20 +117,6 @@ fn shortcuts(a: *App, c: *ui.Context) void {
 /// The digit that opens the `i`th screen: 1 to 9, then 0.
 fn screenKey(i: usize) u21 {
     return if (i == 9) '0' else @intCast('1' + i);
-}
-
-/// The film's paper under the sidebar and the top bar, its fibres and stains, as the painted landing page is laid on
-/// it. Two by two tiles of it cover any window up to 2048 points; the night has no paper.
-fn paper(c: *ui.Context) void {
-    if (c.theme.dark) return;
-    const ground = ui.div(c).absolute().offset(0, 0).sizeFull().clip().column();
-    defer ground.end();
-    for (0..2) |row| {
-        ui.key(c, if (row == 0) "paper-0" else "paper-1");
-        const r = ui.div(c).row();
-        defer r.end();
-        for (0..2) |_| _ = ui.image(c, .{ .key = "paper", .bytes = art.paper, .max_width = 1024, .max_height = 1024, .radius = 0, .scale = 0.5 });
-    }
 }
 
 fn sidebar(a: *App, c: *ui.Context) void {
