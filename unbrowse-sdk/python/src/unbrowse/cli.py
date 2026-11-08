@@ -85,7 +85,8 @@ def make_runnable(d: Path, programs: Iterable[str]) -> None:
             if f.exists() and not os.access(f, os.X_OK):
                 f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         except OSError:
-            pass
+            # Read-only: they keep the mode they came with, and running one says so if that isn't enough.
+            continue
 
 
 def open_app() -> int:

@@ -152,6 +152,9 @@ def no_agent_token() -> UnbrowseError:
 def send(base_url: str, token: Optional[str], method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float], raw: bool = False) -> Any:
     """One request to the node: the answer as JSON, or with ``raw`` the open response itself (a stream, a picture),
     which the caller closes. Without a token it goes unsigned, for a proxy in front of the node that signs it."""
+    # The node is reached over HTTP; any other scheme (file:, ftp:) would read something else entirely.
+    if not base_url.startswith(("http://", "https://")):
+        raise error_for(f"the node's address is http:// or https://, not {base_url!r}", 0, "unreachable")
     headers = {"authorization": f"Bearer {token}"} if token else {}
     data = None
     if body is not None:
