@@ -120,6 +120,16 @@ pub async fn grant(node: St<'_>) -> Result<Grant, String> {
         calls.push(Call { to: format!("{to:#x}"), data: format!("{data}"), what: format!("Lets {} on this node pay up to {} USDC an epoch from your wallet's deposit, and nothing else: it signs no listing", a.name, a.cap_usdc) });
     }
     calls.extend(identity_calls(node, w).await?);
+    // What the wallet's listings earned is the wallet's (R6.1), and only the wallet withdraws it: Settlement pays a
+    // vested claim to its sender.
+    if crate::listing::shared_wallet(chain::owner_address(node.key()?)?, Some(w)).is_some() {
+        let (_, vested) = wallet_bond(node, w).await?;
+        if vested > 0.0 {
+            use alloy::sol_types::SolCall;
+            let data: alloy::primitives::Bytes = chain::LeanSettlement::withdrawVestedCall {}.abi_encode().into();
+            calls.push(Call { to: format!("{:#x}", d.settlement), data: format!("{data}"), what: format!("Withdraws to your wallet the {vested} USDC its listings earned that has vested") });
+        }
+    }
     let deposit_usdc = chain::spendable_usdc(&node.chain, w).await?;
     Ok(Grant { wallet: w.to_checksum(None), settlement: format!("{:#x}", d.settlement), deposit_usdc, calls })
 }
@@ -311,6 +321,21 @@ pub struct OwnerNodes {
     /// When the soonest of the wallet's grants to this node's keys runs out, once that is within a week: the owner
     /// renews it in one step (`wallet_renew`). None while nothing is due.
     pub renew_by: Option<u64>,
+    /// The wallet's one bond, in UNB (R6.1): every node under the wallet lists behind it.
+    pub bond_unb: f64,
+    /// What the wallet's claims have vested, in USDC, for the wallet to withdraw itself (`wallet_grant` gives the call).
+    pub vested_usdc: f64,
+}
+
+/// The wallet's one bond, in UNB, and what its claims have vested, in USDC (R6.1): what every node under it lists and
+/// earns behind, read from Settlement as the wallet's own.
+async fn wallet_bond(node: St<'_>, w: Address) -> Result<(f64, f64), String> {
+    let d = node.chain.deployed()?;
+    let p = crate::rpc::ProviderBuilder::new().connect_http(chain::url());
+    let s = chain::LeanSettlement::new(d.settlement, &p);
+    let bond = s.bondOf(w).call().await.map_err(|e| e.to_string())?.bond;
+    let vested = s.vestedOf(w).call().await.map_err(|e| e.to_string())?;
+    Ok((chain::unb_f(bond), d.usdc_f(vested)))
 }
 
 pub async fn list(node: St<'_>) -> Result<OwnerNodes, String> {
@@ -331,7 +356,8 @@ pub async fn list(node: St<'_>) -> Result<OwnerNodes, String> {
             name: here.map(|a| a.name.clone()),
         });
     }
-    Ok(OwnerNodes { wallet: w.to_checksum(None), deposit_usdc: chain::spendable_usdc(&node.chain, w).await?, keys, renew_by: renew_due(node, w).await })
+    let (bond_unb, vested_usdc) = wallet_bond(node, w).await?;
+    Ok(OwnerNodes { wallet: w.to_checksum(None), deposit_usdc: chain::spendable_usdc(&node.chain, w).await?, keys, renew_by: renew_due(node, w).await, bond_unb, vested_usdc })
 }
 
 #[cfg(test)]

@@ -1571,6 +1571,26 @@ test "before the account's permission runs out, Money's Advanced asks to renew i
     try std.testing.expect(!t.containsText("runs out on"));
 }
 
+test "under a linked wallet, Money says what the wallet's routes earned and its one bond, which the wallet withdraws itself" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
+    defer t.deinit();
+    a.go(.wallet);
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
+    a.store.put(.owner_nodes, "{\"wallet\":\"0xfeed\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":null,\"bond_unb\":40,\"vested_usdc\":1.5}");
+    t.settle(1);
+    try std.testing.expect(!t.containsText("Your wallet's own"));
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
+    t.settle(1);
+    try std.testing.expect(t.containsText("Your wallet's own: 1.50 USDC from your routes ready to withdraw, and a security hold of 40.00 UNB"));
+    try std.testing.expect(t.containsText("Your wallet withdraws them itself"));
+}
+
 test "Money shows the listings waiting for the owner's wallet, in plain words, and signs them only in the browser" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);

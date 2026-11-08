@@ -92,13 +92,16 @@ also serves other nodes and joins a peer network should not hold every account y
   (R1.12, R1.18). In the code the node's root key is the wallet: it registers the ERC-8004 identity, holds the deposit,
   bond and earnings, and signs every write. The owner's Privy wallet only signs a link to the node, kept off chain in
   `~/.unbrowse/owner.json`; it holds nothing and pays for nothing ([MONEY.md §1](../MONEY.md#1-three-balances)).
-- **One identity per node.** A second node of the same owner registers its own identity; each runs as index 0
-  (`peers::INDEX`). The spec allows 16 nodes under one identity (R7.22). Several nodes of one wallet now share its
-  deposit and keep their own keys and caps (above), but not its identity: a listing is signed by the wallet that holds
-  the identity (`Listings`), and the node doesn't hold the owner's key. A key the wallet granted signs no listing and is
-  no fraud evidence, so a stolen node key costs at most its cap: the owner decided this on issue #184, reversing spec
-  §76.2 item 1. Lines the wallet pays don't count as checks of the node's own stake either, because the
-  court takes a check only from the line's payer.
+- **One identity per wallet.** Every node linked to a wallet the owner confirmed lists, serves and earns under the
+  wallet's one identity (R1.12, R7.22; `listing::lister`), so its entries, reputation, bond and payouts are the
+  wallet's (R6.1). A listing is signed by the wallet that holds the identity (`Listings`), never by a key it granted,
+  which is no fraud evidence either, so a stolen node key costs at most its cap (issue #184). A node that doesn't hold
+  the wallet's key asks the owner to sign each listing: the window's Money shows them in plain words and signs them on
+  the sign-in page with the wallet's provider; nothing is shared until the wallet signs. Each node keeps its own peer
+  ID at its own place in the identity's metadata, up to 16 (`peers::shared_place`), which the wallet writes, as it
+  registers the identity if it has none (`wallet_grant`'s calls). Owner decided, 8 November 2026: nodes under one wallet share its identity, and the owner's wallet signs each listing (keeping issue #184). Lines the wallet pays don't count as
+  checks of the node's own stake, because the court takes a check only from the line's payer, and a node under the
+  wallet stakes nothing of its own by use (`autostake::stakes_by_use`).
 - **The wallet sends its own grants.** R1.20 has the app grant the key automatically. Settlement takes `authorizeAgent`
   only from the payer, so a node paying from the owner's wallet needs the wallet to send that call: from the CLI's
   `cast send` lines, or, once the website does it, from the sign-in page. A key the wallet hasn't granted pays from the

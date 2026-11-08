@@ -377,6 +377,7 @@ pub fn types() -> Map<String, Value> {
             all(json!({
                 "wallet": s(), "deposit_usdc": num(), "renew_by": { "type": ["integer", "null"] },
                 "keys": list(obj(json!({ "agent": s(), "cap_usdc": num(), "expiry": int(), "revoked": yes(), "spent_usdc": num(), "this_node": yes(), "name": s_null() }), &["agent", "cap_usdc", "expiry", "revoked", "spent_usdc", "this_node", "name"])),
+                "bond_unb": num(), "vested_usdc": num(),
             })),
         ),
         (

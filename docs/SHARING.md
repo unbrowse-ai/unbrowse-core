@@ -105,8 +105,14 @@ a new devnet or another network starts with none. Listing the same body again ch
 
 1. Refuse the owner's own routes and another contributor's bodies; compile the body (`of_route`), refusing what can't
    be shared, before anything is written.
-2. `listing::publish`: sign with the node's own wallet's key, under its own identity (a key the owner's wallet granted
-   signs no listing: the owner decided issue #184, reversing spec §76.2 item 1), price it in its terms (the on-chain fee if the wallet set one, else `STARTING_FEE`), keep it, and put
+2. `listing::publish`: sign it under the identity the node lists as (`listing::lister`). A node linked to a wallet
+   the owner confirmed lists under that wallet's one identity (R1.12, R7.22), and only the wallet's own key signs a
+   listing, never a key it granted (issue #184): the node that holds the wallet's key signs as it lists; any other keeps
+   the listing unsigned, under no root and spread nowhere, until the owner's wallet signs it (`listings_to_sign`, the
+   window's Money, `listings_sign` on the sign-in page, `listing_sign`). A node with no wallet linked signs with its own
+   key under its own identity. Each node other than the wallet's own takes versions from a place of its own
+   (`listing::first_version`), so two nodes never ask the wallet to sign two bodies under one version, which would be
+   fraud (R6.15 (a)). Price it in its terms (the on-chain fee if the wallet set one, else `STARTING_FEE`), keep it, and put
    it under a root: the reserve's poster's (R2.20) or the node's own `postRoot`. Nothing is written to the chain for the
    listing itself; the body's first claim shows it (`showAndClaim`). A delisted body credited to this wallet is
    relisted (`relistEntry`).
