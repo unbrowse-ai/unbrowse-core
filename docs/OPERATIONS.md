@@ -445,7 +445,7 @@ jobs that can't.
 
 | Workflow | Trigger | Jobs and runners |
 |---|---|---|
-| `ci.yml` (CI) | push to `main`, pull requests, by hand | `sdk-typescript`, `sdk-python` (3.9, 3.13), `ui`, `telemetry`, `settlement` on `blacksmith-2vcpu-ubuntu-2404`; `engine` on `blacksmith-4vcpu-ubuntu-2404`; `node` and `window` on `blacksmith-6vcpu-macos-latest`; `elsewhere` on `blacksmith-4vcpu-ubuntu-2204` and `blacksmith-4vcpu-windows-2025` |
+| `ci.yml` (CI) | push to `main`, pull requests, by hand | `sdk-typescript`, `sdk-python` (3.9, 3.13), `ui`, `dashboard`, `launcher`, `telemetry`, `settlement` on `blacksmith-2vcpu-ubuntu-2404`; `engine` on `blacksmith-4vcpu-ubuntu-2404`; `node` and `window` on `blacksmith-6vcpu-macos-latest`; `elsewhere` on `blacksmith-4vcpu-ubuntu-2204` and `blacksmith-4vcpu-windows-2025` |
 | `release.yml` (Release) | CI passing on a push to `main`, by hand, PR dry runs | §2 |
 | `qa.yml` | non-draft pull requests, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
 | `claude.yml`, `claude-review.yml` | `@claude` mentions, pull requests | `blacksmith-2vcpu-ubuntu-2404` |

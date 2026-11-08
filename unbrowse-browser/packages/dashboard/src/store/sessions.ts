@@ -2,19 +2,23 @@
 
 import { type Setter, atom } from "jotai";
 import { useCallback, useEffect, useRef } from "react";
+import { useSetAtom } from "jotai/react";
 import { useAtomCallback } from "jotai/utils";
 import type { SessionInfo } from "@/types";
-import { type ExecResult, execCommand, killSession, sessionArgs } from "@/lib/exec";
+import { execCommand, killSession, sessionArgs } from "@/lib/exec";
+import { runCli } from "@/lib/cli-output";
+import { settingsKey } from "@/lib/session-settings";
 import { getDashboardApiPath, getSessionTabsPath } from "@/lib/dashboard-routes";
 import { tabCacheAtom, engineCacheAtom } from "@/store/tabs";
-import { streamTabsAtom, streamEngineAtom } from "@/store/stream";
-import { forgetChatFor } from "@/store/chat-book";
+import { sessionSettingsAtom } from "@/store/session-settings";
 import {
   type ClosingSessions,
+  type GoneSession,
   type PendingSession,
+  chatsToForget,
   endSession,
   nextActivePort,
-  omitPorts,
+  omitKeys,
   settleClosing,
   settlePending,
   stalePorts,
@@ -48,6 +52,9 @@ export const closingSessionsAtom = atom<ClosingSessions>({});
 
 /** Why the last close or kill was refused. */
 export const sessionErrorAtom = atom("");
+
+/** Set by `useSessionsSync`, so this store needs no chat code of its own. */
+const forgetChatAtom = atom<{ forget: (session: string) => void }>({ forget: () => {} });
 
 // ---------------------------------------------------------------------------
 // Derived atoms
@@ -113,11 +120,11 @@ export const createSessionAtom = atom(
       args.push("--engine", engine);
     }
     args.push("open", "https://agent-browser.dev");
-    const result = await execCommand(args);
-    if (!result.success) {
+    const result = await runCli(args);
+    if (!result.ok) {
       set(pendingSessionsAtom, (prev) => prev.filter((p) => p.session !== name));
       killSession(name);
-      return parseExecError(result) || "Failed to create session";
+      return result.error;
     }
     const answeredAt = Date.now();
     set(pendingSessionsAtom, (prev) =>
@@ -127,25 +134,31 @@ export const createSessionAtom = atom(
   },
 );
 
-function parseExecError(result: ExecResult): string {
-  if (result.stderr) return result.stderr;
-  if (result.stdout) {
-    try {
-      const json = JSON.parse(result.stdout);
-      if (json.error) return json.error;
-    } catch {
-      // stdout wasn't JSON
-    }
-  }
-  return "";
-}
+/**
+ * Drops what is kept for sessions that are gone: their tabs and engine by port,
+ * their settings by name and port, and their chat by name. `listed` is the
+ * sessions still live.
+ */
+const forgetSessionsAtom = atom(
+  null,
+  (get, set, { gone, listed }: { gone: GoneSession[]; listed: Set<string> }) => {
+    if (gone.length === 0) return;
+    const ports = gone.map((g) => g.port);
+    set(tabCacheAtom, (prev) => omitKeys(prev, ports));
+    set(engineCacheAtom, (prev) => omitKeys(prev, ports));
+    set(sessionSettingsAtom, (prev) => omitKeys(prev, gone.map((g) => settingsKey(g.session, g.port))));
+    const { forget } = get(forgetChatAtom);
+    for (const name of chatsToForget(gone, listed)) forget(name);
+  },
+);
 
 /** Runs a close or kill, leaving "Closing..." only while it can still be true. */
 function endNamedSession(
   set: Setter,
-  name: string,
+  gone: GoneSession,
   end: () => Promise<{ ok: boolean; error?: string }>,
 ): Promise<void> {
+  const name = gone.session;
   const unmark = (prev: ClosingSessions) => {
     const { [name]: _gone, ...rest } = prev;
     return rest;
@@ -159,14 +172,11 @@ function endNamedSession(
       set(closingSessionsAtom, unmark);
       set(sessionErrorAtom, `${name}: ${why}`);
     },
-    ended: () => forgetChatFor(name),
+    ended: () => set(forgetSessionsAtom, { gone: [gone], listed: new Set<string>() }),
   });
 }
 
-const closeCommand = (name: string) => async () => {
-  const result = await execCommand(sessionArgs(name, "close"));
-  return { ok: result.success, error: parseExecError(result) };
-};
+const closeCommand = (name: string) => () => runCli(sessionArgs(name, "close"));
 
 const killCommand = (name: string) => async () => {
   const result = await killSession(name);
@@ -174,22 +184,20 @@ const killCommand = (name: string) => async () => {
 };
 
 export const closeSessionAtom = atom(null, (get, set, port: number) => {
-  const sessions = get(sessionsAtom);
-  const s = sessions.find((x) => x.port === port)?.session;
-  if (s) endNamedSession(set, s, closeCommand(s));
+  const s = get(sessionsAtom).find((x) => x.port === port);
+  if (s) endNamedSession(set, s, closeCommand(s.session));
 });
 
 export const killSessionAtom = atom(null, (get, set, port: number) => {
-  const sessions = get(sessionsAtom);
-  const s = sessions.find((x) => x.port === port)?.session;
-  if (s) endNamedSession(set, s, killCommand(s));
+  const s = get(sessionsAtom).find((x) => x.port === port);
+  if (s) endNamedSession(set, s, killCommand(s.session));
 });
 
 export const closeAllSessionsAtom = atom(null, (get, set) => {
   const sessions = get(sessionsAtom);
   for (const s of sessions) {
     if (!s.pending && !s.closing) {
-      endNamedSession(set, s.session, closeCommand(s.session));
+      endNamedSession(set, s, closeCommand(s.session));
     }
   }
 });
@@ -232,8 +240,10 @@ const reconcileSessionsAtom = atom(null, (_get, set, listed: Set<string> | null)
 // Sync hook
 // ---------------------------------------------------------------------------
 
-export function useSessionsSync(pollInterval = 5000) {
+export function useSessionsSync(forgetChat: (session: string) => void, pollInterval = 5000) {
   const failCountRef = useRef(0);
+  const setForgetChat = useSetAtom(forgetChatAtom);
+  useEffect(() => setForgetChat({ forget: forgetChat }), [forgetChat, setForgetChat]);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const portOwnersRef = useRef<Record<number, string>>({});
 
@@ -257,13 +267,10 @@ export function useSessionsSync(pollInterval = 5000) {
             // Reconcile pending/closing
             reconcile(new Set(data.map((s) => s.session)));
 
-            // What was cached for a port that changed hands isn't this session's
-            const { owners, stale } = stalePorts(portOwnersRef.current, data);
+            // What was kept for a port that changed hands isn't this session's
+            const { owners, gone } = stalePorts(portOwnersRef.current, data);
             portOwnersRef.current = owners;
-            if (stale.length > 0) {
-              set(tabCacheAtom, (prev) => omitPorts(prev, stale));
-              set(engineCacheAtom, (prev) => omitPorts(prev, stale));
-            }
+            set(forgetSessionsAtom, { gone, listed: new Set(data.map((s) => s.session)) });
 
             // Seed engine cache from session list
             const engineCache = get(engineCacheAtom);

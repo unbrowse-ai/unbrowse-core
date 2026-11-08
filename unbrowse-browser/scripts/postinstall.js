@@ -142,7 +142,6 @@ function writeInstallMethod() {
 }
 
 async function main() {
-  // Check if a working binary is already here
   if (existsSync(binaryPath) && runs(binaryPath)) {
     console.log(`✓ Native binary ready: ${binaryName}`);
 
@@ -245,7 +244,7 @@ function showInstallReminder() {
     console.log('    agent-browser install --with-deps');
   }
   console.log('');
-  console.log('  You can skip this if you use --cdp, --provider, --engine, or --executable-path.');
+  console.log('  You can skip this if you use --cdp, --engine, or --executable-path.');
   console.log('');
 }
 
@@ -258,7 +257,7 @@ function isGlobalInstall() {
   try {
     const prefix = execSync('npm prefix -g', { encoding: 'utf8' }).trim();
     const modules = platform() === 'win32' ? join(prefix, 'node_modules') : join(prefix, 'lib', 'node_modules');
-    return realpathSync(join(modules, 'agent-browser')) === realpathSync(projectRoot);
+    return realpathSync(join(modules, packageJson.name)) === realpathSync(projectRoot);
   } catch {
     return false; // npm not available, or no global package
   }

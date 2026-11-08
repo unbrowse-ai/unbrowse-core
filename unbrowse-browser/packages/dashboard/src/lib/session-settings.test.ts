@@ -5,17 +5,12 @@ import {
   confirmSetting,
   settingsFor,
   settingsKey,
-  whyFailed,
   withSetting,
 } from "./session-settings";
+import type { CliRead } from "./cli-output";
 
-const took = { success: true, exit_code: 0, stdout: '{"success":true}', stderr: "" };
-const refused = {
-  success: false,
-  exit_code: 1,
-  stdout: '{"success":false,"data":null,"error":"Browser not launched"}',
-  stderr: "",
-};
+const took: CliRead<unknown> = { ok: true, value: null };
+const refused: CliRead<unknown> = { ok: false, error: "Browser not launched" };
 
 /** The way the panels use it: a book, a key, and the setting asked for. */
 async function ask(book: SettingsBook, key: string, res: typeof took) {
@@ -48,7 +43,7 @@ describe("a setting the dashboard asks for", () => {
 
   test("nothing is claimed while the command runs", async () => {
     const { seenDuringCommand } = await ask({}, "a:1", took);
-    expect(seenDuringCommand!).toEqual({});
+    expect(seenDuringCommand as SettingsBook | null).toEqual({});
   });
 });
 
@@ -76,13 +71,5 @@ describe("a setting across sessions", () => {
   test("a new session under an old name starts from the defaults", () => {
     const book = withSetting({}, settingsKey("a", 1), { offline: true });
     expect(settingsFor(book, settingsKey("a", 7)).offline).toBe(false);
-  });
-});
-
-describe("why a command failed", () => {
-  test("stderr first, then the response's error, then something plain", () => {
-    expect(whyFailed({ ...refused, stderr: "no daemon" })).toBe("no daemon");
-    expect(whyFailed(refused)).toBe("Browser not launched");
-    expect(whyFailed({ ...refused, stdout: "" })).toBe("The command failed");
   });
 });

@@ -1,14 +1,14 @@
 "use client";
 
 import { useRef, useEffect, useState, useCallback, useMemo } from "react";
-import { useAtomValue } from "jotai/react";
+import { useAtom, useAtomValue } from "jotai/react";
 import { useChat } from "@ai-sdk/react";
 import { Streamdown } from "streamdown";
-import { chatModelAtom, availableModelsAtom } from "@/store/chat";
-import { chatFor, clearChatFor, loadChatFor, saveChatFor } from "@/store/chat-book";
+import { availableModelsAtom, selectedModelAtom } from "@/store/chat";
+import { chatFor, clearChatFor } from "@/store/chat-book";
 import { activeSessionNameAtom } from "@/store/sessions";
 import { ModelSelector } from "@/components/model-selector";
-import { compactMessages, isCompactionMessage } from "@/lib/chat-compaction";
+import { isCompactionMessage } from "@/lib/chat-compaction";
 import { shikiTheme } from "@/lib/shiki-theme";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
@@ -245,8 +245,6 @@ function ContextMeter({ used, total }: { used: number; total: number }) {
   );
 }
 
-const DEFAULT_MODEL = "anthropic/claude-sonnet-4.6";
-
 function useTimeAgo(ts: number | undefined) {
   const [, setTick] = useState(0);
   useEffect(() => {
@@ -307,17 +305,12 @@ export function ChatPanel() {
   const [dismissedError, setDismissedError] = useState<Error | undefined>();
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const defaultModel = useAtomValue(chatModelAtom);
-  const [selectedModel, setSelectedModel] = useState<string>(defaultModel || DEFAULT_MODEL);
+  const [selectedModel, setSelectedModel] = useAtom(selectedModelAtom);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const sessionName = useAtomValue(activeSessionNameAtom);
   const chatId = sessionName || "default";
   const messageTimestamps = useRef<Record<string, number>>({});
-
-  useEffect(() => {
-    if (defaultModel) setSelectedModel(defaultModel);
-  }, [defaultModel]);
 
   const chat = chatFor(chatId);
   const { messages, sendMessage, stop, status, setMessages, error } = useChat({ chat });
@@ -369,20 +362,6 @@ export function ChatPanel() {
     scrollToBottom();
   }, [messages, visibleError, scrollToBottom]);
 
-  // A chat with messages of its own, such as one mid-turn, is already current.
-  useEffect(() => {
-    if (chat.messages.length > 0) return;
-    const stored = loadChatFor(chatId);
-    if (stored.length > 0) setMessages(stored);
-  }, [chat, chatId, setMessages]);
-
-  // An empty chat saves nothing: clearing and closing remove the entry themselves,
-  // and a chat not yet restored must not wipe what it is about to read.
-  useEffect(() => {
-    if (isLoading || messages.length === 0) return;
-    saveChatFor(chatId, chat, messages);
-  }, [messages, isLoading, chatId, chat]);
-
   const addImages = useCallback((files: FileList | null) => {
     if (!files) return;
     const images = Array.from(files).filter((f) => f.type.startsWith("image/"));
@@ -408,21 +387,15 @@ export function ChatPanel() {
       const dt = new DataTransfer();
       for (const img of pendingImages) dt.items.add(img.file);
       const files = dt.files.length > 0 ? dt.files : undefined;
-      sendMessage({ text: input, files }, { body: { model: selectedModel } });
+      sendMessage({ text: input, files });
       setInput("");
       setPendingImages((prev) => {
         for (const p of prev) URL.revokeObjectURL(p.preview);
         return [];
       });
     },
-    [input, isLoading, sendMessage, pendingImages, selectedModel],
+    [input, isLoading, sendMessage, pendingImages],
   );
-
-  useEffect(() => {
-    if (isLoading) return;
-    const compacted = compactMessages(messages);
-    if (compacted) setMessages(compacted);
-  }, [isLoading, messages, setMessages]);
 
   const handleClear = useCallback(() => {
     setMessages([]);
@@ -501,7 +474,7 @@ export function ChatPanel() {
                   <button
                     key={s}
                     type="button"
-                    onClick={() => sendMessage({ text: s }, { body: { model: selectedModel } })}
+                    onClick={() => sendMessage({ text: s })}
                     className="text-[10px] px-2 py-1 rounded-md border bg-secondary/50 text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
                   >
                     {s}
