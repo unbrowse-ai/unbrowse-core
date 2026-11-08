@@ -10,7 +10,7 @@ const mac = builtin.os.tag == .macos;
 const objc = nanoui.objc;
 
 /// What a link can be at most: the node reads it and refuses the rest.
-pub const max_link = 512;
+const max_link = @import("text.zig").max_link;
 
 pub fn isLink(s: []const u8) bool {
     const scheme = "unbrowse://";

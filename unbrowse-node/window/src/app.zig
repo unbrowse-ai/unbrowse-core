@@ -13,11 +13,7 @@ const burst_mod = @import("burst.zig");
 const picture_mod = @import("picture.zig");
 const hands_mod = @import("hands.zig");
 const text = @import("text.zig");
-const activity_screen = @import("screens/activity.zig");
-const money_screen = @import("screens/money.zig");
-const settings_screen = @import("screens/settings.zig");
-const first_run_screen = @import("screens/first_run.zig");
-const link_scheme = @import("link_scheme.zig");
+const screen_state = @import("screens/state.zig");
 const Res = types.Res;
 const unread_text = @import("api.zig").unread_text;
 
@@ -72,7 +68,7 @@ pub const App = struct {
     dialog: Dialog = .none,
     dialog_open: bool = false,
     /// What the dialog acts on: a route's id, a site and account, a host.
-    target: text.Fixed(link_scheme.max_link) = .{},
+    target: text.Fixed(text.max_link) = .{},
     target2: Text = .{},
     index: u32 = 0,
     move: Move = .faucet,
@@ -100,10 +96,10 @@ pub const App = struct {
     link: ?[]u8 = null,
 
     /// What each screen keeps of its own between frames: its folds, tabs and the fields the owner is typing in.
-    activity: activity_screen.State = .{},
-    money: money_screen.State = .{},
-    settings: settings_screen.State = .{},
-    first_run: first_run_screen.State = .{},
+    activity: screen_state.Activity = .{},
+    money: screen_state.Money = .{},
+    settings: screen_state.Settings = .{},
+    first_run: screen_state.FirstRun = .{},
 
     pub fn init(a: *App, gpa: std.mem.Allocator, io: ?std.Io, net: ?*@import("api.zig").Net) void {
         a.* = .{
@@ -241,7 +237,7 @@ pub const App = struct {
     pub fn offerLogin(a: *App, site: []const u8) void {
         a.open(.add_login);
         a.login_tab = 1;
-        a.fields[@import("screens/vault.zig").AddLogin.site].set(site);
+        a.fields[screen_state.add_login_site].set(site);
         a.hands_offer.len = 0;
     }
 

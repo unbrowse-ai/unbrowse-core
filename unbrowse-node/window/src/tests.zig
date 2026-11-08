@@ -10,6 +10,7 @@ const shell = @import("shell.zig");
 test {
     _ = @import("types.zig");
     _ = @import("text.zig");
+    _ = @import("screens/state.zig");
     _ = @import("link_scheme.zig");
     _ = @import("fmt.zig");
     _ = @import("api.zig");

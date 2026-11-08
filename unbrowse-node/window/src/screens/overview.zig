@@ -82,15 +82,7 @@ fn earned(a: *App, c: *ui.Context) void {
     }
     if (a.store.err(.wallet)) |msg| if (w == null and !a.store.keychain) look.small(c, msg);
     if (e.by_day.len > 0) {
-        const n = @min(e.by_day.len, 14);
-        const days = e.by_day[e.by_day.len - n ..];
-        const vals = fa.alloc(f64, n) catch return;
-        const labels = fa.alloc([]const u8, n) catch return;
-        for (days, 0..) |d, i| {
-            vals[i] = d[1];
-            labels[i] = fmt.day(fa, d[0] * 86400);
-        }
-        look.bars(c, vals, labels, 110);
+        look.dayBars(c, e.by_day);
     } else look.body(c, "Nothing earned yet. You earn by serving routes, and from stake on the routes your agents use (Settings).");
 }
 

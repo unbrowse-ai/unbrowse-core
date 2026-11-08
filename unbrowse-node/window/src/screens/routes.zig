@@ -6,6 +6,7 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const look = @import("../look.zig");
+const dialog = @import("dialog.zig");
 const fmt = @import("../fmt.zig");
 const types = @import("../types.zig");
 const App = @import("../app.zig").App;
@@ -327,11 +328,9 @@ fn deleteDialog(a: *App, c: *ui.Context, r: types.Route) void {
     const may = mayDelete(r.listing, ch != null and ch.?.live, a.store.loaded(.routes_on_chain) and a.store.err(.routes_on_chain) == null);
     const d = kit.dialog(c, "delete", &a.dialog_open, .{ .title = c.print("Delete {s}?", .{r.what}), .description = "The route is removed from this node. If it is listed, delist it first so other nodes stop fetching it.", .ok = "", .cancel = "" }) orelse return;
     if (!may) look.status(c, .warn, "Listed, or its listing can't be read right now: delist it first, or try again once payments are up.");
-    if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = look.footer(c);
+        const f = dialog.foot(a, c, "Keep it");
         defer f.end();
-        if (look.secondary(c, "Keep it", .{ .size = .md })) a.close();
         if (look.danger(c, c.print("Delete {s}", .{r.what}), .{ .disabled = !may, .loading = a.store.isBusy("delete_route") })) a.store.actWith(.close, "delete_route", .{ .id = r.id });
     }
     _ = d.end();
