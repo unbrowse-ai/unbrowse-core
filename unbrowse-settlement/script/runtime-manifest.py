@@ -12,7 +12,6 @@ import json
 import os
 import pathlib
 import sys
-import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 MANIFEST = HERE.parent / "unbrowse-node/app/contracts/runtime.json"
@@ -67,9 +66,9 @@ def main() -> None:
     text = json.dumps(made, indent=1) + "\n"
     if "--check" not in sys.argv:
         # Written whole or not at all: a half-written manifest would make the node refuse every network.
-        with tempfile.NamedTemporaryFile("w", dir=MANIFEST.parent, delete=False) as f:
-            f.write(text)
-        os.replace(f.name, MANIFEST)
+        part = MANIFEST.with_suffix(".json.part")
+        part.write_text(text)
+        os.replace(part, MANIFEST)
         return
     kept = json.loads(MANIFEST.read_text())["contracts"]
     stale = sorted(n for n, r in made["contracts"].items() if kept.get(n) != r)
