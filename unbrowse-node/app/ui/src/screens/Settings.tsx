@@ -7,6 +7,7 @@ import { Switch } from "@/components/quartz/ui/switch";
 import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
 import type { Browsers, OwnerLink, Settings as SettingsData, ShareMode, UpdateStatus, Wallet as WalletData } from "../core";
 import { amount, short, usd } from "../lib/money";
+import { KEEPING_CODES_COSTS, cardCodesCommand } from "../lib/settings";
 import { useAction, useLive, useNode } from "../node";
 import { Field } from "../parts/Input";
 import { Advanced } from "../parts/Advanced";
@@ -69,6 +70,8 @@ export function Settings() {
             hint="0: free and your own routes only"
           />
         </Section>
+        <CardCodesSection on={s.keep_card_codes ?? false} reload={node.settings.reload} />
+
         <AccountSection />
 
         <SecuritySection />
@@ -277,6 +280,31 @@ function AccountSection() {
 
 /** Security: the node's backup key, as its recovery phrase (12 seed words, or 24 for an older node) or an encrypted file.
  *  The words show only when asked for; the file only when a passphrase is typed twice. */
+/**
+ * Keep card security codes (#185): off by default, as card rules ask. Its own command, never a settings save: the node
+ * asks the owner in its own dialog before it goes on, and forgets every kept code as it goes off.
+ */
+function CardCodesSection({ on, reload }: { on: boolean; reload: () => void }) {
+  const act = useAction();
+  const turn = async (v: boolean) => {
+    const { cmd, args } = cardCodesCommand(v);
+    await act.run("codes", cmd, args);
+    reload();
+  };
+  return (
+    <Section title="Card security codes">
+      <ToggleRow
+        label="Keep card security codes"
+        hint={on ? "On: agents pay with a card's code without you, within your card limits. Off forgets every code." : "Off: you type the code at each checkout."}
+        checked={on}
+        onChange={turn}
+      />
+      <p className="type-body-sm text-text-2">{KEEPING_CODES_COSTS}</p>
+      {act.error && <p className="type-body-sm text-fail-text">{act.error}</p>}
+    </Section>
+  );
+}
+
 function SecuritySection() {
   const node = useNode();
   return (
