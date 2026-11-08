@@ -13,7 +13,7 @@ const cols = [_]look.Col{
     .{ .name = "Entries listed", .w = 96, .end = true },
     .{ .name = "Paid fetches", .w = 96, .end = true },
     .{ .name = "Sites", .w = 56, .end = true },
-    .{ .name = "Earned", .w = 120, .end = true },
+    .{ .name = "Into pools", .w = 120, .end = true },
 };
 
 pub fn view(a: *App, c: *ui.Context) void {
@@ -65,10 +65,10 @@ pub fn view(a: *App, c: *ui.Context) void {
             }
             const cell = look.cellBox(c, cols[5]);
             defer cell.end();
-            look.figure(c, c.print("${s}", .{fmt.usdcd(fa, r.earned, 3)}), false);
+            look.figure(c, c.print("${s}", .{fmt.usdcd(fa, r.pooled, 3)}), false);
         }
     }
-    look.small(c, "Past amounts only, never a projection. Ranking counts paid fetches that passed; security holds and holdings never enter it.");
+    look.small(c, "Past amounts only, never a projection. Ranking counts paid fetches that passed; stake and holdings never enter it. Into pools is what their paid fetches put into their routes' stake pools.");
     entries(a, c);
 }
 

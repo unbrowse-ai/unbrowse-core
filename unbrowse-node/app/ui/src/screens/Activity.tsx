@@ -13,9 +13,9 @@ const views: Record<View, (k: string) => boolean> = {
   all: () => true,
   // "approval" lines are from before the node paid route fees by itself; they stay readable in the log.
   calls: (k) => k === "call" || k === "approval",
-  // "pledge" lines are from before the one entry bond; they stay readable in the log.
-  money: (k) => ["deposit", "withdraw", "bond", "pledge", "claim", "list", "body", "network"].includes(k),
-  node: (k) => ["learn", "key", "vault", "wallet", "hands"].includes(k),
+  // "bond" and "pledge" lines are from before stake on routes; they stay readable in the log, as stake lines.
+  money: (k) => ["deposit", "withdraw", "stake", "bond", "pledge", "claim", "list", "body", "network"].includes(k),
+  node: (k) => ["learn", "key", "vault", "wallet", "hands", "leak"].includes(k),
 };
 
 const kindWord: Record<string, string> = {
@@ -23,8 +23,9 @@ const kindWord: Record<string, string> = {
   approval: "Approval",
   deposit: "Balance",
   withdraw: "Withdrawal",
-  bond: "Security hold",
-  pledge: "Pledge",
+  stake: "Stake",
+  bond: "Stake",
+  pledge: "Stake",
   claim: "Usage collected",
   network: "Network route",
   body: "Served a body",
@@ -34,13 +35,14 @@ const kindWord: Record<string, string> = {
   learn: "Learning",
   key: "Agent key",
   vault: "Vault",
+  leak: "Leak check",
 };
 
 /**
  * The currency of a line's amount. The node calls the field `unb` from before fees were USDC: every amount in it is
- * USDC (fees, deposits, claims), except a bond line's, which is UNB.
+ * USDC (fees, deposits, claims), except a stake line's (and an old bond or pledge line's), which is UNB.
  */
-export const unitOf = (a: Pick<Activity, "kind">) => (a.kind === "bond" || a.kind === "pledge" ? "UNB" : "USDC");
+export const unitOf = (a: Pick<Activity, "kind">) => (["stake", "bond", "pledge"].includes(a.kind) ? "UNB" : "USDC");
 
 const resultStatus = (r: string) => (r === "failed" || r === "declined" ? "fail" : r === "passed" || r === "done" ? "ok" : "idle");
 

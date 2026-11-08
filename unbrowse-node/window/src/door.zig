@@ -57,12 +57,12 @@ test "the bridge sends only the commands the window uses" {
     try std.testing.expect(judge("DELETE", "/owner/routes") == .refuse);
 }
 
-test "the bridge sends the bond, pricing and the owner's hands as the node names them, and never the old pledges" {
-    for ([_][]const u8{ "stake_route", "unbond", "withdraw_vested", "set_pricing", "hands_input", "update_status" }) |c| {
+test "the bridge sends stake, earnings, pricing and the owner's hands as the node names them, and never the old pledges or bond" {
+    for ([_][]const u8{ "stake_route", "withdraw_unb", "withdraw_earned", "set_pricing", "hands_input", "update_status" }) |c| {
         var buf: [64]u8 = undefined;
         try std.testing.expect(judge("POST", try std.fmt.bufPrint(&buf, "/owner/{s}", .{c})) == .send);
     }
-    for ([_][]const u8{ "pledge", "request_unpledge", "unpledge", "set_route_fee", "post_bond", "request_unbond" }) |c| {
+    for ([_][]const u8{ "pledge", "request_unpledge", "unpledge", "set_route_fee", "post_bond", "request_unbond", "unbond", "withdraw_vested", "leave", "fraud_commit", "vote_commit" }) |c| {
         var buf: [64]u8 = undefined;
         try std.testing.expect(judge("POST", try std.fmt.bufPrint(&buf, "/owner/{s}", .{c})) == .refuse);
     }

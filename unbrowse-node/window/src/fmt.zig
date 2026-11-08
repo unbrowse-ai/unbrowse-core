@@ -1,5 +1,5 @@
 //! Figures as the screens show them (lib/money.ts): amounts of USDC (fees,
-//! deposits, caps, earnings) and of UNB (the bond) with thousands separators,
+//! deposits, caps, earnings) and of UNB (stake) with thousands separators,
 //! dollars, percentages, "3 min ago", dates and short addresses. Each names
 //! its token, so a screen never shows one token's amount as the other's.
 //! Each writes into the frame's memory through `c.print`-like allocation.
@@ -30,7 +30,7 @@ pub fn usdcd(a: std.mem.Allocator, n: f64, decimals: u8) []const u8 {
     return fixed(a, n, decimals);
 }
 
-/// An amount of UNB: the bond, its target and the join price.
+/// An amount of UNB: stake on routes, cooling and free.
 pub fn unb(a: std.mem.Allocator, n: f64) []const u8 {
     return fixed(a, n, 2);
 }

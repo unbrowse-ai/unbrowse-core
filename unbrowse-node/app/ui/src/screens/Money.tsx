@@ -64,7 +64,7 @@ export function Money() {
         <EarningsPanel />
         <PricePanel wallet={w.data} />
         <WithdrawPanel wallet={w.data} onDone={() => { m.reload(); w.reload(); }} />
-        <BondPanel wallet={w.data} />
+        <StakePanel wallet={w.data} />
         <WalletNodes />
         <IdentityPanel settlement={w.data?.settlement ?? null} meta={w.data ? `Chain ${w.data.chain_id}, block ${count(w.data.block)}` : null} />
       </Advanced>
@@ -289,7 +289,7 @@ function LimitDialog({ agent, onClose }: { agent: Agent; onClose: () => void }) 
   );
 }
 
-/** Earnings in plain words: what can be cashed out now, what is on hold, and the security hold in UNB points. */
+/** Earnings in plain words: what can be cashed out now, and the stake on routes in UNB points. */
 function EarningsSummary({ money: d }: { money: MoneyData | null }) {
   const link = useLive<OwnerLink>("link_status");
   const act = useAction();
@@ -303,13 +303,12 @@ function EarningsSummary({ money: d }: { money: MoneyData | null }) {
         <PanelTitle>Earnings</PanelTitle>
       </PanelHeader>
       <PanelBody className="gap-4 p-4">
-        <div className="grid gap-4 sm:grid-cols-3">
-          <Figure label="Available" value={dollars(e?.available)} />
-          <Figure label="On hold" value={dollars(e?.on_hold)} hint="For 14 days" />
-          <Figure label="Security hold" value={`${amount(Number(e?.security_hold ?? 0), { decimals: 0 })} UNB points`} hint="Its value can change" />
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Figure label="Available" value={dollars(e?.available)} hint="Ready to cash out" />
+          <Figure label="Staked" value={`${amount(Number(e?.staked ?? 0), { decimals: 0 })} UNB points`} hint="On routes; its value can change" />
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <Button disabled={!(available > 0)} pending={act.busy === "out"} onClick={async () => { const tx = await act.run<string>("out", "withdraw_vested"); setOut(tx === undefined ? null : cashedOut(tx)); }}>Cash out{available > 0 ? ` ${dollars(e?.available)}` : ""}</Button>
+          <Button disabled={!(available > 0)} pending={act.busy === "out"} onClick={async () => { const tx = await act.run<string>("out", "withdraw_earned"); setOut(tx === undefined ? null : cashedOut(tx)); }}>Cash out{available > 0 ? ` ${dollars(e?.available)}` : ""}</Button>
           <span className="type-body-sm text-text-2">{signedIn ? "To your linked wallet" : "To this node's wallet"}</span>
         </div>
         {out && <p className="type-body text-text-2">{out}</p>}
@@ -422,27 +421,27 @@ function WithdrawPanel({ wallet: d, onDone }: { wallet: WalletData | null; onDon
   );
 }
 
-/** Advanced: the security hold (the bond), in UNB points: exactly the stake on routes, from zero (spec §85). */
-function BondPanel({ wallet: d }: { wallet: WalletData | null }) {
+/** Advanced: the stake on routes, in UNB points, cooling included, and the UNB off every route, free to take back. */
+function StakePanel({ wallet: d }: { wallet: WalletData | null }) {
   const act = useAction();
-  const free = d?.bond_free ?? 0;
+  const free = d?.unb_free ?? 0;
   return (
     <Panel>
       <PanelHeader>
-        <PanelTitle>Security hold</PanelTitle>
+        <PanelTitle>Stake</PanelTitle>
         <PanelMeta>Staked on routes</PanelMeta>
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
         <p className="type-body text-text-1 data">
-          {amount(d?.bond ?? 0, { decimals: 0 })} UNB points staked on routes.
+          {amount(d?.staked ?? 0, { decimals: 0 })} UNB points staked on routes.
         </p>
-        <BondExplained />
-        {d && d.bond_cooling > 0 && (
-          <p className="type-body-sm text-text-2">{amount(d.bond_cooling)} UNB points taken off routes and cooling, still part of the hold.</p>
+        <StakeExplained />
+        {d && d.stake_cooling > 0 && (
+          <p className="type-body-sm text-text-2">{amount(d.stake_cooling)} UNB points taken off routes and cooling for one epoch.</p>
         )}
-        {free > 0 && <p className="type-body-sm text-text-2">{amount(free)} UNB points have cooled out of the hold and are yours to take back.</p>}
+        {free > 0 && <p className="type-body-sm text-text-2">{amount(free)} UNB points are off every route and yours to take back.</p>}
         <div className="flex flex-wrap gap-2">
-          {free > 0 && <Button size="sm" pending={act.busy === "unbonded"} onClick={() => act.run("unbonded", "unbond")}>Take back free points</Button>}
+          {free > 0 && <Button size="sm" pending={act.busy === "unb"} onClick={() => act.run("unb", "withdraw_unb")}>Take back free points</Button>}
         </div>
         {act.error && <p className="type-body text-fail-text">{act.error}</p>}
       </PanelBody>
@@ -564,7 +563,7 @@ function PricingDialog({ wallet, onClose }: { wallet: WalletData; onClose: () =>
       open
       onOpenChange={(o) => !o && onClose()}
       title="Your price"
-      description="Agents pay this fee per fetch that passes, on every route your node lists. 55% comes to you, 30% to the site, 5% to the nodes that serve it, 5% to the platform and 5% is a network fee."
+      description="Agents pay this fee per fetch that passes, on every route your node lists. 55% goes to the stake on the route, 30% to the site, 5% to the nodes that serve it, 5% to the platform and 5% is a network fee."
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
@@ -572,7 +571,7 @@ function PricingDialog({ wallet, onClose }: { wallet: WalletData; onClose: () =>
         </>
       }
     >
-      <Field label="Detail fee per fetch" suffix="USDC" inputMode="decimal" value={fee} onChange={(e) => setFee(e.target.value)} hint={n > 0 ? `You earn ${amount(n * 0.55, { decimals: 4 })} USDC a passed fetch` : "Set a fee above zero."} />
+      <Field label="Detail fee per fetch" suffix="USDC" inputMode="decimal" value={fee} onChange={(e) => setFee(e.target.value)} hint={n > 0 ? `Each passed fetch puts ${amount(n * 0.55, { decimals: 4 })} USDC into the route's stake pool` : "Set a fee above zero."} />
       <div className="flex items-start justify-between gap-4">
         <span className="type-label font-medium text-text-1">Adjust with demand</span>
         <Switch aria-label="Adjust with demand" checked={auto} onCheckedChange={setAuto} />
@@ -683,49 +682,43 @@ export function RecoveryPhrase({ onRestored }: { onRestored: () => void }) {
   );
 }
 
-/** The bond, said plainly (spec §74.3, §85: the bond is the UNB a listing wallet stakes on routes behind its identity). */
-export function BondExplained() {
+/** Stake, said plainly (docs/STAKE-ROUTES.md rules 1, 10 and 11: a route's contributor share goes to the stake on it). */
+export function StakeExplained() {
   return (
     <ul className="flex list-disc flex-col gap-1 ps-5 type-body-sm text-text-2">
-      <li>Your security hold is the UNB points you stake on routes, behind your identity. It is what a proven fraud takes, and the only thing it takes.</li>
-      <li>You put nothing in up front: it starts at zero. Half of every payout is staked on the routes that earned it, with no target, so this never stops.</li>
-      <li>Stake you take off a route cools for 30 days, still in the hold, then comes back to you. Its value can change.</li>
-      <li>Wrong data, downtime or a broken route never cost your hold. They cost you picks and ratings.</li>
+      <li>Your stake is the UNB points you put on routes. A route's stakers share its contributor fees, by stake. Routes you list pay you nothing by themselves: stake on them to earn from them.</li>
+      <li>Nothing can take your stake. Its only risk is a route losing its demand, so it earns less.</li>
+      <li>Stake you take off a route cools for one epoch, then comes back to you. Its value can change.</li>
     </ul>
   );
 }
 
-/** The three places earnings come from, each with what is vesting, withdrawable, held and still to collect. */
-const SOURCES: { key: keyof Pick<Earnings, "routes" | "serving" | "verifying">; label: string; always?: boolean }[] = [
-  { key: "routes", label: "From your routes", always: true },
-  { key: "verifying", label: "From verifying", always: true },
-  { key: "serving", label: "From serving" },
+/** The three places earnings come from, each with what it earned and what is still to collect. */
+const SOURCES: { key: keyof Pick<Earnings, "serving" | "staking" | "positions">; label: string; always?: boolean }[] = [
+  { key: "staking", label: "From staking", always: true },
+  { key: "serving", label: "From serving", always: true },
+  { key: "positions", label: "From positions" },
 ];
 
 /**
- * Earnings by where they came from (the owner, 1 Nov 2026): your own routes, verifying and serving, each apart, with
- * what is vesting, ready to withdraw, held with stake a fraud proof froze, and still to collect. Read from the chain
- * (`earnings`), exact to the unit.
+ * Earnings by where they came from (the owner, 1 Nov 2026): serving, stake on routes and stake positions, each apart,
+ * with what it earned and what is still to collect. Read from the chain (`earnings`), exact to the unit. Nothing vests:
+ * earnings are available at once.
  */
 function EarningsPanel() {
   const e = useLive<Earnings>("earnings", undefined, 30000);
   const act = useAction();
   const d = e.data;
   const shown = SOURCES.filter((s) => s.always || (d && (d[s.key].earned > 0 || d[s.key].uncollected > 0)));
-  const toCollect = d ? d.verifying.uncollected : 0;
+  // collect_earnings collects the stake's pool shares and every position's fees.
+  const toCollect = d ? d.staking.uncollected + d.positions.uncollected : 0;
   const usdc = (v: number) => (v > 0 ? amount(v, { decimals: 5 }) : "0");
-  const rows = (key: string, l: EarningsLine): [string, number][] => [
-    ["On hold", l.vesting],
-    ["Available", l.withdrawable],
-    ["Cashed out", l.withdrawn],
-    ["Into your security hold", l.to_bond],
-    ...(key === "verifying" ? ([["To collect", l.uncollected], ["Held during a fraud vote", l.held]] as [string, number][]) : []),
-  ];
+  const rows = (l: EarningsLine): [string, number][] => [["To collect", l.uncollected]];
   return (
     <Panel>
       <PanelHeader>
         <PanelTitle>Earnings by source</PanelTitle>
-        {d && <PanelMeta>{usdc(d.withdrawable)} USDC available, {usdc(d.vesting)} on hold</PanelMeta>}
+        {d && <PanelMeta>{usdc(d.withdrawable)} USDC available, {usdc(d.withdrawn)} cashed out</PanelMeta>}
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
         <div className="grid gap-3 md:grid-cols-3">
@@ -737,7 +730,7 @@ function EarningsPanel() {
                 <div className="type-heading text-text-1 data">{l ? `${usdc(l.earned)} USDC` : "…"}</div>
                 {l && (
                   <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 type-body-sm">
-                    {rows(key, l).map(([k, v]) => (
+                    {rows(l).map(([k, v]) => (
                       <div key={k} className="contents">
                         <dt className="text-text-2">{k}</dt>
                         <dd className={`text-end data ${v > 0 ? "text-text-1" : "text-text-3"}`}>{usdc(v)}</dd>
@@ -753,7 +746,7 @@ function EarningsPanel() {
           <Button size="sm" variant="secondary" disabled={!(toCollect > 0)} pending={act.busy === "collect"} onClick={() => act.run("collect", "collect_earnings").then(() => e.reload())}>
             {toCollect > 0 ? `Collect ${usdc(toCollect)} USDC` : "Nothing to collect"}
           </Button>
-          <Button size="sm" disabled={!(d && d.withdrawable > 0)} pending={act.busy === "vested"} onClick={() => act.run("vested", "withdraw_vested").then(() => e.reload())}>Cash out</Button>
+          <Button size="sm" disabled={!(d && d.withdrawable > 0)} pending={act.busy === "out"} onClick={() => act.run("out", "withdraw_earned").then(() => e.reload())}>Cash out</Button>
         </div>
         {(e.error || act.error) && <p className="type-body text-fail-text">{e.error ?? act.error}</p>}
       </PanelBody>

@@ -24,7 +24,7 @@ pub const Text = live.Text;
 
 pub const Run = struct { ok: bool, ms: f64, text: []u8, err: []u8 };
 
-/// What a cash-out did. The node answers an empty transaction when nothing had vested yet: nothing was sent.
+/// What a cash-out did. The node answers an empty transaction when nothing was earned yet: nothing was sent.
 pub fn cashedOut(answer: []const u8) []const u8 {
     return if (std.mem.eql(u8, std.mem.trim(u8, answer, " \n"), "\"\"")) "Nothing was ready to cash out yet." else "Sent.";
 }
@@ -93,7 +93,7 @@ pub const App = struct {
     /// The per-fetch maximum as the owner types it, seeded from the node's settings (`seed`).
     max_fetch_field: ui.TextBuffer = .{},
     max_fetch_seen: Text = .{},
-    /// The verifying-by-use budget as the owner types it, seeded from the node's settings (`seed`).
+    /// The earn-from-use stake budget as the owner types it, seeded from the node's settings (`seed`).
     auto_stake_field: ui.TextBuffer = .{},
     auto_stake_seen: Text = .{},
     /// The Money screen's Advanced fold, and Settings' Security fold: closed until the owner opens them.

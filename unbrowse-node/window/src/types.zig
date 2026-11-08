@@ -41,7 +41,7 @@ pub const Settings = struct {
     /// The most the node pays, in USDC, to fetch one route another contributor lists: agents spend up to it on their
     /// own, and a route that costs more is passed over. 0: only free routes and the node's own.
     max_fetch_usdc: f64 = 0.05,
-    /// Earn from routes I use (spec §74): the most UNB of the bond the node stakes on the routes its agents pay for.
+    /// Earn from routes I use (spec §74): the most UNB the node stakes on the routes its agents pay for.
     /// 0, the default: off.
     auto_stake_unb: f64 = 0,
     /// The most USDC the node spends a day on checks of routes its agent picked to verify but doesn't use.
@@ -131,7 +131,10 @@ pub const Restored = struct { address: []const u8 = "", previous: ?[]const u8 = 
 
 pub const Deployment = struct { unb: []const u8 = "", settlement: []const u8 = "", chain_id: f64 = 0, block: f64 = 0 };
 pub const ChainStatus = struct { up: bool = false, @"error": ?[]const u8 = null, rpc: []const u8 = "", network: []const u8 = "devnet", deployment: ?Deployment = null, settlement_missing: bool = false, payments: []const u8 = "starting" };
-pub const Earned = struct { entries: f64 = 0, holding: f64 = 0, lines: f64 = 0, by_day: []const [2]f64 = &.{} };
+/// Paid to this identity, all time: as the serving node (`holding`) and from route pools its stake earned and it
+/// collected (`pool`, and by day as [day, USDC]). Its entries are paid nothing: `lines` claimed for them put `pooled`
+/// USDC into their routes' pools.
+pub const Earned = struct { holding: f64 = 0, pool: f64 = 0, lines: f64 = 0, pooled: f64 = 0, by_day: []const [2]f64 = &.{} };
 pub const Wallet = struct {
     address: []const u8 = "",
     chain_id: f64 = 0,
@@ -145,15 +148,14 @@ pub const Wallet = struct {
     deposit: f64 = 0,
     pending_withdrawal: f64 = 0,
     withdraw_epoch: f64 = 0,
-    /// The wallet's one entry bond, in UNB (spec §85): exactly its own stake on routes, cooling included, from zero;
-    /// the part cooling off routes; and its UNB cooled out of the bond and free to take back.
-    bond: f64 = 0,
-    bond_cooling: f64 = 0,
-    bond_free: f64 = 0,
+    /// The wallet's stake on routes, in UNB, cooling included; the part cooling off routes; and its UNB off every route,
+    /// free to withdraw (`withdraw_unb`).
+    staked: f64 = 0,
+    stake_cooling: f64 = 0,
+    unb_free: f64 = 0,
     earned: Earned = .{},
-    /// Earnings still vesting (locked) and those vested and withdrawable now, in USDC.
-    vesting: f64 = 0,
-    vested: f64 = 0,
+    /// Earnings withdrawable now, in USDC (`withdraw_earned`): nothing vests.
+    withdrawable: f64 = 0,
     /// The node's detail fee, for every route it lists.
     fee: f64 = 0,
     pricing: Pricing = .{},
@@ -166,7 +168,8 @@ pub const Wallet = struct {
 pub const Split = struct { contributor: f64 = 55, site: f64 = 30, platform: f64 = 5, serving: f64 = 5, burn: f64 = 5 };
 /// How the node's fee moves: by hand, or with demand once an epoch between a floor and a ceiling.
 pub const Pricing = struct { auto: bool = false, floor: f64 = 0.01, ceiling: f64 = 1, epoch: f64 = 0, block: f64 = 0, lines: f64 = 0 };
-pub const BoardRow = struct { contributor: []const u8 = "", entries: f64 = 0, lines: f64 = 0, earned: f64 = 0, sites: f64 = 0 };
+/// `pooled`: what the contributor's entries' paid lines put into their routes' pools, never paid to it.
+pub const BoardRow = struct { contributor: []const u8 = "", entries: f64 = 0, lines: f64 = 0, pooled: f64 = 0, sites: f64 = 0 };
 /// One live entry of a route, as the node ranks it from the chain (R3.36): `unverified` under the evidence floor,
 /// `unavailable` when no node served it lately.
 pub const EntryStanding = struct {
@@ -285,21 +288,20 @@ pub const GasShort = struct { have: f64 = 0, need: f64 = 0, why: []const u8 = ""
 /// What the node's own key needs in USDC on a live chain (no sponsor, spec §76): `short` is null on the devnet and
 /// whenever it can pay; `identity_usdc` is what its identity needs once; `fund_usdc` what to send for its deposit.
 pub const Funding = struct { live: ?[]const u8 = null, short: ?GasShort = null, identity_usdc: ?f64 = null, deposit_floor_usdc: f64 = 0, fund_usdc: ?f64 = null };
-/// One source's earnings, in USDC (`earnings`): credited, of it still vesting, ready to withdraw, withdrawn, withheld
-/// into the bond, still to collect from a pool or a vault, and held with stake a fraud proof froze.
-pub const EarningsLine = struct { earned: f64 = 0, vesting: f64 = 0, withdrawable: f64 = 0, withdrawn: f64 = 0, to_bond: f64 = 0, uncollected: f64 = 0, held: f64 = 0 };
-/// What the wallet earned, by where it came from, and its own vesting and withdrawable totals.
-pub const Earnings = struct { routes: EarningsLine = .{}, serving: EarningsLine = .{}, verifying: EarningsLine = .{}, vesting: f64 = 0, withdrawable: f64 = 0 };
+/// One source's earnings, in USDC (`earnings`): credited, all time, and still to collect from a pool or a position.
+pub const EarningsLine = struct { earned: f64 = 0, uncollected: f64 = 0 };
+/// What the wallet earned, by where it came from, and what it can withdraw now and has withdrawn. Nothing vests.
+pub const Earnings = struct { serving: EarningsLine = .{}, staking: EarningsLine = .{}, positions: EarningsLine = .{}, withdrawable: f64 = 0, withdrawn: f64 = 0 };
 /// One key the owner's wallet granted, on this node or another.
 pub const WalletKey = struct { agent: []const u8 = "", cap_usdc: f64 = 0, expiry: f64 = 0, revoked: bool = false, spent_usdc: f64 = 0, this_node: bool = false, name: ?[]const u8 = null };
 /// The owner's wallet, its deposit, every key it granted, and when its grant to this node's keys runs out, once that
 /// is within a week (`owner_nodes`).
 pub const OwnerNodes = struct { wallet: []const u8 = "", deposit_usdc: f64 = 0, keys: []const WalletKey = &.{}, renew_by: ?f64 = null };
 
-/// The Money screen, in dollars (`money`): every sum a decimal string of USDC, but the security hold, in UNB points.
+/// The Money screen, in dollars (`money`): every sum a decimal string of USDC, but the stake on routes, in UNB points.
 pub const MoneyAgent = struct { index: u32 = 0, name: []const u8 = "", daily_limit: []const u8 = "0.00", spent_today: []const u8 = "0.00", pays_from: []const u8 = "node" };
 pub const MoneyParts = struct { at_address: []const u8 = "0.00", kept_for_fees: []const u8 = "0.00", deposit: []const u8 = "0.00", account_deposit: ?[]const u8 = null, signed: []const u8 = "0.00" };
-pub const MoneyEarnings = struct { available: []const u8 = "0.00", on_hold: []const u8 = "0.00", security_hold: []const u8 = "0.00" };
+pub const MoneyEarnings = struct { available: []const u8 = "0.00", staked: []const u8 = "0.00" };
 pub const Money = struct {
     balance: []const u8 = "0.00",
     available_to_spend: []const u8 = "0.00",

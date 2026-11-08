@@ -53,7 +53,8 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
   );
   const needs = failing.length + nearCap.length + (node.chain.data?.error ? 1 : 0);
   const w = wallet.data;
-  const earned = (w?.earned.entries ?? 0) + (w?.earned.holding ?? 0);
+  // Serving shares and what the stake collected from route pools: a lister's entries are paid nothing themselves.
+  const earned = (w?.earned.holding ?? 0) + (w?.earned.pool ?? 0);
   const days = (w?.earned.by_day ?? []).map(([day, v]) => ({
     day: new Date(day * 86400 * 1000).toLocaleDateString("en-GB", {
       day: "numeric",
@@ -153,21 +154,21 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
             <PanelBody className="gap-4 p-4">
               <Stat size="lg" kind="run">
                 <StatValue>{usd(earned)}</StatValue>
-                <StatDescription>{count(w?.earned.lines ?? 0)} paid uses</StatDescription>
+                <StatDescription>From serving and from stake on routes</StatDescription>
               </Stat>
               {days.length ? (
                 <Chart
                   type="bar"
                   frame="none"
-                  label="Dollars earned per day"
+                  label="Dollars your stake collected per day"
                   data={days}
                   xKey="day"
-                  config={{ earned: { label: "Earned ($)", kind: "run" } }}
+                  config={{ earned: { label: "Collected ($)", kind: "run" } }}
                   height={140}
                 />
               ) : (
                 <p className="type-body text-text-2">
-                  Nothing earned yet. List a route on My routes.
+                  Nothing earned yet. You earn by serving routes, and from stake on the routes your agents use (Settings).
                 </p>
               )}
             </PanelBody>

@@ -24,7 +24,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         toggle(a, c, "Paused", "Agents get a clear refusal while paused", s.paused, "paused");
         toggle(a, c, "Join the peer network", "Off, your routes stay on this computer from the node's next start. On, it joins as soon as it sees this.", s.peer_network, "peer_network");
         toggle(a, c, "Map while browsing", "Walks the node's browser makes can be kept as routes", s.map_while_browsing, "map_while_browsing");
-        toggle(a, c, "Serve routes for others", c.print("Hold and serve other nodes' routes (up to {d} GB) so you earn the 5% serving share when a seeker routes through you. Your security hold backs it; holding locks nothing.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
+        toggle(a, c, "Serve routes for others", c.print("Hold and serve other nodes' routes (up to {d} GB) so you earn the 5% serving share when a seeker routes through you. Holding locks nothing.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
         toggle(a, c, "Reach private networks", "Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused.", s.private_network, "private_network");
         toggle(a, c, "Keep up to date", updates(a, c, s.auto_update), s.auto_update, "auto_update");
         toggle(a, c, "Answer bounties for me", "Your agent judges each bounty; the node reports your routes for them, releases yours when your agent uses a reported route, says it works and you allow it, and declines unanswered reports before a stake can burn.", s.bounty_auto, "bounty_auto");
@@ -50,13 +50,13 @@ pub fn view(a: *App, c: *ui.Context) void {
     browser(a, c);
     look.rule(c);
     mapping(a, c, s);
-    // Advanced: verifying routes, which puts part of the security hold at risk.
+    // Advanced: staking on the routes the agents use.
     look.rule(c);
     {
         const r = ui.div(c).row().wFull().gap(8).itemsCenter();
         defer r.end();
         if (look.ghost(c, if (a.settings_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.settings_advanced = !a.settings_advanced;
-        look.small(c, "Verifying routes, which puts part of your security hold at risk");
+        look.small(c, "Staking on the routes your agents use");
     }
     if (a.settings_advanced) earning(a, c, s.auto_stake_unb, s.check_budget_usdc);
 }
@@ -166,21 +166,21 @@ fn paying(a: *App, c: *ui.Context, max: f64) void {
     if ((look.secondary(c, "Save maximum", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("max_fetch_usdc", .{ .float = n.? });
 }
 
-/// Earn from routes I use (spec §74, §76.1 item 3): the most UNB of the bond the node stakes on the routes its agents pay
-/// for, rebalanced by use at each epoch close. The budget starts at 0 (off) and the node never picks one: it goes on
+/// Earn from routes I use (spec §74, §76.1 item 3): the most UNB the node stakes on the routes its agents pay for,
+/// rebalanced by use at each epoch close. The budget starts at 0 (off) and the node never picks one: it goes on
 /// only with a budget above 0 the owner types (`earn_from_use`), and 0 turns it off. The risk is said before it is on.
 fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
-    const sec = section(c, "Earn from routes I use", "Verify routes, earn their fees. Your own shared routes earn without this switch; this is the one that puts part of your security hold on the line.");
+    const sec = section(c, "Earn from routes I use", "Stake on the routes your agents use and earn a share of their fees. Routes you list pay you nothing by themselves: their fees go to the stake on them.");
     defer sec.end();
     App.seed(&a.auto_stake_field, &a.auto_stake_seen, c.print("{d}", .{budget}));
     {
         const col = ui.div(c).column().wFull().gap(4);
         defer col.end();
-        for (verifying_said) |l| look.small(c, c.print("•  {s}", .{l}));
+        for (staking_said) |l| look.small(c, c.print("•  {s}", .{l}));
         look.small(c, c.print("•  Your agent may also check routes it doesn't use, spending at most ${d:.2} a day on checks.", .{check_budget}));
     }
-    look.status(c, .warn, autoStakeRisk);
-    const f = kit.field(c, "Your budget: most of the security hold to stake, UNB points", .{ .hint = if (budget > 0) "On. 0 turns it off." else "Off until you give a budget above 0. It starts at 0, and the node never picks one." });
+    look.status(c, .idle, autoStakeRisk);
+    const f = kit.field(c, "Your budget: most UNB points to stake", .{ .hint = if (budget > 0) "On. 0 turns it off." else "Off until you give a budget above 0. It starts at 0, and the node never picks one." });
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
@@ -194,15 +194,15 @@ fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
     }
 }
 
-/// What verifying does, said plainly (spec §74.3: stake is bond put on a route; verify is the product's word).
-pub const verifying_said = [_][]const u8{
-    "Your node stakes part of your security hold on the routes your agents pay for, more on the ones they use most. Stake is hold put on a route.",
-    "Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, checked as a side effect of use as frequent and recent users stake on routes that work.",
-    "A route your agents stop using drops out; its stake cools for 30 days before it is free again.",
+/// What earning from use does, said plainly (Settings.tsx's EarnSection; docs/STAKE-ROUTES.md rule 1).
+pub const staking_said = [_][]const u8{
+    "Your node stakes UNB points on the routes your agents pay for, more on the ones they use most, up to your budget.",
+    "Every paid use is a check of that exact recipe. A route's stakers share its contributor fees, by stake, from the epoch after they first check it.",
+    "A route your agents stop using drops out; its stake cools for one epoch before it is free again.",
 };
 
-/// What verifying risks, said before it is turned on (the node's `autostake::RISK`).
-pub const autoStakeRisk = "You answer for recipes you checked. If one is proven fraud, your stake on that route can be taken, and all its backers together lose at most 10 times the fraudster's own bond. Your account is marked for 90 days, and its pool earnings meanwhile are burned. A broken or slow route never costs stake; only fraud does.";
+/// What the stake risks, said before it is turned on (the node's `autostake::RISK`, word for word).
+pub const autoStakeRisk = "Stake the node puts on routes your agents use earns a share of those routes' fees. Nothing can take it: its only risk is a route losing its demand, so it earns less. Taking it off cools it one epoch.";
 
 /// A per-fetch maximum the owner typed: a sum of USDC, zero or more; anything else is none.
 pub fn maxFetch(text: []const u8) ?f64 {
