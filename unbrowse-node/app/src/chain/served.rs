@@ -367,33 +367,32 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     Ok(Paid { tx, claimed, gone, failed })
 }
 
-/// Withdraws every earning that has vested (§33: earnings vest before they can be drawn), paying it out in USDC.
-/// Earnings still vesting stay in the contract, where a fraud proof can still claw them back.
-/// Withdraws vested earnings, and with `to` (the owner's linked wallet) sends them on there in the same write: earnings
-/// never wait at the node's address (`rpc::batch`: one transaction where the chain can make one).
-pub async fn withdraw_vested_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Option<Address>) -> Result<Option<String>, String> {
+/// Withdraws everything this wallet has earned (`withdrawEarned`): claims' shares and pool earnings, paid in full, in
+/// USDC, with nothing left to vest. With `to` (the owner's linked wallet) it sends them on there in the same write:
+/// earnings never wait at the node's address (`rpc::batch`: one transaction where the chain can make one).
+pub async fn withdraw_earned_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Option<Address>) -> Result<Option<String>, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = as_signer(owner_signer(keys)?).await?;
     let s = LeanSettlement::new(d.settlement, &p);
-    let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
-    if vested.is_zero() {
+    let earned = s.earnedOf(me).call().await.map_err(|e| e.to_string())?;
+    if earned.is_zero() {
         return Ok(None);
     }
-    let tx = paid_out(&p, &d, Bytes::from(alloy::sol_types::SolCall::abi_encode(&LeanSettlement::withdrawVestedCall {})), vested, to, "withdrawing vested earnings").await?;
+    let tx = paid_out(&p, &d, Bytes::from(alloy::sol_types::SolCall::abi_encode(&LeanSettlement::withdrawEarnedCall {})), earned, to, "withdrawing earnings").await?;
     store::log_activity(&Activity {
         at: store::now(),
         who: "Node".into(),
         site: "Settlement".into(),
-        what: if to.is_some() { "Withdrew vested earnings to your wallet".into() } else { "Withdrew vested earnings".into() },
+        what: if to.is_some() { "Withdrew earnings to your wallet".into() } else { "Withdrew earnings".into() },
         kind: "claim".into(),
         result: "done".into(),
         ms: None,
-        unb: Some(d.usdc_f(vested)),
+        unb: Some(d.usdc_f(earned)),
         tx: Some(tx.clone()),
         note: Some(match to {
-            Some(w) => format!("Paid in USDC from earnings that cleared the §33 vesting window, to {w:#x}"),
-            None => "Paid in USDC from earnings that cleared the §33 vesting window".into(),
+            Some(w) => format!("Paid in USDC, in full, to {w:#x}"),
+            None => "Paid in USDC, in full".into(),
         }),
     });
     Ok(Some(tx))
@@ -438,11 +437,13 @@ pub struct BoardRow {
     pub contributor: String,
     pub entries: u64,
     pub lines: u64,
-    pub earned: f64,
+    /// The contributor share its entries' claimed lines paid into their routes' pools, in USDC. The contributor is paid
+    /// none of it as a lister (docs/STAKE-ROUTES.md rule 1): it is what its routes earn for whoever stakes on them.
+    pub pooled: f64,
     pub sites: u64,
 }
 
-/// The leaderboard, from the chain's own logs: who listed entries and what their claimed lines paid them.
+/// The leaderboard, from the chain's own logs: who listed entries, and how much their claimed lines were used for.
 pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
@@ -458,16 +459,16 @@ pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
         r.0 += 1;
         r.3.insert(format!("{:#x}", e.domainHash));
     }
-    // The contributor's take of each claimed line; the serving share goes to whichever node served it.
+    // Each claimed line, and what it paid into its route's pool.
     for t in crate::earnings::takes(&p, &d).await? {
         let r = rows.entry(t.contributor).or_default();
         r.1 += 1;
-        r.2 += d.usdc_f(t.take);
+        r.2 += d.usdc_f(t.pooled);
     }
     let mut out: Vec<BoardRow> = rows
         .into_iter()
-        .map(|(a, (entries, lines, earned, sites))| BoardRow { contributor: format!("{a:#x}"), entries, lines, earned, sites: sites.len() as u64 })
+        .map(|(a, (entries, lines, pooled, sites))| BoardRow { contributor: format!("{a:#x}"), entries, lines, pooled, sites: sites.len() as u64 })
         .collect();
-    out.sort_by(|a, b| b.lines.cmp(&a.lines).then(b.earned.total_cmp(&a.earned)));
+    out.sort_by(|a, b| b.lines.cmp(&a.lines).then(b.pooled.total_cmp(&a.pooled)));
     Ok(out)
 }

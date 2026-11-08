@@ -171,7 +171,7 @@ fn tell(s: &Sending, result: &str, note: &str) {
         who: "Node".into(),
         site: String::new(),
         what: format!("Looked again at {}", s.what),
-        kind: "bond".into(),
+        kind: "stake".into(),
         result: result.into(),
         ms: None,
         unb: None,

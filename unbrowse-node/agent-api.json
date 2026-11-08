@@ -297,9 +297,6 @@
         "counts": {
           "type": "boolean"
         },
-        "lapse": {
-          "type": "integer"
-        },
         "cooling": {
           "type": "number"
         },
@@ -312,7 +309,6 @@
         "entries",
         "staked",
         "counts",
-        "lapse",
         "cooling",
         "by_use"
       ],
@@ -355,7 +351,7 @@
         "lines": {
           "type": "integer"
         },
-        "earned": {
+        "pooled": {
           "type": "number"
         },
         "sites": {
@@ -366,7 +362,7 @@
         "contributor",
         "entries",
         "lines",
-        "earned",
+        "pooled",
         "sites"
       ],
       "additionalProperties": false
@@ -1341,6 +1337,16 @@
             }
           ]
         },
+        "positions": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "chain_id": {
           "type": "integer"
         },
@@ -1361,6 +1367,7 @@
         "domains",
         "escrow_wait",
         "bounties",
+        "positions",
         "chain_id",
         "block",
         "code"
@@ -1734,28 +1741,28 @@
       "title": "Earnings",
       "type": "object",
       "properties": {
-        "routes": {
-          "$ref": "#/types/EarningsLine"
-        },
         "serving": {
           "$ref": "#/types/EarningsLine"
         },
-        "verifying": {
+        "staking": {
           "$ref": "#/types/EarningsLine"
         },
-        "vesting": {
-          "type": "number"
+        "positions": {
+          "$ref": "#/types/EarningsLine"
         },
         "withdrawable": {
+          "type": "number"
+        },
+        "withdrawn": {
           "type": "number"
         }
       },
       "required": [
-        "routes",
         "serving",
-        "verifying",
-        "vesting",
-        "withdrawable"
+        "staking",
+        "positions",
+        "withdrawable",
+        "withdrawn"
       ],
       "additionalProperties": false
     },
@@ -1766,33 +1773,13 @@
         "earned": {
           "type": "number"
         },
-        "vesting": {
-          "type": "number"
-        },
-        "withdrawable": {
-          "type": "number"
-        },
-        "withdrawn": {
-          "type": "number"
-        },
-        "to_bond": {
-          "type": "number"
-        },
         "uncollected": {
-          "type": "number"
-        },
-        "held": {
           "type": "number"
         }
       },
       "required": [
         "earned",
-        "vesting",
-        "withdrawable",
-        "withdrawn",
-        "to_bond",
-        "uncollected",
-        "held"
+        "uncollected"
       ],
       "additionalProperties": false
     },
@@ -1905,23 +1892,6 @@
         "more",
         "more_total",
         "whole"
-      ],
-      "additionalProperties": false
-    },
-    "FraudCommitted": {
-      "title": "FraudCommitted",
-      "type": "object",
-      "properties": {
-        "tx": {
-          "type": "string"
-        },
-        "pair": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "tx",
-        "pair"
       ],
       "additionalProperties": false
     },
@@ -2591,23 +2561,6 @@
       ],
       "additionalProperties": false
     },
-    "LeftNetwork": {
-      "title": "LeftNetwork",
-      "type": "object",
-      "properties": {
-        "tx": {
-          "type": "string"
-        },
-        "back_at": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "tx",
-        "back_at"
-      ],
-      "additionalProperties": false
-    },
     "LinkMessage": {
       "title": "LinkMessage",
       "type": "object",
@@ -2804,17 +2757,13 @@
             "available": {
               "type": "string"
             },
-            "on_hold": {
-              "type": "string"
-            },
-            "security_hold": {
+            "staked": {
               "type": "string"
             }
           },
           "required": [
             "available",
-            "on_hold",
-            "security_hold"
+            "staked"
           ],
           "additionalProperties": false
         }
@@ -3304,6 +3253,51 @@
       ],
       "additionalProperties": false
     },
+    "Position": {
+      "title": "Position",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer"
+        },
+        "route": {
+          "type": "string"
+        },
+        "wallet": {
+          "type": "string"
+        },
+        "staked": {
+          "type": "number"
+        },
+        "counts": {
+          "type": "boolean"
+        },
+        "uncollected": {
+          "type": "number"
+        },
+        "earned": {
+          "type": "number"
+        },
+        "cooling": {
+          "type": "number"
+        },
+        "cool_until": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "route",
+        "wallet",
+        "staked",
+        "counts",
+        "uncollected",
+        "earned",
+        "cooling",
+        "cool_until"
+      ],
+      "additionalProperties": false
+    },
     "Pricing": {
       "title": "Pricing",
       "type": "object",
@@ -3334,68 +3328,6 @@
         "epoch",
         "block",
         "lines"
-      ],
-      "additionalProperties": false
-    },
-    "ProofListing": {
-      "title": "ProofListing",
-      "type": "object",
-      "properties": {
-        "routeId": {
-          "type": "string"
-        },
-        "site": {
-          "type": "string"
-        },
-        "contentId": {
-          "type": "string"
-        },
-        "agentId": {
-          "type": "string"
-        },
-        "version": {
-          "type": "integer"
-        },
-        "supersedes": {
-          "type": "string"
-        },
-        "terms": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "routeId",
-        "site",
-        "contentId",
-        "agentId",
-        "version",
-        "supersedes",
-        "terms"
-      ],
-      "additionalProperties": false
-    },
-    "ProofListings": {
-      "title": "ProofListings",
-      "type": "object",
-      "properties": {
-        "a": {
-          "$ref": "#/types/ProofListing"
-        },
-        "sig_a": {
-          "type": "string"
-        },
-        "b": {
-          "$ref": "#/types/ProofListing"
-        },
-        "sig_b": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "a",
-        "sig_a",
-        "b",
-        "sig_b"
       ],
       "additionalProperties": false
     },
@@ -3803,9 +3735,6 @@
         "last_check": {
           "type": "integer"
         },
-        "lapse": {
-          "type": "integer"
-        },
         "cooling": {
           "type": "number"
         }
@@ -3820,7 +3749,6 @@
         "stake_counts",
         "pool_earned",
         "last_check",
-        "lapse",
         "cooling"
       ],
       "additionalProperties": false
@@ -3967,9 +3895,6 @@
         "last_check": {
           "type": "integer"
         },
-        "lapse": {
-          "type": "integer"
-        },
         "checked": {
           "type": "array",
           "items": {
@@ -3988,7 +3913,6 @@
         "counts",
         "earned",
         "last_check",
-        "lapse",
         "checked",
         "cooling",
         "cool_until"
@@ -4813,23 +4737,6 @@
       ],
       "additionalProperties": false
     },
-    "VoteCommitted": {
-      "title": "VoteCommitted",
-      "type": "object",
-      "properties": {
-        "tx": {
-          "type": "string"
-        },
-        "salt": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "tx",
-        "salt"
-      ],
-      "additionalProperties": false
-    },
     "Wallet": {
       "title": "Wallet",
       "type": "object",
@@ -4873,30 +4780,18 @@
         "withdraw_epoch": {
           "type": "integer"
         },
-        "bond": {
+        "staked": {
           "type": "number"
         },
-        "bond_cooling": {
+        "stake_cooling": {
           "type": "number"
         },
-        "bond_free": {
+        "unb_free": {
           "type": "number"
-        },
-        "bond_left": {
-          "type": "boolean"
-        },
-        "marked_until": {
-          "type": "integer"
-        },
-        "marks": {
-          "type": "integer"
         },
         "earned": {
           "type": "object",
           "properties": {
-            "entries": {
-              "type": "number"
-            },
             "holding": {
               "type": "number"
             },
@@ -4905,6 +4800,9 @@
             },
             "lines": {
               "type": "integer"
+            },
+            "pooled": {
+              "type": "number"
             },
             "by_day": {
               "type": "array",
@@ -4917,18 +4815,15 @@
             }
           },
           "required": [
-            "entries",
             "holding",
             "pool",
             "lines",
+            "pooled",
             "by_day"
           ],
           "additionalProperties": false
         },
-        "vesting": {
-          "type": "number"
-        },
-        "vested": {
+        "withdrawable": {
           "type": "number"
         },
         "fee": {
@@ -4955,15 +4850,11 @@
         "deposit",
         "pending_withdrawal",
         "withdraw_epoch",
-        "bond",
-        "bond_cooling",
-        "bond_free",
-        "bond_left",
-        "marked_until",
-        "marks",
+        "staked",
+        "stake_cooling",
+        "unb_free",
         "earned",
-        "vesting",
-        "vested",
+        "withdrawable",
         "fee",
         "pricing",
         "split"
@@ -5523,7 +5414,7 @@
     },
     {
       "tool": "unbrowse_verify_candidates",
-      "description": "Routes you could verify to earn from their pools (spec §74), only when the owner turned on Earn from routes I use: every listed route of another identity's, ranked by what a UNB point staked there can expect from the route's pool over the next 4 days, less one check fetch at the cheapest entry's fee (net_per_unb). Each lists its live entries: you pick the one you check through, and you answer for it, since a fraud proof on that entry can take this stake and mark the owner's account (risk). Then call unbrowse_verify.",
+      "description": "Routes you could verify to earn from their pools (spec §74), only when the owner turned on Earn from routes I use: every listed route of another identity's, ranked by what a UNB point staked there can expect from the route's pool over the next 4 days, less one check fetch at the cheapest entry's fee (net_per_unb). Each lists its live entries: you pick the one you check through. Nothing can take the stake: its only risk is the route losing its demand (risk). Then call unbrowse_verify.",
       "method": "GET",
       "path": "/v1/verify",
       "renamed": [],
@@ -5543,7 +5434,7 @@
     },
     {
       "tool": "unbrowse_verify",
-      "description": "Stake amount UNB points of the owner's security hold on a route and check it through the entry you pick (one from unbrowse_verify_candidates): the node pays one fetch of that entry at its fee, within the owner's check budget a day, activating the stake to earn from the route's pool without repeated check timers. amount 0 takes the stake off (it cools 30 days). The stake shares the owner's Earn from routes I use budget with stake by use. You answer for the entry: a fraud proof on it can take this stake and mark the owner's account.",
+      "description": "Stake amount of the owner's UNB points on a route and check it through the entry you pick (one from unbrowse_verify_candidates): the node pays one fetch of that entry at its fee, within the owner's check budget a day, activating the stake to earn from the route's pool without repeated check timers, at a weight fixed by that first check: more the earlier the route is in its use. amount 0 takes the stake off (it cools one epoch). The stake shares the owner's Earn from routes I use budget with stake by use. Nothing can take it: its only risk is the route losing its demand.",
       "method": "POST",
       "path": "/v1/verify",
       "renamed": [],
@@ -5914,7 +5805,7 @@
     },
     {
       "command": "backing",
-      "description": "The routes and entries this wallet backs with stake, which of them it staked on by its agents' use or pick (Earn from routes I use), the budget, and the risk: a fraud proof on one of those entries can take that stake and mark the wallet.",
+      "description": "The routes and entries this wallet backs with stake, which of them it staked on by its agents' use or pick (Earn from routes I use), the budget, and the risk: nothing can take the stake, so its only risk is the route losing its demand.",
       "input": {
         "type": "object",
         "properties": {},
@@ -6292,7 +6183,7 @@
     },
     {
       "command": "check_route",
-      "description": "Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2).",
+      "description": "Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which makes the stake count from the next epoch's close until it is taken off, and fixes the weight of stake staked before it. The verifier does this on its own for stake never checked. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2).",
       "input": {
         "type": "object",
         "properties": {
@@ -6365,7 +6256,7 @@
     },
     {
       "command": "collect_earnings",
-      "description": "Collects everything still to collect: what this wallet's stake earned on each route's pool. Each collection vests like a claim. Answers the transactions.",
+      "description": "Collects everything still to collect: what this wallet's stake earned on each route's pool, and the fees of each stake position it holds. Each is paid in full in USDC at once. Answers the transactions.",
       "input": {
         "type": "object",
         "properties": {},
@@ -6385,7 +6276,7 @@
     },
     {
       "command": "collect_pool",
-      "description": "Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked.",
+      "description": "Collects what the stake on a route earned from its pool, answering the transaction: paid in full in USDC, to withdraw at once with withdraw_earned.",
       "input": {
         "type": "object",
         "properties": {
@@ -6404,6 +6295,30 @@
       "sdk": {
         "ts": "collectPool",
         "py": "collect_pool"
+      }
+    },
+    {
+      "command": "collect_position",
+      "description": "Collects a stake position's fees and pays the wallet all the USDC its position's wallet earned, answering the transaction, or an empty string when there was nothing. Only the position's holder may.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "collectPosition",
+        "py": "collect_position"
       }
     },
     {
@@ -6629,7 +6544,7 @@
     },
     {
       "command": "earn_from_use",
-      "description": "Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB of the bond the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks.",
+      "description": "Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks.",
       "input": {
         "type": "object",
         "properties": {
@@ -6658,7 +6573,7 @@
     },
     {
       "command": "earnings",
-      "description": "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, and from verifying (route pools), each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals.",
+      "description": "What the wallet earned, by where it came from: from serving (the serving share of lines that named this node), from staking (route pools its stake earned, which is how a lister earns from the routes it lists: an entry's contributor share goes whole to its route's pool), and from the stake positions it holds, each with what is still to collect, in USDC; and what it can withdraw now and has withdrawn. Nothing vests.",
       "input": {
         "type": "object",
         "properties": {},
@@ -6741,79 +6656,6 @@
       "sdk": {
         "ts": "forgetSession",
         "py": "forget_session"
-      }
-    },
-    {
-      "command": "fraud_close",
-      "description": "Closes a fraud case, answering the transaction: once its vote is over it decides and settles the route's frozen backers; once no earlier commitment can still be revealed (14 epochs after the first reveal) it pays the reporter's share.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "pair": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "pair",
-          "id"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "fraudClose",
-        "py": "fraud_close"
-      }
-    },
-    {
-      "command": "fraud_commit",
-      "description": "Commits to a fraud proof: two listings one key signed for one route and one version with different bodies. Answers the transaction and the case's pair id; reveal it with fraud_reveal from the next epoch.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "proof": {
-            "$ref": "#/types/ProofListings"
-          }
-        },
-        "required": [
-          "proof"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/FraudCommitted"
-      },
-      "web": "never",
-      "sdk": {
-        "ts": "fraudCommit",
-        "py": "fraud_commit"
-      }
-    },
-    {
-      "command": "fraud_reveal",
-      "description": "Reveals a committed fraud proof, answering the transaction: the first reveal forfeits the signer's whole bond and freezes its route's backers while jurors vote.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "proof": {
-            "$ref": "#/types/ProofListings"
-          }
-        },
-        "required": [
-          "proof"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "web": "never",
-      "sdk": {
-        "ts": "fraudReveal",
-        "py": "fraud_reveal"
       }
     },
     {
@@ -7041,23 +6883,6 @@
       }
     },
     {
-      "command": "leave",
-      "description": "Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves; the stake leaves the bond after the unbonding delay (claims.unbond), and the node pays the UNB back to the wallet by itself. Stake frozen by a fraud proof must be settled first.",
-      "input": {
-        "type": "object",
-        "properties": {},
-        "required": []
-      },
-      "returns": {
-        "$ref": "#/types/LeftNetwork"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "leave",
-        "py": "leave"
-      }
-    },
-    {
       "command": "link_message",
       "description": "Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it.",
       "input": {
@@ -7169,35 +6994,8 @@
       }
     },
     {
-      "command": "mark_broken",
-      "description": "Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "version": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "id",
-          "version"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "markBroken",
-        "py": "mark_broken"
-      }
-    },
-    {
       "command": "money",
-      "description": "Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings.",
+      "description": "Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available in USDC, and the stake on routes in UNB points), and the page that adds funds. Sums are decimal strings.",
       "input": {
         "type": "object",
         "properties": {},
@@ -7418,31 +7216,28 @@
       }
     },
     {
-      "command": "register_backers",
-      "description": "Freezes every backer of a route that an open fraud proof reaches, answering how many it judged.",
+      "command": "positions",
+      "description": "The stake positions the wallet holds (docs/STAKE-ROUTES.md rule 10): each an NFT holding stake on one route through its own wallet, with its route, its stake and whether it counts, its pool fees not yet collected, the USDC its wallet holds to pay out, and stake cooling. Empty on a deployment without route positions.",
       "input": {
         "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id"
-        ]
+        "properties": {},
+        "required": []
       },
       "returns": {
-        "type": "integer"
+        "type": "array",
+        "items": {
+          "$ref": "#/types/Position"
+        }
       },
       "web": "sent",
       "sdk": {
-        "ts": "registerBackers",
-        "py": "register_backers"
+        "ts": "positions",
+        "py": "positions"
       }
     },
     {
       "command": "release_route",
-      "description": "Frees stake taken off a route once it has cooled, answering the transaction.",
+      "description": "Frees stake taken off a route once it has cooled one epoch, answering the transaction: its UNB is then free to withdraw (withdraw_unb) or stake again.",
       "input": {
         "type": "object",
         "properties": {
@@ -7864,7 +7659,7 @@
     },
     {
       "command": "stake_route",
-      "description": "Stakes UNB on any route, answering the transaction: the wallet's own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on.",
+      "description": "Stakes UNB on any route, answering the transaction: the wallet's own free UNB in Settlement first, the rest a top-up from the wallet. It earns its share of all the route's contributor fees from the epoch after this wallet first checks the route, and keeps counting until taken off; its weight is fixed at that first check, more the earlier the route is in its use. The node's verifier checks the routes it stakes on.",
       "input": {
         "type": "object",
         "properties": {
@@ -7907,23 +7702,6 @@
       }
     },
     {
-      "command": "unbond",
-      "description": "Frees every route stake that has finished cooling and withdraws the wallet's own UNB out of the bond, answering the transaction. There is no second wait: the cooling was it.",
-      "input": {
-        "type": "object",
-        "properties": {},
-        "required": []
-      },
-      "returns": {
-        "type": "string"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "unbond",
-        "py": "unbond"
-      }
-    },
-    {
       "command": "unlink",
       "description": "Forgets the owner's signature, leaving the wallet itself untouched.",
       "input": {
@@ -7944,7 +7722,7 @@
     },
     {
       "command": "unstake_route",
-      "description": "Takes UNB of stake off a route at once, answering the transaction: it stops earning and cools for the unbonding delay, still reachable by a fraud proof about the route, before release_route frees it; what it earned stays to collect.",
+      "description": "Takes UNB of stake off a route at once, answering the transaction: it stops earning now and cools one epoch before release_route frees it, and the node frees and withdraws it by itself then; what it earned stays to collect.",
       "input": {
         "type": "object",
         "properties": {
@@ -8200,66 +7978,8 @@
       }
     },
     {
-      "command": "vote_commit",
-      "description": "Commits this wallet's juror vote on a fraud case, answering the transaction and the salt to reveal it with.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "pair": {
-            "type": "string"
-          },
-          "accidental": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "pair",
-          "accidental"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/VoteCommitted"
-      },
-      "web": "never",
-      "sdk": {
-        "ts": "voteCommit",
-        "py": "vote_commit"
-      }
-    },
-    {
-      "command": "vote_reveal",
-      "description": "Reveals a committed juror vote in the vote's last epoch, answering the transaction.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "pair": {
-            "type": "string"
-          },
-          "accidental": {
-            "type": "boolean"
-          },
-          "salt": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "pair",
-          "accidental",
-          "salt"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "web": "never",
-      "sdk": {
-        "ts": "voteReveal",
-        "py": "vote_reveal"
-      }
-    },
-    {
       "command": "wallet",
-      "description": "The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split.",
+      "description": "The owner's wallet on the chain: what it holds, the deposit, its stake on routes, earnings, and the node's fee and how it is split.",
       "input": {
         "type": "object",
         "properties": {},
@@ -8276,7 +7996,7 @@
     },
     {
       "command": "wallet_export",
-      "description": "An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens.",
+      "description": "An encrypted backup of this node's key, its wallet with the identity, deposit, stake and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens.",
       "input": {
         "type": "object",
         "properties": {
@@ -8416,8 +8136,8 @@
       }
     },
     {
-      "command": "withdraw_vested",
-      "description": "Withdraws every vested earning to the wallet, answering the transaction, or an empty string when nothing had vested.",
+      "command": "withdraw_earned",
+      "description": "Withdraws everything the wallet has earned, paid in full in USDC with nothing left to vest, to the owner's linked wallet once confirmed, else the node's, answering the transaction, or an empty string when nothing was earned.",
       "input": {
         "type": "object",
         "properties": {},
@@ -8428,8 +8148,25 @@
       },
       "web": "sent",
       "sdk": {
-        "ts": "withdrawVested",
-        "py": "withdraw_vested"
+        "ts": "withdrawEarned",
+        "py": "withdraw_earned"
+      }
+    },
+    {
+      "command": "withdraw_unb",
+      "description": "Withdraws the wallet's own UNB that is off its routes, stake that cooled one epoch and was freed, answering the transaction. There is no second wait: the cooling was it.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "withdrawUnb",
+        "py": "withdraw_unb"
       }
     }
   ]

@@ -16,10 +16,9 @@ pub(super) struct UseRecord {
     platform: Address,
     /// Each entry's latest listing: contributor, domain, description, (block, log index).
     listed: std::collections::HashMap<FixedBytes<32>, (Address, String, String, (u64, u64))>,
-    /// Each entry's delistings, and each wallet's leavings, by block.
+    /// Each entry's delistings and relistings, by block.
     delisted: std::collections::HashMap<FixedBytes<32>, Vec<Mark>>,
     relisted: std::collections::HashMap<FixedBytes<32>, Vec<Mark>>,
-    left: std::collections::HashMap<Address, Vec<Mark>>,
     fees: std::collections::HashMap<Address, U256>,
     uses: Vec<crate::rank::reputation::Use>,
     /// Failed lines claimed past their payer's free-failure cap: paid as passed ones, but no pass of the entry.
@@ -34,8 +33,8 @@ pub(super) struct UseRecord {
     claims: std::collections::HashMap<FixedBytes<32>, Address>,
 }
 
-/// Where a log stands in the chain: its block and its index there. A wallet can leave and list again in one block, so
-/// blocks alone don't order what ended an entry and what brought it back.
+/// Where a log stands in the chain: its block and its index there. An entry can be delisted and relisted in one block,
+/// so blocks alone don't order what ended an entry and what brought it back.
 type Mark = (u64, u64);
 
 /// Where an entry listed at `listed` stopped being live and stayed out: the first of `ends` after the last time it came
@@ -103,7 +102,7 @@ pub(super) async fn epoch_of_block(p: &impl Provider, r: &mut UseRecord, n: u64,
     Ok(t / r.epoch_length.max(1))
 }
 
-/// What the chain shows for reputation, up to the block every node agrees on: entries as listed, delisted and left;
+/// What the chain shows for reputation, up to the block every node agrees on: entries as listed, delisted and relisted;
 /// each claimed line, every one paid from its payer's deposit; each agent key a wallet authorised; and
 /// USDC sent between wallets Settlement knows (payers and contributors), the edges an audit can link payers by (R6.13).
 /// Failure reports and canary sets have no place on the chain yet, so none are read.
@@ -136,8 +135,6 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
         let wanted = vec![
             LeanSettlement::EntryDelisted::SIGNATURE_HASH,
             LeanSettlement::EntryRelisted::SIGNATURE_HASH,
-            LeanSettlement::Left::SIGNATURE_HASH,
-            LeanSettlement::Forfeited::SIGNATURE_HASH,
             LeanSettlement::FeeSet::SIGNATURE_HASH,
             LeanSettlement::Claimed::SIGNATURE_HASH,
             LeanSettlement::AgentAuthorized::SIGNATURE_HASH,
@@ -151,14 +148,6 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
                 r.delisted.entry(ev.entryId).or_default().push(mark);
             } else if let Ok(ev) = LeanSettlement::EntryRelisted::decode_log(&l.inner) {
                 r.relisted.entry(ev.entryId).or_default().push(mark);
-            } else if let Ok(ev) = LeanSettlement::Left::decode_log(&l.inner) {
-                r.left.entry(ev.identity).or_default().push(mark);
-            } else if let Ok(ev) = LeanSettlement::Forfeited::decode_log(&l.inner) {
-                // A fraud proof ends the wallet's entries as leaving does (R6.16, R3.36). A backer's forfeit has no
-                // reporter and ends nothing.
-                if !ev.reporter.is_zero() {
-                    r.left.entry(ev.who).or_default().push(mark);
-                }
             } else if let Ok(ev) = LeanSettlement::FeeSet::decode_log(&l.inner) {
                 r.fees.insert(ev.contributor, ev.fee);
             } else if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
@@ -218,7 +207,7 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
     ids.sort();
     for id in ids {
         let (contributor, domain, description, at) = r.listed[&id].clone();
-        let ends = r.delisted.get(&id).into_iter().flatten().chain(r.left.get(&contributor).into_iter().flatten()).copied();
+        let ends = r.delisted.get(&id).into_iter().flatten().copied();
         let ended = ended_at(at, ends, r.relisted.get(&id).map(|b| b.as_slice()).unwrap_or(&[])).map(|m| m.0);
         let listed_epoch = epoch_of_block(&p, r, at.0, None).await?;
         let ended_epoch = match ended {

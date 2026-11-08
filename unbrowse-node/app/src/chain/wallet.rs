@@ -21,7 +21,7 @@ impl Split {
     /// As the activity log says it.
     pub fn said(self) -> String {
         format!(
-            "{}% contributor (30% of it to the route's stakers while stake counts there), {}% the site escrow, {}% platform, {}% the serving node, {}% burned",
+            "{}% contributor (all of it to the route's stakers, or the route's bounty while no stake counts there), {}% the site escrow, {}% platform, {}% the serving node, {}% burned",
             self.contributor, self.site, self.platform, self.serving, self.burn
         )
     }
@@ -43,21 +43,15 @@ pub struct WalletView {
     pub deposit: f64,
     pub pending_withdrawal: f64,
     pub withdraw_epoch: u64,
-    /// The wallet's one entry bond, all in UNB (R6.3, spec §85): `bond` is its own stake on every route, stake cooling
-    /// off a route included, from zero, with no price or target; `bond_cooling` the part cooling off routes (R6.24); and
-    /// `bond_free` its UNB that has cooled out of the bond and is the wallet's to withdraw or stake again.
-    pub bond: f64,
-    pub bond_cooling: f64,
-    pub bond_free: f64,
-    /// Whether the wallet has left (R6.14) and not listed since: its entries are out of the live set.
-    pub bond_left: bool,
-    /// Its mark: the epoch it ends at (in the past once ended) and how many it has had (R6.33).
-    pub marked_until: u64,
-    pub marks: u64,
+    /// The wallet's UNB in Settlement, all its own (R6.24): `staked` its stake on every route, stake cooling off a route
+    /// included (`RouteStakes.assigned`); `stake_cooling` the part taken off and cooling, for one epoch; and `unb_free`
+    /// its UNB off every route, to withdraw or stake again (`freeUnbOf`).
+    pub staked: f64,
+    pub stake_cooling: f64,
+    pub unb_free: f64,
     pub earned: Earned,
-    /// Earnings still vesting (locked until §33's vesting window passes) and those vested and withdrawable now, in USDC.
-    pub vesting: f64,
-    pub vested: f64,
+    /// Earnings paid in full and withdrawable now (`earnedOf`), in USDC: nothing vests.
+    pub withdrawable: f64,
     /// The node's detail fee, for every route it lists, and how it moves.
     pub fee: f64,
     pub pricing: store::Pricing,
@@ -67,14 +61,16 @@ pub struct WalletView {
 
 #[derive(Default, Serialize)]
 pub struct Earned {
-    /// Paid to this identity by claims, by role, all time: as the entry that served (the contributor share less what
-    /// the route's pool took), as the node that served, and from route pools its stake earned and it collected.
-    pub entries: f64,
-    /// The serving share of the lines that named this node as their server.
+    /// Paid to this identity, all time, by role: as the node that served (the serving share of the lines that named it,
+    /// and anything else Settlement credited it besides its pools), and from route pools its stake earned and it
+    /// collected. Its entries are paid nothing: their lines' contributor share goes to their routes' pools.
     pub holding: f64,
     pub pool: f64,
-    /// Lines claimed for this identity's entries, all time.
+    /// Lines claimed for this identity's entries, all time, and the contributor share they paid into their routes'
+    /// pools.
     pub lines: u64,
+    pub pooled: f64,
+    /// What its stake collected from route pools, each day, as [day, USDC].
     pub by_day: Vec<(u64, f64)>,
 }
 
@@ -86,14 +82,10 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
     let epoch: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
     let acct = s.account(me).call().await.map_err(|e| e.to_string())?;
-    let bond = s.bondOf(me).call().await.map_err(|e| e.to_string())?;
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     let unb_held = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
-    let vesting = s.vestingOf(me).call().await.map_err(|e| e.to_string())?;
-    let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
     let block = p.get_block_number().await.map_err(|e| e.to_string())?;
     let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
-    let mark = st.markOf(me).call().await.map_err(|e| e.to_string())?;
     Ok(WalletView {
         address: format!("{me:#x}"),
         chain_id: d.chain_id,
@@ -108,15 +100,11 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         deposit: d.usdc_f(acct.balance),
         pending_withdrawal: d.usdc_f(acct.pending),
         withdraw_epoch: acct.availableAt,
-        bond: unb_f(bond.bond),
-        bond_cooling: unb_f(bond.cooling),
-        bond_free: unb_f(bond.filled.saturating_sub(bond.bond)),
-        bond_left: bond.left,
-        marked_until: mark.until,
-        marks: mark.count as u64,
+        staked: unb_f(st.assigned(me).call().await.map_err(|e| e.to_string())?),
+        stake_cooling: unb_f(st.cooling(me).call().await.map_err(|e| e.to_string())?),
+        unb_free: unb_f(s.freeUnbOf(me).call().await.map_err(|e| e.to_string())?),
         earned: earned(&p, &d, me).await.unwrap_or_default(),
-        vesting: d.usdc_f(vesting),
-        vested: d.usdc_f(vested),
+        withdrawable: d.usdc_f(s.earnedOf(me).call().await.map_err(|e| e.to_string())?),
         fee: d.usdc_f(s.feeOf(me).call().await.map_err(|e| e.to_string())?),
         pricing: store::load_pricing(),
         split: SPLIT,
@@ -124,7 +112,7 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
 }
 
 /// What the Money screen reads of the node's own wallet (`crate::money`), cheaply: no event logs. All USDC but the
-/// security hold, which is UNB.
+/// stake, which is UNB.
 #[derive(Clone, Debug, Default)]
 pub struct MoneyParts {
     /// Settlement's USDC at the node's address.
@@ -135,11 +123,10 @@ pub struct MoneyParts {
     /// Of what is held, what the node keeps for its own network fees: where USDC is the chain's gas, at least a claim
     /// batch's gas or the owner's gas reserve; none where gas is apart (`top_up`).
     pub keep: f64,
-    /// Earnings vesting, and vested and ready to cash out.
-    pub vesting: f64,
-    pub vested: f64,
-    /// UNB in the bond: the wallet's own stake on routes (spec §85).
-    pub bond: f64,
+    /// Earnings ready to cash out: all of them, since nothing vests.
+    pub withdrawable: f64,
+    /// UNB the wallet has staked on routes, cooling included.
+    pub staked: f64,
 }
 
 pub async fn money_parts(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<MoneyParts, String> {
@@ -162,9 +149,8 @@ pub async fn money_parts(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<
         deposit: d.usdc_f(acct.balance),
         spendable: d.usdc_f(spendable),
         keep,
-        vesting: d.usdc_f(s.vestingOf(me).call().await.map_err(|e| e.to_string())?),
-        vested: d.usdc_f(s.vestedOf(me).call().await.map_err(|e| e.to_string())?),
-        bond: unb_f(s.bondOf(me).call().await.map_err(|e| e.to_string())?.bond),
+        withdrawable: d.usdc_f(s.earnedOf(me).call().await.map_err(|e| e.to_string())?),
+        staked: unb_f(RouteStakes::new(stakes_of(&p, &d).await?, &p).assigned(me).call().await.map_err(|e| e.to_string())?),
     })
 }
 
@@ -174,10 +160,10 @@ pub fn signed_unclaimed(epoch: u64) -> f64 {
     unclaimed(&dir().join("receipts"), epoch).unwrap_or(0.0)
 }
 
-/// What this identity earned, read back from the chain's events: its take of each claimed line of its entries
-/// ([`crate::earnings::takes`], the one reading Earnings and the leaderboard show too); what it collected from route pools (PoolCollected); and everything claims and collections credited it
-/// (Vesting, and BondWithheld while it lists, swapped or waiting), whose rest is the serving share of the lines that
-/// named it as their server, whatever it holds on chain.
+/// What this identity earned, read back from the chain's events: the lines claimed for its entries and what they put
+/// into their routes' pools ([`crate::earnings::takes`], the one reading the leaderboard shows too); what it collected
+/// from route pools (`PoolCollected`), by day; and the rest of everything Settlement credited it (what it holds now plus
+/// what it withdrew, `EarnedWithdrawn`), which is the serving share of the lines that named it as their server.
 pub(super) async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned, String> {
     use alloy::sol_types::SolEvent;
     let day_of = |n: Option<u64>| async move {
@@ -188,27 +174,23 @@ pub(super) async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Re
     };
     let mut out = Earned::default();
     for t in crate::earnings::takes(p, d).await?.into_iter().filter(|t| t.contributor == me) {
-        out.entries += d.usdc_f(t.take);
+        out.pooled += d.usdc_f(t.pooled);
         out.lines += 1;
     }
     let mine = |event: FixedBytes<32>| alloy::rpc::types::Filter::new().address(d.settlement).event_signature(event).topic1(me.into_word());
+    let mut days: std::collections::BTreeMap<u64, f64> = Default::default();
     for l in logs(p, mine(LeanSettlement::PoolCollected::SIGNATURE_HASH), d.block, None).await? {
         let Ok(ev) = LeanSettlement::PoolCollected::decode_log(&l.inner) else { continue };
         out.pool += d.usdc_f(ev.amount);
-    }
-    let mut days: std::collections::BTreeMap<u64, f64> = Default::default();
-    let mut credited = 0.0;
-    for l in logs(p, mine(LeanSettlement::Vesting::SIGNATURE_HASH), d.block, None).await? {
-        let Ok(ev) = LeanSettlement::Vesting::decode_log(&l.inner) else { continue };
-        credited += d.usdc_f(ev.amount);
         *days.entry(day_of(l.block_number).await).or_default() += d.usdc_f(ev.amount);
     }
-    for l in logs(p, mine(LeanSettlement::BondWithheld::SIGNATURE_HASH), d.block, None).await? {
-        let Ok(ev) = LeanSettlement::BondWithheld::decode_log(&l.inner) else { continue };
-        credited += d.usdc_f(ev.usdcWithheld);
-        *days.entry(day_of(l.block_number).await).or_default() += d.usdc_f(ev.usdcWithheld);
+    let mut withdrawn = 0.0;
+    for l in logs(p, mine(LeanSettlement::EarnedWithdrawn::SIGNATURE_HASH), d.block, None).await? {
+        let Ok(ev) = LeanSettlement::EarnedWithdrawn::decode_log(&l.inner) else { continue };
+        withdrawn += d.usdc_f(ev.amount);
     }
-    out.holding = (credited - out.entries - out.pool).max(0.0);
+    let holds = d.usdc_f(LeanSettlement::new(d.settlement, p).earnedOf(me).call().await.map_err(|e| e.to_string())?);
+    out.holding = (holds + withdrawn - out.pool).max(0.0);
     out.by_day = days.into_iter().collect();
     Ok(out)
 }
@@ -246,7 +228,8 @@ pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) ->
     }
 }
 
-/// Approves the Settlement to pull `amount` of `token` from the owner, if it can't already: UNB, for the bond. A USDC
+/// Approves `settlement` (or another contract) to pull `amount` of `token` from the owner, if it can't already: UNB,
+/// for stake. A USDC
 /// deposit needs no approval (`deposit`, EIP-3009). UNB has the ERC-20 allowance ABI USDC's binding names.
 pub(crate) async fn approve(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
     let t = UNB::new(token, p);

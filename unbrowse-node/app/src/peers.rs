@@ -678,7 +678,7 @@ pub async fn hold_tick(node: &Arc<Node>) {
                 who: "Node".into(),
                 site: site.clone(),
                 what: "Held a route to serve for others".into(),
-                kind: "bond".into(),
+                kind: "stake".into(),
                 result: "done".into(),
                 ms: None,
                 unb: None,

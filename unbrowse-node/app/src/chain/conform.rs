@@ -8,9 +8,11 @@
 //!   sources compile to (`contracts/runtime.json`, written by `unbrowse-settlement/script/runtime-manifest.py`). The
 //!   metadata changes with a comment, so a comment never costs a redeploy;
 //! - **its links**: blanking the immutables leaves them to be read. Each contract must name the others back, and the
-//!   values a deploy fixes must be the ones it always fixes: the leak verifier is Groth16's, on the pinned program, and
-//!   stake unbonds in `UNBOND` epochs. Otherwise a constructor of someone's own could point the right code at the
-//!   wrong books.
+//!   values a deploy fixes must be the ones it always fixes: stake unbonds in `UNBOND` epochs. Otherwise a constructor
+//!   of someone's own could point the right code at the wrong books.
+//!
+//! The route positions aren't reached from Settlement: the network's file names them, and they are held to it the same
+//! way, their code, their positions' wallet's code, and the Settlement and books they name.
 //!
 //! A deployment that fails is refused like one that isn't there: the node runs, and only what needs Settlement says
 //! why it can't. Nothing here is a rule a peer has to agree to, so nodes on older builds don't change what it finds.
@@ -37,12 +39,12 @@ sol! {
     interface ListingsLinks {
         function identity() external view returns (address);
     }
-    /// What the fraud court was made with.
+    /// What the route positions and their wallets name.
     #[sol(rpc)]
-    interface CourtLinks {
+    interface PositionLinks {
         function stakes() external view returns (address);
-        function verifier() external view returns (address);
-        function leakProgram() external view returns (bytes32);
+        function implementation() external view returns (address);
+        function positions() external view returns (address);
     }
     /// What the bounties settle in, and the books of their break reports.
     #[sol(rpc)]
@@ -149,14 +151,9 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
     same_code(p, net, "Settlement's route stakes", "RouteStakes", stakes).await?;
     let books = RouteStakes::new(stakes, p);
     names(net, "The route stakes' Settlement", read!(net, "the route stakes' Settlement", books.settlement()), me)?;
-    let court = read!(net, "the fraud court", books.court());
-    same_code(p, net, "The fraud court", "FraudCourt", court).await?;
-    let links = CourtLinks::new(court, p);
-    names(net, "The fraud court's stakes", read!(net, "the fraud court's stakes", links.stakes()), stakes)?;
-    let verifier = read!(net, "the leak verifier", links.verifier());
-    same_code(p, net, "The leak verifier", "SP1VerifierGroth16", verifier).await?;
-    let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().map_err(|_| Missing::Absent("the pinned leak program's key isn't 32 bytes of hex".into()))?;
-    names(net, "The leak program", read!(net, "the leak program", links.leakProgram()), program)?;
+    let checks = read!(net, "the route stakes' checks", books.checks());
+    same_code(p, net, "The route stakes' checks", "Checks", checks).await?;
+    names(net, "The checks' stakes", read!(net, "the checks' stakes", Checks::new(checks, p).stakes()), stakes)?;
 
     let domains = read!(net, "Settlement's domain proofs", s.domains());
     same_code(p, net, "Settlement's domain proofs", "Domains", domains).await?;
@@ -186,6 +183,17 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
         names(net, "The pool's USDC", read!(net, "the pool's USDC", pair.usdc()), d.usdc)?;
         names(net, "The pool's UNB", read!(net, "the pool's UNB", pair.unb()), unb)?;
     }
+    // The route positions, where the file names them: what only needs them says so when it doesn't.
+    if let Some(at) = d.positions {
+        same_code(p, net, "The route positions", "RoutePositions", at).await?;
+        names(net, "The route positions' Settlement", read!(net, "the route positions' Settlement", NamesSettlement::new(at, p).settlement()), me)?;
+        let links = PositionLinks::new(at, p);
+        names(net, "The route positions' stakes", read!(net, "the route positions' stakes", links.stakes()), stakes)?;
+        let wallet = read!(net, "the positions' wallet", links.implementation());
+        same_code(p, net, "The positions' wallet", "PositionWallet", wallet).await?;
+        names(net, "The positions' wallet's positions", read!(net, "the positions' wallet's positions", PositionLinks::new(wallet, p).positions()), at)?;
+        names(net, "The positions' wallet's Settlement", read!(net, "the positions' wallet's Settlement", NamesSettlement::new(wallet, p).settlement()), me)?;
+    }
     Ok(())
 }
 
@@ -201,13 +209,12 @@ mod tests {
             ("LeanSettlement", &LeanSettlement::DEPLOYED_BYTECODE),
             ("RouteStakes", &RouteStakes::DEPLOYED_BYTECODE),
             ("Domains", &Domains::DEPLOYED_BYTECODE),
-            ("SP1VerifierGroth16", &SP1VerifierGroth16::DEPLOYED_BYTECODE),
+            ("RoutePositions", &RoutePositions::DEPLOYED_BYTECODE),
             ("UnbPool", &UnbPool::DEPLOYED_BYTECODE),
             ("V4UnbPool", &V4UnbPool::DEPLOYED_BYTECODE),
         ] {
             assert!(built_from(name, code), "{name}: run unbrowse-settlement/script/runtime-manifest.py");
         }
-        assert!(!built_from("SP1VerifierGroth16", &SP1MockVerifier::DEPLOYED_BYTECODE), "the mock is no verifier for a shared network");
     }
 
     /// The deployments this build ships run its code, read from the chains themselves. A release whose network file

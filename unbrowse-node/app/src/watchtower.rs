@@ -538,7 +538,7 @@ mod tests {
             }
             panic!("b never met c");
         });
-        let vesting = |p: &Peer| p.on(|n| async move { chain::wallet(&n.chain, n.keys.as_ref()).await.unwrap().vesting });
+        let earned = |p: &Peer| p.on(|n| async move { chain::wallet(&n.chain, n.keys.as_ref()).await.unwrap().withdrawable });
         // b's deposit in Settlement, in USDC units, read through c: b may have gone by then.
         let deposit = || {
             c.on(move |n| async move {
@@ -547,7 +547,7 @@ mod tests {
                 (chain::LeanSettlement::new(d.settlement, &p).account(b_addr).call().await.unwrap().balance, d)
             })
         };
-        let a_before = vesting(&a);
+        let a_before = earned(&a);
 
         // Three uses, handed over as they are written; b claims them itself.
         let write = |n: usize| {
@@ -587,9 +587,10 @@ mod tests {
         });
         assert!(reverted.is_err(), "the contract refuses it: the proof doesn't take the changed line to the signed root");
         b.leave();
-        let ((b_deposit, d), a_mid) = (deposit(), vesting(&a));
-        // a lists, so half of each claim of its is withheld and staked on the route (R6.9): 0.075 of each 0.15 vests.
-        assert!((a_mid - a_before - 3.0 * 0.075).abs() < 1e-9, "b's own claim paid a for three: {a_before} then {a_mid}");
+        let ((b_deposit, d), a_mid) = (deposit(), earned(&a));
+        // a served each line: its 5% serving share, 0.0125 of each 0.25, is paid in full. Its entry's contributor share
+        // goes to its route's pool, not to a (docs/STAKE-ROUTES.md rule 1).
+        assert!((a_mid - a_before - 3.0 * 0.0125).abs() < 1e-9, "b's own claim paid a for three: {a_before} then {a_mid}");
 
         // The payer's turn and the server's pass: the tower waits.
         c.on(move |_| async move { mine_at((epoch + 1) * EPOCH + EPOCH / 2 + 60).await });
@@ -604,10 +605,9 @@ mod tests {
         assert!(c.watching().is_empty(), "the claimed lines and the spent ones are let go");
         assert!(c.on(|n| async move { claim_watched(&n, ClaimWhen::Now).await.unwrap() }).is_none(), "nothing is claimed twice");
 
-        // a's two shares of the two lines: vesting, less any part withheld into its bond, which has a higher target
-        // two epochs on.
-        let a_after = vesting(&a);
-        assert!(a_after > a_mid && a_after - a_mid <= 2.0 * 0.075 + 1e-9, "a is paid for the two lines the tower claimed: {a_mid} then {a_after}");
+        // a's serving shares of the two lines, in full.
+        let a_after = earned(&a);
+        assert!((a_after - a_mid - 2.0 * 0.0125).abs() < 1e-9, "a is paid for the two lines the tower claimed: {a_mid} then {a_after}");
         let claimed = c.on(move |n| async move {
             let d = n.chain.deployed().unwrap();
             let p = ProviderBuilder::new().connect_http(chain::url());

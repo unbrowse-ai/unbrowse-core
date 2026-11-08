@@ -1,11 +1,11 @@
-//! Domain proofs by HTTP witnesses (R4.15, roadmap item 8, after ACME's HTTP-01). A chain can't fetch a URL, so bonded
+//! Domain proofs by HTTP witnesses (R4.15, roadmap item 8, after ACME's HTTP-01). A chain can't fetch a URL, so staked
 //! nodes fetch a site's file at `https://<domain>/.well-known/unbrowse-escrow` and say on the chain what they found
 //! there; `Domains.sol` draws them, counts them, holds their answer deposits and pays them. This module is both sides of it:
 //!
 //! - **The witness duty**, in every node's background pass ([`pass`]): with own stake that counts (R6.27) it enlists as
 //!   a witness, pledging all of it (R4.15 item 2, spec §85 item 6): the draw weighs it by that pledge. For each request
 //!   that drew it, it fetches the file once, commits to the wallet it names (or to none) within the round's first epoch,
-//!   posting an answer deposit of `domain.stake` of its pledge from the wallet's own UNB (never its bond), and reveals
+//!   posting an answer deposit of `domain.stake` of its pledge from the wallet's own UNB (never its stake), and reveals
 //!   it in the second. The requester's node draws and settles the round;
 //!   any witness does once the requester has left it stalled (`STALLED_BLOCKS`, `STALLED_SECS`). The duty takes its
 //!   answer deposits back once a binding has seasoned, when nothing can overturn it any more. It fetches public hosts only, over HTTPS, with no redirect followed
@@ -218,7 +218,6 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
     let read = ProviderBuilder::new().connect_http(chain::url());
     let p = chain::as_signer(signer.clone()).await?;
     let dm = Domains::new(d.domains, &p);
-    let s = LeanSettlement::new(d.settlement, &read);
     let mut writes = 0;
     let e = |e: alloy::contract::Error| e.to_string();
 
@@ -228,9 +227,8 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
     // when it commits.
     let routes = if on { counting_routes(&p, d, me).await? } else { Vec::new() };
     if on {
-        let b = s.bondOf(me).call().await.map_err(e)?;
         let counted = dm.ownCounted(me, routes.clone()).call().await.map_err(e)?;
-        if !b.left && repledge(w.on, w.pledge, counted)
+        if repledge(w.on, w.pledge, counted)
             && try_send!(dm.enlist(counted, routes.clone()), "enlisting as a domain witness")
         {
             enlisted = true;
@@ -781,7 +779,7 @@ pub(crate) mod tests {
         let port = serve(file_for(site_addr));
         *ORIGIN.locked() = Some(format!("http://127.0.0.1:{port}"));
 
-        // Five witness nodes: each lists a route and stakes on it (its bond); a paid line makes the stake count, and its
+        // Five witness nodes: each lists a route and stakes on it; a paid line makes the stake count, and its
         // first pass enlists it, pledging all of it.
         let ws: Vec<_> = (0..5).map(|_| wallet()).collect();
         for (i, w) in ws.iter().enumerate() {
@@ -840,7 +838,7 @@ pub(crate) mod tests {
             let stake = dm.answerDeposit(dm.witnessOf(a).call().await.unwrap().pledge).call().await.unwrap();
             assert!(!stake.is_zero());
             assert_eq!(dm.locked(a).call().await.unwrap(), stake, "its answer deposit, a share of its pledge, held until the binding seasons");
-            bonds.push(s.bondOf(a).call().await.unwrap().filled);
+            bonds.push(s.unbOf(a).call().await.unwrap());
         }
 
         // A line claimed on the domain during the window is held in its escrow; after the window it is released to
@@ -879,7 +877,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_eq!(usdc.balanceOf(site_addr).call().await.unwrap() - usdc_before, d.fee_units(0.3), "the site's 30%, paid to its bound wallet");
-        // Once the binding seasons, the witnesses' passes take their answer deposits back; their bonds never moved.
+        // Once the binding seasons, the witnesses' passes take their answer deposits back; their stake never moved.
         let seasoning = dm.SEASONING().call().await.unwrap();
         let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH * seasoning,)).await.unwrap();
         let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
@@ -887,7 +885,7 @@ pub(crate) mod tests {
             let a = owner_address(w).unwrap();
             tick(w, &d, true).await.unwrap();
             assert_eq!(dm.locked(a).call().await.unwrap(), U256::ZERO, "its deposit back once the binding seasons");
-            assert_eq!(s.bondOf(a).call().await.unwrap().filled, bond, "witnessing never touches the bond");
+            assert_eq!(s.unbOf(a).call().await.unwrap(), bond, "witnessing never touches the stake");
         }
         *ORIGIN.locked() = None;
     }

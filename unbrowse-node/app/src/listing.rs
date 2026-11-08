@@ -43,7 +43,7 @@ mod typed {
 
 /// How a listing is priced: by the contributor's detail fee on Settlement, one fee for every entry it lists, read at
 /// call time, and never under `amount`, the listed price, in USDC's smallest unit as a decimal string: the least a use
-/// pays, and what a check is held to (R6.29). The contract reads it from the terms in full (`FraudCourt.priceOf`),
+/// pays, and what a check is held to (R6.29). The contract reads it from the terms in full (`Checks.priceOf`),
 /// which canonical JSON puts first in the price object. A listing with no amount, from before, lists no price a check
 /// can be held to, and its terms hash as they always did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -649,8 +649,8 @@ pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
     let domain = chain::domain(&d);
     let bytes = recipe::canonical(recipe);
     let content_id = recipe::save_body(&bytes)?;
-    // A recipe calls a site, so it lists as a route, naming its site, never as a skill (a listing with no site): a
-    // skill that calls a site is fraud (R6.15 (c), spec §76.2 item 7).
+    // A recipe calls a site, so it lists as a route, naming its site, never as a skill (a listing with no site):
+    // `Listings` refuses a listing that names no site (`NoSite`).
     if recipe.site.trim().is_empty() {
         return Err("a recipe calls a site, so it lists as a route naming that site, never as a skill".into());
     }

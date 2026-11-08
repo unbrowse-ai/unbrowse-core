@@ -99,7 +99,6 @@ class Backed(TypedDict):
     entries: List[str]
     staked: float
     counts: bool
-    lapse: int
     cooling: float
     by_use: bool
 
@@ -114,7 +113,7 @@ class BoardRow(TypedDict):
     contributor: str
     entries: int
     lines: int
-    earned: float
+    pooled: float
     sites: int
 
 
@@ -381,6 +380,7 @@ class Deployment(TypedDict):
     domains: str
     escrow_wait: int
     bounties: Optional[str]
+    positions: Optional[str]
     chain_id: int
     block: int
     code: str
@@ -511,21 +511,16 @@ class Earning(TypedDict):
 
 
 class Earnings(TypedDict):
-    routes: EarningsLine
     serving: EarningsLine
-    verifying: EarningsLine
-    vesting: float
+    staking: EarningsLine
+    positions: EarningsLine
     withdrawable: float
+    withdrawn: float
 
 
 class EarningsLine(TypedDict):
     earned: float
-    vesting: float
-    withdrawable: float
-    withdrawn: float
-    to_bond: float
     uncollected: float
-    held: float
 
 
 class EntryStanding(TypedDict):
@@ -558,11 +553,6 @@ class _FieldsRequired(TypedDict):
 
 class Fields(_FieldsRequired, total=False):
     add: str
-
-
-class FraudCommitted(TypedDict):
-    tx: str
-    pair: str
 
 
 class Funding(TypedDict):
@@ -780,11 +770,6 @@ class LearnedRoute(TypedDict):
     write: bool
 
 
-class LeftNetwork(TypedDict):
-    tx: str
-    back_at: int
-
-
 class LinkMessage(TypedDict):
     message: str
     nonce: str
@@ -844,8 +829,7 @@ class MoneyAgentsItem(TypedDict):
 
 class MoneyEarnings(TypedDict):
     available: str
-    on_hold: str
-    security_hold: str
+    staked: str
 
 
 class MoneyParts(TypedDict):
@@ -990,6 +974,18 @@ class PaymentRefused(TypedDict):
     why: str
 
 
+class Position(TypedDict):
+    id: int
+    route: str
+    wallet: str
+    staked: float
+    counts: bool
+    uncollected: float
+    earned: float
+    cooling: float
+    cool_until: int
+
+
 class Pricing(TypedDict):
     auto: bool
     floor: float
@@ -997,23 +993,6 @@ class Pricing(TypedDict):
     epoch: int
     block: int
     lines: int
-
-
-class ProofListing(TypedDict):
-    routeId: str
-    site: str
-    contentId: str
-    agentId: str
-    version: int
-    supersedes: str
-    terms: str
-
-
-class ProofListings(TypedDict):
-    a: ProofListing
-    sig_a: str
-    b: ProofListing
-    sig_b: str
 
 
 class _ReportArgsRequired(TypedDict):
@@ -1153,7 +1132,6 @@ class RouteChain(TypedDict):
     stake_counts: bool
     pool_earned: float
     last_check: int
-    lapse: int
     cooling: float
 
 
@@ -1199,7 +1177,6 @@ class RouteStake(TypedDict):
     counts: bool
     earned: float
     last_check: int
-    lapse: int
     checked: List[str]
     cooling: float
     cool_until: int
@@ -1464,11 +1441,6 @@ class VerifyArgs(TypedDict):
     """UNB points to have staked on the route; 0 takes it off."""
 
 
-class VoteCommitted(TypedDict):
-    tx: str
-    salt: str
-
-
 class Wallet(TypedDict):
     address: str
     chain_id: int
@@ -1483,25 +1455,21 @@ class Wallet(TypedDict):
     deposit: float
     pending_withdrawal: float
     withdraw_epoch: int
-    bond: float
-    bond_cooling: float
-    bond_free: float
-    bond_left: bool
-    marked_until: int
-    marks: int
+    staked: float
+    stake_cooling: float
+    unb_free: float
     earned: WalletEarned
-    vesting: float
-    vested: float
+    withdrawable: float
     fee: float
     pricing: Pricing
     split: Split
 
 
 class WalletEarned(TypedDict):
-    entries: float
     holding: float
     pool: float
     lines: int
+    pooled: float
     by_day: List[List[float]]
 
 
@@ -1645,6 +1613,7 @@ OWNER_WEB: Dict[str, str] = {
     "claim_now": "sent",
     "collect_earnings": "sent",
     "collect_pool": "sent",
+    "collect_position": "sent",
     "confirm": "never",
     "confirmations": "never",
     "delete_route": "sent",
@@ -1659,9 +1628,6 @@ OWNER_WEB: Dict[str, str] = {
     "entries": "sent",
     "faucet": "sent",
     "forget_session": "sent",
-    "fraud_close": "sent",
-    "fraud_commit": "never",
-    "fraud_reveal": "never",
     "funding": "sent",
     "hands": "sent",
     "hands_give_back": "sent",
@@ -1671,13 +1637,11 @@ OWNER_WEB: Dict[str, str] = {
     "hold_route": "sent",
     "identity": "sent",
     "import_session": "never",
-    "leave": "sent",
     "link_message": "sent",
     "link_start": "sent",
     "link_status": "sent",
     "link_wallet": "asked",
     "list_route": "sent",
-    "mark_broken": "sent",
     "money": "sent",
     "node_info": "sent",
     "open_link": "sent",
@@ -1687,7 +1651,7 @@ OWNER_WEB: Dict[str, str] = {
     "passkey_remove": "never",
     "passkey_use": "never",
     "passkeys": "never",
-    "register_backers": "sent",
+    "positions": "sent",
     "release_route": "sent",
     "request_withdraw": "sent",
     "restart": "sent",
@@ -1703,7 +1667,6 @@ OWNER_WEB: Dict[str, str] = {
     "sites": "sent",
     "stake_route": "sent",
     "terms_text": "sent",
-    "unbond": "sent",
     "unlink": "sent",
     "unstake_route": "sent",
     "update_now": "sent",
@@ -1715,8 +1678,6 @@ OWNER_WEB: Dict[str, str] = {
     "vault_remove": "sent",
     "vault_reveal": "asked",
     "vault_rotate": "sent",
-    "vote_commit": "never",
-    "vote_reveal": "never",
     "wallet": "sent",
     "wallet_export": "asked",
     "wallet_grant": "sent",
@@ -1725,7 +1686,8 @@ OWNER_WEB: Dict[str, str] = {
     "wallet_renew": "sent",
     "wallet_restore": "asked",
     "withdraw": "sent",
-    "withdraw_vested": "sent",
+    "withdraw_earned": "sent",
+    "withdraw_unb": "sent",
 }
 
 
@@ -1780,7 +1742,7 @@ class OwnerCommands:
         return self.command("agents_spend")
 
     def backing(self) -> Backing:
-        """The routes and entries this wallet backs with stake, which of them it staked on by its agents' use or pick (Earn from routes I use), the budget, and the risk: a fraud proof on one of those entries can take that stake and mark the wallet."""
+        """The routes and entries this wallet backs with stake, which of them it staked on by its agents' use or pick (Earn from routes I use), the budget, and the risk: nothing can take the stake, so its only risk is the route losing its demand."""
         return self.command("backing")
 
     def board(self) -> List[BoardRow]:
@@ -1840,7 +1802,7 @@ class OwnerCommands:
         return self.command("chain_status")
 
     def check_route(self, id: str, inputs: Optional[Dict[str, str]] = None) -> Checked:
-        """Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2)."""
+        """Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which makes the stake count from the next epoch's close until it is taken off, and fixes the weight of stake staked before it. The verifier does this on its own for stake never checked. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2)."""
         return self.command("check_route", _args({"id": id}, inputs=inputs))
 
     def choose_browser(self, path: Optional[str] = None) -> Browsers:
@@ -1852,12 +1814,16 @@ class OwnerCommands:
         return self.command("claim_now")
 
     def collect_earnings(self) -> List[str]:
-        """Collects everything still to collect: what this wallet's stake earned on each route's pool. Each collection vests like a claim. Answers the transactions."""
+        """Collects everything still to collect: what this wallet's stake earned on each route's pool, and the fees of each stake position it holds. Each is paid in full in USDC at once. Answers the transactions."""
         return self.command("collect_earnings")
 
     def collect_pool(self, id: str) -> str:
-        """Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked."""
+        """Collects what the stake on a route earned from its pool, answering the transaction: paid in full in USDC, to withdraw at once with withdraw_earned."""
         return self.command("collect_pool", {"id": id})
+
+    def collect_position(self, id: int) -> str:
+        """Collects a stake position's fees and pays the wallet all the USDC its position's wallet earned, answering the transaction, or an empty string when there was nothing. Only the position's holder may."""
+        return self.command("collect_position", {"id": id})
 
     def confirm(self, id: str, passphrase: Optional[str] = None) -> str:
         """Answers one of the questions confirmations lists: with the owner passphrase (set with `unbrowse-node passphrase`) it is allowed, with none it is refused. A wrong passphrase leaves it waiting, three times at most, and five wrong in a row lock every question for 15 minutes. `unbrowse-node confirm` sends it from the owner's terminal: never put the passphrase where an agent reads it."""
@@ -1896,11 +1862,11 @@ class OwnerCommands:
         return self.command("download_browser")
 
     def earn_from_use(self, on: bool, budget_unb: Optional[float] = None) -> Earning:
-        """Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB of the bond the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks."""
+        """Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks."""
         return self.command("earn_from_use", _args({"on": on}, budget_unb=budget_unb))
 
     def earnings(self) -> Earnings:
-        """What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, and from verifying (route pools), each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals."""
+        """What the wallet earned, by where it came from: from serving (the serving share of lines that named this node), from staking (route pools its stake earned, which is how a lister earns from the routes it lists: an entry's contributor share goes whole to its route's pool), and from the stake positions it holds, each with what is still to collect, in USDC; and what it can withdraw now and has withdrawn. Nothing vests."""
         return self.command("earnings")
 
     def entries(self, site: Optional[str] = None) -> List[RouteEntries]:
@@ -1914,18 +1880,6 @@ class OwnerCommands:
     def forget_session(self, host: str) -> None:
         """Drops a site's kept session, so its next call walks the site again."""
         return self.command("forget_session", {"host": host})
-
-    def fraud_close(self, pair: str, id: str) -> str:
-        """Closes a fraud case, answering the transaction: once its vote is over it decides and settles the route's frozen backers; once no earlier commitment can still be revealed (14 epochs after the first reveal) it pays the reporter's share."""
-        return self.command("fraud_close", {"pair": pair, "id": id})
-
-    def fraud_commit(self, proof: ProofListings) -> FraudCommitted:
-        """Commits to a fraud proof: two listings one key signed for one route and one version with different bodies. Answers the transaction and the case's pair id; reveal it with fraud_reveal from the next epoch."""
-        return self.command("fraud_commit", {"proof": proof})
-
-    def fraud_reveal(self, proof: ProofListings) -> str:
-        """Reveals a committed fraud proof, answering the transaction: the first reveal forfeits the signer's whole bond and freezes its route's backers while jurors vote."""
-        return self.command("fraud_reveal", {"proof": proof})
 
     def funding(self) -> Funding:
         """What the node's own key needs in USDC on Arc, which is also its gas: what it lacks for a write, what its identity registration needs once, and its deposit against the floor it keeps."""
@@ -1963,10 +1917,6 @@ class OwnerCommands:
         """Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept."""
         return self.command("import_session", {"host": host})
 
-    def leave(self) -> LeftNetwork:
-        """Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves; the stake leaves the bond after the unbonding delay (claims.unbond), and the node pays the UNB back to the wallet by itself. Stake frozen by a fraud proof must be settled first."""
-        return self.command("leave")
-
     def link_message(self, owner: str) -> LinkMessage:
         """Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it."""
         return self.command("link_message", {"owner": owner})
@@ -1987,12 +1937,8 @@ class OwnerCommands:
         """Lists a route on the network at the node's fee, so other nodes' agents can fetch it."""
         return self.command("list_route", {"id": id})
 
-    def mark_broken(self, id: str, version: float) -> str:
-        """Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers."""
-        return self.command("mark_broken", {"id": id, "version": version})
-
     def money(self) -> Money:
-        """Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings."""
+        """Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available in USDC, and the stake on routes in UNB points), and the page that adds funds. Sums are decimal strings."""
         return self.command("money")
 
     def node_info(self) -> NodeInfo:
@@ -2027,12 +1973,12 @@ class OwnerCommands:
         """The passkeys the node keeps, whether it makes them, and the sites it never does."""
         return self.command("passkeys")
 
-    def register_backers(self, id: str) -> int:
-        """Freezes every backer of a route that an open fraud proof reaches, answering how many it judged."""
-        return self.command("register_backers", {"id": id})
+    def positions(self) -> List[Position]:
+        """The stake positions the wallet holds (docs/STAKE-ROUTES.md rule 10): each an NFT holding stake on one route through its own wallet, with its route, its stake and whether it counts, its pool fees not yet collected, the USDC its wallet holds to pay out, and stake cooling. Empty on a deployment without route positions."""
+        return self.command("positions")
 
     def release_route(self, id: str) -> str:
-        """Frees stake taken off a route once it has cooled, answering the transaction."""
+        """Frees stake taken off a route once it has cooled one epoch, answering the transaction: its UNB is then free to withdraw (withdraw_unb) or stake again."""
         return self.command("release_route", {"id": id})
 
     def request_withdraw(self, amount: float) -> str:
@@ -2084,23 +2030,19 @@ class OwnerCommands:
         return self.command("sites")
 
     def stake_route(self, id: str, amount: float) -> str:
-        """Stakes UNB on any route, answering the transaction: the wallet's own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on."""
+        """Stakes UNB on any route, answering the transaction: the wallet's own free UNB in Settlement first, the rest a top-up from the wallet. It earns its share of all the route's contributor fees from the epoch after this wallet first checks the route, and keeps counting until taken off; its weight is fixed at that first check, more the earlier the route is in its use. The node's verifier checks the routes it stakes on."""
         return self.command("stake_route", {"id": id, "amount": amount})
 
     def terms_text(self) -> TermsText:
         """The terms of service and privacy policy this node asks its owner to acknowledge, as they are written."""
         return self.command("terms_text")
 
-    def unbond(self) -> str:
-        """Frees every route stake that has finished cooling and withdraws the wallet's own UNB out of the bond, answering the transaction. There is no second wait: the cooling was it."""
-        return self.command("unbond")
-
     def unlink(self) -> Dict[str, Any]:
         """Forgets the owner's signature, leaving the wallet itself untouched."""
         return self.command("unlink")
 
     def unstake_route(self, id: str, amount: float) -> str:
-        """Takes UNB of stake off a route at once, answering the transaction: it stops earning and cools for the unbonding delay, still reachable by a fraud proof about the route, before release_route frees it; what it earned stays to collect."""
+        """Takes UNB of stake off a route at once, answering the transaction: it stops earning now and cools one epoch before release_route frees it, and the node frees and withdraws it by itself then; what it earned stays to collect."""
         return self.command("unstake_route", {"id": id, "amount": amount})
 
     def update_now(self) -> UpdateStatus:
@@ -2139,20 +2081,12 @@ class OwnerCommands:
         """Moves a derived login on to its next password; the old one is gone."""
         return self.command("vault_rotate", {"site": site, "account": account})
 
-    def vote_commit(self, pair: str, accidental: bool) -> VoteCommitted:
-        """Commits this wallet's juror vote on a fraud case, answering the transaction and the salt to reveal it with."""
-        return self.command("vote_commit", {"pair": pair, "accidental": accidental})
-
-    def vote_reveal(self, pair: str, accidental: bool, salt: str) -> str:
-        """Reveals a committed juror vote in the vote's last epoch, answering the transaction."""
-        return self.command("vote_reveal", {"pair": pair, "accidental": accidental, "salt": salt})
-
     def wallet(self) -> Wallet:
-        """The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split."""
+        """The owner's wallet on the chain: what it holds, the deposit, its stake on routes, earnings, and the node's fee and how it is split."""
         return self.command("wallet")
 
     def wallet_export(self, passphrase: str) -> KeyBackup:
-        """An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens."""
+        """An encrypted backup of this node's key, its wallet with the identity, deposit, stake and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens."""
         return self.command("wallet_export", {"passphrase": passphrase})
 
     def wallet_grant(self) -> WalletGrant:
@@ -2179,6 +2113,10 @@ class OwnerCommands:
         """Completes a withdrawal whose two epochs have passed, answering the transaction."""
         return self.command("withdraw")
 
-    def withdraw_vested(self) -> str:
-        """Withdraws every vested earning to the wallet, answering the transaction, or an empty string when nothing had vested."""
-        return self.command("withdraw_vested")
+    def withdraw_earned(self) -> str:
+        """Withdraws everything the wallet has earned, paid in full in USDC with nothing left to vest, to the owner's linked wallet once confirmed, else the node's, answering the transaction, or an empty string when nothing was earned."""
+        return self.command("withdraw_earned")
+
+    def withdraw_unb(self) -> str:
+        """Withdraws the wallet's own UNB that is off its routes, stake that cooled one epoch and was freed, answering the transaction. There is no second wait: the cooling was it."""
+        return self.command("withdraw_unb")

@@ -544,7 +544,7 @@ fn note(what: &str, result: &str, note: String) {
         who: "Node".into(),
         site: "Bounties".into(),
         what: what.into(),
-        kind: "bond".into(),
+        kind: "stake".into(),
         result: result.into(),
         ms: None,
         unb: None,

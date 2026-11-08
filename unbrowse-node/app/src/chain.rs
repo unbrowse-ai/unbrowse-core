@@ -10,11 +10,12 @@
 //! reports plus a tip, which clears the floor. Agents' payments are real
 //! running vouchers: each paid detail fetch adds a receipt line, the agent's key signs the voucher, and the node
 //! claims the passed lines from the contract, which splits each one 55% contributor, 30% the site's escrow, 5%
-//! platform, 5% the node that served the use and 5% bought and burned (spec §47.2). Of the contributor's 55%, 30% goes
-//! to the pool of the line's route while stake counts there, paid pro rata to the stake (spec §71, R6.25 to R6.27;
-//! `RouteStakes`), and the entry is paid the rest. Fees settle in USDC and the bond
-//! in UNB (spec §41); the two meet only in the pool Settlement names, where the withheld part of a claim buys the
-//! bond's UNB and, once an epoch, the burn buffer buys UNB to burn (`burnBatch`).
+//! platform, 5% the node that served the use and 5% bought and burned (spec §47.2). All of the contributor's 55% goes to
+//! the pool of the line's route, paid pro rata to the stake counted there (docs/STAKE-ROUTES.md rule 1; `RouteStakes`),
+//! and the entry's lister is paid none of it; what a route earns while no stake counts there is bought as UNB for the
+//! route's bounty (`fundBounty`, rule 6). Earnings are paid in full in USDC and withdrawn at once (`withdrawEarned`),
+//! and stake is in UNB (spec §41); the two meet only in the pool Settlement names, where a route's idle income and,
+//! once an epoch, the burn buffer buy UNB (`fundBounty`, `burnBatch`).
 //! Arc testnet is the same contracts at another RPC URL.
 //!
 //! A node can instead run on a live Arc network (`chain` in Settings, or `UNBROWSE_CHAIN`): then no Anvil is started,
@@ -23,7 +24,7 @@
 //! node never makes any.
 //!
 //! Devnet only: the faucet mints test UNB (on a live network only UNB's owner can), and "advance a day" moves the
-//! chain's clock so withdrawals and unbonding can be seen without waiting.
+//! chain's clock so withdrawals and unstaking can be seen without waiting.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -63,11 +64,11 @@ sol!(
     "contracts/Domains.json"
 );
 sol! {
-    /// What the node calls of the fraud court (`FraudCourt`, made by RouteStakes's own constructor, so its code is part
-    /// of RouteStakes's): committed proofs, the vote, `markBroken`, and checks that carry the entry's signed listing.
+    /// What the node calls of the route stakes' checks (`Checks`, made by RouteStakes's own constructor, so its code is
+    /// part of RouteStakes's): a payer's check of a route at the price in the entry's signed listing (R6.27, R6.29).
     #[sol(rpc)]
     #[allow(clippy::too_many_arguments)]
-    interface FraudCourt {
+    interface Checks {
         struct Listing {
             string routeId;
             string site;
@@ -100,66 +101,17 @@ sol! {
         ) external;
         function listedPrice(bytes32 entryId, Listing calldata l, bytes calldata sig, bytes calldata terms) external view returns (uint256);
         function priceOf(bytes calldata terms) external pure returns (uint256);
-        function commit(bytes32 c) external;
-        function reveal(Listing calldata a, bytes calldata sigA, Listing calldata b, bytes calldata sigB) external;
-        function markBroken(string calldata routeId, uint64 version) external;
-        function commitVote(bytes32 pair, bytes32 c, bytes32[] calldata routes) external;
-        function revealVote(bytes32 pair, bool accidental, bytes32 salt) external;
-        function close(bytes32 pair) external;
-        function commits(bytes32 c) external view returns (uint64 blockNumber, uint64 epoch);
-        function voteCommits(bytes32 pair, address juror) external view returns (bytes32);
-        function pairOf(bytes32 da, bytes32 db) external pure returns (bytes32);
-        function commitment(bytes32 key, address submitter, bytes32 evidence) external pure returns (bytes32);
-        function evidenceOf(bytes calldata sigA, bytes calldata sigB) external pure returns (bytes32);
-        function leakEvidenceOf(bytes calldata publicValues, bytes calldata proof) external pure returns (bytes32);
         function payerDigest(address staker, address payer) external view returns (bytes32);
-        function pin(address wallet, bytes32 digest, bytes calldata sig) external;
-        function voteCommitment(bytes32 pair, bool accidental, bytes32 salt, address juror) external pure returns (bytes32);
-        function cases(bytes32 pair) external view returns (
-            address fraudster, uint32 proof, uint64 opened, bytes32 route, address reporter, uint64 since, uint128 share,
-            uint32 votes, uint32 accidental, bool decided, bool closed, bytes32 broken
-        );
-        function revealLeak(Listing calldata l, bytes calldata sig, bytes calldata publicValues, bytes calldata proof) external;
-        function leakOf(bytes32 digest) external pure returns (bytes32);
-        function verifier() external view returns (address);
-        function leakProgram() external view returns (bytes32);
-        event Leaked(
-            bytes32 indexed digest, bytes32 indexed entry, bytes32 indexed domainHash, address leaker, uint32 pattern,
-            uint32 version, address by, bool committed
-        );
-        event SkillCallsSite(bytes32 indexed digest, bytes32 indexed entry, address indexed author, address by, uint256 at);
-        event Revealed(bytes32 indexed pair, address indexed fraudster, bytes32 indexed route, address by, bool committed);
+        function stakes() external view returns (address);
     }
 }
 sol!(
-    /// SP1's mock verifier shape: takes only empty proofs. A devnet asked for it (`UNBROWSE_LEAK_VERIFIER=mock`, and
-    /// the node's own tests) deploys it, so a leak is proven by executing the leak program rather than proving it.
+    /// Stake on one route held as an ERC-721 position anyone can buy (docs/STAKE-ROUTES.md rule 10), deployed after
+    /// Settlement, naming it. Each position's own wallet is the staker of record in `RouteStakes`.
     #[sol(rpc)]
-    SP1MockVerifier,
-    "contracts/SP1MockVerifier.json"
+    RoutePositions,
+    "contracts/RoutePositions.json"
 );
-sol!(
-    /// SP1's Groth16 verifier (`fraud.proof_system`), as SP1 v6.10.0's circuit artifacts publish it.
-    #[sol(rpc)]
-    SP1VerifierGroth16,
-    "contracts/SP1VerifierGroth16.json"
-);
-
-/// The pinned leak program's verifying key (`unbrowse-leak-prover vkey`): the program, and so the detector version it
-/// runs (`fraud.detector`), that a leak proof must be a proof of. Rebuilt with the prover whenever the detector or the
-/// program changes, and checked against the prover's own answer in the prover's tests.
-pub const LEAK_PROGRAM: &str = include_str!("../../prover/program.vkey");
-
-/// Whether the operator asked for SP1's mock leak verifier (`UNBROWSE_LEAK_VERIFIER=mock`).
-fn leak_mock_asked() -> bool {
-    std::env::var("UNBROWSE_LEAK_VERIFIER").is_ok_and(|v| v.trim() == "mock")
-}
-
-/// Whether this devnet proves leaks with SP1's mock verifier rather than its Groth16 one: when asked, and in the node's
-/// own tests. Only a devnet's deploy reads it; a shared network's refuses the mock (`deploy::shared_leak_verifier`).
-fn leak_mock() -> bool {
-    cfg!(test) || leak_mock_asked()
-}
 
 sol!(
     #[sol(rpc)]
@@ -265,38 +217,29 @@ sol! {
 fn port() -> u16 {
     std::env::var("UNBROWSE_DEVNET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8546)
 }
-/// Spec values (§26, protocol/params.toml [claims]): a 24-hour epoch, and stake taken off a route cooling 30 epochs
-/// before it leaves the bond (it must outlast the 14-epoch vesting). The bond is stake on routes only, from zero, with
-/// no price (spec §85).
+/// Spec values (§26, protocol/params.toml [claims]): a 24-hour epoch, and stake taken off a route cooling one epoch
+/// before it is free (Lewis, 8 November 2026), so stake can't hop between routes inside an epoch.
 pub const EPOCH: u64 = 86_400;
-const UNBOND: u64 = 30;
-/// `claims.vest`: a claim vests this many epochs after it is made, and a fraud commitment not revealed within it is void
-/// (R6.14, R6.16).
-pub const VEST_EPOCHS: u64 = 14;
-/// The values the papers leave OPEN (owner) that the contracts take at deployment (R10.11): `fraud.juror_stake` (R6.34),
-/// in whole UNB; `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6), in whole USDC; and
-/// `domain.minority_loss` (spec §87), a share of an answer deposit. None has a default: `chain deploy` takes each from
-/// the owner (`--juror-stake`, `--domain-deposit`, `--witness-fee`, `--minority-loss`), and the contracts refuse zero.
+pub const UNBOND: u64 = 1;
+/// The values the papers leave OPEN (owner) that the contracts take at deployment (R10.11): `domain.deposit` and
+/// `domain.witness_fee` (R4.15, spec §85 item 6), in whole USDC; and `domain.minority_loss` (spec §87), a share of an
+/// answer deposit. None has a default: `chain deploy` takes each from the owner (`--domain-deposit`, `--witness-fee`,
+/// `--minority-loss`), and the contracts refuse zero.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OpenValues {
-    pub juror_stake: f64,
     pub domain_deposit: f64,
     pub witness_fee: f64,
     pub minority_loss: f64,
 }
 
 impl OpenValues {
-    /// The values as the constructors take them: UNB and USDC (of `usdc_decimals`) in smallest units, the share in
-    /// basis points. Each must be above zero, the share at most 1 in whole basis points, and five fees at most the
-    /// deposit, as the contracts check, so a deploy is refused before anything is sent.
-    pub(crate) fn units(&self, usdc_decimals: u8) -> Result<(U256, U256, U256, U256), String> {
-        let unb = amounts::units(self.juror_stake, UNB_DECIMALS, Round::Down);
+    /// The values as the constructors take them: USDC (of `usdc_decimals`) in smallest units, the share in basis
+    /// points. Each must be above zero, the share at most 1 in whole basis points, and five fees at most the deposit, as
+    /// the contracts check, so a deploy is refused before anything is sent.
+    pub(crate) fn units(&self, usdc_decimals: u8) -> Result<(U256, U256, U256), String> {
         let deposit = amounts::units(self.domain_deposit, usdc_decimals, Round::Down);
         let fee = amounts::units(self.witness_fee, usdc_decimals, Round::Down);
         let bps = self.minority_loss * 10_000.0;
-        if unb.is_zero() {
-            return Err("--juror-stake (fraud.juror_stake) must be some UNB above zero".into());
-        }
         if deposit.is_zero() || fee.is_zero() {
             return Err("--domain-deposit and --witness-fee (domain.deposit, domain.witness_fee) must each be some USDC above zero".into());
         }
@@ -306,15 +249,15 @@ impl OpenValues {
         if !((1.0..=10_000.0).contains(&bps) && bps.fract() == 0.0) {
             return Err("--minority-loss (domain.minority_loss) is a share above 0 and at most 1, in whole basis points (0.0001)".into());
         }
-        Ok((unb, deposit, fee, U256::from(bps as u64)))
+        Ok((deposit, fee, U256::from(bps as u64)))
     }
 }
 
 /// The devnet's own stand-ins for the open values: the node's private test chain needs some to deploy itself, and these
 /// are never a live network's (`chain deploy` takes the owner's). Not protocol values.
-pub(crate) const DEVNET_OPEN: OpenValues = OpenValues { juror_stake: 1_000.0, domain_deposit: 100.0, witness_fee: 1.0, minority_loss: 0.25 };
+pub(crate) const DEVNET_OPEN: OpenValues = OpenValues { domain_deposit: 100.0, witness_fee: 1.0, minority_loss: 0.25 };
 /// How many epochs after a domain's wallet is proven its escrow is released to it (`escrow.wait`), unless the deploy
-/// names another (`escrow_wait`), and an HTTP binding's challenge window (R4.14, R4.15); two weeks, as long as a claim vests, gives a
+/// names another (`escrow_wait`), and an HTTP binding's challenge window (R4.14, R4.15); two weeks gives a
 /// domain's real owner time to notice a hijacked record and prove a newer one before any USDC moves.
 pub const ESCROW_WAIT: u64 = 14;
 
@@ -461,6 +404,10 @@ pub struct Deployment {
     /// ship by default (R8.11, 4 November 2026) has them. None in a deployment made before, or a file that names none.
     #[serde(default)]
     pub bounties: Option<Address>,
+    /// The route positions naming this Settlement (`RoutePositions`, docs/STAKE-ROUTES.md rule 10), deployed after it.
+    /// None in a deployment made before them, or a file that names none.
+    #[serde(default)]
+    pub positions: Option<Address>,
     pub chain_id: u64,
     pub block: u64,
     /// The contracts' code this deployment was made from: when the node's contracts change, the devnet gets new ones.
@@ -481,6 +428,7 @@ impl Default for Deployment {
             domains: Address::ZERO,
             escrow_wait: 0,
             bounties: None,
+            positions: None,
             chain_id: 0,
             block: 0,
             code: String::new(),
@@ -510,15 +458,13 @@ fn code_hash() -> String {
     let mut all = LeanSettlement::BYTECODE.to_vec();
     all.extend_from_slice(&RouteStakes::BYTECODE);
     all.extend_from_slice(&Domains::BYTECODE);
-    all.extend_from_slice(&SP1MockVerifier::BYTECODE);
-    all.extend_from_slice(&SP1VerifierGroth16::BYTECODE);
-    all.extend_from_slice(LEAK_PROGRAM.trim().as_bytes());
     all.extend_from_slice(&UNB::BYTECODE);
     all.extend_from_slice(&USDC::BYTECODE);
     all.extend_from_slice(&UnbPool::BYTECODE);
-    // Every contract a deployment makes: `deploy_as` deploys Bounties with every Settlement, and V4UnbPool where a v4
-    // pool backs it, so a change to either is a new devnet too.
+    // Every contract a deployment makes: `deploy_as` deploys Bounties and RoutePositions with every Settlement, and
+    // V4UnbPool where a v4 pool backs it, so a change to any is a new devnet too.
     all.extend_from_slice(&Bounties::BYTECODE);
+    all.extend_from_slice(&RoutePositions::BYTECODE);
     all.extend_from_slice(&V4UnbPool::BYTECODE);
     format!("{:#x}", keccak256(&all))
 }
@@ -784,8 +730,7 @@ impl Chain {
                 return Ok(d);
             }
         }
-        let verifier = if leak_mock() { LeakVerifier::Mock } else { LeakVerifier::Groth16 };
-        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN, verifier, Progress::default(), &|_: &Progress| Ok(())).await?;
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN, Progress::default(), &|_: &Progress| Ok(())).await?;
         store::write_json(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT, &d)?;
         *self.deployment.locked() = Some(d.clone());
         Ok(d)
@@ -849,8 +794,7 @@ mod deploy;
 mod gas;
 mod wallet;
 mod stake;
-mod court;
-mod cases;
+mod positions;
 mod claims;
 mod listing;
 mod grants;
@@ -864,10 +808,7 @@ pub use deploy::*;
 pub use gas::*;
 pub use wallet::*;
 pub use stake::*;
-pub use court::*;
-pub use cases::cases_pass;
-#[cfg(test)]
-pub use cases::CaseBook;
+pub use positions::*;
 pub use claims::*;
 pub use listing::*;
 pub use grants::*;

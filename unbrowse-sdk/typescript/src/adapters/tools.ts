@@ -52,12 +52,12 @@ export const TOOLS: Record<ToolName, ToolSpec> = {
   },
   verify_candidates: {
     name: "unbrowse_verify_candidates",
-    description: "Routes you could verify to earn from their pools (spec §74), only when the owner turned on Earn from routes I use: every listed route of another identity's, ranked by what a UNB point staked there can expect from the route's pool over the next 4 days, less one check fetch at the cheapest entry's fee (net_per_unb). Each lists its live entries: you pick the one you check through, and you answer for it, since a fraud proof on that entry can take this stake and mark the owner's account (risk). Then call unbrowse_verify.",
+    description: "Routes you could verify to earn from their pools (spec §74), only when the owner turned on Earn from routes I use: every listed route of another identity's, ranked by what a UNB point staked there can expect from the route's pool over the next 4 days, less one check fetch at the cheapest entry's fee (net_per_unb). Each lists its live entries: you pick the one you check through. Nothing can take the stake: its only risk is the route losing its demand (risk). Then call unbrowse_verify.",
     inputSchema: { type: "object", properties: {}, required: [] },
   },
   verify: {
     name: "unbrowse_verify",
-    description: "Stake amount UNB points of the owner's security hold on a route and check it through the entry you pick (one from unbrowse_verify_candidates): the node pays one fetch of that entry at its fee, within the owner's check budget a day, activating the stake to earn from the route's pool without repeated check timers. amount 0 takes the stake off (it cools 30 days). The stake shares the owner's Earn from routes I use budget with stake by use. You answer for the entry: a fraud proof on it can take this stake and mark the owner's account.",
+    description: "Stake amount of the owner's UNB points on a route and check it through the entry you pick (one from unbrowse_verify_candidates): the node pays one fetch of that entry at its fee, within the owner's check budget a day, activating the stake to earn from the route's pool without repeated check timers, at a weight fixed by that first check: more the earlier the route is in its use. amount 0 takes the stake off (it cools one epoch). The stake shares the owner's Earn from routes I use budget with stake by use. Nothing can take it: its only risk is the route losing its demand.",
     inputSchema: { type: "object", properties: { route: { type: "string", description: "The route's key, from unbrowse_verify_candidates." }, entry: { type: "string", description: "The entry to check through: one of the route's entries listed there." }, amount: { type: "number", description: "UNB points to have staked on the route; 0 takes it off." } }, required: ["route", "entry", "amount"] },
   },
   whoami: {

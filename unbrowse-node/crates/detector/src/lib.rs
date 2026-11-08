@@ -1,9 +1,8 @@
 //! The pinned credential detector, `unbrowse-detector/1` (protocol R6.36, spec §73.7 item 3).
 //!
-//! One open, versioned set of patterns, run in three places on the same bytes: by the publishing node before it lists a
-//! recipe (it refuses one the detector flags), by a verifier's node on every body it fetches, and inside the leak
-//! prover's zkVM guest, which proves that a body hashing to an entry's content identifier matches pattern `k` of this
-//! version without revealing the body. A match is a leak; liveness is never tested, because testing a credential
+//! One open, versioned set of patterns, run in two places on the same bytes: by the publishing node before it lists a
+//! recipe (it refuses one the detector flags), and by every node on every body it fetches (it never runs, keeps, seeds
+//! or pays for one the detector flags). A match is a leak; liveness is never tested, because testing a credential
 //! means using it.
 //!
 //! Patterns 1 to 11 are known key formats, matched anywhere in the bytes; 12 to 14 are session values known by where
@@ -86,8 +85,7 @@ pub fn scan(bytes: &[u8]) -> Vec<Hit> {
     hits
 }
 
-/// The first hit of pattern `k` alone, compiling only that pattern: what the prover's guest runs, where compiling the
-/// other patterns would cost cycles for nothing.
+/// The first hit of pattern `k` alone, compiling only that pattern.
 pub fn find_one(bytes: &[u8], k: u32) -> Option<Hit> {
     if k == named::COOKIE || k == named::NAMED {
         return named::find_named(k, bytes, &named::pairs(bytes)).map(|offset| Hit { pattern: k, offset });
