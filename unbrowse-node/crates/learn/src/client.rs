@@ -2172,7 +2172,6 @@ mod tests {
     }
 
     /// [`site`], and the paths it was asked for, in order.
-    #[allow(clippy::type_complexity)]
     fn site_counting(pages: Vec<(&'static str, u16, &'static str, &'static str)>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{BufRead, Write};
         let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

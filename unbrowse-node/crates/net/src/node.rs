@@ -1427,7 +1427,6 @@ fn into_table(swarm: &mut Swarm<Behaviour>, st: &State, peer: &PeerId) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
     mut swarm: Swarm<Behaviour>,
     mut st: State,
