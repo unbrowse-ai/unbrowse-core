@@ -4,7 +4,8 @@ pragma solidity 0.8.28;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import {LeanSettlement, IBurnable} from "./LeanSettlement.sol";
+import {LeanSettlement} from "./LeanSettlement.sol";
+import {Burn} from "./Burn.sol";
 import {Breaks} from "./Breaks.sol";
 
 /// @title Bounties: UNB staked on a route that doesn't exist yet, released by the poster's own named call (spec §80, §84)
@@ -86,7 +87,6 @@ contract Bounties is ReentrancyGuard {
     /// @notice The first prover's share of a released repair bounty, out of the poster's kept part (`break.prover_share`,
     ///         R8.39). OPEN in spec §96.4; 10% is the proposed value.
     uint256 public constant PROVER_SHARE_BPS = 1_000;
-    address private constant BURN = 0x000000000000000000000000000000000000dEaD;
 
     enum State {
         None,
@@ -475,7 +475,7 @@ contract Bounties is ReentrancyGuard {
         }
         if (toBuilder + f != 0) settlement.bounty(builder, toBuilder + f, 0, route, true);
         if (toPlatform != 0) unb.safeTransfer(settlement.platform(), toPlatform);
-        _burn(burned);
+        Burn.burn(unb, burned);
         // A repair bounty pays its first prover out of the poster's kept part, once (R8.39).
         if (d.brk != 0 && !d.proverPaid) {
             uint256 cut = x * PROVER_SHARE_BPS / BPS;
@@ -541,16 +541,8 @@ contract Bounties is ReentrancyGuard {
         d.state = State.Burned;
         _close(d);
         _returnFund(d);
-        _burn(amount);
+        Burn.burn(unb, amount);
         emit Burned(id, rid, amount);
-    }
-
-    function _burn(uint256 amount) private {
-        if (amount == 0) return;
-        try IBurnable(address(unb)).burn(amount) {}
-        catch {
-            unb.safeTransfer(BURN, amount);
-        }
     }
 
     // ─────────────────────────────────────────────────────────────── reading
