@@ -165,7 +165,7 @@ request. Every command, owner command, agent primitive and environment variable 
 **At start** (`app/src/main.rs` `main`), in order: a command (`agent`, `vault`, `chain`, …) runs and exits; otherwise
 the node runs a newer release unpacked under `~/.unbrowse/versions` instead, if there is one (`update::run_newest`);
 picks its browser, downloading Chrome for Testing when there is none; opens the root key on its own thread, since on
-macOS the first Keychain read can wait on a dialog; starts the chain, then joins the peer network once the chain, Settlement and the key are ready (`health::to_join`) and
+macOS the first Keychain read can wait on a dialog; starts the chain, then joins the peer network once the chain, Settlement and the key are ready and the owner has acknowledged the current terms (`health::to_join`, `terms::standing`) and
 runs the claim loop once a minute; and serves the agent and owner APIs, without waiting for the key or the chain.
 
 **On disk**, under `~/.unbrowse`: `routes/<id>.json` (each route), `activity.jsonl` (the log), `settings.json`,
