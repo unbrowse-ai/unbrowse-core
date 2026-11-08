@@ -788,7 +788,7 @@ pub async fn find_signed(node: &Node, query: &str) -> Option<(Vec<listing::Verif
     let site = query.split_whitespace().find_map(|w| unbrowse_net::site_of(w.trim_matches(|c: char| ",;()\"'".contains(c))).filter(|_| w.contains('.')))?;
     let found = net.find(&site).await.ok()?;
     let me = chain::owner_address(node.keys.as_ref()).ok();
-    // The owner's wallet's listings are this node's own too, when it lists under the wallet (spec §76.2 item 1).
+    // The wallet this node lists under (`listing::lister`): its own, since a granted key signs no listing (issue #184).
     let wallet = listing::lister_wallet(&node.chain, node.keys.as_ref()).await.ok();
     let mut out = Vec::new();
     for l in found.listings {
