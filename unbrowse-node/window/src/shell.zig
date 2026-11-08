@@ -26,6 +26,7 @@ const first_run = @import("screens/first_run.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     look.apply(c);
+    look.newFrame();
     if (a.io) |io| {
         const t = std.Io.Clock.real.now(io);
         a.now = @floatFromInt(t.toSeconds());
@@ -77,6 +78,27 @@ pub fn view(a: *App, c: *ui.Context) void {
     vault.dialogs(a, c);
     links.dialogs(a, c);
     a.toaster.view(c);
+}
+
+/// How far Uni rises this frame, on the film's clock: twelve drawings a second, as its linework moves. It hops while
+/// an agent waits on the owner and when something is copied, breathes while the node is busy, and stands still at
+/// rest, so an open window draws nothing when nothing happens.
+fn uniLift(a: *App, c: *ui.Context, waiting: bool, cheering: bool) f32 {
+    if (c.reduced_motion or a.io == null) return 0;
+    const t = @floor(a.now_ms / 1000 * 12) / 12;
+    if (cheering or waiting) {
+        c.frameIn(1.0 / 12.0);
+        // A hop of 0.38 s, every 2 s while waiting, once for a cheer: up 10 points and down, a parabola.
+        const since = if (cheering) (a.now_ms - a.cheer_ms) / 1000 else @mod(t, 2.0);
+        if (since >= 0.38) return 0;
+        const u: f32 = @floatCast(since / 0.38);
+        return -40 * u * (1 - u);
+    }
+    if (a.busy()) {
+        c.frameIn(1.0 / 12.0);
+        return @floatCast(-2 + 2 * @cos(t * std.math.pi * 2 / 5));
+    }
+    return 0;
 }
 
 /// The keys a developer reaches for: Command (Control off a Mac) with 1 to 9 and 0 for the screens in the sidebar's
@@ -147,8 +169,13 @@ fn sidebar(a: *App, c: *ui.Context) void {
     defer card.end();
     // An agent waiting on the owner surprises Uni, and its word is one click to the page.
     const waiting = a.asks().len > 0;
-    const mood: art.Mood = if (waiting) .surprised else if (a.paused()) .sleepy else if (a.store.conn == .down or a.chainError() != null) .nervous else .neutral;
-    art.uni(c, mood, 56);
+    const cheering = a.now_ms - a.cheer_ms < 1400;
+    const mood: art.Mood = if (cheering) .happy else if (waiting) .surprised else if (a.paused()) .sleepy else if (a.store.conn == .down or a.chainError() != null) .nervous else .neutral;
+    {
+        const u = ui.div(c).offset(0, uniLift(a, c, waiting, cheering));
+        defer u.end();
+        art.uni(c, mood, 56);
+    }
     const words = ui.div(c).column().grow().minW(0).gap(3).pb(4);
     defer words.end();
     if (waiting) {
