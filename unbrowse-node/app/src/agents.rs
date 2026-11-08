@@ -322,22 +322,61 @@ pub fn to_revoke(all: &[Agent], chain: &dyn Fn(&Agent) -> Option<Option<(f64, u6
     all.iter().filter(|a| a.revoked && matches!(chain(a), Some(Some((_, expiry))) if expiry == 0 || expiry > now)).map(|a| a.index).collect()
 }
 
+/// The keys live here whose own grant the chain holds revoked (`revoked`, by what the chain says of each). Revoking is
+/// final here (`revoke` has no undo), so a key live in `agents.json` that the chain revoked comes from an older copy of
+/// the file, a backup put back, with that key's token still in it. The chain's revoke wins: such a key is revoked here
+/// too, and never granted again, where the chain would allow a new grant (`authorizeAgent`).
+pub fn revoked_by_chain(all: &[Agent], revoked: &dyn Fn(&Agent) -> bool) -> Vec<u32> {
+    all.iter().filter(|a| !a.revoked && revoked(a)).map(|a| a.index).collect()
+}
+
+/// Revokes key `index` here because the chain already had (`revoked_by_chain`), and says so.
+fn revoke_as_the_chain_has(index: u32) {
+    match revoke_quietly(index) {
+        Ok(a) => store::log_activity(&Activity {
+            at: store::now(),
+            who: "Node".into(),
+            site: "This node".into(),
+            what: format!("Revoked {}'s key, as the chain already had", a.name),
+            kind: "key".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some("A key revoked on the chain stays revoked, even when an older agents.json comes back".into()),
+        }),
+        Err(e) => eprintln!("agent keys: revoking key {index} here, as the chain has it: {e}"),
+    }
+}
+
 /// Keeps the agents' spending keys current (R1.20), never shown and never asked about: a key the node made itself is
 /// renewed here before it runs out, and once the owner has signed in, every live key's cap and expiry are granted on
 /// the chain (`authorizeAgent`) where the chain has none or an older one, and a key revoked here that the chain still
-/// pays for is revoked there. A local node writes nothing to the chain.
+/// pays for is revoked there. A key the chain holds revoked is revoked here too (`revoked_by_chain`). A local node
+/// writes nothing to the chain.
 pub async fn keep_granted(node: &std::sync::Arc<crate::Node>) {
     let Ok(keys) = node.key() else { return };
     let online = crate::link::on_network(node).is_some() && node.chain.deployed().is_ok();
-    let all = list();
+    let mut all = list();
     let mut grants = std::collections::HashMap::new();
+    let mut revoked = std::collections::HashSet::new();
     if online {
         // Revoked keys too: whether the chain still pays one is what says its revoke is owed.
         for a in all.iter() {
             // A chain that didn't answer: this key is looked at again on the next pass.
-            if let Ok(g) = crate::chain::agent_grant(&node.chain, keys, a.index).await {
+            if let Ok((g, gone)) = crate::chain::own_grant(&node.chain, keys, a.index).await {
                 grants.insert(a.index, g);
+                if gone {
+                    revoked.insert(a.index);
+                }
             }
+        }
+        let back = revoked_by_chain(&all, &|a| revoked.contains(&a.index));
+        if !back.is_empty() {
+            for index in back {
+                revoke_as_the_chain_has(index);
+            }
+            all = list();
         }
     }
     let chain = |a: &Agent| if online { grants.get(&a.index).copied() } else { Some(Some((a.cap_usdc, 0))) };
@@ -426,16 +465,7 @@ pub fn set_tx(index: u32, tx: &str) {
 
 /// Revokes every key made under `index`: from here no token of it passes.
 pub fn revoke(index: u32) -> Result<Agent, String> {
-    let held = Held::take()?;
-    let mut all = list_strict()?;
-    let mut out = None;
-    for a in all.iter_mut().filter(|a| a.index == index) {
-        a.revoked = true;
-        out.get_or_insert_with(|| a.clone());
-    }
-    let out = out.ok_or("no such agent")?;
-    save(&all)?;
-    drop(held);
+    let out = revoke_quietly(index)?;
     store::log_activity(&Activity {
         at: store::now(),
         who: "You".into(),
@@ -448,6 +478,20 @@ pub fn revoke(index: u32) -> Result<Agent, String> {
         tx: None,
         note: None,
     });
+    Ok(out)
+}
+
+/// `revoke`, with nothing said.
+fn revoke_quietly(index: u32) -> Result<Agent, String> {
+    let _held = Held::take()?;
+    let mut all = list_strict()?;
+    let mut out = None;
+    for a in all.iter_mut().filter(|a| a.index == index) {
+        a.revoked = true;
+        out.get_or_insert_with(|| a.clone());
+    }
+    let out = out.ok_or("no such agent")?;
+    save(&all)?;
     Ok(out)
 }
 
@@ -526,6 +570,47 @@ mod tests {
         let sent = p.get_transaction_count(me).await.unwrap();
         keep_granted(&node).await;
         assert_eq!(p.get_transaction_count(me).await.unwrap(), sent, "and nothing more is sent");
+    }
+
+    /// A key the chain holds revoked is revoked here, whatever the file says; one the chain still grants, never granted,
+    /// or couldn't be read for, is left as the file has it.
+    #[test]
+    fn a_key_the_chain_revoked_is_revoked_here_whatever_the_file_says() {
+        let live = Agent { index: 1, name: "live".into(), address: String::new(), cap_usdc: 1.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, auto: false, cap_set: false, payers: vec![] };
+        let back = Agent { index: 2, ..live.clone() };
+        let gone = Agent { index: 3, revoked: true, ..live.clone() };
+        let all = [live, back, gone];
+        assert_eq!(revoked_by_chain(&all, &|a| a.index != 1), vec![2], "the live key the chain revoked, and only that");
+        assert!(revoked_by_chain(&all, &|_| false).is_empty());
+    }
+
+    /// A backup of `agents.json` from before a revoke, put back, must not bring the key back: the chain allows a new grant
+    /// of a revoked key, and the node used to read the revoke as "never granted" and grant it again, its old token with
+    /// it. `cargo test -p unbrowse-node-app a_restored_file -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn a_restored_file_never_brings_back_a_key_the_chain_revoked() {
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("restored-revoke");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let node = crate::testchain::node("restored-revoke");
+        crate::link::set_node(&crate::identity(&node).unwrap().address);
+        node.chain.start().await.expect("the devnet");
+        let keys = node.key().unwrap();
+        ensure_first(keys, 0).unwrap().expect("the first key");
+        keep_granted(&node).await;
+        assert!(crate::chain::agent_grant(&node.chain, keys, 0).await.unwrap().is_some(), "granted");
+        let backup = std::fs::read(path()).unwrap();
+        let token = token_of(&RootKey::load(keys).unwrap(), &list()[0]);
+        revoke(0).unwrap();
+        keep_granted(&node).await;
+        assert_eq!(crate::chain::own_grant(&node.chain, keys, 0).await.unwrap(), (None, true), "revoked on the chain");
+        std::fs::write(path(), &backup).unwrap();
+        assert!(by_token(keys, &token).is_some(), "the old file brings the old token back");
+        keep_granted(&node).await;
+        assert_eq!(crate::chain::own_grant(&node.chain, keys, 0).await.unwrap(), (None, true), "never granted again");
+        assert!(list().iter().all(|a| a.revoked), "revoked here, as the chain has it");
+        assert!(by_token(keys, &token).is_none(), "and its token passes nothing");
     }
 
     /// The node's first key is its own in the one write that makes it.
