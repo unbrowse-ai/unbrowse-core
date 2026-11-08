@@ -13,6 +13,8 @@ remappings = [
   "@ensdomains/dnssec-oracle/=lib/ens-contracts/contracts/dnssec-oracle/",
   "@ensdomains/buffer/=lib/ensdomains-buffer/",
 ]
+# The Quint traces the replay reads (test/lean/QuintTraces.t.sol).
+fs_permissions = [{ access = "read", path = "./test/lean/fixtures/quint" }]
 
 [fuzz]
 runs = 512

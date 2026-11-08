@@ -634,6 +634,43 @@ module settlement {
     a_fee_write_moves_a_price, a_delisted_route_is_not_served, a_delist_said_done_is_done,
     a_mark_and_its_entry_agree_after_a_pass, a_route_read_as_listed_is_findable, a_listing_never_waits_on_a_gone_poster,
   }
+
+  // ───────────────────────────────────────────── reachability witnesses
+  //
+  // Each says some state is never reached, and each should be violated on `current`: one that holds means the model
+  // can't reach that path, so the invariants guarding it pass for nothing. On `replayable` they also steer the traces
+  // the Foundry replay runs (spec/traces.sh).
+
+  /// A claim that shows e1's listing and credits it.
+  val witness_never_a_claim_shows_the_listing = not(last.kind == "claim" and last.ok)
+  /// A cash-out that moves vested money (14 epochs after a claim).
+  val witness_never_a_cash_out_pays = not(last.kind == "cashOut" and last.ok)
+  /// A withdrawal after some line was claimed.
+  val witness_never_a_withdrawal_after_a_claim = not(last.kind == "withdraw" and last.n > 0 and chain.spent.size() > 0)
+  /// A top-up that deposits while a withdrawal is pending.
+  val witness_never_a_top_up_under_a_pending_withdrawal =
+    not(last.kind == "topUp" and last.ok and chain.accounts.get("N").pending > 0)
+  /// A refusal whose line has since been paid (what the lift is for).
+  val witness_never_a_refused_payer_whose_line_is_paid =
+    not(server.refusals.keys().exists(p => server.refusals.get(p).line >= 0 and chain.spent.contains(server.refusals.get(p).line)))
+  /// A payer move that waits for the next epoch because the stream has begun.
+  val witness_never_a_payer_move_waits = not(last.kind == "movePayer" and last.n > chain.epoch)
+  /// The owner's wallet sending a delist the node asked of it.
+  val witness_never_the_wallet_delists = not(last.kind == "delist" and last.who == "W")
+  /// The node's pass delisting again an entry a claim brought back live.
+  val witness_never_the_pass_delists_again = not(last.kind == "nodePass" and last.who == "N")
+  /// The node's pass posting its own root after the poster went.
+  val witness_never_the_node_posts_its_own_root = not(last.kind == "nodePass" and last.ok)
+  /// The route unmarked after its credit moved to another contributor.
+  val witness_never_a_moved_credit_unmarks_the_route =
+    not(chain.entries.get("e1").contributor == "C" and not(node.localLive) and node.signed)
+  /// Four lines paid in one run.
+  val witness_never_four_lines_paid = chain.spent.size() < 4
+  /// A relist the chain takes (the node's key, or the wallet's when asked).
+  val witness_never_a_relist_on_chain = not(last.kind == "relist" and last.ok)
+  /// A line on a delisted entry claimed (lines already signed stay claimable).
+  val witness_never_a_delisted_entry_is_paid =
+    not(last.kind == "claim" and last.entry == "e1" and not(chain.entries.get("e1").live))
 }
 
 // ───────────────────────────────────────────── the design as merged, and each fix undone
