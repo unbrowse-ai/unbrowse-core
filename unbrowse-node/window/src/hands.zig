@@ -44,11 +44,6 @@ pub const Sender = struct {
         s.next();
     }
 
-    /// How many commands wait to go.
-    pub fn pending(s: *const Sender) usize {
-        return s.queue.items.len + @intFromBool(s.inflight);
-    }
-
     fn next(s: *Sender) void {
         if (s.inflight or s.queue.items.len == 0) return;
         const net = s.store.net orelse return;
@@ -154,4 +149,21 @@ test "keys that move about a form pass on by name" {
     try std.testing.expectEqualStrings("Backspace", keyName(K.backspace).?);
     try std.testing.expectEqualStrings("ArrowDown", keyName(K.down).?);
     try std.testing.expect(keyName(K.f1) == null);
+}
+
+test "the owner's clicks and keys wait their turn, in the order they were done, while one is out" {
+    var store: store_mod.Store = .{ .gpa = std.testing.allocator, .net = null };
+    defer store.deinit();
+    // A node behind the store, never reached: one command is out, so the rest queue.
+    var net: api.Net = undefined;
+    store.net = &net;
+    var s: Sender = .{ .gpa = std.testing.allocator, .store = &store, .inflight = true };
+    defer s.deinit();
+    s.send("hands_input", .{ .kind = "text", .text = "pa" });
+    s.send("hands_input", .{ .kind = "text", .text = "ss" });
+    s.send("hands_input", .{ .kind = "key", .key = "Enter" });
+    try std.testing.expectEqual(@as(usize, 3), s.queue.items.len);
+    try std.testing.expectEqualStrings("{\"kind\":\"text\",\"text\":\"pa\"}", s.queue.items[0].body);
+    try std.testing.expectEqualStrings("{\"kind\":\"text\",\"text\":\"ss\"}", s.queue.items[1].body);
+    try std.testing.expectEqualStrings("{\"kind\":\"key\",\"key\":\"Enter\"}", s.queue.items[2].body);
 }

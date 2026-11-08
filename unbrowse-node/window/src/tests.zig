@@ -53,11 +53,8 @@ const settings_due = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signe
 const settings_off = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":null,\"peer_network\":false}";
 
 test "the first-run screen stands before everything until the owner answers, and seeing it answers nothing" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.settings, settings_due);
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
@@ -88,11 +85,8 @@ test "the first-run screen stands before everything until the owner answers, and
 }
 
 test "keeping the node off on the first-run screen is the answer the node gets" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.settings, settings_due);
     a.store.put(.terms_text, terms_text);
     var t: ui.Tester = undefined;
@@ -107,11 +101,8 @@ test "keeping the node off on the first-run screen is the answer the node gets" 
 }
 
 test "an owner already off the network stays off when asked about new terms" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.settings, settings_off);
     a.store.put(.terms_text, terms_text);
     var t: ui.Tester = undefined;
@@ -123,22 +114,16 @@ test "an owner already off the network stays off when asked about new terms" {
 }
 
 test "a node older than the question asks nothing of the owner" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.node_info, "{\"name\":\"studio-mac\",\"version\":\"0.1.0\",\"api_port\":7788,\"dev\":true}");
     a.store.put(.settings, settings_due);
     try std.testing.expect(!a.termsDue());
 }
 
 test "overview shows the node, its routes and what needs a look" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
     defer t.deinit();
@@ -159,11 +144,8 @@ test "overview shows the node, its routes and what needs a look" {
 const wallet_leaving = "{\"address\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"epoch\":10,\"held\":0,\"deposit\":30,\"pending_withdrawal\":20,\"withdraw_epoch\":12}";
 
 test "asking to withdraw offers what isn't leaving already, and says the two days start over" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.wallet, wallet_leaving);
     a.money.advanced = true;
     var t: ui.Tester = undefined;
@@ -178,11 +160,8 @@ test "asking to withdraw offers what isn't leaving already, and says the two day
 }
 
 test "a withdrawal ready to complete is said before asking again would move it" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.wallet, "{\"epoch\":12,\"held\":0,\"deposit\":30,\"pending_withdrawal\":20,\"withdraw_epoch\":12}");
     a.money.advanced = true;
     var t: ui.Tester = undefined;
@@ -196,11 +175,8 @@ test "a withdrawal ready to complete is said before asking again would move it" 
 }
 
 test "a withdrawal says what is really left to go" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.wallet, "{\"epoch\":12,\"held\":0,\"deposit\":5,\"pending_withdrawal\":20,\"withdraw_epoch\":12}");
     a.money.advanced = true;
     var t: ui.Tester = undefined;
@@ -212,11 +188,8 @@ test "a withdrawal says what is really left to go" {
 }
 
 test "Rotate says what it does and moves nothing until the owner confirms" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.vault_list, "[{\"site\":\"shop.example\",\"account\":\"me\",\"kind\":\"derived\",\"counter\":0,\"created\":1,\"code\":false}]");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
@@ -251,11 +224,8 @@ test "a field follows the node until the owner types in it" {
 }
 
 test "an expired agent key says so on Money" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.money, "{\"balance\":\"5.00\",\"available_to_spend\":\"5.00\",\"needed_to_start\":\"0.00\",\"payments\":\"test\"}");
     a.store.put(.agents_list, "[{\"index\":1,\"name\":\"Old key\",\"address\":\"0xa\",\"cap_usdc\":5,\"expires\":1,\"created\":1,\"revoked\":false}]");
     var t: ui.Tester = undefined;
@@ -275,11 +245,8 @@ test "a cash-out with nothing earned doesn't read as sent" {
 }
 
 test "a grant running out is said on Money without opening Advanced" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.link_status, "{\"owner\":\"0xabcdef0123456789abcdef0123456789abcdef01\"}");
     a.store.put(.owner_nodes, "{\"wallet\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"deposit_usdc\":5,\"keys\":[],\"renew_by\":2000000000}");
     var t: ui.Tester = undefined;
@@ -294,11 +261,8 @@ test "a grant running out is said on Money without opening Advanced" {
 }
 
 test "a walk under way when the line drops stops saying Walking, until it is heard from again" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var arena = scratch();
     defer arena.deinit();
     const s = arena.allocator();
@@ -318,11 +282,8 @@ test "a walk under way when the line drops stops saying Walking, until it is hea
 }
 
 test "a late answer is for the dialog that asked, never the one that took its place" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var arena = scratch();
     defer arena.deinit();
     const x = arena.allocator();
@@ -344,11 +305,8 @@ test "a late answer is for the dialog that asked, never the one that took its pl
 }
 
 test "a route's late answer never shows in another route's dialog" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var arena = scratch();
     defer arena.deinit();
     a.open(.run_route);
@@ -362,11 +320,8 @@ test "a route's late answer never shows in another route's dialog" {
 }
 
 test "a key made after its dialog was left still shows its setup, once" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var arena = scratch();
     defer arena.deinit();
     var t: ui.Tester = undefined;
@@ -391,11 +346,8 @@ test "a key made after its dialog was left still shows its setup, once" {
 }
 
 test "a failed action says so on whichever screen pressed it" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var arena = scratch();
     defer arena.deinit();
     var t: ui.Tester = undefined;
@@ -408,11 +360,8 @@ test "a failed action says so on whichever screen pressed it" {
 }
 
 test "pressing Rotate twice before the node answers moves the password once" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.actWith(.generic, "vault_rotate", .{ .site = "shop.example", .account = "me" });
     a.store.actWith(.generic, "vault_rotate", .{ .site = "shop.example", .account = "me" });
     try std.testing.expectEqual(@as(usize, 1), a.store.log.items.len);
@@ -434,11 +383,8 @@ test "a route that may be listed can't be deleted on a stale or missing copy of 
 }
 
 test "the agent's eye follows a walk and the calls" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var arena = scratch();
     defer arena.deinit();
     const s = arena.allocator();
@@ -469,11 +415,8 @@ test "the agent's eye follows a walk and the calls" {
 }
 
 test "nothing waits on the owner: an older node's approval event brings no sheet" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var arena = scratch();
     defer arena.deinit();
     var t: ui.Tester = undefined;
@@ -492,11 +435,8 @@ test "nothing waits on the owner: an older node's approval event brings no sheet
 }
 
 test "Earn from routes I use is off by default, says its risk, and turns on through the node with the budget given" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3200 });
     defer t.deinit();
@@ -514,11 +454,8 @@ test "Earn from routes I use is off by default, says its risk, and turns on thro
 }
 
 test "the per-fetch maximum shows in Settings and saves into the node's own settings" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
     defer t.deinit();
@@ -543,11 +480,8 @@ test "the per-fetch maximum shows in Settings and saves into the node's own sett
 }
 
 test "a new agent key's setup is shown once and wiped on close" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var arena = scratch();
     defer arena.deinit();
     var t: ui.Tester = undefined;
@@ -577,11 +511,8 @@ test "a new agent key's setup is shown once and wiped on close" {
 }
 
 test "a login's code key is kept by reference, and the toggle saves private_network" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.vault_list, "[{\"site\":\"github.com\",\"account\":\"me\",\"kind\":\"stored\",\"counter\":0,\"created\":1,\"code\":true},{\"site\":\"shop.example\",\"account\":\"me\",\"kind\":\"derived\",\"counter\":0,\"created\":1}]");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
@@ -611,11 +542,8 @@ test "a login's code key is kept by reference, and the toggle saves private_netw
 }
 
 test "the backup key is shown on ask in Settings, Security, and wiped on hide; a restore says what it kept" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var arena = scratch();
     defer arena.deinit();
     var t: ui.Tester = undefined;
@@ -710,10 +638,24 @@ fn calls(a: *App, s: std.mem.Allocator, n: usize, answered: usize) void {
     }
 }
 
-fn liveApp(width: f32, height: f32, t: *ui.Tester) !*App {
+/// An App with no node behind it, nothing loaded: free it with `freeApp`.
+fn newApp() !*App {
     const a = try std.testing.allocator.create(App);
     a.init(std.testing.allocator, null, null);
+    return a;
+}
+
+/// `newApp` with the canned answers in.
+fn loadedApp() !*App {
+    const a = try newApp();
     load(a);
+    return a;
+}
+
+/// `loadedApp` drawn by `t` at `width` × `height`.
+fn liveApp(width: f32, height: f32, t: *ui.Tester) !*App {
+    const a = try loadedApp();
+    errdefer freeApp(a);
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = width, .height = height });
     return a;
 }
@@ -917,11 +859,8 @@ test "Browser with no browser open says how one opens" {
 }
 
 test "every screen renders" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     // An agent with a key that has called a route: Uni stands in the city, a chalk arc to the door it used. The record
     // is an older node's, with the threshold keys no longer carry: it still reads.
     a.store.put(.agents_list, "[{\"index\":1,\"name\":\"Claude Code\",\"address\":\"0xa1c7\",\"cap_usdc\":10,\"expires\":4102444800,\"approval_usd\":5,\"created\":1,\"revoked\":false}]");
@@ -929,20 +868,21 @@ test "every screen renders" {
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
     defer t.deinit();
-    for (std.enums.values(@import("app.zig").Screen)) |s| {
+    const app_mod = @import("app.zig");
+    for (std.enums.values(app_mod.Screen)) |s| {
         a.go(s);
         t.settle(1);
+        // The top bar names the screen it shows.
+        try std.testing.expect(t.containsText(app_mod.screen_labels.get(s)));
+        if (s == .activity) try std.testing.expect(t.containsText("search Rust crates"));
         var buf: [64]u8 = undefined;
         snap(&t, std.fmt.bufPrint(&buf, "screen-{s}", .{@tagName(s)}) catch unreachable);
     }
 }
 
 test "settings choose the browser; an import says what it kept and what to delete" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var arena = scratch();
     defer arena.deinit();
     a.store.put(.browsers, "{\"using\":\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\",\"chosen\":null,\"found\":[" ++
@@ -992,11 +932,8 @@ test "settings choose the browser; an import says what it kept and what to delet
 }
 
 test "routes say whether each is shared and why one waits; a route can be kept off" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.share_status, "{\"mode\":\"used\",\"per_day\":5,\"listed_today\":1,\"blocked\":null,\"routes\":[" ++
         "{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"share\":null,\"passed\":7,\"days\":4,\"why\":\"listed\"}," ++
         "{\"id\":\"r2\",\"site\":\"www.npmjs.com\",\"what\":\"search npm packages\",\"share\":null,\"passed\":1,\"days\":1,\"why\":\"below_threshold\",\"runs\":1,\"days_needed\":3,\"runs_needed\":5}]}");
@@ -1013,11 +950,8 @@ test "routes say whether each is shared and why one waits; a route can be kept o
 }
 
 test "a listed route offers its delist and promises no other way off the network" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     // A route of the owner's own browsing, listed by the node by itself.
     a.store.put(.routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/q\",\"root\":\"crates.io\",\"inputs\":[],\"steps\":1,\"yours\":true,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}]");
     a.store.put(.routes_on_chain, "[{\"id\":\"r1\",\"listed\":true,\"live\":true,\"fee\":0.02}]");
@@ -1036,11 +970,8 @@ test "a listed route offers its delist and promises no other way off the network
 }
 
 test "routes waiting to be shared say so, and only pressing lets them go" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.share_status, "{\"mode\":\"used\",\"routes\":[{\"id\":\"r1\",\"why\":\"preview\"},{\"id\":\"r2\",\"why\":\"local\"}]}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 900 });
@@ -1057,11 +988,8 @@ test "routes waiting to be shared say so, and only pressing lets them go" {
 }
 
 test "a node that can't start yet says the one amount that starts it; sharing is announced once" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":false}");
     // As the node's `money` answers for an empty node: one amount, no breakdown.
     a.store.put(.money, money_empty);
@@ -1083,11 +1011,8 @@ const money_empty = "{\"balance\":\"0.00\",\"available_to_spend\":\"0.00\",\"nee
     "\"parts\":{\"at_address\":\"0.00\",\"kept_for_fees\":\"0.00\",\"deposit\":\"0.00\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\",\"staked\":\"0\"}}";
 
 test "the node's address shows and copies with no Settlement deployed, from Money's Advanced, the sidebar and Already have USDC?" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     const me = "0x1234567890abcdef1234567890abcdef12345678";
     a.store.put(.identity, "{\"address\":\"" ++ me ++ "\",\"created\":false}");
     // A live network with no Settlement: the chain's wallet reply has nothing, and the funding step asks for gas.
@@ -1122,11 +1047,8 @@ test "the node's address shows and copies with no Settlement deployed, from Mone
 }
 
 test "the price dialog quotes the split the node states, fees in USDC" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     // A split unlike the contract's, so the text can only have come from the node's answer.
     a.store.put(.wallet, "{\"address\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"fee\":0.5,\"split\":{\"contributor\":60,\"site\":20,\"platform\":10,\"serving\":5,\"burn\":5}}");
     var t: ui.Tester = undefined;
@@ -1259,11 +1181,8 @@ test "a route call's payment has no page: the ask shows what the call sends, and
 }
 
 test "a node with no linked wallet says it is on the network with its own, and offers linking one as optional" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3200 });
@@ -1299,11 +1218,8 @@ test "a node with no linked wallet says it is on the network with its own, and o
 }
 
 test "Earn from routes I use starts at 0 and goes on only with a budget the owner gives" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2400 });
@@ -1337,11 +1253,8 @@ const earnings_some = "{\"serving\":{\"earned\":0.00055,\"uncollected\":0}," ++
     "\"withdrawable\":0.01705,\"withdrawn\":0}";
 
 test "earnings show staking, serving and positions apart, and one tap collects what waits in the pools" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.earnings, earnings_some);
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
@@ -1385,11 +1298,8 @@ test "earnings show staking, serving and positions apart, and one tap collects w
 }
 
 test "stake and earning from use are explained where their controls are, under Advanced" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2800 });
     defer t.deinit();
@@ -1421,11 +1331,8 @@ test "stake and earning from use are explained where their controls are, under A
 }
 
 test "before the account's permission runs out, Money's Advanced asks to renew it in one step" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
     a.store.put(.owner_nodes, "{\"wallet\":\"0xfeed\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":1796090401}");
     var t: ui.Tester = undefined;
@@ -1468,11 +1375,8 @@ const real_earnings = "{\"serving\":{\"earned\":0,\"uncollected\":0}," ++
     "\"withdrawable\":0.0165,\"withdrawn\":0}";
 
 test "the wallet's earnings and the earn-from-use explanation, as a node answers them (snapped with UNB_SNAP_DIR)" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
+    const a = try loadedApp();
+    defer freeApp(a);
     a.store.put(.earnings, real_earnings);
     a.store.put(.link_status, "{\"owner\":\"0x7c6db736a3cf25060d6139455b24e5fdba6a7871\",\"waiting\":false,\"error\":null}");
     a.store.put(.owner_nodes, "{\"wallet\":\"0x7C6db736A3cF25060d6139455B24E5FDbA6a7871\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":null}");
@@ -1497,9 +1401,8 @@ test "the wallet's earnings and the earn-from-use explanation, as a node answers
 }
 
 test "a number field is a finite number or none: what the owner types never reaches a cast as infinity" {
-    const a = try std.testing.allocator.create(App);
+    const a = try newApp();
     defer freeApp(a);
-    a.init(std.testing.allocator, null, null);
     a.fields[0].set("1,250.5");
     try std.testing.expectEqual(@as(?f64, 1250.5), a.number(0));
     for ([_][]const u8{ "", "1e400", "-1e400", "nan", "inf", "ten" }) |typed| {
@@ -1509,9 +1412,8 @@ test "a number field is a finite number or none: what the owner types never reac
 }
 
 test "a list that couldn't be read says so, and never looks empty" {
-    const a = try std.testing.allocator.create(App);
+    const a = try newApp();
     defer freeApp(a);
-    a.init(std.testing.allocator, null, null);
     // No answer of the logins yet, and the one that came didn't parse.
     a.store.put(.vault_list, "not the node's answer");
     a.go(.vault);
