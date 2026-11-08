@@ -347,9 +347,10 @@ fn spend(v: &BodyVoucher, epoch: u64, room: U256) -> Result<(), String> {
 
 /// Checks a body voucher as a server must before it releases the body (R1.22, R3.11, R7.5): what it says
 /// (`check_body_voucher`), that the payer authorised the agent and the key is neither revoked nor expired, that the
-/// payer's deposit, less any withdrawal it asked for, covers the fee, that its epoch is this one or the last, that the
-/// key's cap can still pay it with the other bodies this server released to it that epoch, and that it hasn't paid for
-/// a body already. Then it is spent.
+/// payer's deposit, less any withdrawal it asked for, covers the fee beside the lines its stream has signed and what it
+/// owes this server (`chain::covers`), that its epoch is this one or the last, that the key's cap can still pay it with
+/// the other bodies this server released to it that epoch, and that it hasn't paid for a body already. Then it is
+/// spent.
 pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id: FixedBytes<32>, content_id: &str, fee: U256) -> Result<(), String> {
     let d = chain.deployed()?;
     check_body_voucher(v, &d, entry_id, content_id, fee)?;
@@ -372,14 +373,15 @@ pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id
         return Err(format!("this server doesn't serve {:#x}: {why}", v.payer));
     }
     chain::check_agent(chain, v.payer, v.agent).await?;
-    if chain::spendable(chain, v.payer).await? < v.amount {
-        return Err("the payer's deposit doesn't cover the fee".into());
-    }
     let epoch = chain::current_epoch(chain).await?;
     if !claimable(v.epoch, epoch) {
         return Err("the voucher's epoch is over".into());
     }
     let room = chain::agent_room(chain, v.payer, v.agent, v.epoch).await?;
+    // A deposit pays lines in the order they are claimed, so it must cover the stream's whole signed total and what
+    // the payer's other streams owe this server, not this fee alone (issue #181).
+    let (spendable, streams) = chain::exposure(chain, v.payer, &chain::owed_of(v.payer), Some((v.agent, v.epoch))).await?;
+    chain::covers(spendable, room, &streams, (v.agent, v.epoch), v.amount)?;
     spend(v, epoch, room)
 }
 
