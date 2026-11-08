@@ -1,4 +1,5 @@
 use agent_browser_core::ca_bundle;
+mod agent_gate;
 mod chat;
 mod color;
 mod commands;
@@ -12,7 +13,6 @@ mod output;
 mod plugins;
 mod read;
 mod skills;
-#[cfg(test)]
 #[cfg(test)]
 use agent_browser_core::test_utils;
 mod tls;
@@ -1003,39 +1003,6 @@ fn remove_dashboard_sidecars() {
 }
 
 
-/// The daemon's stderr sink: `~/.agent-browser/logs/daemon-<date>.log`,
-/// created on demand. Panics from a daemon that dies without cleanup land here
-/// so the crash cause is triageable after the fact. Only its owner can read it: what a daemon says can name the pages
-/// it was on.
-fn open_daemon_log() -> std::io::Result<std::fs::File> {
-    use std::io::Write;
-    let dir = dirs::home_dir()
-        .map(|h| h.join(".agent-browser").join("logs"))
-        .unwrap_or_else(std::env::temp_dir);
-    let _ = std::fs::create_dir_all(&dir);
-    let date = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() / 86_400)
-        .unwrap_or(0);
-    let path = dir.join(format!("daemon-{date}.log"));
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path)?;
-    let _ = writeln!(file, "--- daemon spawn {} ---", std::process::id());
-    Ok(file)
-}
-
-fn daemon_stderr_log() -> std::fs::File {
-    open_daemon_log().unwrap_or_else(|_| {
-        std::fs::File::create(std::env::temp_dir().join("agent-browser-daemon.log")).expect("a stderr sink")
-    })
-}
-
 fn write_dashboard_config(config: &DashboardConfig) -> std::io::Result<()> {
     let contents = serde_json::to_vec(config).map_err(std::io::Error::other)?;
     let path = get_dashboard_config_path();
@@ -1213,10 +1180,8 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
     match cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        // A daemon crash is survivable (the runtime Chrome reattaches), but its
-        // cause is only triageable if the panic was kept: stderr goes to a
-        // rotating log instead of the void.
-        .stderr(std::process::Stdio::from(daemon_stderr_log()))
+        // What the dashboard says once it runs (a panic, say) is kept with the daemons', instead of in the void.
+        .stderr(native::daemon::open_daemon_log().map_or_else(|_| std::process::Stdio::null(), std::process::Stdio::from))
         .spawn()
     {
         Ok(mut child) => {
@@ -1279,20 +1244,25 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
 /// Waits for the dashboard to listen, so `start` only says started of one that is. What listens may be something else
 /// that already had the port, and then the dashboard exits a moment later, so it is looked at once more after that.
 fn wait_for_dashboard(child: &mut std::process::Child, port: u16) -> Result<(), String> {
-    let gone = |child: &mut std::process::Child| matches!(child.try_wait(), Ok(Some(_)));
-    let failed = || format!("The dashboard didn't start: port {port} may be in use");
+    let exited = |child: &mut std::process::Child| match child.try_wait() {
+        Ok(Some(status)) if status.code() == Some(connection::SESSION_HELD_EXIT) => {
+            Some("The dashboard didn't start: another dashboard is already running".to_string())
+        }
+        Ok(Some(_)) => Some(format!("The dashboard didn't start: port {port} may be in use")),
+        _ => None,
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        if gone(child) {
-            return Err(failed());
+        if let Some(why) = exited(child) {
+            return Err(why);
         }
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
             std::thread::sleep(std::time::Duration::from_millis(150));
-            return if gone(child) { Err(failed()) } else { Ok(()) };
+            return exited(child).map_or(Ok(()), Err);
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    Err(failed())
+    Err(exited(child).unwrap_or_else(|| format!("The dashboard didn't start: port {port} may be in use")))
 }
 
 fn print_dashboard_access_urls(config: &DashboardConfig) {
@@ -1405,39 +1375,12 @@ fn run_close_all(flags: &Flags) {
     let mut failed: Vec<(String, String)> = Vec::new();
 
     for session in &sessions {
-        let cmd = json!({ "id": gen_id(), "action": "close" });
-        // A close whose response was lost reached the daemon, which is slow or
-        // on its way out: it gets the time a close takes before it is stopped
-        // like an unreachable one.
-        let result = send_command(cmd, session).and_then(|resp| {
-            if resp.code.as_deref() == Some("outcome_unknown") {
-                connection::wait_for_daemon_exit(session, None, std::time::Duration::from_secs(5));
-                Err(resp.error.unwrap_or_default())
-            } else {
-                Ok(resp)
-            }
-        });
-        match result {
-            Ok(resp) if resp.success => {
+        match connection::close_session(session, gen_id()) {
+            Ok(()) => {
                 tls::clear_session(session);
                 closed.push(session.clone());
             }
-            Ok(resp) => {
-                let err = resp.error.unwrap_or_else(|| "Unknown error".to_string());
-                failed.push((session.clone(), err));
-            }
-            Err(_) => {
-                // Unreachable: the daemon is stopped if the session's lock
-                // proves which process it is, and otherwise its pid file named
-                // something else by now, which is left alone. Stale files go
-                // either way, so future sessions are not poisoned.
-                connection::kill_stale_daemon(session);
-                if connection::session_held(session) {
-                    failed.push((session.clone(), "its daemon would not stop".to_string()));
-                } else {
-                    closed.push(session.clone());
-                }
-            }
+            Err(err) => failed.push((session.clone(), err)),
         }
     }
 
@@ -1505,7 +1448,7 @@ fn main() {
         // Held for as long as this process lives: it is what `dashboard stop` proves it by.
         let Some(_claim) = connection::claim_session(connection::DASHBOARD_CLAIM) else {
             eprintln!("Another dashboard is already running");
-            exit(1);
+            exit(connection::SESSION_HELD_EXIT);
         };
         let port: u16 = env::var("AGENT_BROWSER_DASHBOARD_PORT")
             .ok()
@@ -1911,12 +1854,12 @@ fn main() {
         plugins: Some(plugin_registry_json.as_str()),
     };
 
-    // A close with nothing to close: starting a daemon to close it would only start and stop one.
-    if nothing_to_close(
-        cmd.get("action").and_then(|v| v.as_str()),
-        connection::daemon_ready(&flags.session),
-        connection::session_held(&flags.session),
-    ) {
+    // A close with nothing to close (nothing answers, and no live process holds the session): starting a daemon to
+    // close it would only start and stop one. One that holds it without answering is still there to be stopped.
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("close")
+        && !connection::daemon_ready(&flags.session)
+        && !connection::session_held(&flags.session)
+    {
         tls::clear_session(&flags.session);
         let resp = connection::Response {
             success: true,
@@ -2341,11 +2284,11 @@ fn send_command_with_respawn(
     };
     if closing {
         if let Ok(resp) = &result {
-            if resp.success && closed_the_browser(resp) {
+            if resp.success && resp.closed_the_browser() {
                 // The trust goes with the session, so only once the session has: a close that asked for a yes, or
                 // failed, leaves the session and what it trusts as they were.
                 tls::clear_session(session);
-                if !connection::wait_for_daemon_exit(session, pid, std::time::Duration::from_secs(5)) {
+                if !connection::wait_for_daemon_exit(session, pid, connection::CLOSE_WAIT) {
                     eprintln!(
                         "{} The browser closed, but session '{}' is taking a while to leave: the next command may have to wait for it",
                         color::warning_indicator(),
@@ -2356,18 +2299,6 @@ fn send_command_with_respawn(
         }
     }
     result
-}
-
-/// Whether a close finds no daemon: nothing answers, and no live process holds the session. One that holds it without
-/// answering is still there to be stopped.
-fn nothing_to_close(action: Option<&str>, ready: bool, held: bool) -> bool {
-    action == Some("close") && !ready && !held
-}
-
-/// A close that shut the daemon's browser down (`{"closed": true}`), not one
-/// that only asked for confirmation.
-fn closed_the_browser(resp: &connection::Response) -> bool {
-    resp.data.as_ref().and_then(|d| d.get("closed")).and_then(|v| v.as_bool()) == Some(true)
 }
 
 /// Read batch commands given on stdin as a JSON array of string arrays.
@@ -2589,6 +2520,25 @@ mod tests {
         assert_eq!(dashboard_config_issue(Some(&equivalent), &requested), None);
         assert!(dashboard_config_issue(Some(&changed), &requested).is_some());
         assert!(dashboard_config_issue(None, &requested).is_some());
+    }
+
+    /// A dashboard that found another one holding its name says so by its exit status, and `dashboard start` says
+    /// that, not that the port may be in use.
+    #[cfg(unix)]
+    #[test]
+    fn a_dashboard_that_finds_another_says_so() {
+        let mut held = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("exit {}", connection::SESSION_HELD_EXIT))
+            .spawn()
+            .unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let why = wait_for_dashboard(&mut held, port).unwrap_err();
+        assert!(why.contains("another dashboard is already running"), "{why}");
+
+        let mut failed = std::process::Command::new("sh").arg("-c").arg("exit 1").spawn().unwrap();
+        let why = wait_for_dashboard(&mut failed, port).unwrap_err();
+        assert!(why.contains("may be in use"), "{why}");
     }
 
     #[test]

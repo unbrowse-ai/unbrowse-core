@@ -69,8 +69,12 @@ fn start_ready_daemon(tmp: &TempDir) -> Daemon {
     daemon
 }
 
-/// A daemon that starts for a session already owned goes away, and says why on the stderr its CLI is reading: that is
-/// how the CLI knows to use the winner. On the way out it touches nothing.
+/// How a daemon or dashboard that finds its name held exits (`connection::SESSION_HELD_EXIT`): the CLI that started it
+/// reads that as "use the one that holds it".
+const SESSION_HELD_EXIT: i32 = 75;
+
+/// A daemon that starts for a session already owned goes away, and says so by its exit status: that is how the CLI
+/// knows to use the winner. On the way out it touches nothing.
 #[test]
 fn a_second_daemon_for_a_session_leaves_the_owners_files_alone() {
     let tmp = TempDir::new().unwrap();
@@ -79,18 +83,12 @@ fn a_second_daemon_for_a_session_leaves_the_owners_files_alone() {
     let stream = std::fs::read_to_string(file(&tmp, "stream")).unwrap();
 
     let mut second = start_daemon(&tmp);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !exited(&mut second) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(25));
-    }
+    wait_for("the second daemon to leave", || exited(&mut second));
 
-    assert!(exited(&mut second), "the second daemon stayed, holding a session it doesn't own");
+    assert_eq!(second.0.wait().unwrap().code(), Some(SESSION_HELD_EXIT));
     assert_eq!(std::fs::read_to_string(file(&tmp, "pid")).unwrap(), owner_pid);
     assert_eq!(std::fs::read_to_string(file(&tmp, "stream")).unwrap(), stream);
     assert!(listening(&file(&tmp, "sock")));
-    let mut said = String::new();
-    std::io::Read::read_to_string(second.0.stderr.as_mut().unwrap(), &mut said).unwrap();
-    assert!(said.contains("Failed to bind"), "{said:?}");
 }
 
 /// What a daemon was started with is on disk before it answers, whatever becomes of the CLI that started it: a next CLI
@@ -167,6 +165,28 @@ fn close_all_stops_a_daemon_nobody_can_reach() {
     let done = run_cli(&tmp, &["close", "--all"]);
     assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
     wait_for("the unreachable daemon to stop", || exited(&mut unreachable));
+}
+
+/// `close --all` returns once each daemon it closed is gone, as `close` does: a command right after it would otherwise
+/// reach a daemon on its way out. What it leaves of the session is the `.lock`, which stays on purpose.
+#[test]
+fn close_all_returns_once_the_daemon_is_gone() {
+    let tmp = TempDir::new().unwrap();
+    let mut daemon = start_ready_daemon(&tmp);
+    // Reaped as soon as it exits, as a daemon whose CLI has gone is.
+    let reaper = thread::spawn(move || daemon.0.wait());
+
+    let done = run_cli(&tmp, &["close", "--all"]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    assert!(reaper.is_finished(), "close --all returned while the daemon was still running");
+    reaper.join().unwrap().unwrap();
+    let left: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(&format!("{SESSION}.")))
+        .collect();
+    assert_eq!(left, [format!("{SESSION}.lock")]);
 }
 
 /// `dashboard stop` goes by the same proof.

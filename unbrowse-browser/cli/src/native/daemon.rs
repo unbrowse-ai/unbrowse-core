@@ -18,23 +18,12 @@ use super::actions::{
 use super::cdp::client::CdpClient;
 use super::state;
 use super::stream::{IdleActivity, StreamServer};
-use crate::connection::{claim_session, remove_session_files, SessionClaim, INTERNAL_DAEMON_SHUTDOWN_ACTION};
+use crate::connection::{
+    remove_session_files, wait_for_claim, SessionFile, INTERNAL_DAEMON_SHUTDOWN_ACTION, SESSION_HELD_EXIT,
+};
 
 /// How long a starting daemon waits for a session: the other process may only be looking, or a last daemon leaving.
 const CLAIM_WAIT: Duration = Duration::from_millis(1_000);
-
-async fn wait_for_session(session: &str) -> Option<SessionClaim> {
-    let deadline = tokio::time::Instant::now() + CLAIM_WAIT;
-    loop {
-        if let Some(claim) = claim_session(session) {
-            return Some(claim);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
 
 pub async fn run_daemon(session: &str) {
     let socket_dir = get_daemon_socket_dir();
@@ -44,9 +33,14 @@ pub async fn run_daemon(session: &str) {
 
     // Everything this process does to the session's files below, it does as the session's owner. One that doesn't own
     // it leaves before touching any of them, saying so where the CLI that started it is listening.
-    let Some(_claim) = wait_for_session(session).await else {
-        let _ = writeln!(std::io::stderr(), "Failed to bind: session '{}' already has a daemon", session);
-        process::exit(1);
+    // A lock still held when the wait ends leaves its thread behind, which the exit takes with it.
+    let claiming = tokio::task::spawn_blocking({
+        let session = session.to_string();
+        move || wait_for_claim(&session)
+    });
+    let Ok(Ok(_claim)) = tokio::time::timeout(CLAIM_WAIT, claiming).await else {
+        let _ = writeln!(std::io::stderr(), "Session '{}' already has a daemon", session);
+        process::exit(SESSION_HELD_EXIT);
     };
 
     // When debug mode is on, redirect stderr to a log file so daemon
@@ -80,14 +74,12 @@ pub async fn run_daemon(session: &str) {
     let _ = fs::write(&version_path, env!("CARGO_PKG_VERSION"));
 
     if let Ok(fingerprint) = env::var(crate::connection::DAEMON_CONFIG_ENV) {
-        let _ = fs::write(socket_dir.join(format!("{}.config", session)), fingerprint);
+        let _ = fs::write(SessionFile::Config.path(session), fingerprint);
     }
 
     // On Unix the daemon listens on a Unix domain socket; on Windows it uses
     // TCP, so there is no .sock file — only a .port file written by the server.
     let socket_path = socket_dir.join(format!("{}.sock", session));
-
-    let stream_path = socket_dir.join(format!("{}.stream", session));
 
     if let Ok(days_str) = env::var("AGENT_BROWSER_STATE_EXPIRE_DAYS") {
         if let Ok(days) = days_str.parse::<u64>() {
@@ -114,12 +106,7 @@ pub async fn run_daemon(session: &str) {
     {
         Ok((stream_server, client_slot)) => {
             stream_client = Some(client_slot.clone());
-            // The secret goes down before the port, so whoever finds the port
-            // can find the secret (the owner alone can read it).
-            if let Err(e) = super::stream::write_stream_token_file(session) {
-                let _ = writeln!(std::io::stderr(), "Failed to write .stream-token file: {}", e);
-            }
-            if let Err(e) = fs::write(&stream_path, stream_server.port().to_string()) {
+            if let Err(e) = super::stream::publish_stream_port(session, stream_server.port()) {
                 let _ = writeln!(std::io::stderr(), "Failed to write .stream file: {}", e);
             }
             stream_server_instance = Some(Arc::new(stream_server));
@@ -167,7 +154,7 @@ fn stop_talking_to_the_cli() {
     if env::var("AGENT_BROWSER_DEBUG").is_ok() {
         return;
     }
-    if let Ok(sink) = crate::open_daemon_log().or_else(|_| fs::File::create("/dev/null")) {
+    if let Ok(sink) = open_daemon_log().or_else(|_| fs::File::create("/dev/null")) {
         let fd = sink.into_raw_fd();
         unsafe {
             libc::dup2(fd, 2);
@@ -176,27 +163,36 @@ fn stop_talking_to_the_cli() {
     }
 }
 
-/// Whether a daemon can still be found: a CLI reaches it at its socket (a port on Windows), `close --all` lists it by its
-/// pid file, and a pid file naming another process isn't this daemon's.
-fn findable(pid_file: Option<&str>, address_there: bool, me: u32) -> bool {
-    address_there && pid_file.is_some_and(|pid| pid.trim().parse() == Ok(me))
+/// The daemons' log, `~/.agent-browser/logs/daemon-<day>.log` (`<day>` counts days since 1970), one file a day, created
+/// on demand: what a daemon says once its CLI has stopped listening, a panic above all, lands here. Only its owner can
+/// read it: what a daemon says can name the pages it was on.
+pub(crate) fn open_daemon_log() -> std::io::Result<fs::File> {
+    let dir = dirs::home_dir()
+        .map(|h| h.join(".agent-browser").join("logs"))
+        .unwrap_or_else(env::temp_dir);
+    let _ = fs::create_dir_all(&dir);
+    let day = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0);
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(dir.join(format!("daemon-{day}.log")))?;
+    let _ = writeln!(file, "--- daemon spawn {} ---", process::id());
+    Ok(file)
 }
 
+/// Whether a daemon can still be found: a CLI reaches it at its address, and `close --all` lists it by its pid file,
+/// which must still be its own. The default idle timeout waits for a person to finish with a browser only while it can:
+/// nothing can reach one whose files have gone to close it, and waiting would hold its session and its browser until the
+/// machine restarts. An hour without a command is the time it has had.
 fn can_be_found(session: &str) -> bool {
-    let dir = get_daemon_socket_dir();
-    let address = if cfg!(windows) { "port" } else { "sock" };
-    findable(
-        fs::read_to_string(dir.join(format!("{session}.pid"))).ok().as_deref(),
-        dir.join(format!("{session}.{address}")).exists(),
-        process::id(),
-    )
-}
-
-/// Whether the default idle timeout waits on for a browser it won't pull from under a person. A daemon whose files have
-/// gone is the exception: nothing can reach it to close it, so waiting for a person to finish makes it permanent,
-/// holding its session and its browser until the machine restarts. An hour without a command is the time it has had.
-fn idle_daemon_waits(default_timeout: bool, browser_blocks: bool, findable: bool) -> bool {
-    default_timeout && browser_blocks && findable
+    SessionFile::ADDRESS.path(session).exists() && crate::connection::daemon_pid(session) == Some(process::id())
 }
 
 /// Idle timeout applied when AGENT_BROWSER_IDLE_TIMEOUT_MS is unset, so an
@@ -339,11 +335,10 @@ async fn run_socket_server(
                 // The default timeout is a leak backstop, not a lifecycle
                 // policy: never pull a headed, WebDriver, or attached browser
                 // out from under a human. Re-arm and keep waiting instead.
-                if idle_daemon_waits(
-                    idle_timeout.is_some_and(|t| t.is_default),
-                    s.blocks_default_idle_shutdown(),
-                    can_be_found(session),
-                ) {
+                if idle_timeout.is_some_and(|t| t.is_default)
+                    && s.blocks_default_idle_shutdown()
+                    && can_be_found(session)
+                {
                     idle_sleep_pin = idle_timeout_ms
                         .map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
                     continue;
@@ -485,11 +480,10 @@ async fn run_socket_server(
                 // The default timeout is a leak backstop, not a lifecycle
                 // policy: never pull a headed, WebDriver, or attached browser
                 // out from under a human. Re-arm and keep waiting instead.
-                if idle_daemon_waits(
-                    idle_timeout.is_some_and(|t| t.is_default),
-                    s.blocks_default_idle_shutdown(),
-                    can_be_found(session),
-                ) {
+                if idle_timeout.is_some_and(|t| t.is_default)
+                    && s.blocks_default_idle_shutdown()
+                    && can_be_found(session)
+                {
                     idle_sleep_pin = idle_timeout_ms
                         .map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
                     continue;
@@ -856,14 +850,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_panic_after_the_cli_has_gone_is_kept() {
-        const NAME: &str = "native::daemon::tests::a_panic_after_the_cli_has_gone_is_kept";
+        let name = format!("{}::a_panic_after_the_cli_has_gone_is_kept", module_path!().split_once("::").unwrap().1);
         if env::var_os("A_DAEMON_THAT_PANICS").is_some() {
             stop_talking_to_the_cli();
             panic!("the daemon fell over");
         }
         let home = tempfile::tempdir().unwrap();
         let ran = std::process::Command::new(env::current_exe().unwrap())
-            .args([NAME, "--exact", "--nocapture"])
+            .args([name.as_str(), "--exact", "--nocapture"])
             .env("A_DAEMON_THAT_PANICS", "1")
             .env("HOME", home.path())
             .env_remove("AGENT_BROWSER_DEBUG")
@@ -879,21 +873,27 @@ mod tests {
         assert!(said.contains("the daemon fell over"), "kept: {said:?}");
     }
 
-    #[test]
-    fn a_daemon_nobody_can_find_stops_waiting_for_a_person() {
-        assert!(idle_daemon_waits(true, true, true), "a window may be in use");
-        assert!(!idle_daemon_waits(true, true, false), "nothing can ever close it");
-        assert!(!idle_daemon_waits(true, false, true));
-        assert!(!idle_daemon_waits(false, true, true), "an explicit timeout applies regardless");
-    }
-
+    /// A daemon whose address or pid file has gone, or whose pid file now names another process, can't be reached or
+    /// listed by anyone.
     #[test]
     fn a_daemon_is_found_by_its_address_and_its_own_pid_file() {
-        assert!(findable(Some("41\n"), true, 41));
-        assert!(!findable(None, true, 41), "close --all can't list it");
-        assert!(!findable(Some("41"), false, 41), "no CLI can reach it");
-        assert!(!findable(Some("42"), true, 41), "the files are another process's");
-        assert!(!findable(Some("garbage"), true, 41));
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        let session = "findable";
+        let (address, pid) = (SessionFile::ADDRESS.path(session), SessionFile::Pid.path(session));
+
+        fs::write(&address, "").unwrap();
+        fs::write(&pid, format!("{}\n", process::id())).unwrap();
+        assert!(can_be_found(session));
+        fs::write(&pid, (process::id() + 1).to_string()).unwrap();
+        assert!(!can_be_found(session), "the pid file is another process's");
+        fs::remove_file(&pid).unwrap();
+        assert!(!can_be_found(session), "close --all can't list it");
+        fs::write(&pid, process::id().to_string()).unwrap();
+        fs::remove_file(&address).unwrap();
+        assert!(!can_be_found(session), "no CLI can reach it");
     }
 
     #[tokio::test]
