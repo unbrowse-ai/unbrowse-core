@@ -176,7 +176,7 @@ pub const App = struct {
 
     // ---- the owner's hands on a site's browser ----
 
-    /// Shows `site`'s page on the Browser screen.
+    /// Has the node stream `site`'s page to the Browser screen; it doesn't open the screen (`show` does).
     pub fn watch(a: *App, site: []const u8) void {
         a.choose(site);
         if (a.pageless(site)) return;
@@ -221,7 +221,7 @@ pub const App = struct {
         return null;
     }
 
-    /// Gives `site`'s page back: `done` says the owner did what was asked.
+    /// Gives `site`'s page back: `done_it` says the owner did what was asked.
     pub fn giveBack(a: *App, site: []const u8, done_it: bool) void {
         const held = if (a.store.get(.hands)) |h| for (h.browsers) |b| {
             if (std.mem.eql(u8, b.site, site)) break b.held;
@@ -399,7 +399,7 @@ pub const App = struct {
             a.fetchHandsPicture();
         } else if (is(name, "hands")) {
             a.store.fetch(.hands);
-            const ev = std.json.parseFromSliceLeaky(types.HandsEvent, scratch, data, types.parse_options) catch return;
+            const ev = types.parse(types.HandsEvent, scratch, data) catch return;
             if (is(ev.kind, "ask")) {
                 const why = if (ev.ask) |k| k.why else "";
                 const who = if (ev.ask) |k| k.agent else "An agent";
@@ -440,7 +440,7 @@ pub const App = struct {
             },
             .call_route => {
                 if (!mine) return;
-                const r = std.json.parseFromSliceLeaky(types.CallResult, d.arena, d.text, types.parse_options) catch {
+                const r = types.parse(types.CallResult, d.arena, d.text) catch {
                     a.fail(unread_text);
                     return;
                 };
@@ -456,7 +456,7 @@ pub const App = struct {
             },
             .agent_create => {
                 // The key exists on the node whatever this says: its setup is shown once, so a lost one is said out loud.
-                const r = std.json.parseFromSliceLeaky(types.NewAgent, d.arena, d.text, types.parse_options) catch return a.fail(unread_text);
+                const r = types.parse(types.NewAgent, d.arena, d.text) catch return a.fail(unread_text);
                 a.wipe(&a.setup);
                 a.setup = a.gpa.dupe(u8, r.setup) catch null;
                 std.crypto.secureZero(u8, @constCast(r.setup));
@@ -467,29 +467,32 @@ pub const App = struct {
                 a.showWaitingSetup();
             },
             .vault_reveal => {
-                const v = std.json.parseFromSliceLeaky([]const u8, d.arena, d.text, types.parse_options) catch return a.fail(unread_text);
+                const v = types.parse([]const u8, d.arena, d.text) catch return a.fail(unread_text);
                 a.wipe(&a.revealed);
                 a.revealed = a.gpa.dupe(u8, v) catch null;
                 std.crypto.secureZero(u8, @constCast(v));
             },
             .open_link => {
                 if (!mine) return;
+                // Kept as it came, and read where it is shown; one that won't read is said here, once.
+                _ = types.parse(types.LinkPreview, d.arena, d.text) catch return a.fail(unread_text);
                 a.wipe(&a.link);
                 a.link = a.gpa.dupe(u8, d.text) catch null;
             },
             .vault_import => {
+                a.store.fetch(.vault_list);
+                _ = types.parse(types.VaultImport, d.arena, d.text) catch return a.fail(unread_text);
                 a.wipe(&a.imported);
                 a.imported = a.gpa.dupe(u8, d.text) catch null;
-                a.store.fetch(.vault_list);
             },
             .wallet_phrase => {
-                const v = std.json.parseFromSliceLeaky([]const u8, d.arena, d.text, types.parse_options) catch return a.fail(unread_text);
+                const v = types.parse([]const u8, d.arena, d.text) catch return a.fail(unread_text);
                 a.wipe(&a.phrase);
                 a.phrase = a.gpa.dupe(u8, v) catch null;
                 std.crypto.secureZero(u8, @constCast(v));
             },
             .wallet_restore => {
-                const r = std.json.parseFromSliceLeaky(types.Restored, d.arena, d.text, types.parse_options) catch {
+                const r = types.parse(types.Restored, d.arena, d.text) catch {
                     a.fail(unread_text);
                     return;
                 };
