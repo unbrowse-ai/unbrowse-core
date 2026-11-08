@@ -63,7 +63,7 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 |---|---|
 | `chain` | The chain the node runs on and why (`UNBROWSE_CHAIN` or the setting), its chain ID and RPC, and the deployment from its network file: Settlement, USDC, UNB, pool and block, or that Settlement isn't deployed. Reads no chain |
 | `chain devnet` \| `chain arc-testnet` \| `chain arc-mainnet` | Sets the chain from the next start. Warns when `UNBROWSE_CHAIN` in this shell names another |
-| `chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>]` | On a live chain only: deploys Settlement, its route stakes, and the tokens and pool the network file doesn't name, signed and paid by the node's key (`chain::deploy_shared`). The four values are the ones the papers leave OPEN (owner), fixed for the deployment's life and each required, with no default: `fraud.juror_stake` (whole UNB), `domain.deposit` and `domain.witness_fee` (whole USDC; the deposit must cover five fees) and `domain.minority_loss` (a share above 0 and at most 1, in whole basis points); a missing or zero one is refused before anything is sent (`chain::OpenValues`). `--pool` seeds the stand-in pool from the deployer's own balance, required beside a network's own USDC. On Arc mainnet it refuses to deploy its own UNB, pool or USDC, or to seed a pool: `UNBROWSE_ARC_MAINNET_POOL` (and `_UNB`) name the existing ones (`chain::mainnet_guard`, §7). Prints the addresses, writes `~/.unbrowse/networks/<name>.json`, and prints the JSON to put in `unbrowse-node/app/networks/<name>.json`. The runbook is [OPERATIONS.md](OPERATIONS.md) |
+| `chain deploy --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>]` | On a live chain only: deploys Settlement, its route stakes, its route positions, and the tokens and pool the network file doesn't name, signed and paid by the node's key (`chain::deploy_shared`). The three values are the ones the papers leave OPEN (owner), fixed for the deployment's life and each required, with no default: `domain.deposit` and `domain.witness_fee` (whole USDC; the deposit must cover five fees) and `domain.minority_loss` (a share above 0 and at most 1, in whole basis points); a missing or zero one is refused before anything is sent (`chain::OpenValues`). `--pool` seeds the stand-in pool from the deployer's own balance, required beside a network's own USDC. On Arc mainnet it refuses to deploy its own UNB, pool or USDC, or to seed a pool: `UNBROWSE_ARC_MAINNET_POOL` (and `_UNB`) name the existing ones (`chain::mainnet_guard`, §7). Prints the addresses, writes `~/.unbrowse/networks/<name>.json`, and prints the JSON to put in `unbrowse-node/app/networks/<name>.json`. The runbook is [OPERATIONS.md](OPERATIONS.md) |
 
 ### bounty
 
@@ -420,36 +420,25 @@ its own.
 | `wallet_grant` | | What the owner's wallet sends so this node's keys pay from its deposit |
 | `owner_nodes` | | The owner's wallet, its deposit, every key it granted, and `renew_by` when a grant runs out within a week |
 | `wallet_renew` | | Renews the wallet's grants in one step: the page's url, whether it opened, and the calls |
-| `earnings` | | Earnings by source: `routes`, `serving`, `verifying`, each `earned`, `vesting`, `withdrawable`, `withdrawn`, `to_bond`, `uncollected`, `held`; and the wallet's `vesting` and `withdrawable` |
-| `collect_earnings` | | Collects every route pool with something to collect; the transactions |
+| `earnings` | | Earnings by source: `serving`, `staking`, `positions`, each `earned` and `uncollected`; and the wallet's `withdrawable` and `withdrawn`. A lister earns nothing from its own entries' lines: their contributor share goes to their routes' pools |
+| `collect_earnings` | | Collects every route pool and stake position with something to collect; the transactions |
 | `wallet_restore` | `{words}` | Restores the root key from them |
 | `chain_status` | | Whether the chain is up, its error, RPC, network and deployment |
-| `wallet` | | Balances, deposit, bond, vesting |
+| `wallet` | | Balances, deposit, stake on routes, earnings withdrawable now |
 | `faucet` | `{amount}` | Mints test tokens: only the token's owner, so a devnet's |
 | `deposit` | `{amount}` | Deposits Settlement USDC |
 | `request_withdraw` | `{amount}` | Asks to withdraw; it waits 2 epochs |
 | `withdraw` | | Withdraws what is due |
-| `withdraw_vested` | | Withdraws vested earnings |
-| `stake_route` | `{id, amount}` | Stakes UNB on any route: its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake (spec §85); it earns from the route's pool from the epoch after this node checks it, and keeps earning until it is taken off (spec §91). The node's verifier checks the routes it stakes on |
-| `unstake_route` | `{id, amount}` | Takes stake off a route at once; it cools for 30 epochs, still reachable by a fraud proof about the route |
+| `withdraw_earned` | | Withdraws everything earned, paid in full: nothing vests |
+| `stake_route` | `{id, amount}` | Stakes UNB on any route: its own free UNB in Settlement first, the rest a top-up from the wallet. It earns its share of the route's pool from the epoch after this node first checks the route, at a weight fixed by that check, and keeps earning until it is taken off (spec §91). The node's verifier checks the routes it stakes on |
+| `unstake_route` | `{id, amount}` | Takes stake off a route at once; it cools for one epoch, then the node frees and withdraws it |
 | `release_route` | `{id}` | Frees stake that has cooled |
 | `check_route` | `{id}` | Checks a staked route now: a paid fetch of another identity's entry, claimed by this node at once |
-| `collect_pool` | `{id}` | Collects what the stake on a route earned; it vests, or is burned while the wallet is marked |
+| `collect_pool` | `{id}` | Collects what the stake on a route earned, paid in full |
 | `backing` | | The routes and entries this wallet backs with stake, which the node staked by its agents' use or pick, the budget, and the risk |
-| `fraud_commit` | `{proof}` | Commits to a fraud proof (two listings one key signed for one route and version, with different bodies); answers the case's pair id |
-| `fraud_reveal` | `{proof}` | Reveals it from the next epoch: convicts the signer and freezes its route's backers for the 7-epoch vote |
-| `register_backers` | `{id}` | Freezes every backer of a route an open proof reaches |
-| `fraud_close` | `{pair, id}` | Closes a case after its vote and settles the route's frozen backers |
-| `mark_broken` | `{id, version}` | Marks a version of this node's route broken, sparing backers of a later proof on it |
-| `vote_commit` | `{pair, accidental}` | A juror's committed vote; answers the salt |
-| `vote_reveal` | `{pair, accidental, salt}` | Reveals it in the vote's last epoch |
-
-After `fraud_commit` and `vote_commit` the node needs no more commands: each pass (`chain::cases_pass`) reveals the proof
-once its delay is over, registers the route's backers while the vote runs, closes the case and settles the backers, and
-reveals the vote in its one epoch. It keeps what those steps need in `court.json`, written before the transaction is sent.
-It also settles this wallet's own frozen stake once a vote is over, closing the case if nobody has. The commands above
-stay for doing a step by hand, and `fraud_close` can be called again to take up backers it couldn't settle.
-| `unbond` | | Frees route stake that has cooled and withdraws the wallet's own UNB out of the bond, with no second wait |
+| `withdraw_unb` | | Withdraws the wallet's own UNB that cooled off its routes and was freed, with no second wait |
+| `positions` | | The stake positions the wallet holds: each one's route, stake, fees to collect and USDC to pay out |
+| `collect_position` | `{id}` | Collects a position's fees and pays the wallet what its position's wallet earned |
 | `domain_prove_http` | `{domain, send}` | The file to serve for an HTTP domain proof, whether the site serves it, the deposit; with `send`, the request is sent and tracked (R4.15) |
 | `domain_status` | `{domain}` | Who a domain's wallet is and how it was proven, its escrow and backlog, any re-check, whether it is seasoned, and its round |
 | `advance_day` | | Devnet only: moves its clock an epoch |
