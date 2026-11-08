@@ -213,9 +213,7 @@ pub const App = struct {
     /// `site` is the one the Browser screen shows; another site's picture goes.
     fn choose(a: *App, site: []const u8) void {
         if (std.mem.eql(u8, a.hands_site.get(), site)) return;
-        a.hands_pic.deinit();
-        a.hands_pic.walk.len = 0;
-        a.hands_pic.want.len = 0;
+        a.hands_pic.clear();
         a.hands_site.set(site);
     }
 
