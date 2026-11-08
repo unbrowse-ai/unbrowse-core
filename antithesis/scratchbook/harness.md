@@ -49,18 +49,22 @@ live chain or the internet at run time.
 | Command | Does | Checks |
 |---|---|---|
 | `parallel_driver_call.py` | A burst (1, 2, 9, 10 or 11 calls: the cap's room is 10) of read goals ("search items", "look up items"), write goals, entry calls and searches from one caller's agent. Weights drawn per timeline; query values from a menu (empty, one letter, unicode, URL metacharacters, 2 KiB). | a named server is another node; pays no more than the highest fee the contributor sets; a kept body reruns free; the shop hears only the callers' own sessions; reach claims for a paid fetch, an unnamed server, seeder serving, a write run. A read goal refused a write route is seen node side only (the 409 is folded into the goal's fall-through to the browser). |
-| `parallel_driver_owner.py` | One owner command: node-1 reprices, delists, relists, claims; callers toggle holding, light, peer network, move `max_fetch_usdc` around the fee, deposit, ask to withdraw, withdraw vested, make and revoke agent keys, claim now. | reach claim for a delist. |
+| `parallel_driver_owner.py` | One owner command: node-1 reprices, delists, relists, claims; callers toggle holding, light, peer network, move `max_fetch_usdc` around the fee, deposit, ask to withdraw, withdraw earnings (`withdraw_earned`), make and revoke agent keys, claim now. | reach claim for a delist. |
 | `singleton_driver_epoch.py` | Moves the chain clock 1, 2 or 15 epochs, up to 3 times, at most 60 days. | reach claim. |
 | `anytime_settlement_invariants.py` | `helper_invariants.check`, `identities`, `ledgers`. | below |
 | `eventually_network_recovers.py` | After faults: callers back on the network find the listing through the peer network again; an entry still delisted runs from no kept copy once `LIVE_FOR` has passed; `held.json` equals the chain's holds. | Always, with deadlines |
 | `eventually_lines_claimed.py` | After faults: claimed ≥ signed for every key and claimable epoch, within six passes. | Always |
 | `finally_settlement_and_bounds.py` | The invariants on the final state; acknowledged ≤ passed lines ≤ tried calls. | Always |
 
-Settlement invariants (`helper_invariants.check`), all read at one pinned block: UNB held ≥ Σ (filled + unbonding);
-USDC held == Σ deposits + Σ escrow + Σ (vesting + vested); no line claimed more often than signed; a key never paid
-past what its node signed; `claimedOf ≤ termsFor` cap per epoch; every server a claimed line names (not the payer or
-its keys) is in that claim's `Vesting`/`BondWithheld`, and nobody else earns; `withdrawVested` estimates under the
-block gas limit for every earner with vested earnings. Wallets are gathered from Settlement's own events.
+Settlement invariants (`helper_invariants.check`), all read at one pinned block: UNB held ≥ Σ `unbOf`; USDC held ==
+Σ deposits + Σ escrow + Σ `earnedOf` + burn buffer + `platformOwed` + Σ route pools' `held`; no line claimed more often
+than signed; a key never paid past what its node signed; `claimedOf ≤ termsFor` cap per epoch; in each block with
+claims, every server a claimed line names (not the payer or its keys) has its `earnedOf` rise by at least its serving
+share, and, when every line of the block is told apart on disk, each watched wallet (the servers, the payers, their
+keys, the entries' contributors) rises by exactly its share (a serving share has no event, so the rise is `earnedOf`
+at the block less the block before, net of that block's `PoolCollected` and `EarnedWithdrawn`); `withdrawEarned`
+estimates under the block gas limit for every earner. Wallets are gathered from Settlement's and the route stakes'
+events and from the servers the receipt lines name.
 
 ## SUT assertions (message = stable property name)
 

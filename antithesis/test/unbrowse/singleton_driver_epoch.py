@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Days pass on the chain while calls and claims are in flight: the custom fault that moves Settlement's clock. The
 epoch is the block's timestamp over the epoch length, so moving the clock rolls epochs over between a call's cap read
-and its line, between a line and its claim, and past claim windows, withdrawal delays, unbonding and vesting.
-A live network never lets the node move its clock (`advance_day` is refused there); Anvil's `evm_increaseTime` is
-the chain doing it by itself.
+and its line, between a line and its claim, and past claim windows, withdrawal delays and stake cooling off a route
+(one epoch). A live network never lets the node move its clock (`advance_day` is refused there); Anvil's `evm_increaseTime`
+is the chain doing it by itself.
 
-Menu axis: steps of one epoch, two (a claim window closing, a withdrawal maturing) and fifteen (a vesting epoch
-count of 14 passed), at most sixty days in all, so the agents' year-long keys never expire.
+Menu axis: steps of one epoch, two (a claim window closing, a withdrawal maturing) and fifteen (every window at
+once, well past the claim window), at most sixty days in all, so the agents' year-long keys never expire.
 """
 
 import time

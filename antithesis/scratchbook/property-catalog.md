@@ -49,14 +49,14 @@ the assertion messages and the deferred list are in `harness.md`.
 
 | Slug | Now | Implemented |
 |---|---|---|
-| `settlement-unb-covers-every-bond` | H (#59 pool) | workload `helper_invariants.check` (anytime, finally) |
+| `settlement-unb-covers-every-stake` (was `-every-bond`) | H (no bond since the stake-routes contracts); vacuous until a driver stakes | workload `helper_invariants.check` (anytime, finally) |
 | `settlement-usdc-equals-its-liabilities` | H (#59) | workload `helper_invariants.check` |
 | `serving-share-pays-the-node-that-served` | H (#60); a payer naming a second wallet it owns can't be told apart (human) | workload `helper_invariants.check`; call driver's seeder reach claim |
 | `cap-is-checked-before-the-site-is-called` | H (#60 `chain::reserve`); residual: a disk error writing the line after the site call | SUT `chain::reserve`, `Reserved::line` |
 | `a-kept-body-was-paid-for` | H (#60) | SUT `api.rs` before each `share::keep`; workload bounds in `finally_settlement_and_bounds` |
 | `no-passed-line-past-the-cap` | H (#60) | SUT `chain::write_line`; workload claimed ≤ cap per epoch |
 | `one-unpayable-line-never-blocks-the-rest` | H (#60, #68 batches by gas) | workload `eventually_lines_claimed` |
-| `vesting-stays-withdrawable` | H (#60 buckets) | workload `helper_invariants.check` (estimate per earner) |
+| `earnings-stay-withdrawable` (was `vesting-stays-withdrawable`) | H (no vesting: `withdrawEarned` has no loop) | workload `helper_invariants.check` (estimate per earner) |
 | `each-line-is-paid-at-most-once` | H | workload `helper_invariants.check` |
 | `passed-lines-are-claimed-within-their-window` | H while the payer's node runs (#60, #61, #68 `claim_due`); receipts still can't cross machines (`send_receipt`) | SUT `chain::claim` (`claim_due` never holds back a closed epoch); workload `eventually_lines_claimed` |
 | `receipt-ledger-never-shrinks` | H (#60 strict reads) | workload `helper_invariants.ledgers` |
@@ -97,14 +97,14 @@ the assertion messages and the deferred list are in `harness.md`.
 
 | Slug | Type | Main assertion | Pri | Status |
 |---|---|---|---|---|
-| `settlement-unb-covers-every-bond` | Safety | `Always` UNB held ≥ filled + unbonding bonds | P0 | **C**: a 0-bond wallet unbonds UNB withheld from USDC; 12 held against 22 owed (`LeanSettlement.sol:694-699,522-531`) |
-| `settlement-usdc-equals-its-liabilities` | Safety | `Always` USDC held == deposits + escrow + vesting | P0 | **C**: the withheld USDC is stranded with no way out |
+| `settlement-unb-covers-every-stake` | Safety | `Always` UNB held ≥ Σ `unbOf` (stake, cooling, cooled off) | P0 | **C** on the old bond contract: a 0-bond wallet unbonded UNB withheld from USDC; 12 held against 22 owed. Bond removed |
+| `settlement-usdc-equals-its-liabilities` | Safety | `Always` USDC held == deposits + escrow + `earnedOf` + burn buffer + `platformOwed` + route pools' `held` | P0 | **C** on the old bond contract: the withheld USDC was stranded with no way out. Withholding removed |
 | `serving-share-pays-the-node-that-served` | Safety | `Always` the named server is credited 5% | P0 | **C**: paid only to `holding[h][entry]`; seeders never hold, so the share burns (`:980`, `store.rs:464`) |
 | `cap-is-checked-before-the-site-is-called` | Safety | `Always` a cap refusal made no site request | P0 | **C**: the pre-check misses pending lines; the 402 comes after the site call, so a retry writes twice (`api.rs:750`, `chain.rs:1228`) |
 | `a-kept-body-was-paid-for` | Safety | `Always` each kept fetched body has a line | P0 | **C**: the reads-only 409, a cap refusal or a crash keeps the body with no line, and reuse is free (`api.rs:782-786,673,686`) |
 | `no-passed-line-past-the-cap` | Safety | `Always` signed total ≤ cap for the line's epoch | P1 | **S**: a claim or epoch roll mid-call leaves a signed line that can't be paid |
 | `one-unpayable-line-never-blocks-the-rest` | Safety at quiescence | `Always` every individually payable line is spent | P1 | **C**: `claim()` sends one all-or-nothing batch; one OverCap line reverts the rest; gas caps a batch at about 135-275 lines |
-| `vesting-stays-withdrawable` | Safety | `Always` `withdrawVested` fits the block gas limit | P1 | **C**: walks every entry; 2,500 entries revert at 30M gas |
+| `earnings-stay-withdrawable` | Safety | `Always` `withdrawEarned` fits the block gas limit | P1 | **C** on the old vesting contract: `withdrawVested` walked every entry; 2,500 entries reverted at 30M gas. Vesting removed |
 | `each-line-is-paid-at-most-once` | Safety | `Always` no line paid twice; claimed total ≤ cap and deposit | P2 | **H** |
 | `passed-lines-are-claimed-within-their-window` | Liveness | `Always` at window close: covered lines spent | P1 | **S**: no RPC timeouts; own-route lines filed under epoch 0 (`api.rs:839`) |
 | `receipt-ledger-never-shrinks` | Safety | `Always` file length ≥ high-water mark; dense indexes | P1 | **C**: an unreadable file reads as empty and is overwritten from index 0, past the cap (`store.rs:60-62`) |

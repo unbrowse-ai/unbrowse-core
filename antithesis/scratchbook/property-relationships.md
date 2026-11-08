@@ -18,7 +18,7 @@ external_references:
 Clusters share a code path or failure mechanism. "→" marks a suspected dominance: the left property's failure produces the right one's.
 
 ## 1. Withholding books USDC as UNB
-- `settlement-unb-covers-every-bond` and `settlement-usdc-equals-its-liabilities` share one root cause (`LeanSettlement.sol:694-699`). One fix, either a real swap or keeping withheld USDC as USDC, closes both.
+- `settlement-unb-covers-every-stake` (was `-every-bond`) and `settlement-usdc-equals-its-liabilities` shared one root cause in the old bond contract (withheld USDC booked as UNB). The stake-routes contracts removed withholding, which closed both.
 
 ## 2. Who gets paid for serving
 - `serving-share-pays-the-node-that-served` ← `holding-on-chain-converges-to-held-json`. Today holding is the only way to be paid, and holding drifts.
@@ -28,7 +28,7 @@ Clusters share a code path or failure mechanism. "→" marks a suspected dominan
 - `no-passed-line-past-the-cap` → `one-unpayable-line-never-blocks-the-rest`. One poison line blocks the whole batch.
 - `cap-is-checked-before-the-site-is-called` → `a-kept-body-was-paid-for`. The cap refusal is one of the three ways a body is kept unpaid.
 - `receipt-ledger-never-shrinks` → `no-passed-line-past-the-cap` and `each-line-is-paid-at-most-once`. A wiped file restarts the indexes and drops pending lines from the cap count.
-- `passed-lines-are-claimed-within-their-window` ← `background-pass-completes-after-chain-faults-stop`, `claim-loop-runs-while-off-the-peer-network` and `vesting-stays-withdrawable` (the other end of the money).
+- `passed-lines-are-claimed-within-their-window` ← `background-pass-completes-after-chain-faults-stop`, `claim-loop-runs-while-off-the-peer-network` and `earnings-stay-withdrawable` (the other end of the money).
 
 ## 4. What a caller runs
 - `network-write-never-auto-run-for-a-read-intent` and `a-state-change-is-never-classified-a-read-by-its-endpoint-name` together decide whether a write runs unasked. The second is the label the first relies on.

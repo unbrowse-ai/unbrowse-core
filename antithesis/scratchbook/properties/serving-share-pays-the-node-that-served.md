@@ -37,7 +37,7 @@ The interesting state is "a non-contributor seeder served a body that passed". A
 
 ## Instrumentation (all missing)
 
-- Workload `Always("a passed line naming a server credits that server the serving share")`: for each `Claimed` event, decode the line's holders from the claimBatch calldata; for each named server assert `vestingOf+vestedOf` (or bond filled, if withheld) rose by `amount*5/100/len` and BURN by the burn share only. Missing.
+- Workload, in `helper_invariants.check` (stake-routes contracts): a serving share is credited to `earnedOf` with no event, so for each block with `Claimed` lines it reads each wallet's `earnedOf` at the block and the block before, net of that block's `PoolCollected` and `EarnedWithdrawn`. `AlwaysOrUnreachable("the serving share of a claimed line is credited to the server it names")`: each server a told-apart line names (from its receipt file, first `MAX_SERVERS`, not the payer or its keys) rose by at least `amount*5/100/len`. When every line of the block is told apart, `AlwaysOrUnreachable("a claim credits each server it names its serving share and nobody else, not its payer, its keys or its contributor")`: exactly that, and zero for the payers, their keys and the contributors (the contributor share goes whole to the route's pool). The burn share isn't checked here; the USDC equality covers it.
 - Workload `Sometimes("a seeder that is not the contributor serves a body whose line passes")`: from node activity logs (`share.rs:154-165` "Served a route's body") on node-2 matched to a passed line. Missing.
 - SUT-side `Reachable("a line names a server that holds nothing on chain")` in `running_voucher`/`push_receipt` (one `holding()` read). Missing.
 
