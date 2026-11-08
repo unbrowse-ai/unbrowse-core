@@ -122,17 +122,18 @@ open. The runtime pid file is written before the port file.
 The CLI hands the fingerprint in `AGENT_BROWSER_DAEMON_CONFIG` and the daemon writes `<session>.config` before it listens,
 so a CLI dying right after a start can't make the next one stop a healthy daemon.
 
-## A session belongs to the process that holds it (`cli/src/connection.rs` `claim_session`, `native/daemon.rs` `run_daemon`)
+## A session belongs to the process that holds it (`cli/src/connection/session_files.rs`, `native/daemon.rs` `run_daemon`)
 
 Upstream took a session's files by their presence: any daemon could replace them and any CLI could delete them. Here a
 daemon holds an operating-system lock on `<session>.lock` from before it touches anything until it dies, however it
-dies. A second daemon leaves without touching a file, a cleanup takes the same lock first, and a process is signalled
-only while it holds the lock (`owned_daemon_pid`), so a reused pid can't be hit. A session held by something nobody can
+dies. A second daemon leaves without touching a file, with `SESSION_HELD_EXIT` (75) for the CLI that started it to use the
+one holding it; a cleanup takes the same lock first, and a process is signalled only while it holds the lock (`daemon_of`),
+so a reused pid can't be hit. Every file a daemon writes is a `SessionFile`. A session held by something nobody can
 reach is stopped after 10 s (`settle_held_session`). Once a close has gone through, the daemon refuses what comes in behind it (`session_closing`, nothing ran) instead of launching a browser for a process about to exit. The `.lock` file stays behind on purpose: removing it would let two
 processes lock two files of one name. A daemon's stderr stays on its CLI's pipe until its socket is bound, so what stops
 it starting is said; after that it goes to `~/.agent-browser/logs/daemon-<day>.log`, so a panic in a session can be read. A
 daemon whose socket or pid file has gone can't be reached or listed, so the default idle timeout closes it even with a
-window open (`idle_daemon_waits`). On Windows a session is ready only at the port its daemon wrote.
+window open (`can_be_found`). On Windows a session is reached only at the port its daemon wrote.
 
 ## Walks that start together share one identity (`core/src/fingerprint.rs` `asked_elsewhere`, `Asking`)
 
@@ -140,12 +141,12 @@ What a build says about itself is asked once per process, and the mark that it i
 that finds the mark waits up to 3 s for the answer instead of going out as `HeadlessChrome`. A dropped asking takes its
 mark back.
 
-## Stopping a session from the dashboard (`native/stream/dashboard.rs` `kill_session`, `stop_daemon`)
+## Stopping a session (`cli/src/connection/session_files.rs` `kill_stale_daemon`, `close_session`)
 
-A daemon gets 10 s on SIGTERM to save the session and close its browser; upstream forced it after 500 ms, which lost the autosave and left Chrome running. Only a daemon answering on the session's socket is signalled: a stale pidfile can name any process by now. The session list uses the same test, and cleanup removes everything a daemon writes.
+A daemon gets 10 s on SIGTERM to save the session and close its browser, whoever stops it: the dashboard's kill, `close --all` for a daemon that can't be reached or doesn't leave, or a session held by something nobody can reach. Upstream forced it after 500 ms from the dashboard and 1 s from the CLI, which lost the autosave and left Chrome running; on Windows the dashboard's kill did nothing and said it had. Only the daemon the session's lock proves is signalled: a stale pidfile can name any process by now. The dashboard's session list goes by the same proof, and cleanup removes everything a daemon writes, under the session's lock.
 
-`close --all` and `dashboard stop` go by the same proof (`kill_stale_daemon`, `is_dashboard`): a pid file on its own is
-never signalled. The dashboard holds a claim named `dashboard`, so no session may have that name.
+`close --all` closes each session as `close` does: a close waiting for a confirmation is reported as not closed, and it returns once each daemon has gone. `dashboard stop` goes by the same proof (`is_dashboard`): a pid file on its own is
+never signalled. The dashboard holds a claim named `dashboard`, so no session may have that name, and a second dashboard says another is running.
 
 ## An MCP timeout says the outcome is unknown (`cli/src/mcp.rs` `append_timeout_message`)
 
@@ -227,12 +228,12 @@ stops reading or parsing denies everything until it is mended, instead of leavin
 - A read that runs out of time says so (`connection.rs` `read_failed`): "the browser gave no answer within N s: it is
   still busy with this command or one ahead of it, or the page has hung". It is not retried.
 
-## What ends with a session (`cli/src/main.rs` `nothing_to_close`, `send_command_with_respawn`, `native/daemon.rs`)
+## What ends with a session (`cli/src/main.rs` `send_command_with_respawn`, `native/daemon.rs`)
 
 `close` with no daemon and no holder answers without starting one. The saved CA choice goes after a close that happened,
 not before the close is sent.
 
-## A close returns once the daemon is gone (`main.rs` `send_command_with_respawn`, `connection.rs` `wait_for_daemon_exit`)
+## A close returns once the daemon is gone (`main.rs` `send_command_with_respawn`, `connection/session_files.rs` `wait_for_daemon_exit`)
 
 Upstream's daemon answers `close` and then exits. In that gap its socket still takes a connection and drops it, so the
 next command (an `open` right after the close) failed with "Invalid response: EOF … it may or may not have run, so it
@@ -253,9 +254,9 @@ download is written beside it and moved into place only once all of it arrived a
 touched only by the global package, after a download that worked. The download itself is still unverified: upstream's
 releases publish no checksums, and this script fetches from upstream, not from this fork's releases.
 
-## The chat's right to a session ends with that session's daemon (`native/stream/chat.rs` `chat_grant`)
+## The chat's right to a session ends with that session's daemon (`native/stream/chat.rs` `ChatGrant`, `cli/src/agent_gate.rs`)
 
-A session the chat started stays the chat's only while it is that same daemon: a grant holds the daemon's pid, so the owner's later daemon under the same name is out of reach. A call the chat's timeout gives up on is killed, and an answer the gateway cut off is said to be, with any half-written tool call dropped.
+A session the chat started stays the chat's only while it is that same daemon: a grant holds the daemon's pid, so the owner's later daemon under the same name is out of reach. The grant is written once a call has settled, its timeout included, so a refused or abandoned call leaves none. The chat's model and MCP tool calls pass one gate (`agent_gate`), which reads the argv as the CLI will and refuses a change to the owner's safety settings; a batch's commands pass it too. A call the chat's timeout gives up on is killed, and an answer the gateway cut off is said to be, with any half-written tool call dropped.
 
 ## A command's files stay inside one root (`cli/src/native/file_root.rs`)
 
