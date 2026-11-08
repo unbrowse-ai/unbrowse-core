@@ -118,23 +118,4 @@ contract CourtAttacksTest is ListingsBase {
         court.reveal(a, sa, b, sb);
         assertEq(st.frauds(alice), 0, "not framed");
     }
-
-    /// A fraud the key signed while it was live, committed to before the revocation, still convicts: revoking the key
-    /// afterwards doesn't undo it (R6.15).
-    function test_aFraudCommittedToBeforeTheRevocationStillConvicts() public {
-        _claimWith(_one(_postOne(ALICE_PK, CONTENT)), _id(CONTENT), 10 ether);
-        vm.prank(alice);
-        s.authorizeAgent(vm.addr(NODE_PK), 1 ether, 0);
-        Listings.Listing memory a = _listing(alice, CONTENT);
-        Listings.Listing memory b = _listing(alice, OTHER);
-        bytes memory sa = _sig(NODE_PK, ls.digest(a));
-        bytes memory sb = _sig(NODE_PK, ls.digest(b));
-        _commit(a, sa, b, sb);
-        vm.prank(alice);
-        s.revokeAgent(vm.addr(NODE_PK));
-        _warp(2);
-        vm.prank(reporter);
-        court.reveal(a, sa, b, sb);
-        assertEq(st.frauds(alice), 1, "convicted");
-    }
 }

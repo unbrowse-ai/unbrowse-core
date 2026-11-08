@@ -997,6 +997,12 @@ pub struct Settings {
     /// yes (external security review round 3, 2026-11-04); the `bounty` commands stay either way.
     #[serde(default)]
     pub bounty_auto: bool,
+    /// Whether the vault keeps a card's security code beside the card, so a call that pays with it needs no one at the
+    /// page (#185). Off unless the owner turns it on (`unbrowse-node vault card codes on`, or Settings): card rules (PCI
+    /// DSS) forbid keeping a code after authorisation, so off, `vault card add` asks for none and a checkout asks the
+    /// owner to type it. Turning it off forgets every kept code at once (`vault::set_keep_codes`).
+    #[serde(default)]
+    pub keep_card_codes: bool,
 }
 
 fn claim_gas_share() -> f64 {
@@ -1178,6 +1184,7 @@ impl Default for Settings {
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
             witness: false,
             bounty_auto: false,
+            keep_card_codes: false,
         }
     }
 }

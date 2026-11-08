@@ -662,9 +662,12 @@ class Card:
     year: str
     """YYYY"""
     yy: str
-    cvv: str
     name: str
+    cvv: Optional[str] = None
+    """The security code's reference, only for a card the vault keeps with its code, which it does only when the owner
+    chose to. ``None``: when a checkout asks for the code, ``ask_owner`` and the owner types it on the page."""
 
     @classmethod
     def of(cls, d: wire.Card) -> "Card":
-        return cls(**{k: str(d.get(k, "")) for k in ("label", "last4", "number", "expiry", "month", "year", "yy", "cvv", "name")})
+        fields = {k: str(d.get(k, "")) for k in ("label", "last4", "number", "expiry", "month", "year", "yy", "name")}
+        return cls(**fields, cvv=d.get("cvv"))

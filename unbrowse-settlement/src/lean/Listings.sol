@@ -199,9 +199,9 @@ contract Listings {
         bytes32 d = digest(l);
         if (rootOf(leafOf(d), x.index, x.proof) != x.root) revert BadProof();
         address wallet = walletOf(l.agentId);
-        // The wallet's own signature, or a key it granted, live now (R2.14, `FraudCourt.signedFor`).
+        // The wallet's own signature, never a key it granted (R2.14, issue #184, `FraudCourt.signedFor`).
         FraudCourt court = settlement.stakes().court();
-        if (!court.signedFor(wallet, d, x.sig, true)) revert BadSignature();
+        if (!court.signedFor(wallet, d, x.sig)) revert BadSignature();
         // A smart account's signature is pinned as it is credited, so a later key rotation can't void it as evidence.
         if (wallet.code.length != 0) court.pin(wallet, d, x.sig);
         // The window opens once, at a paying claim or the first move; a chain of corrections never renews it.
