@@ -897,7 +897,7 @@ test "an agent's ask brings the owner to the page: clicks and keys on its pictur
     t.settle(0.5);
     try std.testing.expect(a.dialog == .add_login and a.dialog_open);
     try std.testing.expectEqualStrings("linkedin.com", a.fields[0].text());
-    try std.testing.expect(a.login_kind == 1);
+    try std.testing.expect(a.login_tab == 1);
     // Leaving the screen stops the picture.
     a.close();
     a.go(.node);

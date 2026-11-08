@@ -102,21 +102,13 @@ pub fn view(a: *App, c: *ui.Context) void {
                 }
             }
             if (look.ghost(c, if (l.code) "Replace code key" else "Add code key", .{})) {
-                a.open(.code_key);
-                a.target.set(l.site);
-                a.target2.set(l.account);
-                a.login_kind = @intFromBool(l.code);
+                a.openOn(.code_key, l.site, l.account);
             }
             if (derived and look.ghost(c, "Rotate", .{})) {
-                a.open(.rotate_login);
-                a.target.set(l.site);
-                a.target2.set(l.account);
+                a.openOn(.rotate_login, l.site, l.account);
             }
             if (look.ghost(c, "Remove", .{})) {
-                a.open(.remove_login);
-                a.target.set(l.site);
-                a.target2.set(l.account);
-                a.login_kind = if (derived) 0 else 1;
+                a.openOn(.remove_login, l.site, l.account);
             }
         }
     }
@@ -151,8 +143,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         const cell = look.cellBox(c, session_cols[3]);
         defer cell.end();
         if (look.secondary(c, c.print("Sign out of {s}", .{s.host}), .{ .size = .xs })) {
-            a.open(.forget_session);
-            a.target.set(s.host);
+            a.openOn(.forget_session, s.host, "");
         }
     }
 }
@@ -232,14 +223,14 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
 
 fn addLogin(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
-    const stored = a.login_kind == 1;
+    const stored = a.login_tab == 1;
     const d = kit.dialog(c, "addlogin", &a.dialog_open, .{
         .title = "Add a login",
         .description = if (stored) "For an account you already have: the password goes into your Keychain." else "For a new or reset account: the password is made from your vault key, the site and a counter. Nothing is stored.",
         .ok = "",
         .cancel = "",
     }) orelse return;
-    _ = kit.tabs(c, &.{ "Derived password", "Stored password" }, &a.login_kind, .{ .variant = .segmented, .size = .sm });
+    _ = kit.tabs(c, &.{ "Derived password", "Stored password" }, &a.login_tab, .{ .variant = .segmented, .size = .sm });
     {
         const f = look.field(c, "Site", .{});
         _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .placeholder = "github.com" });
@@ -271,13 +262,20 @@ fn addLogin(a: *App, c: *ui.Context) void {
     _ = d.end();
 }
 
+/// The login a dialog acts on, as the vault lists it now.
+fn loginOf(a: *App, site: []const u8, account: []const u8) ?types.Login {
+    for (a.store.list(.vault_list)) |l| if (std.mem.eql(u8, l.site, site) and std.mem.eql(u8, l.account, account)) return l;
+    return null;
+}
+
 /// The key the site showed when two-step sign-in was turned on: the node keeps it in the Keychain and makes each code
 /// when an agent fills `vault:code:<site>:<account>`.
 fn codeKey(a: *App, c: *ui.Context) void {
     const site = a.target.get();
     const account = a.target2.get();
+    const replace = if (loginOf(a, site, account)) |l| l.code else false;
     const d = kit.dialog(c, "codekey", &a.dialog_open, .{
-        .title = c.print("{s} code key for {s} on {s}", .{ if (a.login_kind == 1) "Replace the" else "Add a", account, site }),
+        .title = c.print("{s} code key for {s} on {s}", .{ if (replace) "Replace the" else "Add a", account, site }),
         .description = "Paste the otpauth:// address or the secret the site showed when you turned on two-step sign-in. The key stays in your Keychain; agents fill the code by reference and never see it.",
         .ok = "",
         .cancel = "",
@@ -323,9 +321,10 @@ fn rotateLogin(a: *App, c: *ui.Context) void {
 fn removeLogin(a: *App, c: *ui.Context) void {
     const site = a.target.get();
     const account = a.target2.get();
+    const stored = if (loginOf(a, site, account)) |l| !std.mem.eql(u8, l.kind, "derived") else false;
     const d = kit.dialog(c, "removelogin", &a.dialog_open, .{
         .title = c.print("Remove {s} on {s}?", .{ account, site }),
-        .description = if (a.login_kind == 1) "The stored password is deleted from your Keychain." else "Nothing is stored for a derived password; it can be made again by adding the login back.",
+        .description = if (stored) "The stored password is deleted from your Keychain." else "Nothing is stored for a derived password; it can be made again by adding the login back.",
         .ok = "",
         .cancel = "",
     }) orelse return;
