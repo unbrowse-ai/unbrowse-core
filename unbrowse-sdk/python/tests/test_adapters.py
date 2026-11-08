@@ -122,6 +122,15 @@ class CoreTest(Server, unittest.TestCase):
         down = UnbrowseNode(token=TOKEN, base_url="http://127.0.0.1:9", timeout=2)
         self.assertEqual(run_tool(down, TOOLS["whoami"], {})["code"], "unreachable")
 
+    def test_a_tool_keeps_a_call_off_the_browser_only_where_the_node_can_keep_it(self):
+        before = len(SEEN)
+        old = UnbrowseNode(token=test_client.OLD_TOKEN, base_url=self.base)
+        self.assertEqual(run_tool(old, TOOLS["do"], {"goal": "search HN stories", "browser": "never"})["code"], "unsupported")
+        self.assertFalse(any(r["url"].startswith("/v1/do") for r in SEEN[before:]), "nothing was sent to the old node's do")
+        ok = run_tool(self.node(), TOOLS["do"], {"goal": "search HN stories", "inputs": {"q": "rust"}, "browser": "never"})
+        self.assertEqual(ok["how"], "called")
+        self.assertEqual(last()["body"]["browser"], "never")
+
 
 @unittest.skipUnless(HAS_LANGCHAIN, "langchain-core isn't installed: pip install 'unbrowse[langchain]'")
 class LangChainTest(Server, unittest.TestCase):

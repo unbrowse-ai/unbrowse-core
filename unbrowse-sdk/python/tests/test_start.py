@@ -155,7 +155,9 @@ class StartTest(unittest.TestCase):
             urllib.request.urlopen(f"http://127.0.0.1:{port}/die", timeout=1)
         except OSError:
             pass
+        deadline = time.monotonic() + 10
         while answers(port):
+            self.assertLess(time.monotonic(), deadline, "the stub didn't die")
             time.sleep(0.02)
 
     def test_after_close_the_next_request_starts_the_node_again_and_close_stops_that_one_too(self):
@@ -237,6 +239,12 @@ class StartTest(unittest.TestCase):
             self.assertIn("UNBROWSE_BIN", c.exception.message)
         finally:
             os.environ.pop("UNBROWSE_BIN") if was is None else os.environ.__setitem__("UNBROWSE_BIN", was)
+
+    def test_a_node_program_named_here_that_isnt_there_is_said_never_swapped_for_another(self):
+        gone = self.dir / "no-such-node"
+        with self.assertRaises(NodeConnectionError) as c:
+            Unbrowse.start(program=gone, home=self.home("gone"), port=free_port())
+        self.assertIn(str(gone), c.exception.message)
 
     def test_a_node_that_exits_before_it_answers_is_said_with_what_it_wrote(self):
         broken = self.dir / "broken-node"

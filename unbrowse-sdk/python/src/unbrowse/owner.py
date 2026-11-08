@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import socket
 import urllib.parse
 import warnings
 from typing import Any, Callable, Dict, Iterator, Optional, Tuple, Union
 
 from . import _generated as wire
 from ._generated import OwnerCommands
-from .client import DEFAULT_NODE, _send, error_for
-
-# A call the owner runs may heal by walking the site again: it can take minutes.
-DEFAULT_TIMEOUT = float(wire.CALL_WAIT_SECS)
+from ._http import DEFAULT_NODE, DEFAULT_TIMEOUT, error_for, send, unreachable
 
 # ``bounty.minimum``: a bounty stake is a whole number of this many UNB (spec §80, ``Bounties.UNIT``).
 BOUNTY_UNIT = wire.BOUNTY_UNIT
@@ -22,9 +21,10 @@ BOUNTY_UNIT = wire.BOUNTY_UNIT
 def check_bounty_amount(amount: float) -> None:
     """Raise ``BadRequestError`` unless ``amount`` is a whole, positive number of ``BOUNTY_UNIT`` UNB (1,000, 2,000, …):
     the stake the bounties take. ``bounty_post`` checks it before anything is sent."""
-    ok = isinstance(amount, (int, float)) and not isinstance(amount, bool) and amount == amount and amount not in (float("inf"), float("-inf"))
-    if not ok or amount <= 0 or float(amount) != int(amount) or int(amount) % BOUNTY_UNIT != 0:
-        raise error_for(f"a bounty stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); {amount} isn't one", 0, "bad_request")
+    number = isinstance(amount, (int, float)) and not isinstance(amount, bool) and math.isfinite(amount)
+    if not number or amount <= 0 or amount % BOUNTY_UNIT != 0:
+        unit = f"{BOUNTY_UNIT:,}"
+        raise error_for(f"a bounty stake is a whole number of {unit} UNB ({unit}, {BOUNTY_UNIT * 2:,}, {BOUNTY_UNIT * 3:,}, …); {amount} isn't one", 0, "bad_request")
 
 
 class UnbrowseOwner(OwnerCommands):
@@ -61,12 +61,13 @@ class UnbrowseOwner(OwnerCommands):
     def command(self, name: str, args: Optional[Dict[str, Any]] = None) -> Any:
         """Any owner command by the node's name for it, with its arguments as the node takes them:
         ``command("activity", {"limit": 50})``."""
-        return _send(self.base_url, self._token, "POST", f"/owner/{urllib.parse.quote(name, safe='')}", args or {}, self.timeout)
+        return send(self.base_url, self._token, "POST", f"/owner/{urllib.parse.quote(name, safe='')}", args or {}, self.timeout)
 
     def address(self) -> str:
         """This node's own address alone: where to send it gas (``identity``)."""
         return self.identity()["address"]
 
+    # The generated method takes (name, cap_usdc, days) positionally; this one also takes the cap's old name.
     def agent_create(self, name: str, cap_usdc: Optional[float] = None, days: Optional[int] = None, cap_unb: Optional[float] = None) -> wire.NewAgent:  # type: ignore[override]
         """Make an agent key: ``cap_usdc`` is the most it spends a day, in USDC, and ``days`` how long it lasts. Its setup
         is answered once. ``cap_unb`` is the same cap under its old name, deprecated."""
@@ -81,11 +82,11 @@ class UnbrowseOwner(OwnerCommands):
     def set_max_fetch(self, usdc: float) -> wire.Settings:
         """Set the most the node pays, in USDC, to fetch one route another contributor lists (0 uses only free routes and
         the node's own). Agents spend up to it on their own; nothing asks the owner."""
-        settings: Dict[str, Any] = dict(self.settings())
+        settings = self.settings()
         settings["max_fetch_usdc"] = usdc
-        return self.save_settings(settings)  # type: ignore[arg-type]
+        return self.save_settings(settings)
 
-    def set_auto_stake(self, unb: Optional[float]) -> wire.Settings:
+    def set_auto_stake(self, unb: float) -> wire.Settings:
         """Earn from routes I use (spec §74, §76.1 item 3): ``unb`` is the budget, the most UNB the node stakes
         on the routes its agents pay for, or pick to verify; 0 turns it off. It starts at 0 and has no default: on with no
         budget is refused, naming the budget, because the node never picks one. Nothing can take the stake: its only risk
@@ -105,9 +106,13 @@ class UnbrowseOwner(OwnerCommands):
 
     def frame(self, walk: str = "") -> bytes:
         """The latest picture of a walk as JPEG bytes; the newest walk's when ``walk`` is left out."""
-        res = _send(self.base_url, self._token, "GET", f"/owner/frame?walk={urllib.parse.quote(walk, safe='')}", None, self.timeout, raw=True)
-        with res:
-            return res.read()
+        res = send(self.base_url, self._token, "GET", f"/owner/frame?walk={urllib.parse.quote(walk, safe='')}", None, self.timeout, raw=True)
+        try:
+            with res:
+                return res.read()
+        except (OSError, socket.timeout) as e:
+            # The picture stopped part way: said as any request that got no answer is.
+            raise unreachable(self.base_url, e, self.timeout) from None
 
     def events(self) -> Iterator[Tuple[str, Any]]:
         """The node's live events over ``GET /owner/events``, as ``(name, payload)`` pairs, the payload parsed as JSON.
@@ -117,12 +122,11 @@ class UnbrowseOwner(OwnerCommands):
         has a fresh token, so that takes a client that reads its token (``token=owner_token``): with one held as text
         the call raises ``AuthenticationError``. Close the generator to hang up."""
         # No timeout: the line stays open for as long as the node sends.
-        res = _send(self.base_url, self._token, "GET", "/owner/events", None, None, raw=True)
+        res = send(self.base_url, self._token, "GET", "/owner/events", None, None, raw=True)
         with res:
             yield "open", None
             name, data = "message", []
-            for raw in res:
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            for line in self._lines(res):
                 if not line:
                     if data:
                         text = "\n".join(data)
@@ -141,3 +145,11 @@ class UnbrowseOwner(OwnerCommands):
                     name = value
                 elif field == "data":
                     data.append(value)
+
+    def _lines(self, res: Any) -> Iterator[str]:
+        """The stream's lines, as text. A line that breaks part way is said as any request that got no answer is."""
+        try:
+            for raw in res:
+                yield raw.decode("utf-8", "replace").rstrip("\r\n")
+        except (OSError, socket.timeout) as e:
+            raise unreachable(self.base_url, e, None) from None

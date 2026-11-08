@@ -15,21 +15,20 @@ fetches now: no install downloads it.
 """
 
 import os
-import re
 import shutil
 import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
-HERE = Path(__file__).resolve().parent
+from ._programs import HERE, WINDOWS, app_bundle, bin_dir, exe
+
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {
     "agent", "auto-stake", "browser", "chain", "bounty", "domain", "earnings", "max-fetch", "money", "network", "nodes", "passkey", "reports", "restart", "session", "share", "sign-in", "telemetry", "terms", "update",
     "vault", "wallet",
 }
-WINDOWS = sys.platform == "win32"
 
 USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
        unbrowse call <id> [name=value ...] | unbrowse logins | unbrowse whoami | unbrowse connect
@@ -41,58 +40,7 @@ The node runs without a browser: search, call and whoami need none. Learning a p
 node fetches it then (unless `unbrowse browser fetch off`), or `unbrowse browser install` gets it now."""
 
 
-def exe(program: str) -> str:
-    """A program's file name here: Windows' end in .exe."""
-    return program + ".exe" if WINDOWS else program
-
-
-def app_version(app: Path) -> list:
-    """An app's version from its Info.plist (`CFBundleShortVersionString`), as numbers; empty when it has none."""
-    try:
-        m = re.search(r"<key>CFBundleShortVersionString</key>\s*<string>([^<]*)</string>",
-                      (app / "Contents" / "Info.plist").read_text())
-    except OSError:
-        return []
-    return [int(x) for x in re.findall(r"\d+", m.group(1))[:3]] if m else []
-
-
-def newest_app(places: list) -> Optional[Path]:
-    """Of the apps that exist, the newest by version; the earlier one on a tie. An app this package carries can be
-    older than one the owner installed or updated in Applications, and running the older one's programs against the
-    newer running node fails (its node tries to start a second node on the same port)."""
-    def key(v: list) -> list:
-        return v + [0] * (3 - len(v))
-    best = None
-    for a in places:
-        if (a / "Contents" / "MacOS" / "unbrowse-window").exists():
-            if best is None or key(app_version(a)) > key(app_version(best)):
-                best = a
-    return best
-
-
-def app_bundle() -> Optional[Path]:
-    """The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the newest of the one this package carries and those
-    installed in Applications. `None` when there is none."""
-    env = os.environ.get("UNBROWSE_APP")
-    if not env and sys.platform != "darwin":
-        return None
-    if env:
-        return newest_app([Path(env)])
-    return newest_app([HERE / "Unbrowse.app", Path("/Applications/Unbrowse.app"), Path.home() / "Applications" / "Unbrowse.app"])
-
-
-def bin_dir() -> Optional[Path]:
-    """Where the programs are: `UNBROWSE_BIN`, else inside the Unbrowse app (this package's, else an installed one),
-    else this package's `bin`. `None` when none has them, and the programs are then looked up on PATH."""
-    env = os.environ.get("UNBROWSE_BIN")
-    if env:
-        return Path(env)
-    app = app_bundle()
-    dirs = [app / "Contents" / "MacOS"] if app else []
-    return next((d for d in [*dirs, HERE / "bin"] if (d / exe("unbrowse-node")).exists()), None)
-
-
-def missing(what: str) -> str:
+def not_installed(what: str) -> str:
     """What to say when the programs aren't here."""
     return (
         f"{what} comes in the wheel for this machine, and this one is the client alone. Install unbrowse on a "
@@ -109,7 +57,7 @@ def skill_dir() -> Optional[Path]:
     return None
 
 
-def route(args: List[str]) -> Tuple[str, List[str]]:
+def program_for(args: List[str]) -> Tuple[str, List[str]]:
     """Which program a command goes to, and with what."""
     if args and args[0] == "start":
         return "unbrowse-node", args[1:]
@@ -129,7 +77,7 @@ def install_skill(to: Optional[str] = None) -> Path:
     return dest
 
 
-def make_runnable(d: Path, programs) -> None:
+def make_runnable(d: Path, programs: Iterable[str]) -> None:
     """A wheel may be unpacked without the programs' mode."""
     for p in programs:
         f = d / exe(p)
@@ -153,7 +101,7 @@ def open_app() -> int:
     d = bin_dir()
     window = d / exe("unbrowse-window") if d else None
     if window is None or not window.exists():
-        print(f"unbrowse: there's no Unbrowse app here. {missing('The window')}", file=sys.stderr)
+        print(f"unbrowse: there's no Unbrowse app here. {not_installed('The window')}", file=sys.stderr)
         return 1
     make_runnable(d, (*PROGRAMS, "unbrowse-window"))
     # On its own: the window outlives this command, as an app opened from a launcher would.
@@ -177,7 +125,7 @@ def run(program: str, args: List[str]) -> int:
             return subprocess.call([path, *args])
         os.execv(path, [path, *args])
     except OSError as e:
-        print(f"unbrowse: can't run {program} ({e.strerror}). {missing(program)}", file=sys.stderr)
+        print(f"unbrowse: can't run {program} ({e.strerror}). {not_installed(program)}", file=sys.stderr)
         return 127
     return 0  # not reached: execv replaced this process
 
@@ -196,7 +144,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args[0] == "skill":
         print(f"the unbrowse skill is in {install_skill(args[1] if len(args) > 1 else None)}")
         return 0
-    program, rest = route(args)
+    program, rest = program_for(args)
     return run(program, rest)
 
 

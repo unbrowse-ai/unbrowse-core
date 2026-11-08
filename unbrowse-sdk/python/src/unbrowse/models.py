@@ -7,16 +7,11 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from . import _generated as wire
 
-try:
-    from typing import Literal
-except ImportError:  # pragma: no cover
-    from typing_extensions import Literal  # type: ignore
-
-Retry = Literal["as_is", "check_first", "never"]
+Retry = wire.Retry
 """What the caller may do with a call that did not pass.
 
 - ``as_is``: nothing that changes the site was sent; run it again as it was.
@@ -193,6 +188,16 @@ class AnswerField:
     kind: str
     example: Optional[str] = None
 
+    @classmethod
+    def of(cls, d: Mapping[str, Any]) -> "AnswerField":
+        example = d.get("example")
+        return cls(path=str(d.get("path", "")), kind=str(d.get("kind", "")), example=example if isinstance(example, str) else None)
+
+    @classmethod
+    def all_of(cls, fields: Any) -> List["AnswerField"]:
+        """Each field a list holds; anything in it that isn't one is passed over."""
+        return [cls.of(f) for f in fields or [] if isinstance(f, dict)]
+
 
 @dataclass
 class AnswerFields:
@@ -208,8 +213,7 @@ class AnswerFields:
     def of(cls, d: Any) -> Optional["AnswerFields"]:
         if not isinstance(d, dict):
             return None
-        more = [AnswerField(path=str(f.get("path", "")), kind=str(f.get("kind", "")), example=f.get("example") if isinstance(f.get("example"), str) else None) for f in d.get("more") or [] if isinstance(f, dict)]
-        return cls(returned=[str(x) for x in d.get("returned") or []], more=more, more_total=int(d.get("more_total") or 0), whole=d.get("whole") is True)
+        return cls(returned=[str(x) for x in d.get("returned") or []], more=AnswerField.all_of(d.get("more")), more_total=int(d.get("more_total") or 0), whole=d.get("whole") is True)
 
 
 @dataclass
@@ -252,6 +256,8 @@ class CallResult:
     """The site may now hold something this call wrote. The node never sends a failed write twice."""
     retry: Optional[Retry]
     remote: bool = False
+    """Always False: every call runs on this node, a network route's included (its body is fetched and run here, which
+    ``network.ran_on`` says). Kept for code written when a call could run elsewhere."""
     truncated: Optional[Truncated] = None
     """Set when the answer was too big for a reply and was cut down; None when ``data`` is the whole answer."""
     fields: Optional[AnswerFields] = None
@@ -293,6 +299,14 @@ class RouteFailure:
 
     route_id: str
     error: Optional[str]
+
+    @classmethod
+    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["RouteFailure"]:
+        if not d:
+            return None
+        # A network entry that failed is named by its entry; the public shape has one id for either.
+        error = d.get("error")
+        return cls(route_id=str(d.get("route_id", d.get("entry_id", ""))), error=error if isinstance(error, str) else None)
 
 
 @dataclass
@@ -373,6 +387,18 @@ class NetworkEntry:
     listed_what: str = ""
     reputation: Optional[Reputation] = None
 
+    @classmethod
+    def of(cls, d: Mapping[str, Any]) -> "NetworkEntry":
+        listed = d.get("listed_as") or {}
+        return cls(
+            id=str(d.get("id", "")),
+            contributor=d.get("contributor") or "",
+            fee=float(d.get("fee") or 0),
+            listed_site=listed.get("site") or "",
+            listed_what=listed.get("what") or "",
+            reputation=Reputation.of(d.get("reputation")),
+        )
+
 
 @dataclass
 class PageAnswer:
@@ -392,10 +418,17 @@ class PageAnswer:
 
     @classmethod
     def of(cls, d: Dict[str, Any]) -> "PageAnswer":
-        f = d.get("route_failed")
-        failed = RouteFailure(route_id=str(f.get("route_id", f.get("entry_id", ""))), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
-        return cls(url=d.get("url") or "", how=d.get("how") or "", ms=int(d.get("ms") or 0), ok=d.get("ok") is True, route_id=d.get("route_id"),
-                   data=d.get("data"), error=d.get("error") if isinstance(d.get("error"), str) else None, why=d.get("why"), route_failed=failed)
+        return cls(
+            url=d.get("url") or "",
+            how=d.get("how") or "",
+            ms=int(d.get("ms") or 0),
+            ok=d.get("ok") is True,
+            route_id=d.get("route_id"),
+            data=d.get("data"),
+            error=d.get("error") if isinstance(d.get("error"), str) else None,
+            why=d.get("why"),
+            route_failed=RouteFailure.of(d.get("route_failed")),
+        )
 
 
 @dataclass
@@ -416,10 +449,7 @@ class PagesResult:
             ms=int(d.get("ms") or 0),
             count={k: int(v) for k, v in (d.get("count") or {}).items()},
             pages=[PageAnswer.of(p) for p in d.get("pages") or []],
-            fields={
-                k: [AnswerField(path=str(f.get("path", "")), kind=str(f.get("kind", "")), example=f.get("example") if isinstance(f.get("example"), str) else None) for f in v if isinstance(f, dict)]
-                for k, v in (d.get("fields") or {}).items()
-            },
+            fields={k: AnswerField.all_of(v) for k, v in (d.get("fields") or {}).items()},
             pending=[str(u) for u in d.get("pending") or []],
         )
 
@@ -458,25 +488,14 @@ class DoResult:
 
     @classmethod
     def of(cls, d: wire.DoResult) -> "DoResult":
-        f = d.get("route_failed")
-        # A network entry that failed is named by its entry; the public shape has one id for either.
-        failed = RouteFailure(route_id=str(f.get("route_id", f.get("entry_id", ""))), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
+        failed = RouteFailure.of(d.get("route_failed"))
         skipped = NetworkSkipped.of(d.get("network_skipped"))
         offers = NetworkOffers.of(d.get("network_offers"))
         refused = PaymentRefused.of(d.get("payment_refused"))
         if d.get("how") == "browse":
             return cls(how="browse", site=d.get("site") or "", page=d.get("page") or "", why=d.get("why") or "", route_failed=failed, network_skipped=skipped, network_offers=offers, payment_refused=refused)
         if d.get("how") == "network":
-            e = d.get("entry") or {}
-            listed = e.get("listed_as") or {}
-            entry = NetworkEntry(
-                id=str(e.get("id", "")),
-                contributor=e.get("contributor") or "",
-                fee=float(e.get("fee") or 0),
-                listed_site=listed.get("site") or "",
-                listed_what=listed.get("what") or "",
-                reputation=Reputation.of(e.get("reputation")),
-            )
+            entry = NetworkEntry.of(d.get("entry") or {})
             return cls(how="network", entry=entry, result=CallResult.of(d.get("result") or {}), route_failed=failed, explored=d.get("explored") is True)
         return cls(
             how="learned" if d.get("how") == "learned" else "called",
@@ -623,6 +642,11 @@ class Whoami:
     browser_fetch: Optional[bool] = None
     """Whether the node fetches its browser itself the first time a goal needs it. None from an older node."""
 
+    @classmethod
+    def of(cls, d: wire.Whoami) -> "Whoami":
+        fetch = d.get("browser_fetch")
+        return cls(agent=d.get("agent", ""), address=d.get("address", ""), node=d.get("node", ""), browser=d.get("browser"), browser_fetch=fetch if isinstance(fetch, bool) else None)
+
 
 @dataclass
 class Capabilities:
@@ -646,6 +670,10 @@ class Login:
     site: str
     code: Optional[str] = None
     """``vault:code:<site>:<account>``, when the vault makes this login's two-step codes."""
+
+    @classmethod
+    def of(cls, d: wire.Login) -> "Login":
+        return cls(ref=d.get("ref", ""), site=d.get("site", ""), code=d.get("code"))
 
 
 @dataclass

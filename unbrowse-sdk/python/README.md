@@ -145,7 +145,7 @@ elif r.network_skipped:
 
 A listed or network route charges its fee only when the call passes (`paid_usdc` on the result, in USDC; `paid_unb` is the same amount under its old name). `pays_usd=` and
 `pays=` from older code are still accepted, ignored and warned about (`DeprecationWarning`). The owner's per-fetch
-maximum is set on the node (`unbrowse max-fetch 0.1`, or the window's Settings); this package has no owner client.
+maximum is set on the node (`unbrowse max-fetch 0.1`, the window's Settings, or `UnbrowseOwner().set_max_fetch(0.1)`).
 
 ## Drive the browser by hand
 
@@ -354,21 +354,27 @@ except NodeConnectionError:
 | `NodeUnavailableError` | `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
 | `NodeConnectionError` | `unreachable` | 0 | The node isn't running at `base_url` |
 | `NodeTimeoutError` | `timeout` | 0 | No answer within `timeout` |
+| `UnbrowseError` | `unsupported` | 0 | The client's own: the node is too old for what was asked (`do`'s `browser="never"`, `do_pages`), or answered in a shape the method can't read. Nothing is sent once it's known |
 
 ## HTTP
 
-Each method is one request to the node's agent API, authenticated with `Authorization: Bearer <token>`.
+Each method is one request to the node's agent API, authenticated with `Authorization: Bearer <token>`. Results come
+back as this package's dataclasses, except where they are the node's own records, handed on as dicts as it sends them:
+`candidates()`, `verify()`, `answer_bounty()` and a call's `bounties`.
 
 | Method | Route |
 |---|---|
 | `whoami()` | `GET /v1/whoami` |
 | `search(query)` | `GET /v1/routes?q=` |
-| `do(goal, url=None, inputs=None, pays_usd=None, pays=False)` | `POST /v1/do` |
-| `call(id, inputs, pays_usd=None, pays=False)` | `POST /v1/routes/:id/call` |
+| `do(goal, url=None, inputs=None, browser=None, fields=None)` | `POST /v1/do` |
+| `do_pages(goal, pages, inputs=None, browser=None, fields=None)` | `POST /v1/do` (`pages` in place of `url`) |
+| `call(id, inputs, fields=None)` | `POST /v1/routes/:id/call` |
 | `browser().*`, `browse(args, site, goal)` | `POST /v1/browse` (`{"do": [...], "site", "goal", "session"}`) |
 | `open(link)` | `GET /v1/open?q=` (what an `unbrowse://` link names; calls and pays nothing) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `judge(route_id, verdict, url=None, why=None, what=None, fields=None)` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
+| `answer_bounty(route_id, verdict, intent=None, bounty=None, report=None)` | `POST /v1/routes/{id}/judge` (what a call's `bounties` asked, spec §88) |
+| `candidates()`, `verify(route, entry, amount)` | `GET /v1/verify`, `POST /v1/verify` (routes to verify for their pools, spec §74) |
 | `report(kind, summary, expected, got, route_id=None, goal=None, url=None, tool=None, error=None)` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
 | `mcp_server()` | `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
