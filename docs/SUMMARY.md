@@ -15,6 +15,7 @@
 * [The papers](concepts/papers.md)
 * [Spec status](SPEC-STATUS.md)
 * [Roadmap](ROADMAP.md)
+* [Browserless: the plan](BROWSERLESS.md)
   * [Part 1: §0–§5](spec-status/part-1.md)
   * [Part 2: §6–§11 and the annexes](spec-status/part-2.md)
 
