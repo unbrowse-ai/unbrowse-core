@@ -178,8 +178,12 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
    `an_es_module_chunk_is_evaluated_as_a_module`.
 2. **A worker in the sandbox.** *Built*: `new Worker(url)` fetches the worker script over the same line, runs it in
    its own context (no DOM, its own messages, the page's `fetch`), and the calls it makes join the page's signed map;
-   messages posted before it loads are queued. Gate: `a_workers_message_signs_the_call`. `importScripts` inside a
-   worker is not yet wired.
+   messages posted before it loads are queued. Gate: `a_workers_message_signs_the_call`.
+   `importScripts` is *built* for the shape workers are written in: the literal URLs a worker names are fetched over
+   the same line before its body runs — including what those scripts name — and the calls execute at the moment the
+   worker makes them, once each, in its order. A URL the worker computes rather than writes is refused by name (the
+   line is asynchronous; a synchronous call can only read what was already fetched). Gate:
+   `a_workers_import_scripts_ride_the_line_and_run_in_order`.
 3. **A canvas rasterizer with the mint's fonts.** `node-canvas` seeded by the recorded sample: same fonts, same size,
    same antialiasing. Without it, a producer that draws new content gets a different hash than the browser.
 4. **WebGL strings and pixels.** `headless-gl` with the recorded `UNMASKED_VENDOR/RENDERER`, and a measurement of the
