@@ -218,7 +218,7 @@ pub fn types() -> Map<String, Value> {
                 "deposit_floor_usdc": num(), "deposited_usdc": num_null(), "fund_usdc": num_null(),
                 "other_chains": or_null(all(json!({ "cctp_domain": int(), "cctp_messenger": s(), "gateway_minter": s() }))) })),
         ),
-        // The Money screen's one reply (`money.rs`): decimal strings of USDC, but the security hold, in UNB points.
+        // The Money screen's one reply (`money.rs`): decimal strings of USDC, but the security hold, in UNB.
         (
             "Money",
             all(json!({ "balance": s(), "available_to_spend": s(), "needed_to_start": s(), "add_funds_url": s_null(),

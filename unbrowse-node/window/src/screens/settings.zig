@@ -204,7 +204,7 @@ fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
         look.small(c, c.print("•  Your agent may also check routes it doesn't use, spending at most ${d:.2} a day on checks.", .{check_budget}));
     }
     look.status(c, .warn, autoStakeRisk);
-    const f = kit.field(c, "Your budget: most of the security hold to stake, UNB points", .{ .hint = if (budget > 0) "On. 0 turns it off." else "Off until you give a budget above 0. It starts at 0, and the node never picks one." });
+    const f = kit.field(c, "Your budget: most of the security hold to stake, in UNB", .{ .hint = if (budget > 0) "On. 0 turns it off." else "Off until you give a budget above 0. It starts at 0, and the node never picks one." });
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
