@@ -72,7 +72,7 @@ fn join(prefix: &str, key: &str) -> String {
 
 /// An object of records keyed by their ids (`{"a1": {...}, "b2": {...}}`): five or more members, nearly all objects
 /// alike enough to share a key. Its keys are values, not field names, so a path reads every record through `{}`.
-fn keyed_records(map: &Map<String, Value>) -> bool {
+pub fn keyed_records(map: &Map<String, Value>) -> bool {
     let records: Vec<&Map<String, Value>> = map.values().filter_map(Value::as_object).collect();
     if records.len() < 5 || records.len() * 5 < map.len() * 4 {
         return false;

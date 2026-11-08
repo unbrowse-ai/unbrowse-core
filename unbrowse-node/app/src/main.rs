@@ -17,6 +17,7 @@ mod commands;
 mod bounty;
 mod erc8004;
 #[cfg(test)]
+mod feeds;
 mod formats;
 mod frames;
 mod hands;
