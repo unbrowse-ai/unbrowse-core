@@ -77,7 +77,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         `receiptsRoot` covers every receipt line so far, so the latest voucher proves every line before it.
     ///         `cumulative` totals every line's amount, failed lines included, since a failed line past the free-failure
     ///         cap is charged like a passed one (R4.22). `lines` counts every line so far and `passedLines` the passed
-    ///         ones: the counts the cap is judged by (R4.21).
+    ///         ones: the failed lines they say count toward the cap, as do the failed lines claimed (R4.21).
     struct Voucher {
         address payer;
         address agent;
@@ -425,7 +425,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error AgentExpired();
     error OutsideClaimWindow();
     error BadProof();
-    error LineFailed();
     error LineSpent();
     error OverCumulative();
     error OverCap();
@@ -1314,20 +1313,24 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bytes32 key = keccak256(abi.encode(v.payer, v.agent, v.epoch, leaf));
         if (spentLine[key]) revert LineSpent();
         spentLine[key] = true;
-        // Counts the voucher's lines, and lets a failed line through only past its payer's cap (R4.20, R4.22): within
-        // it this reverts LineFailed, so a free failure takes nothing from the deposit or the key's cap.
-        failures.count(v.payer, v.agent, v.epoch, v.lines, v.passedLines, line.passed);
 
         uint256 amount = line.amount;
+        Entry storage e = _entries[line.entryId];
+        address contributor = e.contributor;
+        if (contributor == address(0)) revert UnknownEntry();
+        // A line that pays nothing, or less than the contributor's fee, is no use of the entry: it checks nothing, renews
+        // no stake, counts no payer (`stakes.line`) and is none of the payer's paid lines (R4.20).
+        bool counts = line.passed && amount != 0 && amount >= feeOf[contributor];
+        // Counts the line, and lets a failed one be paid only past its payer's cap (R4.20, R4.22). Within it the line is
+        // recorded as shown and pays nobody, so a free failure takes nothing from the deposit or the key's cap.
+        if (!failures.count(v.payer, v.agent, v.epoch, v.lines, v.passedLines, line.passed, counts)) return;
+
         uint256 claimed = _claimed[v.payer][v.agent][v.epoch] + amount;
         if (claimed > v.cumulative) revert OverCumulative();
         (uint256 cap,) = termsFor(v.payer, v.agent, v.epoch);
         if (claimed > cap) revert OverCap();
         _claimed[v.payer][v.agent][v.epoch] = claimed;
 
-        Entry storage e = _entries[line.entryId];
-        address contributor = e.contributor;
-        if (contributor == address(0)) revert UnknownEntry();
         bytes32 route = _routeOf(e, line.entryId);
 
         // The whole deposit backs signed vouchers, pending withdrawals included: that is what the withdrawal delay is
@@ -1344,9 +1347,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 pool; // the contributor share's pool part
         address checker = contributor; // whom the line checks the route for: nobody, unless another identity paid
         uint256 used; // the line's price when it counts (R4.33), for the route's paid use (R6.38)
-        // A line that pays nothing, or less than the contributor's fee, is no use of the entry: it checks nothing, renews
-        // no stake and counts no payer (`stakes.line`).
-        bool counts = line.passed && amount != 0 && amount >= feeOf[contributor];
         if (e.domainHash == 0) {
             // A skill: its listing names no site (`Listings`). Its author takes 90%, the platform 5%, and the burn the
             // rest (R4.9); nothing to a site's escrow (R4.13), a server or a route's pool (R4.10). The route stakes still

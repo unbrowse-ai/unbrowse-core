@@ -37,7 +37,7 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, agent keys, entries credited from listings, roots, claims, the split (a detail line's five ways, a skill line's three), bonds and leaving, vesting, each domain's escrow, collecting from route pools | always |
 | `Domains` | [`src/lean/Domains.sol`](src/lean/Domains.sol) | who a domain's escrow and site powers belong to: DNSSEC proofs (R4.14), HTTP witnesses (R4.15), the one escrow release, and site policy (R4.17) | always, just before Settlement, naming it |
 | `RouteStakes` | [`src/lean/RouteStakes.sol`](src/lean/RouteStakes.sol) | stake on routes, checks, each route's pool, convictions, frozen backers and marks (R6.24 to R6.34): the books, over `RoutePool` | always, just before Settlement, naming it |
-| `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25): each payer's lines and failed lines over 30 voucher epochs, from its vouchers' counts; a failed line within ρ·max(n, N) is refused (`LineFailed`) and so free, one past it pays as a passed line | by RouteStakes's own constructor, for the Settlement it names (`LeanSettlement.failures`) |
+| `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25): each payer's paid lines and failed lines over 30 voucher epochs, from its claims and its vouchers' counts; a failed line within ρ·max(n, N) is recorded and pays nobody, one past it pays as a passed line | by RouteStakes's own constructor, for the Settlement it names (`LeanSettlement.failures`) |
 | `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | bounties (spec §80, §84): UNB stakes on an intent, released only by the poster's named call, a paid call to a reported entry whose line names the stake and the report, as Settlement claims it; split to the builder's bond and the poster's route stake (§2b) | always, just before Settlement, naming it (R8.11, decided 4 November 2026) |
 | `FraudCourt` | [`src/lean/FraudCourt.sol`](src/lean/FraudCourt.sol) | committed fraud proofs, `markBroken`, the jurors' accident vote, and checks from a fresh payer wallet (§73.5) | by RouteStakes's own constructor |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed. A listing that names no site is a skill's. | by Settlement's own constructor |
@@ -229,19 +229,23 @@ submitter chose (one line), never by an array the payer wrote.
 
 A claim is checked in this order (`_verify`, `_claim`). The signature must recover to `voucher.agent`. The key must be
 authorised, not revoked for that epoch, and not expired at the epoch's start. The current epoch must be inside the
-voucher's window. The line must prove into `voucher.receiptsRoot` and not have been claimed. `FailureCap.count` then
-records the voucher's counts and, for a failed line, refuses it (`LineFailed`) while its payer is within ρ·max(n, N)
-over the window (ρ = 25%, N = 20, 30 voucher epochs, `refund.*`): a free failure never touches the deposit or the
-key's cap. One past it is charged like a passed line. The stream's total must stay within `voucher.cumulative` and
-within the cap. The entry must exist. Then the line is paid from the payer's deposit.
+voucher's window. The line must prove into `voucher.receiptsRoot` and not have been claimed. The entry must exist. `FailureCap.count`
+then counts the line and, for a failed one, says it pays nobody while its payer is within ρ·max(n, N) over the window
+(ρ = 25%, N = 20, 30 voucher epochs, `refund.*`): such a line is recorded as spent and shown, and never touches the
+deposit or the key's cap. One past it is charged like a passed line. The stream's total must stay within `voucher.cumulative` and
+within the cap. Then the line is paid from the payer's deposit.
 
 **Free failures** (R4.20 to R4.25). `failures()` is the `FailureCap` the route stakes made for this Settlement. Its
 views: `failFree(payer, epoch)` (whether one more failure would be free, what a server reads, R4.21),
 `chargeableFailures(payer, agent, epoch, lines, passedLines)` (how many failed lines a claim under those counts may
 charge now, what the node reads before it sends one) and `countsOf(payer, epoch)`. Its one write, `count`, is
-Settlement's. The counts are what the payer's agent signed: the contract can't check them against the lines behind the
-root, so an agent that signs a high `passedLines` makes its failures free (open, below). Counts only rise within a
-stream and saturate rather than revert, so no count makes a passed line unclaimable. A charged failure pays as a passed
+Settlement's. Neither count is the payer's word alone (issue #180). `n` is the payer's paid lines: the passed lines
+claimed that paid at least their contributor's fee, so a voucher's signed `lines` buys nothing. It counts only the
+window's epochs whose claims have closed, all but the voucher's own and the one before (`FAIL_OPEN`, `CLAIM_WINDOW` +
+1), so a failed line costs the same whenever in its window it is claimed. `f` is, stream by stream, the higher of the
+failed lines its vouchers signed and the failed lines claimed under it, so a failure the counts left out counts once
+a server claims it. Counts only rise within a stream and saturate rather than revert, so no count makes a passed line
+unclaimable. A charged failure pays as a passed
 one but is never a check (R6.27): it goes to the route stakes as the contributor's own line.
 
 An entry is live while it is listed and its contributor hasn't left since (`_isLive`), and `entry` reads it live only
@@ -1002,9 +1006,8 @@ skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and not
 - The real UNB/USDC pool. `UnbPool` stands in; a deployment's pool is fixed, so the real one comes with a new deployment.
 - Capacity limits per wallet (`Bond.capacity` is proved and not enforced). When they are, clean fees count the full
   contributor share of a wallet's lines, whatever the route pool took (R6.12, R6.26).
-- Checking the free-failure counts (R4.21): `lines` and `passedLines` are the payer's own signed word. A payer that
-  signs a high `passedLines` hides its failures; only clients' estimates (R5.11) and servers declining such payers
-  (the τ gate) bound it.
+- Showing a failure whose line its server never got (R4.21): a failed line counts toward its payer's cap once claimed,
+  whatever the counts say, but a server can claim only the lines its payer sends it.
 - Leaving in one write with stake counting on routes (R6.27): `leave` refuses while stake counts or is frozen, so a
   wallet takes its stake off each route first (the node does, then leaves). Stopping every route stake inside `leave`
   would need a loop over the wallet's routes.
