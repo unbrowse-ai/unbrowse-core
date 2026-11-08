@@ -59,8 +59,26 @@ async fn expiry_time(p: &impl Provider, d: &Deployment, block: u64) -> Result<u6
 
 /// An agent key's grant as the chain has it: its cap a voucher epoch in USDC and its expiry in unix seconds (0 for
 /// none, read from the block the chain keeps by `expiry_time`); `None` for a key the wallet never granted, or revoked.
+/// The node reads `own_grant`, which tells those two apart; tests read this.
+#[cfg(test)]
 pub async fn agent_grant(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) -> Result<Option<(f64, u64)>, String> {
-    grant_of(chain, owner_signer(keys)?.address(), agent_signer(keys, index)?.address()).await
+    own_grant(chain, keys, index).await.map(|(grant, _)| grant)
+}
+
+/// The node's own grant to agent key `index`, as `agent_grant` reads it, and whether the chain holds that grant revoked.
+/// Only this node's root key can revoke its own grant, so a revoke the chain holds is the owner's word from before,
+/// which no file kept here can take back (`agents::revoked_by_chain`).
+pub async fn own_grant(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) -> Result<(Option<(f64, u64)>, bool), String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let a = LeanSettlement::new(d.settlement, &p).agentOf(owner_signer(keys)?.address(), agent_signer(keys, index)?.address()).call().await.map_err(|e| e.to_string())?;
+    if a.capPerEpoch.is_zero() {
+        return Ok((None, false));
+    }
+    if a.revoked {
+        return Ok((None, true));
+    }
+    Ok((Some((d.usdc_f(a.capPerEpoch), expiry_time(&p, &d, a.expiry).await?)), false))
 }
 
 /// `payer`'s grant to `agent`, as `agent_grant` reads it: the owner's wallet's grant to one of this node's keys.
