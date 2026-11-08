@@ -1507,3 +1507,18 @@ test "a number field is a finite number or none: what the owner types never reac
         try std.testing.expectEqual(@as(?f64, null), a.number(0));
     }
 }
+
+test "a list that couldn't be read says so, and never looks empty" {
+    const a = try std.testing.allocator.create(App);
+    defer freeApp(a);
+    a.init(std.testing.allocator, null, null);
+    // No answer of the logins yet, and the one that came didn't parse.
+    a.store.put(.vault_list, "not the node's answer");
+    a.go(.vault);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1400 });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expect(t.containsText("couldn't be read"));
+    try std.testing.expect(!t.containsText("No logins yet"));
+}

@@ -253,6 +253,14 @@ pub fn empty(c: *ui.Context, s: []const u8) void {
     body(c, s);
 }
 
+/// An empty list's line, or why it couldn't be read: a list that failed to load never looks like an empty one.
+pub fn emptyOr(c: *ui.Context, failed: ?[]const u8, s: []const u8) void {
+    const e = failed orelse return empty(c, s);
+    const d = ui.div(c).wFull().p(16);
+    defer d.end();
+    failText(c, e);
+}
+
 /// A grey well for code and setup strings.
 pub fn well(c: *ui.Context, s: []const u8) void {
     const d = ui.div(c).wFull().p(12).rounded(8).bg(x(c).well);

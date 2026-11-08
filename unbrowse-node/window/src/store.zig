@@ -110,6 +110,11 @@ pub const Store = struct {
         return if (sl.err_len > 0) sl.err_buf[0..sl.err_len] else null;
     }
 
+    /// Why `r` couldn't be read, while there is no answer of it to show.
+    pub fn failedToLoad(s: *Store, r: Res) ?[]const u8 {
+        return if (s.loaded(r)) null else s.err(r);
+    }
+
     pub fn raw(s: *Store, r: Res) []const u8 {
         return s.slot(r).raw;
     }

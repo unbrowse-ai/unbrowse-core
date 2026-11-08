@@ -36,7 +36,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         const p = look.panel(c, "Agents that can reach this node", c.print("{d}", .{live.items.len}));
         defer p.end();
         look.panelBody(c);
-        if (live.items.len == 0) look.empty(c, "No agents yet. Add one on Money; it comes with the setup an agent needs.");
+        if (live.items.len == 0) look.emptyOr(c, a.store.failedToLoad(.agents_list), "No agents yet. Add one on Money; it comes with the setup an agent needs.");
         for (live.items, 0..) |ag, i| {
             if (i > 0) look.rule(c);
             const it = look.item(c, c.print("agent-{d}", .{ag.index}), ag.name, c.print("Daily limit ${s}, key expires {s}", .{ fmt.usdcd(fa, ag.cap_usdc, 2), fmt.date(fa, ag.expires) }));
