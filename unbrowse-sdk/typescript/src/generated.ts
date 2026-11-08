@@ -438,6 +438,18 @@ export type LinkPreview = {
   next: string;
 };
 export type LinkStart = { url: string; opened: boolean };
+export type ListingSigned = { id: string; spread: boolean };
+export type ListingToSign = {
+  id: string;
+  route_id: string;
+  site: string;
+  description: string;
+  version: number;
+  price_usdc: number | null;
+  wallet: string;
+  what: string;
+  typed_data: Record<string, unknown>;
+};
 export type Login = { ref: string; site: string; code?: string };
 export type Money = {
   balance: string;
@@ -1201,6 +1213,14 @@ export interface OwnerCommandTypes {
     args: { id: string };
     result: KeptRoute;
   };
+  listing_sign: {
+    args: { id: string; signature: string };
+    result: ListingSigned;
+  };
+  listings_to_sign: {
+    args: Record<string, never>;
+    result: ListingToSign[];
+  };
   mark_broken: {
     args: { id: string; version: number };
     result: string;
@@ -1757,6 +1777,16 @@ export abstract class OwnerCommands {
   /** Lists a route on the network at the node's fee, so other nodes' agents can fetch it. */
   listRoute(id: string): Promise<KeptRoute> {
     return this.command<OwnerResult<"list_route">>("list_route", { id });
+  }
+
+  /** Hands the node the owner's wallet's signature of a listing listings_to_sign names, by its id. The node takes only the wallet's own signature, never an agent key's or anyone else's, then puts the listing under a root and spreads it under the wallet's identity. Signing sends no transaction. */
+  signListing(id: string, signature: string): Promise<ListingSigned> {
+    return this.command<OwnerResult<"listing_sign">>("listing_sign", { id, signature });
+  }
+
+  /** The listings this node keeps for the owner's wallet to sign. A node linked to the owner's wallet lists under the wallet's one identity, and only the wallet's own key signs a listing, never an agent key (issue #184), so a node that doesn't hold that key asks the owner to sign each one. Each is said in plain words and given as the EIP-712 typed data the wallet signs (eth_signTypedData_v4). Empty when the node lists under its own wallet. */
+  listingsToSign(): Promise<ListingToSign[]> {
+    return this.command<OwnerResult<"listings_to_sign">>("listings_to_sign");
   }
 
   /** Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers. */
