@@ -214,8 +214,8 @@ call on the page bridge, and they are the next work rather than a mystery:
 
 Also fixed, then made moot: **a heal carried the page it boots the scripts on**. A rebuilt chain used to lose
 `page`/`page_origin`, so a route that drifted fell to the browser even with the producer in its scripts — the runner
-printed "no page on the route". A failed call no longer rebuilds its route at all: a broken one is purged and learned
-again from scratch, which records its page as any walk does.
+printed "no page on the route". A failed call no longer rebuilds its route at all: a read that still fails is learned
+afresh by `unbrowse_do`, which records its page as any walk does.
 
 **The data layer runs first, the markup is the fallback.** A route with scripts now also carries the answers the
 walk's page read — its own calls, JSON, on its own site, bounded to 40 answers and 512 KB (`graph.api`, filled by

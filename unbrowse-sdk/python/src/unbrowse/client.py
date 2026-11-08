@@ -17,7 +17,7 @@ from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, Judge
 
 DEFAULT_NODE = f"http://127.0.0.1:{wire.DEFAULT_PORT}"
 
-# do may walk a page, and a call may walk it for a fresh session or learn it again: both can take minutes.
+# do may walk a page, and a call may walk it for a fresh session: both can take minutes.
 DEFAULT_TIMEOUT = float(wire.CALL_WAIT_SECS)
 
 # Each status the node answers with, as its code: the first ``ERRORS`` names for it (422 is ``unprocessable`` unless the
