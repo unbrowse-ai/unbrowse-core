@@ -29,6 +29,10 @@ export type WaitFor =
   | { load: "load" | "domcontentloaded" | "networkidle"; timeoutMs?: number }
   | { fn: string; timeoutMs?: number };
 
+/** How long `askOwner` waits for the owner by default, and the most it may be given, in seconds (the node's own limits). */
+const ASK_OWNER_S = 300;
+const ASK_OWNER_MAX_S = 1800;
+
 export type GetWhat = "text" | "html" | "value" | "title" | "url" | "count" | "box" | "styles";
 
 /**
@@ -215,6 +219,7 @@ export class Browser {
    */
   eval(js: string, opts: { timeoutMs?: number } = {}): Promise<BrowseReply> {
     if (opts.timeoutMs === undefined) return this.run("eval", js);
+    // The request outlasts the script by a minute, for the node to answer after it.
     return this.runWithin(["eval", "--timeout", String(opts.timeoutMs), js], opts.timeoutMs + 60_000);
   }
 
@@ -237,7 +242,7 @@ export class Browser {
     const args = ["ask_owner", why];
     if (opts.timeoutS !== undefined) args.push("--timeout", String(opts.timeoutS));
     // The node answers once the owner does: the request waits a little longer than the ask.
-    return this.runWithin(args, (Math.min(opts.timeoutS ?? 300, 1800) + 30) * 1000);
+    return this.runWithin(args, (Math.min(opts.timeoutS ?? ASK_OWNER_S, ASK_OWNER_MAX_S) + 30) * 1000);
   }
 
   /** Close the site's browser. The node learns the flow first, while the browser still holds its session. */
