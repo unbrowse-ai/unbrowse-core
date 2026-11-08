@@ -40,7 +40,6 @@ pub fn view(a: *App, c: *ui.Context) void {
         for (live.items, 0..) |ag, i| {
             if (i > 0) look.rule(c);
             const it = look.item(c, c.print("agent-{d}", .{ag.index}), ag.name, c.print("Daily limit ${s}, key expires {s}", .{ fmt.usdcd(fa, ag.cap_usdc, 2), fmt.date(fa, ag.expires) }));
-            it.right();
             it.end();
         }
     }

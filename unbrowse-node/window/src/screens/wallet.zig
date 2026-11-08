@@ -317,7 +317,7 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
         it.right();
         look.copyButton(c, &a.toaster, "Copy", owner, "Copied the linked wallet's address");
         if (owner.len > 0) {
-            if (look.ghost(c, "Unlink", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "{}");
+            if (look.ghost(c, "Unlink", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "{}");
         }
     }
     signIn(a, c);
