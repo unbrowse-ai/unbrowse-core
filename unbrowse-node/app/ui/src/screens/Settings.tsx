@@ -7,7 +7,7 @@ import { Switch } from "@/components/quartz/ui/switch";
 import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
 import type { Browsers, OwnerLink, Settings as SettingsData, ShareMode, UpdateStatus, Wallet as WalletData } from "../core";
 import { amount, short, usd } from "../lib/money";
-import { useAction, useLive, useNode } from "../node";
+import { useAction, useLive, useNode, useSaveSettings } from "../node";
 import { Field } from "../parts/Field";
 import { Advanced } from "../parts/Advanced";
 import { KeyBackup, RecoveryPhrase } from "../parts/Backup";
@@ -17,18 +17,15 @@ import { Fail } from "../parts/Fail";
 export function Settings() {
   const node = useNode();
   const s = node.settings.data;
-  const [error, setError] = useState<string | null>(null);
+  const saving = useSaveSettings();
+  // A figure the window refuses before saving: it reads as nothing the node would take.
+  const [invalid, setInvalid] = useState<string | null>(null);
   const update = useUpdates();
   if (!s) return <p className="type-body text-text-2">{node.settings.error ?? "Loading settings…"}</p>;
-
-  async function save(patch: Partial<SettingsData>) {
-    setError(null);
-    try {
-      await node.saveSettings(patch);
-    } catch (e) {
-      setError(String(e));
-    }
-  }
+  const save = (patch: Partial<SettingsData>) => {
+    setInvalid(null);
+    return saving.save(patch);
+  };
 
   return (
     <>
@@ -39,7 +36,7 @@ export function Settings() {
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
-      <Fail error={error} />
+      <Fail error={invalid ?? saving.error} />
 
       <div className="flex flex-col">
         <Section title="This node">
@@ -64,7 +61,7 @@ export function Settings() {
             onBlur={(e) => {
               const v = e.target.value.trim();
               const n = Number(v);
-              if (v === "" || !Number.isFinite(n) || n < 0) return setError("The most the node pays to fetch one route is a sum of dollars, zero or more.");
+              if (v === "" || !Number.isFinite(n) || n < 0) return setInvalid("The most the node pays to fetch one route is a sum of dollars, zero or more.");
               if (n !== (s.max_fetch_usdc ?? 0.05)) save({ max_fetch_usdc: n });
             }}
             hint="0: free and your own routes only"
@@ -103,7 +100,7 @@ export function Settings() {
             defaultValue={String(s.deposit_floor_usdc ?? 0.5)}
             onBlur={(e) => {
               const n = Number(e.target.value.trim());
-              if (!Number.isFinite(n) || n < 0) return setError("The deposit to keep is a sum of USDC, zero or more.");
+              if (!Number.isFinite(n) || n < 0) return setInvalid("The deposit to keep is a sum of USDC, zero or more.");
               if (n !== (s.deposit_floor_usdc ?? 0.5)) save({ deposit_floor_usdc: n });
             }}
             hint="0 never moves it"

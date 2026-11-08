@@ -160,7 +160,6 @@ export function App() {
   );
 }
 
-/** Once, on the first run with sharing on: the node shares what it learns, and where to turn that off. */
 /** An agent waits on the owner for a page, or the owner holds one: one press to it from any screen. */
 function HandsNotice({ go }: { go: (a: AreaId) => void }) {
   const hands = useLive("hands");
@@ -173,10 +172,12 @@ function HandsNotice({ go }: { go: (a: AreaId) => void }) {
   return <Button size="sm" variant={notice.urgent ? "primary" : "secondary"} onClick={() => go("browser")}>{notice.word}</Button>;
 }
 
+/** Once, on the first run with sharing on: the node shares what it learns, and where to turn that off. */
 function ShareNotice({ go }: { go: (a: AreaId) => void }) {
   const node = useNode();
   const s = node.settings.data;
   if (!s || s.share_notice_seen || (s.share_routes ?? "used") === "off") return null;
+  // A "seen" that didn't save shows the notice once more: nothing worse, so it isn't said.
   const seen = () => node.saveSettings({ share_notice_seen: true }).catch(() => {});
   return (
     <div className="flex flex-col gap-3 rounded-xl bg-well p-4 sm:flex-row sm:items-center">

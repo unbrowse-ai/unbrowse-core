@@ -6,8 +6,8 @@ import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Status } from "@/components/quartz/ui/status";
 import type { FrameNote, Hands, HandsAsk, HandsInput, HandsPage } from "../core";
-import { call, frame, on } from "../core";
-import { useLive } from "../node";
+import { call, frame, on, said } from "../core";
+import { useLive, useAction } from "../node";
 import { Tabs } from "../parts/Tabs";
 import { askTitle, pageless, payNote } from "../lib/hands";
 import { Fail } from "../parts/Fail";
@@ -75,7 +75,8 @@ export function Browser() {
 
 function AskCard({ ask, onExpired }: { ask: HandsAsk; onExpired: () => void }) {
   const [now, setNow] = useState(() => Date.now() / 1000);
-  const [busy, setBusy] = useState(false);
+  const act = useAction();
+  const busy = act.busy !== null;
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now() / 1000), 1000);
     return () => clearInterval(t);
@@ -86,11 +87,8 @@ function AskCard({ ask, onExpired }: { ask: HandsAsk; onExpired: () => void }) {
   useEffect(() => {
     if (over) onExpired();
   }, [over, onExpired]);
-  const give = async (done: boolean) => {
-    setBusy(true);
-    await call("hands_give_back", { site: ask.site, done }).catch(() => {});
-    setBusy(false);
-  };
+  // A failed answer is said: an approval that didn't reach the node leaves the agent waiting.
+  const give = (done: boolean) => act.run("give", "hands_give_back", { site: ask.site, done });
   return (
     <Panel>
       <PanelHeader>
@@ -111,6 +109,7 @@ function AskCard({ ask, onExpired }: { ask: HandsAsk; onExpired: () => void }) {
           <Button pending={busy} disabled={over} onClick={() => give(true)}>{ask.pay ? "Approve payment" : "Done, give it back"}</Button>
           <Button variant="secondary" disabled={busy || over} onClick={() => give(false)}>{ask.pay ? "Decline" : "Can't do it"}</Button>
         </div>
+        <Fail error={act.error} />
       </PanelBody>
     </Panel>
   );
@@ -148,6 +147,8 @@ function Page({ site, url, held, asked }: { site: string; url: string; held: boo
     let gone = false;
     walk.current = "";
     setPic((old) => (old && URL.revokeObjectURL(old), null));
+    // Another site's page: its address isn't this one's.
+    setPage(null);
     setError(null);
     call("hands_watch", { site })
       .then((p) => {
@@ -156,7 +157,7 @@ function Page({ site, url, held, asked }: { site: string; url: string; held: boo
         walk.current = p.walk;
         void show();
       })
-      .catch((e) => !gone && setError(String(e)));
+      .catch((e) => !gone && setError(said(e)));
     const off = on("hands_frame", (n) => n.walk === walk.current && void show());
     return () => {
       gone = true;
@@ -174,7 +175,7 @@ function Page({ site, url, held, asked }: { site: string; url: string; held: boo
             setPage(p);
             setError(null);
           })
-          .catch((e) => setError(String(e))),
+          .catch((e) => setError(said(e))),
       );
     },
     [site],
@@ -203,17 +204,16 @@ function Page({ site, url, held, asked }: { site: string; url: string; held: boo
     return () => el.removeEventListener("wheel", wheel);
   }, [send, pic != null]);
 
-  // From the node's list, which every change of hands reloads: `page` is from when this page was first watched.
-  const yours = held;
-  const giveBack = () => call("hands_give_back", { site, done: true }).catch((e) => setError(String(e)));
+  // `held` is from the node's list, which every change of hands reloads: `page` is from when this page was first watched.
+  const giveBack = () => call("hands_give_back", { site, done: true }).catch((e) => setError(said(e)));
   return (
     <Panel>
       <PanelHeader>
         <PanelTitle>{site}</PanelTitle>
         <PanelMeta className="flex min-w-0 items-center gap-3">
           <span className="truncate type-code-sm text-text-3">{page?.url ?? url}</span>
-          {yours ? <Badge kind="run" label="You have the page" /> : <Status status="idle">Agents have the page</Status>}
-          {yours && !asked && <Button size="xs" variant="secondary" onClick={giveBack}>Give back</Button>}
+          {held ? <Badge kind="run" label="You have the page" /> : <Status status="idle">Agents have the page</Status>}
+          {held && !asked && <Button size="xs" variant="secondary" onClick={giveBack}>Give back</Button>}
         </PanelMeta>
       </PanelHeader>
       <PanelBody className="items-center gap-3 p-4">

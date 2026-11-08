@@ -4,7 +4,7 @@ import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderRow, PageHe
 import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
 import type { CardLimit, Login, Session, VaultImport } from "../core";
-import { call } from "../core";
+import { said } from "../core";
 import { useAction, useLive } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Field";
@@ -250,19 +250,9 @@ function AddLogin({ onClose }: { onClose: () => void }) {
   const [account, setAccount] = useState("");
   const [kind, setKind] = useState<"derived" | "stored">("derived");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const act = useAction();
   async function add() {
-    setBusy(true);
-    setError(null);
-    try {
-      await call("vault_add", { site, account, kind, password: kind === "stored" ? password : null });
-      onClose();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
+    if ((await act.run("add", "vault_add", { site, account, kind, password: kind === "stored" ? password : null })) !== undefined) onClose();
   }
   return (
     <Dialog
@@ -272,7 +262,7 @@ function AddLogin({ onClose }: { onClose: () => void }) {
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button pending={busy} onClick={add} disabled={!site.trim() || !account.trim() || (kind === "stored" && !password)}>Add login</Button>
+          <Button pending={act.busy !== null} onClick={add} disabled={!site.trim() || !account.trim() || (kind === "stored" && !password)}>Add login</Button>
         </>
       }
     >
@@ -283,7 +273,7 @@ function AddLogin({ onClose }: { onClose: () => void }) {
       <Field label="Site" placeholder="github.com" value={site} onChange={(e) => setSite(e.target.value)} />
       <Field label="Account" placeholder="lewis@unbrowse.ai" value={account} onChange={(e) => setAccount(e.target.value)} />
       {kind === "stored" && <Field label="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />}
-      <Fail error={error} />
+      <Fail error={act.error} />
     </Dialog>
   );
 }
@@ -297,21 +287,14 @@ function SetLimit({ from, onClose }: { from: Partial<CardLimit>; onClose: () => 
   const [site, setSite] = useState(from.site ?? "");
   const [perPayment, setPerPayment] = useState(from.per_payment != null ? String(from.per_payment) : "");
   const [perDay, setPerDay] = useState(from.per_day != null ? String(from.per_day) : "");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  // What the window itself refuses before anything is sent: amounts it can't read.
+  const [invalid, setInvalid] = useState<string | null>(null);
+  const act = useAction();
   async function keep() {
     const got = limitArgs({ card, site, perPayment, perDay });
-    if ("error" in got) return setError(got.error);
-    setBusy(true);
-    setError(null);
-    try {
-      await call("card_limit", got.args);
-      onClose();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
+    if ("error" in got) return setInvalid(got.error);
+    setInvalid(null);
+    if ((await act.run("limit", "card_limit", got.args)) !== undefined) onClose();
   }
   return (
     <Dialog
@@ -322,7 +305,7 @@ function SetLimit({ from, onClose }: { from: Partial<CardLimit>; onClose: () => 
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button pending={busy} onClick={keep} disabled={!card.trim() || !site.trim() || !perPayment.trim()}>Keep limit</Button>
+          <Button pending={act.busy !== null} onClick={keep} disabled={!card.trim() || !site.trim() || !perPayment.trim()}>Keep limit</Button>
         </>
       }
     >
@@ -330,7 +313,7 @@ function SetLimit({ from, onClose }: { from: Partial<CardLimit>; onClose: () => 
       <Field label="Site" placeholder="shop.example" value={site} disabled={!!from.site} onChange={(e) => setSite(e.target.value)} />
       <Field label="A payment" inputMode="decimal" placeholder="25.00" value={perPayment} onChange={(e) => setPerPayment(e.target.value)} />
       <Field label="A day" inputMode="decimal" placeholder="Same as a payment" value={perDay} onChange={(e) => setPerDay(e.target.value)} />
-      <Fail error={error} />
+      <Fail error={invalid ?? act.error} />
     </Dialog>
   );
 }
@@ -338,19 +321,9 @@ function SetLimit({ from, onClose }: { from: Partial<CardLimit>; onClose: () => 
 /** A login's one-time code key, from the page where the site turned on two-step sign-in. */
 function CodeKey({ login, onClose }: { login: Login; onClose: () => void }) {
   const [key, setKey] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const act = useAction();
   async function keep() {
-    setBusy(true);
-    setError(null);
-    try {
-      await call("vault_code", { site: login.site, account: login.account, key });
-      onClose();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
+    if ((await act.run("code", "vault_code", { site: login.site, account: login.account, key })) !== undefined) onClose();
   }
   return (
     <Dialog
@@ -360,12 +333,12 @@ function CodeKey({ login, onClose }: { login: Login; onClose: () => void }) {
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button pending={busy} onClick={keep} disabled={!key.trim()}>{login.code ? "Replace code key" : "Keep code key"}</Button>
+          <Button pending={act.busy !== null} onClick={keep} disabled={!key.trim()}>{login.code ? "Replace code key" : "Keep code key"}</Button>
         </>
       }
     >
       <Field label="Code key" type="password" autoComplete="off" placeholder="otpauth://totp/… or JBSW Y3DP EHPK 3PXP" value={key} onChange={(e) => setKey(e.target.value)} />
-      <Fail error={error} />
+      <Fail error={act.error} />
     </Dialog>
   );
 }
@@ -382,21 +355,18 @@ function ImportLogins({ onClose }: { onClose: () => void }) {
   const file = useRef<HTMLInputElement>(null);
   const [name, setName] = useState<string | null>(null);
   const [done, setDone] = useState<VaultImport | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [unread, setUnread] = useState<string | null>(null);
+  const act = useAction();
   async function read(f: File | undefined) {
     if (!f) return;
-    setBusy(true);
-    setError(null);
     setName(f.name);
-    try {
-      setDone(await call("vault_import", { csv: await f.text() }));
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-      if (file.current) file.current.value = "";
-    }
+    setUnread(null);
+    const csv = await f.text().catch((e) => (setUnread(said(e)), null));
+    // The file, once read, isn't kept picked: choosing it again reads it again.
+    if (file.current) file.current.value = "";
+    if (csv === null) return;
+    const r = await act.run("import", "vault_import", { csv });
+    if (r !== undefined) setDone(r);
   }
   const left = (done?.skipped ?? []).reduce((n, s) => n + s.count, 0);
   return (
@@ -411,7 +381,7 @@ function ImportLogins({ onClose }: { onClose: () => void }) {
         ) : (
           <>
             <Button variant="secondary" onClick={onClose}>Cancel</Button>
-            <Button pending={busy} onClick={() => file.current?.click()}>Choose export file</Button>
+            <Button pending={act.busy !== null} onClick={() => file.current?.click()}>Choose export file</Button>
           </>
         )
       }
@@ -445,7 +415,7 @@ function ImportLogins({ onClose }: { onClose: () => void }) {
         </div>
       )}
       {!done && <p className="type-body text-text-2">If you export a file and stop here, delete it: it holds every password in plain text.</p>}
-      <Fail error={error} />
+      <Fail error={unread ?? act.error} />
     </Dialog>
   );
 }
