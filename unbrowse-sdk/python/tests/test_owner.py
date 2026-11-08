@@ -28,9 +28,9 @@ def _earn(a):
     """As the node does: on needs a budget above 0, which it never picks."""
     budget = a.get("budget_unb")
     if a["on"] and not (isinstance(budget, (int, float)) and budget > 0):
-        raise Refused(400, "Earn from routes I use needs a budget: the most UNB of your bond the node may stake (budget_unb, above 0).")
+        raise Refused(400, "Earn from routes I use needs a budget: the most UNB the node may stake (budget_unb, above 0).")
     SETTINGS["auto_stake_unb"] = budget if a["on"] else 0
-    return {"budget_unb": SETTINGS["auto_stake_unb"], "risk": "a fraud proof can take it"}
+    return {"budget_unb": SETTINGS["auto_stake_unb"], "risk": "nothing can take it"}
 
 
 COMMANDS = {
@@ -49,7 +49,7 @@ COMMANDS = {
     "hands_give_back": lambda a: {"site": a["site"], "answered": 1},
     "passkey_never": lambda a: a["site"],
     "set_pricing": lambda a: {"auto": a["auto"], "floor": a["floor"], "ceiling": a["ceiling"], "epoch": 3, "block": 120, "lines": 0},
-    "money": lambda a: {"balance": "12.50", "available_to_spend": "11.75", "needed_to_start": "0.00", "add_funds_url": "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", "payments": "open", "parts": {"at_address": "0.75", "kept_for_fees": "0.25", "deposit": "11.75", "account_deposit": None, "signed": "0.00"}, "agents": [{"index": 0, "name": "Your agents", "daily_limit": "5.00", "spent_today": "0.03", "pays_from": "node"}], "earnings": {"available": "0.00", "on_hold": "1.10", "security_hold": "0.00"}},
+    "money": lambda a: {"balance": "12.50", "available_to_spend": "11.75", "needed_to_start": "0.00", "add_funds_url": "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", "payments": "open", "parts": {"at_address": "0.75", "kept_for_fees": "0.25", "deposit": "11.75", "account_deposit": None, "signed": "0.00"}, "agents": [{"index": 0, "name": "Your agents", "daily_limit": "5.00", "spent_today": "0.03", "pays_from": "node"}], "earnings": {"available": "1.10", "staked": "0.00"}},
     "wallet": lambda a: (_ for _ in ()).throw(Refused(400, "the chain isn't up")),
     # Bounties, as the node answers them (a BountyDone, a BountyView): no chain behind them.
     "bounty_post": lambda a: {"id": 7, "did": "posted", "txs": ["0xpost"], "note": f'{a["amount"]} UNB on "{a["intent"]}"'},

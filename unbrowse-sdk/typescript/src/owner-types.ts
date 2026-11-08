@@ -23,7 +23,7 @@ export type Funding = W.Funding;
 /**
  * The Money screen, in dollars: one balance, what agents can spend, the smallest top-up that starts the node, each
  * agent's daily limit and spend today, earnings, and the page that adds funds. Every sum is a decimal string of USDC,
- * but `earnings.security_hold`, in UNB points.
+ * but `earnings.staked`, in UNB points.
  */
 export type Money = W.Money;
 /** The page that adds funds, opened in the owner's browser. */
@@ -64,7 +64,7 @@ export type OwnerCallResult = W.OwnerCallResult;
 
 /**
  * A line of the node's activity. `unb` is the amount that moved, signed: USDC (a fee, a deposit, a claim), except on a
- * `bond` line, where it is UNB. The name is the node's own, from before fees were USDC.
+ * `stake` line (or an older `bond` one), where it is UNB. The name is the node's own, from before fees were USDC.
  */
 export type Activity = W.Activity;
 
@@ -101,10 +101,12 @@ export type WalletGrant = W.WalletGrant;
 export type OwnerNodes = W.OwnerNodes;
 /** What the owner's wallet renews in one step before its grants run out. */
 export type WalletRenew = W.WalletRenew;
-/** What the wallet earned, by where it came from: its routes, serving and verifying. */
+/** What the wallet earned, by where it came from: serving, staking and the positions it holds. Nothing vests. */
 export type Earnings = W.Earnings;
-/** One source's earnings: earned, vesting, withdrawable, withdrawn, withheld into the bond, to collect, held. */
+/** One source's earnings: earned, and still to collect. */
 export type EarningsLine = W.EarningsLine;
+/** A stake position the wallet holds: an NFT holding stake on one route through its own wallet. */
+export type Position = W.Position;
 
 /** A passkey the node keeps for a site. Its credential and key never leave the vault. */
 export type Passkey = W.Passkey;
@@ -114,13 +116,14 @@ export type PasskeyArmed = W.PasskeyArmed;
 /** The node's own updates: the version running, the newest out, and one unpacked and waiting for a quiet moment. */
 export type UpdateStatus = W.UpdateStatus;
 
-/** The contracts a network runs on: the fee token (USDC), the bond token (UNB), their pool and Settlement. */
+/** The contracts a network runs on: the fee token (USDC), the stake token (UNB), their pool, Settlement and the route
+ * positions. */
 export type Deployment = W.Deployment;
 /** `network` is `devnet` or the live network's name. */
 export type ChainStatus = W.ChainStatus;
 /**
- * The owner's wallet on the chain. Fees, deposits, earnings and the fee are USDC (`held` is the wallet's USDC); the
- * bond and `unb_held` are UNB.
+ * The owner's wallet on the chain. Fees, deposits, earnings and the fee are USDC (`held` is the wallet's USDC); its
+ * stake and `unb_held` are UNB.
  */
 export type Wallet = W.Wallet;
 /** How each fee is split, in percent: the contributor, the site's escrow, the platform, the serving nodes and the burn. */
