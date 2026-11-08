@@ -126,9 +126,9 @@ impl ReattachedChrome {
             std::thread::sleep(Duration::from_millis(50));
         }
         // Chrome leads its own process group (see `try_launch_chrome`), which holds its helpers too.
+        #[cfg(unix)]
         // SAFETY: kill(2) takes plain integers and touches no memory of ours; this pid is the one the browser's own
         // endpoint named when it was reattached.
-        #[cfg(unix)]
         unsafe {
             libc::kill(-(self.pid as i32), libc::SIGKILL);
         }
