@@ -1401,6 +1401,11 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
             // Its body is served from here: callers fetch it, pay for it and run it themselves (R7.1).
             share::provide(node, &p.listing.content_id, true).await;
         }
+        // Under the owner's wallet, whose key this node doesn't hold: it waits for the wallet's signature
+        // (`listings_to_sign`), and spreads once the owner signs it (`listing_sign`).
+        None if listing::load_book(&node.chain).latest(&id).is_some_and(|k| !k.signed()) => {
+            eprintln!("listing: {id} waits for your wallet to sign it before it spreads")
+        }
         None => eprintln!("listing: {id} waits for the reserve's next root before it spreads"),
     }
     node.events.emit("activity", ());

@@ -11,10 +11,12 @@
 //! - **The deposit.** A voucher names its payer, and Settlement and every server check the agent against that payer's
 //!   grant and deposit. So a key the wallet granted pays from the wallet's deposit, which the owner funds and withdraws
 //!   from the wallet itself.
-//! - **The identity** (issue #184, which the owner decided against spec §76.2 item 1). A key the wallet granted pays,
-//!   and signs nothing else: a listing and fraud evidence are the wallet's own key's (`FraudCourt.signedFor`), so a
-//!   stolen node key costs at most its cap and never the wallet's bond. Each node lists, serves and earns under its own
-//!   wallet's identity (`listing::lister`).
+//! - **The identity** (R1.12, R6.1, R7.22). Every node linked to the wallet lists, serves and earns under the wallet's
+//!   one identity, so its entries, reputation, bond and payouts are the wallet's (`listing::lister`). A listing is
+//!   still signed by the wallet's own key, never by a key the wallet granted (issue #184, `FraudCourt.signedFor`): a
+//!   key the wallet granted pays and signs nothing else, so a stolen node key costs at most its cap and never the
+//!   wallet's bond. A node that doesn't hold the wallet's key keeps each listing until the owner's wallet signs it
+//!   (`to_sign`, `sign_listing`), as the wallet sends its own grants.
 //! - **Checks** (spec §76.2 item 2). The wallet stakes, and a line paid from its deposit is its check, whichever of its
 //!   keys signed the voucher: the node sends the check (`chain::check_lines`) naming the wallet as staker, with no
 //!   signature of the wallet's, since nothing links the line to another staker.
@@ -119,6 +121,38 @@ pub async fn grant(node: St<'_>) -> Result<Grant, String> {
     }
     let deposit_usdc = chain::spendable_usdc(&node.chain, w).await?;
     Ok(Grant { wallet: w.to_checksum(None), settlement: format!("{:#x}", d.settlement), deposit_usdc, calls })
+}
+
+/// `listings_to_sign`: the listings this node keeps for the owner's wallet to sign, each in plain words and as the
+/// typed data the wallet signs. Empty when the node lists under no wallet but its own.
+pub async fn to_sign(node: St<'_>) -> Result<Vec<crate::listing::ToSign>, String> {
+    crate::listing::to_sign(&node.chain, node.key()?).await
+}
+
+/// `listing_sign`: the owner's wallet's signature of the listing waiting under `id`. Only the wallet's own key signs
+/// it; an agent key's signature, or anyone else's, is refused (`listing::owner_signed`). Once signed it is put under a
+/// root and spread as any listing of this node's is.
+pub async fn sign_listing(node: St<'_>, id: &str, signature: &str) -> Result<serde_json::Value, String> {
+    let proven = crate::listing::sign_waiting(&node.chain, node.key()?, id, signature).await?;
+    let spread = proven.is_some();
+    if let Some(p) = proven {
+        crate::peers::provide(node, &p.listing.site).await;
+        crate::share::provide(node, &p.listing.content_id, true).await;
+    }
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "You".into(),
+        site: String::new(),
+        what: "Signed a listing with your wallet".into(),
+        kind: "key".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(if spread { "It is listed under your wallet's identity now.".into() } else { "It is listed under your wallet's identity once its root is posted.".into() }),
+    });
+    node.events.emit("activity", ());
+    Ok(serde_json::json!({ "id": id, "spread": spread }))
 }
 
 /// How long before a wallet's grant runs out the app asks the owner to renew it (§76.2 item 3): the week the node
@@ -405,13 +439,14 @@ mod tests {
         assert_eq!(chain::payer_of(n.keys.as_ref(), key.index, now).unwrap(), own, "unlinking brings it back");
     }
 
-    /// A node whose agent key the owner's wallet granted pays from the wallet's deposit, and still lists as itself,
-    /// signed by its own key: the grant is a spending cap and signs no listing, so a stolen node key can't put the
-    /// wallet's bond at stake (issue #184, as the owner decided it).
+    /// A node under the owner's wallet lists under the wallet's identity and never signs a listing itself: the listing
+    /// waits, under no root, until the wallet signs it. Its agent key, granted by the wallet and paying from its
+    /// deposit, can't sign it; the wallet's own signature puts it under a root, and a reader credits it to the wallet
+    /// (R1.12, issue #184). A devnet with no registry, so the identity is the wallet's address.
     /// `cargo test -p unbrowse-node-app owner_nodes -- --ignored`
     #[tokio::test]
     #[ignore = "needs Anvil"]
-    async fn a_node_paying_from_a_wallet_still_lists_with_its_own_key() {
+    async fn a_node_without_the_wallets_key_waits_for_the_owner_to_sign_each_listing() {
         use alloy::providers::Provider;
         use crate::testchain;
         let _one = testchain::one_at_a_time().await;
@@ -435,10 +470,41 @@ mod tests {
         agents::keep_granted(&n).await;
         let now = chain::current_epoch(&n.chain).await.unwrap();
         assert_eq!(chain::payer_of(n.keys.as_ref(), key.index, now).unwrap(), owner.address(), "the key pays from the wallet's deposit");
-        let own = chain::owner_address(n.keys.as_ref()).unwrap();
         let who = crate::listing::lister(&n.chain, n.keys.as_ref(), "a").await.unwrap();
-        assert_eq!((who.wallet, who.key.address()), (own, own), "the node lists under its own wallet, with its own key");
-        assert_eq!(crate::listing::lister_wallet(&n.chain, n.keys.as_ref()).await.unwrap(), own);
+        assert_eq!((who.wallet, who.agent_id.as_str(), who.key.is_none()), (owner.address(), format!("{:#x}", owner.address()).as_str(), true), "the wallet's identity, and no key of the node's signs for it");
+        assert_eq!(crate::listing::lister_wallet(&n.chain, n.keys.as_ref()).await.unwrap(), owner.address());
+
+        // The node lists a route: kept, unsigned, under no root, and asked of the owner.
+        chain::faucet(&n.chain, n.keys.as_ref(), 5.0).await.unwrap();
+        let route: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "route-items", "site": "shop.localtest.me", "what": "Search items", "method": "GET", "path": "/api/items",
+            "root": "http://shop.localtest.me:1/?q=lamps", "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
+            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "http://shop.localtest.me:1/api/items?q={q}", "needs_browser": false,
+                "response_shape": { "items": [{ "id": "number" }] }, "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] },
+        }))
+        .unwrap();
+        let body = crate::recipe::of_route(&route).unwrap();
+        let listed = crate::listing::publish(&n.chain, n.keys.as_ref(), "a", "route-items", "Search items", &body, 0.01).await.unwrap();
+        assert!(listed.is_none(), "it spreads nowhere before the wallet signs it");
+        let kept = crate::listing::load_book(&n.chain).latest("route-items").unwrap().clone();
+        assert!(kept.listing.sig.is_empty() && kept.root.is_none(), "never signed by the node, never under a root");
+        let asked = to_sign(&n).await.unwrap();
+        assert_eq!((asked.len(), asked[0].id.clone()), (1, format!("{:#x}", kept.leaf)));
+        assert!(asked[0].what.contains("shop.localtest.me") && asked[0].wallet == owner.address().to_checksum(None), "{}", asked[0].what);
+
+        // The agent key the wallet granted can't sign it; the wallet can.
+        let domain = chain::domain(&n.chain.deployed().unwrap());
+        let by_agent = kept.listing.clone().signed(&chain::agent_signer(n.keys.as_ref(), key.index).unwrap(), &domain).unwrap().sig;
+        let refused = sign_listing(&n, &asked[0].id, &by_agent).await.unwrap_err();
+        assert!(refused.contains("agent key"), "{refused}");
+        assert_eq!(to_sign(&n).await.unwrap().len(), 1, "still waiting");
+        let by_wallet = kept.listing.clone().signed(&owner, &domain).unwrap().sig;
+        assert_eq!(sign_listing(&n, &asked[0].id, &by_wallet).await.unwrap()["spread"], true);
+        assert!(to_sign(&n).await.unwrap().is_empty(), "nothing waits now");
+        let p = crate::listing::load_book(&n.chain).current().pop().expect("proven under a root");
+        let v = crate::listing::verify(&n.chain, &p).await.unwrap();
+        assert_eq!(v.contributor, owner.address(), "credited to the wallet, whose identity it lists under");
     }
 
     /// Two nodes signed in with one wallet share its deposit, each with its own agent key and cap, once the wallet sends

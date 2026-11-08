@@ -817,6 +817,23 @@ class LinkStart(TypedDict):
     opened: bool
 
 
+class ListingSigned(TypedDict):
+    id: str
+    spread: bool
+
+
+class ListingToSign(TypedDict):
+    id: str
+    route_id: str
+    site: str
+    description: str
+    version: int
+    price_usdc: Optional[float]
+    wallet: str
+    what: str
+    typed_data: Dict[str, Any]
+
+
 class _LoginRequired(TypedDict):
     ref: str
     site: str
@@ -1688,6 +1705,8 @@ OWNER_WEB: Dict[str, str] = {
     "link_status": "sent",
     "link_wallet": "asked",
     "list_route": "sent",
+    "listing_sign": "sent",
+    "listings_to_sign": "sent",
     "mark_broken": "sent",
     "money": "sent",
     "node_info": "sent",
@@ -2002,6 +2021,14 @@ class OwnerCommands:
     def list_route(self, id: str) -> KeptRoute:
         """Lists a route on the network at the node's fee, so other nodes' agents can fetch it."""
         return self.command("list_route", {"id": id})
+
+    def listing_sign(self, id: str, signature: str) -> ListingSigned:
+        """Hands the node the owner's wallet's signature of a listing listings_to_sign names, by its id. The node takes only the wallet's own signature, never an agent key's or anyone else's, then puts the listing under a root and spreads it under the wallet's identity. Signing sends no transaction."""
+        return self.command("listing_sign", {"id": id, "signature": signature})
+
+    def listings_to_sign(self) -> List[ListingToSign]:
+        """The listings this node keeps for the owner's wallet to sign. A node linked to the owner's wallet lists under the wallet's one identity, and only the wallet's own key signs a listing, never an agent key (issue #184), so a node that doesn't hold that key asks the owner to sign each one. Each is said in plain words and given as the EIP-712 typed data the wallet signs (eth_signTypedData_v4). Empty when the node lists under its own wallet."""
+        return self.command("listings_to_sign")
 
     def mark_broken(self, id: str, version: float) -> str:
         """Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers."""

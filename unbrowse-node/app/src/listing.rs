@@ -2,8 +2,10 @@
 //!
 //! A listing is the contributor's signed word that a body is theirs and on what terms: the route, the body's content
 //! identifier (`recipe::content_id`), the contributor's identity, the version and the version it supersedes, and a
-//! commitment to its terms (description, response shape, price). The owner key signs it as EIP-712 typed data under
-//! Settlement's domain (`chain::domain`), so a signature holds on one chain and for one deployment only.
+//! commitment to its terms (description, response shape, price). The identity's wallet's own key signs it as EIP-712
+//! typed data under Settlement's domain (`chain::domain`), so a signature holds on one chain and for one deployment only.
+//! Every node under one wallet lists under the wallet's identity (R1.12, R7.22): the node that holds the wallet's key
+//! signs as it lists, and any other keeps each listing until the owner's wallet signs it (`to_sign`, `sign_waiting`).
 //!
 //! Listing writes nothing to the chain (R2.15). Before a listing spreads, a root holding its leaf is posted (`postRoot`):
 //! by its node, when it pays its own gas (R2.19), or by the rewards reserve's poster, which posts one root an interval
@@ -327,20 +329,59 @@ pub async fn own_identity(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), na
     }
 }
 
-/// Who a node lists as, and the key it signs with (R2.14): the node's own wallet's identity, signed by that wallet's own
-/// key. A key the owner's wallet granted only spends within its cap (R1.20): a stolen one must not be able to sign two
-/// listings of one version and forfeit the wallet's bond, so it signs no listing and a node under a wallet lists as
-/// itself. The owner decided this on issue #184, reversing spec §76.2 item 1.
+/// Who a node lists as, and the key it signs with (R2.14, R1.12, R7.22): the identity of the wallet the owner confirmed
+/// for it (`link::confirmed`), so every node under one wallet lists, serves and earns under the wallet's one identity,
+/// its reputation, bond and payouts the wallet's (R6.1); else, with no wallet linked, its own. A listing is signed by
+/// the identity's wallet's own key, never a key the wallet granted (issue #184, `FraudCourt.signedFor`): a node that
+/// holds that key signs as it lists, and one that doesn't keeps the listing until the owner's wallet signs it
+/// (`to_sign`, `sign_waiting`), as the wallet sends its own grants (`owner_nodes`).
 pub struct Lister {
     pub agent_id: String,
     /// The wallet the identity's entries are credited to.
     pub wallet: Address,
-    pub key: PrivateKeySigner,
+    /// The wallet's own key, when this node holds it: `None` when the owner's wallet signs each listing itself.
+    pub key: Option<PrivateKeySigner>,
 }
 
 pub async fn lister(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str) -> Result<Lister, String> {
     let key = chain::owner_signer(keys)?;
-    Ok(Lister { agent_id: own_identity(chain, keys, name).await?, wallet: key.address(), key })
+    if let Some((wallet, agent_id)) = wallet_identity(chain, keys, key.address()).await? {
+        return Ok(Lister { agent_id, wallet, key: None });
+    }
+    Ok(Lister { agent_id: own_identity(chain, keys, name).await?, wallet: key.address(), key: Some(key) })
+}
+
+/// The wallet whose identity a node lists under, when it isn't the node's own (R1.12): the one the owner confirmed for
+/// it, `confirmed`. Only a confirmed wallet: what lists under a wallet earns for it, and a link file is no more than
+/// this user's other programs can write. A node whose own key is that wallet is the node that holds the wallet's key,
+/// and lists as it always has.
+pub fn shared_wallet(own: Address, confirmed: Option<Address>) -> Option<Address> {
+    confirmed.filter(|w| *w != own)
+}
+
+/// The owner's wallet and its identity, when this node lists under them (`shared_wallet`). A wallet that holds no
+/// identity yet has nothing to list under: the node lists under its own until the wallet registers one.
+async fn wallet_identity(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), own: Address) -> Result<Option<(Address, String)>, String> {
+    let Some(w) = shared_wallet(own, crate::link::confirmed(keys)) else { return Ok(None) };
+    let agent_id = match erc8004::registry_of(chain) {
+        Some(_) => erc8004::identity_of(chain, w).await?,
+        None => Some(format!("{w:#x}")),
+    };
+    Ok(agent_id.map(|a| (w, a)))
+}
+
+/// The first version a node takes for a route under an identity (R2.14). The node that holds the identity's key starts
+/// at 1. Every other node under the identity starts at a place of its own, drawn from its own address, so two nodes that
+/// learned one route never sign two bodies under one version of it: that pair, signed by one wallet, is the fraud R6.15
+/// (a) takes the wallet's whole bond for. Each place holds 2^32 versions and stays under 2^52, so a version still reads
+/// exactly as a JavaScript number.
+pub fn first_version(own: Address, shared: bool) -> u64 {
+    if !shared {
+        return 1;
+    }
+    let a = own.as_slice();
+    let place = (u32::from_be_bytes([0, a[0], a[1], a[2]]) >> 4).max(1);
+    (u64::from(place) << 32) + 1
 }
 
 /// Who can write a route's entry on the chain, read from the entry as the chain has it: `(contributor, live)`.
@@ -391,10 +432,11 @@ pub fn mend(local_live: bool, on_chain: Option<(Address, bool)>, me: Address, wa
     }
 }
 
-/// The wallet this node's listings are credited to (`lister`): its own, since no key a wallet granted signs a listing
-/// (issue #184). Registers nothing.
-pub async fn lister_wallet(_chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Address, String> {
-    chain::owner_address(keys)
+/// The wallet this node's listings are credited to (`lister`): the owner's wallet when the node lists under it, else
+/// its own. Registers nothing.
+pub async fn lister_wallet(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Address, String> {
+    let own = chain::owner_address(keys)?;
+    Ok(wallet_identity(chain, keys, own).await?.map_or(own, |(w, _)| w))
 }
 
 /// Checks a listing read from another node, or this node's own (R2.15): its signature is its contributor identity's
@@ -454,13 +496,22 @@ pub async fn price(chain: &chain::Chain, contributor: Address, listing: &SignedL
 
 // ---- this node's own listings ----
 
-/// One listing this node signed, with the root it was posted under once it is.
+/// One listing this node signed, with the root it was posted under once it is. A listing under an identity whose key
+/// the node doesn't hold is kept with no signature until the owner's wallet signs it (`sign_waiting`): its leaf is
+/// already its own, since the digest leaves the signature out, and it goes under no root before it is signed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Kept {
     pub listing: SignedListing,
     pub leaf: FixedBytes<32>,
     #[serde(default)]
     pub root: Option<FixedBytes<32>>,
+}
+
+impl Kept {
+    /// Whether it carries its signature yet.
+    pub fn signed(&self) -> bool {
+        !self.listing.sig.is_empty()
+    }
 }
 
 /// A root this node posted, with its leaf list.
@@ -515,11 +566,13 @@ impl Book {
     /// The version a listing of `content_id` for `route_id` takes, and the one it supersedes: the next after this
     /// node's latest for the route, or `None` when the latest already lists that very body.
     pub fn next_version(&self, route_id: &str, content_id: &str) -> Option<(u64, Option<String>)> {
-        match self.latest(route_id) {
-            Some(k) if k.listing.content_id == content_id => None,
-            Some(k) => Some((k.listing.version + 1, Some(k.listing.content_id.clone()))),
-            None => Some((1, None)),
-        }
+        next_after(self.latest(route_id), content_id, 1)
+    }
+
+    /// The newest version this node signed, or keeps for the owner's wallet to sign, for a route under identity
+    /// `agent_id`: a node that came to list under its owner's wallet starts that identity's versions afresh.
+    pub fn latest_as(&self, route_id: &str, agent_id: &str) -> Option<&Kept> {
+        self.listings.iter().filter(|k| k.listing.route_id == route_id && k.listing.agent_id == agent_id).max_by_key(|k| k.listing.version)
     }
 
     /// The newest version this node signed for a route.
@@ -537,6 +590,9 @@ impl Book {
 
     /// A kept listing with its place and proof, from its root's leaf list.
     pub fn proven(&self, k: &Kept) -> Option<Proven> {
+        if !k.signed() {
+            return None;
+        }
         let root = k.root?;
         let posted = self.roots.iter().find(|p| p.root == root)?;
         let at = posted.leaves.iter().position(|l| *l == k.leaf)?;
@@ -575,6 +631,166 @@ pub async fn contest(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Resu
         }
     }
     Ok(moved)
+}
+
+// ---- listings the owner's wallet signs ----
+
+/// A listing waiting for the owner's wallet to sign it: this node lists under the wallet's identity and doesn't hold
+/// its key (`lister`), so the wallet signs each listing itself, as it sends each grant (`owner_nodes`). The window
+/// shows it in plain words, and the sign-in page has the wallet sign `typed_data`; a wallet of the owner's own signs
+/// the same (`eth_signTypedData_v4`). Signing sends no transaction.
+#[derive(Clone, Debug, Serialize)]
+pub struct ToSign {
+    /// The listing's leaf: what `sign_waiting` takes its signature by.
+    pub id: String,
+    pub route_id: String,
+    pub site: String,
+    pub description: String,
+    pub version: u64,
+    /// The least a use pays, in USDC, when it lists a price.
+    pub price_usdc: Option<f64>,
+    /// The wallet that signs it: the identity's.
+    pub wallet: String,
+    /// What signing it does, said plainly.
+    pub what: String,
+    /// The listing as EIP-712 typed data: what the wallet signs.
+    pub typed_data: Value,
+}
+
+/// The listing's fields as EIP-712 types them (`typed::Listing`), in order.
+const LISTING_FIELDS: [(&str, &str); 7] =
+    [("routeId", "string"), ("site", "string"), ("contentId", "string"), ("agentId", "string"), ("version", "uint64"), ("supersedes", "string"), ("terms", "bytes32")];
+
+/// `l` as the typed data a wallet signs (EIP-712, `eth_signTypedData_v4`) under deployment `d`'s domain: the digest
+/// it makes is `l.digest`. The version goes as a decimal string, so no reader rounds it.
+pub fn typed_data(l: &SignedListing, d: &chain::Deployment) -> Value {
+    let domain = chain::domain(d);
+    let field = |(name, kind): &(&str, &str)| serde_json::json!({ "name": name, "type": kind });
+    serde_json::json!({
+        "types": {
+            "EIP712Domain": [("name", "string"), ("version", "string"), ("chainId", "uint256"), ("verifyingContract", "address")].iter().map(field).collect::<Vec<_>>(),
+            "Listing": LISTING_FIELDS.iter().map(field).collect::<Vec<_>>(),
+        },
+        "primaryType": "Listing",
+        "domain": {
+            "name": domain.name.as_deref(),
+            "version": domain.version.as_deref(),
+            "chainId": d.chain_id,
+            "verifyingContract": format!("{:#x}", d.settlement),
+        },
+        "message": {
+            "routeId": l.route_id,
+            "site": l.site,
+            "contentId": l.content_id,
+            "agentId": l.agent_id,
+            "version": l.version.to_string(),
+            "supersedes": l.supersedes.clone().unwrap_or_default(),
+            "terms": format!("{:#x}", l.terms_hash()),
+        },
+    })
+}
+
+/// What the owner is shown before signing `l`: the site and the route's words as the node keeps them, with nothing in
+/// them that reads other than it shows (`owner_dialog::plain`), since an agent's words may be among them.
+fn said(l: &SignedListing, price_usdc: Option<f64>, wallet: Address) -> String {
+    let words: String = crate::owner_dialog::plain(&l.terms.description).replace('\n', " ").chars().take(120).collect();
+    let site: String = crate::owner_dialog::plain(&l.site).replace('\n', " ").chars().take(80).collect();
+    let price = price_usdc.map(|p| format!(", at {p} USDC or more a use")).unwrap_or_default();
+    format!(
+        "Share your route on {site}, \"{words}\"{price}, under your wallet's identity. Other agents can then find it, and each use pays {wallet:#x}. Signing sends no transaction and costs nothing; your wallet signs it, and no agent key can."
+    )
+}
+
+/// The listings waiting for the owner's wallet to sign them: the newest of each route under the wallet's identity,
+/// none signed yet. Empty when this node lists under no wallet but its own.
+pub async fn to_sign(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<ToSign>, String> {
+    let Ok(d) = chain.deployed() else { return Ok(vec![]) };
+    let Some((wallet, agent_id)) = wallet_identity(chain, keys, chain::owner_address(keys)?).await? else { return Ok(vec![]) };
+    let book = load_book(chain);
+    Ok(waiting_in(&book, &agent_id)
+        .into_iter()
+        .map(|k| {
+            let l = &k.listing;
+            let price_usdc = l.terms.price.units().map(|u| d.usdc_f(u));
+            ToSign {
+                id: format!("{:#x}", k.leaf),
+                route_id: l.route_id.clone(),
+                site: l.site.clone(),
+                description: l.terms.description.clone(),
+                version: l.version,
+                price_usdc,
+                wallet: wallet.to_checksum(None),
+                what: said(l, price_usdc, wallet),
+                typed_data: typed_data(l, &d),
+            }
+        })
+        .collect())
+}
+
+/// The listings of `book` under `agent_id` that wait for a signature: each route's newest, when it has none. An older
+/// version a newer one replaced before anyone signed it is never asked for.
+fn waiting_in<'a>(book: &'a Book, agent_id: &str) -> Vec<&'a Kept> {
+    let mut routes: Vec<&str> = book.listings.iter().filter(|k| !k.signed() && k.listing.agent_id == agent_id).map(|k| k.listing.route_id.as_str()).collect();
+    routes.sort();
+    routes.dedup();
+    routes.into_iter().filter_map(|r| book.latest_as(r, agent_id)).filter(|k| !k.signed()).collect()
+}
+
+/// Whether a signature that recovers to `signer` signs a listing of the identity whose wallet is `wallet` (R2.14): only
+/// the wallet's own key does. `granted` is whether `signer` is a key the wallet granted, an agent key: it only pays, up
+/// to its cap (R1.20), so it never signs, and never approves, a listing (issue #184).
+pub fn owner_signed(signer: Address, wallet: Address, granted: bool) -> Result<(), String> {
+    match (signer == wallet, granted) {
+        (true, _) => Ok(()),
+        (false, true) => Err(format!("that signature is an agent key's ({signer:#x}): an agent key only pays, and can't sign or approve a listing. Sign it with your wallet {wallet:#x} itself")),
+        (false, false) => Err(format!("that signature is {signer:#x}'s, not your wallet {wallet:#x}'s: only the wallet whose identity the listing names signs it")),
+    }
+}
+
+/// `sig` as a listing carries it: hex with its 0x, and the recovery byte as 27 or 28, which the chain's check reads
+/// (a wallet may answer 0 or 1).
+fn listing_sig(sig: &str) -> Result<String, String> {
+    let hex_part = sig.trim().strip_prefix("0x").unwrap_or(sig.trim());
+    let mut bytes = hex::decode(hex_part).map_err(|_| "the signature isn't hex")?;
+    if bytes.len() != 65 {
+        return Err(format!("a signature is 65 bytes, this one {}", bytes.len()));
+    }
+    if bytes[64] < 27 {
+        bytes[64] += 27;
+    }
+    Ok(format!("0x{}", hex::encode(bytes)))
+}
+
+/// Takes the owner's wallet's signature `sig` of the listing waiting under `id` (`to_sign`), and puts it under a root
+/// as any listing of this node's is (`post_pending`). The signature must be the wallet's own (`owner_signed`), and the
+/// node must still list under that wallet. Returns the listing as it now spreads, or `None` while it waits for a root.
+pub async fn sign_waiting(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), id: &str, sig: &str) -> Result<Option<Proven>, String> {
+    let d = chain.deployed()?;
+    let domain = chain::domain(&d);
+    let leaf: FixedBytes<32> = id.trim().parse().map_err(|_| format!("{id} isn't a listing's id"))?;
+    let shared = wallet_identity(chain, keys, chain::owner_address(keys)?).await?;
+    let _held = BOOK.lock().await;
+    let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
+    let at = book
+        .listings
+        .iter()
+        .position(|k| k.leaf == leaf && !k.signed())
+        .ok_or_else(|| format!("no listing of this node's waits for a signature under {id}: it was signed already, or it isn't one of this node's"))?;
+    let mut l = book.listings[at].listing.clone();
+    if shared.as_ref().map(|(_, a)| a.as_str()) != Some(l.agent_id.as_str()) {
+        return Err("this node no longer lists under the wallet whose identity that listing names, so it isn't signed".into());
+    }
+    l.sig = listing_sig(sig)?;
+    let signer = l.signer(&domain)?;
+    let wallet = identity_key(chain, &l.agent_id).await?;
+    let granted = signer != wallet && chain::agent_terms(chain, wallet, signer).await?.is_some();
+    owner_signed(signer, wallet, granted)?;
+    book.listings[at].listing = l;
+    store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
+    // Signed and kept: a root that can't be posted now is posted by the next pass (`adopt_reserve_roots`).
+    post_pending(chain, keys, &mut book).await?;
+    store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
+    Ok(book.proven(&book.listings[at]))
 }
 
 // ---- listings this node read from others, kept for the claims that first show them ----
@@ -658,11 +874,23 @@ pub async fn republish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name:
     publish_as(chain, keys, name, route_id, description, recipe, fee, true).await
 }
 
-/// The version a listing of `content_id` on `terms` takes for `route_id`, and the one it supersedes, or `None` when
-/// the latest already says all of it. `again` is a listing withdrawn and now put back.
-fn next_listing(book: &Book, route_id: &str, content_id: &str, terms: &Terms, again: bool) -> Option<(u64, Option<String>)> {
-    book.next_version(route_id, content_id).or_else(|| {
-        let k = book.latest(route_id)?;
+/// The version after `latest` for `content_id`, and the one it supersedes: `first` when there is none, `None` when
+/// `latest` already lists that very body.
+fn next_after(latest: Option<&Kept>, content_id: &str, first: u64) -> Option<(u64, Option<String>)> {
+    match latest {
+        Some(k) if k.listing.content_id == content_id => None,
+        Some(k) => Some((k.listing.version + 1, Some(k.listing.content_id.clone()))),
+        None => Some((first, None)),
+    }
+}
+
+/// The version a listing of `content_id` on `terms` takes for `route_id` under identity `agent_id`, and the one it
+/// supersedes, or `None` when the latest already says all of it. `again` is a listing withdrawn and now put back;
+/// `first` is where the node's versions of the route start under that identity (`first_version`).
+fn next_listing(book: &Book, route_id: &str, content_id: &str, terms: &Terms, again: bool, agent_id: &str, first: u64) -> Option<(u64, Option<String>)> {
+    let latest = book.latest_as(route_id, agent_id);
+    next_after(latest, content_id, first).or_else(|| {
+        let k = latest?;
         // The same body on terms that changed (a listing from before listed no price) is listed again as a new version.
         (again || k.listing.terms != *terms).then(|| (k.listing.version + 1, Some(k.listing.content_id.clone())))
     })
@@ -687,9 +915,10 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     let fee = if on_chain > 0.0 { on_chain } else { fee };
     let price = if fee > 0.0 { Price::listed(d.fee_units(fee)) } else { Price::default() };
     let terms = Terms { description: description.into(), response: bounded_shape(recipe.response.clone()), price };
+    let first = first_version(chain::owner_address(keys)?, who.key.is_none());
     let _held = BOOK.lock().await;
     let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
-    if let Some((version, supersedes)) = next_listing(&book, route_id, &content_id, &terms, again) {
+    if let Some((version, supersedes)) = next_listing(&book, route_id, &content_id, &terms, again, &agent_id, first) {
         let listing = SignedListing {
             route_id: route_id.into(),
             site: recipe.site.clone(),
@@ -699,8 +928,13 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
             supersedes,
             terms,
             sig: String::new(),
-        }
-        .signed(&who.key, &domain)?;
+        };
+        // Signed now by the identity's own key when this node holds it; else kept for the owner's wallet to sign
+        // (`to_sign`), and spread nowhere until it has.
+        let listing = match &who.key {
+            Some(key) => listing.signed(key, &domain)?,
+            None => listing,
+        };
         let leaf = listing.leaf(&domain);
         book.listings.push(Kept { listing, leaf, root: None });
         store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
@@ -715,7 +949,7 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
 /// uses it, and takes any root it has posted holding them; else posts one root over them itself and records it with its
 /// leaf list. A post that failed before is made again here, with whatever was signed since.
 async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &mut Book) -> Result<(), String> {
-    let leaves: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none()).map(|k| k.leaf).collect();
+    let leaves: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none() && k.signed()).map(|k| k.leaf).collect();
     if leaves.is_empty() {
         return Ok(());
     }
@@ -726,7 +960,7 @@ async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
     }
     let (root, _) = positional(&leaves);
     let (tx, block) = chain::post_root(chain, keys, root).await?;
-    for k in book.listings.iter_mut().filter(|k| k.root.is_none()) {
+    for k in book.listings.iter_mut().filter(|k| k.root.is_none() && leaves.contains(&k.leaf)) {
         k.root = Some(root);
     }
     book.roots.push(Posted { root, leaves, block, tx });
@@ -738,14 +972,14 @@ async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
 async fn adopt(chain: &chain::Chain, book: &mut Book, roots: &[Posted]) -> Vec<FixedBytes<32>> {
     let mut placed = Vec::new();
     for r in roots {
-        if !book.listings.iter().any(|k| k.root.is_none() && r.leaves.contains(&k.leaf)) || positional(&r.leaves).0 != r.root {
+        if !book.listings.iter().any(|k| k.root.is_none() && k.signed() && r.leaves.contains(&k.leaf)) || positional(&r.leaves).0 != r.root {
             continue;
         }
         let Ok(block) = chain::root_block(chain, r.root).await else { continue };
         if block == 0 {
             continue;
         }
-        for k in book.listings.iter_mut().filter(|k| k.root.is_none() && r.leaves.contains(&k.leaf)) {
+        for k in book.listings.iter_mut().filter(|k| k.root.is_none() && k.signed() && r.leaves.contains(&k.leaf)) {
             k.root = Some(r.root);
             placed.push(k.leaf);
         }
@@ -764,7 +998,7 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
     let Ok(d) = chain.deployed() else { return Ok(vec![]) };
     let _held = BOOK.lock().await;
     let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
-    let waiting: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none()).map(|k| k.leaf).collect();
+    let waiting: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none() && k.signed()).map(|k| k.leaf).collect();
     if waiting.is_empty() {
         return Ok(vec![]);
     }
@@ -836,8 +1070,8 @@ mod tests {
         let terms = Terms { description: "search".into(), response: None, price: Price::default() };
         let listing = SignedListing { route_id: "r1".into(), site: "shop.example".into(), content_id: "sha256:ab".into(), agent_id: "7".into(), version: 2, supersedes: None, terms: terms.clone(), sig: String::new() };
         let book = Book { listings: vec![Kept { listing, leaf: FixedBytes::ZERO, root: None }], ..Book::default() };
-        assert_eq!(next_listing(&book, "r1", "sha256:ab", &terms, false), None, "listing it again changes nothing");
-        assert_eq!(next_listing(&book, "r1", "sha256:ab", &terms, true), Some((3, Some("sha256:ab".into()))));
+        assert_eq!(next_listing(&book, "r1", "sha256:ab", &terms, false, "7", 1), None, "listing it again changes nothing");
+        assert_eq!(next_listing(&book, "r1", "sha256:ab", &terms, true, "7", 1), Some((3, Some("sha256:ab".into()))));
     }
 
     /// A withdrawal recovers to the key that signed it, and only for the entry, body and time it names.
@@ -1030,5 +1264,115 @@ mod tests {
         let cut = bounded_shape(Some(deep)).unwrap();
         assert!(recipe::canonical_json(&cut).len() <= MAX_SHAPE_BYTES);
         assert_eq!(cut, serde_json::json!({ "data": "object" }));
+    }
+
+    /// A node lists under the wallet its owner confirmed, whichever node it is, so every node of the wallet lists under
+    /// one identity (R1.12, R7.22); the node whose own key is that wallet, and a node with no wallet confirmed, list as
+    /// themselves.
+    #[test]
+    fn two_nodes_under_one_wallet_list_under_one_identity() {
+        let (a, b, w) = (Address::repeat_byte(0xa1), Address::repeat_byte(0xb2), Address::repeat_byte(0xc3));
+        assert_eq!((shared_wallet(a, Some(w)), shared_wallet(b, Some(w))), (Some(w), Some(w)), "both under the wallet");
+        assert_eq!(shared_wallet(w, Some(w)), None, "the node holding the wallet's key lists as it always has");
+        assert_eq!(shared_wallet(a, None), None, "no wallet confirmed: its own");
+    }
+
+    /// Two nodes under one wallet that learned one route never sign two bodies under one version of it, which would be
+    /// the wallet's equivocation (R6.15 (a)): each starts at a place of its own, 2^32 versions from any other's and from
+    /// the wallet node's own, and every version still reads exactly as a JavaScript number.
+    #[test]
+    fn two_nodes_under_one_wallet_never_take_one_version_of_a_route() {
+        let (a, b) = (Address::repeat_byte(0xa1), Address::repeat_byte(0xb2));
+        let (fa, fb) = (first_version(a, true), first_version(b, true));
+        assert_eq!(first_version(a, false), 1, "the wallet's own node, or a node listing as itself");
+        assert!(fa.abs_diff(fb) >= 1 << 32 && fa > 1 << 32 && fb > 1 << 32, "{fa} {fb}");
+        assert!(fa < 1 << 53 && fb < 1 << 53, "{fa} {fb}");
+        assert!(first_version(Address::ZERO, true) > 1 << 32, "no address takes the wallet node's place");
+        // Versions run on from the node's own place, per identity: one listed as itself before starts afresh.
+        let terms = Terms { description: "search".into(), response: None, price: Price::default() };
+        let mut own = listing(3);
+        own.agent_id = "7".into();
+        let book = Book { listings: vec![Kept { listing: own, leaf: FixedBytes::ZERO, root: None }], ..Book::default() };
+        assert_eq!(next_listing(&book, "a1b2c3", "sha256:ff", &terms, false, "9", fa), Some((fa, None)), "the wallet's first");
+        assert_eq!(next_listing(&book, "a1b2c3", "sha256:ff", &terms, false, "7", 1).map(|v| v.0), Some(4), "its own goes on");
+    }
+
+    /// Only the wallet's own key signs a listing: a key the wallet granted (an agent key) neither signs nor approves one,
+    /// and nor does any other key (issue #184).
+    #[test]
+    fn an_agent_key_can_never_sign_or_approve_a_listing() {
+        let (wallet, agent) = (PrivateKeySigner::random(), PrivateKeySigner::random());
+        let d = domain(5042002, Address::repeat_byte(0x11));
+        let by_agent = listing(1).signed(&agent, &d).unwrap().signer(&d).unwrap();
+        assert!(owner_signed(by_agent, wallet.address(), true).unwrap_err().contains("agent key"));
+        assert!(owner_signed(by_agent, wallet.address(), false).is_err(), "nor any key the wallet never granted");
+        let by_wallet = listing(1).signed(&wallet, &d).unwrap().signer(&d).unwrap();
+        assert_eq!(owner_signed(by_wallet, wallet.address(), false), Ok(()));
+        // A wallet's answer with its recovery byte as 0 or 1 reads as the chain takes it.
+        let sig = listing(1).signed(&wallet, &d).unwrap().sig;
+        let mut low = hex::decode(&sig[2..]).unwrap();
+        low[64] -= 27;
+        assert_eq!(listing_sig(&hex::encode(low)).unwrap(), sig);
+        assert!(listing_sig("0x1234").is_err());
+    }
+
+    /// A listing waiting for the owner's wallet goes under no root and never spreads; only each route's newest is asked
+    /// for, and once signed it is a listing like any other.
+    #[test]
+    fn a_node_without_the_wallets_key_never_signs_a_listing_and_waits_for_the_owner() {
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let waiting = |route: &str, v: u64| {
+            let mut l = listing(v);
+            l.route_id = route.into();
+            l.agent_id = "9".into();
+            l.content_id = format!("sha256:{:064x}", v);
+            let leaf = l.leaf(&d);
+            Kept { listing: l, leaf, root: Some(leaf) }
+        };
+        let mut book = Book { listings: vec![waiting("r1", 1), waiting("r1", 2), waiting("r2", 1)], ..Book::default() };
+        book.roots = book.listings.iter().map(|k| Posted { root: k.leaf, leaves: vec![k.leaf], block: 1, tx: "0x".into() }).collect();
+        assert!(book.listings.iter().all(|k| book.proven(k).is_none()), "no signature: never proven, whatever root it names");
+        assert!(book.current().is_empty());
+        let asked: Vec<(String, u64)> = waiting_in(&book, "9").iter().map(|k| (k.listing.route_id.clone(), k.listing.version)).collect();
+        assert_eq!(asked, vec![("r1".into(), 2), ("r2".into(), 1)], "each route's newest");
+        assert!(waiting_in(&book, "7").is_empty(), "another identity's are never asked for");
+        let wallet = PrivateKeySigner::random();
+        book.listings[1].listing = book.listings[1].listing.clone().signed(&wallet, &d).unwrap();
+        assert!(book.proven(&book.listings[1]).is_some(), "signed, it is proven under its root");
+        assert_eq!(waiting_in(&book, "9").len(), 1, "r2 still waits");
+    }
+
+    /// The typed data a wallet signs makes the listing's own digest: the same types, in order, and the same values,
+    /// the version as a string no JavaScript number rounds.
+    #[test]
+    fn the_typed_data_a_wallet_signs_makes_the_listings_own_digest() {
+        use std::borrow::Cow;
+        let dep = chain::Deployment { chain_id: 5042002, settlement: Address::repeat_byte(0x11), ..Default::default() };
+        let mut l = listing(first_version(Address::repeat_byte(0xab), true));
+        l.supersedes = Some("sha256:00".into());
+        let t = typed_data(&l, &dep);
+        let fields = |name: &str| t["types"][name].as_array().unwrap().iter().map(|f| format!("{} {}", f["type"].as_str().unwrap(), f["name"].as_str().unwrap())).collect::<Vec<_>>().join(",");
+        assert_eq!(format!("Listing({})", fields("Listing")), typed::Listing::eip712_encode_type());
+        assert_eq!(fields("EIP712Domain"), "string name,string version,uint256 chainId,address verifyingContract");
+        assert_eq!(t["primaryType"], "Listing");
+        let (m, dm) = (&t["message"], &t["domain"]);
+        let text = |v: &Value| v.as_str().unwrap().to_string();
+        let rebuilt = typed::Listing {
+            routeId: text(&m["routeId"]),
+            site: text(&m["site"]),
+            contentId: text(&m["contentId"]),
+            agentId: text(&m["agentId"]),
+            version: text(&m["version"]).parse().unwrap(),
+            supersedes: text(&m["supersedes"]),
+            terms: text(&m["terms"]).parse().unwrap(),
+        };
+        let domain = Eip712Domain::new(
+            Some(Cow::Owned(text(&dm["name"]))),
+            Some(Cow::Owned(text(&dm["version"]))),
+            Some(alloy::primitives::U256::from(dm["chainId"].as_u64().unwrap())),
+            Some(text(&dm["verifyingContract"]).parse().unwrap()),
+            None,
+        );
+        assert_eq!(rebuilt.eip712_signing_hash(&domain), l.digest(&chain::domain(&dep)));
     }
 }

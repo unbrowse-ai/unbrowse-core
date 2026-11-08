@@ -379,6 +379,14 @@ pub fn types() -> Map<String, Value> {
                 "keys": list(obj(json!({ "agent": s(), "cap_usdc": num(), "expiry": int(), "revoked": yes(), "spent_usdc": num(), "this_node": yes(), "name": s_null() }), &["agent", "cap_usdc", "expiry", "revoked", "spent_usdc", "this_node", "name"])),
             })),
         ),
+        (
+            "ListingToSign",
+            all(json!({
+                "id": s(), "route_id": s(), "site": s(), "description": s(), "version": int(), "price_usdc": num_null(), "wallet": s(), "what": s(),
+                "typed_data": { "type": "object" },
+            })),
+        ),
+        ("ListingSigned", all(json!({ "id": s(), "spread": yes() }))),
         ("Earning", all(json!({ "budget_unb": num(), "risk": s() }))),
         (
             "Passkey",
