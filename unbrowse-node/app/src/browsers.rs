@@ -328,7 +328,7 @@ fn unpanicked<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> 
 
 /// Fetches what the browser lacks ([`install`]) on its own thread; the window hears `browser` when it starts and when
 /// it ends. A fetch already running is left to finish.
-pub fn download(node: Arc<crate::Node>) {
+pub fn download(node: Arc<crate::node::Node>) {
     {
         let mut d = DOWNLOAD.locked();
         if d.running {
@@ -665,7 +665,7 @@ const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
 
 /// Makes the browser ready for `need`, as `how` allows: fetched first when it lacks a part, `how` is `Auto` and the
 /// owner lets the node fetch it (`fetch_browser`). Blocking: run it off the async threads.
-pub fn ensure(node: &Arc<crate::Node>, need: Need, how: Use) -> Result<(), Missing> {
+pub fn ensure(node: &Arc<crate::node::Node>, need: Need, how: Use) -> Result<(), Missing> {
     apply();
     match step(how, &lacking(need), fetch_allowed()) {
         Step::Ready => return Ok(()),

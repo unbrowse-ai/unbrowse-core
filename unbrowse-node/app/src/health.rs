@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::{chain, update, Node};
+use crate::{chain, update};
+use crate::node::Node;
 use crate::sync::Locked;
 
 /// One part of readiness: whether it is up, and what it is or why not, in a line.
@@ -107,7 +108,7 @@ pub static JOIN_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(
 /// and its owner keeps it on. A local node joins nothing.
 fn on_network(n: &Node) -> bool {
     let Some(me) = n.key().ok().and_then(|k| chain::owner_address(k).ok()) else { return false };
-    crate::link::on_network_since(&format!("{me:#x}")).is_some() && crate::network_on()
+    crate::link::on_network_since(&format!("{me:#x}")).is_some() && crate::terms::network_on()
 }
 
 /// What must be ready before the node joins the peer network: that it is on the network, its chain, Settlement, and its
@@ -164,7 +165,7 @@ mod tests {
         assert!(h.checks["network"].ok, "local is a node's ready state off the network");
         // The peer network on, with no sign-in: the node is on the network with its own wallet (spec §86).
         store::save_settings(&crate::terms::acknowledged(store::load_settings(), false)).unwrap();
-        assert!(crate::link::load(&crate::identity(&n).unwrap().address).is_none(), "no wallet linked");
+        assert!(crate::link::load(&crate::node::identity(&n).unwrap().address).is_none(), "no wallet linked");
         let h = of(&n);
         assert!(h.alive && !h.ready, "on the network, it waits for its chain");
         assert!(!h.checks["chain"].ok && !h.checks["settlement"].ok);
@@ -186,7 +187,7 @@ mod tests {
         let _env = testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
         let n = testchain::node("no-settlement");
         let started = n.clone();
-        tokio::time::timeout(std::time::Duration::from_secs(30), crate::start_chain(&started)).await.expect("the chain answers");
+        tokio::time::timeout(std::time::Duration::from_secs(30), crate::boot::start_chain(&started)).await.expect("the chain answers");
         // Signed in: the chain and Settlement are what it needs now.
         testchain::sign_in(&n);
 
@@ -220,7 +221,7 @@ mod tests {
 
         // It doesn't join, so nothing is announced or served, however long it waits.
         let joining = Arc::clone(&n);
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(5), crate::join_peers(joining, port)).await.is_err(), "join_peers returned");
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(5), crate::boot::join_peers(joining, port)).await.is_err(), "join_peers returned");
         assert!(n.net.get().is_none(), "joined the peer network with no Settlement");
         crate::chain::forget_live();
     }

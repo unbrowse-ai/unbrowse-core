@@ -26,7 +26,8 @@ use std::collections::BTreeMap;
 use alloy::primitives::{Address, FixedBytes};
 use serde::{Deserialize, Serialize};
 
-use crate::{agents, chain, share, store, Node};
+use crate::{agents, chain, share, store};
+use crate::node::Node;
 
 /// What the setting says before it is turned on (§74.1 item 5).
 pub const RISK: &str = "Stake the node puts on routes your agents use earns a share of those routes' fees. Nothing can take it: its only risk is a route losing its demand, so it earns less. Taking it off cools it one epoch.";
@@ -498,7 +499,7 @@ pub async fn verify(node: &std::sync::Arc<Node>, route: &str, entry: &str, amoun
         // The check's fee is kept against the budget before it is paid: a fee the book can't keep isn't paid.
         *book.check_spent.entry(now).or_default() += ev.fee;
         save(&book)?;
-        let c = crate::run_check_through(node, &rk, e).await?;
+        let c = crate::commands::run_check_through(node, &rk, e).await?;
         (serde_json::to_value(&c).ok(), "staked and checked through the entry you picked".to_string())
     };
     // The stake is sent by now: a book that can't be kept is said, and the answer still says what was sent.

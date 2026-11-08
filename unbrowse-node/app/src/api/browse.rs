@@ -312,7 +312,7 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
         None => false,
     };
     let keys = node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let keep = crate::rootkey::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let over = match amount.filter(|_| !shows) {
         Some(x) if vault::card_limits(&keep).iter().any(|l| l.card == card.label && l.site == on) => Err(Some(format!("the agent says this costs {x}, and the page doesn't show that"))),
         _ => vault::take_from_limit(&keep, &card.label, &on, amount, store::now()),

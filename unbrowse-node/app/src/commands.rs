@@ -8,8 +8,28 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use super::*;
+use crate::{apischema, autolist, bounty, browsers, chain, earnings, hands, import, link, money, owner_dialog, owner_nodes, passkey, store, terms, update, vault, witness};
+use crate::node::{identity, node_info, Node};
 use crate::apischema::{list, r};
+
+pub(crate) mod agent_keys;
+pub(crate) mod checks;
+pub(crate) mod funds;
+pub(crate) mod local;
+pub(crate) mod logins;
+pub(crate) mod publish;
+pub(crate) mod recovery;
+
+use agent_keys::*;
+use checks::*;
+pub(crate) use checks::run_check_through;
+use funds::*;
+pub(crate) use funds::chain_status;
+use local::*;
+use logins::*;
+pub(crate) use publish::{delist_route, list_route};
+use publish::*;
+use recovery::*;
 
 /// A command's run, as `owner()` awaits it.
 type Owning<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, OwnerError>> + Send + 'a>>;
@@ -58,7 +78,7 @@ impl OwnerCommand {
 }
 
 /// The arguments object: these properties, `required` among them always given. Anything else is read past.
-fn args(properties: Value, required: &[&str]) -> Value {
+pub(crate) fn args(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required })
 }
 
@@ -526,7 +546,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "setCardLimit",
         sdk_py: "card_limit",
         run: |node, a| Box::pin(async move {
-            let keep = crate::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
+            let keep = crate::rootkey::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
             out(crate::vault::set_card_limit(&keep, &arg::<String>(a, "card")?, &arg::<String>(a, "site")?, arg(a, "per_payment")?, arg(a, "per_day")?, "You")?)
         }),
     },
@@ -539,7 +559,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "cardLimits",
         sdk_py: "card_limits",
         run: |node, _| Box::pin(async move {
-            let keep = crate::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
+            let keep = crate::rootkey::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
             out(crate::vault::card_limits(&keep))
         }),
     },
@@ -1381,9 +1401,61 @@ async fn in_passkey_browser(node: &Arc<Node>, site: String, cdp: Option<String>,
     out(done?)
 }
 
+
+/// The browser a passkey command acts in: the node's own for the site, or a DevTools address the owner named.
+fn passkey_browser(cdp: Option<String>) -> passkey::Browser {
+    match cdp.filter(|c| !c.trim().is_empty()) {
+        Some(c) => passkey::Browser::At(c),
+        None => passkey::Browser::Node,
+    }
+}
+
+pub enum OwnerError {
+    Unknown,
+    Failed(String),
+}
+
+impl From<String> for OwnerError {
+    fn from(m: String) -> Self {
+        OwnerError::Failed(m)
+    }
+}
+
+pub(crate) fn arg<T: serde::de::DeserializeOwned>(a: &serde_json::Value, k: &str) -> Result<T, OwnerError> {
+    serde_json::from_value(a.get(k).cloned().unwrap_or(serde_json::Value::Null)).map_err(|e| OwnerError::Failed(format!("{k}: {e}")))
+}
+
+pub(crate) fn out<T: serde::Serialize>(v: T) -> Result<serde_json::Value, OwnerError> {
+    serde_json::to_value(v).map_err(|e| OwnerError::Failed(e.to_string()))
+}
+
+/// The window's commands, by name, with their arguments as a JSON object: what `POST /owner/{command}` runs. Each is
+/// one entry in `commands::OWNER_COMMANDS`.
+pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<serde_json::Value, OwnerError> {
+    match OWNER_COMMANDS.iter().find(|c| c.name == cmd) {
+        Some(c) => {
+            // A secret the node can't take back goes out only on the owner's yes in the node's own dialog: the token
+            // that reached here proves only that the caller runs as this user. A call missing an argument such a
+            // command needs is refused by name, with no dialog and without running.
+            let a = under_current_names(cmd, a);
+            if let Some(question) = asks_the_owner(cmd, &a) {
+                if !c.has_its_arguments(&a) {
+                    return Err(OwnerError::Failed(format!("{cmd} is missing an argument it needs: nothing was done")));
+                }
+                owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
+            }
+            c.run(node, &a).await
+        }
+        None => Err(OwnerError::Unknown),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{agents, api, learn, share};
+    use crate::node::{IdentityView, NodeInfo};
+    use crate::sync::Shared;
     use crate::apischema::{check, types};
 
     /// Every command is one entry, named as the window and the SDKs send it.
@@ -1839,7 +1911,7 @@ mod tests {
         let mut budget = serde_json::to_value(&kept).unwrap();
         budget["check_budget_usdc"] = json!(kept.check_budget_usdc + 50.0);
         let thief = alloy::signers::local::PrivateKeySigner::random();
-        let me = crate::identity(&node).unwrap().address;
+        let me = crate::node::identity(&node).unwrap().address;
         let started = rt.block_on(owner(&node, "link_message", json!({ "owner": thief.address().to_checksum(None) }))).ok().unwrap();
         let nonce = started["nonce"].as_str().unwrap().to_string();
         let signature = hex::encode(thief.sign_message_sync(link::message(&me, &thief.address().to_checksum(None), &nonce).as_bytes()).unwrap().as_bytes());

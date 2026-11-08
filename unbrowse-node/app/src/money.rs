@@ -9,7 +9,8 @@
 use alloy::primitives::Address;
 use serde::Serialize;
 
-use crate::{agents, chain, link, store, St};
+use crate::{agents, chain, link, store};
+use crate::node::St;
 
 #[derive(Serialize, Debug)]
 pub struct Money {
@@ -120,7 +121,7 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
     let me = chain::owner_address(keys)?;
     let settings = store::load_settings();
     let live = node.chain.network();
-    let payments = crate::chain_status(node).payments;
+    let payments = crate::commands::chain_status(node).payments;
     let all = agents::list();
     let live_keys: Vec<&agents::Agent> = all.iter().filter(|a| !a.revoked && a.expires > store::now()).collect();
     if !matches!(payments, "test" | "open") {

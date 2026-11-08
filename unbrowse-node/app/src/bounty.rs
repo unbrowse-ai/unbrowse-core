@@ -16,7 +16,8 @@ use std::sync::Arc;
 use alloy::primitives::FixedBytes;
 use serde_json::{json, Value};
 
-use crate::{chain, store, Node};
+use crate::{chain, store};
+use crate::node::Node;
 
 /// The entry a route names: `0x` and 64 hex digits as it is, else the entry of the route this node keeps and lists.
 pub fn entry_of(route: &str, routes: &[store::Route]) -> Result<FixedBytes<32>, String> {
@@ -192,14 +193,14 @@ pub fn cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    match crate::owner_call_within(cmd, body, std::time::Duration::from_secs(300)) {
+    match crate::cli::owner_call_within(cmd, body, std::time::Duration::from_secs(300)) {
         Ok(v) if json_out => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             0
         }
         Ok(v) => {
             if cmd == "bounty_list" {
-                if let Ok(a) = crate::owner_call_within("bounty_auto", json!({ "on": null }), std::time::Duration::from_secs(30)) {
+                if let Ok(a) = crate::cli::owner_call_within("bounty_auto", json!({ "on": null }), std::time::Duration::from_secs(30)) {
                     println!("{}\n", auto_line(a["on"] != false));
                 }
             }

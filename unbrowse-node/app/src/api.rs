@@ -34,7 +34,8 @@ use serde_json::{json, Value};
 
 use crate::agents::{self, Agent};
 use crate::apischema::{list, r};
-use crate::{chain, learn, network, rank, report, run, share, store, telemetry, update, vault, Node};
+use crate::{chain, learn, network, rank, report, run, share, store, telemetry, update, vault};
+use crate::node::Node;
 use crate::sync::Locked;
 
 mod search;

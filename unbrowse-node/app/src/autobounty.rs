@@ -44,7 +44,8 @@ use unbrowse_core::KeyStore;
 
 use crate::chain::{self, Board, Rep, Stake};
 use crate::sync::Locked;
-use crate::{agents::Agent, store, Node};
+use crate::{agents::Agent, store};
+use crate::node::Node;
 
 /// How often a pass reads the bounties when nothing asked it to sooner: a respond window is 30 epochs of a day.
 const EVERY_SECS: u64 = 300;

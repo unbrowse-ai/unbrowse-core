@@ -318,7 +318,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     // A host the check refuses is never sent anything, so the try makes no line (R2.28).
     share::bound(&route).map_err(|e| (StatusCode::FORBIDDEN, e))?;
     let keys = node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let keep = crate::rootkey::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let cards = vault::cards_in(&route, &inputs);
     if !cards.is_empty() {
         vault::check_cards(&route, &inputs).map_err(|e| (StatusCode::FORBIDDEN, e))?;

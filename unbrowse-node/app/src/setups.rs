@@ -174,7 +174,7 @@ fn steps(s: &Setup, act: &mut dyn FnMut(&[String]) -> Result<String, String>, va
 
 /// Runs `s` for `site`, leaving the browser open: the caller ends it with `browse::heal_done`. `node` opens the vault; a
 /// choice needs none.
-pub fn run(s: &Setup, site: &str, who: &str, node: Option<&crate::Node>) -> Result<(), String> {
+pub fn run(s: &Setup, site: &str, who: &str, node: Option<&crate::node::Node>) -> Result<(), String> {
     if resting(site, s.kind) {
         return Err(match s.kind {
             Kind::SignIn => "signing in didn't take a while ago, so the node isn't trying again yet".into(),
@@ -212,7 +212,7 @@ pub fn run(s: &Setup, site: &str, who: &str, node: Option<&crate::Node>) -> Resu
 }
 
 /// Runs `s`, ends the browsing, and hands back the session it left for `host`.
-pub fn earn(s: &Setup, host: &str, site: &str, who: &str, node: Option<&crate::Node>) -> Option<HashMap<String, String>> {
+pub fn earn(s: &Setup, host: &str, site: &str, who: &str, node: Option<&crate::node::Node>) -> Option<HashMap<String, String>> {
     let done = run(s, site, who, node);
     if done.is_ok() {
         crate::learn::refresh_jar(host, site);
@@ -229,7 +229,7 @@ pub fn earn(s: &Setup, host: &str, site: &str, who: &str, node: Option<&crate::N
 
 /// What a call hands the route client: signs the site in again, when the node knows how. `tried` says the call went
 /// through it, for the caller to read the call's own answer as whether it took (`judged_by_the_call`).
-pub fn signing_in(site: String, host: String, who: String, node: Option<Arc<crate::Node>>, tried: Arc<AtomicBool>) -> Option<Box<dyn FnMut() -> Option<HashMap<String, String>> + Send>> {
+pub fn signing_in(site: String, host: String, who: String, node: Option<Arc<crate::node::Node>>, tried: Arc<AtomicBool>) -> Option<Box<dyn FnMut() -> Option<HashMap<String, String>> + Send>> {
     let s = load(&site).into_iter().find(|s| s.kind == Kind::SignIn)?;
     Some(Box::new(move || {
         tried.store(true, Ordering::Relaxed);
