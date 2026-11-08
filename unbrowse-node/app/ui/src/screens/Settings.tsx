@@ -45,7 +45,7 @@ export function Settings() {
         <Section title="This node">
           <ToggleRow label="Paused" checked={s.paused} onChange={(v) => save({ paused: v })} />
           <ToggleRow label="Map while browsing" checked={s.map_while_browsing} onChange={(v) => save({ map_while_browsing: v })} />
-          <ToggleRow label="Join the peer network" hint="From the next start" checked={s.peer_network ?? true} onChange={(v) => save({ peer_network: v })} />
+          <ToggleRow label="Join the peer network" hint="From the next start. While it's off, claims, staking and witness duties on the chain go on" checked={s.peer_network ?? true} onChange={(v) => save({ peer_network: v })} />
           <ToggleRow label="Reach private networks" checked={s.private_network ?? false} onChange={(v) => save({ private_network: v })} />
           <ToggleRow label="Keep copies of others' routes" hint={`Up to ${s.storage_gb} GB`} checked={s.hold_routes} onChange={(v) => save({ hold_routes: v })} />
           <ToggleRow label="Keep up to date" hint={updates(update, s.auto_update ?? true)} checked={s.auto_update ?? true} onChange={(v) => save({ auto_update: v })} />
