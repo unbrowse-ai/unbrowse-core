@@ -237,9 +237,11 @@ contract BreaksTest is BountiesBase {
         (uint256 balAfter,,) = s.account(stranger);
         assertEq(balAfter, balBefore, "the payer is charged nothing");
         assertEq(s.claimedOf(stranger, x.agent, x.epoch), claimedBefore, "nothing is claimed");
-        // Within the cap the line still can't be claimed (R4.20).
-        vm.expectRevert();
+        // Within the cap a claim of the line pays nobody either (R4.20).
         _claim(x);
+        (balAfter,,) = s.account(stranger);
+        assertEq(balAfter, balBefore, "a free failure claimed charges nothing");
+        assertEq(s.claimedOf(stranger, x.agent, x.epoch), claimedBefore);
     }
 
     // ─────────────────────────────────────────── R8.37: a later pass voids

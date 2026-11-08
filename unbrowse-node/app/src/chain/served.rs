@@ -383,11 +383,13 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     let (mut todo, mut gone) = (Vec::new(), Vec::new());
     // Failed lines each voucher may still charge, read the first time one of its failed lines comes up: a failed line
-    // within the payer's free-failure cap is never sent (R4.20). The chain answers for a voucher's own stream and counts
+    // within the payer's free-failure cap pays nobody (R4.20), so it is sent only to show a failure the payer's counts
+    // left out (`network::shows`). The chain answers for a voucher's own stream and counts
     // (`chargeableFailures`), so the answer is kept by those, not by payer: another key's stream, or a later voucher of
     // this one, can owe a charge where the first read owed none. Vouchers that between them read more than the payer's
     // cap leaves are sorted out by the claim, which is tried before it is sent.
     let mut charge: std::collections::BTreeMap<(Address, Address, u64, u64, u64), U256> = std::collections::BTreeMap::new();
+    let held = all.clone();
     for o in all {
         let (v, l) = (o.voucher(), o.line());
         let key = spent_key(&v, line_leaf(&l));
@@ -408,9 +410,13 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
             };
             if left.is_zero() {
                 charge.insert(stream, left);
-                continue;
+                // Within the cap it pays nobody; it goes only to show a failure the payer's counts left out.
+                if !crate::network::shows(&o, &held) {
+                    continue;
+                }
+            } else {
+                charge.insert(stream, left - U256::from(1u64));
             }
-            charge.insert(stream, left - U256::from(1u64));
         }
         if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
             // Let go of once the claim that spent it is final; until then it is kept, and not sent again.
