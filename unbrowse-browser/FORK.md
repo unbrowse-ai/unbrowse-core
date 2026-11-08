@@ -213,6 +213,13 @@ The tree is built at `.chrome-<version>.partial` and renamed into place, so a ki
 
 `plugin remove <name>` takes a plugin out of the project's config, or `--global`'s. Upstream had no way but editing the JSON by hand.
 
+## A plugin runs the version it was added at (`cli/src/plugins.rs` `pin_plugin_source`)
+
+`plugin add` asks npm which version the reference names now (`npm view`, the newest a range meets) and writes
+`npx -y <name>@<x.y.z>` into the config, so the package run later is the one whose manifest gave the capabilities. A
+GitHub repository is added only at a full 40-character commit (`owner/repo#<commit>`), since npm has no lookup for one.
+Upstream wrote `npx -y <name>`, which fetched whatever npm held at each run.
+
 ## A yes is for the command it was asked about (`native/actions.rs` `PendingConfirmation`, `native/policy.rs`)
 
 The daemon makes each confirmation's id (`c_<hex>`) and `confirm` and `deny` must name it, so an approval can't reach a later
