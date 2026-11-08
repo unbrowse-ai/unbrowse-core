@@ -96,8 +96,9 @@ also serves other nodes and joins a peer network should not hold every account y
 - **One identity per node.** A second node of the same owner registers its own identity; each runs as index 0
   (`peers::INDEX`). The spec allows 16 nodes under one identity (R7.22). Several nodes of one wallet now share its
   deposit and keep their own keys and caps (above), but not its identity: a listing is signed by the wallet that holds
-  the identity (`Listings`), and the node doesn't hold the owner's key, so sharing the identity for listing and earning
-  needs a contract change. Lines the wallet pays don't count as checks of the node's own stake either, because the
+  the identity (`Listings`), and the node doesn't hold the owner's key. A key the wallet granted signs no listing and is
+  no fraud evidence, so a stolen node key costs at most its cap: the owner decided this on issue #184, reversing spec
+  §76.2 item 1. Lines the wallet pays don't count as checks of the node's own stake either, because the
   court takes a check only from the line's payer.
 - **The wallet sends its own grants.** R1.20 has the app grant the key automatically. Settlement takes `authorizeAgent`
   only from the payer, so a node paying from the owner's wallet needs the wallet to send that call: from the CLI's
