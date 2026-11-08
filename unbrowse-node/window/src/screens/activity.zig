@@ -104,7 +104,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     if (rows.items.len == 0) {
         look.rule(c);
-        return look.empty(c, "Nothing here yet.");
+        return look.emptyOr(c, a.store.failedToLoad(.activity), "Nothing here yet.");
     }
     var list = ui.list(c, .{ .count = rows.items.len, .row_height = row_h });
     while (list.next()) |i| row(a, c, rows.items[i]);
