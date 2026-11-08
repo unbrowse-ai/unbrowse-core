@@ -324,7 +324,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/routes/{id}/call",
         renamed: &[("id", "route_id")],
-        description: "Call a route with its inputs and get the site's JSON answer back, at once: nothing waits for the owner, except a call that pays with a card from the vault, which, unless it states what it costs in the input card_amount and that fits the owner's limit, waits until the owner says yes in their window (up to 5 minutes; a no comes back as the call's error). A network route (remote: true from search) works the same: the node fetches its body from a node that holds it, pays its fee itself once, and runs it here under your owner's session, then reuses it free while it works; the reply's network says which entry, who served the body and whether it came from the cache. A network route whose fee is over the owner's per-fetch maximum is refused, naming both, and nothing is paid. Inputs go by the route's input names; an input of kind file (an upload) takes the path of the file to send, inside the node's file root (~/.agent-browser/files unless AGENT_BROWSER_FILE_ROOT says otherwise; a relative path is taken from there): the node reads it and uploads it, and a new upload id is made for every call. A name the route doesn't take, and none of its calls sends, isn't sent, and comes back in ignored_inputs beside the route's inputs. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again. data holds the fields the route's goal names and each record's name; fields.more lists the rest by path: add the ones you need with fields, or [\"*\"] for the whole answer.",
+        description: "Call a route with its inputs and get the site's JSON answer back, at once: nothing waits for the owner, except a call that pays with a card from the vault, which, unless it states what it costs in the input card_amount and that fits the owner's limit, waits until the owner says yes in their window (up to 5 minutes; a no comes back as the call's error). A network route (remote: true from search) works the same: the node fetches its body from a node that holds it, pays its fee itself once, and runs it here under your owner's session, then reuses it free while it works; the reply's network says which entry, who served the body and whether it came from the cache. A network route whose fee is over the owner's per-fetch maximum is refused, naming both, and nothing is paid. Inputs go by the route's input names; an input of kind file (an upload) takes the path of the file to send, inside the node's file root (~/.agent-browser/files unless AGENT_BROWSER_FILE_ROOT says otherwise; a relative path is taken from there): the node reads it and uploads it, and a new upload id is made for every call. A name the route doesn't take, and none of its calls sends, isn't sent, and comes back in ignored_inputs beside the route's inputs. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again. data holds the fields the route's goal names and each record's name; fields.more lists the rest by path: add the ones you need with fields, or [\"*\"] for the whole answer. A call that fails on the session the node holds tries a fresh one, in order: the session recomputed from the route's page, a sign-in, then the node's browser; session in the reply says which answered. A read route that still fails is never patched: when it fails on the values it was learned with too, the node purges it (delisting it first if it is listed), learns its page again from scratch and calls the new route once with your inputs, and relearned names both routes; when those values still answer, the route works, nothing is learned, and notes says the site turned down the values you gave.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -337,7 +337,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("CallResult"),
         sdk: &["call"],
         cli: "call",
-        run: |node, a, args| Box::pin(async move { do_call_fields(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields")).await }),
+        run: |node, a, args| Box::pin(async move { call_named(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields")).await }),
     },
     Primitive {
         tool: "unbrowse_judge",
@@ -549,8 +549,8 @@ pub(crate) const ERRORS: &[(&str, u16, &str, &str)] = &[
     ("timeout", 0, "NodeTimeoutError", "the node didn't answer in time"),
 ];
 
-/// How long a client waits for one call: `do` may walk a page, and a call may heal by walking it again, which take
-/// minutes. The SDKs, the MCP configs and `unb` wait this long.
+/// How long a client waits for one call: `do` may walk a page, and a call may walk its page for a fresh session or
+/// learn it again from scratch, which take minutes. The SDKs, the MCP configs and `unb` wait this long.
 pub(crate) const CALL_WAIT_SECS: u64 = 330;
 
 /// The node's whole API as a file: each agent primitive's tool, its description as MCP lists it, route, arguments and

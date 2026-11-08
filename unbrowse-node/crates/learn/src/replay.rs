@@ -701,7 +701,7 @@ fn realize(
             },
             // A session value the store lacks is simply not sent, the way a
             // browser omits a cookie it does not hold. If the site truly needs
-            // it, the call fails and the heal re-mints.
+            // it, the call fails and a fresh session is minted.
             // A cookie someone else's body names is the owner's only where the jar's cookies go: the site check
             // (`share::bound`) lets a body reach any host of the site, and the jar no longer knows which of its
             // cookies that host would be sent. The node's own walk saw the browser send it, so its step sends it.

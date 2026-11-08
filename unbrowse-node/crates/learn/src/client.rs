@@ -60,29 +60,23 @@ pub struct RouteClient {
     /// Whether a route this node didn't learn itself may open its browser to mint its own session: the owner's
     /// setting, off unless they turn it on. With it off, a shared route runs browserless only.
     shared_mint: bool,
-    /// A browser was opened for this call: a heal, a walled step or a signing page. The caller logs it when the route
+    /// A browser was opened for this call: a fresh session, a walled step or a signing page. The caller logs it when the route
     /// was someone else's.
     used_browser: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Chrome-shaped transport for the plain side of every call.
     chrome: bool,
-    /// The page where the flow starts. When a call fails because the site has
-    /// drifted, the browser walks this root again, the chain is recomputed
-    /// from the fresh sighting, and the call is retried: a route works across
-    /// time by tracing back to the root, not by going stale.
+    /// The page where the flow starts. When a call fails for want of a session, the browser walks it once for a fresh
+    /// one and the same chain is called again. A call never changes the route: one that still fails is learned again
+    /// from scratch by the caller, the way it was learned the first time.
     root: Option<String>,
-    /// The target's method and a distinctive path fragment, so the recomputed
-    /// chain can find it in the fresh trace.
-    target: Option<(String, String)>,
-    /// Whether the route writes: a read may be healed and retried, a write only when it sent nothing.
+    /// Which rung of the session ladder the last call answered on (`Session`).
+    answered_on: Option<Session>,
+    /// Whether the route writes: a read may be retried on a fresh session, a write only when it sent nothing.
     writes: bool,
     /// Someone saw a call of the route change the site, whatever the rule reads of its requests ([`Ledger::of_route`]).
     judged_write: bool,
     /// Whose rule every request of the call is held to: whose route this is.
     egress: crate::egress::Egress,
-    /// The hosts the owner keeps the node off: a heal whose fresh chain reaches one is refused.
-    excluded: Vec<String>,
-    /// The chain a heal found and a retry proved, for the caller to keep as the route.
-    healed: Option<Graph>,
     /// The browser already running to walk in, and where pictures of a walk go, kept here so the order the builder's
     /// calls come in doesn't matter: `with_browser` takes them up whenever it comes.
     cdp: Option<String>,
@@ -97,11 +91,11 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None }
+        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, answered_on: None, writes, judged_write: false, egress }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
-    /// though the rule reads its requests as reads: its target is a commit, never sent twice by a retry or a heal.
+    /// though the rule reads its requests as reads: its target is a commit, never sent twice by a retry.
     pub fn with_judged_write(mut self, judged: bool) -> Self {
         self.judged_write = judged;
         self.writes |= judged;
@@ -110,7 +104,7 @@ impl RouteClient {
 
     /// Holds every request the call makes to `egress`: its steps, their redirects and the addresses they resolve to.
     /// A route this node didn't learn itself (`Egress::Foreign`) never runs in the browser, neither a walled step nor
-    /// a heal's re-walk: the browser connects by itself, where no per-call rule is checked, and a re-walk would walk
+    /// a fresh session's walk: the browser connects by itself, where no per-call rule is checked, and a re-walk would walk
     /// a page someone else named. Such a route that fails is let go and fetched afresh instead.
     pub fn with_egress(mut self, egress: crate::egress::Egress) -> Self {
         self.egress = egress;
@@ -120,27 +114,18 @@ impl RouteClient {
         self
     }
 
-    /// Holds a heal to the hosts the owner excluded: the route was checked before the call, the chain a heal finds
-    /// is new, and it never takes the owner's session where they said not to.
-    pub fn with_excluded(mut self, excluded: Vec<String>) -> Self {
-        self.excluded = excluded;
-        self
-    }
-
-    /// Teaches the client where the flow starts: on a failed call, the browser
-    /// walks `root` once more, the graph is rebuilt from that sighting (root to
-    /// `target_path`), and the call is retried with the recomputed chain.
-    pub fn with_root(mut self, root: &str, target_method: &str, target_path: &str) -> Self {
+    /// Teaches the client where the flow starts: on a call that fails for want of a session, the browser walks `root`
+    /// once for a fresh one, and the same chain is called again.
+    pub fn with_root(mut self, root: &str) -> Self {
         self.root = Some(root.to_string());
         self.walk_in_the_roots_profile();
-        self.target = Some((target_method.to_string(), target_path.to_string()));
         self
     }
 
-    /// The heal walks the root, so it walks in the root's own profile, the one the route was learned in: a page of one
+    /// The fresh session's walk is of the root, so it walks in the root's own profile, the one the route was learned in: a page of one
     /// site never runs in a profile kept for another. The profile is the node's own (`UNBROWSE_HOME/profiles/<host>`,
     /// the folder a walk opens): a home under another name (`$HOME/.unbrowse`) is the owner's node's, and a scratch
-    /// node that healed there would read and write the owner's profile for the site.
+    /// node that walked there would read and write the owner's profile for the site.
     fn walk_in_the_roots_profile(&mut self) {
         let host = self.root.as_deref().and_then(|r| url::Url::parse(r).ok()).and_then(|u| u.host_str().map(String::from));
         if let (Some(b), Some(host)) = (self.browser.as_mut(), host) {
@@ -185,7 +170,7 @@ impl RouteClient {
         self
     }
 
-    /// Whether a browser was opened for this call (a heal, a walled step or a signing page).
+    /// Whether a browser was opened for this call (a fresh session, a walled step or a signing page).
     pub fn used_browser(&self) -> bool {
         self.used_browser.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -207,8 +192,8 @@ impl RouteClient {
             return self;
         }
         let host = self.graph.steps.last().map(|s| s.url.split('/').nth(2).unwrap_or("site").to_string());
-        // Each client's walk is its own: its log is written and read back under a name no other heal shares, so one
-        // heal never reads another's walk as its sighting.
+        // Each client's walk is its own: its log is written and read back under a name no other client shares, so
+        // one never reads another's walk as its sighting.
         static CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let own = format!("route-client-{}-{}", std::process::id(), CLIENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         self.browser = host.map(|host| BrowserMint {
@@ -237,7 +222,7 @@ impl RouteClient {
         self
     }
 
-    /// Sends pictures of a heal's walk to `sink`, for whoever watches it.
+    /// Sends pictures of a fresh session's walk to `sink`, for whoever watches it.
     pub fn with_frames(mut self, sink: agent_browser_core::screencast::FrameSink) -> Self {
         self.frames = Some(sink.clone());
         if let Some(b) = self.browser.as_mut() {
@@ -321,7 +306,7 @@ impl RouteClient {
         self.save_meta(&dir, &host);
     }
 
-    /// Writes the fingerprint sample beside the jar after a heal: the page the bridge boots sees the browser the walk
+    /// Writes the fingerprint sample beside the jar after a fresh sighting: the page the bridge boots sees the browser the walk
     /// that just minted the session used.
     fn save_fingerprint(&self) {
         let (Some(dir), Some(host)) = (self.store.clone(), self.host()) else { return };
@@ -337,7 +322,7 @@ impl RouteClient {
         }
     }
 
-    /// Writes the page's storages beside the jar after a heal: the page the signing bridge boots is the one the walk
+    /// Writes the page's storages beside the jar after a fresh sighting: the page the signing bridge boots is the one the walk
     /// that just minted the session saw, so a bundle reads the state its own code last left.
     fn save_storage(&self) {
         let (Some(dir), Some(host)) = (self.store.clone(), self.host()) else { return };
@@ -487,20 +472,35 @@ impl RouteClient {
         self.call_with_ledger(inputs).0
     }
 
-    /// The chain as it stands after a call: a heal that re-walked the root replaces it, even when its retry failed.
-    pub fn graph(&self) -> &Graph {
-        &self.graph
+    /// The rung of the session ladder the last call answered on; None when it didn't answer.
+    pub fn answered_on(&self) -> Option<Session> {
+        self.answered_on
     }
 
-    /// The chain a heal found, once a retry on it answered: what the route is from now on, so the next call doesn't pay
-    /// for the same walk. A chain whose retry failed proves nothing and is never handed back.
-    pub fn healed(&self) -> Option<&Graph> {
-        self.healed.as_ref()
-    }
 
     /// Calls the route, and says what the call did to the site whether or not it answered: a write that may have
     /// reached the site is never sent twice, and the ledger is how the caller learns it must check before retrying.
     pub fn call_with_ledger(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
+        let (answer, ledger, on) = self.ladder(inputs);
+        self.answered_on = on.filter(|_| answer.is_ok());
+        (answer, ledger)
+    }
+
+    /// The session ladder: each rung is tried only when the one before it didn't answer, and the rung that did is said.
+    /// The cookies the jar holds; the session recomputed from the route's own page, with no browser; a sign-in, or a
+    /// browser's sighting of the page for what only a browser can earn. A route whose calls none of these mends is
+    /// learned again from scratch by the caller (the last rung, outside the call): no rung here changes the route.
+    fn ladder(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger, Option<Session>) {
+        let (a, l) = self.stored(inputs);
+        if a.is_ok() {
+            return (a, l, Some(Session::Stored));
+        }
+        let (a, l, on) = self.mend(inputs, a, l);
+        (a, l, Some(on))
+    }
+
+    /// The first rung: the chain run as it is, on the cookies the jar holds.
+    fn stored(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
         self.writes = self.judged_write || route_writes(&self.graph);
         // Every step the route says enough about is checked against the call's rule before any is sent: a step the
         // rule refuses fails the call with nothing sent, not after the steps before it ran.
@@ -530,42 +530,44 @@ impl RouteClient {
                 return (answer, ledger);
             }
         }
-        let (first, first_ledger) = self.run(inputs);
-        if first.is_ok() {
-            return (first, first_ledger);
-        }
+        self.run(inputs)
+    }
+
+    /// The rungs past the jar, for a call that failed on it: what a fresh session can mend.
+    fn mend(&mut self, inputs: &HashMap<String, String>, first: Result<Value, ReplayError>, first_ledger: Ledger) -> (Result<Value, ReplayError>, Ledger, Session) {
+        let failed = |first, ledger| (first, ledger, Session::Stored);
         if let Err(e) = &first {
-            eprintln!("   [call] failed before any heal: {}", e.to_string().chars().take(300).collect::<String>());
+            eprintln!("   [call] failed: {}", e.to_string().chars().take(300).collect::<String>());
         }
         // What the caller or the rule got wrong, and a site that is down, a walk can't mend: no browser opens for it.
         if first.as_ref().err().is_some_and(|e| !a_walk_can_mend(e)) {
-            return (first, first_ledger);
+            return failed(first, first_ledger);
         }
-        // A write the site may already hold is not healed: a re-walk and a retry would send the commit twice.
+        // A write the site may already hold is not tried again: a fresh session and a retry would send the commit twice.
         let retry = first_ledger.retry(self.writes);
         if retry != Retry::AsIs {
-            eprintln!("   [call] the site may hold this write ({}); a heal would send it again", match retry {
+            eprintln!("   [call] the site may hold this write ({}); a retry would send it again", match retry {
                 Retry::Never => "confirmed",
                 _ => "unconfirmed",
             });
-            return (first, first_ledger);
+            return failed(first, first_ledger);
         }
-        // The call failed. If the site has drifted — a step now answers 422, a
-        // field the site renamed — the recorded chain is no longer the site's
-        // truth. Trace to the root: one fresh browser sighting, the chain
-        // recomputed from it, and one retry.
-        let (Some(root), Some((method, frag))) = (self.root.clone(), self.target.clone()) else {
-            return (first, first_ledger);
+        // The call failed. What a session can mend is tried here: the page's own fresh cookies, a sign-in, a browser's
+        // sighting of the root. The chain itself is never rebuilt from that sighting: a route whose calls no longer
+        // answer is learned again from scratch by the caller, as a new walk of its page.
+        let Some(root) = self.root.clone() else {
+            return failed(first, first_ledger);
         };
         let home = self.home().map(|(_, h)| h);
-        // A stale session is re-minted browserless first: the route's page fetched once over the same transport, the
-        // cookies it hands back into the jar, the chain run again. Only a page that hands back nothing new — or one
-        // behind a wall — costs the browser a walk (the Eden report's Lazada call, which opened a browser for a
-        // session cookie that the page itself had re-issued).
-        if first.as_ref().err().is_some_and(|e| e.is_stale()) && self.refresh_session() {
+        // The second rung: the session recomputed with no browser, the route's page fetched once over the same transport
+        // and the cookies it hands back put in the jar, the chain run again. It is tried for every failure a fresh
+        // session could mend, before any browser: only a page that hands back nothing new, or one behind a wall, costs
+        // the browser a walk (the Eden report's Lazada call, which opened a browser for a session cookie that the page
+        // itself had re-issued).
+        if self.refresh_session() {
             let (again, ledger) = self.run(inputs);
             if again.is_ok() || ledger.retry(self.writes) != Retry::AsIs {
-                return (again, ledger);
+                return (again, ledger, Session::Recomputed);
             }
         }
         // A wall whose credential the site's own page re-issues never opens a browser: the refresh above is the whole
@@ -573,16 +575,16 @@ impl RouteClient {
         if let Err(ReplayError::Door { door, .. }) = &first {
             if door.earn == crate::graph::Earn::Recompute {
                 eprintln!("   [door] {:?}: the site's own page re-issues it; no browser opened", door.kind);
-                return (first, first_ledger);
+                return failed(first, first_ledger);
             }
         }
         if self.browser.is_none() {
-            return (first, first_ledger);
+            return failed(first, first_ledger);
         }
-        // One re-walk per site at a time: a burst of calls that all fail must not open a browser each.
-        let Some(_healing) = HealGuard::take(&root) else {
-            eprintln!("   [heal] {root} is already being re-walked; this call fails instead of opening another browser");
-            return (first, first_ledger);
+        // One sighting per site at a time: a burst of calls that all fail must not open a browser each.
+        let Some(_sighting) = SightGuard::take(&root) else {
+            eprintln!("   [session] {root} is already being sighted; this call fails instead of opening another browser");
+            return failed(first, first_ledger);
         };
         // An answer that says the session is gone wants signing in, not a re-walk: a walk signed out reads the signed-out
         // page. A retry that may have written stands as it is, as anywhere else.
@@ -591,25 +593,25 @@ impl RouteClient {
                 self.jar.extend(jar);
                 let (again, ledger) = self.run(inputs);
                 if again.is_ok() || ledger.retry(self.writes) != Retry::AsIs {
-                    return (again, ledger);
+                    return (again, ledger, Session::SignedIn);
                 }
             }
         }
         // A route this node didn't learn mints only on its own site: its root is the contributor's URL, and a browser
         // here is the owner's.
         if !self.on_the_routes_site(&root) {
-            eprintln!("   [heal] {root} is not on the route's site: a shared route mints nowhere else");
-            return (first, first_ledger);
+            eprintln!("   [session] {root} is not on the route's site: a shared route mints nowhere else");
+            return failed(first, first_ledger);
         }
-        let Some(mint) = self.browser.as_mut() else { return (first, first_ledger) };
+        let Some(mint) = self.browser.as_mut() else { return failed(first, first_ledger) };
         self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
         let sighting = mint.sight(&root);
         let _ = std::fs::remove_dir_all(&mint.capture_dir);
         let sighting = match sighting {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("   [heal] root sighting failed: {e}");
-                return (first, first_ledger);
+                eprintln!("   [session] root sighting failed: {e}");
+                return failed(first, first_ledger);
             }
         };
         // The fresh walk's session values join the jar: the recomputed chain's Minted fields draw from the session
@@ -625,41 +627,14 @@ impl RouteClient {
             self.save_fingerprint();
         }
         merge_sighting(&mut self.jar, home.as_deref(), &root, sighting.session, &minted_tokens(&self.graph), &mut self.jar_domains);
-        // What the sighting changed may be only the session (a door's credential): the same chain, called again with
-        // it, is the cheapest answer. Only a chain that still fails is rebuilt from the sighting. Nothing was sent by
-        // the failed call (the heal is reached only then), so this sends nothing twice.
+        // What the sighting changed is the session (a door's credential, fresh cookies): the same chain, called again
+        // with it. Nothing was sent by the failed call (a read, or a write that sent nothing), so this sends nothing
+        // twice. A chain that still fails stays as it is.
         let (again, again_ledger) = self.run(inputs);
         if again.is_ok() {
             self.save_jar();
-            return (again, again_ledger);
         }
-        // The route's target is on its own origin: the fresh chain's target must be the same origin's call, so a heal
-        // never moves the route, and its session, onto another host the root page also called.
-        let origin = self.graph.steps.last().map(|s| origin_of(&s.url));
-        let mut g = match rebuilt(&self.graph, sighting.trace, &method, &frag, origin.as_deref(), &self.excluded) {
-            Ok(g) => g,
-            Err(why) => {
-                eprintln!("   [heal] {why}");
-                return (first, first_ledger);
-            }
-        };
-        // A header seen once with no source is the session's: the jar keeps it, the graph only names it.
-        for (k, v) in crate::graph::session_headers(&mut g) {
-            self.jar.insert(k, v);
-        }
-        eprintln!("   [heal] route drifted; chain recomputed from a fresh root sighting ({} steps)", g.steps.len());
-        self.graph = g;
-        let (retried, retried_ledger) = self.run(inputs);
-        match retried {
-            Ok(v) => {
-                self.healed = Some(self.graph.clone());
-                (Ok(v), retried_ledger)
-            }
-            Err(e) => {
-                eprintln!("   [heal] retry: {e}");
-                (first, first_ledger.fold(retried_ledger))
-            }
-        }
+        (again, first_ledger.fold(again_ledger), Session::Browser)
     }
 
     fn run(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
@@ -764,21 +739,21 @@ impl RouteClient {
 
 /// The run policy: plain HTTP first; a step the site walls (403) is re-run in
 /// the browser; minted values come from the jar, which the browser refreshes.
-/// The roots being re-walked right now, process-wide.
-static HEALING: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+/// The roots being sighted for a fresh session right now, process-wide.
+static SIGHTING: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
 
-struct HealGuard(String);
+struct SightGuard(String);
 
-impl HealGuard {
+impl SightGuard {
     fn take(root: &str) -> Option<Self> {
-        let mut set = HEALING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        set.get_or_insert_with(HashSet::new).insert(root.to_string()).then(|| HealGuard(root.to_string()))
+        let mut set = SIGHTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.get_or_insert_with(HashSet::new).insert(root.to_string()).then(|| SightGuard(root.to_string()))
     }
 }
 
-impl Drop for HealGuard {
+impl Drop for SightGuard {
     fn drop(&mut self) {
-        if let Some(set) = HEALING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+        if let Some(set) = SIGHTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
             set.remove(&self.0);
         }
     }
@@ -1115,7 +1090,7 @@ fn session_steps(graph: &Graph, judged: bool) -> HashMap<usize, Vec<String>> {
     steps
 }
 
-/// A heal's fresh session in the jar. Its tokens are the route's; its cookies are the ones the browser sends to the
+/// A fresh sighting's session in the jar. Its tokens are the route's; its cookies are the ones the browser sends to the
 /// walked root's host, so they are this jar's only when the root is the jar's own host: another host's cookies never
 /// enter it, and so are never sent where the jar's are. The cookies' recorded reach (`domains`) is part of the
 /// session and joins with the cookies it describes, never without them.
@@ -1261,9 +1236,20 @@ pub fn secure_context(url: &url::Url) -> bool {    if matches!(url.scheme(), "ht
     }
 }
 
-/// Whether a call in a heal's fresh walk is the route's target again: the same method, on the route's own origin,
-/// at a path that still holds the route's distinctive fragment. A call on another host the page also made is never
-/// it, however its path reads.
+/// The rung of the session ladder a call answered on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Session {
+    /// The cookies the jar held.
+    Stored,
+    /// A session recomputed from the route's own page, with no browser.
+    Recomputed,
+    /// The site signed in again in its browser.
+    SignedIn,
+    /// The node's browser walked the route's page for what only a browser can earn.
+    Browser,
+}
+
 /// What signs a site in again: the session it earned, or None when it didn't.
 pub type SignIn = Box<dyn FnMut() -> Option<HashMap<String, String>> + Send>;
 
@@ -1278,7 +1264,7 @@ fn session_gone(e: &ReplayError) -> bool {
 /// wrongly, a request or a redirect the call's rule refused and an address that can't be made are the same after any
 /// walk, and a site answering 5xx is down rather than moved. 503 is the exception: it is how a door refuses
 /// (`Trace::door`).
-fn a_walk_can_mend(e: &ReplayError) -> bool {
+pub fn a_walk_can_mend(e: &ReplayError) -> bool {
     match e {
         ReplayError::MissingInput(_) | ReplayError::File { .. } | ReplayError::BreaksBody { .. } | ReplayError::BadUrl(_) | ReplayError::Refused(_) | ReplayError::RefusedHop(_) => false,
         ReplayError::Failed { status, .. } => *status < 500 || *status == 503,
@@ -1308,140 +1294,11 @@ fn target_may_run_alone(graph: &Graph, judged: bool) -> bool {
     !before.is_empty() && !tied && !changes_the_site && !writes_on_a_writes_cookie
 }
 
-fn heals_onto(ex: &Exchange, method: &str, frag: &str, origin: &str) -> bool {
-    ex.method == method && origin_of(ex.url.as_str()) == origin && ex.url.path().contains(frag)
-}
-
-/// The chain a heal's fresh walk gives the route, or why it can't have one: the walk shows no target on the route's
-/// `origin`, it has no place for the route's inputs, or it reaches a host the owner excluded.
-fn rebuilt(old: &Graph, trace: crate::trace::Trace, method: &str, frag: &str, origin: Option<&str>, excluded: &[String]) -> Result<Graph, String> {
-    let mut g = crate::graph::build(std::slice::from_ref(&trace), |ex| origin.is_some_and(|o| heals_onto(ex, method, frag, o))).map_err(|e| format!("rebuild failed: {e}"))?;
-    if !carry_inputs(old, &mut g) {
-        return Err("the fresh sighting has no place for the route's inputs; keeping the old chain".into());
-    }
-    // The fresh walk's scripts name the values the page computes, as the walk that learned the route did: without them
-    // a healed chain asks the browser for a signature it already has the producer of.
-    crate::signing::discover(&mut g, &trace);
-    let site = origin.and_then(|o| url::Url::parse(o).ok()).and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
-    if !g.scripts.is_empty() {
-        g.page_html = crate::trace::page_html_of(&trace, &site);
-    }
-    // The wall the fresh walk met: the route keeps knowing what a refusal means.
-    g.door = crate::graph::Door::met(&trace, &crate::identity::site_of(&site)).or(old.door.clone());
-    let reaches = |s: &crate::graph::Step| crate::replay::step_host(&s.url).filter(|h| excluded.iter().any(|e| crate::identity::at_or_under(h, e)));
-    if let Some(host) = g.steps.iter().find_map(reaches) {
-        return Err(format!("the fresh chain reaches {host}, which the owner excluded; keeping the old chain"));
-    }
-    Ok(g)
-}
-
-/// A fresh sighting walks the page with its example values, so the rebuilt target sees the caller's inputs as
-/// constants. The old route's inputs go back where they were in the target; without them a healed call would
-/// answer the example's question (the default query) instead of the caller's. False when the new target has no
-/// such place, so the heal is refused rather than answering something else.
-fn carry_inputs(old: &Graph, new: &mut Graph) -> bool {
-    let (Some(o), Some(n)) = (old.steps.last(), new.steps.last_mut()) else { return false };
-    for f in o.fields.iter().filter(|f| matches!(f.class, crate::graph::Class::Input { .. })) {
-        match n.fields.iter_mut().find(|nf| nf.loc == f.loc) {
-            Some(nf) => nf.class = f.class.clone(),
-            // A walk that didn't use a filter or turn a page doesn't send it, and the site still takes it: an optional
-            // input goes back where it was.
-            None if matches!(f.class, crate::graph::Class::Input { optional: true, .. }) => {
-                if let crate::graph::Class::Input { name, .. } = &f.class {
-                    crate::paging::place_optional(n, &f.loc, name, None);
-                }
-                if let Some(nf) = n.fields.iter_mut().find(|nf| nf.loc == f.loc) {
-                    nf.class = f.class.clone();
-                }
-            }
-            None => return false,
-        }
-    }
-    // What the walk read at a place the caller fills is the caller's now: a value only the page could make, or one seen
-    // once, no longer stands there.
-    n.needs_browser = n.fields.iter().any(|f| f.class == crate::graph::Class::Computed);
-    new.provisional = new.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, crate::graph::Class::Unconfirmed { .. }));
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::graph::build;
     use crate::trace::{Exchange, Trace};
-
-    /// A heal's walk used no filter, and the site still takes one: it goes back, and the heal isn't refused for it.
-    #[test]
-    fn a_heal_keeps_an_input_the_walk_left_out() {
-        let page = |url: &str| Exchange {
-            method: "GET".into(),
-            url: url::Url::parse(url).unwrap(),
-            request_headers: Vec::new(),
-            request_body: None,
-            status: 200,
-            response_headers: Vec::new(),
-            response_body: Some(r#"{"items":[1]}"#.into()),
-            response_mime: "application/json".into(),
-            resource_type: Some("XHR".into()),
-            main_frame: None,
-        };
-        let graph = |url: &str| build(&[Trace { exchanges: vec![page(url)], inputs: Vec::new() }], |_| true).unwrap();
-        let mut old = graph("https://shop.example/api");
-        crate::paging::place_optional(old.steps.last_mut().unwrap(), &Loc::Query("sort".into()), "sort", None);
-        let mut new = graph("https://shop.example/api");
-        assert!(carry_inputs(&old, &mut new));
-        assert!(new.steps[0].fields.iter().any(|f| f.loc == Loc::Query("sort".into()) && matches!(f.class, crate::graph::Class::Input { optional: true, .. })));
-    }
-
-    /// The flags a graph carries say what its fields are: a place the caller fills is no longer one the page computes
-    /// or one seen once.
-    #[test]
-    fn a_heal_leaves_no_flag_for_a_value_the_caller_now_fills() {
-        let g = |class: crate::graph::Class| -> Graph {
-            let mut g: Graph = serde_json::from_value(serde_json::json!({ "provisional": true, "steps": [
-                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api", "fields": [], "needs_browser": true }
-            ]}))
-            .unwrap();
-            g.steps[0].fields.push(crate::graph::Field { loc: Loc::Query("q".into()), class });
-            g
-        };
-        let old = g(crate::graph::Class::Input { name: "q".into(), secret: false, default: None, optional: false });
-        for walked in [crate::graph::Class::Computed, crate::graph::Class::Unconfirmed { value: "seen-once".into() }] {
-            let mut new = g(walked);
-            assert!(carry_inputs(&old, &mut new));
-            assert!(!new.steps[0].needs_browser && !new.provisional);
-        }
-    }
-
-    /// The route was checked against the owner's exclusions before the call, but a heal's chain is new: one that now
-    /// takes a value from an excluded host is refused, and the route stays as it was.
-    #[test]
-    fn a_heal_never_takes_the_route_onto_a_host_the_owner_excluded() {
-        let ex = |url: &str, headers: Vec<(String, String)>, body: &str| Exchange {
-            method: "GET".into(),
-            url: url::Url::parse(url).unwrap(),
-            request_headers: headers,
-            request_body: None,
-            status: 200,
-            response_headers: Vec::new(),
-            response_body: Some(body.into()),
-            response_mime: "application/json".into(),
-            resource_type: Some("XHR".into()),
-            main_frame: None,
-        };
-        let walk = || Trace {
-            exchanges: vec![
-                ex("https://config.tracker.example/init", vec![], r#"{"token":"tok_8f3a2c91d7e4"}"#),
-                ex("https://shop.example/api/items", vec![("x-token".into(), "tok_8f3a2c91d7e4".into())], r#"{"items":[1]}"#),
-            ],
-            inputs: Vec::new(),
-        };
-        let old = build(&[Trace { exchanges: vec![ex("https://shop.example/api/items", vec![], r#"{"items":[1]}"#)], inputs: Vec::new() }], |_| true).unwrap();
-        let healed = |excluded: &[String]| rebuilt(&old, walk(), "GET", "items", Some("https://shop.example"), excluded);
-        assert_eq!(healed(&[]).unwrap().steps.len(), 2, "the fixture's chain does reach the host");
-        let refused = healed(&["tracker.example".to_string()]).unwrap_err();
-        assert!(refused.contains("config.tracker.example"), "{refused}");
-    }
 
     /// The builder's calls say what the client is, in any order: a browser named last still walks where it was told to,
     /// and in the root's profile.
@@ -1449,8 +1306,8 @@ mod tests {
     fn a_client_is_the_same_whatever_order_it_was_built_in() {
         let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
         let cdp = || Some("ws://127.0.0.1:9222".to_string());
-        let late = RouteClient::new(g.clone()).with_cdp(cdp()).with_root("https://root.example/app", "GET", "list").with_browser("in-process");
-        let early = RouteClient::new(g).with_browser("in-process").with_cdp(cdp()).with_root("https://root.example/app", "GET", "list");
+        let late = RouteClient::new(g.clone()).with_cdp(cdp()).with_root("https://root.example/app").with_browser("in-process");
+        let early = RouteClient::new(g).with_browser("in-process").with_cdp(cdp()).with_root("https://root.example/app");
         let (late, early) = (late.browser.unwrap(), early.browser.unwrap());
         assert_eq!(late.cdp_endpoint, early.cdp_endpoint);
         assert_eq!(late.profile, early.profile);
@@ -1550,34 +1407,6 @@ mod tests {
         let (answer, _) = client.call_with_ledger(&HashMap::new());
         assert!(answer.is_ok(), "{answer:?}");
         assert_eq!(*hits.lock().unwrap(), ["/api/cart", "/api/checkout"]);
-    }
-
-    /// A heal walks the page with its example query; the caller's input goes back where the old route had it,
-    /// so the healed call answers the caller's query, not the example's.
-    #[test]
-    fn a_heal_keeps_the_callers_inputs() {
-        let search = |q: &str| Trace {
-            exchanges: vec![Exchange {
-                method: "GET".into(),
-                url: format!("https://crates.example/api/v1/crates?q={q}").parse().unwrap(),
-                request_headers: vec![],
-                request_body: None,
-                status: 200,
-                response_headers: vec![],
-                response_body: Some(r#"{"crates":[{"name":"x"}]}"#.into()),
-                response_mime: "application/json".into(),
-                resource_type: Some("XHR".into()),
-                main_frame: None,
-            }],
-            inputs: vec![],
-        };
-        let mut old = build(&[search("alloy")], |ex| ex.url.path().contains("crates")).unwrap();
-        let q = old.steps.last_mut().unwrap().fields.iter_mut().find(|f| f.loc == Loc::Query("q".into())).unwrap();
-        q.class = crate::graph::Class::Input { name: "q".into(), secret: false, default: Some("alloy".into()), optional: false };
-        let mut healed = build(&[search("tauri")], |ex| ex.url.path().contains("crates")).unwrap();
-        assert!(carry_inputs(&old, &mut healed));
-        let f = healed.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Query("q".into())).unwrap();
-        assert!(matches!(&f.class, crate::graph::Class::Input { name, .. } if name == "q"));
     }
 
     /// A chain: the page's Set-Cookie is the token the api derives, so the
@@ -1928,7 +1757,6 @@ mod tests {
         let g = build(&[Trace { exchanges: vec![api], inputs: vec![] }], |_| true).unwrap();
         let mut c = RouteClient::new(g);
         c.root = Some("https://shop.example/search?q=lamp".into());
-        c.target = Some(("GET".into(), "/api/list".into()));
         c.jar.insert("sid".to_string(), "old".to_string());
         c
     }
@@ -2211,7 +2039,7 @@ mod tests {
     /// A walk says everything the browser holds for the host: a cookie it no longer holds is gone from the jar, as it
     /// is from the mint's. The route's tokens aren't cookies, and a walk that reports no cookie says nothing.
     #[test]
-    fn a_heal_lets_go_of_a_cookie_the_browser_no_longer_holds() {
+    fn a_fresh_session_lets_go_of_a_cookie_the_browser_no_longer_holds() {
         let session = |cookies: &[(&str, &str)]| crate::mint::MintedSession { cookies: jar_of(cookies), tokens: HashMap::new(), domains: HashMap::new(), ..Default::default() };
         let tokens = HashSet::from(["x-csrf-token".to_string()]);
         let mut jar = jar_of(&[("old_sid", "stale"), ("x-csrf-token", "t")]);
@@ -2448,11 +2276,11 @@ mod tests {
         assert!(session_steps(&commit, false).is_empty(), "the route's only write is its commit, cookie or no");
     }
 
-    /// A heal's fresh session joins the jar only as far as it is the jar's: the cookies the browser sends to the
+    /// A fresh sighting's session joins the jar only as far as it is the jar's: the cookies the browser sends to the
     /// walked root are another host's when the root is on another host, and stay out — and their recorded reach
     /// stays out with them.
     #[test]
-    fn a_heal_never_puts_another_hosts_cookies_in_the_jar() {
+    fn a_fresh_session_never_puts_another_hosts_cookies_in_the_jar() {
         let session = || crate::mint::MintedSession {
             cookies: HashMap::from([("root_sid".to_string(), "dummy_a".to_string())]),
             tokens: HashMap::from([("x-csrf-token".to_string(), "t2".to_string())]),
@@ -2472,39 +2300,12 @@ mod tests {
         assert_eq!(domains.get("root_sid").map(String::as_str), Some(".shop.example"), "the reach joins with the cookie it describes");
     }
 
-    /// A heal finds the route's target again on the route's own origin only: a call on another host whose path holds
-    /// the same fragment (a beacon the page fires after the site's own call) is never taken for it.
+    /// Every client walks under its own capture: two sightings running at once never share a log.
     #[test]
-    fn a_heal_never_moves_the_route_to_another_host() {
-        let ex = |url: &str| Exchange {
-            method: "GET".into(),
-            url: url.parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some(r#"{"items":[1]}"#.into()),
-            response_mime: "application/json".into(),
-            resource_type: Some("XHR".into()),
-            main_frame: None,
-        };
-        let origin = origin_of("https://a.example/p/{path[1]}/");
-        assert_eq!(origin, "https://a.example");
-        assert!(heals_onto(&ex("https://a.example/p/x/"), "GET", "p", &origin));
-        assert!(!heals_onto(&ex("https://metrics.example/p/collect"), "GET", "p", &origin));
-        assert!(!heals_onto(&ex("http://a.example/p/x/"), "GET", "p", &origin), "another scheme is another origin");
-        assert!(!heals_onto(&ex("https://a.example:8443/p/x/"), "GET", "p", &origin));
-        let trace = Trace { exchanges: vec![ex("https://a.example/p/x/"), ex("https://metrics.example/p/collect")], inputs: vec![] };
-        let g = build(&[trace], |e| heals_onto(e, "GET", "p", &origin)).unwrap();
-        assert_eq!(jar_name(&g).as_deref(), Some("a.example"));
-    }
-
-    /// Every client walks under its own capture: two heals running at once never share a log.
-    #[test]
-    fn each_heal_has_a_capture_of_its_own() {
+    fn each_client_walks_under_a_capture_of_its_own() {
         let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
-        let a = RouteClient::new(g.clone()).with_browser("in-process").with_root("https://shop.example/app", "GET", "list");
-        let b = RouteClient::new(g).with_browser("in-process").with_root("https://other.example/", "GET", "list");
+        let a = RouteClient::new(g.clone()).with_browser("in-process").with_root("https://shop.example/app");
+        let b = RouteClient::new(g).with_browser("in-process").with_root("https://other.example/");
         let (a, b) = (a.browser.unwrap(), b.browser.unwrap());
         assert_ne!(a.capture_dir, b.capture_dir);
         assert_ne!(a.session, b.session);
@@ -2570,7 +2371,7 @@ mod tests {
         let commit = ledger.marks.last().expect("the route marks its commit").step;
         ledger.sending(commit);
         ledger.answered(commit, 502);
-        assert_eq!(ledger.retry(true), Retry::CheckFirst, "a committed write is not healed");
+        assert_eq!(ledger.retry(true), Retry::CheckFirst, "a committed write is not tried again");
         assert_eq!(ledger.effect(true), crate::ledger::Effect::MaybeCommitted);
         // The target alone is the same commit: a target-first run that may have sent it ends the call.
         let mut target_only = g.clone();
