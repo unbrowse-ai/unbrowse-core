@@ -1985,6 +1985,7 @@ fn nodes_cli(args: &[String]) -> i32 {
                 if keys.is_empty() {
                     println!("it has granted no node's key yet: `unbrowse-node nodes grant` says what to send");
                 }
+                println!("a key the wallet grants only pays, up to its cap: each node signs its listings with its own wallet's key");
                 for k in keys {
                     let whose = if k["this_node"] == true { format!("this node, {}", k["name"].as_str().unwrap_or_default()) } else { "another node".into() };
                     let state = if k["revoked"] == true { "revoked".to_string() } else { format!("{} of {} USDC this epoch", k["spent_usdc"], k["cap_usdc"]) };
