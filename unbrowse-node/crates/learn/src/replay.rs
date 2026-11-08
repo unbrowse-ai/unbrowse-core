@@ -405,6 +405,7 @@ pub fn replay_ledgered(
                 let what = match &f.class {
                     Class::Input { name, .. } => format!("input {name}"),
                     Class::Constant { .. } => "constant".to_string(),
+                    Class::Piece { input, from, .. } => format!("piece of {input} at {from}"),
                     Class::Derived { origin } => format!("from exchange {} at {:?}", origin.exchange, origin.at),
                     Class::Minted { name } => format!("jar {name}"),
                     Class::Unconfirmed { .. } => "unconfirmed (replayed as seen)".to_string(),
@@ -754,6 +755,16 @@ fn realize(
                 v
             }
             Class::Computed => continue,
+            // A piece of what the caller sent (`date: 2026-11-12` for `?dateTime=2026-11-12T19:00:00`): the same piece
+            // of what they send now, so a call for another day asks for that day.
+            Class::Piece { input, from, len } => {
+                let Some(given) = inputs.get(input) else { return Err(ReplayError::MissingInput(input.clone())) };
+                let piece: String = given.chars().skip(*from).take(*len).collect();
+                if piece.chars().count() < *len {
+                    return Err(ReplayError::SourceMissing { step: n, url: step.url.clone(), loc: f.loc.clone() });
+                }
+                piece
+            }
             // A producer's value is not realized here: it is asked of the transport once the request is built, from
             // the URL, method, body and fields this step knows (`Fetch::sign_request`).
             Class::Script { .. } => continue,
@@ -1551,6 +1562,31 @@ mod rekey_tests {
         script_shape(&step, &url, None, &mut own);
         assert!(own.iter().any(|(a, v)| a == "origin" && v == "https://search.video.example"));
         assert!(own.iter().any(|(a, v)| a == "sec-fetch-site" && v == "same-origin"));
+    }
+
+    /// A date and a time the call sends are pieces of the date-time the caller gave: replay writes the same piece of
+    /// the new value, so a call for another day asks for that day.
+    #[test]
+    fn a_piece_of_the_callers_value_is_written_from_what_they_send_now() {
+        use crate::graph::{Body, Field, Step};
+        let piece = |pointer: &str, from: usize, len: usize| Field { loc: Loc::Json(pointer.into()), class: Class::Piece { input: "dateTime".into(), from, len } };
+        let step = Step {
+            exchange: 0, method: "POST".into(), status: 200, url: "https://book.example/api/availability".into(),
+            fields: vec![piece("/date", 0, 10), piece("/time", 11, 5)],
+            body: Some(Body::Json { template: serde_json::json!({"date": null, "time": null}), types: [("/date", "string"), ("/time", "string")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }),
+            response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+        };
+        let graph = Graph { steps: vec![step], provisional: false, page_origin: None, ..Graph::default() };
+        let mut seen = None;
+        struct Sees<'a>(&'a mut Option<String>);
+        impl Fetch for Sees<'_> {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                *self.0 = req.text().map(String::from);
+                Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![], response_body: Some("{}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+            }
+        }
+        replay(&graph, &HashMap::from([("dateTime".to_string(), "2026-12-24T21:30:00".to_string())]), &mut Sees(&mut seen)).unwrap();
+        assert_eq!(seen.as_deref(), Some(r#"{"date":"2026-12-24","time":"21:30"}"#));
     }
 
     /// An optional input nobody set isn't sent, in any place a value can sit: `null` and an empty value are values to a
