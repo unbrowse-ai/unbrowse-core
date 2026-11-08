@@ -1,4 +1,4 @@
-import { UnbrowseOwner, type EventStream, type OwnerEvents } from "unbrowse";
+import { UnbrowseOwner, type EventStream, type OwnerEvents, type wire } from "unbrowse";
 
 // The window's only way to the node: the SDK's owner client, over one of two lines.
 //
@@ -150,12 +150,22 @@ let stream: EventStream | null = null;
 /** One line to the node's events for the whole window, opened on first use. */
 const events = () => (stream ??= owner.events());
 
-export const call = <T>(cmd: string, args?: Record<string, unknown>) => owner.command<T>(cmd, args);
+/** An owner command, by the node's name for it (`agent-api.json`). */
+export type Command = keyof wire.OwnerCommandTypes;
+/** What a command takes, and what it answers. */
+export type ArgsOf<C extends Command> = wire.OwnerArgs<C>;
+export type ResultOf<C extends Command> = wire.OwnerResult<C>;
+
+/** Runs owner command `cmd`: its arguments and its answer are the node's own types, so a misspelt command or a wrong
+ *  argument doesn't build. */
+export const call = <C extends Command>(cmd: C, args?: ArgsOf<C>) => owner.command<ResultOf<C>>(cmd, args as Record<string, unknown> | undefined);
 /** The newest picture of a walk, as a JPEG. */
 export const frame = (walk: string) => owner.frame(walk);
-export const on = (event: keyof OwnerEvents, fn: () => void) => Promise.resolve(events().on(event, () => fn()));
-/** A node event with its payload: what an agent's walk saw, a call leaving and answering. */
-export const onPayload = <T>(event: keyof OwnerEvents, fn: (payload: T) => void) => Promise.resolve(events().on(event, (p) => fn(p as T)));
+/** Listens for node event `event`, with its payload as the node sends it; the answer stops listening. */
+export const on = <K extends keyof OwnerEvents>(event: K, fn: (payload: OwnerEvents[K]) => void): (() => void) => events().on(event, fn);
+
+/** What the owner is told when something fails: the node's message, never the SDK's class name ("BadRequestError: …"). */
+export const said = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export type {
   Money,

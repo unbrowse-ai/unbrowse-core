@@ -7,14 +7,15 @@ import type { CardLimit, Login, Session, VaultImport } from "../core";
 import { call } from "../core";
 import { useAction, useLive } from "../node";
 import { Dialog } from "../parts/Dialog";
-import { Field } from "../parts/Input";
+import { Field } from "../parts/Field";
 import { amount, ago, count } from "../lib/money";
 import { limitArgs, removeArgs, spentToday } from "../lib/cardLimits";
+import { Fail } from "../parts/Fail";
 
 export function Vault() {
-  const sessions = useLive<Session[]>("sessions");
-  const logins = useLive<Login[]>("vault_list");
-  const limits = useLive<CardLimit[]>("card_limits");
+  const sessions = useLive("sessions");
+  const logins = useLive("vault_list");
+  const limits = useLive("card_limits");
   const [limiting, setLimiting] = useState<Partial<CardLimit> | null>(null);
   const [unlimiting, setUnlimiting] = useState<CardLimit | null>(null);
   const act = useAction();
@@ -29,7 +30,7 @@ export function Vault() {
   async function reveal(l: Login) {
     const key = `${l.site}|${l.account}`;
     if (shown?.key === key) return setShown(null);
-    const value = await act.run<string>("reveal", "vault_reveal", { site: l.site, account: l.account });
+    const value = await act.run("reveal", "vault_reveal", { site: l.site, account: l.account });
     if (value) setShown({ key, value });
   }
 
@@ -152,7 +153,7 @@ export function Vault() {
           )}
         </TableBody>
       </Table>
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
 
       {adding && <AddLogin onClose={() => { setAdding(false); logins.reload(); }} />}
       {importing && <ImportLogins onClose={() => { setImporting(false); logins.reload(); }} />}
@@ -170,8 +171,8 @@ export function Vault() {
               variant="destructive"
               pending={act.busy === "unlimit"}
               onClick={async () => {
-                // A limit taken away answers null: there is nothing left to show.
-                await act.run("unlimit", "card_limit", removeArgs(unlimiting!));
+                // A limit taken away answers null: there is nothing left to show, and it did run.
+                if ((await act.run("unlimit", "card_limit", removeArgs(unlimiting!))) === undefined) return;
                 setUnlimiting(null);
                 limits.reload();
               }}
@@ -180,7 +181,9 @@ export function Vault() {
             </Button>
           </>
         }
-      />
+      >
+        <Fail error={act.error} />
+      </Dialog>
       <Dialog
         open={leaving != null}
         onOpenChange={(o) => !o && setLeaving(null)}
@@ -189,12 +192,14 @@ export function Vault() {
         footer={
           <>
             <Button variant="secondary" onClick={() => setLeaving(null)}>Keep session</Button>
-            <Button variant="destructive" pending={act.busy === "forget"} onClick={async () => { await act.run("forget", "forget_session", { host: leaving }); setLeaving(null); sessions.reload(); }}>
+            <Button variant="destructive" pending={act.busy === "forget"} onClick={async () => { if (leaving === null || (await act.run("forget", "forget_session", { host: leaving })) === undefined) return; setLeaving(null); sessions.reload(); }}>
               Sign out of {leaving}
             </Button>
           </>
         }
-      />
+      >
+        <Fail error={act.error} />
+      </Dialog>
       <Dialog
         open={rotating != null}
         onOpenChange={(o) => !o && setRotating(null)}
@@ -217,7 +222,9 @@ export function Vault() {
             </Button>
           </>
         }
-      />
+      >
+        <Fail error={act.error} />
+      </Dialog>
       <Dialog
         open={removing != null}
         onOpenChange={(o) => !o && setRemoving(null)}
@@ -226,12 +233,14 @@ export function Vault() {
         footer={
           <>
             <Button variant="secondary" onClick={() => setRemoving(null)}>Keep it</Button>
-            <Button variant="destructive" pending={act.busy === "remove"} onClick={async () => { await act.run("remove", "vault_remove", { site: removing!.site, account: removing!.account }); setRemoving(null); logins.reload(); }}>
+            <Button variant="destructive" pending={act.busy === "remove"} onClick={async () => { if ((await act.run("remove", "vault_remove", { site: removing!.site, account: removing!.account })) === undefined) return; setRemoving(null); logins.reload(); }}>
               Remove login
             </Button>
           </>
         }
-      />
+      >
+        <Fail error={act.error} />
+      </Dialog>
     </>
   );
 }
@@ -274,7 +283,7 @@ function AddLogin({ onClose }: { onClose: () => void }) {
       <Field label="Site" placeholder="github.com" value={site} onChange={(e) => setSite(e.target.value)} />
       <Field label="Account" placeholder="lewis@unbrowse.ai" value={account} onChange={(e) => setAccount(e.target.value)} />
       {kind === "stored" && <Field label="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />}
-      {error && <p className="type-body text-fail-text">{error}</p>}
+      <Fail error={error} />
     </Dialog>
   );
 }
@@ -321,7 +330,7 @@ function SetLimit({ from, onClose }: { from: Partial<CardLimit>; onClose: () => 
       <Field label="Site" placeholder="shop.example" value={site} disabled={!!from.site} onChange={(e) => setSite(e.target.value)} />
       <Field label="A payment" inputMode="decimal" placeholder="25.00" value={perPayment} onChange={(e) => setPerPayment(e.target.value)} />
       <Field label="A day" inputMode="decimal" placeholder="Same as a payment" value={perDay} onChange={(e) => setPerDay(e.target.value)} />
-      {error && <p className="type-body text-fail-text">{error}</p>}
+      <Fail error={error} />
     </Dialog>
   );
 }
@@ -356,7 +365,7 @@ function CodeKey({ login, onClose }: { login: Login; onClose: () => void }) {
       }
     >
       <Field label="Code key" type="password" autoComplete="off" placeholder="otpauth://totp/… or JBSW Y3DP EHPK 3PXP" value={key} onChange={(e) => setKey(e.target.value)} />
-      {error && <p className="type-body text-fail-text">{error}</p>}
+      <Fail error={error} />
     </Dialog>
   );
 }
@@ -381,7 +390,7 @@ function ImportLogins({ onClose }: { onClose: () => void }) {
     setError(null);
     setName(f.name);
     try {
-      setDone(await call<VaultImport>("vault_import", { csv: await f.text() }));
+      setDone(await call("vault_import", { csv: await f.text() }));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -436,7 +445,7 @@ function ImportLogins({ onClose }: { onClose: () => void }) {
         </div>
       )}
       {!done && <p className="type-body text-text-2">If you export a file and stop here, delete it: it holds every password in plain text.</p>}
-      {error && <p className="type-body text-fail-text">{error}</p>}
+      <Fail error={error} />
     </Dialog>
   );
 }

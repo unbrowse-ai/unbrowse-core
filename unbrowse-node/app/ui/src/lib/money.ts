@@ -2,6 +2,9 @@
 // Stake is UNB points, never given a dollar value made up (PRD FR-5b asks for the pool's time-weighted
 // price). Under Advanced, amounts may be shown in their own currency, named beside them.
 
+/** The node's fee until it sets one: what every route it lists is priced at to start. */
+export const START_FEE = 0.01;
+
 const fixed = (n: number, d: number) => n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 
 /** An amount, without its currency: the label beside it says which. */

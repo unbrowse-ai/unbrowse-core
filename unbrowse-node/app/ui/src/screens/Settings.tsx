@@ -8,9 +8,10 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/s
 import type { Browsers, OwnerLink, Settings as SettingsData, ShareMode, UpdateStatus, Wallet as WalletData } from "../core";
 import { amount, short, usd } from "../lib/money";
 import { useAction, useLive, useNode } from "../node";
-import { Field } from "../parts/Input";
+import { Field } from "../parts/Field";
 import { Advanced } from "../parts/Advanced";
-import { KeyBackup, RecoveryPhrase } from "./Money";
+import { KeyBackup, RecoveryPhrase } from "../parts/Backup";
+import { Fail } from "../parts/Fail";
 
 /** Two columns per section: what it is on the left, its controls on the right. Every control saves itself. */
 export function Settings() {
@@ -38,7 +39,7 @@ export function Settings() {
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
-      {error && <p className="type-body text-fail-text">{error}</p>}
+      <Fail error={error} />
 
       <div className="flex flex-col">
         <Section title="This node">
@@ -114,7 +115,7 @@ export function Settings() {
 }
 
 function useUpdates() {
-  return useLive<UpdateStatus>("update_status", undefined, 60000).data;
+  return useLive("update_status", undefined, 60000).data;
 }
 
 /** Where updates stand, in a line: what the node runs, what it's waiting to run, and what the network takes. */
@@ -162,7 +163,7 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
       <div>
         <Button size="sm" variant="secondary" pending={act.busy === "delist"} onClick={() => act.run("delist", "delist_all")}>Delist every route</Button>
       </div>
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
     </Section>
   );
 }
@@ -174,7 +175,7 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
  *  unstaked. */
 function EarnSection({ settings: s }: { settings: SettingsData }) {
   const node = useNode();
-  const w = useLive<WalletData>("wallet", undefined, 30000);
+  const w = useLive("wallet", undefined, 30000);
   const act = useAction();
   const budget = s.auto_stake_unb ?? 0;
   const on = budget > 0;
@@ -185,7 +186,7 @@ function EarnSection({ settings: s }: { settings: SettingsData }) {
   const ok = typed.trim() !== "" && Number.isFinite(n) && n > 0;
   const turnOn = async () => {
     if (!ok) return;
-    if (!(await act.run("earn", "earn_from_use", { on: true, budget_unb: n }))) return;
+    if ((await act.run("earn", "earn_from_use", { on: true, budget_unb: n })) === undefined) return;
     setAsking(false);
     node.settings.reload();
   };
@@ -242,7 +243,7 @@ function EarnSection({ settings: s }: { settings: SettingsData }) {
           hint="0 turns it off"
         />
       )}
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
     </Section>
   );
 }
@@ -250,10 +251,10 @@ function EarnSection({ settings: s }: { settings: SettingsData }) {
 /** A linked wallet, which is optional: signed in with email or Google in the browser, linked to this node by one
  *  signature. The node needs none: it is on the network with its own wallet (spec §86). */
 function AccountSection() {
-  const link = useLive<OwnerLink>("link_status");
+  const link = useLive("link_status");
   const act = useAction();
   const l = link.data;
-  const run = async (label: string, cmd: string) => {
+  const run = async (label: string, cmd: "link_start" | "unlink") => {
     await act.run(label, cmd);
     link.reload();
   };
@@ -289,14 +290,14 @@ function SecuritySection() {
 
 /** The browser the node walks and browses in: the Chromium browsers on this Mac, and Chrome for Testing to download. */
 function BrowserSection() {
-  const b = useLive<Browsers>("browsers");
+  const b = useLive("browsers");
   const act = useAction();
   const v = b.data;
   const choose = async (path: string | null) => {
-    if (await act.run("choose", "choose_browser", { path })) b.reload();
+    if ((await act.run("choose", "choose_browser", { path })) !== undefined) b.reload();
   };
   const download = async () => {
-    if (await act.run("download", "download_browser")) b.reload();
+    if ((await act.run("download", "download_browser")) !== undefined) b.reload();
   };
   const hasDownload = v?.found.some((f) => f.downloaded) ?? false;
   return (
@@ -335,7 +336,7 @@ function BrowserSection() {
         </div>
       )}
       {v?.download_error && <Status status="fail">The download failed: {v.download_error}</Status>}
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
     </Section>
   );
 }

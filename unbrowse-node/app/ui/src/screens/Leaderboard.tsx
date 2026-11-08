@@ -7,10 +7,10 @@ import { count, short, usd3 } from "../lib/money";
 
 /** US-023: contributors ranked by paid uses that passed, read from the chain's own logs. Stake never appears. */
 export function Leaderboard() {
-  const board = useLive<BoardRow[]>("board", undefined, 15000);
-  const me = useLive<Wallet>("wallet");
+  const board = useLive("board", undefined, 15000);
+  const me = useLive("wallet");
   const rows = board.data ?? [];
-  const routes = useLive<RouteEntries[]>("entries", undefined, 15000);
+  const routes = useLive("entries", undefined, 15000);
   return (
     <>
       <PageHeader size="sm">

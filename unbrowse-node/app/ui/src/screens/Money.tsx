@@ -13,13 +13,15 @@ import type { AddFunds, Agent, Earnings, EarningsLine, Money as MoneyData, Owner
 import { call } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
-import { Field } from "../parts/Input";
+import { Field } from "../parts/Field";
 import { Advanced } from "../parts/Advanced";
-import { amount, cashedOut, count, date, duration, short, usd } from "../lib/money";
-import { askable, askAgainNote, leaving, withdrawReady as ready } from "../lib/withdraw";
+import { amount, cashedOut, count, date, duration, short, START_FEE, usd } from "../lib/money";
+import { askable, askAgainNote, leaving, withdrawReady } from "../lib/withdraw";
 import { isDevnet, payments, PAYMENTS_WORD } from "../lib/payments";
+import { Fail } from "../parts/Fail";
 
-type Move = "faucet" | "deposit" | "withdraw" | null;
+/** The two moves of the Settlement deposit Advanced offers. */
+type Move = "deposit" | "withdraw";
 
 /** A decimal string of USDC from the node, as dollars. */
 const dollars = (s: string | null | undefined) => usd(Number(s ?? 0));
@@ -31,8 +33,8 @@ const dollars = (s: string | null | undefined) => usd(Number(s ?? 0));
  */
 export function Money() {
   const node = useNode();
-  const m = useLive<MoneyData>("money", undefined, 10000);
-  const w = useLive<WalletData>("wallet", undefined, 30000);
+  const m = useLive("money", undefined, 10000);
+  const w = useLive("wallet", undefined, 30000);
   const d = m.data;
   const state = payments(node.chain.data);
   const arrived = useArrived(d?.balance);
@@ -53,7 +55,7 @@ export function Money() {
   return (
     <>
       <Header />
-      {m.error && <p className="type-body text-fail-text">{m.error}</p>}
+      <Fail error={m.error} />
       {/* Above the fold: past that date agents quietly pay from this node's own balance instead. */}
       <RenewBanner />
       <Balance money={d} arrived={arrived} test={state === "test"} />
@@ -122,7 +124,7 @@ function Balance({ money: d, arrived, test }: { money: MoneyData | null; arrived
   const [testFunds, setTestFunds] = useState(false);
   const [own, setOwn] = useState(false);
   const need = Number(d?.needed_to_start ?? 0);
-  const add = async () => setOpened((await act.run<AddFunds>("add", "add_funds")) ?? null);
+  const add = async () => setOpened((await act.run("add", "add_funds")) ?? null);
   return (
     <Panel>
       <PanelBody className="gap-4 p-6">
@@ -152,7 +154,7 @@ function Balance({ money: d, arrived, test }: { money: MoneyData | null; arrived
           <button type="button" className="type-body-sm text-text-2 underline hover:text-text-1" onClick={() => setOwn((v) => !v)}>Already have USDC?</button>
         </div>
         {own && <SendYourself />}
-        {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+        <Fail error={act.error} />
       </PanelBody>
       {testFunds && <TestFundsDialog onClose={() => setTestFunds(false)} />}
     </Panel>
@@ -196,14 +198,14 @@ function TestFundsDialog({ onClose }: { onClose: () => void }) {
       }
     >
       <Field label="Amount" suffix="$" inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} />
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
     </Dialog>
   );
 }
 
 /** Each agent with its daily limit and what it spent today; add one, change a limit, or remove one. */
 function Agents({ money: d }: { money: MoneyData | null }) {
-  const agents = useLive<Agent[]>("agents_list");
+  const agents = useLive("agents_list");
   const act = useAction();
   const [newKey, setNewKey] = useState(false);
   const [limit, setLimit] = useState<Agent | null>(null);
@@ -260,7 +262,7 @@ function Agents({ money: d }: { money: MoneyData | null }) {
           </>
         }
       >
-        {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+        <Fail error={act.error} />
       </Dialog>
     </Table>
   );
@@ -279,19 +281,19 @@ function LimitDialog({ agent, onClose }: { agent: Agent; onClose: () => void }) 
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button disabled={!(n > 0)} pending={act.busy === "cap"} onClick={async () => { if (await act.run("cap", "agent_set_cap", { index: agent.index, cap_usdc: n })) onClose(); }}>Save limit</Button>
+          <Button disabled={!(n > 0)} pending={act.busy === "cap"} onClick={async () => { if ((await act.run("cap", "agent_set_cap", { index: agent.index, cap_usdc: n })) !== undefined) onClose(); }}>Save limit</Button>
         </>
       }
     >
       <Field label="Daily limit" suffix="$" inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} />
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
     </Dialog>
   );
 }
 
 /** Earnings in plain words: what can be cashed out now, and the stake on routes in UNB points. */
 function EarningsSummary({ money: d }: { money: MoneyData | null }) {
-  const link = useLive<OwnerLink>("link_status");
+  const link = useLive("link_status");
   const act = useAction();
   const e = d?.earnings;
   const available = Number(e?.available ?? 0);
@@ -308,11 +310,11 @@ function EarningsSummary({ money: d }: { money: MoneyData | null }) {
           <Figure label="Staked" value={`${amount(Number(e?.staked ?? 0), { decimals: 0 })} UNB points`} hint="On routes; its value can change" />
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <Button disabled={!(available > 0)} pending={act.busy === "out"} onClick={async () => { const tx = await act.run<string>("out", "withdraw_earned"); setOut(tx === undefined ? null : cashedOut(tx)); }}>Cash out{available > 0 ? ` ${dollars(e?.available)}` : ""}</Button>
+          <Button disabled={!(available > 0)} pending={act.busy === "out"} onClick={async () => { const tx = await act.run("out", "withdraw_earned"); setOut(tx === undefined ? null : cashedOut(tx)); }}>Cash out{available > 0 ? ` ${dollars(e?.available)}` : ""}</Button>
           <span className="type-body-sm text-text-2">{signedIn ? "To your linked wallet" : "To this node's wallet"}</span>
         </div>
         {out && <p className="type-body text-text-2">{out}</p>}
-        {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+        <Fail error={act.error} />
       </PanelBody>
     </Panel>
   );
@@ -362,7 +364,7 @@ function Details({ money: d, wallet: w }: { money: MoneyData | null; wallet: Wal
         <div className="mt-3 flex flex-wrap gap-2">
           <Button size="sm" variant="secondary" pending={act.busy === "claim"} onClick={() => act.run("claim", "claim_now")}>Collect usage now</Button>
         </div>
-        {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+        <Fail error={act.error} />
       </PanelBody>
     </Panel>
   );
@@ -395,13 +397,13 @@ function PricePanel({ wallet: d }: { wallet: WalletData | null }) {
 function WithdrawPanel({ wallet: d, onDone }: { wallet: WalletData | null; onDone: () => void }) {
   const node = useNode();
   const act = useAction();
-  const [move, setMove] = useState<Move>(null);
-  const withdrawReady = d && ready(d);
+  const [move, setMove] = useState<Move | null>(null);
+  const canComplete = d !== null && withdrawReady(d);
   return (
     <Panel>
       <PanelHeader>
         <PanelTitle>Withdraw from the deposit</PanelTitle>
-        {d?.pending_withdrawal ? <PanelMeta>{`${amount(leaving(d))} USDC leaving${withdrawReady ? ", ready now" : ` from epoch ${d.withdraw_epoch}`}`}</PanelMeta> : null}
+        {d?.pending_withdrawal ? <PanelMeta>{`${amount(leaving(d))} USDC leaving${canComplete ? ", ready now" : ` from epoch ${d.withdraw_epoch}`}`}</PanelMeta> : null}
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
         <p className="type-body text-text-2">A withdrawal completes two days after you ask. It goes to your linked wallet; with none linked, it stays at this node's own address.</p>
@@ -411,10 +413,10 @@ function WithdrawPanel({ wallet: d, onDone }: { wallet: WalletData | null; onDon
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="secondary" onClick={() => setMove("deposit")} disabled={!d?.held}>Move to the deposit</Button>
           <Button size="sm" variant="secondary" onClick={() => setMove("withdraw")} disabled={!d || askable(d) <= 0}>Ask to withdraw</Button>
-          {withdrawReady && <Button size="sm" pending={act.busy === "withdraw"} onClick={() => act.run("withdraw", "withdraw").then(onDone)}>Complete withdrawal</Button>}
+          {canComplete && <Button size="sm" pending={act.busy === "withdraw"} onClick={() => act.run("withdraw", "withdraw").then(onDone)}>Complete withdrawal</Button>}
           {node.info.dev && <Button size="sm" variant="ghost" pending={act.busy === "day"} onClick={() => act.run("day", "advance_day").then(onDone)}>Advance a day (devnet)</Button>}
         </div>
-        {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+        <Fail error={act.error} />
       </PanelBody>
       {move && <MoveDialog move={move} wallet={d} onClose={() => setMove(null)} />}
     </Panel>
@@ -443,7 +445,7 @@ function StakePanel({ wallet: d }: { wallet: WalletData | null }) {
         <div className="flex flex-wrap gap-2">
           {free > 0 && <Button size="sm" pending={act.busy === "unb"} onClick={() => act.run("unb", "withdraw_unb")}>Take back free points</Button>}
         </div>
-        {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+        <Fail error={act.error} />
       </PanelBody>
     </Panel>
   );
@@ -454,7 +456,7 @@ function StakePanel({ wallet: d }: { wallet: WalletData | null }) {
  *  address, once there is one. */
 function IdentityPanel({ settlement, meta }: { settlement: string | null; meta: string | null }) {
   const node = useNode();
-  const link = useLive<OwnerLink>("link_status");
+  const link = useLive("link_status");
   const me = node.identity.data?.address;
   const owner = link.data?.owner;
   return (
@@ -493,30 +495,22 @@ function IdentityPanel({ settlement, meta }: { settlement: string | null; meta: 
   );
 }
 
-/** Each move, the currency it moves and the command that makes it (Advanced only). */
-const MOVES: Record<Exclude<Move, null>, { title: string; description?: string; cmd: string; button: string; unit: "USDC" | "UNB" }> = {
-  faucet: { title: "Get test USDC and UNB", cmd: "faucet", button: "Mint test money", unit: "USDC" },
-  deposit: { title: "Move to the deposit", cmd: "deposit", button: "Move", unit: "USDC" },
-  withdraw: { title: "Ask to withdraw", description: "It leaves the deposit in two days.", cmd: "request_withdraw", button: "Ask to withdraw", unit: "USDC" },
+/** Each move, in USDC, and the command that makes it (Advanced only). */
+const MOVES: Record<Move, { title: string; description?: string; cmd: "deposit" | "request_withdraw"; button: string }> = {
+  deposit: { title: "Move to the deposit", cmd: "deposit", button: "Move" },
+  withdraw: { title: "Ask to withdraw", description: "It leaves the deposit in two days.", cmd: "request_withdraw", button: "Ask to withdraw" },
 };
 
 /** What a move can take at most: the wallet's USDC for a deposit, the deposit for a withdrawal. */
-function maxOf(move: Exclude<Move, null>, w: WalletData | null): number | undefined {
+function maxOf(move: Move, w: WalletData | null): number | undefined {
   if (!w) return undefined;
-  switch (move) {
-    case "deposit":
-      return w.held;
-    case "withdraw":
-      return askable(w);
-    case "faucet":
-      return undefined;
-  }
+  return move === "deposit" ? w.held : askable(w);
 }
 
-function MoveDialog({ move, wallet, onClose }: { move: Exclude<Move, null>; wallet: WalletData | null; onClose: () => void }) {
+function MoveDialog({ move, wallet, onClose }: { move: Move; wallet: WalletData | null; onClose: () => void }) {
   const m = MOVES[move];
   const max = maxOf(move, wallet);
-  const [value, setValue] = useState(move === "faucet" ? "300000" : max ? String(Math.floor(max)) : "");
+  const [value, setValue] = useState(max ? String(Math.floor(max)) : "");
   const act = useAction();
   const n = Number(value);
   const tooMuch = max != null && n > max;
@@ -529,23 +523,25 @@ function MoveDialog({ move, wallet, onClose }: { move: Exclude<Move, null>; wall
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button disabled={!(n > 0) || tooMuch} pending={act.busy === "go"} onClick={async () => { if (await act.run("go", m.cmd, { amount: n })) onClose(); }}>
+          <Button disabled={!(n > 0) || tooMuch} pending={act.busy === "go"} onClick={async () => { if ((await act.run("go", m.cmd, { amount: n })) !== undefined) onClose(); }}>
             {m.button}
           </Button>
         </>
       }
     >
-      <Field label="Amount" suffix={move === "faucet" ? "of each" : m.unit === "UNB" ? "UNB points" : m.unit} inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} hint={max != null ? `${amount(max)} ${m.unit} available` : undefined} />
+      <Field label="Amount" suffix="USDC" inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} hint={max != null ? `${amount(max)} USDC available` : undefined} />
       {tooMuch && <p className="type-body text-fail-text">That's more than you have.</p>}
       {move === "withdraw" && wallet && askAgainNote(wallet, amount) && <Status status="warn">{askAgainNote(wallet, amount)}</Status>}
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
     </Dialog>
   );
 }
 
 /** The node's one fee for every route it lists: set by hand, or moved with demand once an epoch between bounds. */
 function PricingDialog({ wallet, onClose }: { wallet: WalletData; onClose: () => void }) {
-  const [fee, setFee] = useState(String(wallet.fee > 0 ? wallet.fee : 0.01));
+  // The fee split is the chain's (the wallet answer carries it), never one written here.
+  const split = wallet.split;
+  const [fee, setFee] = useState(String(wallet.fee > 0 ? wallet.fee : START_FEE));
   const [auto, setAuto] = useState(wallet.pricing.auto);
   const [floor, setFloor] = useState(String(wallet.pricing.floor));
   const [ceiling, setCeiling] = useState(String(wallet.pricing.ceiling));
@@ -556,14 +552,14 @@ function PricingDialog({ wallet, onClose }: { wallet: WalletData; onClose: () =>
   async function save() {
     // Off auto, the node keeps the bounds it had; it reads them only while auto pricing is on.
     const args = { fee: n, auto, floor: auto ? lo : wallet.pricing.floor, ceiling: auto ? hi : wallet.pricing.ceiling };
-    if (await act.run("price", "set_pricing", args)) onClose();
+    if ((await act.run("price", "set_pricing", args)) !== undefined) onClose();
   }
   return (
     <Dialog
       open
       onOpenChange={(o) => !o && onClose()}
       title="Your price"
-      description="Agents pay this fee per fetch that passes, on every route your node lists. 55% goes to the stake on the route, 30% to the site, 5% to the nodes that serve it, 5% to the platform and 5% is a network fee."
+      description={`Agents pay this fee per fetch that passes, on every route your node lists. ${split.contributor}% goes to the stake on the route, ${split.site}% to the site, ${split.serving}% to the nodes that serve it, ${split.platform}% to the platform and ${split.burn}% is a network fee.`}
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
@@ -571,7 +567,7 @@ function PricingDialog({ wallet, onClose }: { wallet: WalletData; onClose: () =>
         </>
       }
     >
-      <Field label="Detail fee per fetch" suffix="USDC" inputMode="decimal" value={fee} onChange={(e) => setFee(e.target.value)} hint={n > 0 ? `Each passed fetch puts ${amount(n * 0.55, { decimals: 4 })} USDC into the route's stake pool` : "Set a fee above zero."} />
+      <Field label="Detail fee per fetch" suffix="USDC" inputMode="decimal" value={fee} onChange={(e) => setFee(e.target.value)} hint={n > 0 ? `Each passed fetch puts ${amount((n * split.contributor) / 100, { decimals: 4 })} USDC into the route's stake pool` : "Set a fee above zero."} />
       <div className="flex items-start justify-between gap-4">
         <span className="type-label font-medium text-text-1">Adjust with demand</span>
         <Switch aria-label="Adjust with demand" checked={auto} onCheckedChange={setAuto} />
@@ -583,7 +579,7 @@ function PricingDialog({ wallet, onClose }: { wallet: WalletData; onClose: () =>
         </div>
       )}
       {badBounds && <p className="type-body text-fail-text">Set a floor above zero and a ceiling at or above it.</p>}
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
     </Dialog>
   );
 }
@@ -596,8 +592,8 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
   const [setup, setSetup] = useState<string | null>(null);
   const act = useAction();
   async function create() {
-    const r = await act.run<{ agent: Agent; setup: string }>("create", "agent_create", { name, cap_usdc: Number(cap), days: Number(days) });
-    if (r) setSetup(r.setup);
+    const r = await act.run("create", "agent_create", { name, cap_usdc: Number(cap), days: Number(days) });
+    if (r !== undefined) setSetup(r.setup);
   }
   if (setup) {
     return (
@@ -625,60 +621,8 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
       <Field label="Agent name" placeholder="Claude Code" value={name} onChange={(e) => setName(e.target.value)} />
       <Field label="Daily limit" suffix="$" inputMode="decimal" value={cap} onChange={(e) => setCap(e.target.value)} />
       <Field label="Expires after" suffix="days" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} />
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <Fail error={act.error} />
     </Dialog>
-  );
-}
-
-/**
- * The node's recovery phrase: 12 seed words for a node made from them, which open its wallet in any wallet app, or
- * 24 words for an older node, which bring back this node only. The word count says which. The words live in this
- * component's state only while shown: hiding them or leaving the screen drops them, and nothing caches them.
- */
-export function RecoveryPhrase({ onRestored }: { onRestored: () => void }) {
-  const [words, setWords] = useState<string[] | null>(null);
-  const [restoring, setRestoring] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  async function show() {
-    if (words) return setWords(null);
-    setBusy(true);
-    setError(null);
-    try {
-      setWords((await call<string>("wallet_phrase")).split(" "));
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Panel>
-      <PanelHeader>
-        <PanelTitle>Recovery phrase</PanelTitle>
-      </PanelHeader>
-      <PanelBody className="gap-3 p-4">
-        <p className="type-body text-text-2">Anyone with these words has everything on this node. Keep them off this computer.</p>
-        {words && (
-          <p className="type-body text-text-2">
-            {words.length === 12 ? "They open this wallet in any wallet app." : "An older node's key: it restores this node only, not in a wallet app."}
-          </p>
-        )}
-        {words && (
-          <ol className="grid grid-cols-2 gap-x-4 gap-y-1 rounded-lg bg-well p-3 sm:grid-cols-4">
-            {words.map((w, i) => (
-              <li key={i} className="type-code-sm text-text-1 select-all"><span className="text-text-3">{i + 1}.</span> {w}</li>
-            ))}
-          </ol>
-        )}
-        <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="secondary" pending={busy} onClick={show}>{words ? "Hide the words" : "Show the words"}</Button>
-          <Button size="sm" variant="ghost" onClick={() => { setWords(null); setRestoring(true); }}>Restore from the words</Button>
-        </div>
-        {error && <p className="type-body text-fail-text">{error}</p>}
-      </PanelBody>
-      {restoring && <RestoreDialog onClose={(done) => { setRestoring(false); if (done) onRestored(); }} />}
-    </Panel>
   );
 }
 
@@ -706,14 +650,13 @@ const SOURCES: { key: keyof Pick<Earnings, "serving" | "staking" | "positions">;
  * earnings are available at once.
  */
 function EarningsPanel() {
-  const e = useLive<Earnings>("earnings", undefined, 30000);
+  const e = useLive("earnings", undefined, 30000);
   const act = useAction();
   const d = e.data;
   const shown = SOURCES.filter((s) => s.always || (d && (d[s.key].earned > 0 || d[s.key].uncollected > 0)));
   // collect_earnings collects the stake's pool shares and every position's fees.
   const toCollect = d ? d.staking.uncollected + d.positions.uncollected : 0;
   const usdc = (v: number) => (v > 0 ? amount(v, { decimals: 5 }) : "0");
-  const rows = (l: EarningsLine): [string, number][] => [["To collect", l.uncollected]];
   return (
     <Panel>
       <PanelHeader>
@@ -730,12 +673,8 @@ function EarningsPanel() {
                 <div className="type-heading text-text-1 data">{l ? `${usdc(l.earned)} USDC` : "…"}</div>
                 {l && (
                   <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 type-body-sm">
-                    {rows(l).map(([k, v]) => (
-                      <div key={k} className="contents">
-                        <dt className="text-text-2">{k}</dt>
-                        <dd className={`text-end data ${v > 0 ? "text-text-1" : "text-text-3"}`}>{usdc(v)}</dd>
-                      </div>
-                    ))}
+                    <dt className="text-text-2">To collect</dt>
+                    <dd className={`text-end data ${l.uncollected > 0 ? "text-text-1" : "text-text-3"}`}>{usdc(l.uncollected)}</dd>
                   </dl>
                 )}
               </div>
@@ -748,7 +687,7 @@ function EarningsPanel() {
           </Button>
           <Button size="sm" disabled={!(d && d.withdrawable > 0)} pending={act.busy === "out"} onClick={() => act.run("out", "withdraw_earned").then(() => e.reload())}>Cash out</Button>
         </div>
-        {(e.error || act.error) && <p className="type-body text-fail-text">{e.error ?? act.error}</p>}
+        <Fail error={e.error ?? act.error} />
       </PanelBody>
     </Panel>
   );
@@ -756,8 +695,8 @@ function EarningsPanel() {
 
 /** Asked before the wallet's grant to this node's agents runs out (§76.2 item 3): renew it in one step. */
 export function RenewBanner() {
-  const link = useLive<OwnerLink>("link_status");
-  const nodes = useLive<OwnerNodes>("owner_nodes", undefined, 60000);
+  const link = useLive("link_status");
+  const nodes = useLive("owner_nodes", undefined, 60000);
   const act = useAction();
   const [sent, setSent] = useState<WalletRenew | null>(null);
   const by = link.data?.owner ? nodes.data?.renew_by : null;
@@ -768,7 +707,7 @@ export function RenewBanner() {
     <Status status="warn">
       Your account's permission for this node's agents to spend from it runs out on {date(by)}. After that they pay from this node's own balance.{" "}
       {sent ? (sent.opened ? "Renew it in the page that opened in your browser." : `Open ${sent.url} to renew it.`) : (
-        <Button size="xs" pending={act.busy === "renew"} onClick={async () => setSent((await act.run<WalletRenew>("renew", "wallet_renew")) ?? null)}>Renew</Button>
+        <Button size="xs" pending={act.busy === "renew"} onClick={async () => setSent((await act.run("renew", "wallet_renew")) ?? null)}>Renew</Button>
       )}
     </Status>
   );
@@ -780,10 +719,10 @@ export function RenewBanner() {
  * node's keys, the calls it sends to do so: the node can't send them, since a grant is the wallet's own.
  */
 function WalletNodes() {
-  const link = useLive<OwnerLink>("link_status");
+  const link = useLive("link_status");
   const signedIn = !!link.data?.owner;
-  const nodes = useLive<OwnerNodes>("owner_nodes", undefined, 60000);
-  const grant = useLive<WalletGrant>("wallet_grant", undefined, 60000);
+  const nodes = useLive("owner_nodes", undefined, 60000);
+  const grant = useLive("wallet_grant", undefined, 60000);
   const act = useAction();
   if (!signedIn) return null;
   const n = nodes.data;
@@ -831,168 +770,8 @@ function WalletNodes() {
             ))}
           </div>
         )}
-        {(nodes.error || grant.error) && <p className="type-body text-fail-text">{nodes.error ?? grant.error}</p>}
+        <Fail error={nodes.error ?? grant.error} />
       </PanelBody>
     </Panel>
-  );
-}
-
-/**
- * An encrypted backup of the node's key (spec §76.1): the node's wallet with what is on it, under a passphrase the owner
- * types twice, saved as a keystore file that any wallet importing one also opens. Restoring takes such a file, here or
- * on a new machine. The passphrase stays in this component's state only while typed.
- */
-export function KeyBackup({ onRestored }: { onRestored: () => void }) {
-  const [pass, setPass] = useState("");
-  const [again, setAgain] = useState("");
-  // The file, encrypted, kept while this is open: whether the window really saved it is not something it can tell.
-  const [saved, setSaved] = useState<{ address: string; backup: string } | null>(null);
-  const [restoring, setRestoring] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const ok = pass.length >= 10 && pass === again;
-  async function exportIt() {
-    setBusy(true);
-    setError(null);
-    try {
-      const b = await call<{ address: string; backup: string }>("wallet_export", { passphrase: pass });
-      const url = URL.createObjectURL(new Blob([b.backup], { type: "application/json" }));
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `unbrowse-node-${b.address.slice(2, 10).toLowerCase()}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setSaved(b);
-      setPass("");
-      setAgain("");
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Panel>
-      <PanelHeader>
-        <PanelTitle>Backup key as a file</PanelTitle>
-      </PanelHeader>
-      <PanelBody className="gap-3 p-4">
-        <p className="type-body text-text-2">No one can recover a forgotten passphrase.</p>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Passphrase" type="password" autoComplete="new-password" value={pass} onChange={(e) => setPass(e.target.value)} hint={pass && pass.length < 10 ? "At least 10 characters" : undefined} />
-          <Field label="The passphrase again" type="password" autoComplete="new-password" value={again} onChange={(e) => setAgain(e.target.value)} hint={again && again !== pass ? "Not the same passphrase" : undefined} />
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="secondary" pending={busy} disabled={!ok} onClick={exportIt}>Export backup</Button>
-          <Button size="sm" variant="ghost" onClick={() => setRestoring(true)}>Restore from a backup</Button>
-        </div>
-        {saved && (
-          <div className="flex flex-col gap-2">
-            <p className="type-body text-text-1">
-              A backup of {saved.address} was sent to your downloads. This window can't see whether it got there: check that the file is there before you rely on it. If it isn't, copy it and keep it as a file.
-            </p>
-            <div><CopyButton value={saved.backup} label="backup" showLabel /></div>
-          </div>
-        )}
-        {error && <p className="type-body text-fail-text">{error}</p>}
-      </PanelBody>
-      {restoring && <ImportDialog onClose={(done) => { setRestoring(false); if (done) onRestored(); }} />}
-    </Panel>
-  );
-}
-
-function ImportDialog({ onClose }: { onClose: (restored: boolean) => void }) {
-  const [backup, setBackup] = useState<string | null>(null);
-  const [pass, setPass] = useState("");
-  const [done, setDone] = useState<Restored | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  async function restore() {
-    setBusy(true);
-    setError(null);
-    try {
-      setDone(await call<Restored>("wallet_import", { backup, passphrase: pass }));
-      setPass("");
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Dialog
-      open
-      onOpenChange={(o) => !o && !busy && onClose(done != null)}
-      title="Restore from a backup"
-      description="It replaces this node's key; the current one is kept. Link your wallet again after, if you linked one."
-      footer={
-        done ? (
-          <Button onClick={() => onClose(true)}>Done</Button>
-        ) : (
-          <>
-            {/* The node may be waiting on the owner's yes: left now, the key could still change behind this window. */}
-            <Button variant="secondary" disabled={busy} onClick={() => onClose(false)}>Cancel</Button>
-            <Button pending={busy} onClick={restore} disabled={!backup || !pass}>Restore this key</Button>
-          </>
-        )
-      }
-    >
-      {!done && (
-        <>
-          <Field label="Or paste the backup" autoComplete="off" spellCheck={false} value={backup ?? ""} onChange={(e) => setBackup(e.target.value || null)} />
-          <input type="file" accept="application/json,.json" className="type-body" onChange={async (e) => setBackup((await e.target.files?.[0]?.text()) ?? null)} />
-          <Field label="The backup's passphrase" type="password" autoComplete="off" value={pass} onChange={(e) => setPass(e.target.value)} />
-        </>
-      )}
-      {done && <p className="type-body text-text-1">{done.previous ? `Restored ${done.address}. The key for ${done.previous} is kept beside it.` : `Restored ${done.address}.`}</p>}
-      {error && <p className="type-body text-fail-text">{error}</p>}
-    </Dialog>
-  );
-}
-
-function RestoreDialog({ onClose }: { onClose: (restored: boolean) => void }) {
-  const [words, setWords] = useState("");
-  const [done, setDone] = useState<Restored | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const n = words.trim() ? words.trim().split(/\s+/).length : 0;
-  async function restore() {
-    setBusy(true);
-    setError(null);
-    try {
-      setDone(await call<Restored>("wallet_restore", { words }));
-      setWords("");
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Dialog
-      open
-      onOpenChange={(o) => !o && !busy && onClose(done != null)}
-      title="Restore from your words"
-      description="It replaces this node's key; the current one is kept."
-      footer={
-        done ? (
-          <Button onClick={() => onClose(true)}>Done</Button>
-        ) : (
-          <>
-            {/* The node may be waiting on the owner's yes: left now, the key could still change behind this window. */}
-            <Button variant="secondary" disabled={busy} onClick={() => onClose(false)}>Cancel</Button>
-            <Button pending={busy} onClick={restore} disabled={n !== 12 && n !== 24}>Restore this key</Button>
-          </>
-        )
-      }
-    >
-      {!done && <Field label="Your 12 or 24 words" autoComplete="off" spellCheck={false} value={words} onChange={(e) => setWords(e.target.value)} hint={`${n} words`} />}
-      {done && (
-        <p className="type-body text-text-1">
-          {done.previous ? `Restored ${done.address}. The key for ${done.previous} is kept in your Keychain.` : `That's this node's key already: ${done.address}.`}
-        </p>
-      )}
-      {error && <p className="type-body text-fail-text">{error}</p>}
-    </Dialog>
   );
 }

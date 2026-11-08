@@ -8,7 +8,7 @@ import { date, usd } from "../lib/money";
 
 export function Access() {
   const node = useNode();
-  const agents = useLive<Agent[]>("agents_list");
+  const agents = useLive("agents_list");
   const port = node.info.api_port;
   const example = `# Claude Code, with the token from the agent's key:
 claude mcp add --transport http unbrowse http://127.0.0.1:${port}/mcp --header "Authorization: Bearer $UNBROWSE_AGENT_TOKEN"

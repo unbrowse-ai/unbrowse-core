@@ -6,10 +6,11 @@ import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Status } from "@/components/quartz/ui/status";
 import type { FrameNote, Hands, HandsAsk, HandsInput, HandsPage } from "../core";
-import { call, frame, onPayload } from "../core";
+import { call, frame, on } from "../core";
 import { useLive } from "../node";
 import { Tabs } from "../parts/Tabs";
 import { askTitle, pageless, payNote } from "../lib/hands";
+import { Fail } from "../parts/Fail";
 
 // Browser (the native window's screens/browser.zig): the node's site browsers, run with no window, shown here as a live picture
 // the owner can use. A click on the picture is a click at the same point on the page; typed keys go to the page. For
@@ -20,18 +21,18 @@ import { askTitle, pageless, payNote } from "../lib/hands";
 const KEYS = new Set(["Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
 
 export function Browser() {
-  const hands = useLive<Hands>("hands");
+  const hands = useLive("hands");
   const [site, setSite] = useState("");
   const browsers = hands.data?.browsers ?? [];
   const asks = hands.data?.asks ?? [];
 
   // A page changing hands refetches the list; an agent asking for the owner brings its page up.
   useEffect(() => {
-    const off = onPayload<{ kind: string; site: string }>("hands", (ev) => {
+    const off = on("hands", (ev) => {
       hands.reload();
       if (ev.kind === "ask") setSite(ev.site);
     });
-    return () => void off.then((f) => f());
+    return off;
   }, [hands.reload]);
 
   // The site shown: the one already chosen while it's listed, else the one an agent asked about, else the first.
@@ -54,7 +55,7 @@ export function Browser() {
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
-      {hands.error && <p className="type-body text-fail-text">{hands.error}</p>}
+      <Fail error={hands.error} />
       {asks.filter((k) => k.site === site).map((k) => <AskCard key={k.id} ask={k} onExpired={hands.reload} />)}
       {browsers.length > 1 && (
         <Tabs label="Site browsers" value={site} onValueChange={setSite} items={browsers.map((b) => ({ value: b.site, label: b.held ? `${b.site} (yours)` : b.site }))} />
@@ -148,7 +149,7 @@ function Page({ site, url, held, asked }: { site: string; url: string; held: boo
     walk.current = "";
     setPic((old) => (old && URL.revokeObjectURL(old), null));
     setError(null);
-    call<HandsPage>("hands_watch", { site })
+    call("hands_watch", { site })
       .then((p) => {
         if (gone) return;
         setPage(p);
@@ -156,10 +157,10 @@ function Page({ site, url, held, asked }: { site: string; url: string; held: boo
         void show();
       })
       .catch((e) => !gone && setError(String(e)));
-    const off = onPayload<FrameNote>("hands_frame", (n) => n.walk === walk.current && void show());
+    const off = on("hands_frame", (n) => n.walk === walk.current && void show());
     return () => {
       gone = true;
-      void off.then((f) => f());
+      off();
     };
   }, [site, show]);
   useEffect(() => () => setPic((old) => (old && URL.revokeObjectURL(old), null)), []);
@@ -168,7 +169,7 @@ function Page({ site, url, held, asked }: { site: string; url: string; held: boo
   const send = useCallback(
     (input: HandsInput) => {
       queue.current = queue.current.then(() =>
-        call<HandsPage>("hands_input", { site, ...input })
+        call("hands_input", { site, ...input })
           .then((p) => {
             setPage(p);
             setError(null);
