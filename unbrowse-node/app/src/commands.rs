@@ -145,6 +145,11 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             "Something on this computer is asking Unbrowse to link this wallet to this node:\n\n{}\n\nThe node's withdrawals will go to it. Check it is your own wallet's address, as your wallet shows it. {only}",
             said("owner")
         )),
+        "wallet_send" => Some(format!(
+            "Something on this computer is asking Unbrowse to send {} USDC from this node's wallet to:\n\n{}\n\nCheck it is your own wallet's address, as your wallet shows it: USDC sent can't be taken back. {only}",
+            number("amount"),
+            said("to")
+        )),
         "bounty_verify" => Some(format!(
             "Something on this computer is asking Unbrowse to release your bounty stake {} to the builder of report {}: the node's next paid call to that report's entry releases it. {only}",
             number("id"),
@@ -873,6 +878,16 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "withdrawVested",
         sdk_py: "withdraw_vested",
         run: |node, _| Box::pin(async move { out(withdraw_vested(node).await?) }),
+    },
+    OwnerCommand {
+        name: "wallet_send",
+        description: "Sends USDC from the node's own address to an address the owner names, answering the transaction: the way on for a withdrawal or earnings paid to the node with no linked wallet, which the node otherwise keeps out of the deposit. Where USDC is the chain's gas it keeps what a full claim batch needs.",
+        input: || args(json!({ "to": s(), "amount": num() }), &["to", "amount"]),
+        returns: tx,
+        web: Web::Asked,
+        sdk_ts: "walletSend",
+        sdk_py: "wallet_send",
+        run: |node, a| Box::pin(async move { out(wallet_send(node, arg(a, "to")?, arg(a, "amount")?).await?) }),
     },
     OwnerCommand {
         name: "stake_route",
@@ -1654,6 +1669,7 @@ mod tests {
             ("request_withdraw", "writes to the chain"),
             ("withdraw", "writes to the chain"),
             ("withdraw_vested", "writes to the chain"),
+            ("wallet_send", "asks the owner, then writes to the chain"),
             ("unbond", "writes to the chain"),
             ("leave", "writes to the chain"),
             ("stake_route", "writes to the chain"),

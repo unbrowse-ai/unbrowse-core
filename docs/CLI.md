@@ -365,8 +365,8 @@ owner's token from `~/.unbrowse/owner.token`, minted fresh on every node start (
 is a server-sent event stream of what happens on the node; `GET /owner/frame?walk=` is a walk's latest picture, as a
 JPEG. An unknown command is refused.
 
-Nine of them run only on the owner's yes, asked by the node itself whoever sends them: `wallet_phrase`, `vault_reveal`,
-`wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, `agent_create`, `link_wallet`, and `save_settings`
+Some run only on the owner's yes, asked by the node itself whoever sends them: `wallet_phrase`, `vault_reveal`,
+`wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, `agent_create`, `link_wallet`, `wallet_send`, and `save_settings`
 when it raises `max_fetch_usdc` or `check_budget_usdc` (`commands::asks_the_owner`). A withdrawal to a linked wallet
 the node didn't seal asks too (SECURITY.md, "Linking a wallet"). The node opens a
 dialog, or on a node with no screen waits on the owner passphrase (`confirm`). The web window's bridge asks nothing of
@@ -419,6 +419,7 @@ its own.
 | `earn_from_use` | `on`, `budget_unb` | Earn from routes I use: on with a budget above 0, or off; on without one is refused by name |
 | `agent_set_cap` | `index`, `cap_usdc` | An agent key's cap an epoch, kept at renewal |
 | `wallet_grant` | | What the owner's wallet sends so this node's keys pay from its deposit |
+| `wallet_send` | `{to, amount}` | Sends USDC from the node's address to `to`, on the owner's yes: the way on for a withdrawal or earnings paid to the node with no linked wallet, which the top-up leaves out of the deposit. Where USDC is the gas, keeps what a full claim batch needs |
 | `owner_nodes` | | The owner's wallet, its deposit, every key it granted, and `renew_by` when a grant runs out within a week |
 | `wallet_renew` | | Renews the wallet's grants in one step: the page's url, whether it opened, and the calls |
 | `earnings` | | Earnings by source: `routes`, `serving`, `verifying`, each `earned`, `vesting`, `withdrawable`, `withdrawn`, `to_bond`, `uncollected`, `held`; and the wallet's `vesting` and `withdrawable` |
