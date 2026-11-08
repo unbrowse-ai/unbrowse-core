@@ -305,8 +305,8 @@ impl ChromeFetch {
 /// How long an event stream may go quiet before what arrived is the answer, how much of it a call keeps, and how long
 /// a stream may hold the call at most. An SSE answer is a stream the site may keep open for as long as it likes:
 /// waiting for its end is waiting for the site to hang up, and a call would pay for every second of that.
-pub(crate) const STREAM_QUIET: std::time::Duration = std::time::Duration::from_secs(2);
-pub(crate) const STREAM_MOST: std::time::Duration = std::time::Duration::from_secs(45);
+pub(crate) const STREAM_QUIET: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const STREAM_MOST: std::time::Duration = std::time::Duration::from_secs(120);
 pub(crate) const STREAM_CAP: usize = 2 * 1024 * 1024;
 
 /// Reads an event stream's answer: the events it sent, until it goes quiet, says `[DONE]`, sends more than a call

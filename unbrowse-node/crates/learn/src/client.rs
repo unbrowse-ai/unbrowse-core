@@ -958,7 +958,7 @@ impl Fetch for Runner {
     /// The page's own scripts, run again: booted at the route's page with the caller's values in its address, the
     /// page's code builds and signs the call, and the headers it sets are the answer. A route with no scripts (or a
     /// machine with no signing runtime) says so, and the step goes to the browser.
-    fn sign_request(&self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+    fn sign_request(&mut self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
         let Some(page) = self.page.as_deref() else { eprintln!("   [sign] no page on the route"); return None };
         if self.scripts.is_empty() { eprintln!("   [sign] no scripts on the route"); }
         let mut page = page.to_string();
@@ -977,8 +977,23 @@ impl Fetch for Runner {
             // sends, not with the jar wholesale (a header token is not a cookie).
             let asked = self.with_session_cookies(req);
             let cookies = asked.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone()).unwrap_or_default();
-            let html = self.page_html.as_deref().unwrap_or_default();
-            match crate::sandbox::sign(&bundle, &page, req, &cookies, &self.storage, html, &self.fingerprint) {
+            let html = self.page_html.clone().unwrap_or_default();
+            let storage = self.storage.clone();
+            let fingerprint = self.fingerprint.clone();
+            // What the page's script asks for while it signs — a config, a chunk, a challenge key — is fetched by the
+            // node, not by the sandbox: with this call's session, through this call's transport, from the pinned
+            // address. A host off the route's site is refused, as it is for any other step.
+            let foreign = self.egress == crate::egress::Egress::Foreign;
+            let mut bridge = |r: &Request| -> Result<Exchange, String> {
+                let with = self.with_session_cookies(r);
+                if foreign && !self.on_the_routes_site(with.url.as_str()) {
+                    return Err("the sandbox asked for a host off the route's site".to_string());
+                }
+                let mut ex = Fetch::fetch(self.transport.as_mut(), &with).map_err(|e| e.to_string())?;
+                self.keep_set_cookies(&ex);
+                Ok(ex)
+            };
+            match crate::sandbox::sign(&bundle, &page, req, &cookies, &storage, &html, &fingerprint, Some(&mut bridge)) {
                 Some(signed) => { eprintln!("   [sign] sandbox signed {} {}", req.method, req.url.path()); return Some(signed) }
                 None => {
                     eprintln!("   [sign] sandbox made no matching call for {} {}", req.method, req.url.path());
