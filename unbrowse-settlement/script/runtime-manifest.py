@@ -9,8 +9,10 @@ record is made from the build: run it after copying the artifacts (README sectio
 """
 import hashlib
 import json
+import os
 import pathlib
 import sys
+import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 MANIFEST = HERE.parent / "unbrowse-node/app/contracts/runtime.json"
@@ -39,7 +41,7 @@ ABOUT = (
 )
 
 
-def blanks(deployed):
+def blanks(deployed: dict) -> tuple[bytes, list[tuple[int, int]]]:
     """The (start, length) stretches of the code a deployment or a comment may change."""
     code = bytes.fromhex(deployed["object"].removeprefix("0x"))
     spans = {(r["start"], r["length"]) for refs in (deployed.get("immutableReferences") or {}).values() for r in refs}
@@ -51,7 +53,7 @@ def blanks(deployed):
     return code, sorted(spans)
 
 
-def record(source, name):
+def record(source: str, name: str) -> dict[str, object]:
     path = HERE / "out" / source / f"{name}.json"
     code, spans = blanks(json.loads(path.read_text())["deployedBytecode"])
     masked = bytearray(code)
@@ -60,11 +62,14 @@ def record(source, name):
     return {"size": len(code), "sha256": hashlib.sha256(masked).hexdigest(), "blank": [list(s) for s in spans]}
 
 
-def main():
+def main() -> None:
     made = {"about": ABOUT, "contracts": {n: record(*c) for n, c in CONTRACTS.items()}}
     text = json.dumps(made, indent=1) + "\n"
     if "--check" not in sys.argv:
-        MANIFEST.write_text(text)
+        # Written whole or not at all: a half-written manifest would make the node refuse every network.
+        with tempfile.NamedTemporaryFile("w", dir=MANIFEST.parent, delete=False) as f:
+            f.write(text)
+        os.replace(f.name, MANIFEST)
         return
     kept = json.loads(MANIFEST.read_text())["contracts"]
     stale = sorted(n for n, r in made["contracts"].items() if kept.get(n) != r)

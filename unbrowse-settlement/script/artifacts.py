@@ -34,16 +34,16 @@ ARTIFACTS = {
 METADATA = re.compile(r"a264697066735822[0-9a-f]{68}64736f6c6343[0-9a-f]{6}0033")
 
 
-def built(name):
+def built(name: str) -> pathlib.Path:
     source, contract = ARTIFACTS[name]
     return HERE / "out" / source / f"{contract}.json"
 
 
-def code(artifact, key):
+def code(artifact: dict[str, dict[str, str]], key: str) -> str:
     return METADATA.sub(lambda m: "0" * len(m.group(0)), artifact[key]["object"].lower().removeprefix("0x"))
 
 
-def differs(name):
+def differs(name: str) -> list[str]:
     """What of `name`'s embedded artifact differs from the build's: its ABI, its creation code, its deployed code."""
     have = json.loads((NODE / f"{name}.json").read_text())
     want = json.loads(built(name).read_text())
@@ -56,7 +56,7 @@ def differs(name):
     return out
 
 
-def main():
+def main() -> None:
     missing = [str(built(n).relative_to(HERE)) for n in ARTIFACTS if not built(n).exists()]
     if missing:
         raise SystemExit(f"run forge build first: no {', '.join(missing)}")

@@ -21,7 +21,7 @@ T = 1_790_000_000
 DAY = 86_400
 
 
-def is_probable_prime(n):
+def is_probable_prime(n: int) -> bool:
     if n < 2:
         return False
     for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
