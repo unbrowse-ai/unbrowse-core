@@ -389,22 +389,29 @@ fn price(a: *App, c: *ui.Context, w: types.Wallet) void {
         a.open(.pricing);
         a.auto_fee = w.pricing.auto;
         var buf: [32]u8 = undefined;
-        a.fields[0].set(std.fmt.bufPrint(&buf, "{d}", .{if (w.fee > 0) w.fee else 0.1}) catch "");
-        a.fields[1].set(std.fmt.bufPrint(&buf, "{d}", .{w.pricing.floor}) catch "");
-        a.fields[2].set(std.fmt.bufPrint(&buf, "{d}", .{w.pricing.ceiling}) catch "");
+        a.fields[Pricing.fee].set(std.fmt.bufPrint(&buf, "{d}", .{if (w.fee > 0) w.fee else 0.1}) catch "");
+        a.fields[Pricing.floor].set(std.fmt.bufPrint(&buf, "{d}", .{w.pricing.floor}) catch "");
+        a.fields[Pricing.ceiling].set(std.fmt.bufPrint(&buf, "{d}", .{w.pricing.ceiling}) catch "");
     }
 }
+
+/// The pricing dialog's fields, by slot in `App.fields`.
+const Pricing = struct {
+    const fee = 0;
+    const floor = 1;
+    const ceiling = 2;
+};
 
 fn pricingDialog(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const split = (a.store.get(.wallet) orelse types.Wallet{}).split;
     const d = kit.dialog(c, "pricing", &a.dialog_open, .{ .title = "Your price", .description = c.print("Agents pay this fee per detail fetch that passes, on every route your node lists. {d}% goes to the stake on the route, {d}% to the site, {d}% to the nodes that serve it, {d}% to the platform and {d}% is a network fee.", .{ split.contributor, split.site, split.serving, split.platform, split.burn }), .ok = "", .cancel = "", .width = 500 }) orelse return;
-    const fee = a.number(0) orelse 0;
-    const floor = a.number(1) orelse 0;
-    const ceiling = a.number(2) orelse 0;
+    const fee = a.number(Pricing.fee) orelse 0;
+    const floor = a.number(Pricing.floor) orelse 0;
+    const ceiling = a.number(Pricing.ceiling) orelse 0;
     {
         const f = look.field(c, "Detail fee per fetch, USDC", .{ .hint = if (fee > 0) c.print("Each passed fetch puts {s} USDC into the route's stake pool. A failed call is never charged.", .{fmt.usdcd(fa, fee * split.contributor / 100, 4)}) else "Set a fee above zero." });
-        _ = ui.textField(c, &a.fields[0], .{ .width = .fill });
+        _ = ui.textField(c, &a.fields[Pricing.fee], .{ .width = .fill });
         f.end();
     }
     {
@@ -420,7 +427,7 @@ fn pricingDialog(a: *App, c: *ui.Context) void {
     if (a.auto_fee) {
         const r = ui.div(c).row().wFull().gap(12);
         defer r.end();
-        inline for (.{ .{ 1, "Floor, USDC" }, .{ 2, "Ceiling, USDC" } }) |fl| {
+        inline for (.{ .{ Pricing.floor, "Floor, USDC" }, .{ Pricing.ceiling, "Ceiling, USDC" } }) |fl| {
             const col = ui.div(c).column().grow().minW(0);
             defer col.end();
             const f = look.field(c, fl[1], .{});
@@ -571,6 +578,13 @@ fn moveDialog(a: *App, c: *ui.Context) void {
 
 /// US-004: a key per agent, its cap and expiry set on the chain. The setup
 /// string is shown once, then wiped from this window's memory.
+/// The new-key dialog's fields, by slot in `App.fields`.
+const NewKey = struct {
+    const name = 0;
+    const cap = 1;
+    const days = 2;
+};
+
 fn newKey(a: *App, c: *ui.Context) void {
     if (a.setup) |setup| {
         const d = kit.dialog(c, "newkey", &a.dialog_open, .{ .title = c.print("{s} is ready", .{a.target.get()}), .description = "Give the agent this setup once. It won't be shown again; a lost one means adding the agent again.", .ok = "", .cancel = "", .width = 520 }) orelse return;
@@ -589,10 +603,11 @@ fn newKey(a: *App, c: *ui.Context) void {
         return;
     }
     const d = kit.dialog(c, "newkey", &a.dialog_open, .{ .title = "Add an agent", .description = "Each agent gets its own key, made from your node's, with a daily limit it can't spend past.", .ok = "", .cancel = "", .width = 480 }) orelse return;
-    if (a.fields[1].len == 0 and a.fields[2].len == 0) {
-        a.fields[1].set("5");
-        a.fields[2].set("30");
+    if (a.fields[NewKey.cap].len == 0 and a.fields[NewKey.days].len == 0) {
+        a.fields[NewKey.cap].set("5");
+        a.fields[NewKey.days].set("30");
     }
+    // In slot order: NewKey.name, .cap, .days.
     const rows = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "Agent name", "Claude Code", "" },
         .{ "Daily limit, $", "", "Spending past it is refused before anything is paid." },
@@ -609,14 +624,14 @@ fn newKey(a: *App, c: *ui.Context) void {
         const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
-        const name = a.field(0);
+        const name = a.field(NewKey.name);
         if (look.primary(c, "Add the agent", .{ .size = .md, .disabled = name.len == 0, .loading = a.store.isBusy("agent_create") })) {
             a.target.set(name);
             a.store.actWith(.agent_create, "agent_create", .{
                 .name = name,
-                .cap_usdc = a.number(1) orelse 0,
+                .cap_usdc = a.number(NewKey.cap) orelse 0,
                 // What the owner typed, saturated: a number past u64 is not a crash.
-                .days = std.math.lossyCast(u64, a.number(2) orelse 0),
+                .days = std.math.lossyCast(u64, a.number(NewKey.days) orelse 0),
             });
         }
     }
