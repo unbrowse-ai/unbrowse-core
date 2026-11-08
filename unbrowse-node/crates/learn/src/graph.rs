@@ -306,6 +306,10 @@ pub struct Graph {
     /// only up to a size a route can carry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<crate::signing::Script>,
+    /// The data the page read while the walk ran it — its own calls' answers — kept so a signing bridge boots the
+    /// page's scripts on what they read: the data layer, not the markup. Only a route with scripts carries them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api: Vec<crate::signing::Answer>,
     /// The page as the walk saw it, its head whole: what the page's scripts read when the bridge runs them again (a
     /// `<meta>` token, a `<script type="application/json">` config). Bounded, and only on a route with scripts.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -774,7 +774,11 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     // The page itself, for the bridge: a bundle that reads a `<meta>` or a config `<script>` when it signs finds what
     // this walk saw. Only a route the bridge runs carries it.
     if !route.graph.scripts.is_empty() {
-        route.graph.page_html = unbrowse_learn::trace::page_html_of(walked, target.url.host_str().unwrap_or_default());
+        let site = target.url.host_str().unwrap_or_default();
+        // The data the page read, before the page it painted: a bundle's start-up asks its own config, and the walk
+        // already holds the answer. The markup stays as the fallback for a script that reads the DOM.
+        unbrowse_learn::signing::record(&mut route.graph, walked, site);
+        route.graph.page_html = unbrowse_learn::trace::page_html_of(walked, site);
     }
     // The wall the walk met, if it met one: a call that meets it again is told what it is (and what earns a fresh
     // credential) instead of treating it as the site drifting.

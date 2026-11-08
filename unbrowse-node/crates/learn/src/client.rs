@@ -698,6 +698,7 @@ impl RouteClient {
             not_cookies: minted_tokens(graph),
             page: graph.page.clone(),
             scripts: graph.scripts.clone(),
+            answers: graph.api.clone(),
             page_html: graph.page_html.clone(),
             egress: self.egress,
             used_browser: self.used_browser.clone(),
@@ -813,6 +814,9 @@ struct Runner {
     /// computed values: the signing bridge's input (`crate::sandbox`).
     page: Option<String>,
     scripts: Vec<crate::signing::Script>,
+    /// The answers the walk's page read, by address: a bundle's start-up asks its own config, and this is what the
+    /// site said. The data layer first, the line second, the page's markup only for what needs paint.
+    answers: Vec<crate::signing::Answer>,
     /// The page as the walk saw it: what the scripts read when the bridge runs them again.
     page_html: Option<String>,
     /// Whose route this is: a route this node didn't learn opens no browser off its own site.
@@ -983,6 +987,7 @@ impl Fetch for Runner {
             // What the page's script asks for while it signs — a config, a chunk, a challenge key — is fetched by the
             // node, not by the sandbox: with this call's session, through this call's transport, from the pinned
             // address. A host off the route's site is refused, as it is for any other step.
+            let answers = self.answers.clone();
             let foreign = self.egress == crate::egress::Egress::Foreign;
             let mut bridge = |r: &Request| -> Result<Exchange, String> {
                 let with = self.with_session_cookies(r);
@@ -993,7 +998,7 @@ impl Fetch for Runner {
                 self.keep_set_cookies(&ex);
                 Ok(ex)
             };
-            match crate::sandbox::sign(&bundle, &page, req, &cookies, &storage, &html, &fingerprint, Some(&mut bridge)) {
+            match crate::sandbox::sign(&bundle, &page, req, &cookies, &storage, &html, &fingerprint, &answers, Some(&mut bridge)) {
                 Some(signed) => { eprintln!("   [sign] sandbox signed {} {}", req.method, req.url.path()); return Some(signed) }
                 None => {
                     eprintln!("   [sign] sandbox made no matching call for {} {}", req.method, req.url.path());
@@ -1329,6 +1334,8 @@ fn rebuilt(old: &Graph, trace: crate::trace::Trace, method: &str, frag: &str, or
     g.page = old.page.clone().or(seen);
     crate::signing::discover(&mut g, &trace);
     if !g.scripts.is_empty() {
+        // The data the fresh walk's page read, as the walk that learned the route kept it.
+        crate::signing::record(&mut g, &trace, &site);
         g.page_html = crate::trace::page_html_of(&trace, &site);
     }
     // The wall the fresh walk met: the route keeps knowing what a refusal means.
@@ -1872,6 +1879,7 @@ mod tests {
             not_cookies: HashSet::from(["x-csrf-token".to_string()]),
             page: None,
             scripts: Vec::new(),
+            answers: Vec::new(),
             page_html: None,
             egress: crate::egress::Egress::Own,
             used_browser: Default::default(),
