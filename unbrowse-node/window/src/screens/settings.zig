@@ -112,7 +112,7 @@ fn mapping(a: *App, c: *ui.Context, s: anytype) void {
     const r = ui.div(c).row().wFull().gap(8).itemsCenter();
     defer r.end();
     const res = ui.textField(c, &a.exclude, .{ .width = .fill, .placeholder = "www.ocbc.com" });
-    const host = hostOf(c, a.exclude.text());
+    const host = excludedHost(c, a.exclude.text());
     if ((look.secondary(c, "Exclude", .{ .disabled = host.len == 0, .size = .md }) or res.submitted) and host.len > 0) {
         setExcluded(a, s.excluded, host, null);
         a.exclude.clear();
@@ -273,7 +273,8 @@ fn same(a: ?[]const u8, b: []const u8) bool {
 }
 
 /// "https://www.ocbc.com/x" → "www.ocbc.com".
-fn hostOf(c: *ui.Context, v: []const u8) []const u8 {
+/// A host the owner typed to keep the node off: any http(s):// and path dropped, in lower case, its port kept.
+fn excludedHost(c: *ui.Context, v: []const u8) []const u8 {
     var s = std.mem.trim(u8, v, " \t");
     for ([_][]const u8{ "https://", "http://" }) |p| if (std.ascii.startsWithIgnoreCase(s, p)) {
         s = s[p.len..];

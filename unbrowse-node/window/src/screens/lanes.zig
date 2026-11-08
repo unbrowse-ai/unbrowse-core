@@ -76,8 +76,7 @@ pub fn view(c: *ui.Context, w: *live.Walk, width: f32) void {
             };
             const name = ui.div(c).w(label_w).clip();
             defer name.end();
-            const bare = if (std.mem.startsWith(u8, host, "www.")) host[4..] else host;
-            const label = if (shared > 1) c.print("{d} other hosts", .{shared}) else bare;
+            const label = if (shared > 1) c.print("{d} other hosts", .{shared}) else live.bare(host);
             ui.text(c, label, .{ .size = 11.5, .mono = shared <= 1, .weight = if (own) .medium else .regular, .color = if (own) c.theme.text else x.text3 });
         }
         const t = ui.div(c).w(track).h(lane_h).rounded(4).bg(x.well.alpha(0.55));

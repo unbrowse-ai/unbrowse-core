@@ -14,6 +14,7 @@ const look = @import("../look.zig");
 const art = @import("../art.zig");
 const fmt = @import("../fmt.zig");
 const types = @import("../types.zig");
+const live = @import("../live.zig");
 const App = @import("../app.zig").App;
 
 const street_w: f32 = 1000;
@@ -35,18 +36,9 @@ const Building = struct { host: []const u8, routes: []const types.Route, x: f32,
 const Figure = struct { name: []const u8, x: f32 };
 const Door = struct { x: f32, y: f32, w: f32, h: f32 };
 
-/// The site a route's page is on, without `www.`: its door goes on that building.
-fn rootHost(r: types.Route) []const u8 {
-    const host = if (std.mem.indexOf(u8, r.root, "://")) |i| blk: {
-        const rest = r.root[i + 3 ..];
-        break :blk rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
-    } else r.site;
-    return bare(host);
-}
-
-fn bare(host: []const u8) []const u8 {
-    return if (std.mem.startsWith(u8, host, "www.")) host[4..] else host;
-}
+// A route's door goes on the building of the site its page is on.
+const rootHost = live.routeHost;
+const bare = live.bare;
 
 const Street = struct { buildings: []Building, more: usize };
 
@@ -202,7 +194,9 @@ pub fn view(a: *App, c: *ui.Context) void {
     const calls = a.calls.items[0..a.calls.len];
     for (calls) |*call| {
         const who = call.agent.get();
-        if (names.items.len >= 3 or who.len == 0) break;
+        if (names.items.len >= 3) break;
+        // A call with no agent named is skipped, not the end of the agents to find.
+        if (who.len == 0) continue;
         var known = false;
         for (names.items) |n| known = known or std.mem.eql(u8, n, who);
         if (!known) names.append(fa, who) catch {};

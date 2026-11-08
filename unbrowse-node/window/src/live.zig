@@ -33,11 +33,26 @@ pub fn siteOf(host: []const u8) []const u8 {
     return host[dots[1]..];
 }
 
-/// The host of a URL.
+/// The host of a URL, without its port.
 pub fn hostOf(url: []const u8) []const u8 {
+    const after = authority(url);
+    return after[0 .. std.mem.indexOfScalar(u8, after, ':') orelse after.len];
+}
+
+/// The host of a URL with its port, if it names one ("localhost:3000").
+pub fn authority(url: []const u8) []const u8 {
     const after = if (std.mem.indexOf(u8, url, "://")) |i| url[i + 3 ..] else url;
-    const end = std.mem.indexOfAny(u8, after, "/?#:") orelse after.len;
-    return after[0..end];
+    return after[0 .. std.mem.indexOfAny(u8, after, "/?#") orelse after.len];
+}
+
+/// A host without its `www.`.
+pub fn bare(host: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, host, "www.")) host[4..] else host;
+}
+
+/// The site a route's page is on, without `www.`: where the overview and the city put it.
+pub fn routeHost(r: types.Route) []const u8 {
+    return bare(if (std.mem.indexOf(u8, r.root, "://") != null) authority(r.root) else r.site);
 }
 
 pub const Walk = struct {
@@ -288,4 +303,12 @@ test "calls running at once pair by id" {
     cs.apply(a, "{\"id\":2,\"phase\":\"start\",\"route\":\"r\",\"agent\":\"A\"}");
     cs.apply(a, "{\"id\":1,\"phase\":\"end\",\"route\":\"r\",\"agent\":\"A\",\"ok\":true,\"ms\":300}");
     try std.testing.expect(cs.items[1].done and !cs.items[0].done);
+}
+
+test "a route belongs to a site by host, never by a part of one" {
+    try std.testing.expectEqualStrings("localhost:3000", authority("http://localhost:3000/x?y"));
+    try std.testing.expectEqualStrings("localhost", hostOf("http://localhost:3000/x"));
+    try std.testing.expectEqualStrings("box.com", routeHost(.{ .site = "box.com", .root = "https://www.box.com/files" }));
+    try std.testing.expect(!std.mem.eql(u8, routeHost(.{ .site = "box.com", .root = "https://box.com/" }), bare("x.com")));
+    try std.testing.expectEqualStrings("shop.example", routeHost(.{ .site = "www.shop.example", .root = "" }));
 }
