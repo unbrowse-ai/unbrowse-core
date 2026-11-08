@@ -88,8 +88,7 @@ pub(super) async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool)
     // A passed use of an entry the owner gave its word to release a bounty on is its named call (R8.26).
     let line = crate::autobounty::write_use(node.keys.as_ref(), held, a.index, u.epoch, u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
     let mut note = None;
-    // To the node that served the body, which keeps and claims it (R3.22); the contributor's own when none is named. A
-    // contributor that is an owner's wallet runs no node of its own: its nodes serve and claim for it (spec §76.2 item 1).
+    // To the node that served the body, which keeps and claims it (R3.22); the contributor's own when none is named.
     let to = u.server.unwrap_or(u.contributor);
     let mut sent = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{to:#x}")).await;
     if sent.is_err() && to != u.contributor {
