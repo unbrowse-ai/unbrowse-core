@@ -1,3 +1,7 @@
+use std::path::Path;
+
+use alloy::signers::SignerSync;
+
 use super::*;
 
 /// What `reputation_history` reads off a real Settlement: each claimed line, paid from its payer's deposit, as a
@@ -1537,7 +1541,6 @@ fn the_verifier_checks_once_and_never_runs_repeated_refresh_checks() {
     assert!(!check_due(&st(14)), "spec §91: counting stake takes no refresh check; ongoing checks come from use");
     assert!(!check_due(&RouteStake::default()), "nothing staked: no check");
 }
-
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]

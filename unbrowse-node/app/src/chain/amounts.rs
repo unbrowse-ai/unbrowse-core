@@ -1,6 +1,6 @@
 //! Sums in whole tokens and in a token's smallest units, and the conversions between them.
 
-use super::*;
+use alloy::primitives::U256;
 
 // ---- amounts ----
 //

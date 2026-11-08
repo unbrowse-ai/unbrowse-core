@@ -5,7 +5,19 @@
 //! released bounty and from UNB the wallet stakes on routes it names; there is no bond to fill and nothing withheld
 //! from claims (Lewis, 8 November 2026). Stake taken off a route stops earning at once and cools one epoch.
 
-use super::*;
+use alloy::primitives::{Address, FixedBytes, U256};
+use alloy::providers::{Provider, WalletProvider};
+use serde::Serialize;
+use unbrowse_core::KeyStore;
+
+use crate::rpc::ProviderBuilder;
+use crate::store::{self};
+use crate::sync::Locked;
+use super::amounts::{unb_f, unb_units};
+use super::gas::{as_signer, log, logs};
+use super::listing::{entry_id};
+use super::wallet::approve;
+use super::{Chain, Deployment, EPOCH, LeanSettlement, RouteStakes, UNB, UNBOND, owner_signer, url};
 
 /// The route stakes' books of this deployment (R6.24 to R6.27), from Settlement.
 pub(crate) async fn stakes_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {

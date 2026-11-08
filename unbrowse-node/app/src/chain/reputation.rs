@@ -1,6 +1,13 @@
 //! What the chain shows about entries and their uses (spec §5), read once and kept, for `rank::reputation`.
 
-use super::*;
+use alloy::primitives::{Address, FixedBytes, U256};
+use alloy::providers::Provider;
+
+use crate::rpc::ProviderBuilder;
+use super::discovery::credited;
+use super::gas::logs;
+use super::listing::{domain_hash};
+use super::{Deployment, Domains, LeanSettlement, USDC, url};
 
 // ---- reputation: what the chain shows about entries and their uses (spec §5) ----
 

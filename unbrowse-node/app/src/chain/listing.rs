@@ -1,6 +1,17 @@
 //! Entries on chain: listing, holding and delisting routes, the node's fee, roots and domains.
 
-use super::*;
+use alloy::primitives::{keccak256, Address, FixedBytes, U256};
+use alloy::providers::Provider;
+use serde::Serialize;
+use unbrowse_core::KeyStore;
+
+use crate::rpc::ProviderBuilder;
+use super::gas::{as_signer, log, logs, settlement_logs};
+use super::stake::{stakes_of};
+use super::{Chain, Deployment, LeanSettlement, ListingsDigest, RouteStakes, owner_signer, url};
+
+#[cfg(test)]
+use super::discovery::{domain, entry_by_hash};
 
 pub fn entry_id(route_id: &str) -> FixedBytes<32> {
     keccak256(format!("unbrowse/entry/{route_id}").as_bytes())
@@ -153,7 +164,6 @@ pub async fn delist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: Fi
     Ok(tx)
 }
 
-
 /// Whether `holder` is registered on-chain as a holder of the entry `entry_id_hex`, as of the chain's final block: a
 /// hold or release in a block that may still be dropped isn't yet what `held.json` follows.
 pub async fn is_holding(chain: &Chain, holder: Address, entry_id_hex: &str) -> Result<bool, String> {
@@ -207,7 +217,6 @@ pub fn domain_hash(domain: &str) -> FixedBytes<32> {
     let d = domain.strip_suffix('.').unwrap_or(domain);
     keccak256(d.to_ascii_lowercase().as_bytes())
 }
-
 
 /// Posts a listing root (R2.17, R2.19): anyone may, with no bond. Returns the transaction and the block the root is
 /// first recorded in, which a root posted before keeps.
