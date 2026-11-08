@@ -37,7 +37,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     notice(a, c);
     startFunds(a, c);
     // A grid of three: the city and what it earned across two; beside them what needs a look, first, then the
-    // agent's eye; under them what the node does, and what it learned across two.
+    // agent's eye and what the node does; under them what it learned, across the page.
     {
         const row = ui.div(c).row().wFull().gap(16).itemsStretch();
         defer row.end();
@@ -51,17 +51,21 @@ pub fn view(a: *App, c: *ui.Context) void {
         defer right.end();
         needs(a, c);
         eye.view(a, c);
+        // At rest the eye is short, and what the node does fits under it; a walk takes the column.
+        if (a.eye.walk == null) does(a, c);
     }
-    const row = ui.div(c).row().wFull().gap(16).itemsStart();
-    defer row.end();
-    {
-        const left = ui.div(c).column().w(340).gap(16);
-        defer left.end();
-        does(a, c);
-    }
-    const right = ui.div(c).column().grow().minW(0).gap(16);
-    defer right.end();
-    learned(a, c);
+    if (a.eye.walk != null) {
+        const row = ui.div(c).row().wFull().gap(16).itemsStart();
+        defer row.end();
+        {
+            const left = ui.div(c).column().w(340).gap(16);
+            defer left.end();
+            does(a, c);
+        }
+        const right = ui.div(c).column().grow().minW(0).gap(16);
+        defer right.end();
+        learned(a, c);
+    } else learned(a, c);
 }
 
 fn earned(a: *App, c: *ui.Context) void {

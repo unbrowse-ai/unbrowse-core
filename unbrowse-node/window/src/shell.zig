@@ -41,11 +41,12 @@ pub fn view(a: *App, c: *ui.Context) void {
     const root = ui.div(c).row().sizeFull().bg(x.canvas);
     {
         defer root.end();
+        paper(c);
         sidebar(a, c);
         const main = ui.div(c).column().grow().hFull().minW(0);
         defer main.end();
         topbar(a, c);
-        const sheet = ui.div(c).column().grow().wFull().minW(0).bg(c.theme.surface).border(x.frame).rounded(12).clip();
+        const sheet = ui.div(c).column().grow().wFull().minW(0).bg(c.theme.surface).border(x.frame).rounded(10).clip();
         defer sheet.end();
         // Activity scrolls its own list, and Browser's wheel goes to the page it shows; the rest scroll the page.
         if (a.screen == .activity or a.screen == .hands) {
@@ -97,6 +98,20 @@ fn screenKey(i: usize) u21 {
     return if (i == 9) '0' else @intCast('1' + i);
 }
 
+/// The film's paper under the sidebar and the top bar, its fibres and stains, as the painted landing page is laid on
+/// it. Two by two tiles of it cover any window up to 2048 points; the night has no paper.
+fn paper(c: *ui.Context) void {
+    if (c.theme.dark) return;
+    const ground = ui.div(c).absolute().offset(0, 0).sizeFull().clip().column();
+    defer ground.end();
+    for (0..2) |row| {
+        ui.key(c, if (row == 0) "paper-0" else "paper-1");
+        const r = ui.div(c).row();
+        defer r.end();
+        for (0..2) |_| _ = ui.image(c, .{ .key = "paper", .bytes = art.paper, .max_width = 1024, .max_height = 1024, .radius = 0, .scale = 0.5 });
+    }
+}
+
 fn sidebar(a: *App, c: *ui.Context) void {
     const x = look.x(c);
     const side = ui.div(c).column().w(216).hFull().pt(46).px(12).pb(16).gap(2);
@@ -130,11 +145,18 @@ fn sidebar(a: *App, c: *ui.Context) void {
     // The node's card: Uni showing what the node is doing, then the state in a word, its name, its version.
     const card = ui.div(c).row().wFull().px(8).gap(12).itemsEnd();
     defer card.end();
-    const mood: art.Mood = if (a.paused()) .sleepy else if (a.store.conn == .down or a.chainError() != null) .nervous else .neutral;
+    // An agent waiting on the owner surprises Uni, and its word is one click to the page.
+    const waiting = a.asks().len > 0;
+    const mood: art.Mood = if (waiting) .surprised else if (a.paused()) .sleepy else if (a.store.conn == .down or a.chainError() != null) .nervous else .neutral;
     art.uni(c, mood, 56);
     const words = ui.div(c).column().grow().minW(0).gap(3).pb(4);
     defer words.end();
-    ui.text(c, a.stateWord(), .{ .size = 13, .weight = .medium });
+    if (waiting) {
+        const w = ui.div(c).control();
+        ui.text(c, "Waiting on you", .{ .size = 13, .weight = .medium, .color = x.run });
+        if (w.clicked()) a.show(a.asks()[0].site);
+        w.end();
+    } else ui.text(c, a.stateWord(), .{ .size = 13, .weight = .medium });
     look.mono(c, a.nodeName(), null);
     wallet.shortAddress(a, c);
     const version = if (a.store.get(.node_info)) |i| i.version else "";
