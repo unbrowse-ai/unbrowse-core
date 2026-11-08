@@ -4,9 +4,9 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {Bond} from "../../src/lean/Bond.sol";
 
-/// @notice The bond math and the route pool's split (R6.9, R6.25, R6.26), fuzzed against the proof theorems in
-///         `formal/UnbEconomy.lean` §4 and `formal/UnbPool.lean`. The bond is stake only, from zero, with no price
-///         (spec §85): the bond-price, join-price and base-price math is retired, and with it its tests.
+/// @notice The capacity and the route pool's running sum (R6.26), fuzzed against the proof theorems in
+///         `formal/UnbEconomy.lean` §4 and `formal/UnbPool.lean`. There is no bond, withholding, vesting or forfeit
+///         (Lewis, 8 November 2026), and their math is gone with them.
 contract BondTest is Test {
     uint256 constant BPS = 10_000;
 
@@ -29,53 +29,12 @@ contract BondTest is Test {
         assertEq(Bond.capacity(2e18, 2000, 100e18), 2e18 + 20e18);
     }
 
-    // ── vesting (proof vested: a claim vests v epochs after it is made) ──
-    function test_isVested() public pure {
-        assertFalse(Bond.isVested(10, 14, 23));
-        assertTrue(Bond.isVested(10, 14, 24));
-        assertTrue(Bond.isVested(10, 14, 30));
-    }
-
-    // ── withholding (proofs withhold_conserves, withhold_pays_at_least_half, withheld_never_exceeds_claimed) ──
-    function testFuzz_withholdConserves(uint128 c) public pure {
-        uint256 w = Bond.withheld(c);
-        assertEq((c - w) + w, uint256(c));
-        assertLe(w, c, "withheld never exceeds claimed");
-    }
-
-    function testFuzz_withholdPaysAtLeastHalf(uint128 c) public pure {
-        assertLe(uint256(c), 2 * (c - Bond.withheld(c)));
-    }
-
-    /// No target: every claim is withheld from, `⌊s·c⌋` with s = 50%, whatever came before (R6.8, spec §85).
-    function test_withheldIsHalfOfEveryClaim() public pure {
-        assertEq(Bond.withheld(11), 5);
-        assertEq(Bond.withheld(1), 0);
-        assertEq(Bond.withheld(5_500_000), 2_750_000);
-    }
-
-    /// The routes' parts of what a claim's withheld half bought: pro rata, never more than bought.
-    function testFuzz_routePartsWithinWhatWasBought(uint96 got, uint96 a, uint96 b) public pure {
-        uint256 c = uint256(a) + b;
-        vm.assume(c > 0);
-        uint256 pa = Bond.routePart(got, a, c);
-        uint256 pb = Bond.routePart(got, b, c);
-        assertLe(pa + pb, got);
-        assertGe(pa + pb + 1, got, "the last route takes the rounding");
-    }
-
-    // ── forfeit (proofs forfeit_spares_vested, forfeit_takes_recent) ──
-    function testFuzz_forfeitTakesBondAndUnvested(uint96 bond, uint96 unvested) public pure {
-        assertEq(Bond.forfeit(bond, unvested), uint256(bond) + unvested);
-        assertGe(Bond.forfeit(bond, unvested), bond);
-    }
-
     // ── the route pool's accumulator (formal/UnbPool.lean) ──
     // The whole contributor share goes to the route's pool (docs/STAKE-ROUTES.md rule 1), so there is no entry split
     // left to conserve here: `LeanSettlement`'s split test does (`testFuzz_pool_theSplitConservesTheFee`).
 
     function testFuzz_accStepIsZeroWithNoStake(uint128 p) public pure {
-        // Nothing counts, nothing accrues: the route holds the pool part as `idle` for the stake to come.
+        // Nothing counts, nothing accrues: the route holds the pool part as `idle` for its bounty (rule 6).
         assertEq(Bond.accStep(p, 0), 0);
     }
 

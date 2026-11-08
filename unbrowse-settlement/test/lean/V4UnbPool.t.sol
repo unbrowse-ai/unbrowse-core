@@ -302,11 +302,10 @@ contract V4UnbPoolForkTest is V4Fork {
     }
 }
 
-/// A Settlement built on the adapter, on the fork: a claim's withheld half buys UNB through the real pool, staked on
-/// the claim's route, and the burn batch buys and burns through it, each swap at its quote.
+/// A Settlement built on the adapter, on the fork: the burn batch buys and burns through the real pool, at its quote.
 contract SettlementOnV4ForkTest is V4Fork {
     uint64 constant EPOCH = 1 days;
-    uint64 constant UNBOND = 30;
+    uint64 constant UNBOND = 1;
     uint64 constant ESCROW_WAIT = 14;
     address constant BURN = 0x000000000000000000000000000000000000dEaD;
 
@@ -336,33 +335,6 @@ contract SettlementOnV4ForkTest is V4Fork {
         earner = vm.addr(pk);
         entry = keccak256(abi.encodePacked("unbrowse/content/", CONTENT));
         _list(pk);
-    }
-
-    function test_aClaimsWithheldHalfIsStakedThroughThePool() public {
-        (uint256 bond0,,,,) = s.bondOf(earner);
-        assertEq(bond0, 0);
-        // A 10-USDC line pays the contributor 55%; half of that, 2.75, is withheld and buys UNB for the bond.
-        uint256 withheld = 2.75e6;
-        uint256 bought = adapter.quoteUnbOut(withheld);
-        assertGt(bought, 0);
-        uint256 kept = usdc.balanceOf(address(manager));
-        vm.recordLogs();
-        uint256 g = gasleft();
-        _claim(0, 10e6, 10e6);
-        emit log_named_uint("claim with a swap, gas", g - gasleft());
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        bool seen;
-        for (uint256 i; i < logs.length; ++i) {
-            if (logs[i].emitter != address(s) || logs[i].topics[0] != LeanSettlement.BondWithheld.selector) continue;
-            assertEq(logs[i].topics[1], bytes32(uint256(uint160(earner))));
-            assertEq(logs[i].data, abi.encode(withheld, bought, bought));
-            seen = true;
-        }
-        assertTrue(seen, "the claim withheld into the bond, through the pool");
-        (uint256 bond1,,,,) = s.bondOf(earner);
-        assertEq(bond1, bought, "the bond is the UNB the quote named, staked");
-        assertEq(unb.balanceOf(address(s)), bought, "Settlement holds it");
-        assertEq(usdc.balanceOf(address(manager)) - kept, withheld - _cut(withheld), "the pool kept it less the hook's");
     }
 
     function test_theBurnBatchBuysAndBurnsThroughThePool() public {

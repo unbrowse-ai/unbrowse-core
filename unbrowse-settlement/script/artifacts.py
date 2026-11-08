@@ -26,8 +26,6 @@ ARTIFACTS = {
     "USDC": ("USDC.sol", "USDC"),
     "UnbPool": ("Pool.sol", "UnbPool"),
     "V4UnbPool": ("V4UnbPool.sol", "V4UnbPool"),
-    "SP1VerifierGroth16": ("SP1VerifierGroth16.sol", "SP1Verifier"),
-    "SP1MockVerifier": ("ISP1Verifier.sol", "SP1MockVerifier"),
 }
 
 # solc's metadata: a2 64 "ipfs" 58 22 <34 bytes> 64 "solc" 43 <3 bytes> 00 33.

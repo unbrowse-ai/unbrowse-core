@@ -459,4 +459,92 @@ contract BreaksTest is BountiesBase {
         }
         assertTrue(seen);
     }
+
+    // ─────────────────────────────────────────── rule 6: a route's income while no stake counts funds its bounty
+
+    /// Pays four lines on entry A while no stake counts on route A, has their held income bought as UNB for the
+    /// route's bounty, and returns the UNB bought.
+    function _fundRouteA() internal returns (uint256 fund) {
+        for (uint256 i; i < 4; ++i) {
+            _pay(stranger, STRANGER_AGENT, ENTRY_A);
+        }
+        (, fund) = s.fundBounty(ROUTE_A);
+    }
+
+    /// Lines paid while no stake counts on route A are held for its bounty (docs/STAKE-ROUTES.md rule 6): anyone has
+    /// them bought as UNB, which waits on the route for its next repair bounty, and no stake that counts later is
+    /// paid them.
+    function test_incomeWhileNoStakeCountsBuysUnbForTheRoutesBounty() public {
+        for (uint256 i; i < 4; ++i) {
+            _pay(stranger, STRANGER_AGENT, ENTRY_A);
+        }
+        uint256 idle = st.idleOf(ROUTE_A);
+        assertEq(idle, 4 * _price() * 55 / 100, "the whole contributor share, held");
+        uint256 quote = pool.quoteUnbOut(idle);
+        uint256 heldBefore = b.held();
+        (uint256 usdcIn, uint256 unbOut) = s.fundBounty(ROUTE_A);
+        assertEq(usdcIn, idle, "all of it, under the cap");
+        assertEq(unbOut, quote, "bought through the pool");
+        assertEq(st.idleOf(ROUTE_A), 0);
+        (,,, uint256 held) = st.routePool(ROUTE_A);
+        assertEq(held, 0, "the pool holds nothing more for it");
+        assertEq(b.fundOn(ROUTE_A), unbOut, "waiting on the route for its bounty");
+        assertEq(b.held() - heldBefore, unbOut);
+        assertEq(unb.balanceOf(address(b)), b.held(), "the bounties hold exactly what they owe");
+        vm.expectRevert(LeanSettlement.ZeroAmount.selector);
+        s.fundBounty(ROUTE_A);
+
+        // A stake that counts later is paid only the lines after it counts: its own check's line is held too.
+        _back(stranger, EXIT);
+        _warp(1);
+        _pay(stranger, STRANGER_AGENT, ENTRY_A);
+        (,, uint256 earned) = st.stakeOf(ROUTE_A, stranger);
+        assertApproxEqAbs(earned, _price() * 55 / 100, 1, "the one line since it counted");
+        assertEq(st.idleOf(ROUTE_A), _price() * 55 / 100, "its check's line waits for the bounty");
+    }
+
+    /// The next repair bounty posted on the route takes its fund, and its release stakes all of the fund for the
+    /// builder, beside the builder's part. The poster's kept part is as without a fund.
+    function test_theNextRepairOnTheRouteTakesItsFundForItsBuilder() public {
+        uint256 fund = _fundRouteA();
+        uint256 brk = _report();
+        uint256 x = 10 * K;
+        uint256 id = _postRepair(poster, x, brk);
+        assertEq(b.bountyOf(id).fund, fund, "the repair took the route's fund");
+        assertEq(b.fundOn(ROUTE_A), 0);
+        uint256 rid = _report(builder2, id, ENTRY_B);
+        _confirm(poster, brk);
+        _release(id, rid, ENTRY_B);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
+        assertEq(_staked(ROUTE_B, builder2), x * 40 / 100 + fund, "the builder's part and the whole fund, its stake");
+        assertEq(_staked(ROUTE_B, poster), x * 40 / 100, "the poster keeps what it would without a fund");
+        assertEq(b.bountyOf(id).fund, 0);
+        assertEq(unb.balanceOf(address(b)), b.held(), "the bounties hold exactly what they owe");
+    }
+
+    /// A repair bounty withdrawn unreleased gives the fund back to wait on its route: the poster takes only its own.
+    function test_aWithdrawnRepairGivesItsFundBackToTheRoute() public {
+        uint256 fund = _fundRouteA();
+        uint256 brk = _report();
+        uint256 id = _postRepair(poster, 10 * K, brk);
+        vm.prank(poster);
+        b.requestWithdraw(id);
+        _warp(UNBOND);
+        uint256 before = unb.balanceOf(poster);
+        vm.prank(poster);
+        b.withdraw(id);
+        assertEq(unb.balanceOf(poster) - before, 10 * K, "the poster takes back only its own stake");
+        assertEq(b.fundOn(ROUTE_A), fund, "the fund waits on its route again");
+        assertEq(unb.balanceOf(address(b)), b.held());
+    }
+
+    /// Only Settlement adds to a route's fund.
+    function test_onlySettlementFundsARoute() public {
+        vm.prank(stranger);
+        vm.expectRevert(Bounties.NotSettlement.selector);
+        b.fund(ROUTE_A, 1);
+        vm.prank(stranger);
+        vm.expectRevert(RouteStakes.NotSettlement.selector);
+        st.takeIdle(ROUTE_A, 0);
+    }
 }

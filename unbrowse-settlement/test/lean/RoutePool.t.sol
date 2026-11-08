@@ -8,31 +8,31 @@ import {RoutePool} from "../../src/lean/RoutePool.sol";
 contract BookHarness {
     using RoutePool for RoutePool.Book;
 
+    /// A flat multiplier (M = B): weight is stake, so the model reads stake (the early weight has its own tests,
+    /// EarlyWeight.t.sol).
+    uint256 constant M = 10_000;
+    uint256 constant H = 1;
+
     RoutePool.Book internal _bk;
-    /// The last epoch a write was made at, for `unfreeze`, which folds the route.
-    uint64 internal _now;
 
     /// A line whose payer is another identity paying at the listed price, claimed with the entry's listing: a check
     /// for both (the payer's through `via`).
     function line(bytes32 r, uint256 p, address c, address payer, bytes32 via, uint64 e) external returns (uint256 t) {
-        _now = e;
-        t = _bk.line(r, p, c, payer, via, e);
-        if (payer != c) _bk.check(r, payer, via, e);
+        t = _bk.line(r, p, c, payer, via, 0, M, H, e);
+        if (payer != c) _bk.check(r, payer, via, M, H, e);
     }
 
     /// A line claimed without the entry's listing, or under its listed price: a check only for the serving contributor.
     function lineUnpriced(bytes32 r, uint256 p, address c, address payer, bytes32 via, uint64 e) external returns (uint256) {
-        _now = e;
-        return _bk.line(r, p, c, payer, via, e);
+        return _bk.line(r, p, c, payer, via, 0, M, H, e);
     }
 
     function check(bytes32 r, address w, bytes32 via, uint64 e) external {
-        _now = e;
-        _bk.check(r, w, via, e);
+        _bk.check(r, w, via, M, H, e);
     }
 
     function stake(bytes32 r, address w, uint256 a, uint256 bond, uint64 e) external returns (uint256 over) {
-        return _bk.stake(r, w, a, bond, e);
+        return _bk.stake(r, w, a, a, false, bond, e);
     }
 
     function unstake(bytes32 r, address w, uint256 a, uint64 e, uint64 coolUntil) external {
@@ -47,69 +47,19 @@ contract BookHarness {
         return _bk.take(r, w, e);
     }
 
-    function forfeitWallet(address w) external {
-        _bk.forfeitWallet(w);
-    }
-
-    function openProof(bytes32 r, bytes32 entry, uint64 fraudAt, uint64 until, uint256 cap, uint64 e)
-        external
-        returns (uint32)
-    {
-        return _bk.openProof(r, entry, fraudAt, until, cap, e);
-    }
-
-    /// Judges `w` against every proof on `r`, as a reporter's node would for each.
-    function register(bytes32 r, address w, uint64 e) external {
-        _now = e;
-        for (uint32 k = 1; k <= _bk.routes[r].proofs; ++k) {
-            _bk.register(r, w, k, e);
-        }
-    }
-
-    function registerK(bytes32 r, address w, uint32 k, uint64 e) external {
-        _now = e;
-        _bk.register(r, w, k, e);
-    }
-
-    function reach(bytes32 r, address w, uint32 k, uint64 e) external view returns (uint256) {
-        return _bk.reach(r, w, k, e);
-    }
-
-    function seen(bytes32 r, address w, bytes32 entry) external view returns (uint64, uint64, uint64, uint64) {
-        (uint64 at, uint64 latest) = _bk.checkedOf(r, w, entry);
-        return (latest == 0 ? 0 : latest - 1, at == 0 ? 0 : at - 1, 0, 0);
-    }
-
-    function burnUsdc() external view returns (uint256) {
-        return _bk.burnUsdc;
-    }
-
-    function frozenUsdc(bytes32 r, uint32 k, address w) external view returns (uint256) {
-        return _bk.frozen[r][k][w].usdc;
-    }
-
-    function decide(bytes32 r, uint32 k, bool spared) external {
-        _bk.decide(r, k, spared);
-    }
-
-    function unfreeze(bytes32 r, uint32 k, address w) external returns (uint256 burn, uint64 until) {
-        (burn, until,) = _bk.unfreeze(r, k, w, _now);
-    }
-
-    function frozen(bytes32 r, uint32 k, address w) external view returns (uint256) {
-        return _bk.frozen[r][k][w].stake;
-    }
-
-    function clearVoid(bytes32 r, address w, uint64 e) external returns (uint256) {
-        return _bk.clearVoid(r, w, e);
+    /// The epoch of `w`'s latest check on `r` and of its first check through `entry` (what a break report reads).
+    function seen(bytes32 r, address w, bytes32 entry) external view returns (uint64 last, uint64 first) {
+        uint64 at = _bk.checkedAt[r][w][entry];
+        uint64 latest = _bk.stakes[r][w].lastCheck;
+        return (latest == 0 ? 0 : latest - 1, at == 0 ? 0 : at - 1);
     }
 
     function stakeOf(bytes32 r, address w, uint64 e) external view returns (uint256, bool, uint256) {
         return _bk.stakeOf(r, w, e);
     }
 
-    function idleOf(bytes32 r, uint64 e) external view returns (uint256) {
-        return _bk.idleOf(r, e);
+    function idleOf(bytes32 r, uint64) external view returns (uint256) {
+        return _bk.idleOf(r);
     }
 
     function routeOf(bytes32 r, uint64 e) external view returns (uint256, uint256, uint256, uint256) {
@@ -123,16 +73,8 @@ contract BookHarness {
     function cooling(address w) external view returns (uint256) {
         return _bk.cooling[w];
     }
-
-    function countingFrom(bytes32 r, address w) external view returns (uint64) {
-        uint64 at = _bk.stakes[r][w].run;
-        return at == 0 ? 0 : at - 1;
-    }
 }
 
-/// R6.24 to R6.27 and R6.31 on the books: checkpointing against a model that pays every claim to every counted stake by
-/// a loop, checks and lapses, the warm-up, cooling, the pool never paying out more than it took, and the forfeits
-/// (`formal/UnbPool.lean`, `formal/UnbVerify.lean`).
 contract RoutePoolTest is Test {
     BookHarness b;
     bytes32 constant R = keccak256("route");
@@ -158,7 +100,7 @@ contract RoutePoolTest is Test {
     uint256[N] taken;
     uint256 pooledIn;
     uint256 claims;
-    /// What the pool holds because no stake counted when it was paid, for the first stake to count (rule 1).
+    /// What the pool holds because no stake counted when it was paid, for the route's bounty (rule 6): no staker's.
     uint256 mIdle;
 
     function setUp() public {
@@ -181,19 +123,7 @@ contract RoutePoolTest is Test {
         }
     }
 
-    /// Every write to the route first folds it: once stake counts, what the pool held goes to it, pro rata.
-    function _mFoldIdle(uint64 e) internal {
-        uint256 total = _mTotal(e);
-        if (mIdle == 0 || total == 0) return;
-        for (uint256 i; i < N; ++i) {
-            mOwedK[i] += _counted(i, e) * mIdle * K / total;
-        }
-        mIdle = 0;
-        claims++;
-    }
-
     function _mStake(uint256 i, uint256 x, uint64 e) internal {
-        _mFoldIdle(e);
         if (mWarmEpoch[i] != e) mWarm[i] = 0;
         mAmt[i] += x;
         if (mChecked[i]) {
@@ -204,7 +134,6 @@ contract RoutePoolTest is Test {
     }
 
     function _mUnstake(uint256 i, uint256 x, uint64 e) internal {
-        _mFoldIdle(e);
         if (mWarmEpoch[i] == e) {
             uint256 fw = x < mWarm[i] ? x : mWarm[i];
             mWarm[i] -= fw;
@@ -222,9 +151,8 @@ contract RoutePoolTest is Test {
         mTouches[i]++;
     }
 
-    /// The pool takes all of `p`: paid to the stake counted now, or held for the first stake to count (rule 1).
+    /// The pool takes all of `p`: paid to the stake counted now, or held for the route's bounty (rule 6).
     function _mPool(uint256 p, uint64 e) internal {
-        _mFoldIdle(e);
         if (p == 0) return;
         pooledIn += p;
         uint256 total = _mTotal(e);
@@ -253,15 +181,12 @@ contract RoutePoolTest is Test {
     function _assertMatches(uint64 e) internal view {
         uint256 total = _mTotal(e);
         uint256 paid;
-        // What the pool held is paid to the stake counted now, as a read sees it before any write folds the route.
-        bool pending = mIdle != 0 && total != 0;
-        assertEq(b.idleOf(R, e), pending ? 0 : mIdle, "held while no stake counts");
+        assertEq(b.idleOf(R, e), mIdle, "held for the bounty, never a staker's");
         for (uint256 i; i < N; ++i) {
             (uint256 staked, bool counts, uint256 earned) = b.stakeOf(R, w[i], e);
             assertEq(staked, mAmt[i], "staked");
             assertEq(counts, _counted(i, e) != 0, "counts");
-            uint256 exactK = mOwedK[i] + (pending ? _counted(i, e) * mIdle * K / total : 0);
-            uint256 exact = exactK / K;
+            uint256 exact = mOwedK[i] / K;
             assertLe(earned + taken[i], exact, "never more than exact");
             // Rounding loses at most a unit per claim and per checkpoint.
             assertGe(earned + taken[i] + claims + mTouches[i] + 2, exact, "within rounding");
@@ -298,8 +223,7 @@ contract RoutePoolTest is Test {
             } else if (op == 2 || op == 3 || op == 4) {
                 _claim(((seed >> 40) % 1e6 + 1) * 1e12, i, j, e);
             } else if (op == 5) {
-                _mFoldIdle(e);
-                uint256 got = b.take(R, w[i], e);
+                        uint256 got = b.take(R, w[i], e);
                 taken[i] += got;
                 mTouches[i]++;
             } else if (op == 6) {
@@ -324,7 +248,7 @@ contract RoutePoolTest is Test {
         (uint256 counted0,,,) = b.routeOf(R, 101);
         assertEq(counted0, 0, "never checked: recorded, earning nothing");
         assertEq(acc0, 0);
-        assertEq(b.idleOf(R, 100), 1 ether, "the pool holds the line for the stake to come");
+        assertEq(b.idleOf(R, 100), 1 ether, "the pool holds the line for the route's bounty");
 
         b.line(R, 0, BUILDER, w[0], VIA, 101); // w[0] pays for a passed line on the route: its check
         assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 101), 1 ether);
@@ -332,15 +256,14 @@ contract RoutePoolTest is Test {
         for (uint64 e = 102; e <= 104; ++e) {
             assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, e), 1 ether, "counted from 101's close");
         }
-        assertEq(b.idleOf(R, 104), 0, "the first stake to count took what was held");
+        assertEq(b.idleOf(R, 104), 2 ether, "and no stake that counts later is paid what was held");
         assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 1000), 1 ether, "and still counting 900 epochs later");
         (, bool counts, uint256 earned) = b.stakeOf(R, w[0], 2000);
         assertTrue(counts, "checked: it never lapses");
-        assertEq(earned, 6 ether, "the four claims while it counted, and the two the pool held for it");
-        (uint64 last, uint64 first,,) = b.seen(R, w[0], VIA);
+        assertEq(earned, 4 ether, "the four claims while it counted, nothing else");
+        (uint64 last, uint64 first) = b.seen(R, w[0], VIA);
         assertEq(first, 101, "the epoch of its first check through the entry (R6.31)");
         assertEq(last, 101);
-        assertEq(b.countingFrom(R, w[0]), 101);
 
         b.unstake(R, w[0], 10 ether, 2000, 2000 + UNBOND);
         (, bool stillCounts,) = b.stakeOf(R, w[0], 2000);
@@ -447,262 +370,20 @@ contract RoutePoolTest is Test {
         assertFalse(c1);
     }
 
-    bytes32 constant BAD = keccak256("the fraudulent entry");
-
-    /// A proof about entry BAD on R reaches only wallets that checked R through BAD at or before the fraud, and takes
-    /// their stake at the fraud, cooling included. Fuzzed: no backer loses more than its stake on
-    /// R plus what it took off and was still cooling; a backer that never checked through BAD loses nothing; and nothing
-    /// on other routes is touched (`UnbVerify.backing_forfeit_bounded`, §73.5 item 1).
-    function testFuzz_aBackerLosesOnlyWhatItReviewedThroughTheEntry(uint96 a, uint96 off, uint96 other, uint8 since)
-        public
-    {
-        vm.assume(a > 0 && other > 0);
-        off = uint96(bound(off, 0, a));
-        uint64 e = 100;
-        b.stake(R, w[0], a, BIG, e);
-        b.stake(R2, w[0], other, BIG, e);
-        b.check(R, w[0], BAD, e); // checked through the fraudulent entry
-        b.stake(R, w[1], 7 ether, BIG, e);
-        b.check(R, w[1], VIA, e); // checked through another entry
-        b.stake(R, w[2], 2 ether, BIG, e); // never checked
-        uint64 offAt = e + 1;
-        if (off != 0) b.unstake(R, w[0], off, offAt, offAt + UNBOND);
-        uint64 fraudAt = offAt + uint64(bound(since, 0, 6));
-        uint32 k = b.openProof(R, BAD, fraudAt, fraudAt + 7, BIG, fraudAt);
-        b.register(R, w[0], fraudAt);
-        b.register(R, w[1], fraudAt);
-        b.register(R, w[2], fraudAt);
-        uint256 f0 = b.frozen(R, k, w[0]);
-        assertEq(f0, a, "its stake at the fraud, cooling included: its check was at or before it");
-        assertEq(b.frozen(R, k, w[1]), 0, "a check through another entry is not reached");
-        assertEq(b.frozen(R, k, w[2]), 0, "a backer that never checked loses nothing");
-        (uint256 onOther,,) = b.stakeOf(R2, w[0], fraudAt);
-        assertEq(onOther, other, "stake on other routes untouched");
-        (uint256 kept1,,) = b.stakeOf(R, w[1], fraudAt);
-        assertEq(kept1, 7 ether);
-        if (f0 != 0) {
-            vm.expectRevert(RoutePool.NotDecided.selector);
-            b.unfreeze(R, k, w[0]);
-            b.decide(R, k, false);
-            (uint256 burn,) = b.unfreeze(R, k, w[0]);
-            assertEq(burn, f0, "under the cap: all of it");
-            assertLe(burn, uint256(a), "never more than its stake plus recent removals");
-            assertEq(b.assigned(w[0]), other, "only R's stake and cooling leave its assignment");
-        }
-    }
-
-    /// The backers' total is capped at the proof's cap, pro rata (§73.5 item 1); a zero cap burns nobody; spared
-    /// backers get all of it back.
-    function test_theCapIsSharedProRataAndSparingReleases() public {
-        b.stake(R, w[0], 30 ether, BIG, 1);
-        b.stake(R, w[1], 10 ether, BIG, 1);
-        b.stake(R, w[2], 5 ether, BIG, 1);
-        b.check(R, w[0], BAD, 1);
-        b.check(R, w[1], BAD, 1);
-        b.check(R, w[2], BAD, 1);
-        uint32 k1 = b.openProof(R, BAD, 2, 9, 20 ether, 2);
-        b.register(R, w[0], 3);
-        b.line(R, 0, w[1], PAYER, VIA, 3); // serving another's line judges nothing
-        assertEq(b.frozen(R, k1, w[1]), 0);
-        b.take(R, w[1], 3); // a write of its own is judged against the route's latest proof first
-        b.register(R, w[2], 9); // too late: the vote is over
-        assertEq(b.frozen(R, k1, w[1]), 10 ether);
-        assertEq(b.frozen(R, k1, w[2]), 0);
-        b.decide(R, k1, false);
-        (uint256 b0,) = b.unfreeze(R, k1, w[0]);
-        (uint256 b1,) = b.unfreeze(R, k1, w[1]);
-        assertEq(b0, 15 ether, "30 of 40 frozen, of a 20 cap");
-        assertEq(b1, 5 ether);
-        assertLe(b0 + b1, 20 ether);
-
-        // A fraudster with nothing filled: a cap of zero.
-        b.stake(R2, w[3], 4 ether, BIG, 20);
-        b.check(R2, w[3], BAD, 20);
-        uint32 k2 = b.openProof(R2, BAD, 21, 28, 0, 21);
-        b.register(R2, w[3], 21);
-        b.decide(R2, k2, false);
-        (uint256 b3,) = b.unfreeze(R2, k2, w[3]);
-        assertEq(b3, 0, "a zero-bond fraudster burns nobody");
-        assertEq(b.assigned(w[3]), 0, "and the stake is free again");
-
-        // Spared: released whole.
-        b.stake(R2, w[3], 4 ether, BIG, 40);
-        b.check(R2, w[3], BAD, 40);
-        uint32 k3 = b.openProof(R2, BAD, 41, 48, BIG, 41);
-        b.register(R2, w[3], 41);
-        b.decide(R2, k3, true);
-        (b3,) = b.unfreeze(R2, k3, w[3]);
-        assertEq(b3, 0);
-    }
-
-    /// A frozen backer's stake leaves the route's count at once, and the view shows what registering it would freeze.
-    function test_aFrozenBackerLeavesTheRoutesCount() public {
-        b.stake(R, w[0], 3 ether, BIG, 1);
-        b.check(R, w[0], BAD, 1);
-        b.stake(R, w[1], 1 ether, BIG, 1);
-        b.check(R, w[1], VIA, 1);
-        uint32 k = b.openProof(R, BAD, 2, 9, BIG, 2);
-        assertEq(b.reach(R, w[0], k, 2), 3 ether, "pending");
-        assertEq(b.reach(R, w[1], k, 2), 0);
-        b.register(R, w[0], 2);
-        assertEq(b.reach(R, w[0], k, 2), 0, "judged once");
-        (uint256 s0, bool c0,) = b.stakeOf(R, w[0], 2);
-        assertEq(s0, 0);
-        assertFalse(c0);
-        (uint256 counted,,,) = b.routeOf(R, 2);
-        assertEq(counted, 1 ether);
-        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 2), 1 ether, "the pool goes to the stake still counting");
-    }
-
-    /// A void record refuses the wallet's writes until it is cleared; clearing a live one is refused.
-    function test_aVoidRecordMustBeClearedFirst() public {
-        b.stake(R, w[0], 1 ether, BIG, 1);
-        vm.expectRevert(RoutePool.NotForfeited.selector);
-        b.clearVoid(R, w[0], 1);
-        b.forfeitWallet(w[0]);
-        vm.expectRevert(RoutePool.Forfeited.selector);
-        b.stake(R, w[0], 1, BIG, 2);
-        vm.expectRevert(RoutePool.Forfeited.selector);
-        b.take(R, w[0], 2);
-        b.clearVoid(R, w[0], 2);
-        b.stake(R, w[0], 1, BIG, 2);
-    }
-
-    /// The fraudster's own records are void on every route at once; each leaves its route's books when cleared, and what
-    /// it earned there is burned. Its bond went whole, so nothing more is forfeited from it.
-    function testFuzz_theFraudstersRouteStakesAreVoid(uint96 a, uint96 c, uint96 p) public {
-        vm.assume(a > 0 && c > 0 && p > 0);
-        b.stake(R, w[0], a, BIG, 1);
-        b.stake(R, w[1], c, BIG, 1);
-        b.line(R, 0, w[0], w[1], VIA, 1);
-        b.line(R, p, BUILDER, PAYER, VIA, 2);
-        b.forfeitWallet(w[0]);
-        assertEq(b.assigned(w[0]), 0);
-        (uint256 s0,,) = b.stakeOf(R, w[0], 2);
-        assertEq(s0, 0);
-        uint256 burned = b.clearVoid(R, w[0], 2);
-        assertLe(burned, p);
-        (uint256 counted,,,) = b.routeOf(R, 2);
-        assertEq(counted, c, "only the other staker counts");
-    }
-
-    // ─────────────────────────────────────────── per-entry check records (R6.31) and held earnings (R6.34)
-
-    /// The evasion case: a backer checks BAD, BAD's contributor commits fraud, and the backer's later checks go through
-    /// another entry. The proof still reaches it: its check through BAD was at or before the fraud.
-    function test_aBackerThatChecksAnotherEntryAfterTheFraudIsStillReached() public {
-        b.stake(R, w[0], 5 ether, BIG, 10);
-        b.check(R, w[0], BAD, 10); // its check through the entry that will equivocate
-        b.check(R, w[0], VIA, 11); // and then only through another
-        b.check(R, w[0], VIA, 12);
-        uint64 fraudAt = 12;
-        b.check(R, w[0], VIA, 13); // after the fraud, before the proof
-        uint32 k = b.openProof(R, BAD, fraudAt, 20, BIG, 14);
-        b.check(R, w[0], VIA, 14);
-        assertEq(b.frozen(R, k, w[0]), 0, "a check through another entry judges nothing of BAD's proof");
-        assertEq(b.reach(R, w[0], k, 14), 5 ether, "but the proof reaches it");
-        b.registerK(R, w[0], k, 14);
-        assertEq(b.frozen(R, k, w[0]), 5 ether, "frozen: it checked through BAD before the fraud");
-    }
-
-    /// Only checks at or before the fraud's epoch reach it: a check through BAD filed after the fraud reaches nothing
-    /// of a proof about an earlier one (spec §91 item 3).
-    function test_aCheckThroughTheEntryAfterTheFraudIsNotReached() public {
-        b.stake(R, w[0], 5 ether, BIG, 10);
-        b.check(R, w[0], VIA, 11); // another entry, before the fraud
-        uint32 k = b.openProof(R, BAD, 14, 21, BIG, 15);
-        b.check(R, w[0], BAD, 15); // BAD, but after the fraud
-        b.registerK(R, w[0], k, 16);
-        assertEq(b.frozen(R, k, w[0]), 0, "it checked through BAD only after the fraud");
-    }
-
-    /// Checking BAD again after the fraud doesn't wash out the check before it: the record keeps the epoch of the first
-    /// check through the entry. A check through BAD after the proof opened is judged by it first.
-    function test_rechecksThroughTheEntryAfterTheFraudKeepTheCheckBefore() public {
-        uint64 F = 20;
-        // Rechecked every epoch after the fraud: one run.
-        b.stake(R, w[0], 1 ether, BIG, 18);
-        b.check(R, w[0], BAD, 19);
-        for (uint64 e = 20; e <= 27; ++e) b.check(R, w[0], BAD, e);
-        // Rechecked after the fraud, and again after a long gap: the first check through BAD is the one kept.
-        b.stake(R, w[1], 2 ether, BIG, 18);
-        b.check(R, w[1], BAD, 18);
-        b.check(R, w[1], BAD, 21);
-        b.check(R, w[1], BAD, 27);
-        b.check(R, w[1], VIA, 26);
-        uint32 k = b.openProof(R, BAD, F, 40, BIG, 28);
-        b.registerK(R, w[0], k, 28);
-        b.registerK(R, w[1], k, 28);
-        assertEq(b.frozen(R, k, w[0]), 1 ether);
-        assertEq(b.frozen(R, k, w[1]), 2 ether);
-        // A check through BAD while the proof's vote runs is judged before it is recorded.
-        b.stake(R, w[2], 3 ether, BIG, 18);
-        b.check(R, w[2], BAD, 19);
-        b.check(R, w[2], BAD, 29);
-        assertEq(b.frozen(R, k, w[2]), 3 ether);
-    }
-
-    /// Fuzzed against a model that keeps every check: a proof reaches a wallet exactly when one of its checks through
-    /// the entry was at or before the fraud's epoch, whatever other entries it checked in between (spec §91 item 3).
-    function testFuzz_perEntryRecordsMatchTheModel(uint256 seed) public {
-        uint64[] memory at = new uint64[](6);
-        uint256 n = bound(seed, 1, 6);
-        uint64 e = 1;
-        for (uint256 i; i < n; ++i) {
-            e += uint64(bound(uint256(keccak256(abi.encode(seed, i))), 0, 9));
-            at[i] = e;
-        }
-        uint64 F = uint64(bound(uint256(keccak256(abi.encode(seed, "F"))), 1, e + 3));
-        b.stake(R, w[0], 1 ether, BIG, 1);
-        bool hit;
-        for (uint256 i; i < n; ++i) {
-            if (at[i] <= F) hit = true;
-            b.check(R, w[0], BAD, at[i]);
-            if (i % 2 == 1) b.check(R, w[0], VIA, at[i]); // other entries in between change nothing
-        }
-        uint64 now_ = e > F ? e : F;
-        uint32 k = b.openProof(R, BAD, F, now_ + 7, BIG, now_);
-        b.registerK(R, w[0], k, now_);
-        bool reached = b.frozen(R, k, w[0]) != 0;
-        assertEq(reached, hit, "reached iff a check through the entry was at or before the fraud");
-    }
-
-    /// What a frozen backer had earned on the route is held with its stake (§73.5 item 6): paid back when the vote
-    /// spares it, burned when the burn stands.
-    function test_aFrozenBackersEarningsAreHeldThenPaidOrBurned() public {
-        // w[0] and w[1] both back BAD and earn from the route's pool.
-        for (uint256 i; i < 2; ++i) {
-            b.stake(R, w[i], 1 ether, BIG, 1);
-            b.check(R, w[i], BAD, 1);
-        }
-        assertEq(b.line(R, 2 ether, BUILDER, PAYER, VIA, 2), 2 ether);
-        (,, uint256 e0) = b.stakeOf(R, w[0], 2);
-        (,, uint256 e1) = b.stakeOf(R, w[1], 2);
-        assertApproxEqAbs(e0, 1 ether, 1);
-        uint32 k = b.openProof(R, BAD, 2, 9, BIG, 3);
-        b.registerK(R, w[0], k, 3);
-        b.registerK(R, w[1], k, 3);
-        assertEq(b.frozenUsdc(R, k, w[0]), e0, "held, not burned");
-        assertEq(b.burnUsdc(), 0);
-        (,, uint256 owedNow) = b.stakeOf(R, w[0], 3);
-        assertEq(owedNow, 0, "and not takeable while the vote runs");
-        // Spared: the earnings come back to the record, to take as any earnings are.
-        b.decide(R, k, true);
-        b.unfreeze(R, k, w[0]);
-        assertEq(b.take(R, w[0], 9), e0, "the spared backer is paid what it had earned");
-        // Another proof whose burn stands: the held earnings are burned.
-        bytes32 bad2 = keccak256("another fraudulent entry");
-        b.stake(R2, w[1], 1 ether, BIG, 10);
-        b.check(R2, w[1], bad2, 10);
-        b.line(R2, 1 ether, BUILDER, PAYER, VIA, 11);
-        (,, uint256 e2) = b.stakeOf(R2, w[1], 11);
-        uint32 k2 = b.openProof(R2, bad2, 11, 18, BIG, 12);
-        b.registerK(R2, w[1], k2, 12);
-        b.decide(R2, k2, false);
-        b.unfreeze(R2, k2, w[1]);
-        assertEq(b.burnUsdc(), e2, "the burn stands: its held earnings burn with its stake");
-        b.decide(R, k, true); // the first proof: w[1] spared too
-        b.unfreeze(R, k, w[1]);
-        assertEq(b.take(R, w[1], 12), e1);
+    /// Each wallet's first check through each entry is kept, whatever checks come after through it or others: what a
+    /// break report reads (`Breaks.reportBreak`, R8.36).
+    function test_theFirstCheckThroughEachEntryIsKept() public {
+        bytes32 other = keccak256("another entry");
+        b.stake(R, w[0], 1 ether, BIG, 3);
+        b.check(R, w[0], VIA, 4);
+        b.check(R, w[0], other, 6);
+        b.check(R, w[0], VIA, 9);
+        (uint64 last, uint64 first) = b.seen(R, w[0], VIA);
+        assertEq(first, 4, "the first check through the entry");
+        assertEq(last, 9, "the latest check on the route");
+        (, first) = b.seen(R, w[0], other);
+        assertEq(first, 6);
+        (, first) = b.seen(R, w[1], VIA);
+        assertEq(first, 0, "never checked");
     }
 }

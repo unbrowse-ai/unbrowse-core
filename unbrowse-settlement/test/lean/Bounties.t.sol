@@ -7,19 +7,18 @@ import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {RoutePool} from "../../src/lean/RoutePool.sol";
 import {Bounties} from "../../src/lean/Bounties.sol";
 import {Domains} from "../../src/lean/Domains.sol";
-import {FraudCourt} from "../../src/lean/FraudCourt.sol";
-import {SP1MockVerifier} from "../../src/lean/ISP1Verifier.sol";
+import {Checks} from "../../src/lean/Checks.sol";
 import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
 import {UnbPool} from "../../src/lean/Pool.sol";
 import {IIdentityRegistry, Listings} from "../../src/lean/Listings.sol";
-import {LEAK_PROGRAM, JUROR_STAKE, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS} from "../utils/Stakes.sol";
+import {DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS} from "../utils/Stakes.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
 
 /// One Settlement with its bounties, two builders' entries on two routes, and wallets that post, pay and check.
 abstract contract BountiesBase is Test {
     uint64 constant EPOCH = 1 days;
-    uint64 constant UNBOND = 30; // claims.unbond: the unstake period, and a bounty stake's withdrawal wait
+    uint64 constant UNBOND = 1; // claims.unbond: the unstake period, and a bounty stake's withdrawal wait
     uint256 constant SEED = 1_000_000 ether;
     uint64 constant ESCROW_WAIT = 14;
     uint256 constant K = 1_000 ether; // bounty.minimum
@@ -70,9 +69,8 @@ abstract contract BountiesBase is Test {
     /// Deploys as the node would: the route stakes, the domain proofs and the bounties name the Settlement made after
     /// them.
     function _deploy() internal {
-        SP1MockVerifier ver = new SP1MockVerifier();
         LeanSettlement next = LeanSettlement(vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 3));
-        st = new RouteStakes(next, EPOCH, ver, LEAK_PROGRAM, JUROR_STAKE);
+        st = new RouteStakes(next, EPOCH);
         Domains d = new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS);
         b = new Bounties(next, unb);
         s = new LeanSettlement(usdc, unb, EPOCH, UNBOND, platform, pool, IIdentityRegistry(address(0)), st, d, address(b));
@@ -242,7 +240,7 @@ abstract contract BountiesBase is Test {
         _namedCall(who, _agentOf[who], entry, id, rid);
     }
 
-    /// `p` pays for one passed line on `entry` and submits it as its check (R6.29), through the court.
+    /// `p` pays for one passed line on `entry` and submits it as its check (R6.29), through `Checks`.
     function _checkPay(address p, uint256 pk, bytes32 entry, address entryOwner, string memory domain)
         internal
         returns (Paid memory x)
@@ -254,9 +252,9 @@ abstract contract BountiesBase is Test {
             p, x.agent, x.epoch, s.claimedOf(p, x.agent, x.epoch) + _price(), 0, 0, s.lineLeaf(x.line)
         );
         (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
-        (uint8 pv, bytes32 pr, bytes32 ps) = vm.sign(_ownerKeys[p], st.court().payerDigest(p, p));
+        (uint8 pv, bytes32 pr, bytes32 ps) = vm.sign(_ownerKeys[p], st.checks().payerDigest(p, p));
         (Listings.Listing memory l, bytes memory lsig) = _listing(entryOwner, entry, domain);
-        FraudCourt court = st.court();
+        Checks court = st.checks();
         vm.prank(p);
         court.check(
             v,
@@ -271,9 +269,14 @@ abstract contract BountiesBase is Test {
         );
     }
 
-    /// `w`'s own UNB held by Settlement: its own stake on routes and what has cooled out of the bond.
-    function _filled(address w) internal view returns (uint256 f) {
-        (, f,,,) = s.bondOf(w);
+    /// `w`'s own UNB held by Settlement: its own stake on routes and what has cooled off them.
+    function _filled(address w) internal view returns (uint256) {
+        return s.unbOf(w);
+    }
+
+    /// USDC route A's pool holds: the whole contributor share of its lines (docs/STAKE-ROUTES.md rule 1).
+    function _pooledA() internal view returns (uint256 held) {
+        (,,, held) = st.routePool(ROUTE_A);
     }
 
     function _staked(bytes32 route, address w) internal view returns (uint256 x) {
@@ -444,7 +447,7 @@ contract BountiesTest is BountiesBase {
         _warp(UNBOND);
         vm.startPrank(poster);
         st.release(ROUTE_A);
-        s.unbond(5 * K);
+        s.withdrawUnb(5 * K);
         vm.stopPrank();
         assertEq(unb.balanceOf(poster), 5 * K, "taken back as any stake: unstaked, cooled, withdrawn");
     }
@@ -598,12 +601,12 @@ contract BountiesTest is BountiesBase {
         uint256 rid = _report(builder, id, ENTRY_A);
         _pay(poster, POSTER_AGENT, ENTRY_A);
         (uint256 bal0,,) = s.account(poster);
-        uint256 vest0 = s.vestingOf(builder);
+        uint256 vest0 = _pooledA();
         uint256 plat0 = usdc.balanceOf(platform);
         uint256 buf0 = s.burnBuffer();
         _pay(poster, POSTER_AGENT, ENTRY_A);
         (uint256 bal1,,) = s.account(poster);
-        uint256 vest1 = s.vestingOf(builder);
+        uint256 vest1 = _pooledA();
         uint256 plat1 = usdc.balanceOf(platform);
         uint256 buf1 = s.burnBuffer();
         _release(id, rid, ENTRY_A);
@@ -611,7 +614,7 @@ contract BountiesTest is BountiesBase {
         assertEq(bal1 - bal2, bal0 - bal1, "the payer pays the same");
         assertEq(usdc.balanceOf(platform) - plat1, plat1 - plat0, "the platform's share the same");
         assertEq(s.burnBuffer() - buf1, buf1 - buf0, "the burn share the same");
-        assertEq(s.vestingOf(builder) - vest1, vest1 - vest0, "the contributor's share the same");
+        assertEq(_pooledA() - vest1, vest1 - vest0, "the contributor share, to the route's pool, the same");
     }
 
     /// A claim of a named line sent with too little gas to give the bounties their whole allowance reverts whole, so
@@ -705,7 +708,7 @@ contract BountiesTest is BountiesBase {
         vm.prank(poster);
         b.requestWithdraw(id);
         assertEq(b.bountyOf(id).exitAt, s.epoch() + s.unbondEpochs());
-        assertEq(s.unbondEpochs(), 30, "claims.unbond");
+        assertEq(s.unbondEpochs(), 1, "claims.unbond, one epoch (Lewis, 8 November 2026)");
         _warp(UNBOND - 1);
         vm.prank(poster);
         vm.expectRevert(Bounties.TooEarly.selector);
@@ -895,22 +898,10 @@ contract BountiesTest is BountiesBase {
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Burned));
     }
 
-    function test_aConvictedOrTakenDownBuilderReopens() public {
-        uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, id, ENTRY_A);
-        _release(id, rid, ENTRY_A);
-        vm.prank(address(st.court()));
-        st.forfeitLeak(builder, ROUTE_A, ENTRY_A);
-        // The forfeit also makes it leave, so its entry reads dark first.
-        assertTrue(b.failureOf(id) != Bounties.Failure.None);
-        b.reopen(id);
-        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
-    }
-
     // ─────────────────────────────────────────── the builder's part is stake (R8.10, R8.11)
 
-    /// Bounty UNB a builder receives is stake: it leaves only by unstaking, after the 30-epoch unstake delay, which is
-    /// longer than the 14-epoch claim vesting (R8.11). Nothing of it is liquid at 14 epochs.
+    /// Bounty UNB a builder receives is stake: it leaves only by unstaking, after the one-epoch unstake delay (R8.11).
+    /// Nothing of it is liquid before.
     function test_theBuildersPartLeavesOnlyByUnstakingAfterTheUnbondDelay() public {
         uint256 id = _post(poster, 10 * K);
         uint256 rid = _report(builder, id, ENTRY_A);
@@ -919,75 +910,25 @@ contract BountiesTest is BountiesBase {
         assertGe(part, 4 * K);
         _warp(14);
         vm.prank(builder);
-        vm.expectRevert(LeanSettlement.AboveFilled.selector);
-        s.unbond(1); // all of it is stake: nothing vests out at 14 epochs
+        vm.expectRevert(LeanSettlement.AboveFree.selector);
+        s.withdrawUnb(1); // all of it is stake: none of it is free while staked
         vm.prank(builder);
         st.unstakeFrom(ROUTE_A, part);
         _warp(UNBOND - 1);
         vm.startPrank(builder);
         st.release(ROUTE_A);
-        vm.expectRevert(LeanSettlement.AboveFilled.selector);
-        s.unbond(1);
+        vm.expectRevert(LeanSettlement.AboveFree.selector);
+        s.withdrawUnb(1);
         vm.stopPrank();
         _warp(1);
         vm.startPrank(builder);
         st.release(ROUTE_A);
-        s.unbond(part);
+        s.withdrawUnb(part);
         vm.stopPrank();
         assertEq(unb.balanceOf(builder), part, "its own after the unstake delay");
     }
 
-    /// A fraud proof against the builder forfeits its bounty UNB with the rest of its bond (R8.11, R6.16): it is the
-    /// builder's own stake, not the poster's bounty stake that a backing proof spares.
-    function test_aFraudProofForfeitsTheBuildersPartWithItsBond() public {
-        uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, id, ENTRY_A);
-        _release(id, rid, ENTRY_A);
-        _warp(20); // past any claim vesting: stake stays at risk
-        uint256 supply = unb.totalSupply();
-        uint256 part = _filled(builder);
-        vm.prank(address(st.court()));
-        st.forfeitLeak(builder, ROUTE_A, ENTRY_A);
-        assertEq(_filled(builder), 0, "its whole bond forfeited");
-        assertEq(supply - unb.totalSupply() + unb.balanceOf(address(st.court())), part, "burned, the share held to pay");
-        assertEq(_staked(ROUTE_A, poster), 5 * K, "the poster's bounty stake untouched");
-    }
-
     // ─────────────────────────────────────────── a verified builder's fraud (R8.30)
-
-    /// The poster verifies by use and then checks the entry to keep its bounty stake earning (so it backs the entry), a
-    /// verifier with its own stake checks the entry too, then the builder is convicted of equivocation and the burn
-    /// stands: the verifier's stake is burned, none of the poster's bounty stake is.
-    function test_aConvictedBuilderBurnsNoneOfThePostersBountyStake() public {
-        uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, id, ENTRY_A);
-        _release(id, rid, ENTRY_A);
-        assertEq(_staked(ROUTE_A, poster), 5 * K);
-        _checkPay(poster, POSTER_AGENT, ENTRY_A, builder, DOMAIN);
-
-        address v = _named("verifier");
-        uint256 vpk = uint256(keccak256("verifier-agent"));
-        _payer(v, vpk);
-        _unb(v, 1 * K);
-        vm.prank(v);
-        st.stakeOn(ROUTE_A, 1 * K);
-        _checkPay(v, vpk, ENTRY_A, builder, DOMAIN);
-
-        uint64 e = s.epoch();
-        vm.prank(address(st.court()));
-        (uint32 k,) = st.convict(builder, ROUTE_A, ENTRY_A, e, e + 7);
-        st.register(ROUTE_A, poster, k);
-        st.register(ROUTE_A, v, k);
-        vm.prank(address(st.court()));
-        st.decide(ROUTE_A, k, false);
-
-        uint256 posterBond = _filled(poster);
-        uint256 vBond = _filled(v);
-        st.unfreeze(ROUTE_A, k, poster);
-        st.unfreeze(ROUTE_A, k, v);
-        assertEq(_filled(poster), posterBond, "the poster's bounty stake is not backing a proof takes");
-        assertLt(_filled(v), vBond, "the verifier's own stake is");
-    }
 
     /// The poster's rest, staked on the reported route at the release, weighs early like any stake there (R6.38,
     /// docs/STAKE-ROUTES.md rule 4), by the route's paid use at that moment: the named call's own line included.
@@ -1005,63 +946,6 @@ contract BountiesTest is BountiesBase {
         assertEq(w, staked * RoutePool.earlyMult(paid, 120_000, st.earlyHalflife()) / 10_000, "the early weight then");
         assertGt(w, staked * 11, "near twelve times on a route paid 21 USDC");
         assertLt(w, staked * 12, "and less than on a route nobody had paid for");
-    }
-
-    /// Bounty stake a proof froze goes back on the route at the weight it had when frozen (R6.38, R8.30), not at the
-    /// route's lower weight of the moment it comes back.
-    function test_bountyStakeAProofSparesGoesBackAtTheWeightItHad() public {
-        uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, id, ENTRY_A);
-        _release(id, rid, ENTRY_A);
-        _checkPay(poster, POSTER_AGENT, ENTRY_A, builder, DOMAIN);
-        (uint256 before,,) = st.weightOf(ROUTE_A, poster);
-        assertGt(before, 5 * K, "staked early");
-
-        uint64 e = s.epoch();
-        vm.prank(address(st.court()));
-        (uint32 k,) = st.convict(builder, ROUTE_A, ENTRY_A, e, e + 7);
-        st.register(ROUTE_A, poster, k);
-        (uint256 frozen,,) = st.frozenOf(ROUTE_A, k, poster);
-        assertEq(frozen, 5 * K);
-        (uint256 none,,) = st.weightOf(ROUTE_A, poster);
-        assertEq(none, 0, "frozen, it is off the route");
-        // The route is paid for while the vote runs, so stake staked now would weigh less.
-        for (uint256 i; i < 50; ++i) {
-            _pay(stranger, STRANGER_AGENT, ENTRY_A);
-        }
-        _warp(8);
-        vm.prank(address(st.court()));
-        st.decide(ROUTE_A, k, true);
-        st.unfreeze(ROUTE_A, k, poster);
-        (uint256 back,, uint256 mult) = st.weightOf(ROUTE_A, poster);
-        assertEq(_staked(ROUTE_A, poster), 5 * K, "back on the route");
-        assertEq(st.bountyStakeOf(ROUTE_A, poster), 5 * K, "as bounty stake");
-        assertEq(back, before, "at the weight it had when frozen");
-        assertGt(back, 5 * K * mult / 10_000, "more than the route's weight now");
-    }
-
-    /// Taking bounty stake off a route ends its shelter: stake put back later is ordinary backing.
-    function test_restakedOwnUnbIsntShelteredAsBounty() public {
-        uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, id, ENTRY_A);
-        _release(id, rid, ENTRY_A);
-        vm.prank(poster);
-        st.unstakeFrom(ROUTE_A, 5 * K);
-        _warp(UNBOND);
-        vm.startPrank(poster);
-        st.release(ROUTE_A);
-        st.stakeOn(ROUTE_A, 5 * K);
-        vm.stopPrank();
-        _checkPay(poster, POSTER_AGENT, ENTRY_A, builder, DOMAIN);
-        uint64 e = s.epoch();
-        vm.prank(address(st.court()));
-        (uint32 k,) = st.convict(builder, ROUTE_A, ENTRY_A, e, e + 7);
-        st.register(ROUTE_A, poster, k);
-        vm.prank(address(st.court()));
-        st.decide(ROUTE_A, k, false);
-        uint256 before = _filled(poster);
-        st.unfreeze(ROUTE_A, k, poster);
-        assertLt(_filled(poster), before, "burned like any backing");
     }
 
     // ─────────────────────────────────────────── the respond window (R8.28)
@@ -1202,9 +1086,8 @@ contract BountiesTest is BountiesBase {
     }
 
     function test_settlementRefusesBountiesNamingAnother() public {
-        SP1MockVerifier ver = new SP1MockVerifier();
         LeanSettlement next = LeanSettlement(vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 3));
-        RouteStakes books = new RouteStakes(next, EPOCH, ver, LEAK_PROGRAM, JUROR_STAKE);
+        RouteStakes books = new RouteStakes(next, EPOCH);
         Domains d = new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS);
         Bounties wrong = new Bounties(LeanSettlement(address(0xBEEF)), unb);
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
@@ -1218,7 +1101,7 @@ contract BountiesTest is BountiesBase {
         assertEq(b.PLATFORM_BPS(), 500, "bounty.platform 0.05, of the stake");
         assertEq(b.UNIT(), 1_000 ether, "bounty.minimum 1,000 UNB");
         assertEq(b.RESPOND_WINDOW(), 30, "bounty.respond_window 30 epochs");
-        assertEq(s.unbondEpochs(), 30, "claims.unbond");
+        assertEq(s.unbondEpochs(), 1, "claims.unbond, one epoch (Lewis, 8 November 2026)");
         (uint256 toBuilder, uint256 burned, uint256 toPlatform, uint256 staked) = b.split(20 * K);
         assertEq(toBuilder, 8 * K, "the builder nets 40%");
         assertEq(burned, K);

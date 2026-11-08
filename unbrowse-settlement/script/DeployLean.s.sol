@@ -10,7 +10,6 @@ import {Domains} from "../src/lean/Domains.sol";
 import {RouteStakes} from "../src/lean/RouteStakes.sol";
 import {Bounties} from "../src/lean/Bounties.sol";
 import {RoutePositions} from "../src/lean/RoutePositions.sol";
-import {ISP1Verifier, SP1MockVerifier} from "../src/lean/ISP1Verifier.sol";
 import {IIdentityRegistry} from "../src/lean/Listings.sol";
 
 /// @notice Deploys the test USDC and UNB, a stand-in UNB/USDC pool seeded from the deployer's faucets, the route
@@ -31,9 +30,8 @@ import {IIdentityRegistry} from "../src/lean/Listings.sol";
 ///     --private-key <anvil key>
 contract DeployLean is Script {
     uint64 constant EPOCH_LENGTH = 86400; // 24 hours (§26.1)
-    // The bond is stake on routes only, from zero, with no price (spec §85). Stake taken off a route cools 30 epochs
-    // (`claims.unbond`), which must outlast the 14-epoch vesting so a late fraud still finds it.
-    uint64 constant UNBOND_EPOCHS = 30;
+    // Stake taken off a route stops earning at once and cools one epoch (`claims.unbond`, Lewis, 8 November 2026).
+    uint64 constant UNBOND_EPOCHS = 1;
     // The devnet's test USDC counts in 18 decimals, as the node's devnet does; Arc's own counts in 6.
     uint8 constant USDC_DECIMALS = 18;
     // The stand-in pool opens at one USDC a UNB, deep enough that a day's claims barely move it.
@@ -77,13 +75,11 @@ contract DeployLean is Script {
         usdc.approve(address(pool), SEED);
         unb.approve(address(pool), SEED);
         pool.addLiquidity(SEED, SEED, 0, deployer);
-        (address verifier, bytes32 program) = leakVerifier();
         // The books, the domain proofs and the bounties name the contract the deployer makes after them, which Settlement
         // must be (its constructor checks each).
         LeanSettlement next = LeanSettlement(vm.computeCreateAddress(deployer, vm.getNonce(deployer) + 3));
+        RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH);
         // The open values (R10.11) have no default: the deployer names each, and the constructors refuse zero.
-        // `fraud.juror_stake` (R6.34): JUROR_STAKE, in UNB's smallest unit.
-        RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program, vm.envUint("JUROR_STAKE"));
         // `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6): DOMAIN_DEPOSIT and DOMAIN_WITNESS_FEE, in
         // USDC's smallest unit; `domain.minority_loss` (spec §87): DOMAIN_MINORITY_LOSS_BPS, in basis points.
         Domains domains = new Domains(
@@ -101,21 +97,5 @@ contract DeployLean is Script {
             IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes, domains, bounties
         );
         positions = new RoutePositions(settlement);
-    }
-
-    /// The leak proof's verifier (`fraud.proof_system`) and the pinned leak program's key: SP1's Groth16 verifier and
-    /// `unbrowse-leak-prover vkey`. A local devnet named neither gets SP1's mock shape, which takes only empty proofs;
-    /// any other chain must name both, and never the mock, since with it anyone could forfeit any bond (audit H2, #178).
-    function leakVerifier() internal returns (address verifier, bytes32 program) {
-        verifier = vm.envOr("LEAK_VERIFIER", address(0));
-        program = vm.envOr("LEAK_PROGRAM", bytes32(0));
-        if (verifier == address(0)) {
-            require(block.chainid == 31337, "name LEAK_VERIFIER and LEAK_PROGRAM");
-            verifier = address(new SP1MockVerifier());
-        } else if (block.chainid != 31337) {
-            require(verifier.code.length != 0, "LEAK_VERIFIER has no code");
-            require(verifier.codehash != keccak256(type(SP1MockVerifier).runtimeCode), "LEAK_VERIFIER is the mock");
-            require(program != bytes32(0), "name LEAK_PROGRAM");
-        }
     }
 }

@@ -34,7 +34,7 @@ import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 ///              found there (or none) within one epoch (`commit`), its stake still counting, posting an answer deposit
 ///              of `STAKE_BPS` of its pledge in UNB from its own UNB, which this contract holds, and reveals it in the
 ///              epoch after (`reveal`). Committing first means no witness can copy another's answer. Witnessing never
-///              touches a bond: stake only makes a wallet eligible and weighs its draw, and only the answer deposit is
+///              touches stake: stake only makes a wallet eligible and weighs its draw, and only the answer deposit is
 ///              ever at risk. Every witness that reveals is paid `witnessFee` USDC from the round's deposit.
 ///           4. `settle`: when `MAJORITY` reveals name the wallet, the domain is bound to it, its challenge window of
 ///              `escrowWait` epochs opens, and the deposit comes back less the fees. Otherwise the request fails and the
@@ -71,19 +71,20 @@ contract Domains is ReentrancyGuard {
     ///         declare hosts (`domain.seasoning`).
     uint64 public constant SEASONING = 90;
     /// @notice A witness's answer deposit, in basis points of its own counted stake at the request, which it pledged
-    ///         (`domain.stake`, 10%, R4.15 item 3). It is held here, never taken from the bond.
+    ///         (`domain.stake`, 10%, R4.15 item 3). It is held here, never taken from stake.
     uint256 public constant STAKE_BPS = 1_000;
     /// @notice A re-check's deposit, in UNB, as a multiple of the largest answer deposit the first witnesses still hold
     ///         (`domain.recheck`, R4.15 item 5): a challenger risks what it can win.
     uint256 public constant RECHECK = 1;
-    /// @notice The challenger's share of the stake an overturned binding's witnesses lose (`fraud.reporter_share`).
+    /// @notice The challenger's share of the stake an overturned binding's witnesses lose (R4.15 item 5; the number was
+    ///         `fraud.reporter_share`'s, and stays this rule's own).
     uint256 public constant REPORTER_BPS = 2_500;
     /// @notice Blocks between a request and the block whose hash seeds its draw (`domain.seed_delay`).
     uint64 public constant SEED_DELAY = 8;
     /// @notice Draws of the witness list one call of `draw` makes at most (`domain.max_probes`), which bounds its gas.
     uint256 public constant MAX_PROBES = 64;
     /// @notice Draws of the list a round makes at most, over as many calls of `draw` as it takes, before it gives up
-    ///         with its deposit returned. Wallets that left, lowered their pledge or can't post an answer deposit keep
+    ///         with its deposit returned. Wallets that unstaked, lowered their pledge or can't post an answer deposit keep
     ///         their tickets, so their weight is probed and passed over; a round goes on drawing past them, rather than
     ///         end after one call's probes (external security review round 3, 2026-11-04: with most of the list's weight
     ///         dead, one call's probes found fewer than five witnesses most of the time, and any large pledger could
@@ -498,14 +499,14 @@ contract Domains is ReentrancyGuard {
 
     /// @notice Puts the caller on the witness list with `pledge` of its own counted stake (R4.15 item 2, spec §85 item
     ///         6), or changes its pledge. Its own stake must count (R6.27) on `routes`, strictly ascending, to at least
-    ///         `pledge` (`ownCounted`), and it must not have left or be marked. The pledge is its weight in every draw
+    ///         `pledge` (`ownCounted`). The pledge is its weight in every draw
     ///         and the base of its answer deposits, so a wallet risks in proportion to its chance of being drawn. A
     ///         pledge above its largest so far adds a ticket for the rise; any other reuses its tickets. A request made
     ///         before this block never draws it. One wallet is one witness, however many identities or nodes it runs.
     function enlist(uint256 pledge, bytes32[] calldata routes) external {
         if (answerDeposit(pledge) == 0 || pledge > type(uint128).max) revert ZeroAmount();
         (uint256 held, uint64 until) = _counted(msg.sender, routes);
-        if (!_eligible(msg.sender) || held < pledge) revert NotEligible();
+        if (held < pledge) revert NotEligible();
         Witness storage W = _witnesses[msg.sender];
         uint256 cap = W.capacity;
         if (pledge > cap) {
@@ -546,8 +547,7 @@ contract Domains is ReentrancyGuard {
     }
 
     /// @notice `w`'s own stake that counts now (R6.27) on `routes`, which must be strictly ascending so none counts
-    ///         twice, summed: never more than its bond, which is all its own stake (R6.24). What
-    ///         `enlist` and `commit` read, and the juror's sum with no history (R6.34).
+    ///         twice, summed: never more than its own stake on routes (R6.24). What `enlist` and `commit` read.
     function ownCounted(address w, bytes32[] calldata routes) public view returns (uint256 held) {
         (held,) = _counted(w, routes);
     }
@@ -561,7 +561,7 @@ contract Domains is ReentrancyGuard {
             bytes32 r = routes[i];
             if (i != 0 && r <= last) revert BadRoutes();
             last = r;
-            uint256 h = st.heldOn(r, w, 0);
+            uint256 h = st.heldOn(r, w);
             if (h == 0) continue;
             held += h;
             // Checked stake counts until it is taken off (spec §91), so an enlistment has no epoch it ends at; a witness
@@ -570,22 +570,15 @@ contract Domains is ReentrancyGuard {
         }
     }
 
-    /// @dev `w`'s own stake still on routes: its bond less what is cooling off them. Stake taken off a route stops counting
-    ///      at once and can never back a `commit`, though it stays in the bond until it has cooled, so this is what a draw
-    ///      checks a pledge against (R4.15 item 2), never the bond: a wallet that took its stake off is not drawn to hold a
+    /// @dev `w`'s own stake still on routes: what it has assigned less what is cooling off them. Stake taken off a route
+    ///      stops counting at once and can never back a `commit`, though it stays assigned until it has cooled, so this is
+    ///      what a draw checks a pledge against (R4.15 item 2): a wallet that took its stake off is not drawn to hold a
     ///      seat it can't answer from. The draw has no list of the wallet's routes, and walking one for every probe would
     ///      let a witness price a draw out of its block; stake staked since and not yet checked reads here and is refused
     ///      at `commit`, the exact test.
     function _onRoutes(LeanSettlement s, address w) private view returns (uint256) {
-        (uint256 bond,, uint256 cooling,,) = s.bondOf(w);
-        return bond - cooling;
-    }
-
-    /// @dev Whether `w` hasn't left or been marked by a fraud proof. Stake is only read; witnessing never moves it.
-    function _eligible(address w) private view returns (bool) {
-        LeanSettlement s = settlement;
-        (,,,, bool left) = s.bondOf(w);
-        return !left && !s.stakes().marked(w);
+        RouteStakes st = s.stakes();
+        return st.assigned(w) - st.cooling(w);
     }
 
     /// @dev The ticket among the first `n` that holds point `x` of the list's weight, by its `end`, which only grows:
@@ -707,7 +700,7 @@ contract Domains is ReentrancyGuard {
     ///         the pledge it had at the request (one that enlisted again since is passed over, so changing a pledge after
     ///         seeing the seed only takes a wallet out), its pledge reaches the point, none of the stake it enlisted with
     ///         has lapsed for want of a check (R6.27), it still has that much own stake on routes and not cooling off them
-    ///         (`_onRoutes`), it hasn't left or been marked, it holds and has let this contract take its answer deposit, and
+    ///         (`_onRoutes`), it holds and has let this contract take its answer deposit, and
     ///         it is not the requester, the wallet claimed, a live agent key of either that has signed for it
     ///         (`LeanSettlement.linked`), or, for a re-check, one of the first
     ///         witnesses or their requester. Each call makes up to `MAX_PROBES` probes, going on from the last call's;
@@ -737,7 +730,7 @@ contract Domains is ReentrancyGuard {
             if (!W.on || W.changed > asked || at >= pledge || W.until <= epoch()) continue;
             if (_drawn(ws, n, w) || _drawn(first, WITNESSES, w)) continue;
             if (w == r.by || w == r.wallet || w == firstBy || _linked(w, r.by) || _linked(w, r.wallet)) continue;
-            if (!_eligible(w) || _onRoutes(settlement, w) < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
+            if (_onRoutes(settlement, w) < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
             r.pledges[n] = uint128(pledge);
             ws[n++] = w;
         }
@@ -788,7 +781,7 @@ contract Domains is ReentrancyGuard {
         uint8 bit = uint8(1 << k);
         if (r.committed & bit != 0) revert Answered();
         uint256 pledge = r.pledges[k];
-        if (!_eligible(msg.sender) || ownCounted(msg.sender, routes) < pledge) revert NotEligible();
+        if (ownCounted(msg.sender, routes) < pledge) revert NotEligible();
         uint256 amount = answerDeposit(pledge);
         locked[msg.sender] += amount;
         r.committed |= bit;

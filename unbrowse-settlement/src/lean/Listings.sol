@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {LeanSettlement} from "./LeanSettlement.sol";
-import {FraudCourt} from "./FraudCourt.sol";
+import {Checks} from "./Checks.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 
 /// @dev The one call this contract makes of an ERC-8004 IdentityRegistry: who holds an identity now.
@@ -15,7 +15,7 @@ interface IIdentityRegistry {
 ///         be listed. The chain holds only listing roots (`LeanSettlement.postRoot`, anyone, no bond). This contract
 ///         learns a listing when someone shows it: the listing, its contributor's signature and its place in a posted
 ///         root. It credits the listing's content to the contributor of the earliest listing shown for it (R2.18) and
-///         tells Settlement, which pays that contributor from then on.
+///         tells Settlement, which names that contributor as the entry's from then on.
 /// @dev   Settlement deploys this contract in its own constructor and is the only contract it credits. Whom an entry is
 ///         credited to, and for which site, is Settlement's entry, so a claim reads what it always did; where the
 ///         credited listing sits is kept here (`placeOf`). Settlement had no room left under the 24 KiB code limit
@@ -32,8 +32,8 @@ interface IIdentityRegistry {
 ///         in the registry now. On a chain with no registry (a plain devnet) the `agentId` is the wallet itself, as
 ///         `0x` and forty hex digits. The signature is checked as an EOA's or, for an owner with code, as ERC-1271.
 ///
-///         A skill is listed the same way (R2.14), naming no site: its entry has no domain hash, and Settlement splits
-///         its lines 90 / 5 / 5 to its author, the platform and the burn (R4.9), with nothing to a site's escrow.
+///         Every listing names a site (Lewis, 8 November 2026: there are no skills): one that names none is refused.
+///         Credit pays nothing (docs/STAKE-ROUTES.md rule 1): it names who built an entry, which a bounty pays.
 contract Listings {
     /// @notice A listing as the node signs it (`unbrowse-node/app/src/listing.rs`, `SignedListing`): EIP-712 typed data
     ///         under Settlement's own domain, so a listing's signature holds for one deployment on one chain, and is
@@ -110,6 +110,7 @@ contract Listings {
     error NotEarlier();
     error NotCredited();
     error LengthMismatch();
+    error NoSite();
 
     constructor(LeanSettlement settlement_, IIdentityRegistry identity_) {
         settlement = settlement_;
@@ -150,7 +151,7 @@ contract Listings {
     ///         full (`terms[i]`, the bytes its `terms` hash commits to), so the claim carries the listed price (R6.29): a
     ///         line on the entry a listing shown is for, paid by another identity at least that price, checks the
     ///         line's route for its payer (R6.27). Empty terms, or terms that aren't the entry's signed listing's or list
-    ///         no price (`FraudCourt.listedPrice`), check nothing, and the lines are claimed all the same.
+    ///         no price (`Checks.listedPrice`), check nothing, and the lines are claimed all the same.
     function showAndClaim(
         Shown[] calldata shown,
         bytes[] calldata terms,
@@ -164,10 +165,10 @@ contract Listings {
             _offer(shown[i], false);
         }
         settlement.claimBatch(vs, agentSigs, lines, proofs);
-        // The court reads the listed prices and records the checks (`FraudCourt.showChecks`), from this call's own
+        // The checks read the listed prices and record the checks (`Checks.showChecks`), from this call's own
         // arguments: forwarded as they came, for room under the initcode limit of Settlement, which deploys this.
         (bool ok, bytes memory why) =
-            address(settlement.stakes().court()).call(bytes.concat(FraudCourt.showChecks.selector, msg.data[4:]));
+            address(settlement.stakes().checks()).call(bytes.concat(Checks.showChecks.selector, msg.data[4:]));
         if (!ok) {
             assembly ("memory-safe") {
                 revert(add(why, 32), mload(why))
@@ -199,19 +200,15 @@ contract Listings {
         bytes32 d = digest(l);
         if (rootOf(leafOf(d), x.index, x.proof) != x.root) revert BadProof();
         address wallet = walletOf(l.agentId);
-        // The wallet's own signature, or a key it granted, live now (R2.14, `FraudCourt.signedFor`).
-        FraudCourt court = settlement.stakes().court();
-        if (!court.signedFor(wallet, d, x.sig, true)) revert BadSignature();
-        // A smart account's signature is pinned as it is credited, so a later key rotation can't void it as evidence.
-        if (wallet.code.length != 0) court.pin(wallet, d, x.sig);
+        // The wallet's own signature, or a key it granted, live now (R2.14, `Checks.signedFor`).
+        if (!settlement.stakes().checks().signedFor(wallet, d, x.sig, true)) revert BadSignature();
         // The window opens once, at a paying claim or the first move; a chain of corrections never renews it.
         uint64 since = now_.since;
         if (since == 0 && now_.rootBlock != 0) since = e + 1;
         _place[id] = Place(at, leaf, since);
-        // A listing that names no site is a skill's (R2.14, R4.9): its entry has no domain, no escrow and no route
-        // pool, and its lines split to its author, the platform and the burn.
-        bytes32 domainHash =
-            bytes(l.site).length == 0 ? bytes32(0) : keccak256(FixedDNSSEC(settlement.dnssec()).canonicalDomain(l.site));
+        // Every listing names the site its route calls, whose escrow takes the site share: there are no skills.
+        if (bytes(l.site).length == 0) revert NoSite();
+        bytes32 domainHash = keccak256(FixedDNSSEC(settlement.dnssec()).canonicalDomain(l.site));
         settlement.creditEntry(id, wallet, domainHash, routeKeyOf(l.routeId));
         emit Credited(id, wallet, x.root, at, leaf, previous);
     }

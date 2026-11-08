@@ -158,8 +158,7 @@ contract DomainsHandler is Test {
     /// Every witness's own UNB in Settlement, staked and free: what witnessing must never move.
     function _bonds() private view returns (uint256 sum) {
         for (uint256 i; i < 12; ++i) {
-            (, uint256 filled,,,) = s.bondOf(witnesses[i]);
-            sum += filled;
+            sum += s.unbOf(witnesses[i]);
         }
     }
 
@@ -310,23 +309,17 @@ contract DomainsHandler is Test {
         _tidy();
     }
 
-    function unbond(uint256 who, uint256 amount, bool leave) external {
+    function unbond(uint256 who, uint256 amount, bool) external {
         _tidy();
         address w = witnesses[who % 12];
         vm.startPrank(w);
-        // Leaving is rare, as it is for real wallets: a wallet that left is no witness again until it lists.
         RouteStakes st = s.stakes();
         bytes32 r = _routeOf(who % 12);
-        if (leave && amount % 16 == 0) {
-            try st.unstakeFrom(r, 10 ether) {} catch {}
-            try s.leave() {} catch {}
-        } else {
-            try st.unstakeFrom(r, bound(amount, 1, 10 ether)) {} catch {}
-        }
+        try st.unstakeFrom(r, bound(amount, 1, 10 ether)) {} catch {}
         try st.release(r) {} catch {}
-        try s.unbond(bound(amount, 1, 10 ether)) {} catch {}
+        try s.withdrawUnb(bound(amount, 1, 10 ether)) {} catch {}
         // It pledges what it still holds, if it can, so the draw keeps finding it.
-        (uint256 own,,,,) = s.bondOf(w);
+        uint256 own = st.assigned(w);
         try dm.enlist(own, _routes(who % 12)) {} catch {}
         vm.stopPrank();
     }
@@ -335,7 +328,7 @@ contract DomainsHandler is Test {
 
     function owedUsdc() external view returns (uint256 sum) {
         (uint256 balance,,) = s.account(payer);
-        sum = balance + s.burnBuffer() + s.vestingOf(contributor) + s.vestedOf(contributor);
+        sum = balance + s.burnBuffer() + s.earnedOf(contributor);
         for (uint256 i; i < 2; ++i) {
             sum += s.escrow(keccak256(bytes(names[i])));
             // The route's pool: every line's whole contributor share, held while no stake counts (rule 1).

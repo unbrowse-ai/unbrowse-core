@@ -127,7 +127,7 @@ contract Breaks {
         if (stakes.checkedAtOf(route, msg.sender, entryId) == 0) revert NotChecked();
         (uint256 staked,,) = stakes.stakeOf(route, msg.sender);
         if (staked != 0) revert StillStaked();
-        (,, uint256 cool, uint64 coolUntil) = stakes.checkOf(route, msg.sender);
+        (, uint256 cool, uint64 coolUntil) = stakes.checkOf(route, msg.sender);
         if (cool < MIN_EXIT || coolUntil <= settlement.epoch()) revert NoExit();
         id = nextBreak++;
         _breaks[id] = Break(entryId, route, msg.sender, settlement.epoch(), cool, false);

@@ -3,74 +3,50 @@ pragma solidity 0.8.28;
 
 import {RoutePool} from "./RoutePool.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
-import {FraudCourt} from "./FraudCourt.sol";
-import {ISP1Verifier} from "./ISP1Verifier.sol";
+import {Checks} from "./Checks.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 
-/// @title Stake on routes, verifiers' pools and backing forfeits (R6.24 to R6.33, spec §71, §73)
-/// @notice Every rule here moves money, so every rule here is in the contract (§73: no client rule is added).
+/// @title Stake on routes and each route's pool (R6.24 to R6.27, spec §71, §91; docs/STAKE-ROUTES.md)
+/// @notice Every rule here moves money, so every rule here is in the contract.
 ///
-///         - **Stake is the bond (R6.24, spec §85).** A wallet's bond is exactly its own stake on routes, cooling
-///           included: `S_a = Σ_r σ_{a,r}` (`assigned`), from zero. A wallet stakes on any route, entry or not
-///           (`stakeOn`): its own UNB out of the bond, then UNB it sends (a top-up, R6.23). Settlement stakes the
-///           withheld half of its claims on their routes and a builder's part of a bounty on the bounty's route
-///           (`stakeFor`, R6.8). Every stake, bought, earned or a bounty poster's, weighs more the earlier it comes on its
-///           route (R6.38, rule 4 of docs/STAKE-ROUTES.md). A route's pool is the whole contributor share of its lines, held while no stake
-///           counts there (rule 1). A wallet takes stake off (`unstakeFrom`), when it cools for `claims.unbond` epochs, still its
-///           bond, before it leaves the bond (`release`). There is no delegation (spec §89): UNB enters a bond only by
-///           these paths.
-///         - **Verifiers (R6.27, R6.29, spec §91).** Stake counts on a route once the wallet has checked it: its entry
+///         - **Stake.** A wallet stakes UNB on any route, entry or not (`stakeOn`): its own UNB Settlement holds first,
+///           then UNB it sends (a top-up, R6.23). Settlement stakes a builder's part of a released bounty on the
+///           bounty's route (`stakeFor`, R8.10) and a poster's rest there (`bounty`, R8.27). There is no bond to fill:
+///           stake is what wallets buy and what bounties pay (Lewis, 8 November 2026). A wallet takes stake off
+///           (`unstakeFrom`): it stops earning at once and cools for `claims.unbond` epochs (one), then leaves at its
+///           `release`. There is no delegation (spec §89).
+///         - **Checks (R6.27, R6.29, spec §91).** Stake counts on a route once the wallet has checked it: its entry
 ///           served a claimed passed line there paid by another identity, or it paid for one of another identity's entry
-///           at the price in that entry's signed listing, claimed by a claim that carried the listing and its terms (the
-///           court's `check`, or `Listings.showAndClaim`). It counts from the next epoch's close and keeps counting until
-///           taken off, forfeited or its identity moves: no timer, no refresh. A payer can always claim its own line, so a
-///           payee can't keep a verifier out by never claiming its check.
-///         - **Fraud (R6.16, R6.32).** Fraud proofs are judged by the court this contract makes (`court`, commit and
-///           reveal, and the accident vote). On a proof the fraudster's whole bond is forfeited, with every claim still
-///           vesting and its pool earnings. The reporter's share, `fraud.reporter_share` of that whole bond, all of it
-///           the fraudster's own, goes to the court, which pays it to the first valid commitment or burns it;
-///           everything else is burned.
-///         - **Backing (R6.31, R6.33, R6.34, spec §91).** The proof reaches the stake of wallets that checked the route
-///           through the fraudulent entry at or before the fraud's epoch, whatever entries their later checks went
-///           through, as of the fraud's epoch, cooling included. It freezes that stake, and holds what it had earned on the route, while the
-///           court's vote runs; then, unless the backers are spared, it burns it, at most `fraud.backing_cap` times the
-///           fraudster's own forfeited bond in all, pro rata, burns the held earnings, and marks each backer whose stake
-///           it took for `fraud.mark_epochs` from the vote's end. Spared backers get their stake and their held
-///           earnings back. While marked, what the wallet's stake earns on any route is burned when
-///           collected.
-///         - **Checks (R6.27, R6.29, §73.5 items 2 and 5).** A line checks the route for its contributor only when
-///           another identity paid it, and for its payer only when it paid another identity's entry at least the price
-///           in that entry's signed listing, read from the listing's terms (`Listings.listedPrice`). A staker may check
-///           from a fresh payer wallet, linked to it only at the claim (the court's `check`).
+///           at the price in that entry's signed listing (`Checks`). It counts from the next epoch's close and keeps
+///           counting until taken off: no timer, no refresh.
+///         - **The early weight (R6.38, docs/STAKE-ROUTES.md rule 4).** Stake weighs more the less the route had been
+///           paid for when its weight is fixed: at the wallet's first check for stake staked before it, when added for
+///           stake added after it, and when staked for bounty stake (`RoutePool`).
+///         - **The pool (rule 1, rule 6).** A route's pool is the whole contributor share of its lines, paid to the weight
+///           counted there; while none counts, it is held for the route's bounty (`idleOf`, `takeIdle`).
+///
+///         There is no fraud proof, no forfeit, no mark and no takedown (Lewis, 8 November 2026): a staker's only risk
+///         is the route's demand.
 ///
 /// @dev   Deployed just before Settlement, with the address Settlement will have and its epoch length; Settlement's
-///         constructor refuses one that names another. Settlement holds the wallets' UNB and the USDC; this
-///         contract holds the books. Settlement is the only caller of `line` and `collect`, and
-///         this contract the only caller of Settlement's `forfeit`. There is no owner and no admin (R10.3).
+///         constructor refuses one that names another. Settlement holds the wallets' UNB and the USDC; this contract
+///         holds the books. Settlement is the only caller of `line`, `collect`, `stakeFor`, `bounty` and `takeIdle`, and
+///         the `Checks` this contract makes the only caller of `checkFor`. There is no owner and no admin (R10.3).
 contract RouteStakes {
     using RoutePool for RoutePool.Book;
-
-    /// @notice How long a backer whose stake a proof took stays marked, from the vote's end (`fraud.mark_epochs`).
-    uint64 internal constant MARK_EPOCHS = 90;
-    /// @notice The most a proof takes from backers in all, as a multiple of the fraudster's own forfeited bond
-    ///         (`fraud.backing_cap`).
-    uint256 internal constant BACKING_CAP = 10;
-    /// @notice Distinct payers counted per contributor, as far as the court's juror rule needs (`fraud.juror_payers`).
-    uint256 internal constant PAYERS_COUNTED = 10;
 
     LeanSettlement public immutable settlement;
     /// @notice Settlement's epoch length: stake counts from the close of the epoch it was added in.
     uint64 public immutable epochLength;
 
-    /// @notice Where fraud proofs are committed, revealed and voted on (R6.16, R6.34). Made by this contract's
-    ///         constructor, and the only caller of `convict` and `decide`.
-    FraudCourt public immutable court;
+    /// @notice Where payers check routes at the listed price (R6.29), made by this contract's constructor.
+    Checks public immutable checks;
 
     RoutePool.Book private _book;
 
-    /// @notice Stake staked on a route before any paid use, bought or earned, weighs this many basis points per UNB
-    ///         (R6.38, spec §93, `route_pool.early_multiplier` = 12; docs/STAKE-ROUTES.md rule 4 gives every stake the
-    ///         weight): a deployment's value; changing it is a new deployment.
+    /// @notice Stake whose weight is fixed before any paid use of its route weighs this many basis points per UNB
+    ///         (R6.38, spec §93, `route_pool.early_multiplier` = 12): a deployment's value; changing it is a new
+    ///         deployment.
     uint256 public constant EARLY_MULTIPLIER_BPS = 120_000;
     /// @notice The early weight's fade halves every this many USDC of the route's paid use (R6.38,
     ///         `route_pool.early_halflife`).
@@ -79,72 +55,27 @@ contract RouteStakes {
     ///      Settlement is deployed after the route stakes, so the constructor can't ask it.
     uint256 private _halflife;
 
-    struct Mark {
-        uint64 until; // marked while the epoch is below this
-        uint32 count; // every mark the wallet has had
-    }
-
-    /// @notice How many times each wallet has been proven fraudulent.
-    mapping(address => uint32) public frauds;
-    mapping(address => Mark) private _marks;
-    /// @notice Distinct payers whose passed lines each contributor's entries served, counted up to PAYERS_COUNTED.
-    mapping(address => uint256) public payersOf;
-    mapping(address => mapping(address => bool)) private _paidBy;
-    /// @dev USDC to burn, handed to Settlement's burn buffer at its next collect or forfeit.
-    uint256 private _burnUsdc;
-
     event Staked(address indexed wallet, bytes32 indexed route, int256 delta, uint256 staked, uint256 assigned);
-    /// @notice A route's counted stake and stake still warming after every stake, unstake, release or bounty move on it
-    ///         (R8.40, spec §96, PROPOSED): clients read a fall in a route's stake from this one event, never by summing
-    ///         wallets. A fraud proof's stake changes are in `Convicted` and `Unfrozen`.
+    /// @notice A route's counted weight and weight still warming after every stake, unstake, release or bounty move on
+    ///         it (R8.40): clients read a fall in a route's stake from this one event, never by summing wallets.
     event RouteStake(bytes32 indexed route, uint256 counted, uint256 warming);
     /// @notice A claimed line's pool part `amount`, its whole contributor share, went to `route`'s pool (rule 1).
     event Pooled(bytes32 indexed route, uint256 amount);
-    /// @notice `wallet` was convicted of fraud about `entry` on `route`, which opened proof `proof` there (zero: a leak
-    ///         proof, which opens none); its bond `bond` was forfeited.
-    event Convicted(address indexed wallet, bytes32 indexed route, uint32 proof, bytes32 entry, uint256 bond);
     /// @notice `wallet` checked `route` through `entry` from payer wallet `payer` (§73.5 item 5).
     event Checked(address indexed wallet, bytes32 indexed route, bytes32 entry, address payer);
-    /// @notice `wallet`'s stake frozen by proof `proof` on `route` was settled: `burned` of `frozen` burned, the rest
-    ///         released; marked until `markedUntil` when anything burned.
-    event Unfrozen(address indexed wallet, bytes32 indexed route, uint32 proof, uint256 frozen, uint256 burned, uint64 markedUntil);
 
     error NotSettlement();
     error ZeroAmount();
-    error Left();
-    error NotCourt();
-    error TakenDown();
+    error NotChecks();
 
-    /// @notice What leak proofs took down (R6.36), by `takedownKey(leaker, route)`: no line a claim credits to the
-    ///         leaker's entries on that route is ever paid again, even after it bonds again and relists. Other
-    ///         contributors' entries on the route are untouched. Settlement tells the books a line's route and
-    ///         contributor, not its entry, and has no room for a check of its own (EIP-170), so the takedown is keyed
-    ///         by both.
-    mapping(bytes32 => bool) public takenDown;
-
-    /// @notice Stake on a route that came from a bounty (R8.27), per route and wallet, as Settlement's bounties
-    ///         assigned it, less what the wallet took off the route since. A proof burns none of it (R8.30).
+    /// @notice Bounty stake on a route (R8.27), per route and wallet, as Settlement's bounties assigned it, less what the
+    ///         wallet took off the route since: what a failed route's bounty takes back (R8.5).
     mapping(bytes32 => mapping(address => uint256)) internal bountyOn;
 
-    /// @notice The key a leak proof's takedown of `contributor`'s entries on `route` is kept under:
-    ///         `keccak256(abi.encode(contributor, route))`.
-    function takedownKey(address contributor, bytes32 route) internal pure returns (bytes32) {
-        return keccak256(abi.encode(contributor, route));
-    }
-
-    /// @param verifier_ The verifier of the leak proof's system (`fraud.proof_system`), and `leakProgram_` the pinned
-    ///        leak program's verifying key, which pins the detector version (`fraud.detector`) it runs.
-    /// @param jurorStake_ `fraud.juror_stake`, the least own counted stake a juror holds throughout (R6.34), passed to the
-    ///        court. OPEN (owner): a deployment passes the value the owner sets.
-    constructor(LeanSettlement settlement_, uint64 epochLength_, ISP1Verifier verifier_, bytes32 leakProgram_, uint256 jurorStake_) {
+    constructor(LeanSettlement settlement_, uint64 epochLength_) {
         settlement = settlement_;
         epochLength = epochLength_;
-        court = new FraudCourt(this, verifier_, leakProgram_, jurorStake_);
-    }
-
-    modifier onlyCourt() {
-        if (msg.sender != address(court)) revert NotCourt();
-        _;
+        checks = new Checks(this);
     }
 
     modifier onlySettlement() {
@@ -159,61 +90,55 @@ contract RouteStakes {
 
     // ─────────────────────────────────────────────────────────────── the wallet's stake (R6.24)
 
-    /// @notice Stakes `amount` UNB of the caller's on `route`, any route (R6.24): its own UNB out of the bond first;
-    ///         what that doesn't cover is a top-up, sent by the caller now (R6.23),
-    ///         which must have let Settlement take it. It counts from this epoch's close while the caller's checks keep
-    ///         it counting (R6.27): a wallet stakes, then checks. It weighs more the less the route has been paid for so
-    ///         far, fixed now (R6.38, docs/STAKE-ROUTES.md rule 4), as earned stake does.
+    /// @notice Stakes `amount` UNB of the caller's on `route`, any route (R6.24): its own UNB Settlement holds first;
+    ///         what that doesn't cover is a top-up, sent by the caller now (R6.23), which must have let Settlement take
+    ///         it. It counts from this epoch's close while the caller's checks keep it counting (R6.27): a wallet
+    ///         stakes, then checks. Its weight is fixed at the caller's first check on the route, or now if it has
+    ///         checked it already (rule 4).
     function stakeOn(bytes32 route, uint256 amount) external {
         if (amount == 0) revert ZeroAmount();
-        (, uint256 filled,,, bool left) = settlement.bondOf(msg.sender);
-        if (left) revert Left();
-        uint256 over = _book.stake(route, msg.sender, amount, _early(route, msg.sender, amount), filled, epoch());
+        uint256 held = settlement.unbOf(msg.sender);
+        uint256 over = _book.stake(route, msg.sender, amount, _early(route, amount), false, held, epoch());
         if (over != 0) settlement.topUp(msg.sender, over);
         _staked(msg.sender, route, int256(amount));
     }
 
-    /// @dev The weight of `amount` UNB `who` stakes on `route` now (R6.38): `a · earlyMult(paid) / B`.
-    function _early(bytes32 route, address who, uint256 amount) private returns (uint256) {
-        (, uint256 paid) = _book.weightOf(route, who);
-        uint256 h = _halflife;
+    /// @dev The multiplier's half-life in USDC's units, read once.
+    function _h() private returns (uint256 h) {
+        h = _halflife;
         if (h == 0) _halflife = h = earlyHalflife();
-        return RoutePool.earnedWeight(amount, paid, EARLY_MULTIPLIER_BPS, h);
     }
 
-    /// @notice Only Settlement: stakes `amount` UNB of `who`'s own, which Settlement has just taken in, on `route` (R6.8):
-    ///         the withheld half of a claim, on the routes its lines came from (R6.9), or a builder's part of a released
-    ///         bounty, on the bounty's route (R8.10). Ordinary stake, which a fraud proof forfeits with the bond. A record
-    ///         a fraud proof left void on the route is cleared first, what it had earned there burned, so no claim stops
-    ///         on it.
-    ///         It weighs more the less the route has been paid for so far (R6.38, spec §93), as stake bought does.
+    /// @dev The weight of `amount` UNB staked on `route` now (R6.38): `a · earlyMult(paid) / B`.
+    function _early(bytes32 route, uint256 amount) private returns (uint256) {
+        (, uint256 paid) = _book.weightOf(route, address(0));
+        return RoutePool.earnedWeight(amount, paid, EARLY_MULTIPLIER_BPS, _h());
+    }
+
+    /// @notice Only Settlement: stakes `amount` UNB of `who`'s own, which Settlement has just taken in, on `route`: a
+    ///         builder's part of a released bounty, on the bounty's route (R8.10). It weighs the route's early weight
+    ///         now, checked or not (rule 4: a builder may never have paid for the route).
     function stakeFor(address who, bytes32 route, uint256 amount) external onlySettlement {
-        _stakeAs(who, route, amount, _early(route, who, amount), epoch());
+        _book.stake(route, who, amount, _early(route, amount), true, type(uint256).max, epoch());
         _staked(who, route, int256(amount));
     }
 
-    /// @dev Stakes UNB Settlement has just taken in for `who` on `route` with its weight, clearing a record a fraud proof
-    ///      left void.
-    function _stakeAs(address who, bytes32 route, uint256 amount, uint256 weight, uint64 now_) private {
-        if (_book.isVoid(route, who)) _clearVoid(route, who, now_);
-        _book.stake(route, who, amount, weight, type(uint256).max, now_);
-    }
-
     /// @notice Takes `amount` of the caller's stake off `route` at once: it stops counting now, the warm part first, and
-    ///         cools for `claims.unbond` epochs, assigned and forfeitable by a proof about the route, before it is free
-    ///         (R6.31). What it earned until now stays to collect.
+    ///         cools for `claims.unbond` epochs before it is free (R6.24). What it earned until now stays to collect.
     function unstakeFrom(bytes32 route, uint256 amount) external {
         if (amount == 0) revert ZeroAmount();
         // Stake taken off a route leaves its bounty part first, so stake staked later can't shelter under it.
         uint256 d = bountyOn[route][msg.sender];
         bountyOn[route][msg.sender] = d > amount ? d - amount : 0;
-        _unstake(route, msg.sender, amount);
+        uint64 now_ = epoch();
+        _book.unstake(route, msg.sender, amount, now_, now_ + settlement.unbondEpochs());
+        _staked(msg.sender, route, -int256(amount));
     }
 
     /// @notice A poster's bounty stake (R8.27, R8.5), only through Settlement for its bounties. With `from` zero: stakes
-    ///         `amount` of `who`'s own UNB, which the bounty has just paid in, on `to`. Otherwise `from` failed: `who`'s
-    ///         bounty stake still on it comes off at once, uncooled, back to the bounty (`amount` and `to` are ignored).
-    ///         Returns the stake put on `to`, or taken off `from`.
+    ///         `amount` of `who`'s own UNB, which the bounty has just paid in, on `to`, at the route's early weight now
+    ///         (rule 4). Otherwise `from` failed: `who`'s bounty stake still on it comes off at once, uncooled, back to
+    ///         the bounty (`amount` and `to` are ignored). Returns the stake put on `to`, or taken off `from`.
     function bounty(address who, bytes32 from, bytes32 to, uint256 amount)
         external
         onlySettlement
@@ -221,7 +146,6 @@ contract RouteStakes {
     {
         uint64 now_ = epoch();
         if (from != 0) {
-            // Stake a proof reaches must be judged first (`register`): what it froze stays frozen, still bounty (R8.30).
             (uint256 staked,,) = _book.stakeOf(from, who, now_);
             uint256 d = bountyOn[from][who];
             amount = d < staked ? d : staked;
@@ -231,24 +155,17 @@ contract RouteStakes {
             _staked(who, from, -int256(amount));
             return amount;
         }
-        // The poster's own UNB left on the route weighs early like any stake on it (R6.38, docs/STAKE-ROUTES.md rule 4).
-        _stakeAs(who, to, amount, _early(to, who, amount), now_);
+        _book.stake(to, who, amount, _early(to, amount), true, type(uint256).max, now_);
         bountyOn[to][who] += amount;
         _staked(who, to, int256(amount));
         return amount;
     }
 
-    /// @notice Frees the caller's stake taken off `route` that has finished cooling: it leaves the bond (R6.24), its
-    ///         UNB free in Settlement to withdraw (`unbond`) or stake again.
+    /// @notice Frees the caller's stake taken off `route` that has finished cooling: its UNB free in Settlement to
+    ///         withdraw (`withdrawUnb`) or stake again.
     function release(bytes32 route) external {
         _book.release(route, msg.sender, epoch());
         _staked(msg.sender, route, 0);
-    }
-
-    function _unstake(bytes32 route, address who, uint256 amount) private {
-        uint64 now_ = epoch();
-        _book.unstake(route, who, amount, now_, now_ + settlement.unbondEpochs());
-        _staked(who, route, -int256(amount));
     }
 
     function _staked(address who, bytes32 route, int256 delta) private {
@@ -259,162 +176,45 @@ contract RouteStakes {
         emit RouteStake(route, counted, warming);
     }
 
-    // ─────────────────────────────────────────────────────────────── Settlement's calls
+    // ─────────────────────────────────────────────────────────────── Settlement's and the checks' calls
 
-    /// @notice A claimed passed line on `route`, served by an entry of `contributor`'s and paid for by `payer`: its pool
-    ///         part `p`, the line's whole contributor share, goes to the route's pool, which holds it while no stake
-    ///         counts there (`idleOf`) for the first stake to count (docs/STAKE-ROUTES.md rule 1); it returns `p`. It
-    ///         checks the route for the contributor when another identity paid. It is the payer's check only through
-    ///         `checkFor` (R6.29). `used` is the line's price when it counts (R4.33), else zero: the route's paid use,
-    ///         which fades the early weight (R6.38).
+    /// @notice A claimed line on `route`, served by an entry of `contributor`'s and paid for by `payer`: its pool part
+    ///         `p`, the line's whole contributor share, goes to the route's pool, held for the route's bounty while no
+    ///         stake counts there (rule 1, rule 6). It checks the route for the contributor when another identity paid.
+    ///         It is the payer's check only through `checkFor` (R6.29). `used` is the line's price when it counts
+    ///         (R4.33), else zero: the route's paid use, which fades the early weight (R6.38).
     function line(bytes32 route, uint256 p, address contributor, address payer, bytes32 entry, uint256 used)
         external
         onlySettlement
-        returns (uint256 took)
     {
-        // The leaker's entries on a route a leak proof took down are paid nothing, so the whole claim fails and the
-        // payer is charged nothing (R6.36).
-        if (takenDown[takedownKey(contributor, route)]) revert TakenDown();
-        took = _book.line(route, p, contributor, payer, entry, used, epoch());
-        if (took != 0) emit Pooled(route, took);
-        if (payer != contributor && payersOf[contributor] < PAYERS_COUNTED && !_paidBy[contributor][payer]) {
-            _paidBy[contributor][payer] = true;
-            payersOf[contributor] += 1;
+        if (_book.line(route, p, contributor, payer, entry, used, EARLY_MULTIPLIER_BPS, _h(), epoch()) != 0) {
+            emit Pooled(route, p);
         }
     }
 
     /// @notice A check of `route` through `entry` for `staker` from payer wallet `payer`, claimed and judged by a claim
-    ///         that carried the entry's signed listing: the court's `check` (§73.5 item 5), or `Listings.showAndClaim`
-    ///         through the court (`showChecks`), where the payer is the staker.
-    function checkFor(bytes32 route, address staker, bytes32 entry, address payer) external onlyCourt {
-        _book.check(route, staker, entry, epoch());
+    ///         that carried the entry's signed listing (`Checks.check`, `Checks.showChecks`).
+    function checkFor(bytes32 route, address staker, bytes32 entry, address payer) external {
+        if (msg.sender != address(checks)) revert NotChecks();
+        _book.check(route, staker, entry, EARLY_MULTIPLIER_BPS, _h(), epoch());
         emit Checked(staker, route, entry, payer);
     }
 
-    /// @notice What Settlement pays `who` for its earnings on `route`, and USDC to burn. While `who` is marked its
-    ///         earnings are burned instead (R6.33).
-    function collect(bytes32 route, address who) external onlySettlement returns (uint256 pay, uint256 burn) {
+    /// @notice What Settlement pays `who` for its earnings on `route`.
+    function collect(bytes32 route, address who) external onlySettlement returns (uint256 pay) {
         pay = _book.take(route, who, epoch());
-        if (marked(who)) {
-            _burnUsdc += pay;
-            pay = 0;
-        }
-        burn = _burnUsdc + _book.burnUsdc;
-        _burnUsdc = 0;
-        _book.burnUsdc = 0;
-        if (pay == 0 && burn == 0) revert ZeroAmount();
+        if (pay == 0) revert ZeroAmount();
     }
 
-    // ─────────────────────────────────────────────────────────────── fraud (R6.16, R6.31 to R6.34)
-
-    /// @notice The court found `w` signed conflicting listings of `entry` on `route` (R6.15 (a)), the fraud's epoch being
-    ///         `fraudAt`. Forfeits `w`'s whole bond, its claims still vesting and its pool earnings; the
-    ///         reporter's share of that bond, all of it `w`'s own, goes to the court (R6.32). Opens a proof on the
-    ///         route that freezes its backers until `until`, capped at BACKING_CAP times `w`'s forfeited bond, which it
-    ///         returns with the proof's number.
-    function convict(address w, bytes32 route, bytes32 entry, uint64 fraudAt, uint64 until)
-        external
-        onlyCourt
-        returns (uint32 k, uint256 own)
-    {
-        uint64 now_ = epoch();
-        own = _forfeit(w, route, now_);
-        k = _book.openProof(route, entry, fraudAt, until, own * BACKING_CAP, now_);
-        _mark(w, now_);
-        _settleForfeit(w, own);
-        emit Convicted(w, route, k, entry, own);
-    }
-
-    /// @notice The court found that the body credited to `w` as entry `entry` (content entry `content`) on `route`
-    ///         leaks a credential (R6.15 (b)). Forfeits `w`'s bond as `convict` does (R6.16), but opens no proof on the
-    ///         route, so no backer's stake is taken, and marks nobody (R6.33, R6.36). `w`'s entries on `route` are taken
-    ///         down: no later line on them is paid.
-    function forfeitLeak(address w, bytes32 route, bytes32 entry) external onlyCourt returns (uint256 own) {
-        own = _forfeit(w, route, epoch());
-        takenDown[takedownKey(w, route)] = true;
-        _settleForfeit(w, own);
-        emit Convicted(w, route, 0, entry, own);
-    }
-
-    /// @dev What every fraud proof forfeits of `w` (R6.16): it is recorded on `w` and its route stakes are void.
-    ///      Returns its bond, its stake on every route, cooling and frozen included; UNB already cooled out of the bond
-    ///      is no part of it. Stake a proof took stops counting at once (R6.27), or the pool would go on paying its
-    ///      weight, which nobody can collect. The proof's route is cleared here, the one record the proof names; a
-    ///      wallet's other routes can't be walked in a bounded call, so anyone with stake on one clears it (`clearVoid`).
-    function _forfeit(address w, bytes32 route, uint64 now_) private returns (uint256 bond) {
-        frauds[w] += 1;
-        bond = _book.assigned[w];
-        _book.forfeitWallet(w);
-        _clearVoid(route, w, now_);
-    }
-
-    /// @dev Has Settlement forfeit `w`'s bond `bond`, its claims still vesting and its pool earnings, the reporter's
-    ///      share going to the court.
-    function _settleForfeit(address w, uint256 bond) private {
-        uint256 usdc = _burnUsdc + _book.burnUsdc;
-        _burnUsdc = 0;
-        _book.burnUsdc = 0;
-        settlement.forfeit(w, bond, address(court), usdc);
-    }
-
-    /// @notice The court's decision on proof `k` of `route`: whether the backers it froze are spared (R6.34).
-    function decide(bytes32 route, uint32 k, bool spared) external onlyCourt {
-        _book.decide(route, k, spared);
-    }
-
-    /// @notice Judges `wallet`'s stake on `route` against proof `k` there, freezing what the proof reaches. Anyone may;
-    ///         the reporter's node registers the route's backers while the vote runs.
-    function register(bytes32 route, address wallet, uint32 k) external {
-        _book.register(route, wallet, k, epoch());
-    }
-
-    /// @notice Settles `wallet`'s stake frozen by proof `k` on `route` once the court has decided it: its share of the
-    ///         cap is burned out of its bond, its held earnings are burned, and it is marked;
-    ///         the rest, or all of it when the backers are spared, is free bond again, and spared earnings are its own to
-    ///         collect on the route again. Anyone may.
-    function unfreeze(bytes32 route, uint32 k, address wallet) external {
-        RoutePool.Frozen storage f = _book.frozen[route][k][wallet];
-        (uint256 frozen, uint256 w, uint256 live) = (f.stake, f.weight, f.live);
-        (uint256 burn, uint64 until, bool own) = _book.unfreeze(route, k, wallet, epoch());
-        // The bounty part of what was frozen is spared (R8.30): verifying a builder by use is not backing it. It goes back
-        // on the route as bounty stake, so the bounty can still take it back when the route has failed (R8.5), at the
-        // weight per UNB its stake on the route had when frozen (R6.38): bounty stake is on the route, never cooling, as
-        // taking stake off takes its bounty part first. Stake a conviction since took with the wallet's bond has nothing to
-        // go back.
-        uint256 d = own ? bountyOn[route][wallet] : 0;
-        if (d > frozen) d = frozen;
-        burn -= burn * d / frozen;
-        if (d != 0) _book.stake(route, wallet, d, live == 0 ? d : d * w / live, type(uint256).max, epoch());
-        uint64 markedUntil;
-        if (burn != 0) {
-            settlement.forfeit(wallet, burn, address(0), 0);
-            markedUntil = _mark(wallet, until);
-        }
-        emit Unfrozen(wallet, route, k, frozen, burn, markedUntil);
-    }
-
-    /// @notice Takes a convicted wallet's void record out of `route`'s books, anyone may; what it had earned there is
-    ///         burned.
-    function clearVoid(bytes32 route, address wallet) external {
-        _clearVoid(route, wallet, epoch());
-    }
-
-    function _clearVoid(bytes32 route, address wallet, uint64 now_) private {
-        _burnUsdc += _book.clearVoid(route, wallet, now_);
-    }
-
-    function _mark(address w, uint64 at) private returns (uint64 until) {
-        Mark storage m = _marks[w];
-        until = at + MARK_EPOCHS;
-        if (until > m.until) m.until = until;
-        m.count += 1;
+    /// @notice Only Settlement: `amount` of what `route`'s pool held for its bounty was bought as UNB for it (rule 6).
+    function takeIdle(bytes32 route, uint256 amount) external onlySettlement {
+        _book.takeIdle(route, amount);
     }
 
     // ─────────────────────────────────────────────────────────────── holding
 
     /// @notice A public note that a node serves an entry (R7.3): it decides no payout and locks nothing. The serving 5%
-    ///         pays the node a line names as its server, note or not. Kept here, beside the stakes on
-    ///         routes, for room in Settlement's creation code.
+    ///         pays the node a line names as its server, note or not.
     mapping(address => mapping(bytes32 => bool)) public holding;
 
     event HoldStarted(address indexed holder, bytes32 indexed routeId);
@@ -439,7 +239,7 @@ contract RouteStakes {
 
     // ─────────────────────────────────────────────────────────────── reading
 
-    /// @notice What `wallet` has locked on routes: stake assigned plus stake taken off and still cooling.
+    /// @notice What `wallet` has on routes: stake staked plus stake taken off and still cooling.
     function assigned(address wallet) external view returns (uint256) {
         return _book.assigned[wallet];
     }
@@ -449,26 +249,14 @@ contract RouteStakes {
         return _book.cooling[wallet];
     }
 
-    /// @notice Whether `wallet` is marked now: its pool earnings are burned when taken (R6.33).
-    function marked(address wallet) public view returns (bool) {
-        return _marks[wallet].until > epoch();
+    /// @notice `wallet`'s stake on `route` that counts now (R6.27): what `Domains` reads for a witness's pledge (R4.15
+    ///         item 2).
+    function heldOn(bytes32 route, address wallet) external view returns (uint256) {
+        return _book.heldFor(route, wallet, epoch());
     }
 
-    /// @notice `wallet`'s mark: the epoch it ends at (in the past when it has ended) and how many it has had.
-    function markOf(address wallet) external view returns (uint64 until, uint32 count) {
-        Mark storage m = _marks[wallet];
-        return (m.until, m.count);
-    }
-
-    /// @notice `wallet`'s stake on `route` that has counted (R6.27) in every epoch of the last `epochs` and counts now
-    ///         (R6.34): what the court sums for the juror's test. With `epochs` zero, all of it that counts now (R6.27),
-    ///         what `Domains` reads for a witness's pledge (R4.15 item 2).
-    function heldOn(bytes32 route, address wallet, uint64 epochs) external view returns (uint256) {
-        return _book.heldFor(route, wallet, epochs, epoch());
-    }
-
-    /// @notice `wallet`'s weight on `route` (R6.38), the route's paid use, and the multiplier stake staked on it now
-    ///         would get, in basis points.
+    /// @notice `wallet`'s weight on `route` (R6.38; stake not yet checked weighs its UNB until its check), the route's
+    ///         paid use, and the multiplier stake weighed on it now would get, in basis points.
     function weightOf(bytes32 route, address wallet) external view returns (uint256 weight, uint256 paid, uint256 multBps) {
         (weight, paid) = _book.weightOf(route, wallet);
         multBps = RoutePool.earlyMult(paid, EARLY_MULTIPLIER_BPS, earlyHalflife());
@@ -489,49 +277,30 @@ contract RouteStakes {
         return _book.stakeOf(route, wallet, epoch());
     }
 
-    /// @notice `wallet`'s bounty stake on `route` (R8.27) not yet taken off it or back to its bounty: on the route, or
-    ///         frozen by a proof until that is judged. A void record has none: the proof against the wallet took it.
+    /// @notice `wallet`'s bounty stake on `route` (R8.27) not yet taken off it or back to its bounty.
     function bountyStakeOf(bytes32 route, address wallet) external view returns (uint256) {
-        return _book.isVoid(route, wallet) ? 0 : bountyOn[route][wallet];
+        return bountyOn[route][wallet];
     }
 
-    /// @notice `wallet`'s checks on `route`: the epoch its stake began counting (zero: it isn't, so its next check starts
-    ///         it), the epoch of its latest check, and stake taken off and cooling until `coolUntil`. `lapse` keeps its
-    ///         name for the deployments and clients before spec §91; stake does not lapse. A void record reads as
-    ///         nothing: what cooled there was forfeited with the bond, and `release` refuses it.
+    /// @notice `wallet`'s latest check on `route` (zero: never), and stake taken off and cooling until `coolUntil`.
     function checkOf(bytes32 route, address wallet)
         external
         view
-        returns (uint64 lapse, uint64 lastCheck, uint256 cool, uint64 coolUntil)
+        returns (uint64 lastCheck, uint256 cool, uint64 coolUntil)
     {
-        if (_book.isVoid(route, wallet)) return (0, 0, 0, 0);
         RoutePool.Stake storage s = _book.stakes[route][wallet];
-        lapse = s.run == 0 ? 0 : s.run - 1;
         lastCheck = s.lastCheck == 0 ? 0 : s.lastCheck - 1;
-        return (lapse, lastCheck, s.cool, s.coolUntil);
+        return (lastCheck, s.cool, s.coolUntil);
     }
 
-    /// @notice The epoch of `wallet`'s first check on `route` through `entry`, plus one, zero for never (R6.31, spec §91):
-    ///         what a fraud proof about that entry reads.
+    /// @notice The epoch of `wallet`'s first check on `route` through `entry`, plus one, zero for never: what a break
+    ///         report reads (`Breaks.reportBreak`, R8.36).
     function checkedAtOf(bytes32 route, address wallet, bytes32 entry) external view returns (uint64) {
         return _book.checkedAt[route][wallet][entry];
     }
 
-    /// @notice The epoch of `wallet`'s first check on `route` through `entry` (R6.31, spec §91), which is what a fraud
-    ///         proof about that entry reads, and its latest check on the route. Zero means never checked. `first`, `last`
-    ///         and the two `prev` slots keep the shape clients had before spec §91: `prevFirst` and `prevLast` are zero.
-    function seenOf(bytes32 route, address wallet, bytes32 entry)
-        external
-        view
-        returns (uint64 first, uint64 last, uint64 prevFirst, uint64 prevLast)
-    {
-        (uint64 at,) = _book.checkedOf(route, wallet, entry);
-        uint64 e = at == 0 ? 0 : at - 1;
-        return (e, e, 0, 0);
-    }
-
-    /// @notice A route's pool: its counted stake, stake still warming, the running sum per unit of stake (scaled by
-    ///         1e36), the USDC it holds for its stakers, and its generation (each fraud proof about it starts one).
+    /// @notice A route's pool: its counted weight, weight still warming, the running sum per unit of weight (scaled by
+    ///         1e36), and the USDC it holds, what it holds for the route's bounty included.
     function routePool(bytes32 route)
         external
         view
@@ -540,36 +309,9 @@ contract RouteStakes {
         return _book.routeOf(route, epoch());
     }
 
-    /// @notice USDC `route`'s pool holds because no stake counted there when it was paid: the first stake to count takes
-    ///         it all (docs/STAKE-ROUTES.md rule 1). It is part of `routePool`'s `held`.
+    /// @notice USDC `route`'s pool holds because no stake counted there when it was paid: it goes to the route's bounty
+    ///         (`LeanSettlement.fundBounty`, docs/STAKE-ROUTES.md rule 6). It is part of `routePool`'s `held`.
     function idleOf(bytes32 route) external view returns (uint256) {
-        return _book.idleOf(route, epoch());
-    }
-
-    /// @notice Proof `k` on `route`: the fraud's epoch, when its freeze ends, its state (0 voting, 1 burn, 2 spared),
-    ///         its entry, the stake it froze and the most it takes.
-    function proofOf(bytes32 route, uint32 k)
-        external
-        view
-        returns (uint64 fraudAt, uint64 until, uint8 state, bytes32 entry, uint256 frozen, uint256 cap)
-    {
-        RoutePool.Proof storage P = _book.proofs[route][k];
-        return (P.epoch, P.until, P.state, P.entry, P.frozen, P.cap);
-    }
-
-    /// @notice Proofs opened on `route`, and the proof about `entry` (zero: none).
-    function proofsOn(bytes32 route, bytes32 entry) external view returns (uint32 count, uint32 k) {
-        return (_book.routes[route].proofs, _book.proofOf[route][entry]);
-    }
-
-    /// @notice `wallet`'s stake frozen by proof `k` on `route`, its earnings held with it, and whether registering it
-    ///         now would freeze stake (`pending`).
-    function frozenOf(bytes32 route, uint32 k, address wallet)
-        external
-        view
-        returns (uint256 frozen, uint256 held, bool pending)
-    {
-        RoutePool.Frozen storage f = _book.frozen[route][k][wallet];
-        return (f.stake, f.usdc, _book.reach(route, wallet, k, epoch()) != 0);
+        return _book.idleOf(route);
     }
 }

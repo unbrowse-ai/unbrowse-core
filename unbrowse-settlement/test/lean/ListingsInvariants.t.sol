@@ -226,15 +226,15 @@ contract ListingsInvariants is ListingsBase {
         }
     }
 
-    /// paid-as-credited: a wallet earns as contributor only for claims made while it held the credit, and the copier that
-    /// wrote listEntry earns only for claims made before any listing was shown.
+    /// credit-pays-nothing (docs/STAKE-ROUTES.md rule 1): a wallet holding an entry's credit, earliest or copied, is
+    /// never paid for the entry's lines: their contributor share is the route's pool's.
     /// forge-config: default.invariant.runs = 64
     /// forge-config: default.invariant.depth = 40
     function invariant_eachWalletEarnsOnlyWhatItWasCreditedFor() public view {
         assertEq(h.breach(), "");
         address[4] memory ws = [alice, copier, mallory, h.copier()];
         for (uint256 i; i < 4; ++i) {
-            assertLe(s.vestingOf(ws[i]) + s.vestedOf(ws[i]), h.owed(ws[i]));
+            assertEq(s.earnedOf(ws[i]), 0, "credit pays nothing");
         }
     }
 

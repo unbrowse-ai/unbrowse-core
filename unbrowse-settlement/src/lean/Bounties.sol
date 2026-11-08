@@ -5,7 +5,6 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {LeanSettlement, IBurnable} from "./LeanSettlement.sol";
-import {RouteStakes} from "./RouteStakes.sol";
 import {Breaks} from "./Breaks.sol";
 
 /// @title Bounties: UNB staked on a route that doesn't exist yet, released by the poster's own named call (spec §80, §84)
@@ -29,14 +28,14 @@ import {Breaks} from "./Breaks.sol";
 ///         never reverts for it.
 ///
 ///         On release of `x` UNB (R8.9, R8.10, R8.27): the builder's part `⌊β·x⌋` (`BUILDER_SHARE_BPS`, 50%), less 5% of
-///         `x` burned and 5% of `x` to the platform, is staked on the reported entry's route in the builder's name: its
-///         bond, ordinary route stake that leaves only by unstaking after `claims.unbond` and that a fraud proof against
-///         the builder forfeits with the rest of its bond (R6.8, R8.11, spec §85). The rest, `x − ⌊β·x⌋`, goes into the
-///         poster's bond and onto the reported entry's route as the poster's ordinary route stake (`RouteStakes.bountyOn`),
-///         earning and leaving (`unstakeFrom`) like any stake; a fraud proof burns none of it (R8.30).
+///         `x` burned and 5% of `x` to the platform, is staked on the reported entry's route in the builder's name:
+///         ordinary route stake that leaves only by unstaking, after `claims.unbond` (R8.10). The rest, `x − ⌊β·x⌋`, goes
+///         onto the reported entry's route as the poster's route stake (`RouteStakes.bountyOn`), earning and leaving
+///         (`unstakeFrom`) like any stake (R8.27). Both weigh the route's early weight when staked (docs/STAKE-ROUTES.md
+///         rule 4).
 ///
-///         If the released route fails (its entry goes dark or moves to an earlier lister, a leak proof takes it down,
-///         or its builder is convicted), anyone may `reopen` the stake: the poster's bounty stake still on that route
+///         If the released route fails (its entry goes dark or moves to an earlier lister), anyone may `reopen` the
+///         stake: the poster's bounty stake still on that route
 ///         comes off it, uncooled, back here as an open bounty stake on the same intent (R8.5). The failed (builder,
 ///         route) pair is never released on that stake again, and every report filed on it before the reopen is void,
 ///         so the next release needs a new report and a new named call. It is a release under R8.9 of what remains.
@@ -60,10 +59,16 @@ import {Breaks} from "./Breaks.sol";
 ///         on an entry other than the broken one. On that release `PROVER_SHARE_BPS` of the stake is paid in UNB to the
 ///         report's first prover, out of the part the poster keeps staked; the builder's part, the burn and the platform
 ///         share are unchanged. A reopened repair bounty pays no second prover's share.
+///
+///         Route funds (docs/STAKE-ROUTES.md rule 6). What a route's pool is paid while no stake counts there buys UNB
+///         that Settlement sends here for that route (`fund`). It waits on the route (`fundOn`) until a repair bounty is
+///         posted naming a break report on that route, which takes all of it (`fundOf`). On that bounty's release the
+///         fund goes whole to the builder, staked on the reported route with the builder's part: it pays for the build.
+///         It never goes to a poster: if the bounty is withdrawn or burned, the fund goes back to wait on its route.
 /// @dev UNAUDITED. No owner, no admin, no reserve, no founder path, no oracle or price feed, no swap. Escrowed UNB leaves
 ///      only to a poster (`withdraw`), onto routes as stake through Settlement (`bounty`), to the platform and the burn on
-///      release, or to the burn on `burnSilent`. It comes back in from a poster's bond only on `reopen`, through
-///      Settlement, from the bounty stake still on a failed route.
+///      release, or to the burn on `burnSilent`. It comes in from posters, from Settlement for a route's fund (`fund`),
+///      and back from the bounty stake still on a failed route on `reopen`, through Settlement.
 contract Bounties is ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -94,10 +99,8 @@ contract Bounties is ReentrancyGuard {
     /// @notice Why a released stake's route has failed (R8.5).
     enum Failure {
         None,
-        Dark, // the entry is delisted or its contributor left
-        Moved, // the entry is now credited to an earlier lister
-        TakenDown, // a leak proof took the builder's entries on the route down
-        Convicted // a fraud proof convicted the builder since the release
+        Dark, // the entry is delisted
+        Moved // the entry is now credited to an earlier lister
     }
 
     /// @notice Where a report stands (`statusOf`).
@@ -124,7 +127,6 @@ contract Bounties is ReentrancyGuard {
         uint64 since; // the epoch it was posted or reopened
         uint64 exitAt; // the epoch a requested withdrawal may be made from; zero: none requested
         uint64 askedAt; // reports filed on it when its withdrawal was asked: those after it are late (R8.6)
-        uint32 frauds; // the builder's convictions when released
         uint64 count; // reports ever filed on it; a report's `n` is its place among them, from 1
         uint64 firstN; // reports from this `n` on count against its current opening; earlier ones are void (R8.5)
         uint64 through; // every report up to this `n`, from `firstN`, is declined by a batch decline (R8.28)
@@ -135,6 +137,7 @@ contract Bounties is ReentrancyGuard {
         address builder;
         uint256 brk; // the break report a repair bounty names (spec §96); zero for an ordinary bounty
         bool proverPaid; // the first prover's share was paid on a release of it (R8.39)
+        uint256 fund; // the route fund a repair bounty took when posted (rule 6), paid to its builder on release
     }
 
     struct Report {
@@ -163,6 +166,8 @@ contract Bounties is ReentrancyGuard {
     mapping(uint256 => mapping(address => uint256)) private _lastReport;
     /// @dev keccak256(builder, route) pairs that failed under stake `id` (R8.5): never released on it again.
     mapping(uint256 => mapping(bytes32 => bool)) private _failed;
+    /// @notice UNB waiting on each route for the next repair bounty posted on it (docs/STAKE-ROUTES.md rule 6).
+    mapping(bytes32 => uint256) public fundOn;
 
     event Posted(uint256 indexed id, bytes32 indexed intent, address indexed poster, uint256 amount, string text);
     /// @notice `builder` reported `entry` against stake `id` as report `rid`, the `n`th filed on the stake (R8.4).
@@ -173,7 +178,7 @@ contract Bounties is ReentrancyGuard {
     event WithdrawRequested(uint256 indexed id, uint64 exitAt);
     event Withdrawn(uint256 indexed id, address indexed poster, uint256 amount);
     /// @notice `id` was released by its poster's named call naming report `rid`, claimed: `toBuilder` is the builder's
-    ///         part, staked on `route` as its bond (R8.10), and `staked` is the poster's bounty stake there (R8.27).
+    ///         part, staked on `route` as its stake (R8.10), and `staked` is the poster's bounty stake there (R8.27).
     event Released(
         uint256 indexed id,
         uint256 indexed rid,
@@ -194,6 +199,10 @@ contract Bounties is ReentrancyGuard {
     event RepairPosted(uint256 indexed id, uint256 indexed brk);
     /// @notice The first prover of break report `brk` was paid `amount` UNB on the release of repair bounty `id` (R8.39).
     event ProverPaid(uint256 indexed id, uint256 indexed brk, address indexed prover, uint256 amount);
+    /// @notice `amount` UNB, bought with `route`'s income while no stake counted, joined its fund, which is now `fund`.
+    event Funded(bytes32 indexed route, uint256 amount, uint256 fund);
+    /// @notice Repair bounty `id` took `amount` UNB, all of `route`'s fund, for its builder.
+    event FundTaken(uint256 indexed id, bytes32 indexed route, uint256 amount);
 
     error BadAmount();
     error NotPoster();
@@ -209,7 +218,6 @@ contract Bounties is ReentrancyGuard {
     error Failed();
     error LiveReport();
     error NoBreak();
-    error Frozen();
 
     /// @param settlement_ The Settlement to be deployed next by the same key, naming this contract (`bounties`).
     /// @param unb_ The UNB it settles in: the same token as that Settlement's.
@@ -244,11 +252,39 @@ contract Bounties is ReentrancyGuard {
 
     /// @notice Posts a repair bounty: a bounty stake as `post` makes, naming break report `brk`, which must be standing
     ///         (not void). It releases only once the caller has confirmed `brk` itself (R8.38).
+    ///         It takes the fund waiting on the broken route (rule 6), for its builder.
     function postRepair(string calldata text, uint256 amount, uint256 brk) external nonReentrant returns (uint256 id) {
         if (!breaks.standing(brk)) revert NoBreak();
         id = _post(text, amount);
-        _bounty[id].brk = brk;
+        Bounty storage d = _bounty[id];
+        d.brk = brk;
         emit RepairPosted(id, brk);
+        bytes32 route = breaks.breakOf(brk).route;
+        uint256 f = fundOn[route];
+        if (f != 0) {
+            fundOn[route] = 0;
+            d.fund = f;
+            emit FundTaken(id, route, f);
+        }
+    }
+
+    /// @notice Only Settlement: `amount` UNB, just sent here, bought with what `route`'s pool held while no stake counted
+    ///         there (`LeanSettlement.fundBounty`, docs/STAKE-ROUTES.md rule 6). It waits on the route for the next
+    ///         repair bounty posted on it.
+    function fund(bytes32 route, uint256 amount) external {
+        if (msg.sender != address(settlement)) revert NotSettlement();
+        uint256 f = fundOn[route] + amount;
+        fundOn[route] = f;
+        held += amount;
+        emit Funded(route, amount, f);
+    }
+
+    /// @dev A repair bounty that closes unreleased gives its fund back to wait on its route: never to its poster.
+    function _returnFund(Bounty storage d) private {
+        uint256 f = d.fund;
+        if (f == 0) return;
+        d.fund = 0;
+        fundOn[breaks.breakOf(d.brk).route] += f;
     }
 
     function _post(string calldata text, uint256 amount) private returns (uint256 id) {
@@ -295,6 +331,7 @@ contract Bounties is ReentrancyGuard {
         d.state = State.Withdrawn;
         amount = d.amount;
         _close(d);
+        _returnFund(d);
         unb.safeTransfer(msg.sender, amount);
         emit Withdrawn(id, msg.sender, amount);
     }
@@ -409,7 +446,6 @@ contract Bounties is ReentrancyGuard {
         d.entry = entryId;
         d.route = route;
         d.builder = builder;
-        d.frauds = settlement.stakes().frauds(builder);
     }
 
     /// @notice The split of a released stake of `x` UNB (R8.9): the builder's net part, the burn, the platform's share,
@@ -430,8 +466,14 @@ contract Bounties is ReentrancyGuard {
         uint256 x = d.amount;
         _close(d);
         (uint256 toBuilder, uint256 burned, uint256 toPlatform, uint256 staked) = split(x);
-        // The builder's whole part is staked on the reported route in its name: its bond, ordinary route stake (R8.10).
-        if (toBuilder != 0) settlement.bounty(builder, toBuilder, 0, route, true);
+        // The builder's whole part is staked on the reported route in its name: ordinary route stake (R8.10), with the
+        // route fund a repair bounty took (rule 6).
+        uint256 f = d.fund;
+        if (f != 0) {
+            d.fund = 0;
+            held -= f;
+        }
+        if (toBuilder + f != 0) settlement.bounty(builder, toBuilder + f, 0, route, true);
         if (toPlatform != 0) unb.safeTransfer(settlement.platform(), toPlatform);
         _burn(burned);
         // A repair bounty pays its first prover out of the poster's kept part, once (R8.39).
@@ -450,35 +492,29 @@ contract Bounties is ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── a failed route (R8.5)
 
-    /// @notice Why released stake `id`'s route has failed, from the listing and fraud records; `None` when it hasn't or
-    ///         the stake isn't released.
+    /// @notice Why released stake `id`'s route has failed, from the listing record; `None` when it hasn't or the stake
+    ///         isn't released.
     function failureOf(uint256 id) public view returns (Failure) {
         Bounty storage d = _bounty[id];
         if (d.state != State.Released) return Failure.None;
         (address contributor,,, bool live) = settlement.entry(d.entry);
         if (contributor != d.builder) return Failure.Moved;
         if (!live) return Failure.Dark;
-        RouteStakes stakes = settlement.stakes();
-        if (stakes.takenDown(keccak256(abi.encode(contributor, d.route)))) return Failure.TakenDown;
-        if (stakes.frauds(contributor) > d.frauds) return Failure.Convicted;
         return Failure.None;
     }
 
     /// @notice Reopens released stake `id` because its route failed (`failureOf`). Anyone may. The poster's bounty stake
-    ///         still on the failed route comes off it, out of the poster's bond, back here as an open bounty stake on the
+    ///         still on the failed route comes off it, out of the poster's stake, back here as an open bounty stake on the
     ///         same intent (R8.5). The failed (builder, route) pair is barred on this stake for good, and every report
     ///         filed on it so far is void: the next release needs a new report and a new named call, and is paid from
     ///         what remains as any release. What the poster already took off the route with `unstakeFrom` is its own;
-    ///         when nothing is left, the stake is closed as withdrawn. Bounty stake a proof has frozen is still the
-    ///         poster's and comes back on the route once judged (R8.30), so `reopen` reverts until then: reading it as
-    ///         taken off would close a live bounty, and anyone could do that with `register` and this.
+    ///         when nothing is left, the stake is closed as withdrawn.
     function reopen(uint256 id) external nonReentrant {
         Failure why = failureOf(id);
         if (why == Failure.None) revert NotFailed();
         Bounty storage d = _bounty[id];
         _failed[id][keccak256(abi.encode(d.builder, d.route))] = true;
         uint256 back = settlement.bounty(d.poster, 0, d.route, 0, false);
-        if (settlement.stakes().bountyStakeOf(d.route, d.poster) != 0) revert Frozen();
         if (back == 0) {
             d.state = State.Withdrawn;
             d.amount = 0;
@@ -504,6 +540,7 @@ contract Bounties is ReentrancyGuard {
         uint256 amount = d.amount;
         d.state = State.Burned;
         _close(d);
+        _returnFund(d);
         _burn(amount);
         emit Burned(id, rid, amount);
     }

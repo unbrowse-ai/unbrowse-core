@@ -57,7 +57,6 @@ SEED_USDC=1000000$EU
 # The open values (R10.11) the constructors refuse zero of, as the node's devnet stand-ins take them (`DEVNET_OPEN`):
 # `fraud.juror_stake` in whole UNB, `domain.deposit` and `domain.witness_fee` in whole USDC, `domain.minority_loss`
 # as a share of an answer deposit (0.25, in whole basis points). `chain deploy` takes each from the owner.
-JUROR_STAKE=1000$E18
 DOMAIN_DEPOSIT=100$EU
 DOMAIN_WITNESS_FEE=1$EU
 DOMAIN_MINORITY_LOSS_BPS=2500
@@ -74,15 +73,13 @@ send "seed the pool (addLiquidity, first)" $K0 $POOL "addLiquidity(uint256,uint2
 # The IANA root anchors and the 14-epoch escrow wait, as chain::ROOT_ANCHORS and chain::ESCROW_WAIT have them; the
 # domain proofs' constructor makes the DNSSEC verifier on them.
 ANCHORS=0x00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16
-# The leak proof's verifier: SP1's mock shape on a local chain.
-VERIFIER=$(create "deploy the mock leak verifier" SP1MockVerifier)
 # The route stakes, the domain proofs and the bounties name the Settlement deployed straight after them, the deployer's
 # next contract but three (bounties ship in every deployment: R8.11 decided, owner, 4 November 2026).
 NEXT=$(cast compute-address --nonce $(( $(cast nonce --rpc-url $RPC $A0) + 3 )) $A0 | awk '{print $NF}')
-STAKES=$(create "deploy RouteStakes (naming the contract after next)" RouteStakes "constructor(address,uint64,address,bytes32,uint256)" $NEXT 86400 $VERIFIER 0x$(printf '%064d' 0) $JUROR_STAKE)
+STAKES=$(create "deploy RouteStakes (naming the contract after next)" RouteStakes "constructor(address,uint64)" $NEXT 86400)
 DOMAINS=$(create "deploy Domains (and its DNSSEC verifier)" Domains "constructor(address,bytes,uint64,uint64,uint256,uint256,uint256)" $NEXT $ANCHORS 14 86400 $DOMAIN_DEPOSIT $DOMAIN_WITNESS_FEE $DOMAIN_MINORITY_LOSS_BPS)
 BOUNTIES=$(create "deploy Bounties" Bounties "constructor(address,address)" $NEXT $UNB)
-SET=$(create "deploy LeanSettlement" LeanSettlement "constructor(address,address,uint64,uint64,address,address,address,address,address,address)" $USDC $UNB 86400 30 $A0 $POOL 0x0000000000000000000000000000000000000000 $STAKES $DOMAINS $BOUNTIES)
+SET=$(create "deploy LeanSettlement" LeanSettlement "constructor(address,address,uint64,uint64,address,address,address,address,address,address)" $USDC $UNB 86400 1 $A0 $POOL 0x0000000000000000000000000000000000000000 $STAKES $DOMAINS $BOUNTIES)
 [ "$(echo $SET | tr A-F a-f)" = "$(echo $NEXT | tr A-F a-f)" ] || { echo "Settlement isn't where the route stakes expect it" >&2; exit 1; }
 
 LISTINGS=$(cast call --rpc-url $RPC $SET "listings()(address)")
@@ -108,16 +105,15 @@ sig_of() { # listing key -> the contributor's signature
   local d; d=$(cast call --rpc-url $RPC $LISTINGS "digest($L_T)(bytes32)" "$1")
   cast wallet sign --no-hash --private-key $2 $d
 }
-# r1 and r2 on one site, r3 on another, each alone under a root of its own (the leaf is the root); s1 a skill, which
-# names no site (R4.9); e1 the gasless earner's, under the reserve's root.
+# r1 and r2 on one site, r3 on another, each alone under a root of its own (the leaf is the root); e1 the gasless
+# earner's, under the reserve's root. Every listing names a site: there are no skills.
 LR1=$(listing_of r1 shop.example.com $OWNER); LR2=$(listing_of r2 shop.example.com $OWNER); LR3=$(listing_of r3 news.example.org $OWNER)
-LS1=$(listing_of s1 "" $OWNER); LE1=$(listing_of e1 shop.example.com $EARNER)
+LE1=$(listing_of e1 shop.example.com $EARNER)
 send "setFee 0.01 (optional: a listing lists its own price)" $K1 $SET "setFee(uint256)" $CENT
 send "setFee (auto-reprice, a later change)" $K1 $SET "setFee(uint256)" $CENT95
 send "postRoot (a contributor's own root, any number of listings)" $K1 $SET "postRoot(bytes32)" $(leaf_of "$LR1")
 send "postRoot (another root)" $K1 $SET "postRoot(bytes32)" $(leaf_of "$LR2")
 quiet x $K1 $SET "postRoot(bytes32)" $(leaf_of "$LR3")
-quiet x $K1 $SET "postRoot(bytes32)" $(leaf_of "$LS1")
 send "postRoot (the reserve's root, R2.20: the earner sends no transaction)" $K6 $SET "postRoot(bytes32)" $(leaf_of "$LE1")
 send "holdRoute (another contributor's route)" $K3 $STAKES "holdRoute(bytes32)" $(route r1)
 send "releaseHold" $K3 $STAKES "releaseHold(bytes32)" $(route r1)
@@ -163,13 +159,11 @@ show_and_claim_one() { # label index listing key amount holders cumulative sende
 }
 # Each claim is a fresh voucher with one line, its own root: the shape of a claim the node sends for one line. The
 # first claim of a body's lines carries its signed listing and credits its entry (R2.18), joining its contributor.
-show_and_claim_one "showAndClaim: first line of a body, its contributor joins (it lists: half withheld via the pool, staked on r1)" 0 "$LR1" $K1 $CENT "[]" $CENT $K4
+show_and_claim_one "showAndClaim: first line of a body (its whole contributor share to r1's pool)" 0 "$LR1" $K1 $CENT "[]" $CENT $K4
 claim_one "claim: a later line, no server" 1 $(entry r1) $CENT "[]" $((2 * CENT))
 show_and_claim_one "showAndClaim: first line of a second body, naming one server" 2 "$LR2" $K1 $CENT "[$SERVER]" $((3 * CENT)) $K4
 claim_one "claim: a line naming one server (later)" 3 $(entry r2) $CENT "[$SERVER]" $((4 * CENT))
 show_and_claim_one "showAndClaim: a gasless earner's first line, sent by the payer (§76 item 2)" 4 "$LE1" $K7 $CENT "[]" $((5 * CENT)) $K4
-show_and_claim_one "showAndClaim: a skill's first line (90/5/5, R4.9)" 5 "$LS1" $K1 $CENT "[]" $((6 * CENT)) $K4
-claim_one "claim: a later skill line" 6 $(entry s1) $CENT "[]" $((7 * CENT))
 # Free failures (R4.20): a fresh payer fails free 5 times; the voucher counting a sixth failed line charges one.
 FAILED=6
 claim_one "claim: a failed line past the free-failure cap (R4.22)" 13 $(entry r1) $CENT "[]" $((14 * CENT)) false
@@ -182,8 +176,7 @@ FAILED=0
 warp_days 1
 
 row "== the route pool (R6.24 to R6.29; contributor, payer) ==" ""
-# The contributor's bond is the UNB withheld from its claims, staked on their routes; it stakes a thousandth of a UNB
-# more on r1, a top-up from its wallet (R6.23).
+# The contributor stakes a thousandth of a UNB on r1, a top-up from its wallet (R6.23): stake is bought, never withheld.
 send "(devnet) mint UNB to the contributor" $K0 $UNB "faucet(address,uint256)" $OWNER 400000$E18
 send "approve Settlement for UNB (top-ups)" $K1 $UNB "approve(address,uint256)" $SET $(cast max-uint)
 send "stakeOn (first, a top-up)" $K1 $STAKES "stakeOn(bytes32,uint256)" $(route r1) 1000000000000000
@@ -191,10 +184,10 @@ claim_one "claim: a line that is the contributor's first check (its stake warms)
 warp_days 1
 claim_one "claim: a line on a route with counted stake (first of the epoch: warm-up fold, check moved)" 0 $(entry r1) $CENT "[]" $CENT
 claim_one "claim: a later line, counted stake" 1 $(entry r1) $CENT "[]" $((2 * CENT))
-claim_one "claim: a line on r2, one server (its withheld stake there)" 2 $(entry r2) $CENT "[$SERVER]" $((3 * CENT))
+claim_one "claim: a line on r2, one server" 2 $(entry r2) $CENT "[$SERVER]" $((3 * CENT))
 warp_days 5
 claim_one "claim: a line after a long idle stretch (no lapse: the stake still counts)" 0 $(entry r1) $CENT "[]" $CENT
-send "collectPool (pool earnings, as a claim)" $K1 $SET "collectPool(bytes32)" $(route r1)
+send "collectPool (pool earnings, paid in full)" $K1 $SET "collectPool(bytes32)" $(route r1)
 send "unstakeFrom (the top-up; it cools)" $K1 $STAKES "unstakeFrom(bytes32,uint256)" $(route r1) 1000000000000000
 
 send "requestWithdraw" $K4 $SET "requestWithdraw(uint256)" $((50 * CENT))
@@ -202,30 +195,15 @@ warp_days 2
 send "withdraw (two epochs later)" $K4 $SET "withdraw()"
 send "revokeAgent" $K4 $SET "revokeAgent(address)" $PAGENT
 
-row "== the bond (owner key, UNB) ==" ""
-# The bond is stake on routes only, from zero, with no price (spec §85): no postBond and no requestUnbond. Stake taken
-# off a route cools 30 epochs, then leaves the bond and is the wallet's to withdraw (`unbond(amount)`).
-warp_days 30
-send "release (stake taken off a route, cooled: it leaves the bond)" $K1 $STAKES "release(bytes32)" $(route r1)
-send "unbond (own UNB out of the bond, no second wait)" $K1 $SET "unbond(uint256)" 1000000000000000
-send "stakeOn (again, to leave with it cooling)" $K1 $STAKES "stakeOn(bytes32,uint256)" $(route r1) 1000000000000000
-send "unstakeFrom (it cools)" $K1 $STAKES "unstakeFrom(bytes32,uint256)" $(route r1) 1000000000000000
-# Leaving needs every stake off its routes (R6.14): the halves withheld from its claims are on the routes they came from.
-for r in r1 r2 r3 s1; do
-  ON=$(cast call --rpc-url $RPC $STAKES "stakeOf(bytes32,address)(uint256,bool,uint256)" $(route $r) $OWNER | head -1 | cut -d' ' -f1)
-  if [ "$ON" != "0" ]; then quiet - $K1 $STAKES "unstakeFrom(bytes32,uint256)" $(route $r) $ON; fi
-done
-send "leave, stake still cooling (its entries leave the live set)" $K1 $SET "leave()"
-warp_days 30
-send "release (30 epochs after leaving)" $K1 $STAKES "release(bytes32)" $(route r1)
-for r in r2 r3 s1; do quiet - $K1 $STAKES "release(bytes32)" $(route $r); done
-FREE=$(cast call --rpc-url $RPC $SET "bondOf(address)(uint256,uint256,uint256,bool,bool)" $OWNER | sed -n 2p | cut -d' ' -f1)
-send "unbond (30 epochs after leaving: all its own UNB)" $K1 $SET "unbond(uint256)" $FREE
+row "== stake's UNB (owner key) ==" ""
+# Stake taken off a route stops earning at once and cools one epoch (`claims.unbond`), then is the wallet's to withdraw.
+warp_days 1
+send "release (stake taken off a route, cooled)" $K1 $STAKES "release(bytes32)" $(route r1)
+send "withdrawUnb (own UNB off its routes)" $K1 $SET "withdrawUnb(uint256)" 1000000000000000
 
 row "== earnings ==" ""
-warp_days 14
-send "withdrawVested (contributor)" $K1 $SET "withdrawVested()"
-send "withdrawVested (server)" $K3 $SET "withdrawVested()"
+send "withdrawEarned (staker)" $K1 $SET "withdrawEarned()"
+send "withdrawEarned (server)" $K3 $SET "withdrawEarned()"
 # claimEscrow takes a DNSSEC proof signed under the root, which a local chain has no way to get: its gas, against a
 # signed test zone, is in `forge test --match-test test_escrow --gas-report`.
 

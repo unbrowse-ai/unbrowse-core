@@ -16,14 +16,12 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 MANIFEST = HERE.parent / "unbrowse-node/app/contracts/runtime.json"
 
 # Every contract a shared deployment is made of: the node's name for it, then forge's source file and contract name.
-# The mock leak verifier is left out on purpose: it takes empty proofs, so no shared network may run it.
 CONTRACTS = {
     "LeanSettlement": ("LeanSettlement.sol", "LeanSettlement"),
     "Listings": ("Listings.sol", "Listings"),
     "FailureCap": ("FailureCap.sol", "FailureCap"),
     "RouteStakes": ("RouteStakes.sol", "RouteStakes"),
-    "FraudCourt": ("FraudCourt.sol", "FraudCourt"),
-    "SP1VerifierGroth16": ("SP1VerifierGroth16.sol", "SP1Verifier"),
+    "Checks": ("Checks.sol", "Checks"),
     "Domains": ("Domains.sol", "Domains"),
     "FixedDNSSEC": ("FixedDNSSEC.sol", "FixedDNSSEC"),
     "Bounties": ("Bounties.sol", "Bounties"),

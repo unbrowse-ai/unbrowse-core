@@ -2,18 +2,13 @@
 pragma solidity 0.8.28;
 
 /// @title Bond
-/// @notice The one-bond-per-wallet economics, as pure functions matching the machine-checked proofs in
-///         `formal/UnbEconomy.lean` §4 and `formal/UnbPool.lean`: the stake-independent capacity, claim vesting, the
-///         fraud forfeit, the withheld half of every claim of a wallet that lists, staked on the claim's routes pro rata
-///         (R6.8, R6.9), and the running sum that pays a route's pool to the stake on it (R6.26). A route line's whole
-///         contributor share goes to its route's pool (docs/STAKE-ROUTES.md rule 1): no part of it is the serving
-///         entry's. The bond is stake only, from zero, with no price (spec §85): nothing here prices a join.
-///         Amounts are a token's smallest unit; shares are basis points, rounded down.
+/// @notice The route pools' arithmetic, as pure functions matching the machine-checked proofs in `formal/UnbPool.lean`:
+///         the running sum that pays a route's pool to the stake on it (R6.26), and the stake-independent capacity. A
+///         route line's whole contributor share goes to its route's pool (docs/STAKE-ROUTES.md rule 1). There is no
+///         bond to fill and nothing is withheld (Lewis, 8 November 2026): the library keeps its name for the proofs that
+///         cite it. Amounts are a token's smallest unit; shares are basis points, rounded down.
 library Bond {
     uint256 internal constant BPS = 10_000;
-    /// @notice The share of every claim of a wallet that lists withheld and staked on its routes (`bond.withheld_share`,
-    ///         R6.9).
-    uint256 internal constant WITHHOLD_BPS = 5_000;
     /// @notice The fixed-point scale of a route's running sum (R6.26, `K`). Large enough that a unit of a 6-decimal USDC
     ///         pooled over a billion UNB of stake still moves the sum.
     uint256 internal constant ACC_SCALE = 1e36;
@@ -24,32 +19,8 @@ library Bond {
         return k0 + clean * gamma / BPS;
     }
 
-    /// @notice Whether a claim made at `claimEpoch` has vested by `nowEpoch`: `v` epochs have passed (proof `vested`).
-    function isVested(uint256 claimEpoch, uint256 v, uint256 nowEpoch) internal pure returns (bool) {
-        return claimEpoch + v <= nowEpoch;
-    }
-
-    /// @notice The part of a claim `c` withheld for the bond of a wallet that lists: `⌊s·c⌋`, `s` = 50%, on every claim,
-    ///         with no target (R6.9, spec §85; `Unb.withhold_conserves`, `UnbPool.stake_withhold_conserves`). The rest,
-    ///         at least `c − ⌊s·c⌋`, is paid out.
-    function withheld(uint256 c) internal pure returns (uint256) {
-        return c * WITHHOLD_BPS / BPS;
-    }
-
-    /// @notice Route `i`'s part of `got` UNB withheld from a claim of `c` USDC whose lines on that route paid `paid`:
-    ///         pro rata to what each route's lines paid (R6.8 (b)). The caller gives the last route what the others left,
-    ///         so the parts sum to `got` exactly (`UnbPool.stake_fill_is_halves`).
-    function routePart(uint256 got, uint256 paid, uint256 c) internal pure returns (uint256) {
-        return c == 0 ? 0 : got * paid / c;
-    }
-
-    /// @notice What a fraud proof forfeits and burns: the bond plus every claim still vesting (proof `forfeit`).
-    function forfeit(uint256 bond, uint256 unvested) internal pure returns (uint256) {
-        return bond + unvested;
-    }
-
     /// @notice What pooling `p` adds to a route's running sum over counted weight `total`: `⌊p·K / total⌋` (R6.26); zero
-    ///         when nothing counts, and then the route holds `p` for the stake to come (`RoutePool.Route.idle`).
+    ///         when nothing counts, and then the route holds `p` for its bounty (`RoutePool.Route.idle`, rule 6).
     function accStep(uint256 p, uint256 total) internal pure returns (uint256) {
         if (total == 0) return 0;
         return p * ACC_SCALE / total;
