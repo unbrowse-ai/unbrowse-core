@@ -8,7 +8,6 @@ pub mod auth;
 pub mod browser;
 #[allow(dead_code)]
 pub mod capture;
-#[allow(dead_code)]
 // The CDP engine lives in agent-browser-core: one implementation, two consumers.
 pub use agent_browser_core::cdp;
 #[allow(dead_code)]
@@ -37,6 +36,7 @@ pub mod react;
 pub mod recording;
 #[allow(dead_code)]
 pub mod screenshot;
+pub(crate) mod secrets;
 #[allow(dead_code)]
 pub mod snapshot;
 #[allow(dead_code)]

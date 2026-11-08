@@ -1,4 +1,4 @@
-use crate::validation::{is_valid_session_name, sanitize_session_component, session_name_error};
+use crate::validation::sanitize_session_component;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
@@ -18,6 +18,15 @@ use std::os::unix::net::UnixStream;
 use windows_sys::Win32::Foundation::CloseHandle;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+// Unbrowse fork: a session's files and the lock that proves who holds them.
+mod session_files;
+pub use session_files::{
+    check_session_name, claim_session, cleanup_stale_files, close_session, daemon_of, daemon_pid, is_dashboard,
+    kill_stale_daemon, remove_session_files, session_held, wait_for_claim, wait_for_daemon_exit,
+    SessionFile, CLOSE_WAIT, DASHBOARD_CLAIM, SESSION_HELD_EXIT,
+};
+use session_files::settle_held_session;
 
 pub(crate) const INTERNAL_DAEMON_SHUTDOWN_ACTION: &str = "__agent_browser_internal_shutdown";
 
@@ -157,112 +166,6 @@ fn get_config_path(session: &str) -> PathBuf {
     get_socket_dir().join(format!("{}.config", session))
 }
 
-/// Clean up stale socket and PID files for a session
-/// A session name becomes a file name in the socket dir (`<session>.sock`,
-/// `.pid`, `.config`, ...), so only a name that is one plain path component
-/// may reach those paths.
-pub fn check_session_name(session: &str) -> Result<(), String> {
-    if session == DASHBOARD_CLAIM {
-        return Err(format!("'{session}' is the name of the dashboard's own files: choose another session name"));
-    }
-    if is_valid_session_name(session) {
-        Ok(())
-    } else {
-        Err(session_name_error(session))
-    }
-}
-
-pub fn cleanup_stale_files(session: &str) {
-    if check_session_name(session).is_err() {
-        return;
-    }
-    // Held for the removing too: a daemon starting now can't write a file for this to take away.
-    if let Some(_nobody_else) = claim_session(session) {
-        remove_session_files(session);
-    }
-}
-
-/// The files a daemon's session has in the socket dir, besides its `.lock` (see `claim_session`).
-const SESSION_FILES: &[&str] = &[
-    "pid",
-    "version",
-    "config",
-    "stream",
-    "stream-token",
-    "engine",
-    "provider",
-    "extensions",
-    #[cfg(unix)]
-    "sock",
-    #[cfg(windows)]
-    "port",
-];
-
-/// Removes a session's files. Only for whoever holds the session (`claim_session`): its daemon, or a process that
-/// has found it has none.
-pub fn remove_session_files(session: &str) {
-    let dir = get_socket_dir();
-    for extension in SESSION_FILES {
-        let _ = fs::remove_file(dir.join(format!("{session}.{extension}")));
-    }
-}
-
-/// A session's ownership, for as long as this is held. The operating system lets go of it when the holder dies, however
-/// it dies, so unlike any file's presence it can't outlive its process, and no pid can be reused behind it.
-pub struct SessionClaim {
-    _lock: Option<fs::File>,
-}
-
-/// The `.lock` file stays in the socket dir: removing it would let two processes hold two different files of one name.
-fn session_lock(session: &str) -> std::io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(get_socket_dir().join(format!("{session}.lock")))
-}
-
-/// Claims a session, or None while another process holds it. A socket dir that can't hold a lock (no directory yet, a
-/// filesystem without locks) says nobody holds it, and each process then acts as it would with no lock at all.
-pub fn claim_session(session: &str) -> Option<SessionClaim> {
-    let Ok(lock) = session_lock(session) else {
-        return Some(SessionClaim { _lock: None });
-    };
-    match lock.try_lock() {
-        Ok(()) => Some(SessionClaim { _lock: Some(lock) }),
-        Err(fs::TryLockError::WouldBlock) => None,
-        Err(fs::TryLockError::Error(_)) => Some(SessionClaim { _lock: None }),
-    }
-}
-
-/// Whether a live process holds the session: its daemon, starting, running or on its way out.
-pub fn session_held(session: &str) -> bool {
-    claim_session(session).is_none()
-}
-
-/// The name the standalone dashboard holds, as a daemon holds its session. It is no session's name
-/// (`check_session_name`), so the two can't be taken for each other.
-pub const DASHBOARD_CLAIM: &str = "dashboard";
-
-/// Whether the process `pid` is the dashboard. A dashboard just started takes its claim a moment after its pid file is
-/// written, so a process that is there is given that moment.
-pub fn is_dashboard(pid: u32) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while is_pid_alive(pid) && Instant::now() < deadline {
-        if session_held(DASHBOARD_CLAIM) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    session_held(DASHBOARD_CLAIM)
-}
-
-/// The pid of the process known to be this session's daemon. A `.pid` file alone names whatever now has that number;
-/// only the daemon writes it, once it holds the session, so while the session is held the file is the holder's.
-pub fn owned_daemon_pid(session: &str) -> Option<u32> {
-    session_held(session).then(|| daemon_pid(session)).flatten()
-}
-
 /// Returns whether a process with the given PID is currently alive.
 ///
 /// On unix, EPERM (process exists but we can't signal it) counts as alive
@@ -285,34 +188,6 @@ pub fn is_pid_alive(pid: u32) -> bool {
         } else {
             false
         }
-    }
-}
-
-/// The pid a session's daemon wrote, while its `.pid` file is there.
-pub fn daemon_pid(session: &str) -> Option<u32> {
-    fs::read_to_string(get_pid_path(session)).ok()?.trim().parse().ok()
-}
-
-/// A daemon answers `close` before it exits: for a moment after the answer its
-/// socket still takes a connection it then drops (the next command fails with
-/// no response, and a command that may have run is never retried), and its
-/// exit removes the socket a new daemon for the session would have bound.
-/// So a close is done only once the daemon that answered is gone: its socket
-/// refuses, its `.pid` file is removed, and the process `pid` has exited.
-/// Bounded by `timeout`; false when it ran out.
-pub fn wait_for_daemon_exit(session: &str, pid: Option<u32>, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let gone = !daemon_ready(session)
-            && !get_pid_path(session).exists()
-            && pid.is_none_or(|p| !is_pid_alive(p));
-        if gone {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -500,15 +375,14 @@ pub fn get_port_for_session(session: &str) -> u16 {
 }
 
 /// Read the actual daemon port from the `.port` file written by the daemon.
-/// Falls back to the hash-derived port if the file does not exist or is
-/// unreadable (e.g. daemon has not started yet).
+/// Unbrowse fork: only the port the daemon wrote. The name-derived one is a number anything on the machine may be
+/// listening on, so before the daemon has written its port there is none.
 #[cfg(windows)]
-pub fn resolve_port(session: &str) -> u16 {
+pub fn resolve_port(session: &str) -> Option<u16> {
     let port_path = get_port_path(session);
     fs::read_to_string(&port_path)
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or_else(|| get_port_for_session(session))
 }
 
 pub fn daemon_ready(session: &str) -> bool {
@@ -517,13 +391,9 @@ pub fn daemon_ready(session: &str) -> bool {
         let socket_path = get_socket_path(session);
         UnixStream::connect(&socket_path).is_ok()
     }
-    // Only the port the daemon wrote: the name-derived one is a number anything on the machine may be listening on.
     #[cfg(windows)]
     {
-        let Some(port) = fs::read_to_string(get_port_path(session))
-            .ok()
-            .and_then(|s| s.trim().parse::<u16>().ok())
-        else {
+        let Some(port) = resolve_port(session) else {
             return false;
         };
         TcpStream::connect_timeout(
@@ -841,64 +711,6 @@ fn daemon_version_matches(session: &str) -> bool {
     }
 }
 
-/// Stops a session's daemon. Only a process proved to be it is signalled (`owned_daemon_pid`): a pid file read on its
-/// own may name anything by now. A daemon from before sessions were held proves nothing, and goes by `close` or not at
-/// all.
-pub fn kill_stale_daemon(session: &str) {
-    if let Some(pid) = owned_daemon_pid(session) {
-        #[cfg(unix)]
-        {
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
-            // Wait up to 1s for graceful shutdown, then force-kill
-            for _ in 0..10 {
-                thread::sleep(Duration::from_millis(100));
-                if !session_held(session) {
-                    break;
-                }
-            }
-            // Still held is still the same process: a dead one holds nothing.
-            if session_held(session) {
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGKILL);
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-        #[cfg(windows)]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/F"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            thread::sleep(Duration::from_millis(500));
-        }
-    }
-
-    // Leftovers go; a daemon that outlived all of the above keeps its own.
-    cleanup_stale_files(session);
-}
-
-/// How long a session held by a process that doesn't answer is given to answer: past the time `ensure_daemon` gives a
-/// daemon it started, so a slow start another command is waiting on isn't taken for a dead one.
-const HELD_SESSION_WAIT: Duration = Duration::from_secs(10);
-
-/// A session held by a daemon nothing can reach yet: it is starting or leaving, and answers or lets go soon. One that
-/// does neither has lost its socket and can't be reached by anyone, so it is stopped: nothing else would ever end it,
-/// and no new daemon can start beside it.
-fn settle_held_session(session: &str) {
-    let deadline = Instant::now() + HELD_SESSION_WAIT;
-    while Instant::now() < deadline {
-        if daemon_ready(session) || !session_held(session) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    kill_stale_daemon(session);
-}
-
 fn request_graceful_daemon_shutdown(session: &str) -> bool {
     let close_cmd = json!({
         "id": "restart-close",
@@ -1074,7 +886,7 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
 
         // Detect early daemon exit and surface the real error from stderr
         if let Some(ref mut child) = daemon_child {
-            if let Ok(Some(_)) = child.try_wait() {
+            if let Ok(Some(status)) = child.try_wait() {
                 let mut stderr_output = String::new();
                 if let Some(mut stderr) = child.stderr.take() {
                     let _ = stderr.read_to_string(&mut stderr_output);
@@ -1087,6 +899,7 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
                 // starting: it holds the session until it answers or gives up.
                 if stderr_trimmed.contains("Address already in use")
                     || stderr_trimmed.contains("Failed to bind")
+                    || status.code() == Some(SESSION_HELD_EXIT)
                 {
                     let deadline = Instant::now() + Duration::from_secs(5);
                     while !daemon_ready(session) && session_held(session) && Instant::now() < deadline {
@@ -1132,7 +945,7 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
         get_socket_dir().join(format!("{}.sock", session)).display()
     );
     #[cfg(windows)]
-    let endpoint_info = format!("port: 127.0.0.1:{}", resolve_port(session));
+    let endpoint_info = format!("port: 127.0.0.1:{}", resolve_port(session).unwrap_or_default());
 
     Err(format!("Daemon failed to start ({})", endpoint_info))
 }
@@ -1147,7 +960,7 @@ fn connect(session: &str) -> Result<Connection, String> {
     }
     #[cfg(windows)]
     {
-        let port = resolve_port(session);
+        let port = resolve_port(session).ok_or("Failed to connect: the daemon has written no port")?;
         TcpStream::connect(format!("127.0.0.1:{}", port))
             .map(Connection::Tcp)
             .map_err(|e| format!("Failed to connect: {}", e))
@@ -1802,7 +1615,7 @@ mod tests {
         assert_ne!(
             daemon_config_fingerprint(&base),
             daemon_config_fingerprint(&console_changed),
-            "capture is a session setting the daemon owns: changing it restarts"
+            "console capture is a session setting the daemon owns: changing it restarts"
         );
         assert_eq!(
             daemon_config_fingerprint(&base),
@@ -1813,10 +1626,8 @@ mod tests {
 
     /// A file nobody can read says nothing about the daemon. Reading it as different stops a healthy daemon, and its
     /// browser and pages with it, for a fault in a file.
-    #[cfg(unix)]
     #[test]
     fn a_config_nobody_can_read_leaves_the_daemon_alone() {
-        use std::os::unix::fs::PermissionsExt;
         let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
         let dir = tempfile::tempdir().unwrap();
         guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
@@ -1824,15 +1635,9 @@ mod tests {
         let session = "unread-config";
         let opts = test_daemon_options(Some("1000"), false, None);
 
-        fs::create_dir_all(get_socket_dir()).unwrap();
-        write_daemon_config(session, &opts);
-        let path = get_config_path(session);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-
-        // Nothing stops root reading it, and then this says nothing.
-        if fs::read_to_string(&path).is_err() {
-            assert_eq!(daemon_config_status(session, &opts), DaemonConfigStatus::Matches);
-        }
+        // A directory where the file should be: no one reads it, root included.
+        fs::create_dir_all(get_config_path(session)).unwrap();
+        assert_eq!(daemon_config_status(session, &opts), DaemonConfigStatus::Matches);
     }
 
     #[test]
@@ -2083,13 +1888,13 @@ mod tests {
         let daemon = claim_session(session).expect("nobody holds it yet");
         assert!(claim_session(session).is_none(), "a held session has one holder");
         assert!(session_held(session));
-        assert_eq!(owned_daemon_pid(session), Some(4242));
+        assert_eq!(daemon_of(session), Some(4242));
         cleanup_stale_files(session);
         assert!(get_pid_path(session).exists(), "another process took the holder's file");
 
         drop(daemon);
         assert!(!session_held(session));
-        assert_eq!(owned_daemon_pid(session), None, "a pid file nobody holds proves nothing");
+        assert_eq!(daemon_of(session), None, "a pid file nobody holds proves nothing");
         cleanup_stale_files(session);
         assert!(!get_pid_path(session).exists());
     }
@@ -2099,22 +1904,6 @@ mod tests {
     fn no_session_takes_the_dashboards_name() {
         assert!(check_session_name(DASHBOARD_CLAIM).is_err());
         assert!(check_session_name("dashboard-2").is_ok());
-    }
-
-    /// Every file a session's daemon leaves is on the one list both its exit and a stale cleanup go by.
-    #[test]
-    fn one_list_removes_every_file_a_session_leaves() {
-        let dir = tempfile::tempdir().unwrap();
-        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR", "AGENT_BROWSER_NAMESPACE"]);
-        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
-        guard.remove("AGENT_BROWSER_NAMESPACE");
-        let session = "tidy";
-        for extension in ["pid", "version", "config", "stream", "stream-token", "engine", "provider", "extensions"] {
-            fs::write(dir.path().join(format!("{session}.{extension}")), "x").unwrap();
-        }
-        cleanup_stale_files(session);
-        let left: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(left, vec![std::ffi::OsString::from("tidy.lock")]);
     }
 
     /// A daemon that has answered `close` but is still on its way out (its

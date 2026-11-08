@@ -13,8 +13,8 @@ pub(super) fn discover_sessions() -> String {
             if let Some(session) = name_str.strip_suffix(".stream") {
                 if let Ok(port_str) = std::fs::read_to_string(entry.path()) {
                     if let Ok(port) = port_str.trim().parse::<u16>() {
-                        // A pid alone can be any process by now; a session answers on its socket.
-                        if crate::connection::daemon_ready(session) {
+                        // A pid alone can be any process by now: a session is its daemon's while the daemon holds it.
+                        if crate::connection::daemon_of(session).is_some() {
                             let engine_path = dir.join(format!("{}.engine", session));
                             let engine = std::fs::read_to_string(&engine_path)
                                 .ok()
@@ -41,7 +41,7 @@ pub(super) fn discover_sessions() -> String {
                             }
                             sessions.push(entry);
                         } else {
-                            let _ = std::fs::remove_file(entry.path());
+                            crate::connection::cleanup_stale_files(session);
                         }
                     }
                 }
