@@ -12,146 +12,6 @@ pub(crate) async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: Has
 
 /// The same, handing back `fields` of the answer besides the route's defaults (`*` for the whole of it).
 pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
-    call_fields(node, a, id, inputs, fields).await.map(|(answer, _)| answer)
-}
-
-/// Calls route `id` for a caller that named it (`unbrowse_call`), down the whole session ladder: the cookies the jar
-/// holds, a session recomputed from the route's page, then a sign-in or the browser (said in `session`). A call never
-/// changes how its route calls. A read of the node's own that the ladder couldn't mend, and that fails on its own values
-/// too, is broken (`broken`): it is purged, delisted first if it is listed (`purge`), since only routes that work are
-/// kept, and then its page is learned again from scratch the way `unbrowse_do` learns a page (`goal::learn_again`), as
-/// a best effort. The reply's `relearned` says what became of it.
-pub(crate) async fn call_named(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
-    let (mut answer, spent) = call_fields(node, a, id.clone(), inputs.clone(), fields.clone()).await?;
-    let Some(route) = broken(&id, &mut answer, spent, &inputs).await else { return Ok(answer) };
-    relearn(node, a, route, answer, inputs, fields).await
-}
-
-/// What becomes of `route`, judged broken by the call that answered `answer` with the caller's `inputs`: purged, and its
-/// page learned again as a best effort. The new route answers the caller, when it takes what they gave and its answer is
-/// what the route was for; else `answer` stands, with a note saying what was done.
-pub(super) async fn relearn(node: &Arc<Node>, a: &Agent, route: store::Route, mut answer: Value, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
-    let why = answer["error"].as_str().unwrap_or("its call failed").to_string();
-    let delisted = match purge(node, &route).await {
-        Ok(delisted) => delisted,
-        Err(e) => {
-            push_note(&mut answer, &format!("the route no longer answers, and it couldn't be purged, so its page wasn't learned again: {e}"));
-            return Ok(answer);
-        }
-    };
-    let mut relearned = json!({ "route_id": null, "was": route.id, "why": why, "delisted": delisted });
-    let fresh = match super::goal::learn_again(node, a, &route.root, &route.what).await {
-        Ok(fresh) => fresh,
-        Err(e) => {
-            push_note(&mut answer, &format!("the route no longer answered, so it was purged; learning its page again found no call that does: {e}"));
-            answer["relearned"] = relearned;
-            return Ok(answer);
-        }
-    };
-    // The new route is kept only once it answers what the route was for. Asked with the caller's values when it takes
-    // every one the old route took; else only with its own, to check it, since it would answer its page's values for
-    // the caller's.
-    let takes: Vec<&str> = fresh.inputs.iter().map(|i| i.name.as_str()).collect();
-    let mut left: Vec<&str> = inputs.keys().map(String::as_str).filter(|k| route.inputs.iter().any(|i| &i.name == k) && !takes.contains(k)).collect();
-    left.sort_unstable();
-    let asked = if left.is_empty() { inputs.clone() } else { HashMap::new() };
-    let checked = match call_fields(node, a, fresh.id.clone(), asked.clone(), fields).await {
-        Ok((again, _)) => {
-            let subject = learn::subject_of(&route.root, &route.what);
-            let ask = super::goal::Asked { url: &route.root, goal: &route.what, subject: &subject, reworded: false, sibling: false, given: &asked };
-            match super::goal::unanswered(&again, &fresh, &ask) {
-                None => Ok(again),
-                Some(off) => Err(off.as_str().unwrap_or("its answer isn't the route's").to_string()),
-            }
-        }
-        Err((_, e)) => Err(e),
-    };
-    let again = match checked {
-        Ok(again) => again,
-        Err(off) => {
-            let _ = store::drop_learned(&fresh.id);
-            push_note(&mut answer, &format!("the route no longer answered, so it was purged; the call its page was learned again with doesn't answer it either, so it wasn't kept: {off}"));
-            answer["relearned"] = relearned;
-            return Ok(answer);
-        }
-    };
-    relearned["route_id"] = json!(fresh.id);
-    if !left.is_empty() {
-        let takes = if takes.is_empty() { "no inputs".to_string() } else { takes.join(", ") };
-        push_note(&mut answer, &format!("the route no longer answered, so it was purged, and its page was learned again as route {}, which takes {takes}. It doesn't take {}, so it wasn't called with them: ask unbrowse_do with the url of the page you want", fresh.id, left.join(", ")));
-        answer["relearned"] = relearned;
-        return Ok(answer);
-    }
-    let mut again = again;
-    again["relearned"] = relearned;
-    Ok(again)
-}
-
-/// The route `id` is, when the call that just answered `answer` shows it broken and its page should be learned again;
-/// None when it doesn't. A broken route is a read of the node's own whose call was `spent`, every rung of the session
-/// ladder tried and the site still answering with what the route can't read, and that fails on the values it was
-/// learned with too: the call itself, when it was asked with them, or else a check of them (`run::own_values`). A check
-/// that answers says the route works and the site turned down the values `given`, and `answer` says so; one that can't
-/// tell leaves the route as it is. The owner's own route, learned from their browsing, and one an agent gave a verdict on
-/// hold what no walk of the page brings back: they are said to be broken and left to the owner.
-pub(super) async fn broken(id: &str, answer: &mut Value, spent: bool, given: &HashMap<String, String>) -> Option<store::Route> {
-    if !spent || answer["possible_commit"].as_bool() == Some(true) || !store::load_settings().map_while_browsing {
-        return None;
-    }
-    let route = store::load_route(id).filter(|r| r.fetched.is_none() && r.socket.is_none() && !r.write && !store::route_writes(r))?;
-    let asked_its_own = given.iter().all(|(k, v)| route.inputs.iter().any(|i| &i.name == k && i.default.as_ref() == Some(v)));
-    if !asked_its_own {
-        let probed = route.clone();
-        match tokio::task::spawn_blocking(move || crate::run::own_values(&probed)).await.unwrap_or(crate::run::Probe::Unknown) {
-            crate::run::Probe::Spent => {}
-            crate::run::Probe::Answers => {
-                push_note(answer, "the route still answers the values it was learned with, so it works: the site turned down the values given here. Check them; nothing was learned again");
-                return None;
-            }
-            crate::run::Probe::Unknown => return None,
-        }
-    }
-    if route.yours || !route.judged.is_empty() {
-        push_note(answer, "the route no longer answers. It holds what learning its page again wouldn't bring back (it was learned from the owner's browsing, or an agent gave a verdict on it), so it is left as it is: drive its page with unbrowse_browse to learn it again");
-        return None;
-    }
-    Some(route)
-}
-
-/// Purges a broken route: its record is deleted, not set aside, so nothing of its history comes back with what is
-/// learned in its place. One with a place on the network is delisted first, as its owner would (`delist_route`), since a
-/// listing that no longer answers ties up stake for nothing; and its record, which is what names its entry, goes only
-/// once the chain no longer shows the entry live, so no entry is ever left that nothing here could end. Whether it was
-/// delisted.
-pub(super) async fn purge(node: &Arc<Node>, route: &store::Route) -> Result<bool, String> {
-    let on_disk = store::load_route(&route.id);
-    let entry = on_disk.as_ref().and_then(|r| r.listing.as_ref()).and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok());
-    let live = on_disk.is_some_and(|r| r.listing.is_some_and(|l| l.live));
-    if live {
-        crate::delist_route(node, route.id.clone()).await.map_err(|e| format!("it is live on the network and couldn't be delisted: {e}"))?;
-    }
-    if let Some(e) = entry {
-        let live = chain::entry_by_hash(&node.chain, e).await.map_err(|e| format!("the chain couldn't say whether its entry is still live: {e}"))?.is_some_and(|(_, v)| v.live);
-        if live {
-            return Err("the chain still shows its entry live, so the record that names it stays".into());
-        }
-    }
-    match store::delete_route(&route.id) {
-        Err(e) if store::load_route(&route.id).is_some() => Err(e),
-        _ => Ok(live),
-    }
-}
-
-fn push_note(answer: &mut Value, note: &str) {
-    match answer.get_mut("notes").and_then(Value::as_array_mut) {
-        Some(notes) => notes.push(json!(note)),
-        None => answer["notes"] = json!([note]),
-    }
-}
-
-/// A call as `do_call_fields` makes it, and whether its failure was `spent` (`run::CallResult::spent`): what `broken`
-/// weighs, never part of the answer.
-pub(super) async fn call_fields(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<(Value, bool), Fail> {
     if store::load_settings().paused {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
@@ -164,11 +24,11 @@ pub(super) async fn call_fields(node: &Arc<Node>, a: &Agent, id: String, inputs:
     let called = match route {
         // A body this node keeps runs free, unless the owner gave its word to release a bounty on a report of this
         // entry: then the call is paid again, so its line can be the named call that releases it (R8.26, spec §88).
-        Some(route) if !named_call_due(node, a, &id).await => run_route_spent(node, a, route, inputs, None, fields).await,
-        _ => call_entry(node, a, &id, inputs, "", false, fields).await.map(|answer| (answer, false)),
+        Some(route) if !named_call_due(node, a, &id).await => run_route(node, a, route, inputs, None, fields).await,
+        _ => call_entry(node, a, &id, inputs, "", false, fields).await,
     };
     // A use that ran and failed demotes the entry in this node only (R5.4), as one a goal picked does.
-    if let (Some(entry), Ok((answer, _))) = (entry, &called) {
+    if let (Some(entry), Ok(answer)) = (entry, &called) {
         if use_failed(answer) {
             node.share.demote(entry);
         }
@@ -432,11 +292,6 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
 /// nothing; one that fails is let go, so the next call fetches the entry afresh. A call the rule refused was never
 /// made: it makes no line, and its body is set aside.
 pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>, fields: Vec<String>) -> Result<Value, Fail> {
-    run_route_spent(node, a, route, inputs, paying, fields).await.map(|(answer, _)| answer)
-}
-
-/// `run_route`, saying too whether a failure was `spent` (`run::CallResult::spent`).
-async fn run_route_spent(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>, fields: Vec<String>) -> Result<(Value, bool), Fail> {
     let id = route.id.clone();
     let (inputs, mut ignored) = bind_inputs(&route, inputs);
     // A value that never reaches the answer is said the same way: the call would answer what the walk asked.
@@ -596,7 +451,7 @@ async fn run_route_spent(node: &Arc<Node>, a: &Agent, route: store::Route, input
             "ran_on": "this node, under its own session: the node that served the body never sees the call",
         });
     }
-    Ok((out, r.spent))
+    Ok(out)
 }
 
 /// What the caller should know of how its values went out. A value with a space in a piece of the address reaches the

@@ -241,7 +241,8 @@ impl Ledger {
         }
     }
 
-    /// The ledger of a call made twice (a retry on a fresh session): a call that may have committed in either attempt did.
+    /// The ledger of a call made twice (a retry on a fresh session): a call that may have committed in either attempt
+    /// did.
     pub fn fold(mut self, other: Ledger) -> Ledger {
         let rank = |s: MarkState| match s {
             MarkState::NotSent => 0,
@@ -418,7 +419,8 @@ mod tests {
         assert_eq!(l.effect(true), Effect::MaybeCommitted);
     }
 
-    /// `writes` is read before the call, from the route as the caller holds it; the marks of the run stand whatever it read.
+    /// `writes` is read before the call, from the route as the caller holds it; the marks of the run stand whatever it
+    /// read.
     #[test]
     fn a_mark_counts_though_the_route_was_read_as_a_read() {
         let mut l = write_route();

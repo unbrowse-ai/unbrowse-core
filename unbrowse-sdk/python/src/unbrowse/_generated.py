@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, TypedDict
 
 #: The port a node listens on until its owner names another.
 DEFAULT_PORT = 7788
-#: How long a client waits for one call, in seconds: ``do`` may walk a page, and a call may walk it for a fresh session or learn it again.
+#: How long a client waits for one call, in seconds: ``do`` may walk a page, and a call may walk it for a fresh session.
 CALL_WAIT_SECS = 330
 #: A bounty stake is a whole number of this many UNB.
 BOUNTY_UNIT = 1000
@@ -283,7 +283,6 @@ class CallResult(_CallResultRequired, total=False):
     bounties: BountyAsks
     browser: bool
     session: Literal["recomputed", "signed_in", "browser"]
-    relearned: CallResultRelearned
     network: CallResultNetwork
 
 
@@ -295,13 +294,6 @@ class CallResultNetwork(TypedDict):
     cached: bool
     listed_as: str
     ran_on: str
-
-
-class CallResultRelearned(TypedDict):
-    route_id: Optional[str]
-    was: str
-    why: str
-    delisted: bool
 
 
 class Candidate(TypedDict):
@@ -927,13 +919,16 @@ class OpenArgs(TypedDict):
     """unbrowse://<site>, or unbrowse://<site>/<entry id>"""
 
 
-class OwnerCallResult(TypedDict):
+class _OwnerCallResultRequired(TypedDict):
     ok: bool
     ms: int
     data: Any
     error: Optional[str]
     possible_commit: bool
     retry: Optional[Retry]
+
+
+class OwnerCallResult(_OwnerCallResultRequired, total=False):
     session: Literal["recomputed", "signed_in", "browser"]
 
 
