@@ -10,6 +10,8 @@ pub use dashboard::{
     is_valid_dashboard_access_token, normalize_dashboard_allowed_origins, run_dashboard_server,
 };
 
+use super::secrets::{new_secret, read_secret_file, write_secret_file};
+use crate::connection::SessionFile;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -662,94 +664,31 @@ pub fn is_allowed_origin(origin: Option<&str>) -> bool {
     }
 }
 
-/// The stream server's secret, one per daemon process.
-///
-/// A loopback TCP port has no file permissions, and Origin, Host and Referer
-/// are whatever the client writes, so they cannot tell the owner from another
-/// local account or a page the browser was steered to. The secret can: it is
-/// written only to `<session>.stream-token`, readable by the owner alone, and
-/// every `/api/*` request and WebSocket upgrade must carry it.
+/// The stream server's secret, one per daemon process: written only to `<session>.stream-token`, readable by the owner
+/// alone, and carried by every `/api/*` request and WebSocket upgrade (see `secrets`).
 pub(crate) fn stream_token() -> &'static str {
     static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TOKEN.get_or_init(new_secret)
 }
 
-/// 32 random bytes as hex.
-pub(crate) fn new_secret() -> String {
-    let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).expect("the OS random source is available");
-    hex::encode(bytes)
+/// Says where this daemon's stream listens: the secret goes down before the port, so whoever finds the port can find
+/// the secret (the owner alone can read it).
+pub(crate) fn publish_stream_port(session: &str, port: u16) -> std::io::Result<()> {
+    write_stream_token_file(session)?;
+    std::fs::write(SessionFile::Stream.path(session), port.to_string())
 }
 
-pub(crate) fn stream_token_path(session: &str) -> std::path::PathBuf {
-    crate::connection::get_socket_dir().join(format!("{session}.stream-token"))
-}
-
-/// Write this daemon's stream secret beside its `.stream` file, owner-only.
-/// Any earlier file is removed first so a file another account created can
-/// never be reused with its permissions.
 pub(crate) fn write_stream_token_file(session: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let path = stream_token_path(session);
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(&path)?.write_all(stream_token().as_bytes())
+    write_secret_file(&SessionFile::StreamToken.path(session), stream_token())
 }
 
 pub(crate) fn remove_stream_token_file(session: &str) {
-    let _ = std::fs::remove_file(stream_token_path(session));
+    let _ = std::fs::remove_file(SessionFile::StreamToken.path(session));
 }
 
 /// Read another daemon's stream secret, as the dashboard does to proxy it.
 pub(super) fn read_stream_token(session: &str) -> Option<String> {
-    let token = std::fs::read_to_string(stream_token_path(session)).ok()?;
-    let token = token.trim();
-    is_secret(token).then(|| token.to_string())
-}
-
-fn is_secret(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-pub(super) fn constant_time_eq(expected: &str, provided: &str) -> bool {
-    if expected.len() != provided.len() {
-        return false;
-    }
-    expected
-        .bytes()
-        .zip(provided.bytes())
-        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-        == 0
-}
-
-/// Whether a request presents `expected`, as `Authorization: Bearer <token>`
-/// or, for browser WebSocket clients that cannot set headers, as the `token`
-/// query parameter.
-pub(super) fn presents_token(
-    authorization: Option<&str>,
-    query: Option<&str>,
-    expected: &str,
-) -> bool {
-    let bearer = authorization
-        .and_then(|value| value.trim().strip_prefix("Bearer "))
-        .map(str::trim);
-    if bearer.is_some_and(|provided| constant_time_eq(expected, provided)) {
-        return true;
-    }
-    query.is_some_and(|query| {
-        url::form_urlencoded::parse(query.as_bytes())
-            .any(|(name, value)| name == "token" && constant_time_eq(expected, &value))
-    })
+    read_secret_file(&SessionFile::StreamToken.path(session))
 }
 
 /// Clear the environment that makes a process a server rather than a CLI.
@@ -920,31 +859,16 @@ mod tests {
         }
     }
 
+    /// The secret a daemon publishes is the one its stream checks, and its port is found only beside it.
     #[test]
-    fn the_stream_token_is_presented_only_exactly() {
-        let token = "e".repeat(64);
-        assert!(presents_token(Some(&format!("Bearer {token}")), None, &token));
-        assert!(presents_token(None, Some(&format!("maxFps=5&token={token}")), &token));
-        assert!(!presents_token(None, None, &token));
-        assert!(!presents_token(Some(&token), None, &token));
-        assert!(!presents_token(Some(&format!("Bearer {token}0")), None, &token));
-        assert!(!presents_token(None, Some("token="), &token));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_stream_token_file_is_readable_by_the_owner_alone() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_published_stream_port_comes_with_its_secret() {
         let dir = tempfile::tempdir().unwrap();
-        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
         guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
-        std::fs::write(stream_token_path("s"), "planted").unwrap();
-        std::fs::set_permissions(stream_token_path("s"), std::fs::Permissions::from_mode(0o644))
-            .unwrap();
+        guard.remove("AGENT_BROWSER_NAMESPACE");
 
-        write_stream_token_file("s").unwrap();
-        let mode = std::fs::metadata(stream_token_path("s")).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        publish_stream_port("s", 4321).unwrap();
+        assert_eq!(std::fs::read_to_string(SessionFile::Stream.path("s")).unwrap(), "4321");
         assert_eq!(read_stream_token("s").as_deref(), Some(stream_token()));
         remove_stream_token_file("s");
         assert_eq!(read_stream_token("s"), None);

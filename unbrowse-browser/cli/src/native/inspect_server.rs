@@ -13,6 +13,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::cdp::client::InspectProxyHandle;
+use super::secrets::path_carries_token;
 
 /// Counter for unique attach IDs so concurrent connections don't collide.
 ///
@@ -58,7 +59,7 @@ impl InspectServer {
             .port();
 
         let proxy = Arc::new(proxy_handle);
-        let token = super::stream::new_secret();
+        let token = super::secrets::new_secret();
 
         let handle = tokio::spawn(accept_loop(
             listener,
@@ -209,12 +210,6 @@ async fn handle_http_redirect(
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-/// Whether `path` is exactly `<prefix><token>`, compared in constant time.
-fn path_carries_token(path: &str, prefix: &str, token: &str) -> bool {
-    path.strip_prefix(prefix)
-        .is_some_and(|provided| super::stream::constant_time_eq(token, provided))
 }
 
 /// The DevTools frontend the redirect opens is served by Chrome's own debug
@@ -507,17 +502,6 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&restored).unwrap();
         assert!(parsed.get("sessionId").is_none());
         assert_eq!(parsed["method"], "DOM.documentUpdated");
-    }
-
-    #[test]
-    fn the_inspect_routes_need_the_launch_token() {
-        let token = "a".repeat(64);
-        assert!(path_carries_token(&format!("/ws/{token}"), "/ws/", &token));
-        assert!(path_carries_token(&format!("/{token}"), "/", &token));
-        assert!(!path_carries_token("/ws", "/ws/", &token));
-        assert!(!path_carries_token("/ws/", "/ws/", &token));
-        assert!(!path_carries_token(&format!("/ws/{}", "b".repeat(64)), "/ws/", &token));
-        assert!(!path_carries_token("/", "/", &token));
     }
 
     #[test]

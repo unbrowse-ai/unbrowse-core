@@ -147,7 +147,7 @@ fn is_same_origin_command_request(request: &str) -> bool {
 /// that, so they only narrow it further: Host must be loopback, and when a
 /// browser names its page in Origin or Referer, that page must be this
 /// server's own loopback origin.
-fn is_authorized_api_request(request: &str) -> bool {
+fn is_authorized_api_request(request: &str, query: Option<&str>) -> bool {
     let host_is_loopback = request_header_value(request, "host")
         .map(normalize_host_authority)
         .is_some_and(|host| is_loopback_authority(&host));
@@ -158,15 +158,9 @@ fn is_authorized_api_request(request: &str) -> bool {
     } else {
         true
     };
-    let query = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|target| target.split_once('?'))
-        .map(|(_, query)| query);
     host_is_loopback
         && page_is_own
-        && super::presents_token(
+        && super::super::secrets::presents_token(
             request_header_value(request, "authorization"),
             query,
             super::stream_token(),
@@ -215,8 +209,7 @@ pub(super) async fn handle_http_request(
     let request = String::from_utf8_lossy(peeked);
     let first_line = request.lines().next().unwrap_or("");
     let method = first_line.split_whitespace().next().unwrap_or("GET");
-    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
-    let path = target.split('?').next().unwrap_or("/");
+    let (path, query) = super::super::secrets::split_target(first_line.split_whitespace().nth(1).unwrap_or("/"));
     let origin = parse_origin(peeked);
     let is_api = path.starts_with("/api/");
 
@@ -248,7 +241,7 @@ pub(super) async fn handle_http_request(
     // Every API route reads session data or acts in the session (relays
     // commands, starts processes, spends the gateway key), so none of them
     // runs for a client that does not hold the stream secret.
-    if is_api && !is_authorized_api_request(&request) {
+    if is_api && !is_authorized_api_request(&request, query) {
         write_json_error_response_no_cors(
             &mut stream,
             "403 Forbidden",
@@ -451,7 +444,7 @@ pub(super) async fn relay_command_to_daemon(
 
     #[cfg(windows)]
     let stream = {
-        let port = resolve_port(session_name);
+        let port = resolve_port(session_name).ok_or("Failed to connect to daemon: it has written no port")?;
         tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port))
             .await
             .map_err(|e| format!("Failed to connect to daemon: {}", e))?

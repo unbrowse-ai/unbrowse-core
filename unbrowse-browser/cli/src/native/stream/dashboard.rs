@@ -283,7 +283,7 @@ fn dashboard_access_token() -> Option<String> {
 /// so no page script on any port can read it.
 fn local_session_secret() -> &'static str {
     static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SECRET.get_or_init(super::new_secret)
+    SECRET.get_or_init(super::super::secrets::new_secret)
 }
 
 fn local_session_cookie_name(local_port: u16) -> String {
@@ -326,7 +326,7 @@ fn access_token_matches(request: &str, local_port: u16) -> bool {
     if request_host_is_loopback(request) {
         return request_cookie(request, &local_session_cookie_name(local_port))
             .is_some_and(|provided| constant_time_eq(local_session_secret(), provided))
-            || super::presents_token(
+            || super::super::secrets::presents_token(
                 request_header_value(request, "authorization"),
                 None,
                 &expected,
@@ -344,7 +344,9 @@ fn access_token_matches(request: &str, local_port: u16) -> bool {
 /// loopback session cookie; anything else is refused.
 fn local_login_response(request: &str, local_port: u16) -> Option<String> {
     let (method, target) = parse_request_method_and_path(request);
-    let (path, query) = target.split_once('?')?;
+    let (path, Some(query)) = super::super::secrets::split_target(&target) else {
+        return None;
+    };
     if method != "GET" || path != "/" {
         return None;
     }
@@ -505,11 +507,6 @@ fn sessions_json_session_for_port(
             .then(|| session.get("session")?.as_str().map(str::to_string))
             .flatten()
     }))
-}
-
-#[cfg(test)]
-fn sessions_json_has_active_port(sessions_json: &str, port: u16) -> Result<bool, String> {
-    sessions_json_session_for_port(sessions_json, port).map(|session| session.is_some())
 }
 
 /// The stream secret of the live session on `port`, which the dashboard
@@ -743,7 +740,10 @@ async fn run_dashboard_listener(listener: TcpListener) {
 }
 
 async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
-    let local_port = stream.local_addr().map(|addr| addr.port()).unwrap_or(0);
+    // The loopback session cookie is named for this port, so a connection that can't say its port has no cookie.
+    let Ok(local_port) = stream.local_addr().map(|addr| addr.port()) else {
+        return;
+    };
     let mut buf = vec![0u8; 8192];
     let peeked_len = match stream.peek(&mut buf).await {
         Ok(n) if n > 0 => n,
@@ -1039,66 +1039,34 @@ async fn kill_session(body: &str) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .ok_or("Missing \"session\" field")?;
 
-    if session.is_empty() || session.len() > 64 {
-        return Err("Session name must be 1-64 characters".to_string());
-    }
+    crate::connection::check_session_name(session)?;
 
     let dir = get_socket_dir();
     let pid_path = dir.join(format!("{}.pid", session));
 
     let pid_str = std::fs::read_to_string(&pid_path)
         .map_err(|_| format!("No PID file for session '{}'", session))?;
-    let pid: u32 = pid_str
+    let _pid: u32 = pid_str
         .trim()
         .parse()
         .map_err(|_| format!("Invalid PID in file: {}", pid_str.trim()))?;
 
-    // A pidfile outlives a daemon that was killed, and its number can come to name any process of the owner's. Only a
-    // daemon answering on the session's socket is the one the file speaks of.
-    let answering = crate::connection::daemon_ready(session);
-    #[cfg(unix)]
-    if answering {
-        stop_daemon(pid, DAEMON_STOP_GRACE).await;
+    let stopped = {
+        let session = session.to_string();
+        tokio::task::spawn_blocking(move || crate::connection::kill_stale_daemon(&session))
+            .await
+            .map_err(|e| format!("Failed to stop session: {e}"))?
+    };
+    if !stopped.exited {
+        return Err(format!("Session '{session}' did not stop"));
     }
 
-    // One list with the CLI's, plus what only a daemon writes: a daemon that was killed cleaned up nothing.
-    crate::connection::cleanup_stale_files(session);
-    for ext in &["engine", "provider", "extensions"] {
-        let _ = std::fs::remove_file(dir.join(format!("{}.{}", session, ext)));
-    }
-
-    // The session is gone either way, which is what was asked. A pid is named only if one was stopped.
+    // The session is gone, which is what was asked. A pid is named only if one was stopped.
     let mut answer = json!({ "success": true });
-    if answering {
+    if let Some(pid) = stopped.pid {
         answer["killed_pid"] = json!(pid);
     }
     Ok(answer.to_string())
-}
-
-/// How long a daemon gets to act on SIGTERM. It saves the session's state and closes its browser first, which can take
-/// the 5 s a close is allowed and then the save: past this it is stuck, not busy.
-#[cfg(unix)]
-const DAEMON_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Asks a daemon to stop, and forces it only once it has had `grace` to go. Forced early, the session's autosave is lost
-/// and its Chrome left running with nobody to close it.
-#[cfg(unix)]
-async fn stop_daemon(pid: u32, grace: std::time::Duration) {
-    // SAFETY: the caller has seen this daemon answer on its socket, and these are standard termination signals.
-    unsafe {
-        libc::kill(pid as i32, libc::SIGTERM);
-    }
-    let deadline = tokio::time::Instant::now() + grace;
-    while tokio::time::Instant::now() < deadline {
-        if !crate::connection::is_pid_alive(pid) {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    // SAFETY: as above; the process has outlived its grace.
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
 }
 
 pub(super) async fn spawn_session(body: &str) -> Result<String, String> {
@@ -1151,9 +1119,18 @@ mod tests {
     /// A process that takes `seconds` over SIGTERM, then leaves `mark` behind: what a daemon saving its session looks like.
     #[cfg(unix)]
     fn process_slow_to_stop(seconds: &str, mark: &std::path::Path) -> std::process::Child {
-        let script = format!("trap 'sleep {seconds}; touch \"{}\"; exit 0' TERM; while :; do sleep 0.05; done", mark.display());
+        let listening = mark.with_extension("trapped");
+        let script = format!(
+            "trap 'sleep {seconds}; touch \"{}\"; exit 0' TERM; touch \"{}\"; while :; do sleep 0.05; done",
+            mark.display(),
+            listening.display()
+        );
         let child = std::process::Command::new("sh").arg("-c").arg(script).spawn().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !listening.exists() {
+            assert!(std::time::Instant::now() < deadline, "the process never set its trap");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         child
     }
 
@@ -1168,13 +1145,19 @@ mod tests {
         let mark = dir.path().join("saved");
         let mut daemon = process_slow_to_stop("1", &mark);
         std::fs::write(dir.path().join("s.pid"), daemon.id().to_string()).unwrap();
-        let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("s.sock")).unwrap();
+        // The session's lock, which a daemon holds until it dies, held here for it and let go when it exits.
+        let claim = crate::connection::claim_session("s").unwrap();
+        let reaper = std::thread::spawn(move || {
+            let exit = daemon.wait();
+            drop(claim);
+            exit
+        });
 
-        let reaper = std::thread::spawn(move || daemon.wait());
         let answer: Value = serde_json::from_str(&kill_session(r#"{"session":"s"}"#).await.unwrap()).unwrap();
         reaper.join().unwrap().unwrap();
 
         assert_eq!(answer["success"], true);
+        assert!(answer["killed_pid"].is_u64(), "{answer}");
         assert!(mark.exists(), "the daemon was forced before it finished");
     }
 
@@ -1902,16 +1885,13 @@ mod tests {
             {"session":"beta","port":9333,"engine":"chrome"}
         ]"#;
 
-        assert_eq!(sessions_json_has_active_port(sessions_json, 9222), Ok(true));
-        assert_eq!(
-            sessions_json_has_active_port(sessions_json, 9444),
-            Ok(false)
-        );
+        assert_eq!(sessions_json_session_for_port(sessions_json, 9333), Ok(Some("beta".to_string())));
+        assert_eq!(sessions_json_session_for_port(sessions_json, 9444), Ok(None));
     }
 
     #[test]
     fn test_sessions_json_has_active_port_invalid_json() {
-        assert!(sessions_json_has_active_port("{", 9222).is_err());
+        assert!(sessions_json_session_for_port("{", 9222).is_err());
     }
 
     #[test]
