@@ -3,7 +3,9 @@
 import { Chat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
 import { createChatBook, dropChat, loadChat, saveChat } from "@/lib/chat-history";
-import { getChatApiUrl } from "@/store/chat";
+import { compactMessages } from "@/lib/chat-compaction";
+import { getChatApiUrl, selectedModelAtom } from "@/store/chat";
+import { dashboardStore } from "@/store/provider";
 
 function browserStore(): Storage | null {
   try {
@@ -16,30 +18,29 @@ function browserStore(): Storage | null {
 /**
  * A chat's session is fixed when it is made, so its turns can't follow the view
  * elsewhere. It takes a generated id, not the session's name: `useChat` follows
- * a new chat by its id, and a session's name can start a second chat.
+ * a new chat by its id, and a session's name can start a second chat. It starts
+ * from what was stored, and compacts and saves itself when a turn ends, since no
+ * panel is watching a turn that ends while another session or side tab is on
+ * screen.
  */
 const book = createChatBook((chatId): Chat<UIMessage> => {
   const chat: Chat<UIMessage> = new Chat<UIMessage>({
+    messages: loadChat(browserStore(), chatId) as UIMessage[],
     transport: new DefaultChatTransport({
       api: getChatApiUrl(),
-      body: () => ({ session: chatId }),
+      body: () => ({ session: chatId, model: dashboardStore.get(selectedModelAtom) }),
     }),
-    // Saved here as well as by the panel: no panel is watching a turn that ends
-    // while another session or side tab is on screen.
-    onFinish: ({ messages }) => saveChatFor(chatId, chat, messages),
+    onFinish: ({ messages }) => {
+      if (!book.isCurrent(chatId, chat)) return;
+      const compacted = compactMessages(messages);
+      if (compacted) chat.messages = compacted;
+      saveChat(browserStore(), chatId, compacted ?? messages);
+    },
   });
   return chat;
 });
 
 export const chatFor = book.chatFor;
-
-export function loadChatFor(chatId: string): UIMessage[] {
-  return loadChat(browserStore(), chatId) as UIMessage[];
-}
-
-export function saveChatFor(chatId: string, chat: Chat<UIMessage>, messages: UIMessage[]): void {
-  if (book.isCurrent(chatId, chat)) saveChat(browserStore(), chatId, messages);
-}
 
 export function clearChatFor(chatId: string): void {
   dropChat(browserStore(), chatId);

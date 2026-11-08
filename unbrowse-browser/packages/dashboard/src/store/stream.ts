@@ -62,6 +62,17 @@ export const sendInputAtom = atom(
   },
 );
 
+/**
+ * What the last status said stops being known once its socket is gone, and a
+ * picture that no longer moves must not read as the live page.
+ */
+const resetStreamStatusAtom = atom(null, (_get, set) => {
+  set(streamConnectedAtom, false);
+  set(browserConnectedAtom, false);
+  set(screencastingAtom, false);
+  set(currentFrameAtom, null);
+});
+
 export const clearEventsAtom = atom(null, (_get, set) => {
   set(streamEventsAtom, []);
 });
@@ -75,6 +86,7 @@ export const clearConsoleLogsAtom = atom(null, (_get, set) => {
 // ---------------------------------------------------------------------------
 
 export function useStreamSync(port: number) {
+  const resetStreamStatus = useSetAtom(resetStreamStatusAtom);
   const setConnected = useSetAtom(streamConnectedAtom);
   const setBrowserConnected = useSetAtom(browserConnectedAtom);
   const setScreencasting = useSetAtom(screencastingAtom);
@@ -100,19 +112,16 @@ export function useStreamSync(port: number) {
       portRef.current = port;
       eventsRef.current = [];
       consoleRef.current = [];
-      setConnected(false);
-      setBrowserConnected(false);
-      setScreencasting(false);
+      resetStreamStatus();
       setRecording(false);
       setVpWidth(1280);
       setVpHeight(720);
-      setFrame(null);
       setEvents([]);
       setConsoleLogs([]);
       setTabs([]);
       setEngine("");
     }
-  }, [port, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine]);
+  }, [port, resetStreamStatus, setRecording, setVpWidth, setVpHeight, setEvents, setConsoleLogs, setTabs, setEngine]);
 
   const connect = useCallback(() => {
     if (port <= 0) return undefined;
@@ -200,19 +209,12 @@ export function useStreamSync(port: number) {
       open: () => new WebSocket(getSessionStreamUrl(port)),
       onSocket: setWsRef,
       onUp: () => setConnected(true),
-      // What the last status said stops being known here, and a picture that
-      // no longer moves must not read as the live page.
-      onDown: () => {
-        setConnected(false);
-        setBrowserConnected(false);
-        setScreencasting(false);
-        setFrame(null);
-      },
+      onDown: resetStreamStatus,
       onMessage,
       setTimer: (run, ms) => setTimeout(run, ms),
       clearTimer: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
     });
-  }, [port, setWsRef, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache]);
+  }, [port, setWsRef, setConnected, resetStreamStatus, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache]);
 
   useEffect(() => connect(), [connect]);
 }

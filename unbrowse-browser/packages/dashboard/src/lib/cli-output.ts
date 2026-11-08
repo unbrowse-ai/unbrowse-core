@@ -3,7 +3,7 @@
  * `--json`, which prints the daemon's whole response: `{success, data, error}`.
  * The answer is inside `data`, so a panel reading the top level finds nothing.
  */
-import type { ExecResult } from "./exec";
+import { type ExecResult, execCommand } from "./exec";
 
 export interface CookieEntry {
   name: string;
@@ -26,43 +26,41 @@ export type CliRead<T> = { ok: true; value: T } | { ok: false; error: string };
 type CliResponse = { success?: unknown; data?: unknown; error?: unknown } | null;
 
 /**
- * What the command printed, parsed. A refusal by the dashboard server itself
- * has no stdout, only `error`.
+ * A finished command's `data`, or why it failed. The daemon's own error comes
+ * first: with `--json` the reason is in stdout, and stderr carries only what
+ * the CLI or the dashboard server said around it.
  */
-function parseResponse(res: ExecResult): CliRead<CliResponse> {
-  if (!res.stdout) {
-    const refused = (res as { error?: unknown }).error;
-    const why = res.stderr || (typeof refused === "string" ? refused : "");
-    return { ok: false, error: why || "The command printed nothing" };
-  }
+export function readCli(res: ExecResult): CliRead<unknown> {
+  if (!res.stdout) return { ok: false, error: res.stderr || "The command printed nothing" };
+  let response: CliResponse;
   try {
-    return { ok: true, value: JSON.parse(res.stdout) };
+    response = JSON.parse(res.stdout);
   } catch {
     return { ok: false, error: res.stderr || "The command's output could not be read" };
   }
-}
-
-/**
- * The `data` of a finished command. A failed command says why, so a panel never
- * shows "No cookies" for a store it could not read.
- */
-function readData(res: ExecResult): CliRead<Record<string, unknown>> {
-  const parsed = parseResponse(res);
-  if (!parsed.ok) return parsed;
-  const response = parsed.value;
   if (!res.success || !response || response.success !== true) {
     const why = typeof response?.error === "string" ? response.error : res.stderr;
     return { ok: false, error: why || "The command failed" };
   }
-  const data = response.data;
-  if (data === null || typeof data !== "object") {
+  return { ok: true, value: response.data };
+}
+
+export async function runCli(args: string[]): Promise<CliRead<unknown>> {
+  return readCli(await execCommand(args));
+}
+
+/** A panel never shows "No cookies" for a store it could not read. */
+function readObject(res: ExecResult): CliRead<Record<string, unknown>> {
+  const data = readCli(res);
+  if (!data.ok) return data;
+  if (data.value === null || typeof data.value !== "object") {
     return { ok: false, error: "The command's output could not be read" };
   }
-  return { ok: true, value: data as Record<string, unknown> };
+  return { ok: true, value: data.value as Record<string, unknown> };
 }
 
 export function readCookies(res: ExecResult): CliRead<CookieEntry[]> {
-  const data = readData(res);
+  const data = readObject(res);
   if (!data.ok) return data;
   const cookies = data.value.cookies;
   return { ok: true, value: Array.isArray(cookies) ? (cookies as CookieEntry[]) : [] };
@@ -70,7 +68,7 @@ export function readCookies(res: ExecResult): CliRead<CookieEntry[]> {
 
 /** `storage local` answers `{data: {<key>: <value>}}`: every name in it is the page's own. */
 export function readStorage(res: ExecResult): CliRead<StorageEntry[]> {
-  const data = readData(res);
+  const data = readObject(res);
   if (!data.ok) return data;
   const store = data.value.data;
   if (store === null || typeof store !== "object") return { ok: true, value: [] };
