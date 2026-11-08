@@ -16,7 +16,8 @@ bad=0
 run() { # file main invariant seed samples steps expect(ok|violation)
   local out res
   out=$(quint run --main="$2" --invariant="$3" --seed="$4" --max-samples="$5" --max-steps="$6" "$1" 2>&1)
-  res=$(grep -oE '^\[(ok|violation)\]' <<<"$out" | tr -d '[]')
+  # strip colour codes: a terminal that forces colour (FORCE_COLOR) puts them before the verdict
+  res=$(sed $'s/\x1b\\[[0-9;]*m//g' <<<"$out" | grep -oE '^\[(ok|violation)\]' | tr -d '[]')
   [ -n "$res" ] || res="error"
   local mark=""
   [ "$res" = "$7" ] || { mark="  UNEXPECTED"; bad=1; }
