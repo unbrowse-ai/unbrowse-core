@@ -3,7 +3,7 @@
 //! for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily
 //! limit and what it spent today, the earnings, and the page that adds funds (`link::fund_page`).
 //!
-//! Every sum is a decimal string of USDC, except `earnings.security_hold`, which is UNB points. The node never offers
+//! Every sum is a decimal string of USDC, except `earnings.security_hold`, which is UNB. The node never offers
 //! to withdraw the balance from here: the deposit's withdrawal stays under Advanced.
 
 use alloy::primitives::Address;
@@ -63,7 +63,7 @@ pub struct EarningsMoney {
     pub available: String,
     /// Earned and waiting (14 days) before it can be cashed out, in USDC.
     pub on_hold: String,
-    /// The security hold, in UNB points: what stands behind the routes this node lists.
+    /// The security hold, in UNB: what stands behind the routes this node lists.
     pub security_hold: String,
 }
 
@@ -98,7 +98,7 @@ pub fn usdc(x: f64) -> String {
     format!("{whole}.{frac:0<2}")
 }
 
-/// UNB points as a decimal string, to two places.
+/// UNB as a decimal string, to two places.
 fn points(x: f64) -> String {
     format!("{x:.2}")
 }

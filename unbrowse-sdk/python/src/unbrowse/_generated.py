@@ -1471,7 +1471,7 @@ class VerifyArgs(TypedDict):
     entry: str
     """The entry to check through: one of the route's entries listed there."""
     amount: float
-    """UNB points to have staked on the route; 0 takes it off."""
+    """UNB to have staked on the route; 0 takes it off."""
 
 
 class VoteCommitted(TypedDict):
@@ -1892,7 +1892,7 @@ class OwnerCommands:
         return self.command("mark_broken", {"id": id, "version": version})
 
     def money(self) -> Money:
-        """Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings."""
+        """Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB), and the page that adds funds. Sums are decimal strings."""
         return self.command("money")
 
     def node_info(self) -> NodeInfo:
