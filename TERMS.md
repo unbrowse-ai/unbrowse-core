@@ -8,8 +8,10 @@ the Software takes part in (the "Network"). The Software's source code is also l
 License 2.0 ([LICENSE](LICENSE)); nothing here takes away a right that license gives you over the code. These terms
 govern running the Software and joining the Network.
 
-The node joins the Network when it runs, unless you keep it off (in the window, or with `unbrowse-node network off`).
-Running the Software with the Network on means you agree to these terms. If you don't agree, keep the Network off or
+The node joins the Network only once you have been shown these terms and chosen: on the window's first-run screen,
+which also lets you keep the Network off, or with `unbrowse-node terms accept` on a machine with no window. Until then
+it stays off the Network. You can keep it off at any time (in the window, or with `unbrowse-node network off`).
+Acknowledging these terms with the Network on means you agree to them. If you don't agree, keep the Network off or
 don't run the Software.
 
 ## 1. What Unbrowse is, and what it isn't
