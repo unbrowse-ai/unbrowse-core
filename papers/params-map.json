@@ -318,6 +318,28 @@
       ]
     },
     {
+      "key": "route_pool.early_multiplier",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/RouteStakes.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant EARLY_MULTIPLIER_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps per UNB of earned stake on a route with no paid use yet (R6.38, spec §93)"
+        }
+      ]
+    },
+    {
+      "key": "route_pool.early_halflife",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/RouteStakes.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant EARLY_HALFLIFE_USDC = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "whole USDC; scaled to Settlement's USDC decimals at first use (R6.38, spec §93)"
+        }
+      ]
+    },
+    {
       "key": "claims.vest",
       "sites": [
         {
@@ -1103,7 +1125,7 @@
     "pool.own_lp": "open: no value in code",
     "pool.seed_lock": "open: launchpad term, not in code",
     "pool.seeding": "text: deploy-time choice (setPool), not a number",
-    "pool.trade_tax": "proposed: no trade tax in core code (OPEN whether it is pool.fee)",
+    "pool.trade_tax": "launch: it is the pool's own fee (pool.fee, spec §97), which the public pool charges; core adds no trade tax of its own",
     "pool.trade_tax_to": "text: not in code",
     "privacy.relay": "open: no value in code",
     "ranking.evidence_cap": "open: no value in code",
