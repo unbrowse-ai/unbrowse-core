@@ -470,7 +470,16 @@ const g = {
   crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
   location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [] },
-  navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 } },
+  navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 },
+    // The client hints the browser reported: a producer that reads the platform or the brand list from the high-
+    // entropy API gets the walk's own answer, not a made-up one.
+    userAgentData: (function () {
+      const d = F.uaData || {};
+      const brands = d.brands || [];
+      const mobile = !!d.mobile;
+      const platform = d.platform || F.platform || 'macOS';
+      return { brands, mobile, platform, getHighEntropyValues: async () => ({ brands, mobile, platform, architecture: F.arch || 'x86', bitness: F.bitness || '64', model: '', platformVersion: F.platformVersion || '15.0.0', uaFullVersion: (F.ua || '').split('Chrome/')[1] || '', fullVersionList: brands }) };
+    })() },
   screen: { width: (F.screen && F.screen.width) || 1920, height: (F.screen && F.screen.height) || 1080, availWidth: (F.screen && F.screen.availWidth) || 1920, availHeight: (F.screen && F.screen.availHeight) || 1055, colorDepth: (F.screen && F.screen.colorDepth) || 24, pixelDepth: (F.screen && F.screen.pixelDepth) || 24 },
   innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 800, devicePixelRatio: F.dpr || 2, screenX: 0, screenY: 0,
   chrome: { runtime: {}, loadTimes: noop, csi: noop, app: { isInstalled: false } },
@@ -895,6 +904,28 @@ mod tests {
         let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-fp")).map(|(_, v)| v.as_str()).unwrap_or_default();
         assert_eq!(sig, "data:image/png;base64,AAAA|Apple GPU|1440|10", "{:?}", signed.headers);
+    }
+
+    /// The client hints the browser reported: a producer that reads the platform, the brand list, or awaits the
+    /// high-entropy API signs with the walk's own answer — the same hints the transport sends on the wire.
+    #[test]
+    fn the_client_hints_a_browser_reports_are_the_walks() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (async function () {
+                var d = navigator.userAgentData;
+                var hi = await d.getHighEntropyValues(['architecture']);
+                fetch('/api/search', { method: 'POST', headers: { 'x-hints': d.platform + '|' + d.brands.length + '|' + hi.architecture }, body: '{}' });
+            })();
+        "#.into())];
+        let fp = serde_json::json!({ "uaData": { "brands": [{ "brand": "Chromium", "version": "156" }], "mobile": false, "platform": "macOS" } });
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 1200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-hints")).map(|(_, v)| v.as_str());
+        assert_eq!(got, Some("macOS|1|x86"), "{:?}", signed.headers);
     }
 
 
