@@ -77,7 +77,7 @@ update to. Raising it is how a change older nodes can't mix with reaches all of 
 
 - a release node older than it stays off the peer network until it updates;
 - peers tell each other their release over Identify (`unbrowse/<version>`), and a peer older than the minimum, or one
-  that doesn't say, never counts (`crates/net/src/node.rs`, [NETWORK.md §2](../NETWORK.md#2-who-counts-admission)).
+  that doesn't say, never counts (`crates/net/src/node/`, [NETWORK.md §2](../NETWORK.md#2-who-counts-admission)).
 
 Moving from the single manifest older releases kept to the metadata never lowers it.
 

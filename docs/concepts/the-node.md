@@ -50,7 +50,7 @@ identity, and they share its record, bond and earnings (R1.12, R7.22). See [Iden
 **Built.**
 
 - The node and its parts: [ARCHITECTURE.md §2](../ARCHITECTURE.md#2-the-pieces) and
-  [§5](../ARCHITECTURE.md#5-runtime-agent-node-site-window); `unbrowse-node/app/src/main.rs` (startup and the owner
+  [§5](../ARCHITECTURE.md#5-runtime-agent-node-site-window); `unbrowse-node/app/src/boot.rs` (startup), `commands.rs` (the owner
   commands), `api.rs` (the agent API and MCP).
 - The split, exactly as above, in USDC: `LeanSettlement._claim` and `_payHolders`
   (`unbrowse-settlement/src/lean/LeanSettlement.sol`), described in [MONEY.md §3](../MONEY.md#3-where-money-flows). On

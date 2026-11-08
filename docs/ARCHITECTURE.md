@@ -162,7 +162,7 @@ Mac, `--web` shows the web window inside it instead, built on the TypeScript SDK
 (`window/src/main.zig`). The owner token is minted fresh on every node start and the window re-reads it per
 request. Every command, owner command, agent primitive and environment variable is in [CLI.md](CLI.md).
 
-**At start** (`app/src/main.rs` `main`), in order: a command (`agent`, `vault`, `chain`, …) runs and exits; otherwise
+**At start** (`app/src/main.rs` `main`, then `boot::run`), in order: a command (`agent`, `vault`, `chain`, …; `cli.rs`) runs and exits; otherwise
 the node runs a newer release unpacked under `~/.unbrowse/versions` instead, if there is one (`update::run_newest`);
 picks its browser, downloading Chrome for Testing when there is none; opens the root key on its own thread, since on
 macOS the first Keychain read can wait on a dialog; starts the chain, then joins the peer network once the chain, Settlement and the key are ready (`health::to_join`) and

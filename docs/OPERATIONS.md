@@ -214,7 +214,7 @@ sign (`updates.mjs root-check`), without stopping the timestamps. The root built
 ## 3. Deploying a network's contracts
 
 A live network's contracts are deployed once, by hand, by one node's key: `unbrowse-node chain deploy`
-(`chain_deploy` in [`main.rs`](../unbrowse-node/app/src/main.rs), `chain::deploy_shared` and `chain::deploy_as` in
+(`chain_deploy` in [`cli/network.rs`](../unbrowse-node/app/src/cli/network.rs), `chain::deploy_shared` and `chain::deploy_as` in
 [`chain/`](../unbrowse-node/app/src/chain/)). The contracts themselves are in the
 [contracts reference](../unbrowse-settlement/README.md).
 

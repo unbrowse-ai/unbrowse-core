@@ -5,7 +5,7 @@ the agent API and its MCP tools, `unb`, the environment variables and the build 
 node and engineers adding a command. Each line is read from the code it names; [§9](#9-how-this-list-was-made) says
 how the list was checked against it.
 
-The programs: `unbrowse-node` is the node (`unbrowse-node/app/src/main.rs`); `unb` is the agents' shell client
+The programs: `unbrowse-node` is the node (`unbrowse-node/app/src/main.rs`; its commands in `cli.rs`); `unb` is the agents' shell client
 (`app/src/bin/unb.rs`); `unbrowse`, which npm and PyPI install, opens the window and passes everything else on to
 those two (`unbrowse-sdk/typescript/src/cli.ts`).
 
@@ -38,7 +38,7 @@ To restart it, `unbrowse restart` (below). It answers `GET /v1/health` meanwhile
 Every command below except the node itself runs and exits. Those that change a setting write
 `~/.unbrowse/settings.json`; a running node reads most settings again on every pass, and the command says when one
 takes effect only at the next start. Those marked **running node** send an owner command (§6) to the node over
-`/owner/<cmd>` with the token in `~/.unbrowse/owner.token` (`main.rs` `owner_call`), and say "start the node first"
+`/owner/<cmd>` with the token in `~/.unbrowse/owner.token` (`cli.rs` `owner_call`), and say "start the node first"
 when it isn't running.
 
 Exit codes: 0 done, 1 failed (the reason on stderr), 2 a usage error (the usage line on stderr). A first word the node
@@ -360,7 +360,7 @@ Every request must name this node's own host and port (`own_host_only`).
 ## 6. Owner commands
 
 The window, the web window and the SDK's owner client send these as `POST /owner/<cmd>` (the route `/owner/{cmd}`) with a JSON body, using the
-owner's token from `~/.unbrowse/owner.token`, minted fresh on every node start (`main.rs` `owner`). `GET /owner/events`
+owner's token from `~/.unbrowse/owner.token`, minted fresh on every node start (`commands.rs` `owner`). `GET /owner/events`
 is a server-sent event stream of what happens on the node; `GET /owner/frame?walk=` is a walk's latest picture, as a
 JPEG. An unknown command is refused.
 
@@ -549,8 +549,8 @@ source and fails if this page doesn't name it:
 | Surface | Read from |
 |---|---|
 | top-level commands | the `Some("<command>")` checks in `main()` before the node starts |
-| subcommands | every `usage: unbrowse-node …` line in `main.rs`, `telemetry.rs` and `report.rs`, `WALLET_USAGE`, and `chain::names` |
-| owner commands | the match arms of `pub async fn owner` in `main.rs` |
+| subcommands | every `usage: unbrowse-node …` line in `cli/`, `telemetry.rs` and `report.rs`, `WALLET_USAGE`, and `chain::names` |
+| owner commands | the entries of `OWNER_COMMANDS` in `commands.rs`, which `owner` runs |
 | agent API | `agent-api.json`, and every `.route("…")` in `api.rs` |
 | `unb` | the `Some("<command>")` arms in `bin/unb.rs` |
 | environment | every `env::var("…")`, `var_os("…")` and `env("…")` in `app/src` and `crates/*/src` |

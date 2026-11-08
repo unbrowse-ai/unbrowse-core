@@ -9,7 +9,7 @@ The code is in two places. [`unbrowse-node/crates/net`](../unbrowse-node/crates/
 site, admission, positions, reachability and the wire protocols. It never reads a body or the chain. The node's side is
 [`unbrowse-node/app/src/`](../unbrowse-node/app/src): `peers.rs` (joining, publishing, answering listings, holding),
 `erc8004.rs` (the registry), `share.rs` (serving and fetching bodies), `network.rs` (body vouchers, receipts, node ads)
-and `main.rs` (`join_peers`, the background loop). The design is spec §52 and §53 in the papers (protocol R7.18 to
+and `boot.rs` (`join_peers`, the background loop). The design is spec §52 and §53 in the papers (protocol R7.18 to
 R7.26). The crate's own [README](../unbrowse-node/crates/net/README.md) is the short form of the first half of this
 page.
 
@@ -32,7 +32,7 @@ page.
 
 ## 1. The swarm and its protocols
 
-`Net::start_with` (`crates/net/src/node.rs`) builds one libp2p 0.57 swarm under the node's Ed25519 key. The
+`Net::start_with` (`crates/net/src/node/mod.rs`) builds one libp2p 0.57 swarm under the node's Ed25519 key. The
 transports are TCP with Noise and Yamux, and QUIC. Connections idle for 120 s are closed.
 
 | Protocol | Name | What it carries | Bounds |
@@ -115,7 +115,7 @@ ground for (`peers::key_for`). A node always runs as index 0 (`peers::INDEX`).
 ([OPERATIONS.md §2](OPERATIONS.md#2-cutting-a-release)). A released node takes it as the network's
 minimum (`update::network_minimum`). Identify tells each peer the other's release; one older than the minimum, or one
 that doesn't say, is refused and disconnected, whatever its admission said, until Identify says it is new enough
-(`too_old`, `event_of`). A node that is itself older stays off the network until it has updated (`main.rs`
+(`too_old`, `event_of`). A node that is itself older stays off the network until it has updated (`boot.rs`
 `join_peers`, `update::below_minimum`). Nor does a node join before its chain, Settlement and root key are ready
 (`health::to_join`), so it announces and serves nothing it couldn't be paid for; `GET /v1/health` says which part it
 waits on. A build the release didn't make (`UNBROWSE_RELEASE` unset, as on a devnet)
@@ -223,7 +223,7 @@ noted as it kept them, `State::recorded`), takes it out of the routing table and
 `Unreachable` for it until it opens a connection after the goodbye and is admitted again. Its old connections need not
 have closed by then: a node that stops and starts again at once can connect before the peer has seen the old ones end. The node then saves its
 table and ends its swarm. Graceful stops: SIGTERM (a service stop, a logout), SIGINT, SIGHUP, and on Windows Ctrl-C,
-console close and shutdown (`main.rs` `stop_asked`); and an update's hand-over to the next release (`update::run`).
+console close and shutdown (`boot.rs` `stop_asked`); and an update's hand-over to the next release (`update::run`).
 The window's quit leaves the node running, by design.
 
 **A crash** says nothing. Its records stand on the peers that hold them until they lapse, at most `provider_ttl` (an
@@ -520,7 +520,7 @@ node does, so an agent may still see network routes it can't fetch.
 
 | Where | What | Written by |
 |---|---|---|
-| ERC-8004 registry, once per owner | `register(agentURI)`: the registration file, a data URI with the node's name (the machine's host name, `main.rs` `host_name`) and its trust models | `erc8004::ensure` |
+| ERC-8004 registry, once per owner | `register(agentURI)`: the registration file, a data URI with the node's name (the machine's host name, `node.rs` `host_name`) and its trust models | `erc8004::ensure` |
 | ERC-8004 metadata | `unbrowse.registeredAt` (the registering block), `unbrowse.peerId` (a JSON array, index 0), `unbrowse.addrs` (the matching address lists), `unbrowse.version` | `erc8004::ensure`, `erc8004::publish` |
 | `setAgentURI` | the registration file again, with the libp2p endpoint `<first address>/p2p/<peer id>` | `erc8004::publish` |
 | Node ad, `~/.unbrowse-network/<address>.json` | wallet address, the local agent API endpoint `http://127.0.0.1:<port>`, host name, peer ID, peer addresses | `network::advertise`, `advertise_peer` |
@@ -553,7 +553,7 @@ first is reported as failed, so nothing the node records for it (a claim mark, `
 finalizes each block as it commits it, so there this is a read or two after the receipt. A write the key can't pay for
 isn't sent (`chain::short_of`).
 
-**Boot steps** (`main.rs`). Each retries on a wait that starts at 2 s and doubles to 120 s (`BOOT_RETRY`,
+**Boot steps** (`boot.rs`). Each retries on a wait that starts at 2 s and doubles to 120 s (`BOOT_RETRY`,
 `BOOT_RETRY_MAX`), saying why on the log meanwhile:
 
 | Step | On failure |
