@@ -2065,7 +2065,9 @@ fn agent_cap_cli(args: &[String]) -> i32 {
     }
 }
 
-/// Whether the node joins the peer network: the current terms acknowledged, and the owner not keeping it off.
+/// Whether the node joins the peer network: the current terms acknowledged, and the owner not keeping it off. What
+/// joins, announces, lists, grants or reports goes by it; the chain pass (`claim_loop`) never does, by the owner's
+/// rule (`chain_pass_runs`): off the network the node still claims, stakes, witnesses and tops up.
 pub fn network_on() -> bool {
     terms::standing(&store::load_settings()) == terms::Standing::Joins
 }
@@ -3699,17 +3701,31 @@ async fn watch_what_it_took(n: &Arc<Node>) {
     }
 }
 
-/// Claims what is due (`chain::claim_due`), reprices and holds once a minute, whenever the identity is unlocked and
-/// Settlement can be used: on the peer network or off it, since what agents paid for is claimed either way (holding
-/// does nothing off it, finding no routes to hold). Where Settlement couldn't be used at start, it is looked for again: soon after the RPC didn't
-/// answer, rarely after it said there's none.
+/// Whether the chain pass (`claim_loop`) runs: whenever the identity is unlocked, on the peer network or off it. The
+/// owner decided this (audit TRUST-03.6): switching the node off the network keeps what it shares on this machine, and
+/// leaves its chain work running, since stopping it would lose what is already earned or staked. Claims of what agents
+/// paid run before their window closes, `autostake` keeps the security hold's stake, `witness` finishes the domain
+/// rounds that drew this wallet (a commit never revealed loses its fee and can burn the requester's deposit) and
+/// `top_up` keeps the deposit funded.
+/// Every standing is named, so a new one has to say whether it stops the pass.
+fn chain_pass_runs(unlocked: bool, standing: terms::Standing) -> bool {
+    match standing {
+        terms::Standing::Joins | terms::Standing::KeptOff | terms::Standing::TermsDue => unlocked,
+    }
+}
+
+/// Claims what is due (`chain::claim_due`), reprices and holds once a minute, whenever `chain_pass_runs` says so and
+/// Settlement can be used: on the peer network or off it (holding does nothing off it, finding no routes to hold).
+/// Where Settlement couldn't be used at start, it is looked for again: soon after the RPC didn't answer, rarely after it
+/// said there's none.
 async fn claim_loop(n: &Arc<Node>) {
     const NONE_DEPLOYED_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
     let mut wait = BOOT_RETRY;
     #[allow(unused_variables, unused_assignments)]
     let mut failed_before = false;
     loop {
-        if !n.unlocked() {
+        // The network switch is read here only to show it stops nothing (`chain_pass_runs`).
+        if !chain_pass_runs(n.unlocked(), terms::standing(&store::load_settings())) {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             continue;
         }
@@ -4379,6 +4395,20 @@ mod tests {
         store::update_route("listed-1", |r| r.listing.as_mut().unwrap().live = false).unwrap();
         delete_route("listed-1".into()).unwrap();
         assert!(store::load_route("listed-1").is_none());
+    }
+
+    /// The owner's rule (TRUST-03.6): the switch that keeps a node off the network keeps its chain work running, so
+    /// claims, staking, witness duties and top-ups go on; only a locked identity holds the pass back.
+    #[test]
+    fn the_chain_pass_runs_while_the_node_is_off_the_network() {
+        store::scratch_home("chain-pass-off");
+        accept_terms(true).unwrap();
+        assert!(!network_on(), "kept off the network");
+        assert!(chain_pass_runs(true, terms::standing(&store::load_settings())), "the pass runs off the network");
+        for standing in [terms::Standing::Joins, terms::Standing::KeptOff, terms::Standing::TermsDue] {
+            assert!(chain_pass_runs(true, standing), "{standing:?}: runs once unlocked");
+            assert!(!chain_pass_runs(false, standing), "{standing:?}: waits while locked");
+        }
     }
 
     #[test]
