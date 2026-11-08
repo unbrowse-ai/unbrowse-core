@@ -979,7 +979,7 @@ const FINGERPRINT_PROBE: &str = r#"(() => {
 })();"#;
 
 /// The sample the page left: what the probe recorded, and the fields every fingerprint script reads.
-const FINGERPRINT_READ: &str = "JSON.stringify(Object.assign({}, window.__unbrowse_fp || {}, {screen: {width: screen.width, height: screen.height, availWidth: screen.availWidth, availHeight: screen.availHeight, colorDepth: screen.colorDepth, pixelDepth: screen.pixelDepth}, dpr: devicePixelRatio, lang: navigator.language, langs: navigator.languages, platform: navigator.platform, vendor: navigator.vendor, cores: navigator.hardwareConcurrency, touch: navigator.maxTouchPoints, tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), ua: navigator.userAgent}))";
+const FINGERPRINT_READ: &str = "JSON.stringify(Object.assign({}, window.__unbrowse_fp || {}, {screen: {width: screen.width, height: screen.height, availWidth: screen.availWidth, availHeight: screen.availHeight, colorDepth: screen.colorDepth, pixelDepth: screen.pixelDepth}, dpr: devicePixelRatio, lang: navigator.language, langs: navigator.languages, platform: navigator.platform, vendor: navigator.vendor, cores: navigator.hardwareConcurrency, touch: navigator.maxTouchPoints, tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), ua: navigator.userAgent, uaData: (navigator.userAgentData ? { brands: (navigator.userAgentData.brands || []).map((b) => ({ brand: b.brand, version: b.version })), mobile: !!navigator.userAgentData.mobile, platform: navigator.userAgentData.platform } : null)}))";
 
 /// The walk itself, in the page session the mint chose.
 async fn walk_tab(

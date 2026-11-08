@@ -59,6 +59,19 @@ pub(crate) fn is_browser_header(name: &str) -> bool {
     BROWSER_HEADERS.contains(&name) || name.starts_with("sec-")
 }
 
+/// The browser's own shape that a call is judged by, kept on the route as the walk's own word: the client hints it sent
+/// (`sec-ch-ua*`, including the high-entropy ones a site asked for with `Accept-CH`), its fetch metadata, its priority,
+/// and the languages it accepted. A replay presents the shape the site was shown, never a guess.
+///
+/// Not carried, because they are not the client's shape: `cookie` (the session's, from the jar), the transport's own
+/// framing (`host`, `content-length`, `connection`, `accept-encoding`), and `user-agent` (the identity the transport
+/// presents, measured against the minting browser).
+pub(crate) fn is_carried_browser_header(name: &str) -> bool {
+    matches!(name, "accept" | "accept-language" | "priority" | "dnt" | "upgrade-insecure-requests" | "cache-control" | "pragma")
+        || name.starts_with("sec-ch-")
+        || name.starts_with("sec-fetch-")
+}
+
 /// What a request body is, decided by its content: a site may label a JSON body
 /// `application/x-www-form-urlencoded` (Algolia's client does) and its server
 /// still parses the JSON, so the declared type alone can't be trusted.
@@ -159,7 +172,9 @@ pub fn slots(ex: &Exchange) -> Vec<Slot> {
     }
     for (k, v) in &ex.request_headers {
         let k = k.to_ascii_lowercase();
-        if !is_browser_header(&k) {
+        // The browser's own shape rides with the call (its hints, fetch metadata, priority, languages); the rest of
+        // what a browser adds on its own (the session's cookie, the transport's framing) does not.
+        if !is_browser_header(&k) || is_carried_browser_header(&k) {
             out.push(Slot { loc: Loc::Header(k), value: v.clone() });
         }
     }

@@ -15,7 +15,7 @@ on the call path, and the order to remove it, with a measurable exit for each ph
 | browser launches per call, across the test bank | not measured; some sites open one per call (Trip.com's signing bridge) | **≤ 0.02**, and 0 for a warm route whose credential is alive |
 | warm call latency, median | 0.1–4 s on routes with no browser step; 22 s on Trip.com (page bridge) | **< 3 s** median, no browser on the path |
 | calls one browser visit buys on a walled site | 1 credential until its `Max-Age` | **hundreds**, bounded only by the credential's life |
-| sites that never answer without a browser | eBay, OpenTable (headless) | unchanged: the wall is the wall; they cost one headed visit, or nothing |
+| sites that never answer without a browser | none measured so far: eBay's and OpenTable's refusals were address shapes (`/` vs `/sch/…`, `/s?` vs `/s/?`), not clients. A site that refuses every shape is still the wall | the wall costs one headed visit, or nothing |
 
 "Browserless" never means "spoof the client". It means the node is the client: a Chrome-shaped transport, the
 session a real browser earned, and the page's own producers re-run with the page's own state.
@@ -27,7 +27,7 @@ Everything a site checks about "is this the same client" is one of three things,
 | Kind | Examples | How it is kept |
 |---|---|---|
 | **State** | cookies, clearance, csrf/meta tokens, `localStorage`/`sessionStorage` | stored in the jar (`.json`, `.scope`, `.meta`, `.storage`) and re-derived on staleness (`refresh_session`) |
-| **Profile** | UA, client hints, header order, TLS/JA4, H2 settings | reproduced deterministically by `ChromeFetch`, measured against the minting browser |
+| **Profile** | UA, client hints, header order, TLS/JA4, H2 settings | reproduced deterministically by `ChromeFetch`, measured against the minting browser; the hints are the ones the mint recorded (`navigator.userAgentData`) |
 | **Address** | source IP | per-site egress pin: the browser and the calls leave through one SOCKS5 upstream |
 | **Sample** | canvas, WebGL, audio, screen, navigator, timezone | *missing*: capture at mint into `jars/<host>.json.fp`, feed the signing sandbox |
 
@@ -38,8 +38,8 @@ The fourth row is the gap that keeps the page bridge on the call path.
 | Site | What happens | Why |
 |---|---|---|
 | Trip.com | route learned (`POST …/FlightListSearchSSE`), warm call returns 79–85 itineraries in **22 s** | the signing sandbox misses the first signed call, turns itself off, and the **page bridge opens a browser page per call** |
-| eBay | learn refused headless (Radware 403); headed leaves a browser "for verification" | the door is met before a route exists |
-| OpenTable | learn refused headless (Akamai) | as above |
+| eBay | **the wall was a URL shape, not the client**: `https://ebay.com/` and the homepage redirect answer Radware's 403 to anyone, while the search path (`/sch/i.html?_nkw=…`) served a fresh headless browser. Learned and called browserless: the second query (`rtx 5090`) came back `how: called` with real listings. After a dozen walks in a row the address itself was flagged — every client, including the owner's profile, now gets the 403 from this IP — so the route is right and the refusal is the site's rate limit, lifted by time or a pinned egress | `Trace::door` would have called this a door and it isn't one: a URL the site refuses is not the same as a client it refuses |
+| OpenTable | **the wall was `/s` vs `/s/`**: Akamai denies `/s?covers=…` at the edge (a bare `Access Denied`, no challenge) and serves `/s/?covers=…`. With the owner's own Chrome profile attached (`UNBROWSE_CDP`, a real visit) the walk learned the page route `/s/?covers={covers}&term={term}&dateTime={dateTime}` — the results are the page's `__INITIAL_STATE__` — and the next call (`term=Manchester`) answered `how: called` with **50 restaurants** and their names. The GraphQL `RestaurantsAvailability` call is picked over `Autocomplete` when the walk makes it; its replay answered 400 because a value the walk had at an array index could not be produced and the body went out with a `null` in the list — the engine now refuses that request (`SourceMissing`) instead of sending it (the hole-in-a-list rule, below). The page is the answer the site actually gives for this goal | the suggestions echo the term and hold more records; counting them picked the wrong call |
 | Carousell | 49 listings, cold 1.9 s / warm 2.2 s, no browser | values are derived from the page; no script producer |
 | Lazada | warm 0.6 s; before `refresh_session` a stale cookie opened a browser (12.6 s) | fixed: stale sessions are re-minted over HTTP from the root page |
 | HN (control) | 131 ms | plain route |
@@ -114,6 +114,20 @@ A wall is often the transport and headers, not a token.
 
 - Client hints (`sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform`), `priority`, and the `Accept`/`sec-fetch-*`
   shape for script calls — read from the minting browser, not guessed.
+  *Built for the low-entropy hints*: the mint's probe records `navigator.userAgentData` (brand list in the browser's
+  own order, mobile flag, platform) in the fingerprint sample, the sandbox presents it to the page's own code
+  (including `getHighEntropyValues`), and `ChromeFetch` sends the three headers on every request it makes — a
+  Chrome-shaped ClientHello with no `sec-ch-ua` was a Chrome that never existed. A route's own headers win; a sample
+  from a mint that recorded none sends nothing. Gates `http.rs::the_client_hints_are_the_browsers_own`,
+  `http.rs::a_routes_own_hint_shape_wins_over_the_browsers_default`,
+  `sandbox.rs::the_client_hints_a_browser_reports_are_the_walks`.
+  *Also built*: the walk's own browser-shape headers ride the route as constants — `accept`, `accept-language`,
+  `priority`, `sec-fetch-*`, `sec-ch-ua*` including the high-entropy values a site asked for with `Accept-CH`, and
+  `dnt`/`cache-control`/`pragma`. `slots` keeps them out of the session's reach (not the jar's) and `classify` holds
+  them constant, so a replay presents what the site was shown instead of guessing; the transport's `user-agent`, the
+  jar's `cookie` and the framing headers (`host`, `content-length`, `connection`, `accept-encoding`) stay theirs.
+  Gate: `graph.rs::the_browsers_own_shape_rides_with_the_call`.
+  *Still open*: the measured header order/casing against a TLS echo page.
 - Verify header order and casing against the browser with a TLS/HTTP echo page (`UNBROWSE_TLS_DEBUG`), the same way
   the JA4 is measured.
 - Cookies already go out longest-path-first, oldest-first, with expiry; keep the metadata in the jar.
@@ -178,8 +192,12 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
    `an_es_module_chunk_is_evaluated_as_a_module`.
 2. **A worker in the sandbox.** *Built*: `new Worker(url)` fetches the worker script over the same line, runs it in
    its own context (no DOM, its own messages, the page's `fetch`), and the calls it makes join the page's signed map;
-   messages posted before it loads are queued. Gate: `a_workers_message_signs_the_call`. `importScripts` inside a
-   worker is not yet wired.
+   messages posted before it loads are queued. Gate: `a_workers_message_signs_the_call`.
+   `importScripts` is *built* for the shape workers are written in: the literal URLs a worker names are fetched over
+   the same line before its body runs — including what those scripts name — and the calls execute at the moment the
+   worker makes them, once each, in its order. A URL the worker computes rather than writes is refused by name (the
+   line is asynchronous; a synchronous call can only read what was already fetched). Gate:
+   `a_workers_import_scripts_ride_the_line_and_run_in_order`.
 3. **A canvas rasterizer with the mint's fonts.** `node-canvas` seeded by the recorded sample: same fonts, same size,
    same antialiasing. Without it, a producer that draws new content gets a different hash than the browser.
 4. **WebGL strings and pixels.** `headless-gl` with the recorded `UNMASKED_VENDOR/RENDERER`, and a measurement of the
@@ -291,3 +309,28 @@ makes that once per TTL, not once per call.
 - **A stream's completeness beats its latency.** The event-stream read stops on `[DONE]`, the stream's end, 120 s, or
   60 s of silence — not on a short quiet mark. Trip.com computes the flight list for tens of seconds after its first
   event; a 2 s quiet cut the answer to the policy list alone.
+- **The call that names its own ask beats the one that echoes the words.** A GraphQL call names what it answers in its  address (`opname=RestaurantsAvailability`) and in its answer's keys (`data.availability`), not in its path
+  (`/dapi/fe/gql`); a search box's `Autocomplete` echoes the term and holds fifty suggestions against the answer's
+  three records. Counting records picked the suggestions. The rule now reads the answer's key names at any depth (a
+  stream's events too), and ranks a data call whose own address names the goal's subject ahead of one that only says
+  the words back. The subject excludes the words every goal and half the addresses carry (`search`, `find`, `list`),
+  so `/api/certified-search` names nothing. Gates:
+  `learn.rs::a_calls_own_answer_beats_a_suggestion_list_that_echoes_the_term`,
+  `learn.rs::a_list_that_says_no_word_of_the_search_is_not_its_answer` (kept: a widget that sends the term and answers a
+  list that names none of it is still no route),
+  `learn.rs::the_call_whose_records_say_back_the_search_wins`.
+- **A date and a time are pieces of the caller's ask.** A call carries `date: 2026-11-12` and `time: 19:00` beside
+  the page's `?dateTime=2026-11-12T19:00:00`; as constants, a call for another day asked for the walked one. A value
+  that is a piece of what the caller sent is now written again from their new value, at the same offset and length
+  (`Class::Piece`), when it sits in the caller's value once and is at least four characters. One-character values and
+  pieces that repeat (`2`, a year that appears twice) name no occurrence and stay as they were. Gates:
+  `graph.rs::a_date_and_a_time_are_pieces_of_what_the_caller_asked`,
+  `graph.rs::a_piece_of_a_caller_value_must_sit_there_once`,
+  `replay.rs::a_piece_of_the_callers_value_is_written_from_what_they_send_now`.
+- **A hole in a list is not a narrower call.** A value the walk put at an array's index and a call could not produce
+  (its source moved, or the site's state no longer holds it) used to go out as `null` in the list: OpenTable reads a
+  `restaurantIds` list with a hole as a malformed call and answers **400**, and the edge's refusal looked like the
+  client's. The body builder now refuses the step and names the value and the response that should have held it
+  (`SourceMissing`), so the route heals or goes to the browser instead of sending a request the walk never made. An
+  object key left null still goes as the template had it (a site may read it as absent). Gate:
+  `replay.rs::a_hole_in_a_list_is_not_the_request_the_walk_sent`.
