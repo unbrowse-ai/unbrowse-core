@@ -34,6 +34,11 @@ pub struct MintedSession {
     /// The page's `sessionStorage`, the same way.
     #[serde(default)]
     pub session_storage: HashMap<String, String>,
+    /// What the page's own code saw when it fingerprinted the browser: canvas output, WebGL parameters, screen and
+    /// navigator fields, timezone. A signing bridge puts this in front of the page's scripts, so a producer that
+    /// samples the environment computes the values the browser did, not a generic shim's.
+    #[serde(default)]
+    pub fingerprint: Option<serde_json::Value>,
 }
 
 impl MintedSession {
@@ -961,6 +966,21 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     walked
 }
 
+/// Runs before the page's own scripts: records what they fingerprint the browser with — a canvas drawn and read
+/// back, a WebGL parameter, the image data behind a canvas hash. A signing bridge replays these, so the page's
+/// producer sees the same sample the walk's browser showed it.
+const FINGERPRINT_PROBE: &str = r#"(() => {
+  const fp = (window.__unbrowse_fp = window.__unbrowse_fp || { canvas: [], webgl: {}, pixels: null });
+  const keep = (v) => { try { if (typeof v === 'string' && v.length && fp.canvas.length < 4 && fp.canvas.indexOf(v) < 0) fp.canvas.push(v); } catch (e) {} };
+  try { const t = HTMLCanvasElement.prototype.toDataURL; HTMLCanvasElement.prototype.toDataURL = function () { const v = t.apply(this, arguments); keep(v); return v; }; } catch (e) {}
+  try { const g = CanvasRenderingContext2D.prototype.getImageData; CanvasRenderingContext2D.prototype.getImageData = function () { const v = g.apply(this, arguments); try { if (!fp.pixels && v && v.data) { fp.pixels = Array.from(v.data.slice(0, 64)); fp.pixelsAt = [v.width, v.height]; } } catch (e) {} return v; }; } catch (e) {}
+  try { const p = WebGLRenderingContext.prototype.getParameter; WebGLRenderingContext.prototype.getParameter = function (n) { const v = p.call(this, n); try { fp.webgl[String(n)] = (v && v.length !== undefined) ? Array.from(v) : v; } catch (e) {} return v; }; } catch (e) {}
+  try { const p = WebGL2RenderingContext.prototype.getParameter; WebGL2RenderingContext.prototype.getParameter = function (n) { const v = p.call(this, n); try { fp.webgl[String(n)] = (v && v.length !== undefined) ? Array.from(v) : v; } catch (e) {} return v; }; } catch (e) {}
+})();"#;
+
+/// The sample the page left: what the probe recorded, and the fields every fingerprint script reads.
+const FINGERPRINT_READ: &str = "JSON.stringify(Object.assign({}, window.__unbrowse_fp || {}, {screen: {width: screen.width, height: screen.height, availWidth: screen.availWidth, availHeight: screen.availHeight, colorDepth: screen.colorDepth, pixelDepth: screen.pixelDepth}, dpr: devicePixelRatio, lang: navigator.language, langs: navigator.languages, platform: navigator.platform, vendor: navigator.vendor, cores: navigator.hardwareConcurrency, touch: navigator.maxTouchPoints, tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), ua: navigator.userAgent}))";
+
 /// The walk itself, in the page session the mint chose.
 async fn walk_tab(
     client: &std::sync::Arc<crate::cdp::client::CdpClient>,
@@ -987,6 +1007,17 @@ async fn walk_tab(
             Some(&session_id),
         )
         .await?;
+    // The probe goes in before any page script, so the page's own fingerprinting is what is recorded.
+    if let Err(e) = client
+        .send_command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            Some(serde_json::json!({ "source": FINGERPRINT_PROBE })),
+            Some(&session_id),
+        )
+        .await
+    {
+        eprintln!("[mint] the fingerprint probe wasn't installed: {e}");
+    }
 
     // The browser's own identity, before the page reads it: a launch mode is
     // not a product, and a page that can see the mode knows the session is
@@ -1376,6 +1407,19 @@ async fn walk_tab(
         out
     };
     let (local_storage, session_storage) = (pairs("local"), pairs("session"));
+    // What the page's own code saw when it fingerprinted the browser, for a signing bridge to put back in front of
+    // it. A page that never looked leaves none.
+    let fingerprint = client
+        .send_command(
+            "Runtime.evaluate",
+            Some(serde_json::json!({ "expression": FINGERPRINT_READ, "returnByValue": true })),
+            Some(&session_id),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .filter(|v| v.as_object().is_some_and(|o| o.len() > 0));
 
     // Harvest: the cookies the browser would send are the session.
     let cookies = client
@@ -1385,6 +1429,7 @@ async fn walk_tab(
     let mut session = MintedSession::default();
     session.local_storage = local_storage;
     session.session_storage = session_storage;
+    session.fingerprint = fingerprint;
     // Only the cookies the browser would send to the walked page: the browser also holds every frame's and every
     // other site's, and sent along they swell the request past what the site accepts.
     let host = url::Url::parse(&opts.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();

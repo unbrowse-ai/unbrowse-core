@@ -54,6 +54,9 @@ pub struct RouteClient {
     /// beside the jar (`storage_path`). A signing bridge boots the page's own scripts with this, or a bundle that
     /// keeps its key or a nonce there signs for a page it never saw.
     storage: crate::sandbox::Storage,
+    /// What the page's own code saw when it fingerprinted the browser (canvas, WebGL, screen, navigator, timezone),
+    /// kept beside the jar (`fingerprint_path`): a producer that samples the environment gets the same sample back.
+    fingerprint: serde_json::Value,
     /// Whether a route this node didn't learn itself may open its browser to mint its own session: the owner's
     /// setting, off unless they turn it on. With it off, a shared route runs browserless only.
     shared_mint: bool,
@@ -94,7 +97,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), shared_mint: false, used_browser: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None }
+        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -266,6 +269,8 @@ impl RouteClient {
             // What the page had in front of it: a signing bridge boots the page's scripts with this, so a bundle that
             // keeps a key or a nonce there signs what this call asks.
             self.storage = unbrowse_files::JAR.read_at(&storage_path(dir, &host)).ok().flatten().unwrap_or_default();
+            // And what its own code saw when it fingerprinted the browser.
+            self.fingerprint = unbrowse_files::JAR.read_at(&fingerprint_path(dir, &host)).ok().flatten().unwrap_or(serde_json::Value::Null);
         }
     }
 
@@ -314,6 +319,22 @@ impl RouteClient {
             self.loaded_scope = None;
         }
         self.save_meta(&dir, &host);
+    }
+
+    /// Writes the fingerprint sample beside the jar after a heal: the page the bridge boots sees the browser the walk
+    /// that just minted the session used.
+    fn save_fingerprint(&self) {
+        let (Some(dir), Some(host)) = (self.store.clone(), self.host()) else { return };
+        let path = fingerprint_path(&dir, &host);
+        if self.fingerprint.is_null() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        if unbrowse_files::JAR.writable(&path).is_ok() {
+            if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&self.fingerprint) {
+                let _ = unbrowse_files::private::write(&path, &json);
+            }
+        }
     }
 
     /// Writes the page's storages beside the jar after a heal: the page the signing bridge boots is the one the walk
@@ -599,6 +620,10 @@ impl RouteClient {
             self.storage.session.extend(sighting.session.session_storage.clone());
             self.save_storage();
         }
+        if let Some(fp) = sighting.session.fingerprint.clone().filter(|v| !v.is_null()) {
+            self.fingerprint = fp;
+            self.save_fingerprint();
+        }
         merge_sighting(&mut self.jar, home.as_deref(), &root, sighting.session, &minted_tokens(&self.graph), &mut self.jar_domains);
         // What the sighting changed may be only the session (a door's credential): the same chain, called again with
         // it, is the cheapest answer. Only a chain that still fails is rebuilt from the sighting. Nothing was sent by
@@ -665,6 +690,7 @@ impl RouteClient {
             jar_domains: std::mem::take(&mut self.jar_domains),
             cookie_meta: std::mem::take(&mut self.cookie_meta),
             storage: std::mem::take(&mut self.storage),
+            fingerprint: std::mem::take(&mut self.fingerprint),
             session_steps,
             walled: HashSet::new(),
             refused_on_the_walk: graph.steps.iter().filter(|s| s.status == 403).map(|s| s.exchange).collect(),
@@ -691,6 +717,7 @@ impl RouteClient {
         self.jar_domains = runner.jar_domains;
         self.cookie_meta = runner.cookie_meta;
         self.storage = runner.storage;
+        self.fingerprint = runner.fingerprint;
         self.browser = runner.browser;
         self.save_jar();
         let run = match run {
@@ -769,6 +796,8 @@ struct Runner {
     /// What the page had in front of it when the route was learned: the signing bridge boots the page's scripts
     /// with this, so a bundle that keeps a key or a nonce there signs what this call asks.
     storage: crate::sandbox::Storage,
+    /// The browser the page's own code saw, for a producer that samples the environment.
+    fingerprint: serde_json::Value,
     /// Steps that only carry session values, by exchange, with the names they
     /// serve: answered from the store, never the network.
     session_steps: HashMap<usize, Vec<String>>,
@@ -949,7 +978,7 @@ impl Fetch for Runner {
             let asked = self.with_session_cookies(req);
             let cookies = asked.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone()).unwrap_or_default();
             let html = self.page_html.as_deref().unwrap_or_default();
-            match crate::sandbox::sign(&bundle, &page, req, &cookies, &self.storage, html) {
+            match crate::sandbox::sign(&bundle, &page, req, &cookies, &self.storage, html, &self.fingerprint) {
                 Some(signed) => { eprintln!("   [sign] sandbox signed {} {}", req.method, req.url.path()); return Some(signed) }
                 None => {
                     eprintln!("   [sign] sandbox made no matching call for {} {}", req.method, req.url.path());
@@ -1171,6 +1200,12 @@ impl CookieMeta {
         let order = meta.get(&change.name).map_or_else(|| meta.values().map(|m| m.order).max().unwrap_or(0) + 1, |m| m.order);
         CookieMeta { path: change.path.clone(), expires: change.expires, order }
     }
+}
+
+/// What the page's own code saw when it fingerprinted the browser, kept beside the jar: a signing bridge puts it in
+/// front of the page's scripts.
+pub fn fingerprint_path(dir: &std::path::Path, jar_name: &str) -> PathBuf {
+    dir.join(format!("{jar_name}.json.fp"))
 }
 
 /// Where a jar's cookie metadata is kept, beside the jar and its scope: `.json.meta`, a suffix that keeps it out of
@@ -1774,6 +1809,7 @@ mod tests {
             page_html: None,
             egress: crate::egress::Egress::Own,
             used_browser: Default::default(),
+            fingerprint: serde_json::Value::Null,
             signed: std::cell::RefCell::new(HashMap::new()),
             page_read: std::cell::Cell::new(false),
             sandbox_off: std::cell::Cell::new(false),

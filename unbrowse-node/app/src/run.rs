@@ -44,6 +44,10 @@ pub struct CallResult {
     /// the list ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub more: Option<HashMap<String, String>>,
+    /// Whether the call opened the node's browser at all (a heal, a walled step or a signing page). The measure the
+    /// browserless work is judged by: a warm route should answer with this false.
+    #[serde(default)]
+    pub browser: bool,
 }
 
 /// How much answer a reply carries. An answer over it is cut down, never silently: the reply's `truncated` says
@@ -185,6 +189,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // Whether a route this node didn't learn opened its browser to mint its own session: the owner's setting let it,
     // and the activity log says so.
     let mut foreign_minted = false;
+    // Whether the call opened a browser at all, for any route: the browserless measure.
+    let mut browser_used = false;
     // A failure comes back twice: as the caller is told it, and whole, for the owner's log; and a third time as its
     // variant and status alone (`failure_variant`), the only words of it a bug report may carry.
     let mut refused = None;
@@ -261,7 +267,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let asks_again = answer.as_ref().ok().is_some_and(|v| crate::setups::load(&site).iter().any(|s| s.asked_by(v)));
             crate::setups::judged_by_the_call(&site, who, answer.is_ok() && !asks_again);
         }
-        foreign_minted = !own && client.used_browser();
+        browser_used = client.used_browser();
+        foreign_minted = !own && browser_used;
         rewalked = answer.is_err() && serde_json::to_value(client.graph()).ok() != serde_json::to_value(&route.graph).ok();
         healed = client.healed().cloned();
         if let Err(unbrowse_learn::ReplayError::Refused(why) | unbrowse_learn::ReplayError::RefusedHop(why)) = &answer {
@@ -363,7 +370,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         tx: None,
         note: whole,
     });
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used })
 }
 
 /// Whether a call of `route` may change the site: any step that writes makes it a write, as the client that runs it
@@ -713,7 +720,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);

@@ -63,6 +63,7 @@ class XHR {
   getAllResponseHeaders() { return ''; }
   addEventListener() {}
 }
+const F = spec.fingerprint || {};
 const store = (seed) => {
   const m = new Map(Object.entries(seed || {}));
   return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => void m.set(k, text(v)), removeItem: (k) => void m.delete(k), clear: () => m.clear(), key: (i) => Array.from(m.keys())[i] ?? null, get length() { return m.size; } };
@@ -137,6 +138,29 @@ const elementOf = (el) => {
 const q = (sel) => { const el = tags.find((t) => matches(t, sel)); return el ? elementOf(el) : null; };
 const qa = (sel) => tags.filter((t) => matches(t, sel)).map(elementOf);
 const el = () => ({ style: {}, dataset: {}, setAttribute: noop, getAttribute: () => null, appendChild: noop, removeChild: noop, addEventListener: noop, removeEventListener: noop, querySelector: (s) => q(s), querySelectorAll: (s) => qa(s), insertBefore: noop, contains: () => false, getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }) });
+// A canvas is what the page's own code saw it draw: its output is the strings the walk's probe recorded, and a WebGL
+// parameter answers what the browser answered. A producer that hashes the drawing gets the browser's hash back.
+const webglOf = () => ({
+  getParameter: (n) => (F.webgl && F.webgl[String(n)] !== undefined ? F.webgl[String(n)] : null),
+  getExtension: () => null,
+  getSupportedExtensions: () => [],
+  getShaderPrecisionFormat: () => ({ precision: 23, rangeMin: 127, rangeMax: 127 }),
+});
+const ctx2d = () => ({
+  fillRect: noop, fillText: noop, strokeText: noop, clearRect: noop, beginPath: noop, moveTo: noop, lineTo: noop, stroke: noop, fill: noop, arc: noop,
+  measureText: (t) => ({ width: text(t).length * 7 }),
+  getImageData: () => ({ data: new Uint8ClampedArray(F.pixels || []), width: (F.pixelsAt && F.pixelsAt[0]) || 0, height: (F.pixelsAt && F.pixelsAt[1]) || 0 }),
+  createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+});
+const canvasEl = () => {
+  const c = el();
+  c.width = 300; c.height = 150;
+  c.getContext = (k) => (String(k).toLowerCase().indexOf('webgl') === 0 ? webglOf() : ctx2d());
+  c.toDataURL = () => (F.canvas && F.canvas[0]) || 'data:,';
+  c.toBlob = (f) => { try { f(null); } catch (_) {} };
+  return c;
+};
+const create = (tag) => (String(tag).toLowerCase() === 'canvas' ? canvasEl() : el());
 const g = {
   console: { log: noop, warn: noop, error: noop, info: noop, debug: noop },
   require, Buffer,
@@ -144,10 +168,10 @@ const g = {
   URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, Buffer, process: { env: {}, nextTick: (f) => setTimeout(f, 0) },
   crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
-  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'complete', location: loc(spec.pageUrl), createElement: el, createTextNode: () => ({}), head: el(), body: el(), documentElement: el(), addEventListener: noop, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), writes: [] },
-  navigator: { userAgent: spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: 'en-SG', languages: ['en-SG', 'en'], platform: 'MacIntel', vendor: 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: 8, maxTouchPoints: 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 } },
-  screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1055, colorDepth: 24, pixelDepth: 24 },
-  innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 800, devicePixelRatio: 2, screenX: 0, screenY: 0,
+  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'complete', location: loc(spec.pageUrl), createElement: create, createTextNode: () => ({}), head: el(), body: el(), documentElement: el(), addEventListener: noop, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), writes: [] },
+  navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 } },
+  screen: { width: (F.screen && F.screen.width) || 1920, height: (F.screen && F.screen.height) || 1080, availWidth: (F.screen && F.screen.availWidth) || 1920, availHeight: (F.screen && F.screen.availHeight) || 1055, colorDepth: (F.screen && F.screen.colorDepth) || 24, pixelDepth: (F.screen && F.screen.pixelDepth) || 24 },
+  innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 800, devicePixelRatio: F.dpr || 2, screenX: 0, screenY: 0,
   chrome: { runtime: {}, loadTimes: noop, csi: noop, app: { isInstalled: false } },
   history: { length: 1, state: null, pushState: noop, replaceState: noop, back: noop, forward: noop, go: noop },
   localStorage: store(spec.localStorage), sessionStorage: store(spec.sessionStorage),
@@ -196,13 +220,15 @@ pub struct Signed {
 /// whole request travels back, not just its headers. None when the runtime is missing or no such call is made.
 /// `storage` is what the page had in front of it when it signed (its `localStorage` and `sessionStorage`, carried on
 /// the session): a bundle that keeps its key or a nonce there reads it back here.
-pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str) -> Option<Signed> {
-    sign_with(runtime().as_deref(), SETTLE_MS, bundle, page_url, asked, cookies, storage, html)
+#[allow(clippy::too_many_arguments)]
+pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value) -> Option<Signed> {
+    sign_with(runtime().as_deref(), SETTLE_MS, bundle, page_url, asked, cookies, storage, html, fingerprint)
 }
 
 /// The same, in a named runtime with the page's scripts given `settle_ms` to boot: the seam tests use it directly so
 /// no test has to change the process's environment under another.
-pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str) -> Option<Signed> {
+#[allow(clippy::too_many_arguments)]
+pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value) -> Option<Signed> {
     let program = program?;
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -215,6 +241,7 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
             "localStorage": storage.local,
             "sessionStorage": storage.session,
             "html": html,
+            "fingerprint": fingerprint,
             "settleMs": settle_ms,
             "scriptMs": settle_ms,
         });
@@ -276,7 +303,7 @@ mod tests {
             })();
         "#.into())];
         let asked = request("POST", "https://shop.example/api/search", Some(r#"{"q":"kettle"}"#));
-        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "", &Storage::default(), "").expect("the page's signed call");
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null).expect("the page's signed call");
         assert_eq!(signed.url, "https://shop.example/api/search");
         assert_eq!(signed.body.as_deref(), Some(&b"{\"q\":\"kettle\"}".to_vec()[..]));
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
@@ -303,7 +330,7 @@ mod tests {
         "#.into())];
         let storage = Storage { local: [("sign_key".to_string(), "k-9".to_string())].into(), session: Default::default() };
         let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "sid=1; nid=n-7", &storage, "").expect("the page's signed call");
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "sid=1; nid=n-7", &storage, "", &serde_json::Value::Null).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str()).unwrap_or_default();
         // The key and the nonce are what the page had in front of it; the last part says the page wrote a cookie of
         // its own and could read it back (an offset into the jar, never -1).
@@ -330,10 +357,39 @@ mod tests {
         "#.into())];
         let html = r#"<html><head><meta name="csrf-token" content="m-1"></head><body><script id="cfg" type="application/json">{"build":"b-2"}</script></body></html>"#;
         let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null).expect("the page's signed call");
         let got = |name: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-token"), Some("m-1"));
         assert_eq!(got("x-build"), Some("b-2"));
+    }
+
+
+    /// The page's own code reported the browser: a producer that hashes a canvas drawing, reads a WebGL parameter or
+    /// asks the screen and navigator gets the walk's browser back, not a generic shim's, so the token it signs is
+    /// consistent with the client that presents it.
+    #[test]
+    fn the_browser_the_page_saw_is_in_front_of_its_scripts() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (function () {
+                var c = document.createElement('canvas'); var u = c.toDataURL();
+                var gl = c.getContext('webgl'); var vendor = gl.getParameter(37445) || '';
+                fetch('/api/search', { method: 'POST', headers: { 'x-fp': u + '|' + vendor + '|' + screen.width + '|' + navigator.hardwareConcurrency }, body: '{}' });
+            })();
+        "#.into())];
+        let fp = serde_json::json!({
+            "canvas": ["data:image/png;base64,AAAA"],
+            "webgl": {"37445": "Apple GPU"},
+            "screen": {"width": 1440, "height": 900},
+            "cores": 10
+        });
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp).expect("the page's signed call");
+        let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-fp")).map(|(_, v)| v.as_str()).unwrap_or_default();
+        assert_eq!(sig, "data:image/png;base64,AAAA|Apple GPU|1440|10", "{:?}", signed.headers);
     }
 
     /// A page that makes no call at the path asked for answers nothing: the call then goes to the browser, as it
@@ -348,7 +404,7 @@ mod tests {
             fetch('/api/elsewhere', { method: 'POST', headers: { 'x-sig': 'other' }, body: '{}' });
         "#.into())];
         let asked = request("POST", "https://shop.example/api/search", Some(r#"{"q":"kettle"}"#));
-        assert!(sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "", &Storage::default(), "").is_none());
+        assert!(sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null).is_none());
     }
 
     /// No runtime, no answer: the bridge says so rather than guessing, and the step keeps going to the browser.
@@ -356,7 +412,7 @@ mod tests {
     fn no_runtime_answers_nothing() {
         let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), "fetch('/api/search')".into())];
         let asked = request("GET", "https://shop.example/api/search", None);
-        assert!(sign_with(None, 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "").is_none());
-        assert!(sign_with(Some("/nonexistent/signing-program"), 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "").is_none());
+        assert!(sign_with(None, 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null).is_none());
+        assert!(sign_with(Some("/nonexistent/signing-program"), 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null).is_none());
     }
 }

@@ -293,6 +293,18 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     } else {
         let _ = store::write_json(&storage_file, &unbrowse_files::JAR, &stored);
     }
+    // What the page's own code saw when it fingerprinted the browser: a signing bridge puts it back in front of the
+    // page's scripts, so a producer samples the browser that walked, not a generic one. A page that never looked
+    // leaves none.
+    let fingerprint_file = unbrowse_learn::client::fingerprint_path(&store::jars_dir(), &host);
+    match jar.fingerprint.clone().filter(|v| !v.is_null()) {
+        Some(fp) => {
+            let _ = store::write_json(&fingerprint_file, &unbrowse_files::JAR, &fp);
+        }
+        None => {
+            let _ = std::fs::remove_file(&fingerprint_file);
+        }
+    }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let site = walked_site(&trace.exchanges, &host);
     let view = view_of(&id, url, &site, &trace, jar.cookies.len());

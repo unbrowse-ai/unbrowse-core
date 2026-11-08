@@ -964,6 +964,9 @@
         "bounties": {
           "$ref": "#/types/BountyAsks"
         },
+        "browser": {
+          "type": "boolean"
+        },
         "network": {
           "type": "object",
           "properties": {
