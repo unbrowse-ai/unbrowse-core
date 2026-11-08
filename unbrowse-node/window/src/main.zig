@@ -128,9 +128,7 @@ pub fn main(init: std.process.Init) !void {
     const home = init.environ_map.get("HOME") orelse init.environ_map.get("USERPROFILE") orelse ".";
     var exe_buf: [1024]u8 = undefined;
     const n = std.process.executableDirPath(init.io, &exe_buf) catch 0;
-    try net.init(init.arena.allocator(), init.io, home, try init.arena.allocator().dupe(u8, exe_buf[0..n]));
-    net.gpa = gpa;
-    net.client.allocator = gpa;
+    try net.init(gpa, init.arena.allocator(), init.io, home, try init.arena.allocator().dupe(u8, exe_buf[0..n]));
 
     const app = try nanoui.App.create(init, .{ .name = "Unbrowse", .quit_on_last_window_closed = true });
     defer app.destroy();

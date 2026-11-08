@@ -34,7 +34,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         const res = ui.textField(c, &a.port_field, .{ .width = .{ .px = 120 } });
         const p = std.fmt.parseInt(u16, std.mem.trim(u8, a.port_field.text(), " "), 10) catch 0;
         const ok = p > 1023 and p != s.api_port;
-        if ((look.secondary(c, "Save port", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("api_port", .{ .integer = p });
+        if ((look.secondary(c, "Save port", .{ .disabled = !ok }) or (res.submitted and ok))) a.store.patchSettings("api_port", .{ .integer = p });
         r.end();
         f.end();
     }
@@ -216,7 +216,7 @@ fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
             const on = std.mem.eql(u8, mode, m[0]);
             const pressed = if (on) look.primary(c, m[1], .{}) else look.secondary(c, m[1], .{});
             if (pressed and !on) {
-                a.saveSetting("share_routes", .{ .string = m[0] });
+                a.store.patchSettings("share_routes", .{ .string = m[0] });
             }
         }
     }
@@ -241,7 +241,7 @@ fn paying(a: *App, c: *ui.Context, max: f64) void {
     const res = ui.textField(c, &a.max_fetch_field, .{ .width = .{ .px = 120 } });
     const n = amount(a.max_fetch_field.text());
     const ok = if (n) |v| v != max else false;
-    if ((look.secondary(c, "Save maximum", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("max_fetch_usdc", .{ .float = n.? });
+    if ((look.secondary(c, "Save maximum", .{ .disabled = !ok }) or (res.submitted and ok))) a.store.patchSettings("max_fetch_usdc", .{ .float = n.? });
 }
 
 /// Earn from routes I use (spec §74, §76.1 item 3): the most UNB the node stakes on the routes its agents pay for,
@@ -367,7 +367,7 @@ fn setExcluded(a: *App, now: []const []const u8, add: ?[]const u8, remove: ?[]co
     var arr: std.json.Array = .init(arena.allocator());
     for (now) |h| if (remove == null or !std.mem.eql(u8, h, remove.?)) arr.append(.{ .string = h }) catch {};
     if (add) |h| arr.append(.{ .string = h }) catch {};
-    a.saveSetting("excluded", .{ .array = arr });
+    a.store.patchSettings("excluded", .{ .array = arr });
 }
 
 fn section(c: *ui.Context, t: []const u8, description: []const u8) Section {
@@ -401,5 +401,5 @@ fn toggle(a: *App, c: *ui.Context, t: []const u8, hint: []const u8, on: bool, ke
     look.small(c, hint);
     w.end();
     var v = on;
-    if (look.toggle(c, &v)) a.saveSetting(key, .{ .bool = v });
+    if (look.toggle(c, &v)) a.store.patchSettings(key, .{ .bool = v });
 }

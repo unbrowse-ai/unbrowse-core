@@ -1169,7 +1169,7 @@ test "a link shows what it names in its lister's words, and offers nothing but C
     t.settle(600);
     try std.testing.expect(a.dialog_open and t.containsText("Search flights"));
 
-    a.wipeLink();
+    a.wipe(&a.link);
     a.link = try a.gpa.dupe(u8,
         \\{"link":"unbrowse://example.com","site":"example.com","routes":[],"unavailable":"Settlement isn't deployed here","next":""}
     );
@@ -1451,7 +1451,7 @@ test "before the account's permission runs out, Money's Advanced asks to renew i
 /// The node's own answers, when UNB_CANNED_DIR names a folder of them (`<resource>.json`), in place of the canned ones.
 fn loadReal(a: *App) void {
     const dir = std.c.getenv("UNB_CANNED_DIR") orelse return;
-    inline for (.{ .wallet, .earnings, .owner_nodes, .settings, .link_status, .identity, .chain_status, .agents_list, .agents_spend, .funding }) |r| {
+    inline for (.{ .wallet, .earnings, .owner_nodes, .settings, .link_status, .identity, .chain_status, .agents_list, .agents_spend }) |r| {
         var buf: [512]u8 = undefined;
         if (std.fmt.bufPrint(&buf, "{s}/{s}.json", .{ std.mem.span(dir), @tagName(r) })) |path| {
             if (std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1 << 20))) |bytes| {

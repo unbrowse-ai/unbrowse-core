@@ -147,7 +147,6 @@ pub const Wallet = struct {
     unb: []const u8 = "",
     settlement: []const u8 = "",
     held: f64 = 0,
-    unb_held: f64 = 0,
     deposit: f64 = 0,
     pending_withdrawal: f64 = 0,
     withdraw_epoch: f64 = 0,
@@ -157,8 +156,6 @@ pub const Wallet = struct {
     stake_cooling: f64 = 0,
     unb_free: f64 = 0,
     earned: Earned = .{},
-    /// Earnings withdrawable now, in USDC (`withdraw_earned`): nothing vests.
-    withdrawable: f64 = 0,
     /// The node's detail fee, for every route it lists.
     fee: f64 = 0,
     pricing: Pricing = .{},
@@ -286,11 +283,6 @@ pub const ShareRoute = struct {
     @"error": []const u8 = "",
 };
 pub const ShareStatus = struct { mode: []const u8 = "used", per_day: f64 = 0, listed_today: f64 = 0, routes: []const ShareRoute = &.{} };
-/// What the node's key lacks for gas on a live chain.
-pub const GasShort = struct { have: f64 = 0, need: f64 = 0, why: []const u8 = "", chain_id: f64 = 0 };
-/// What the node's own key needs in USDC on a live chain (no sponsor, spec §76): `short` is null on the devnet and
-/// whenever it can pay; `identity_usdc` is what its identity needs once; `fund_usdc` what to send for its deposit.
-pub const Funding = struct { live: ?[]const u8 = null, short: ?GasShort = null, identity_usdc: ?f64 = null, deposit_floor_usdc: f64 = 0, fund_usdc: ?f64 = null };
 /// One source's earnings, in USDC (`earnings`): credited, all time, and still to collect from a pool or a position.
 pub const EarningsLine = struct { earned: f64 = 0, uncollected: f64 = 0 };
 /// What the wallet earned, by where it came from, and what it can withdraw now and has withdrawn. Nothing vests.
@@ -342,7 +334,6 @@ pub const Res = enum {
     update_status,
     hands,
     share_status,
-    funding,
     link_status,
     earnings,
     owner_nodes,
@@ -371,7 +362,6 @@ pub const Res = enum {
             .update_status => UpdateStatus,
             .hands => Hands,
             .share_status => ShareStatus,
-            .funding => Funding,
             .link_status => OwnerLink,
             .earnings => Earnings,
             .owner_nodes => OwnerNodes,

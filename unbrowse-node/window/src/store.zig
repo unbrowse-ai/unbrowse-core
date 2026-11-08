@@ -114,6 +114,11 @@ pub const Store = struct {
         return s.slot(r).raw;
     }
 
+    /// Whether the node the window reached was one it found running (a service's or a terminal's), not its own.
+    pub fn foundRunning(s: *Store) bool {
+        return if (s.net) |n| n.found.load(.acquire) else false;
+    }
+
     pub fn anyBusy(s: *Store) bool {
         return s.running_n > 0;
     }

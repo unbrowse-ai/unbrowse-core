@@ -55,12 +55,13 @@ pub const Net = struct {
     /// 0 while it answers).
     down_since: std.atomic.Value(i64) = .init(0),
 
-    pub fn init(n: *Net, gpa: std.mem.Allocator, io: std.Io, home: []const u8, exe_dir: []const u8) !void {
+    /// `gpa` serves the jobs' threads and the HTTP client; `arena` holds what lives as long as the window (the paths).
+    pub fn init(n: *Net, gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, home: []const u8, exe_dir: []const u8) !void {
         n.* = .{
             .gpa = gpa,
             .io = io,
             .client = .{ .allocator = gpa, .io = io },
-            .dir = try std.fs.path.join(gpa, &.{ home, ".unbrowse" }),
+            .dir = try std.fs.path.join(arena, &.{ home, ".unbrowse" }),
             .exe_dir = exe_dir,
         };
         n.readPort();
