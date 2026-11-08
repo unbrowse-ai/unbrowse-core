@@ -8,7 +8,6 @@ const look = @import("../look.zig");
 const fmt = @import("../fmt.zig");
 const live = @import("../live.zig");
 const App = @import("../app.zig").App;
-const wallet = @import("wallet.zig");
 const eye = @import("eye.zig");
 const city = @import("city.zig");
 const art = @import("../art.zig");
@@ -227,7 +226,7 @@ fn nodeAddress(a: *App, c: *ui.Context) void {
     defer r.end();
     ui.text(c, "Send USDC on Arc to", .{ .size = 12.5, .weight = .medium });
     look.mono(c, me, null);
-    wallet.copyButton(a, c, "Copy", me, "Copied the node's address");
+    look.copyButton(c, &a.toaster, "Copy", me, "Copied the node's address");
 }
 
 fn does(a: *App, c: *ui.Context) void {

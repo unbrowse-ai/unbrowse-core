@@ -408,6 +408,30 @@ test {
 
 /// A labelled field as wide as the dialog: its label, then the control
 /// (draw it, then `end`), then a hint.
+/// Lines of plain explanation, one a bullet.
+pub fn bullets(c: *ui.Context, lines: []const []const u8) void {
+    const col = ui.div(c).column().wFull().gap(4);
+    defer col.end();
+    for (lines) |l| small(c, c.print("•  {s}", .{l}));
+}
+
+/// A copy button labelled `button` for `value`, when there is one: it goes to the clipboard and a toast says so.
+pub fn copyButton(c: *ui.Context, toaster: *kit.Toaster, button: []const u8, value: []const u8, said: []const u8) void {
+    if (value.len > 0 and ghost(c, button, .{})) {
+        c.clipboard.write(c.clipboard.ctx, value);
+        toaster.push(.{ .status = .success, .title = said, .duration = 2 });
+    }
+}
+
+/// A row of a key and its value, the value in mono.
+pub fn kvRow(c: *ui.Context, k: []const u8, v: []const u8) void {
+    const r = ui.div(c).row().wFull().gap(12);
+    defer r.end();
+    ui.text(c, k, .{ .size = 13, .color = x(c).text2 });
+    ui.spacer(c);
+    ui.text(c, v, .{ .size = 13, .mono = true });
+}
+
 /// A dialog's row of buttons, at its foot and to the right.
 pub fn footer(c: *ui.Context) ui.Div {
     return ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);

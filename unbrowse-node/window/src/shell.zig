@@ -8,6 +8,7 @@ const ui = nanoui.ui;
 const kit = nanoui.kit;
 const look = @import("look.zig");
 const art = @import("art.zig");
+const fmt = @import("fmt.zig");
 const app_mod = @import("app.zig");
 const App = app_mod.App;
 
@@ -74,6 +75,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     wallet.dialogs(a, c);
     vault.dialogs(a, c);
     links.dialogs(a, c);
+    settings.dialogs(a, c);
     a.toaster.view(c);
 }
 
@@ -114,9 +116,20 @@ fn sidebar(a: *App, c: *ui.Context) void {
     defer words.end();
     ui.text(c, a.stateWord(), .{ .size = 13, .weight = .medium });
     look.mono(c, a.nodeName(), null);
-    wallet.shortAddress(a, c);
+    shortAddress(a, c);
     const version = if (a.store.get(.node_info)) |i| i.version else "";
     if (version.len > 0) ui.text(c, c.print("Version {s}", .{version}), .{ .size = 11.5, .color = x.text3 });
+}
+
+/// The node's address, shortened, with its Copy button: for the sidebar, so it is a click away from any screen.
+fn shortAddress(a: *App, c: *ui.Context) void {
+    const me = if (a.store.get(.identity)) |i| i.address else "";
+    if (me.len == 0) return;
+    ui.key(c, "sidebar-address");
+    const r = ui.div(c).row().gap(4).itemsCenter();
+    defer r.end();
+    look.mono(c, fmt.short(c.alloc(), me), null);
+    look.copyButton(c, &a.toaster, "Copy address", me, "Copied the node's address");
 }
 
 fn topbar(a: *App, c: *ui.Context) void {

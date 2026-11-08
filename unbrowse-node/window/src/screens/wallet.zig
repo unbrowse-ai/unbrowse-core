@@ -59,9 +59,9 @@ pub fn view(a: *App, c: *ui.Context) void {
     {
         const r = ui.div(c).row().wFull().gap(16).itemsStart();
         defer r.end();
-        card(c);
+        const k = card(c);
+        defer k.end();
         look.stat(c, if (test_mode) "Balance (test mode)" else "Balance", dollars(c, m.balance), "", c.print("{s} available to spend now", .{dollars(c, m.available_to_spend)}), true);
-        c.end();
     }
     if (a.money_arrived > 0 and a.now - a.money_arrived_at < 60) look.status(c, .ok, c.print("Your balance rose by ${s}.", .{fmt.usdcd(fa, a.money_arrived, 2)}));
     if (num(m.needed_to_start) > 0) {
@@ -75,7 +75,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         const r = ui.div(c).row().gap(8).itemsCenter();
         defer r.end();
         look.mono(c, if (me.len > 0) me else "Reading the address…", null);
-        copyButton(a, c, "Copy", me, "Copied the node's address");
+        look.copyButton(c, &a.toaster, "Copy", me, "Copied the node's address");
     }
     // Above the fold: past that date agents quietly pay from this node's own balance instead.
     renewBanner(a, c);
@@ -106,9 +106,9 @@ pub fn view(a: *App, c: *ui.Context) void {
                 }
                 look.bars(c, vals, labels, 110);
             } else look.body(c, c.print("Nothing collected yet. {d}% of each paid fetch goes to the stake on its route: stake on routes to earn from them.", .{w.split.contributor}));
-            kvRow(c, "From staking, collected from route pools", c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.pool, 3)}));
-            kvRow(c, c.print("As the serving node (your share of {d}%)", .{w.split.serving}), c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.holding, 3)}));
-            kvRow(c, c.print("Your entries' {s} paid fetches put into their routes' pools", .{fmt.count(fa, w.earned.lines)}), c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.pooled, 3)}));
+            look.kvRow(c, "From staking, collected from route pools", c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.pool, 3)}));
+            look.kvRow(c, c.print("As the serving node (your share of {d}%)", .{w.split.serving}), c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.holding, 3)}));
+            look.kvRow(c, c.print("Your entries' {s} paid fetches put into their routes' pools", .{fmt.count(fa, w.earned.lines)}), c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.pooled, 3)}));
         }
         {
             const col = ui.div(c).column().grow().minW(0);
@@ -159,12 +159,12 @@ fn details(a: *App, c: *ui.Context, m: types.Money, w: types.Wallet) void {
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    kvRow(c, "At this node's address", c.print("{s} USDC", .{m.parts.at_address}));
-    kvRow(c, "Of that, kept for network fees", c.print("{s} USDC", .{m.parts.kept_for_fees}));
-    kvRow(c, "In the Settlement deposit agents pay from", c.print("{s} USDC", .{m.parts.deposit}));
-    if (m.parts.account_deposit) |d| kvRow(c, "In your account's deposit", c.print("{s} USDC", .{d}));
-    kvRow(c, "Used by agents, collected automatically", c.print("{s} USDC", .{m.parts.signed}));
-    kvRow(c, c.print("Today (epoch {d}) ends in", .{w.epoch}), fmt.duration(fa, w.epoch_ends_in));
+    look.kvRow(c, "At this node's address", c.print("{s} USDC", .{m.parts.at_address}));
+    look.kvRow(c, "Of that, kept for network fees", c.print("{s} USDC", .{m.parts.kept_for_fees}));
+    look.kvRow(c, "In the Settlement deposit agents pay from", c.print("{s} USDC", .{m.parts.deposit}));
+    if (m.parts.account_deposit) |d| look.kvRow(c, "In your account's deposit", c.print("{s} USDC", .{d}));
+    look.kvRow(c, "Used by agents, collected automatically", c.print("{s} USDC", .{m.parts.signed}));
+    look.kvRow(c, c.print("Today (epoch {d}) ends in", .{w.epoch}), fmt.duration(fa, w.epoch_ends_in));
     if (look.secondary(c, "Collect usage now", .{ .loading = a.store.isBusy("claim_now") })) a.store.act(.generic, "claim_now", "{}");
 }
 
@@ -179,7 +179,7 @@ fn stake(a: *App, c: *ui.Context, w: types.Wallet) void {
     ui.text(c, c.print("{s} UNB points staked on routes.", .{fmt.unbd(fa, w.staked, 0)}), .{ .size = 13.5, .wrap = true });
     if (w.stake_cooling > 0) look.small(c, c.print("{s} UNB points taken off routes and cooling for one epoch.", .{fmt.unb(fa, w.stake_cooling)}));
     if (w.unb_free > 0) look.small(c, c.print("{s} UNB points are off every route and yours to take back.", .{fmt.unb(fa, w.unb_free)}));
-    bullets(c, &stake_said);
+    look.bullets(c, &stake_said);
     const r2 = ui.div(c).row().gap(8);
     defer r2.end();
     if (w.unb_free > 0 and look.primary(c, "Take back free points", .{ .loading = a.store.isBusy("withdraw_unb") })) a.store.act(.generic, "withdraw_unb", "{}");
@@ -227,13 +227,6 @@ pub const stake_said = [_][]const u8{
     "Nothing can take your stake. Its only risk is a route losing its demand, so it earns less.",
     "Stake you take off a route cools for one epoch, then comes back to you. Its value can change.",
 };
-
-/// Lines of plain explanation, one a bullet.
-pub fn bullets(c: *ui.Context, lines: []const []const u8) void {
-    const col = ui.div(c).column().wFull().gap(4);
-    defer col.end();
-    for (lines) |l| look.small(c, c.print("•  {s}", .{l}));
-}
 
 /// Where earnings come from, as the web window says it (`SOURCES` in Money.tsx).
 const Source = struct { label: []const u8, said: []const u8, always: bool };
@@ -313,7 +306,7 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
         const me = if (a.store.get(.identity)) |i| i.address else "";
         look.mono(c, if (me.len > 0) me else "Reading the key", null);
         it.right();
-        copyButton(a, c, "Copy", me, "Copied the node's address");
+        look.copyButton(c, &a.toaster, "Copy", me, "Copied the node's address");
     }
     look.rule(c);
     {
@@ -322,7 +315,7 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
         defer it.end();
         if (owner.len > 0) look.mono(c, owner, null);
         it.right();
-        copyButton(a, c, "Copy", owner, "Copied the linked wallet's address");
+        look.copyButton(c, &a.toaster, "Copy", owner, "Copied the linked wallet's address");
         if (owner.len > 0) {
             if (look.ghost(c, "Unlink", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "{}");
         }
@@ -362,99 +355,8 @@ pub fn signIn(a: *App, c: *ui.Context) void {
     } else if (look.secondary(c, "Link a wallet", .{ .loading = busy })) a.store.act(.generic, "link_start", "{}");
 }
 
-/// A copy button labelled `label` for `value`, when there is one: it goes to the clipboard and a toast says so.
-pub fn copyButton(a: *App, c: *ui.Context, label: []const u8, value: []const u8, said: []const u8) void {
-    if (value.len > 0 and look.ghost(c, label, .{})) {
-        c.clipboard.write(c.clipboard.ctx, value);
-        a.toaster.push(.{ .status = .success, .title = said, .duration = 2 });
-    }
-}
-
-/// The node's address, shortened, with its Copy button: for the sidebar, so it is a click away from any screen.
-pub fn shortAddress(a: *App, c: *ui.Context) void {
-    const me = if (a.store.get(.identity)) |i| i.address else "";
-    if (me.len == 0) return;
-    ui.key(c, "sidebar-address");
-    const r = ui.div(c).row().gap(4).itemsCenter();
-    defer r.end();
-    look.mono(c, fmt.short(c.alloc(), me), null);
-    copyButton(a, c, "Copy address", me, "Copied the node's address");
-}
-
-/// The node's recovery phrase: 12 seed words for a node made from them, which open its wallet in any wallet app, or 24
-/// words for an older node, which bring back this node only. The word count says which. Shown only while asked for,
-/// never kept anywhere but on screen, wiped on hide.
-pub fn recovery(a: *App, c: *ui.Context) void {
-    const p = look.panel(c, "Recovery phrase", "Settings, Security");
-    defer p.end();
-    look.panelBody(c);
-    const b = look.pad(c);
-    defer b.end();
-    look.body(c, "These words are your node's backup key. Everything comes from it: its balance, every agent, every derived password. Write them down and keep them off this computer: anyone with them has all of it.");
-    if (a.phrase) |words| {
-        var count = std.mem.tokenizeScalar(u8, words, ' ');
-        var shown: usize = 0;
-        while (count.next()) |_| shown += 1;
-        look.small(c, if (shown == 12)
-            "These 12 words are a standard wallet's seed words. They open this node's wallet, the same address, in MetaMask, Rabby or any other wallet app, and bring this node back here or on another computer."
-        else
-            "These 24 words are an older node's key. They bring back this node only: another wallet app reading them makes a different address. To open this node's wallet in a wallet app, export an encrypted backup of its key and import that.");
-    } else look.small(c, "A node made with seed words shows 12, which open its wallet in any wallet app. An older node shows 24, which bring back this node only.");
-    if (a.phrase) |words| {
-        const grid = ui.div(c).row().wFull().gap(12).p(12).rounded(10).border(look.x(c).frame);
-        defer grid.end();
-        c.node(grid.index).style.selectable = true;
-        var it = std.mem.tokenizeScalar(u8, words, ' ');
-        var all: [24][]const u8 = undefined;
-        var n: usize = 0;
-        while (it.next()) |w| : (n += 1) {
-            if (n == all.len) break;
-            all[n] = w;
-        }
-        const rows = (n + 3) / 4;
-        for (0..4) |col_i| {
-            const col = ui.div(c).column().grow().gap(6);
-            defer col.end();
-            for (0..rows) |r| {
-                const i = col_i * rows + r;
-                if (i >= n) break;
-                const line = ui.div(c).row().gap(8);
-                defer line.end();
-                ui.text(c, c.print("{d}", .{i + 1}), .{ .size = 12, .color = look.x(c).text3, .mono = true });
-                ui.text(c, all[i], .{ .size = 13, .mono = true });
-            }
-        }
-    }
-    const r = ui.div(c).row().gap(8);
-    defer r.end();
-    if (a.phrase != null) {
-        if (look.secondary(c, "Hide", .{})) a.hidePhrase();
-    } else if (look.secondary(c, "Show the words", .{ .loading = a.store.isBusy("wallet_phrase") })) a.store.act(.wallet_phrase, "wallet_phrase", "{}");
-    if (look.ghost(c, "Restore from the words", .{})) a.open(.restore_key);
-}
-
-fn restoreKey(a: *App, c: *ui.Context) void {
-    const d = kit.dialog(c, "restorekey", &a.dialog_open, .{
-        .title = "Restore from your words",
-        .description = "Restoring replaces this node's key. The current one is kept in this computer's keychain, not deleted.",
-        .ok = "",
-        .cancel = "",
-    }) orelse return;
-    {
-        const f = look.field(c, "Your 12 or 24 words", .{});
-        _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .multiline = true, .max_lines = 4, .placeholder = "word word word …" });
-        f.end();
-    }
-    if (a.err.len > 0) look.failText(c, a.err.get());
-    {
-        const f = look.footer(c);
-        defer f.end();
-        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
-        const words = a.field(0);
-        if (look.danger(c, "Replace this node's key", .{ .disabled = words.len == 0, .loading = a.store.isBusy("wallet_restore") }))
-            a.store.actWith(.wallet_restore, "wallet_restore", .{ .words = words });
-    }
-    _ = d.end();
+fn card(c: *ui.Context) ui.Div {
+    return ui.div(c).row().grow().minW(0).gap(20).p(16).rounded(12).border(look.x(c).frame);
 }
 
 /// The node's price: one fee for every route it lists, set by hand or moved with demand once an epoch.
@@ -524,18 +426,6 @@ fn pricingDialog(a: *App, c: *ui.Context) void {
             a.store.actWith(.close, "set_pricing", .{ .fee = fee, .auto = a.auto_fee, .floor = if (a.auto_fee) floor else 0.01, .ceiling = if (a.auto_fee) ceiling else 1 });
     }
     _ = d.end();
-}
-
-fn card(c: *ui.Context) void {
-    _ = ui.div(c).row().grow().minW(0).gap(20).p(16).rounded(12).border(look.x(c).frame);
-}
-
-fn kvRow(c: *ui.Context, k: []const u8, v: []const u8) void {
-    const r = ui.div(c).row().wFull().gap(12);
-    defer r.end();
-    ui.text(c, k, .{ .size = 13, .color = look.x(c).text2 });
-    ui.spacer(c);
-    ui.text(c, v, .{ .size = 13, .mono = true });
 }
 
 const key_cols = [_]look.Col{
@@ -631,7 +521,6 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
         .new_key => newKey(a, c),
         .revoke => revoke(a, c),
         .pricing => pricingDialog(a, c),
-        .restore_key => restoreKey(a, c),
         else => {},
     }
 }
