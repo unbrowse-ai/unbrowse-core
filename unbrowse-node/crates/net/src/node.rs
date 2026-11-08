@@ -1795,14 +1795,12 @@ fn goodbye_answered(st: &mut State, id: OutboundRequestId, heard: bool) {
 /// and is admitted again.
 fn said_goodbye(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId) {
     st.left.insert(peer, Instant::now());
-    st.admitted.remove(&peer);
-    recount(swarm, st, &peer);
+    unadmit(swarm, st, &peer);
     st.asking.remove(&peer);
     st.held.remove(&peer);
     st.probing.remove(&peer);
     st.last_seen.remove(&peer);
     st.routable.remove(&peer);
-    swarm.behaviour_mut().kad.remove_peer(&peer);
     drop_records(swarm, st, &peer);
     st.tell(&peer, Standing::Unreachable);
     st.reached(&peer, Reached::No);
@@ -1872,12 +1870,26 @@ fn drop_records(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: &PeerId) {
 /// It is judged again when it is next met.
 fn evict(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId) {
     st.probing.remove(&peer);
-    st.admitted.remove(&peer);
-    recount(swarm, st, &peer);
-    swarm.behaviour_mut().kad.remove_peer(&peer);
+    unadmit(swarm, st, &peer);
     if swarm.is_connected(&peer) {
         let _ = swarm.disconnect_peer_id(peer);
     }
+}
+
+/// Takes `peer` out of its admission and the routing table, and tells the swarm's gates where it now stands. Each way a
+/// peer goes (a goodbye, a ping it didn't answer, a refusal) starts here, and says itself what else of the peer it
+/// forgets.
+fn unadmit(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: &PeerId) {
+    st.admitted.remove(peer);
+    recount(swarm, st, peer);
+    swarm.behaviour_mut().kad.remove_peer(peer);
+}
+
+/// Turns `peer` away for `wait`: out of its admission and the table, scored as refused, and those waiting on it told.
+fn refuse(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: &PeerId, wait: Duration) {
+    st.refused.insert(*peer, (Instant::now(), wait));
+    unadmit(swarm, st, peer);
+    st.tell(peer, Standing::Refused);
 }
 
 fn table_of(swarm: &mut Swarm<Behaviour>) -> Vec<(PeerId, Vec<Multiaddr>)> {
@@ -1927,23 +1939,16 @@ fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::UnboundedSen
             let tries = st.unlisted.entry(peer).or_insert(0);
             *tries += 1;
             let wait = UNLISTED_RETRY.saturating_mul(1 << (*tries - 1).min(16)).min(UNLISTED_RETRY_MAX);
-            st.refused.insert(peer, (Instant::now(), wait));
-            st.admitted.remove(&peer);
-            recount(swarm, st, &peer);
-            swarm.behaviour_mut().kad.remove_peer(&peer);
-            st.tell(&peer, Standing::Refused);
+            refuse(swarm, st, &peer, wait);
             later(itx, wait, Inner::AskAgain(peer));
         }
         Err(_) => {
-            st.refused.insert(peer, (Instant::now(), st.refusal_ttl));
             st.unlisted.remove(&peer);
-            st.admitted.remove(&peer);
             st.held.remove(&peer);
-            recount(swarm, st, &peer);
-            swarm.behaviour_mut().kad.remove_peer(&peer);
             // A refused peer's provider records are dropped: it may have counted when it announced them.
             drop_records(swarm, st, &peer);
-            st.tell(&peer, Standing::Refused);
+            let wait = st.refusal_ttl;
+            refuse(swarm, st, &peer, wait);
         }
     }
 }
@@ -2151,16 +2156,13 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
             // It wins over an admission it had, and over one still being read for it.
             if too_old(&info.agent_version, st.min_peer.as_ref()) {
                 st.too_old.insert(peer_id);
-                st.admitted.remove(&peer_id);
-                recount(swarm, st, &peer_id);
                 st.asking.remove(&peer_id);
                 st.held.remove(&peer_id);
                 st.unlisted.remove(&peer_id);
-                st.refused.insert(peer_id, (Instant::now(), st.refusal_ttl));
                 st.routable.remove(&peer_id);
-                swarm.behaviour_mut().kad.remove_peer(&peer_id);
                 drop_records(swarm, st, &peer_id);
-                st.tell(&peer_id, Standing::Refused);
+                let wait = st.refusal_ttl;
+                refuse(swarm, st, &peer_id, wait);
                 let _ = swarm.disconnect_peer_id(peer_id);
             } else {
                 // A peer refused for its version that comes back new enough is judged again.
