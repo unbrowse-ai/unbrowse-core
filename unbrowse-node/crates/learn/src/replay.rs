@@ -830,8 +830,23 @@ fn request_url(step: &Step, values: &[(Loc, String)]) -> Result<url::Url, Replay
 
 /// Puts each value at its pointer in a JSON template. Constants keep their typed leaf in the template (a bool stays
 /// a bool); only the blanked slots take a value, of the type the template recorded.
-fn fill_json<'a>(body: &mut Value, types: &std::collections::BTreeMap<String, String>, values: impl Iterator<Item = (&'a str, &'a String)>) {
-    for (pointer, value) in values {
+/// The first leaf the walk sent a value at (`types`) that this call could not produce, where the template put it in a
+/// list: `Some(pointer)`. An object key left null is a value a site may read as absent; an array's element is never
+/// absent, only wrong — a `restaurantIds` list with a hole is a malformed call, not a narrower one.
+fn hole_in_a_list(body: &Value, types: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    for pointer in types.keys() {
+        if !body.pointer(pointer).is_some_and(Value::is_null) {
+            continue;
+        }
+        let parent = pointer.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        if matches!(body.pointer(parent), Some(Value::Array(_))) {
+            return Some(pointer.clone());
+        }
+    }
+    None
+}
+
+fn fill_json<'a>(body: &mut Value, types: &std::collections::BTreeMap<String, String>, values: impl Iterator<Item = (&'a str, &'a String)>) {    for (pointer, value) in values {
         if let Some(slot) = body.pointer_mut(pointer) {
             if slot.is_null() {
                 *slot = match types.get(pointer).map(String::as_str) {
@@ -888,6 +903,14 @@ fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Optio
                 if let (Loc::Json(pointer), true) = (&f.loc, unset_optional(step, &f.loc)) {
                     crate::paging::remove_pointer(&mut body, pointer);
                 }
+            }
+            // A hole in a list is not the request the walk sent. A value the walk put at an array's index and this call
+            // could not produce (its source moved, or the site's state no longer holds it) leaves `null` where a number
+            // or a token stood: a site reads that as a malformed call (OpenTable answers 400 to a `restaurantIds` list
+            // with a hole), and the refusal says nothing about the client. An object key left null is a value the site
+            // may read as absent (`template_is_null`); an array's element is never absent, only wrong.
+            if let Some(pointer) = hole_in_a_list(&body, types) {
+                return Err(ReplayError::SourceMissing { step: n, url: step.url.clone(), loc: Loc::Json(pointer) });
             }
             Ok(Some(body.to_string()))
         }
@@ -1567,6 +1590,33 @@ mod rekey_tests {
         let sent: HashMap<String, String> = seen.unwrap().query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
         assert_eq!(sent["data"], r#"{"query":"tiny \"house\""}"#);
         assert_eq!(sent["from"], "/s?q=tiny%20%22house%22");
+    }
+
+    /// A value the walk sent at an array's index and this call could not produce (its state moved, or the site no
+    /// longer holds it) is not sent as `null` in the list: a hole there is a malformed call (OpenTable's
+    /// `restaurantIds` earns a 400), and the site's refusal would be read as the client's. The step says what it needs
+    /// instead. An object key left null still goes as the template had it.
+    #[test]
+    fn a_hole_in_a_list_is_not_the_request_the_walk_sent() {
+        use crate::graph::{Body, Class, Field, Step};
+        let value = |loc: Loc| Field { loc, class: Class::Input { name: "restaurantIds".into(), secret: false, default: None, optional: false } };
+        let step = |body: Body, fields: Vec<Field>| Step {
+            exchange: 0, method: "POST".into(), status: 200, url: "https://book.example/api".into(), fields, body: Some(body),
+            response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+        };
+        let list = step(
+            Body::Json {
+                template: serde_json::json!({"ids": [null, null], "date": null}),
+                types: [("/ids/0", "number"), ("/ids/1", "number"), ("/date", "string")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            },
+            vec![value(Loc::Json("/ids/0".into())), value(Loc::Json("/ids/1".into()))],
+        );
+        let both = [(Loc::Json("/ids/0".into()), "1".to_string()), (Loc::Json("/ids/1".into()), "2".to_string())];
+        assert_eq!(request_body(0, &list, &both).unwrap().unwrap(), r#"{"ids":[1,2],"date":null}"#, "an object key may stay null");
+        let one = [(Loc::Json("/ids/0".into()), "1".to_string())];
+        let err = request_body(0, &list, &one).expect_err("a hole in the list is not a narrower call");
+        assert!(matches!(err, ReplayError::SourceMissing { .. }), "{err:?}");
+        assert!(err.to_string().contains("/ids/1"), "{err}");
     }
 
     #[test]
