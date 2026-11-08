@@ -15,7 +15,8 @@ while read -r name witness seed; do
   args=(--main=replayable --max-steps=30 --seed="$seed" --out-itf="$tmp/$name.itf.json")
   if [ "$witness" != "-" ]; then args+=(--max-samples=20000 --invariant="$witness"); else args+=(--max-samples=1); fi
   quint run "${args[@]}" settlement.qnt > "$tmp/$name.log" 2>&1 || true
-  grep -qE '^\[(ok|violation)\]' "$tmp/$name.log" || { cat "$tmp/$name.log"; exit 1; }
+  # strip colour codes: a terminal that forces colour (FORCE_COLOR) puts them before the verdict
+  sed $'s/\x1b\\[[0-9;]*m//g' "$tmp/$name.log" | grep -qE '^\[(ok|violation)\]' || { cat "$tmp/$name.log"; exit 1; }
   node itf-to-steps.mjs "$tmp/$name.itf.json" "$out/$name.json"
 done <<'EOF'
 cash_out_pays         witness_never_a_cash_out_pays             0x5101
