@@ -3,6 +3,9 @@
 //! field it leaves out takes its default.
 const std = @import("std");
 
+/// How a thing stands, as a status dot shows it (look.status).
+pub const Status = enum { ok, fail, idle, running, warn };
+
 pub const Identity = struct { address: []const u8 = "", created: bool = false };
 /// `terms_version` is the version the node asks its owner about; a node older than the question answers none.
 pub const NodeInfo = struct { name: []const u8 = "this node", version: []const u8 = "", api_port: u16 = 7788, dev: bool = false, terms_version: []const u8 = "" };

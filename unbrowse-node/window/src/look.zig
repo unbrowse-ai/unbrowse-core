@@ -255,7 +255,7 @@ pub fn well(c: *ui.Context, s: []const u8) void {
 
 // ---- status ----
 
-pub const Status = enum { ok, fail, idle, running, warn };
+pub const Status = @import("types.zig").Status;
 
 /// A status word with its dot, as Quartz's Status.
 pub fn status(c: *ui.Context, s: Status, word: []const u8) void {
