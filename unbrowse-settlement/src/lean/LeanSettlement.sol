@@ -950,7 +950,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             e.used = true;
             listings.creditPaid(line.entryId);
         }
-        stakes.line(route, pool, contributor, counts ? v.payer : contributor, line.entryId, counts ? amount : 0);
+        stakes.line(route, pool, contributor, counts ? v.payer : contributor, counts ? amount : 0);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves, call_split_conserves).
         burn = amount - paid - platformCut - pool;

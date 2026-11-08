@@ -13,16 +13,16 @@ contract WeightHarness {
 
     RoutePool.Book internal _bk;
 
-    function line(bytes32 r, uint256 p, address c, address payer, bytes32 via, uint256 used, uint64 e)
+    function line(bytes32 r, uint256 p, address c, address payer, bytes32, uint256 used, uint64 e)
         external
         returns (uint256 t)
     {
-        t = _bk.line(r, p, c, payer, via, used, M, H, e);
-        if (payer != c) _bk.check(r, payer, via, M, H, e);
+        t = _bk.line(r, p, c, payer, used, M, H, e);
+        if (payer != c) _bk.check(r, payer, M, H, e);
     }
 
-    function check(bytes32 r, address w, bytes32 via, uint64 e) external {
-        _bk.check(r, w, via, M, H, e);
+    function check(bytes32 r, address w, bytes32, uint64 e) external {
+        _bk.check(r, w, M, H, e);
     }
 
     /// Bounty stake: weighed at the route's weight now, checked or not.

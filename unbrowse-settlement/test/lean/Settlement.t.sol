@@ -703,7 +703,8 @@ contract LeanSettlementTest is Test {
         _claim(x, 5);
         (, bool counts,) = s.stakes().stakeOf(ROUTE_A, contributor);
         assertFalse(counts, "serving a failed line checks nothing");
-        assertEq(s.stakes().checkedAtOf(ROUTE_A, contributor, ENTRY_A), 0);
+        (uint64 last,,) = s.stakes().checkOf(ROUTE_A, contributor);
+        assertEq(last, 0, "never checked");
         assertEq(earned(contributor), 0, "the entry is paid nothing");
         assertEq(s.stakes().idleOf(ROUTE_A), usd(5.5 ether), "and with no counted stake the pool holds all of c");
     }
@@ -2584,7 +2585,7 @@ contract LeanSettlementTest is Test {
         RouteStakes st = s.stakes();
         assertEq(address(st.settlement()), address(s));
         vm.expectRevert(RouteStakes.NotSettlement.selector);
-        st.line(ROUTE_A, 1, contributor, payer, ENTRY_A, 1);
+        st.line(ROUTE_A, 1, contributor, payer, 1);
         vm.expectRevert(RouteStakes.NotSettlement.selector);
         st.collect(ROUTE_A, contributor);
         vm.expectRevert(RouteStakes.NotSettlement.selector);
@@ -2630,7 +2631,6 @@ contract LeanSettlementTest is Test {
         assertEq(_pooled(ROUTE_A) - pBefore, usd(0.55 ether), "a check pays the route's pool like any line");
         (uint64 last,,) = s.stakes().checkOf(ROUTE_A, v);
         assertEq(last, s.epoch());
-        assertEq(s.stakes().checkedAtOf(ROUTE_A, v, ENTRY_A), s.epoch() + 1, "kept for the entry the check went through");
         _warpEpochs(1);
         (uint256 counted,,,) = s.stakes().routePool(ROUTE_A);
         // Each weighed at its first check (rule 4): the builder's at 1 USDC of paid use, the verifier's at 2.

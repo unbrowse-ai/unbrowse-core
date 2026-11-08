@@ -989,7 +989,8 @@ contract ListingsCheckTest is ListingsBase {
         _claimCarrying(cp, id, 1, dust);
         (uint256 left,,) = s.account(payer);
         assertEq(deposit - left, 1, "the line is claimed");
-        assertEq(st.checkedAtOf(dusty, payer, id), 0, "not a check");
+        (uint64 last,,) = st.checkOf(dusty, payer);
+        assertEq(last, 0, "not a check");
         Listings.Listing memory hers = _listing(alice, "sha256:dusty-body");
         hers.routeId = "dusty";
         hers.terms = keccak256(real);
@@ -1034,7 +1035,8 @@ contract ListingsCheckTest is ListingsBase {
         (, bool counts,) = st.stakeOf(dusty, payer);
         assertFalse(counts, "nothing under the listed price counted");
         _courtCheck(id, 1 ether, hers, ALICE_PK, real, bytes4(0));
-        assertEq(st.checkedAtOf(dusty, payer, id), s.epoch() + 1, "at the listed price: a check");
+        (uint64 last,,) = st.checkOf(dusty, payer);
+        assertEq(last, s.epoch(), "at the listed price: a check");
         assertEq(court.listedPrice(id, hers, _sig(ALICE_PK, ls.digest(hers)), real), 1 ether);
     }
 
@@ -1093,7 +1095,6 @@ contract ListingsCheckTest is ListingsBase {
         assertGt(_pooledOf(_id(CONTENT)), before, "the line paid the payees: the route's pool");
         (uint64 last,,) = st.checkOf(route, copier);
         assertEq(last, e);
-        assertEq(st.checkedAtOf(route, copier, _id(CONTENT)), e + 1, "kept for the entry it went through");
         _warp(1);
         (, bool counts,) = st.stakeOf(route, copier);
         assertTrue(counts);

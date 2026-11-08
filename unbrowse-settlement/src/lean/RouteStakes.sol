@@ -57,7 +57,7 @@ contract RouteStakes {
 
     event Staked(address indexed wallet, bytes32 indexed route, int256 delta, uint256 staked, uint256 assigned);
     /// @notice A route's counted weight and weight still warming after every stake, unstake, release or bounty move on
-    ///         it (R8.40): clients read a fall in a route's stake from this one event, never by summing wallets.
+    ///         it: clients read a fall in a route's stake from this one event, never by summing wallets.
     event RouteStake(bytes32 indexed route, uint256 counted, uint256 warming);
     /// @notice A claimed line's pool part `amount`, its whole contributor share, went to `route`'s pool (rule 1).
     event Pooled(bytes32 indexed route, uint256 amount);
@@ -183,11 +183,11 @@ contract RouteStakes {
     ///         stake counts there (rule 1, rule 6). It checks the route for the contributor when another identity paid.
     ///         It is the payer's check only through `checkFor` (R6.29). `used` is the line's price when it counts
     ///         (R4.33), else zero: the route's paid use, which fades the early weight (R6.38).
-    function line(bytes32 route, uint256 p, address contributor, address payer, bytes32 entry, uint256 used)
+    function line(bytes32 route, uint256 p, address contributor, address payer, uint256 used)
         external
         onlySettlement
     {
-        if (_book.line(route, p, contributor, payer, entry, used, EARLY_MULTIPLIER_BPS, _h(), epoch()) != 0) {
+        if (_book.line(route, p, contributor, payer, used, EARLY_MULTIPLIER_BPS, _h(), epoch()) != 0) {
             emit Pooled(route, p);
         }
     }
@@ -196,7 +196,7 @@ contract RouteStakes {
     ///         that carried the entry's signed listing (`Checks.check`, `Checks.showChecks`).
     function checkFor(bytes32 route, address staker, bytes32 entry, address payer) external {
         if (msg.sender != address(checks)) revert NotChecks();
-        _book.check(route, staker, entry, EARLY_MULTIPLIER_BPS, _h(), epoch());
+        _book.check(route, staker, EARLY_MULTIPLIER_BPS, _h(), epoch());
         emit Checked(staker, route, entry, payer);
     }
 
@@ -291,12 +291,6 @@ contract RouteStakes {
         RoutePool.Stake storage s = _book.stakes[route][wallet];
         lastCheck = s.lastCheck == 0 ? 0 : s.lastCheck - 1;
         return (lastCheck, s.cool, s.coolUntil);
-    }
-
-    /// @notice The epoch of `wallet`'s first check on `route` through `entry`, plus one, zero for never: what a break
-    ///         report reads (`Breaks.reportBreak`, R8.36).
-    function checkedAtOf(bytes32 route, address wallet, bytes32 entry) external view returns (uint64) {
-        return _book.checkedAt[route][wallet][entry];
     }
 
     /// @notice A route's pool: its counted weight, weight still warming, the running sum per unit of weight (scaled by

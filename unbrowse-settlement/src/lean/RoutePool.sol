@@ -17,8 +17,7 @@ import {Bond} from "./Bond.sol";
 ///         **Stake counts once checked, and does not lapse (R6.27, spec §91).** A claimed passed line on route `r` is a
 ///         *check* for two wallets: the contributor of the entry that served it, and the payer who paid for it. A check
 ///         makes the wallet's stake on `r` count from the next epoch's close, and it keeps counting until the wallet
-///         takes it off (`unstakeFrom`). There is no timer and no refresh. Each wallet's first check through each entry
-///         is kept (`checkedAt`): a break report needs it (`Breaks.reportBreak`, R8.36).
+///         takes it off (`unstakeFrom`). There is no timer and no refresh.
 ///
 ///         **The warm-up.** Stake added in epoch `t` (or made to count by a check in `t`) counts from the close of `t`.
 ///         It waits as `warm` on the record and `warming` on the route, and is folded in at the route's first touch after
@@ -73,8 +72,6 @@ library RoutePool {
         mapping(bytes32 => mapping(address => Stake)) stakes;
         /// @dev route => epoch => the running sum the stake warming in that epoch was folded in at.
         mapping(bytes32 => mapping(uint64 => uint256)) warmAcc;
-        /// @dev route => wallet => entry => the epoch of its first check through the entry, plus one (zero: never).
-        mapping(bytes32 => mapping(address => mapping(bytes32 => uint64))) checkedAt;
         /// @dev Σ_r (σ_{a,r} + cooling_{a,r}): what the wallet has locked on routes.
         mapping(address => uint256) assigned;
         /// @dev Σ_r cooling_{a,r}: the part of `assigned` taken off routes and still cooling.
@@ -88,7 +85,7 @@ library RoutePool {
 
     // ─────────────────────────────────────────────────────────────── claims
 
-    /// @notice A claimed line on route `r` served by entry `e` of `contributor`'s, paid for by `payer`: adds its pool part
+    /// @notice A claimed line on route `r` served by an entry of `contributor`'s, paid for by `payer`: adds its pool part
     ///         `p` to the pool and returns it, held as `idle` when no weight counts (rule 6). A counting line adds its
     ///         price `used` to the route's paid use (R6.38). When another identity paid, the line is a check on `r` for the
     ///         contributor, by serving (R6.27), its stake weighed at the route's multiplier then (`M`, `H`).
@@ -98,7 +95,6 @@ library RoutePool {
         uint256 p,
         address contributor,
         address payer,
-        bytes32 e,
         uint256 used,
         uint256 M,
         uint256 H,
@@ -115,17 +111,17 @@ library RoutePool {
             took = p;
         }
         if (payer == contributor) return took;
-        _check(bk, r, R, bk.stakes[r][contributor], contributor, e, M, H, now_);
+        _check(bk, r, R, bk.stakes[r][contributor], M, H, now_);
     }
 
-    /// @notice A check on `r` through entry `via` for `who` (R6.27, R6.29, spec §91): a passed line it paid, or a payer
+    /// @notice A check on `r` for `who` (R6.27, R6.29, spec §91): a passed line it paid, or a payer
     ///         wallet it linked to itself paid, another identity's entry at its listed price.
-    function check(Book storage bk, bytes32 r, address who, bytes32 via, uint256 M, uint256 H, uint64 now_) internal {
+    function check(Book storage bk, bytes32 r, address who, uint256 M, uint256 H, uint64 now_) internal {
         Route storage R = _fold(bk, r, now_);
-        _check(bk, r, R, bk.stakes[r][who], who, via, M, H, now_);
+        _check(bk, r, R, bk.stakes[r][who], M, H, now_);
     }
 
-    /// @dev Records a check through `via` and makes `who`'s stake on `r` count (R6.27, spec §91): it keeps counting until
+    /// @dev Records a check and makes the wallet's stake on `r` count (R6.27, spec §91): it keeps counting until
     ///      taken off, and counts from this epoch's close if it wasn't counting already. A first check fixes the weight of
     ///      the stake staked before it at the route's multiplier now (rule 4).
     function _check(
@@ -133,17 +129,13 @@ library RoutePool {
         bytes32 r,
         Route storage R,
         Stake storage s,
-        address who,
-        bytes32 via,
         uint256 M,
         uint256 H,
         uint64 now_
     ) private {
         // A check for a wallet with nothing staked on the route changes nothing: it stakes first, then checks (R6.27).
         if (s.amount == 0 && s.warm == 0) return;
-        uint64 u = now_ + 1;
-        if (bk.checkedAt[r][who][via] == 0) bk.checkedAt[r][who][via] = u;
-        s.lastCheck = u;
+        s.lastCheck = now_ + 1;
         if (s.checked) return; // already counting: a check keeps it counting and records itself
         _sync(bk, r, R, s, now_);
         uint256 x = uint256(s.amount) + s.warm;

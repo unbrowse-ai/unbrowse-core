@@ -17,18 +17,18 @@ contract BookHarness {
 
     /// A line whose payer is another identity paying at the listed price, claimed with the entry's listing: a check
     /// for both (the payer's through `via`).
-    function line(bytes32 r, uint256 p, address c, address payer, bytes32 via, uint64 e) external returns (uint256 t) {
-        t = _bk.line(r, p, c, payer, via, 0, M, H, e);
-        if (payer != c) _bk.check(r, payer, via, M, H, e);
+    function line(bytes32 r, uint256 p, address c, address payer, bytes32, uint64 e) external returns (uint256 t) {
+        t = _bk.line(r, p, c, payer, 0, M, H, e);
+        if (payer != c) _bk.check(r, payer, M, H, e);
     }
 
     /// A line claimed without the entry's listing, or under its listed price: a check only for the serving contributor.
-    function lineUnpriced(bytes32 r, uint256 p, address c, address payer, bytes32 via, uint64 e) external returns (uint256) {
-        return _bk.line(r, p, c, payer, via, 0, M, H, e);
+    function lineUnpriced(bytes32 r, uint256 p, address c, address payer, bytes32, uint64 e) external returns (uint256) {
+        return _bk.line(r, p, c, payer, 0, M, H, e);
     }
 
-    function check(bytes32 r, address w, bytes32 via, uint64 e) external {
-        _bk.check(r, w, via, M, H, e);
+    function check(bytes32 r, address w, bytes32, uint64 e) external {
+        _bk.check(r, w, M, H, e);
     }
 
     function stake(bytes32 r, address w, uint256 a, uint256 bond, uint64 e) external returns (uint256 over) {
@@ -47,11 +47,10 @@ contract BookHarness {
         return _bk.take(r, w, e);
     }
 
-    /// The epoch of `w`'s latest check on `r` and of its first check through `entry` (what a break report reads).
-    function seen(bytes32 r, address w, bytes32 entry) external view returns (uint64 last, uint64 first) {
-        uint64 at = _bk.checkedAt[r][w][entry];
+    /// The epoch of `w`'s latest check on `r`.
+    function seen(bytes32 r, address w) external view returns (uint64) {
         uint64 latest = _bk.stakes[r][w].lastCheck;
-        return (latest == 0 ? 0 : latest - 1, at == 0 ? 0 : at - 1);
+        return latest == 0 ? 0 : latest - 1;
     }
 
     function stakeOf(bytes32 r, address w, uint64 e) external view returns (uint256, bool, uint256) {
@@ -261,9 +260,7 @@ contract RoutePoolTest is Test {
         (, bool counts, uint256 earned) = b.stakeOf(R, w[0], 2000);
         assertTrue(counts, "checked: it never lapses");
         assertEq(earned, 4 ether, "the four claims while it counted, nothing else");
-        (uint64 last, uint64 first) = b.seen(R, w[0], VIA);
-        assertEq(first, 101, "the epoch of its first check through the entry (R6.31)");
-        assertEq(last, 101);
+        assertEq(b.seen(R, w[0]), 101, "the epoch of its check");
 
         b.unstake(R, w[0], 10 ether, 2000, 2000 + UNBOND);
         (, bool stillCounts,) = b.stakeOf(R, w[0], 2000);
@@ -370,20 +367,14 @@ contract RoutePoolTest is Test {
         assertFalse(c1);
     }
 
-    /// Each wallet's first check through each entry is kept, whatever checks come after through it or others: what a
-    /// break report reads (`Breaks.reportBreak`, R8.36).
-    function test_theFirstCheckThroughEachEntryIsKept() public {
+    /// A wallet's latest check on a route is kept, through whichever entry it came.
+    function test_theLatestCheckIsKept() public {
         bytes32 other = keccak256("another entry");
         b.stake(R, w[0], 1 ether, BIG, 3);
         b.check(R, w[0], VIA, 4);
         b.check(R, w[0], other, 6);
         b.check(R, w[0], VIA, 9);
-        (uint64 last, uint64 first) = b.seen(R, w[0], VIA);
-        assertEq(first, 4, "the first check through the entry");
-        assertEq(last, 9, "the latest check on the route");
-        (, first) = b.seen(R, w[0], other);
-        assertEq(first, 6);
-        (, first) = b.seen(R, w[1], VIA);
-        assertEq(first, 0, "never checked");
+        assertEq(b.seen(R, w[0]), 9, "the latest check on the route");
+        assertEq(b.seen(R, w[1]), 0, "never checked");
     }
 }
