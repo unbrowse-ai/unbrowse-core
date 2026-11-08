@@ -1530,15 +1530,17 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let e = &trace.exchanges[i];
         if e.is_main_document() || markup(e) { 0 } else { query_values.iter().filter(|v| sends_value(e, v)).count() }
     };
-    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, usize, bool, bool, bool, usize, usize) {
+    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, bool, usize, bool, bool, usize, usize) {
         let e = &trace.exchanges[i];
         let names = asks_for_itself(e, &subject);
         let itself = one && (names == Some(true) || says_its_name(e, &subject));
         if one {
             // Then, of the rest, a data call over the page: it holds the thing's figures, the page its words about it.
-            (itself, itself && !e.is_main_document(), 0, names != Some(false), h.shaped > 0, !e.is_main_document(), h.covered.len(), h.echoes as usize)
+            (itself, itself && !e.is_main_document(), names != Some(false), 0, h.shaped > 0, false, h.covered.len(), h.echoes as usize)
         } else {
-            (answers(i), h.echoes, carried(i), false, h.shaped > 0, false, h.shaped, h.covered.len())
+            // The site's data call before the page that renders it: HTML is the fallback, and a call that answers the
+            // same question with records is the route. Everything after this is a tie-break among calls of a kind.
+            (answers(i), !e.is_main_document() && !markup(e), h.echoes, carried(i), h.shaped > 0, false, h.shaped, h.covered.len())
         }
     };
     held.sort_by(|a, b| rank(&b.0, b.2).cmp(&rank(&a.0, a.2)).then(b.1.total_cmp(&a.1)));
@@ -3418,6 +3420,35 @@ mod tests {
         assert!(not_the_page(&held, url).is_some_and(|w| w.contains("naming it to come back to")));
         let by_script = Trace { exchanges: vec![main_page(200, url, "<html><script>location.replace('…')</script></html>"), main_page(200, check, "<html></html>")], inputs: vec![] };
         assert!(not_the_page(&by_script, url).is_some(), "a page its own script moved on");
+    }
+
+
+    /// HTML is the fallback: when a walk holds both the page and the call that fills it, the call is the route. A page
+    /// that mentions what was asked more often than the call's records are numerous is still the page, not the answer.
+    #[test]
+    fn a_data_call_beats_the_page_that_renders_it() {
+        let url = "https://shop.example/search?q=kettle";
+        let html = format!("<html><head><title>Kettle</title></head><body>{}</body></html>", "<p>kettle kettle</p>".repeat(120));
+        let page = main_page(200, url, &html);
+        let data = Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/api/search?q=kettle".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(serde_json::json!({ "items": (0..20).map(|i| serde_json::json!({ "id": i, "price": i })).collect::<Vec<_>>() }).to_string()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = Trace { exchanges: vec![page, data], inputs: vec![] };
+        let site = site_of("shop.example");
+        let view = view_of("t", url, &site, &trace, 0);
+        let values = vec!["kettle".to_string()];
+        let scores = rule_scores(&trace, &view, "find listings for kettle", &values, &[]);
+        let (i, _) = rule_pick(&trace, &view, "find listings for kettle", &values, scores).expect("a pick");
+        assert_eq!(trace.exchanges[i].url.path(), "/api/search", "the call, not the page that renders it");
     }
 
     /// A page is handed over only where someone on it could get further: a sign-in or a wall is what hands are for, and

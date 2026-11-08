@@ -230,6 +230,27 @@ what it said, and the runner's line refuses every request), `signing.rs::the_pag
 The shared-route body is a fresh graph, so a route fetched from the network carries no answers: it is the
 contributor's session data, and a shared route generalizes the route, never the session.
 
+**The page's own scripts, in the page's own order.** The sandbox now runs what a browser would run, and only that:
+
+- the page's **inline** scripts run first, in document order, before the bundles its tags name — the config a bundle
+  reads (`window._white_config`, `__NEXT_DATA__`) is written by a `<script>` in the page, not by a bundle
+  (`an_inline_script_the_page_carries_runs_before_the_bundles`);
+- a block the page carries as **data** (`application/json`, `application/ld+json`, a template) is not executed: its
+  text is what the page's code reads from the element (`a_pages_state_block_past_the_cut_rides_with_its_head`);
+- a bundle's **own loader** works: it builds a `<script>`, sets `src`, appends it, and the chunk is fetched over the
+  line and run in the page's context;
+- the platform's data types are the runtime's (`Blob`, `FormData`, `Headers`, `Request`, `Response`, `AbortController`),
+  and `Image`/`Audio` answer as a browser does.
+
+**The page's state survives the cap.** `page_html` is cut at 128 KB, and the cut now backs off to the last complete
+element (half a script is not a script), then carries the page's `<script type="application/json">` blocks even when
+they sit past the cut — the state a bundle boots from. Markup past the cut stays in the walk.
+
+**HTML is the fallback, in the pick too.** When a walk holds both the page and the call that fills it, the call is the
+route: `rule_pick` ranks a data call above the page that renders it, and the page answers only when no call does
+(`learn.rs::a_data_call_beats_the_page_that_renders_it` — the fixture picks `/search` without the preference and
+`/api/search` with it).
+
 **The runtime is the node's environment.** A node whose `PATH` has no `node` has no signing bridge at all; every "sandbox
 made no matching call" in a harness run without node on `PATH` was "no runtime", not a bad bundle. Set `SIGNING_PROGRAM`
 (or put node on the node's `PATH`) to judge the sandbox at all.

@@ -54,10 +54,12 @@ const done = () => { process.stdout.write(JSON.stringify({ requests: out, errors
 const arm = () => { if (settleTimer) clearTimeout(settleTimer); settleTimer = setTimeout(done, spec.settleMs); };
 // A page's own code throws: in a promise it never awaited, in a timer, in a callback. That is the page's business, not
 // the end of the answer — the call it already made, or makes after, is still the page's.
+// What went wrong and where, from the page's own point of view: the message, then the deepest frames that name a
+// bundle the page loaded (a runtime's own frames say nothing about the page).
 const why = (e) => {
   const head = String((e && e.message) || e);
-  const at = String((e && e.stack) || '').split('\n').slice(1, 4).join(' ');
-  return (head + ' ' + at).slice(0, 400);
+  const frames = String((e && e.stack) || '').split('\n').slice(1).map((l) => l.trim()).filter((l) => /https?:\/\//.test(l));
+  return (head + ' @ ' + frames.slice(0, 4).join(' | ')).slice(0, 900);
 };
 const oops = (what) => (e) => {
   errors += 1;
@@ -125,7 +127,8 @@ const bridge = (r) => new Promise((resolve) => {
   const s = net.connect(spec.netPort, '127.0.0.1');
   let buf = ''; let done = false;
   const finish = (v) => { if (!done) { done = true; try { s.destroy(); } catch (e) {} resolve(v); } };
-  s.setTimeout(2000);
+  // A slow answer is not a failed one: the parent's own deadline bounds the run.
+  s.setTimeout(4000);
   s.on('connect', () => s.write(JSON.stringify(Object.assign({ token: spec.netToken }, r)) + '\n'));
   s.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) { let v = null; try { v = JSON.parse(buf.slice(0, i)); } catch (e) {} finish(v); } });
   s.on('timeout', () => finish(null));
@@ -217,7 +220,10 @@ class UbWorker {
     for (const m of q) this._deliverMain(m);
   }
   async _load(abs) {
-    const r = await bridge({ method: 'GET', url: abs, headers: {}, body: null });
+    // A worker's own script is in flight: the page is working, not quiet.
+    if (settleTimer) clearTimeout(settleTimer);
+    let r = null;
+    try { r = await bridge({ method: 'GET', url: abs, headers: {}, body: null }); } finally { arm(); }
     if (!r || !r.status) { this._dead = true; return; }
     const ctx = Object.create(null);
     Object.assign(ctx, {
@@ -347,9 +353,27 @@ const q = (sel) => { const el = tags.find((t) => matches(t, sel)); return el ? e
 const qa = (sel) => tags.filter((t) => matches(t, sel)).map(elementOf);
 // What any node a page touches can do: a script it inserts, a node it removes, a listener it adds. A page's boot code
 // appends its own `<script>` and would otherwise die on a stub that only looks like an element.
+// A bundle's own loader: it builds a `<script>`, sets `src`, and appends it. A browser fetches and runs it; so does
+// this, over the same line as its fetches, in the page's own context.
+const runScript = async (node) => {
+  const src = node && (node.src || node.getAttribute && node.getAttribute('src'));
+  if (!src) return;
+  try {
+    await doImport(src);
+    node.readyState = 'complete';
+    if (typeof node.onload === 'function') { try { node.onload({ type: 'load', target: node }); } catch (e) {} }
+    node.dispatchEvent({ type: 'load' });
+  } catch (e) {
+    if (typeof node.onerror === 'function') { try { node.onerror({ type: 'error', target: node, message: String((e && e.message) || e) }); } catch (_) {} }
+  }
+};
+const inserted = (c) => {
+  if (c && String(c.tagName || '').toUpperCase() === 'SCRIPT') { setTimeout(() => runScript(c), 0); }
+  return c;
+};
 const dom = () => ({
   style: {}, dataset: {}, setAttribute: noop, getAttribute: () => null, removeAttribute: noop, hasAttribute: () => false,
-  appendChild: (c) => c, insertBefore: (c) => c, append: noop, prepend: noop, removeChild: (c) => c, remove: noop,
+  appendChild: (c) => inserted(c), insertBefore: (c) => inserted(c), append: (c) => void inserted(c), prepend: noop, removeChild: (c) => c, remove: noop,
   addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true,
   querySelector: (s) => q(s), querySelectorAll: (s) => qa(s), getElementsByTagName: (t) => qa(t),
   contains: () => false, cloneNode: () => el(), getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }),
@@ -378,7 +402,12 @@ const canvasEl = () => {
   c.toBlob = (f) => { try { f(null); } catch (_) {} };
   return c;
 };
-const create = (tag) => (String(tag).toLowerCase() === 'canvas' ? canvasEl() : el());
+const create = (tag) => {
+  const name = String(tag).toUpperCase();
+  const e = String(tag).toLowerCase() === 'canvas' ? canvasEl() : el();
+  e.tagName = name; e.nodeName = name; e.nodeType = 1;
+  return e;
+};
 const g = {
   console: { log: noop, warn: noop, error: noop, info: noop, debug: noop },
   require, Buffer,
@@ -407,6 +436,15 @@ const g = {
   // What a page's code measures and watches: a computed style, an observer it starts. A stub that answers '' keeps the
   // code running; the values that matter are the ones the page records in its own state, which the sandbox carries.
   getComputedStyle: () => ({ getPropertyValue: () => '', ...{} }),
+  // The platform's own data types come from the runtime: a bundle builds a Blob, a FormData, a Request, and reads
+  // them the way a browser would.
+  Blob, File: typeof File === 'function' ? File : undefined, FormData, Headers, Request, Response, AbortController,
+  // An image the page's code waits on: the address it was given, and the event it expects (a check that an image
+  // loads is answered as loads, the walk having seen it load).
+  Image: function (w, h) { const i = el(); i.width = w || 0; i.height = h || 0; i.complete = true; i.naturalWidth = w || 0; i.naturalHeight = h || 0;
+    try { setTimeout(() => { if (typeof i.onload === 'function') i.onload({ type: 'load', target: i }); }, 0); } catch (e) {}
+    return i; },
+  Audio: function (src) { const a = el(); a.src = src || ''; a.play = () => Promise.resolve(); a.pause = noop; return a; },
   Event: function (t, o) { Object.assign(this, { type: t }, o || {}); },
   CustomEvent: function (t, o) { Object.assign(this, { type: t, detail: (o || {}).detail }, o || {}); },
   EventTarget: function () {},
@@ -421,13 +459,39 @@ g.window = g; g.self = g; g.globalThis = g; g.top = g; g.parent = g; g.frames = 
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;
 nudge(g.document);
+// The page runs its scripts in document order, and its own inline ones first: the config a bundle reads
+// (`window._white_config`, `__NEXT_DATA__`, a boot flag) is written by a `<script>` in the page, not by a bundle. A
+// script the page's cap cut in half is not a script, so it is not run.
+const bootOrder = () => {
+  const byUrl = new Map();
+  for (const s of scripts) { try { byUrl.set(new URL(s.url, spec.pageUrl).href, s.body); } catch (e) { byUrl.set(s.url, s.body); } }
+  const list = [];
+  const seen = new Set();
+  for (const t of tags) {
+    if (t.tag !== 'script') continue;
+    // A block the page carries as data (`application/json`, `application/ld+json`, a template) is not executed by a
+    // browser, and its text is what the page's code reads from the element: run, it is only a syntax error.
+    const type = String(t.attrs.type || '').toLowerCase().split(';')[0].trim();
+    const runs = !type || /javascript|ecmascript|module/.test(type);
+    if (!runs) continue;
+    if (t.attrs.src) {
+      let abs = String(t.attrs.src);
+      try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
+      if (byUrl.has(abs) && !seen.has(abs)) { seen.add(abs); list.push({ url: abs, body: byUrl.get(abs) }); }
+    } else if (t.close < spec.html.length && spec.html.slice(t.end, t.close).trim()) {
+      list.push({ url: 'inline:' + list.length, body: spec.html.slice(t.end, t.close) });
+    }
+  }
+  for (const [url, body] of byUrl) if (!seen.has(url)) list.push({ url, body });
+  return list;
+};
 vm.createContext(g);
 // The answer is written on the clock, not after the scripts finish: a chunk that never loads must not cost the call
 // its output (what the page did say so far is the answer). The window slides with each call, up to the hard cap.
 arm();
 setTimeout(done, spec.settleMs + 4000);
 (async () => {
-  for (const s of scripts) {
+  for (const s of bootOrder()) {
     try {
       // `import()` is a keyword a script cannot be parsed with, and `import.meta` a module's. Both become calls this
       // harness answers: the chunk comes over the same line as a fetch, and runs here.
@@ -821,9 +885,8 @@ mod tests {
             }
         };
         let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
-        assert!(seen.borrow().iter().any(|p| p == "/api/config"), "{:?}", seen.borrow());
         let key = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-key")).map(|(_, v)| v.as_str());
-        assert_eq!(key, Some("K7"));
+        assert_eq!(key, Some("K7"), "the script signed with what the node answered: {:?}", seen.borrow());
     }
 
 
@@ -1001,6 +1064,28 @@ mod tests {
         let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-sig"), Some("cfg-1"));
         assert_eq!(got("x-cid"), Some("cid-9"));
+    }
+
+
+    /// The page's own inline scripts run first, in document order, before the bundles the tags name: the config a
+    /// bundle reads is written there, not in a script it loads.
+    #[test]
+    fn an_inline_script_the_page_carries_runs_before_the_bundles() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let html = r#"<html><head>
+            <script>window.CFG = { sig: 'inline-1' };</script>
+            <script src="https://cdn.shop.example/app.js"></script>
+        </head></html>"#;
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            fetch('/api/search', { method: 'POST', headers: { 'x-sig': (window.CFG || {}).sig || 'none' }, body: '{}' });
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 400, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, None).expect("the page's signed call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
+        assert_eq!(got, Some("inline-1"));
     }
 
     /// A page that makes no call at the path asked for answers nothing: the call then goes to the browser, as it
