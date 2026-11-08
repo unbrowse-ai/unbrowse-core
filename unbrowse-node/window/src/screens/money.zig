@@ -26,6 +26,18 @@ fn num(s: []const u8) f64 {
 /// Money (Money.tsx): one balance in dollars with Add funds and "Add $X to start", each agent's daily limit, earnings
 /// with Cash out, and an Advanced fold for everything that withdraws or puts money at risk. No control on the main
 /// path withdraws the balance.
+/// What the Money screen keeps between frames.
+pub const State = struct {
+    /// The Advanced fold: closed until the owner opens it.
+    advanced: bool = false,
+    /// "Already have USDC?" opened (here or on the overview): the node's address to send it to.
+    own: bool = false,
+    /// The balance last read, and a rise in it ("Funds arrived"): how much and when, shown for a minute.
+    seen: f64 = -1,
+    arrived: f64 = 0,
+    arrived_at: f64 = 0,
+};
+
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     if (!a.chainUp()) {
@@ -34,7 +46,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         look.body(c, if (a.chainError()) |e| c.print("{s}: {s}", .{ a.chainDownWord(), e }) else a.chainDownWord());
         // The node's address doesn't wait on the chain: it can be copied to send USDC to.
         advancedFold(a, c);
-        if (a.money_advanced) identity(a, c, "", "");
+        if (a.money.advanced) identity(a, c, "", "");
         return;
     }
     const m = a.store.get(.money) orelse types.Money{};
@@ -50,11 +62,11 @@ pub fn view(a: *App, c: *ui.Context) void {
     // A rise in the balance between two reads is a top-up that landed: said for a minute.
     const now = num(m.balance);
     if (a.store.get(.money) != null) {
-        if (a.money_seen >= 0 and now > a.money_seen + 0.004) {
-            a.money_arrived = now - a.money_seen;
-            a.money_arrived_at = a.now;
+        if (a.money.seen >= 0 and now > a.money.seen + 0.004) {
+            a.money.arrived = now - a.money.seen;
+            a.money.arrived_at = a.now;
         }
-        a.money_seen = now;
+        a.money.seen = now;
     }
     {
         const r = ui.div(c).row().wFull().gap(16).itemsStart();
@@ -63,13 +75,13 @@ pub fn view(a: *App, c: *ui.Context) void {
         defer k.end();
         look.stat(c, if (test_mode) "Balance (test mode)" else "Balance", dollars(c, m.balance), "", c.print("{s} available to spend now", .{dollars(c, m.available_to_spend)}), true);
     }
-    if (a.money_arrived > 0 and a.now - a.money_arrived_at < 60) look.status(c, .ok, c.print("Your balance rose by ${s}.", .{fmt.usdcd(fa, a.money_arrived, 2)}));
+    if (a.money.arrived > 0 and a.now - a.money.arrived_at < 60) look.status(c, .ok, c.print("Your balance rose by ${s}.", .{fmt.usdcd(fa, a.money.arrived, 2)}));
     if (num(m.needed_to_start) > 0) {
         look.label(c, c.print("Add {s} to start.", .{dollars(c, m.needed_to_start)}));
         look.small(c, "It covers your node's one-time registration and what your agents pay from.");
     }
-    if (look.ghost(c, "Already have USDC?", .{})) a.money_own = !a.money_own;
-    if (a.money_own) {
+    if (look.ghost(c, "Already have USDC?", .{})) a.money.own = !a.money.own;
+    if (a.money.own) {
         const me = if (a.store.get(.identity)) |i| i.address else "";
         look.small(c, "Send USDC on Arc to your node's address. It counts in your balance as soon as it lands, and the node keeps a little of it for network fees.");
         const r = ui.div(c).row().gap(8).itemsCenter();
@@ -82,7 +94,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     keys(a, c, m);
     earningsSummary(a, c, m);
     advancedFold(a, c);
-    if (!a.money_advanced) return;
+    if (!a.money.advanced) return;
     details(a, c, m, w);
     {
         const r = ui.div(c).row().wFull().gap(16).itemsStart();
@@ -127,7 +139,7 @@ fn advancedFold(a: *App, c: *ui.Context) void {
     look.rule(c);
     const r = ui.div(c).row().wFull().gap(8).itemsCenter();
     defer r.end();
-    if (look.ghost(c, if (a.money_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.money_advanced = !a.money_advanced;
+    if (look.ghost(c, if (a.money.advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.money.advanced = !a.money.advanced;
     look.small(c, "Where the balance sits, the deposit, your stake, your price and paying from your account");
 }
 

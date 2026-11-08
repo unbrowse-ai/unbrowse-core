@@ -212,8 +212,8 @@ fn startFunds(a: *App, c: *ui.Context) void {
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
     if (look.primary(c, "Add funds", .{ .loading = a.store.isBusy("add_funds") })) a.store.act(.generic, "add_funds", "{}");
-    if (look.ghost(c, "Already have USDC?", .{})) a.money_own = !a.money_own;
-    if (a.money_own) nodeAddress(a, c);
+    if (look.ghost(c, "Already have USDC?", .{})) a.money.own = !a.money.own;
+    if (a.money.own) nodeAddress(a, c);
 }
 
 /// The node's own address with its Copy button: where to send USDC on Arc.
