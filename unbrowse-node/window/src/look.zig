@@ -112,7 +112,19 @@ pub fn body(c: *ui.Context, s: []const u8) void {
 }
 
 pub fn small(c: *ui.Context, s: []const u8) void {
-    ui.text(c, s, .{ .size = 12, .color = x(c).text3, .wrap = true });
+    ui.text(c, clip(c, s), .{ .size = 12, .color = x(c).text3, .wrap = true });
+}
+
+/// The most of a line of words a screen draws. What the node says can be as long as what a site sent it (a call's error
+/// can hold a whole page), and wrapping that every frame stalls the window; the whole of it stays in the node's log.
+pub const most_shown = 600;
+
+/// `s`, or its first `most_shown` bytes cut where a character starts, with "…".
+pub fn clip(c: *ui.Context, s: []const u8) []const u8 {
+    if (s.len <= most_shown) return s;
+    var end: usize = most_shown;
+    while (end > 0 and s[end] & 0xC0 == 0x80) end -= 1;
+    return c.print("{s}\u{2026}", .{s[0..end]});
 }
 
 pub fn label(c: *ui.Context, s: []const u8) void {
@@ -124,7 +136,7 @@ pub fn mono(c: *ui.Context, s: []const u8, color: ?Color) void {
 }
 
 pub fn failText(c: *ui.Context, s: []const u8) void {
-    ui.text(c, s, .{ .size = 13, .color = x(c).fail_text, .wrap = true });
+    ui.text(c, clip(c, s), .{ .size = 13, .color = x(c).fail_text, .wrap = true });
 }
 
 // ---- page ----
@@ -230,8 +242,8 @@ pub fn item(c: *ui.Context, key: []const u8, t: []const u8, description: []const
     ui.key(c, key);
     const r = ui.div(c).row().wFull().px(16).py(10).gap(12).itemsCenter();
     const w = ui.div(c).column().grow().gap(2);
-    ui.text(c, t, .{ .size = 13.5, .weight = .medium, .wrap = true });
-    if (description.len > 0) ui.text(c, description, .{ .size = 12.5, .color = x(c).text2, .wrap = true });
+    ui.text(c, clip(c, t), .{ .size = 13.5, .weight = .medium, .wrap = true });
+    if (description.len > 0) ui.text(c, clip(c, description), .{ .size = 12.5, .color = x(c).text2, .wrap = true });
     return .{ .row = r, .words = w };
 }
 
