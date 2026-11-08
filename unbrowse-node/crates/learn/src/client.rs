@@ -1246,29 +1246,11 @@ mod tests {
     }
 
     fn traces() -> Vec<Trace> {
-        let page = Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/app".parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some("<html>shop</html>".into()),
-            response_mime: "text/html".into(),
-            resource_type: Some("Document".into()),
-            main_frame: None,
-        };
+        let page = Exchange::answered("GET", "https://shop.example/app", 200, "text/html", Some("<html>shop</html>"));
+        let page = Exchange { resource_type: Some("Document".into()), ..page };
         let api = |tok: &str| Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/api/p/list".parse().unwrap(),
             request_headers: vec![("x-token".into(), tok.into())],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some(r#"{"items":[{"id":7}]}"#.into()),
-            response_mime: "application/json".into(),
-            resource_type: None,
-            main_frame: None,
+            ..Exchange::answered("GET", "https://shop.example/api/p/list", 200, "application/json", Some(r#"{"items":[{"id":7}]}"#))
         };
         vec![
             Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] },
@@ -1707,18 +1689,7 @@ mod tests {
         impl Fetch for Sent {
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.0.lock().unwrap().push(req.clone());
-                Ok(Exchange {
-                    method: req.method.clone(),
-                    url: req.url.clone(),
-                    request_headers: vec![],
-                    request_body: None,
-                    status: 200,
-                    response_headers: vec![],
-                    response_body: Some(r#"{"ok":true}"#.into()),
-                    response_mime: "application/json".into(),
-                    resource_type: None,
-                    main_frame: None,
-                })
+                Ok(Exchange::answered(&req.method, req.url.as_str(), 200, "application/json", Some(r#"{"ok":true}"#)))
             }
         }
         let step = |exchange: usize, url: &str, foreign: bool| crate::graph::Step {
@@ -1758,18 +1729,7 @@ mod tests {
         impl Fetch for Walls {
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 *self.0.lock().unwrap() += 1;
-                Ok(Exchange {
-                    method: req.method.clone(),
-                    url: req.url.clone(),
-                    request_headers: vec![],
-                    request_body: None,
-                    status: 403,
-                    response_headers: vec![],
-                    response_body: None,
-                    response_mime: String::new(),
-                    resource_type: None,
-                    main_frame: None,
-                })
+                Ok(Exchange::answered(&req.method, req.url.as_str(), 403, "", None))
             }
         }
         let dir = std::env::temp_dir().join(format!("walled-{name}-{}", std::process::id()));
