@@ -14,6 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::capture::{now_secs, CaptureLog};
 
+mod profile;
+mod trace;
+pub(crate) use profile::finish_replacing;
+use profile::{fresh_beside, replace_profile, Throwaway};
+pub use trace::{walk_har, walk_page, walk_response};
+
 /// What a browser walk hands to the next caller: cookies and derived tokens.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MintedSession {
@@ -67,6 +73,7 @@ mod tests {
     // mint() is exercised through the CLI paths; the unit surface is the
     // session shape and the capture reader.
     use super::*;
+    use super::profile::{interrupted, replacing_record, Interrupted};
 
     /// A JSON answer past a megabyte (a search API's page of results) is kept whole, so it still parses; a script that
     /// size is still cut, and a page keeps its own larger allowance.
@@ -676,143 +683,6 @@ fn next_after_refusal(opts: &MintOptions, state: &str) -> Next {
     }
 }
 
-/// A profile opened only to ask the site a question. It goes when the asking ends, however it ends: a walk's caller can
-/// drop it mid-walk, and nothing after that await would run.
-struct Throwaway(Option<String>);
-
-impl Throwaway {
-    /// The walk ended leaving this profile with a use: what the site accepted, or a window a person is finishing in.
-    fn keep(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for Throwaway {
-    fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
-/// A throwaway profile beside the remembered one, for asking the site whether
-/// its refusal was about what the remembered browser held. It shares the
-/// remembered profile's directory, so a rename can put it in its place.
-fn fresh_beside(remembered: &str) -> String {
-    let parent = std::path::Path::new(remembered)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    parent.join(uuid::Uuid::new_v4().to_string()).to_string_lossy().into_owned()
-}
-
-/// Where a replacement in progress is recorded, beside the profile it replaces.
-fn replacing_record(remembered: &std::path::Path) -> std::path::PathBuf {
-    let name = remembered.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    remembered.with_file_name(format!(".{name}.replacing"))
-}
-
-/// What is left to do for a replacement that stopped part way, from what stands on disk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Interrupted {
-    /// The profile stands at its name: the replacement never started, or it finished. Only the record is left to go.
-    Settled,
-    /// The profile went aside and the accepted browser still waits: it takes the name, as it was going to.
-    Finish,
-    /// The profile went aside and the accepted browser is gone: the one set aside is all there is, so it comes back.
-    Restore,
-}
-
-fn interrupted(remembered: bool, aside: bool, accepted: bool) -> Interrupted {
-    match (remembered, accepted, aside) {
-        (false, true, _) => Interrupted::Finish,
-        (false, false, true) => Interrupted::Restore,
-        _ => Interrupted::Settled,
-    }
-}
-
-/// Finishes a replacement a process died in the middle of, so a walk never opens an empty profile at a name whose
-/// browser is one rename away. A record that can't be read was never finished being written, and it is written before
-/// anything moves, so nothing moved.
-pub(crate) fn finish_replacing(remembered: &std::path::Path) {
-    let record = replacing_record(remembered);
-    let Ok(text) = std::fs::read_to_string(&record) else { return };
-    let moves = serde_json::from_str::<serde_json::Value>(&text).ok();
-    let path = |key: &str| moves.as_ref().and_then(|m| m.get(key)).and_then(|v| v.as_str()).map(std::path::PathBuf::from);
-    if let (Some(aside), Some(accepted)) = (path("aside"), path("accepted")) {
-        let moved = match interrupted(remembered.exists(), aside.exists(), accepted.exists()) {
-            Interrupted::Finish => std::fs::rename(&accepted, remembered),
-            Interrupted::Restore => std::fs::rename(&aside, remembered),
-            Interrupted::Settled => Ok(()),
-        };
-        // The record stays while the move can't be made: it is all that says where the profile went.
-        if let Err(e) = moved {
-            eprintln!("   [mint] a replacement of {} that stopped part way can't be finished ({e})", remembered.display());
-            return;
-        }
-    }
-    let _ = std::fs::remove_file(&record);
-}
-
-/// What the site accepted takes the refused profile's place, so the next walk
-/// opens from a browser the site agreed with. The refused one is kept, moved
-/// under `refused/` in the same directory: it may hold a sign-in its owner wants
-/// back, and a folder that is not a profile name keeps it out of the way.
-///
-/// Two renames can't be one, so what they will do is written down first: a process that dies between them leaves the
-/// profile's name empty, and the next launch reads the record and finishes (`finish_replacing`).
-fn replace_profile(remembered: &str, accepted: &str) {
-    let path = std::path::Path::new(remembered);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let aside = parent.join("refused").join(format!("{name}.{stamp}"));
-    let record = replacing_record(path);
-    // Nothing to set aside (a first walk, or the profile already gone): the accepted browser simply takes the name. A
-    // profile that is there and can't be moved aside is kept as it is, with the clean browser left beside it: it may
-    // hold a sign-in its owner wants back, so it is never deleted to make room.
-    let there = path.exists();
-    if there {
-        let moves = serde_json::json!({ "aside": aside, "accepted": accepted }).to_string();
-        let set_aside = std::fs::create_dir_all(aside.parent().unwrap_or(parent))
-            .and_then(|()| write_synced(&record, &moves))
-            .and_then(|()| std::fs::rename(remembered, &aside));
-        if let Err(e) = set_aside {
-            let _ = std::fs::remove_file(&record);
-            eprintln!("   [mint] the site refused this browser's memory, but {remembered} couldn't be set aside ({e}): it is kept, and the clean browser stays at {accepted}");
-            return;
-        }
-    }
-    if let Err(e) = std::fs::rename(accepted, remembered) {
-        // The name must not stay empty: the next walk would open a new profile there, with the owner's out of sight.
-        if there {
-            let _ = std::fs::rename(&aside, remembered);
-            let _ = std::fs::remove_file(&record);
-        }
-        eprintln!("   [mint] the clean browser at {accepted} couldn't take {remembered}'s place ({e})");
-        return;
-    }
-    let _ = std::fs::remove_file(&record);
-    eprintln!(
-        "   [mint] the site refused this browser's memory; a clean browser took its place, the old one kept at {}",
-        aside.display()
-    );
-}
-
-/// Writes `text` to `path` and waits for the disk, so nothing that follows can reach it first.
-fn write_synced(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()
-}
-
 /// How long past its settle time a walk waits for the page's data calls already sent to answer.
 const IN_FLIGHT_GRACE: std::time::Duration = std::time::Duration::from_millis(5_000);
 
@@ -1059,19 +929,31 @@ async fn wait_for_the_door(
     }
 }
 
+/// What the walk has heard so far that it acts on later.
+#[derive(Default)]
+struct Heard {
+    /// The page's own data calls still on their way: the walk waits for them past its settle time, up to
+    /// `IN_FLIGHT_GRACE`, so a page that asks for its data a moment late is learned from its data, not its shell.
+    in_flight: std::collections::HashSet<String>,
+    /// Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
+    /// its cookies, bound to them, and often handed to the page where no response shows them on their own. Each is
+    /// kept with the host its call went to, in the order sent, so only the walked host's are harvested.
+    header_tokens: Vec<(String, String, String)>,
+    /// Answers whose headers came and whose bodies are still loading, by request.
+    awaiting_body: std::collections::HashMap<String, serde_json::Value>,
+}
+
 /// Takes in one thing the browser said during the walk: the page's calls still on their way, a picture, the tokens a
 /// request carries, and the log's lines for requests and the answers they got.
-#[allow(clippy::too_many_arguments)]
 async fn read_walk_message(
     client: &crate::cdp::client::CdpClient,
     session_id: &String,
     msg: &crate::cdp::client::RawCdpMessage,
-    in_flight: &mut std::collections::HashSet<String>,
+    heard: &mut Heard,
     cast: Option<&mut crate::screencast::Screencast>,
-    header_tokens: &mut Vec<(String, String, String)>,
     log: Option<&mut CaptureLog>,
-    awaiting_body: &mut std::collections::HashMap<String, serde_json::Value>,
 ) {
+    let Heard { in_flight, header_tokens, awaiting_body } = heard;
     if msg.text.contains("\"Network.") {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
             let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
@@ -1396,11 +1278,7 @@ async fn walk_tab(
     }
     wait_for_the_door(client, session_id, &events, cast.as_mut(), opts.settle_ms).await;
 
-    let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
-    // Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
-    // its cookies, bound to them, and often handed to the page where no response shows them on their own. Each is
-    // kept with the host its call went to, in the order sent, so only the walked host's are harvested.
-    let mut header_tokens: Vec<(String, String, String)> = Vec::new();
+    let mut heard = Heard::default();
     let mut deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
     // Browsing: a nudge every 1.5 s, up to four, each giving the page time to answer before the walk ends.
@@ -1411,14 +1289,11 @@ async fn walk_tab(
     let (mut tried, mut undo, mut home): (Vec<String>, Option<String>, Option<String>) = (Vec::new(), None, None);
     let (mut tries, mut trying) = (0, opts.try_controls);
     let mut next_try = tokio::time::Instant::now();
-    // The page's own data calls still on their way: the walk waits for them past its settle time, up to
-    // `IN_FLIGHT_GRACE`, so a page that asks for its data a moment late is learned from its data, not its shell.
-    let mut in_flight: std::collections::HashSet<String> = std::collections::HashSet::new();
     let grace_until = deadline + IN_FLIGHT_GRACE;
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            if !in_flight.is_empty() && now < grace_until {
+            if !heard.in_flight.is_empty() && now < grace_until {
                 deadline = (now + std::time::Duration::from_millis(250)).min(grace_until);
                 continue;
             }
@@ -1458,7 +1333,7 @@ async fn walk_tab(
         match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Some(Ok(msg))) => {
                 let (cast, log) = (cast.as_mut(), log.as_mut());
-                read_walk_message(client, session_id, &msg, &mut in_flight, cast, &mut header_tokens, log, &mut awaiting_body).await;
+                read_walk_message(client, session_id, &msg, &mut heard, cast, log).await;
             }
             // Events came faster than the walk read them: those are missed, and the walk goes on with the rest. Only
             // the line closing ends it.
@@ -1477,7 +1352,7 @@ async fn walk_tab(
 
     // Responses still loading when the walk ends: read what Chrome has, so a slow call still pairs with its request.
     if let Some(log) = log.as_mut() {
-        for (request_id, resp) in awaiting_body.drain() {
+        for (request_id, resp) in heard.awaiting_body.drain() {
             let body = response_body(&client, &session_id, &request_id).await;
             log.write(response_line(&request_id, &resp, &body));
         }
@@ -1495,7 +1370,7 @@ async fn walk_tab(
         return unresolved_walk(&state, chrome, opts).await;
     }
 
-    let session = harvest(client, session_id, opts, &header_tokens).await?;
+    let session = harvest(client, session_id, opts, &heard.header_tokens).await?;
 
     close_walk(client, chrome, opts).await;
     Ok(session)
@@ -1608,199 +1483,4 @@ fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serd
         "headers": resp.get("headers").cloned().unwrap_or_default(),
         "body": body.chars().take(cap).collect::<String>(),
     })
-}
-
-
-/// The walk as HAR 1.2: the capture's request/response lines paired into
-/// entries. This is the harness-level hand-off — a mint produces a trace that
-/// route learning can build a graph from, with no CLI and no daemon involved.
-pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
-    let lines = read_capture(&capture_path(capture_dir, session));
-    let mut pending: std::collections::HashMap<String, serde_json::Value> =
-        std::collections::HashMap::new();
-    let mut entries: Vec<serde_json::Value> = Vec::new();
-    let main = main_frames(&lines);
-    for v in lines {
-        match v.get("type").and_then(|t| t.as_str()) {
-            Some("request") => {
-                let url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
-                if url.starts_with("data:") || url.starts_with("blob:") {
-                    continue;
-                }
-                // Paired by Chrome's request ID when the log has one (a page often asks the same URL twice);
-                // older logs pair by URL.
-                let key = v.get("requestId").and_then(|r| r.as_str()).map(String::from).unwrap_or(url);
-                pending.insert(key, v);
-            }
-            Some("response") => {
-                let url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
-                let key = v.get("requestId").and_then(|r| r.as_str()).map(String::from).unwrap_or_else(|| url.clone());
-                let Some(req) = pending.remove(&key).or_else(|| pending.remove(&url)) else { continue };
-                let pairs = |o: Option<&serde_json::Value>| -> Vec<serde_json::Value> {
-                    o.and_then(|h| h.as_object())
-                        .map(|h| {
-                            h.iter()
-                                .map(|(k, val)| serde_json::json!({ "name": k, "value": val }))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                let mime = v.get("mimeType").and_then(|m| m.as_str()).unwrap_or("").to_string();
-                // Chrome's own word for the request when the log has it; older logs guess from the answer.
-                let recorded = req.get("resourceType").and_then(|t| t.as_str()).filter(|t| !t.is_empty());
-                let resource_type = if let Some(t) = recorded {
-                    t
-                } else if mime.contains("html") {
-                    "Document"
-                } else if mime.contains("json") {
-                    "XHR"
-                } else if mime.contains("css") {
-                    "Stylesheet"
-                } else if mime.contains("javascript") {
-                    "Script"
-                } else {
-                    "Other"
-                };
-                entries.push(serde_json::json!({
-                    "_resourceType": resource_type,
-                    "_mainFrame": in_main_frame(&req, &main),
-                    "request": {
-                        "method": req.get("method").cloned().unwrap_or_default(),
-                        "url": url,
-                        "headers": pairs(req.get("headers")),
-                        "postData": req.get("postData").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(|text| serde_json::json!({
-                            "mimeType": req.pointer("/headers/Content-Type").or_else(|| req.pointer("/headers/content-type")).cloned().unwrap_or_default(),
-                            "text": text,
-                        })),
-                    },
-                    "response": {
-                        "status": v.get("status").cloned().unwrap_or(serde_json::json!(200)),
-                        "headers": pairs(v.get("headers")),
-                        "content": { "mimeType": mime, "text": v.get("body").cloned().unwrap_or_default() },
-                    },
-                }));
-            }
-            _ => {}
-        }
-    }
-    serde_json::json!({ "log": { "entries": entries } })
-}
-
-/// The walk's main frames: the frame of each browser's first document, the navigation the walk made in it. A walk
-/// the site refused is tried again in another browser (see `next_after_refusal`), and each try starts with its own
-/// `mint` line: its page is a new frame, and still the walk's page, not a frame inside it. A browser's own pages
-/// (`chrome-untrusted://new-tab-page/…`, loading as it opens) are never the walk's navigation. Empty for logs that
-/// predate frames.
-fn main_frames(lines: &[serde_json::Value]) -> Vec<String> {
-    let mut frames = Vec::new();
-    let mut opened = true;
-    for v in lines {
-        match v.get("type").and_then(|t| t.as_str()) {
-            Some("mint") => opened = true,
-            Some("request")
-                if opened
-                    && v.get("resourceType").and_then(|t| t.as_str()) == Some("Document")
-                    && v.get("url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http://") || u.starts_with("https://")) =>
-            {
-                if let Some(f) = v.get("frameId").and_then(|f| f.as_str()).filter(|f| !f.is_empty()) {
-                    frames.push(f.to_string());
-                }
-                opened = false;
-            }
-            _ => {}
-        }
-    }
-    frames
-}
-
-/// Whether a request was made by a main frame; `None` when the log does not say.
-fn in_main_frame(request: &serde_json::Value, main: &[String]) -> Option<bool> {
-    let frame = request.get("frameId").and_then(|f| f.as_str()).filter(|f| !f.is_empty())?;
-    if main.is_empty() {
-        return None;
-    }
-    Some(main.iter().any(|m| m == frame))
-}
-
-/// What the walk recorded for a URL: status, mime and body. The browser
-/// fetched it during the mint, so a browserless call that a door refuses can
-/// still be answered — with the page the browser itself received.
-pub fn walk_response(
-    capture_dir: &Path,
-    session: &str,
-    url: &str,
-) -> Option<(u16, String, String)> {
-    let lines = read_capture(&capture_path(capture_dir, session));
-    let mut best: Option<(u16, String, String)> = None;
-    for v in lines {
-        if v.get("type").and_then(|t| t.as_str()) != Some("response") {
-            continue;
-        }
-        let recorded = v.get("url").and_then(|u| u.as_str()).unwrap_or_default();
-        // Exact URL first; a query-less match is the next best thing, since
-        // sites append tracking parameters to the same page.
-        let exact = recorded == url;
-        let loose = recorded.split('?').next() == url.split('?').next();
-        if !exact && !loose {
-            continue;
-        }
-        let status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(200) as u16;
-        let mime = v.get("mimeType").and_then(|m| m.as_str()).unwrap_or("").to_string();
-        let body = v.get("body").and_then(|b| b.as_str()).unwrap_or_default().to_string();
-        if body.is_empty() {
-            continue;
-        }
-        // Several responses can share a URL (a redirect chain, a re-render);
-        // the largest is the page, not the stub.
-        let better = match &best {
-            Some((_, _, b)) => body.len() > b.len(),
-            None => true,
-        };
-        if better || exact && best.is_none() {
-            best = Some((status, mime, body));
-        }
-    }
-    best
-}
-
-/// The page the walk ended on: the last http(s) document the main frame was
-/// served. A redirect makes this the right fallback when the requested URL is
-/// not what the browser ended up at; frames (a challenge widget, an ad, a
-/// consent banner) load their own documents and are never the page.
-pub fn walk_page(capture_dir: &Path, session: &str) -> Option<(u16, String, String)> {
-    let lines = read_capture(&capture_path(capture_dir, session));
-    let main = main_frames(&lines);
-    let requests: std::collections::HashMap<&str, &serde_json::Value> = lines
-        .iter()
-        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("request"))
-        .filter_map(|v| Some((v.get("requestId")?.as_str()?, v)))
-        .collect();
-    let mut best: Option<(u16, String, String)> = None;
-    for v in &lines {
-        if v.get("type").and_then(|t| t.as_str()) != Some("response") {
-            continue;
-        }
-        let url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default();
-        let Ok(parsed) = url::Url::parse(url) else { continue };
-        if !matches!(parsed.scheme(), "http" | "https") {
-            continue;
-        }
-        let request = v.get("requestId").and_then(|r| r.as_str()).and_then(|id| requests.get(id));
-        if request.is_some_and(|r| in_main_frame(r, &main) == Some(false)) {
-            continue;
-        }
-        let mime = v.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
-        if !mime.starts_with("text/html") {
-            continue;
-        }
-        let body = v.get("body").and_then(|b| b.as_str()).unwrap_or_default().to_string();
-        if body.is_empty() {
-            continue;
-        }
-        let status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(200) as u16;
-        // Later documents win: the browser navigates forward, and the last
-        // page it settled on is the answer.
-        best = Some((status, mime.to_string(), body));
-    }
-    best
 }

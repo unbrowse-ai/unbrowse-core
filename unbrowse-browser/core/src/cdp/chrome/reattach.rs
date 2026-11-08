@@ -122,9 +122,12 @@ impl ReattachedChrome {
             if self.has_exited() {
                 return;
             }
+            // Called from a blocking task (`BrowserProcess::wait_or_kill` runs in `spawn_blocking`), so it may sleep.
             std::thread::sleep(Duration::from_millis(50));
         }
         // Chrome leads its own process group (see `try_launch_chrome`), which holds its helpers too.
+        // SAFETY: kill(2) takes plain integers and touches no memory of ours; this pid is the one the browser's own
+        // endpoint named when it was reattached.
         #[cfg(unix)]
         unsafe {
             libc::kill(-(self.pid as i32), libc::SIGKILL);
@@ -137,6 +140,7 @@ impl ReattachedChrome {
 pub(super) fn runtime_pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
+        // SAFETY: kill(2) with signal 0 only asks whether the process exists and may be signalled; it touches no memory.
         i32::try_from(pid).is_ok_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
     }
     #[cfg(not(unix))]
