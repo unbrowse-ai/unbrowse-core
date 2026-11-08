@@ -2778,3 +2778,70 @@ async fn a_top_up_fills_what_a_withdrawal_leaves_spendable() {
     assert_eq!(LeanSettlement::new(d.settlement, &p).account(me).call().await.unwrap().pending, d.usdc_units(0.9), "the withdrawal stands");
     forget_live();
 }
+
+/// A held line of `payer`'s stream (agent `agent`, epoch 9) under a voucher totalling `cumulative`.
+fn held_line(payer: u8, agent: u8, index: u64, cumulative: u64, amount: u64, passed: bool) -> PaidLine {
+    PaidLine {
+        payer: Address::repeat_byte(payer),
+        agent: Address::repeat_byte(agent),
+        epoch: 9,
+        cumulative: U256::from(cumulative),
+        lines: index + 1,
+        passed_lines: index + 1,
+        receipts_root: FixedBytes::ZERO,
+        signature: Default::default(),
+        index: U256::from(index),
+        entry_id: FixedBytes::ZERO,
+        amount: U256::from(amount),
+        passed,
+        holders: vec![],
+        bounty: U256::ZERO,
+        proof: vec![],
+    }
+}
+
+/// A server's lines of one payer, by stream: the highest total each stream's vouchers signed and what the passed lines
+/// owe it. Another payer's lines, a failed line, and a stream whose window has closed aren't counted (issue #181).
+#[test]
+fn a_payers_streams_are_what_its_held_vouchers_signed() {
+    let held = vec![held_line(1, 2, 0, 5, 1, true), held_line(1, 2, 3, 9, 2, true), held_line(1, 2, 4, 9, 3, false), held_line(1, 3, 0, 4, 4, true), held_line(7, 2, 0, 50, 5, true)];
+    let streams = streams_of(Address::repeat_byte(1), &held, None, 10);
+    let a = streams.iter().find(|(k, _)| k.0 == Address::repeat_byte(2)).unwrap().1;
+    assert_eq!((a.cumulative, a.owed), (U256::from(9), U256::from(3)), "the highest total, and the passed lines owed");
+    assert_eq!(streams.len(), 2, "another payer's stream isn't this payer's");
+    assert!(streams_of(Address::repeat_byte(1), &held, None, 11).is_empty(), "epoch 9 can't be claimed in 11");
+    let also = streams_of(Address::repeat_byte(1), &[], Some((Address::repeat_byte(4), 10)), 10);
+    assert_eq!(also, vec![((Address::repeat_byte(4), 10), Exposure::default())]);
+}
+
+/// A server releases a body only if the payer's deposit covers the body's stream in full, with what its other streams
+/// owe this server, and the key's cap covers the stream (issue #181): a deposit pays the first claims made on it, so
+/// covering one fee is not enough.
+#[test]
+fn a_body_is_refused_when_the_deposit_cannot_cover_its_stream_and_what_is_owed() {
+    let u = U256::from;
+    let (a, b) = ((Address::repeat_byte(2), 9), (Address::repeat_byte(3), 9));
+    let streams = vec![(a, Exposure { cumulative: u(8), claimed: u(2), owed: u(3) }), (b, Exposure { cumulative: u(4), claimed: u(0), owed: u(4) })];
+    // Stream a still needs 8 - 2 + 1 = 7, and b owes 4: 11 against a deposit of 11.
+    assert!(covers(u(11), u(100), &streams, a, u(1)).is_ok());
+    assert!(covers(u(10), u(100), &streams, a, u(1)).unwrap_err().contains("deposit"));
+    assert!(covers(u(11), u(6), &streams, a, u(1)).unwrap_err().contains("cap"), "7 to pay, 6 left under the cap");
+    // A stream this server holds nothing of: the body's fee beside what the others owe.
+    let fresh = (Address::repeat_byte(5), 9);
+    assert!(covers(u(13), u(100), &streams, fresh, u(6)).is_ok(), "6 + 3 + 4");
+    assert!(covers(u(12), u(100), &streams, fresh, u(6)).is_err());
+    assert!(covers(u(5), u(5), &[], fresh, u(5)).is_ok(), "nothing owed: the fee alone");
+}
+
+/// A server claims a payer's lines early once the deposit's headroom past every stream it holds falls below what the
+/// payer owes it in all (issue #181), and waits while it doesn't.
+#[test]
+fn a_server_claims_early_when_a_payers_headroom_falls_below_what_it_is_owed() {
+    let u = U256::from;
+    let streams = [Exposure { cumulative: u(8), claimed: u(2), owed: u(3) }, Exposure { cumulative: u(4), claimed: u(0), owed: u(4) }];
+    // Stream one: 20 + 2 - 8 - 4 = 10 to spare, owed 7; stream two: 20 - 4 - 3 = 13.
+    assert!(!claim_early(u(20), &streams), "10 to spare against 7 owed");
+    assert!(claim_early(u(16), &streams), "6 to spare against 7 owed");
+    assert!(claim_early(u(5), &streams), "the deposit doesn't cover them at all");
+    assert!(!claim_early(u(0), &[Exposure { cumulative: u(3), claimed: u(3), owed: u(0) }]), "nothing owed, nothing to claim");
+}

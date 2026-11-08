@@ -517,10 +517,18 @@ Found while measuring.
 - **A deposit pays the first claims made on it.** Lines are paid in the order they are claimed, so a payer holding a
   server's unclaimed line can sign lines to an entry of its own and claim those first, leaving nothing in the deposit
   or under the key's cap for the server's line. The contributor share of those lines comes back to the payer's own
-  wallet, about 55 to 60% of what they drew, and the rest goes to the platform, the site and the burn. A server's
-  exposure is its unclaimed lines: it claims them only late in the window (`chain::claim_owed`), and
-  `verify_body_voucher` checks the deposit against one fee, not against what the payer has outstanding. Open: issue
-  #181.
+  wallet, about 55 to 60% of what they drew, and the rest goes to the platform, the site and the burn. The contract
+  stays as it is (issue #181), and a server guards itself.
+  - *Covered:* before it releases a body, a server checks the deposit against the payer's whole outstanding. That is
+    the body's stream, at the highest `cumulative` of the vouchers it holds plus this fee, less what is claimed of
+    it, plus what the payer's other streams owe this server. The stream must also fit under the key's cap
+    (`chain::covers`, in `verify_body_voucher`). It used to check one fee.
+  - *Covered:* a server claims a payer's lines at once, whatever the gas, when that payer's headroom falls below what
+    it owes this server (`chain::claim_early`, in `chain::claim_owed`). Headroom is the deposit left past a stream's
+    signed total and the payer's other lines to it. Otherwise it waits until the lines are worth their gas.
+  - *Left open:* a server sees a stream only as far as the latest voucher it holds. Lines the payer signs after it,
+    on that key or on another, can still be claimed first, so a server can lose the lines it holds, bounded by what it
+    served since the vouchers it checked. Issue #181 stays open for that.
 
 ---
 
