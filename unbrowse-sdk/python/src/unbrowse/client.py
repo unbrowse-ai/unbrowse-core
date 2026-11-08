@@ -180,7 +180,11 @@ class UnbrowseNode:
         if tool == "unbrowse_do" and args.get("browser") == "never":
             self._may_keep_off_browser()
         method, path, body = primitive_request(tool, args)
-        return self._request(method, path, body, timeout=timeout)
+        answer = self._request(method, path, body, timeout=timeout)
+        # Every primitive answers a record; nothing at all came from something else on the node's address.
+        if answer is None:
+            raise error_for(f"the node answered {tool} with nothing", 0, "unsupported")
+        return answer
 
     def _may_keep_off_browser(self) -> None:
         """Raises unless the node takes ``do``'s ``browser`` option: one from before it reads past it and may open its
@@ -232,7 +236,7 @@ class UnbrowseNode:
         per-fetch maximum rules out), ranked together. An empty query lists every local route.
         """
         r: wire.SearchResult = self._primitive("unbrowse_search", {"query": query})
-        return [Route.of(x) for x in (r or {}).get("routes") or []]
+        return [Route.of(x) for x in r.get("routes") or []]
 
     def do(
         self,
@@ -304,7 +308,7 @@ class UnbrowseNode:
                 asked.append(page)
         args = {"goal": goal, "pages": asked, **self._do_args(inputs, browser, fields)}
         r = self._primitive("unbrowse_do", args)
-        if (r or {}).get("how") != "pages":
+        if r.get("how") != "pages":
             raise error_for("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported")
         return PagesResult.of(r)
 
@@ -342,14 +346,14 @@ class UnbrowseNode:
     def logins(self) -> List[Login]:
         """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
         r: wire.LoginsResult = self._primitive("unbrowse_logins", {})
-        return [Login.of(x) for x in (r or {}).get("logins") or []]
+        return [Login.of(x) for x in r.get("logins") or []]
 
     def cards(self) -> List[Card]:
         """Payment cards saved on the node, each by its label and last four digits, with a reference for every field a
         checkout asks for. Fill one into a page with the browser (``fill(target, card.number)``): the node types it,
         and asks the owner to approve the payment first. Card numbers never leave the node."""
         r: wire.LoginsResult = self._primitive("unbrowse_logins", {})
-        return [Card.of(x) for x in (r or {}).get("cards") or []]
+        return [Card.of(x) for x in r.get("cards") or []]
 
     def report(
         self,
@@ -377,7 +381,7 @@ class UnbrowseNode:
         given = {"route_id": route_id, "goal": goal, "url": url, "tool": tool, "error": error}
         args: Dict[str, Any] = {"kind": kind, "summary": summary, "expected": expected, "got": got, **{k: v or None for k, v in given.items()}}
         r: wire.ReportResult = self._primitive("unbrowse_report", args)
-        return ReportResult.of(r or {})
+        return ReportResult.of(r)
 
     def judge(
         self,
