@@ -45,7 +45,41 @@ pub fn page_html_of(trace: &Trace, host: &str) -> Option<String> {
     while end > 0 && !body.is_char_boundary(end) {
         end -= 1;
     }
-    Some(body[..end].to_string())
+    // A cut inside a `<script>` would hand the sandbox half a program, and the half that runs is a syntax error: the
+    // head ends at the last complete element.
+    let head = body[..end].to_lowercase();
+    if let Some(open) = head.rfind("<script") {
+        if head.rfind("</script").is_none_or(|close| close < open) {
+            end = open;
+        }
+    }
+    let mut page = body[..end].to_string();
+    // The page's state travels with its head even when it sits past the cut: a `<script type="application/json">`
+    // block (`__NEXT_DATA__`, `__NFES_DATA__`) is what the page's own code reads as data, and a bundle booted without
+    // it reads nothing. Bounded, and only blocks that are not already in the head.
+    const STATE_CAP: usize = 192 * 1024;
+    let lower = body.to_lowercase();
+    let mut at = 0;
+    let mut kept = 0;
+    while let Some(open) = lower[at..].find("<script") {
+        let open = at + open;
+        let Some(tag_end) = lower[open..].find('>').map(|i| open + i + 1) else { break };
+        let close = lower[tag_end..].find("</script>").map(|i| tag_end + i);
+        let Some(close) = close else { break };
+        let tag = &lower[open..tag_end];
+        let is_state = tag.contains("application/json") || tag.contains("application/ld+json");
+        at = close + 9;
+        if !is_state || open < end {
+            continue;
+        }
+        let block = &body[open..close + 9];
+        if kept + block.len() > STATE_CAP {
+            break;
+        }
+        kept += block.len();
+        page.push_str(block);
+    }
+    Some(page)
 }
 
 #[derive(Clone, Debug)]
@@ -832,5 +866,34 @@ mod tests {
         let long = Trace { exchanges: vec![doc("https://www.shop.example/", big)], inputs: vec![] };
         let kept = page_html_of(&long, "www.shop.example").expect("a page");
         assert!(kept.len() <= 128 * 1024 && kept.contains("csrf"), "{}", kept.len());
+    }
+
+    /// A page's state travels with its head even past the cut: the page's own code reads a JSON block as data, and a
+    /// bundle booted without it reads nothing. Markup past the cut stays out.
+    #[test]
+    fn a_pages_state_block_past_the_cut_rides_with_its_head() {
+        let doc = |body: String| Exchange {
+            method: "GET".into(),
+            url: "https://www.shop.example/search".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let state = r#"{"page":"search","sig":"s-1"}"#;
+        let body = format!(
+            r#"<html><head><meta name="csrf" content="x"></head><body>{}</body><script type="application/json" id="__DATA__">{state}</script><div id="painted">later</div></html>"#,
+            "a".repeat(200 * 1024)
+        );
+        let trace = Trace { exchanges: vec![doc(body)], inputs: vec![] };
+        let kept = page_html_of(&trace, "shop.example").expect("a page");
+        assert!(kept.contains("csrf"), "the head");
+        assert!(kept.contains(state), "the page's state, past the cut");
+        assert!(!kept.contains("painted"), "markup past the cut stays in the walk");
+        assert!(kept.len() < 128 * 1024 + 192 * 1024, "{}", kept.len());
     }
 }

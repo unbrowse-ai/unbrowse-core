@@ -189,20 +189,71 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
 6. **Request-shape details the walk's own headers already carry** (client hints, `priority`): keep them as constants,
    never invent them — a hint that disagrees with the transport's TLS/UA is worse than none.
 
-**Live check after the loader, with the sandbox actually running:** Trip.com still falls to the page bridge
-(`browser: true`, 83 itineraries, 26 s), and the diagnosis is now measured rather than guessed:
+**Script selection is built, and it changed what the sandbox does.** The lever above was taken: `discover` now keeps
+the scripts the page's own **document** names, in the order the page loaded them, up to the 4 MB cap — a content host's
+bundle is the site's own code, so a CDN is not a third party, and the document is what says so. Gates:
+`signing.rs::the_pages_own_boot_scripts_ride_in_load_order_and_a_third_partys_do_not`,
+`a_document_that_names_no_script_carries_only_the_producer`, `the_boot_scripts_stop_at_the_routes_cap`.
 
-- with `SIGNING_PROGRAM` set (the scratch harness's `PATH` has no node), the sandbox runs, reports **0 errors and 0
-  calls**: the scripts it carries execute but make no request. They are the fragments `signing::discover` kept because
-  they *name* a header — not the page's application boot code, which is what makes the calls. A producer fragment in
-  isolation signs nothing.
-- **The next lever is script selection, not the loader.** Carry the page's own site-hosted scripts in load order (up to
-  the 4 MB cap), not only those that name a producer, so the app's start-up runs in the sandbox and issues the call.
-  Trip.com's full bundle is reported at 17 MB, so the cap forces a choice per site (an entry chunk, a module graph
-  reachable from the page) — that is the next design, not a one-line change.
-- **The runtime is the node's environment.** A node whose `PATH` has no `node` has no signing bridge at all; every
-  "sandbox made no matching call" in a harness run without node on `PATH` was "no runtime", not a bad bundle. Set
-  `SIGNING_PROGRAM` (or put node on the node's `PATH`) to judge the sandbox at all.
+Measured, on one lean walk of the Trip.com flight page: the route carried **15 scripts, 3.9 MB** (foundation, list-main,
+ssr-gateway, searchBox, common, locale…), and the sandbox **ran the page's boot code**:
+
+| Before selection | After selection |
+|---|---|
+| 0 errors, **0 calls** (fragments only) | the app boots; it makes `getAppConfig.json` and `uploadDeviceData` **through the bridge**, with the call's session and the pinned address |
+
+So the sandbox is now executing the page's own application, not a fragment of it. Two facts still keep the Trip.com
+call on the page bridge, and they are the next work rather than a mystery:
+
+- **The boot stops at the config call.** One error remains, thrown inside the app's own generator (`undefined.auto`);
+  the app never reaches the flight-search call the route asks for. Each site's stop is a missing platform piece (here a
+  config/DOM field the app reads), found from the harness's error list — `UNBROWSE_SIGN_DEBUG=1` prints it.
+- **A page error must not cost the answer.** The sandbox now survives `uncaughtException` and `unhandledRejection`,
+  counting the error and sliding the settle window: a page's own throw no longer ends the run with no output. The
+  settle window also slides with each call the page makes, so a slow chunk is not a page that said nothing.
+
+Also fixed and gated: **a heal carries the page it boots the scripts on** (`a_heal_keeps_the_page_it_boots_the_scripts_on`).
+A rebuilt chain used to lose `page`/`page_origin`, so a route that drifted fell to the browser even with the producer in
+its scripts — the runner printed "no page on the route".
+
+**The data layer runs first, the markup is the fallback.** A route with scripts now also carries the answers the
+walk's page read — its own calls, JSON, on its own site, bounded to 40 answers and 512 KB (`graph.api`, filled by
+`signing::record`). The sandbox answers its `fetch`/`XMLHttpRequest` from those first, over the bridge second, and the
+page's markup only for a script that paints. Measured on Trip.com: a route carries **28 answers, 245 KB** (its
+`getAppConfig.json`, `getConfiguration`, header and locale data) — so the bundle's start-up boots from what the site
+said, with no network and no page.
+
+Gate: `sandbox.rs::a_recorded_answer_boots_the_bundle_without_a_line` (a bundle reads `getAppConfig.json`, signs with
+what it said, and the runner's line refuses every request), `signing.rs::the_pages_own_data_answers_ride_on_the_route`
+(the page's own data is kept; markup and a third party's answers are not).
+
+The shared-route body is a fresh graph, so a route fetched from the network carries no answers: it is the
+contributor's session data, and a shared route generalizes the route, never the session.
+
+**The page's own scripts, in the page's own order.** The sandbox now runs what a browser would run, and only that:
+
+- the page's **inline** scripts run first, in document order, before the bundles its tags name — the config a bundle
+  reads (`window._white_config`, `__NEXT_DATA__`) is written by a `<script>` in the page, not by a bundle
+  (`an_inline_script_the_page_carries_runs_before_the_bundles`);
+- a block the page carries as **data** (`application/json`, `application/ld+json`, a template) is not executed: its
+  text is what the page's code reads from the element (`a_pages_state_block_past_the_cut_rides_with_its_head`);
+- a bundle's **own loader** works: it builds a `<script>`, sets `src`, appends it, and the chunk is fetched over the
+  line and run in the page's context;
+- the platform's data types are the runtime's (`Blob`, `FormData`, `Headers`, `Request`, `Response`, `AbortController`),
+  and `Image`/`Audio` answer as a browser does.
+
+**The page's state survives the cap.** `page_html` is cut at 128 KB, and the cut now backs off to the last complete
+element (half a script is not a script), then carries the page's `<script type="application/json">` blocks even when
+they sit past the cut — the state a bundle boots from. Markup past the cut stays in the walk.
+
+**HTML is the fallback, in the pick too.** When a walk holds both the page and the call that fills it, the call is the
+route: `rule_pick` ranks a data call above the page that renders it, and the page answers only when no call does
+(`learn.rs::a_data_call_beats_the_page_that_renders_it` — the fixture picks `/search` without the preference and
+`/api/search` with it).
+
+**The runtime is the node's environment.** A node whose `PATH` has no `node` has no signing bridge at all; every "sandbox
+made no matching call" in a harness run without node on `PATH` was "no runtime", not a bad bundle. Set `SIGNING_PROGRAM`
+(or put node on the node's `PATH`) to judge the sandbox at all.
 
 **The honest ceiling.** "1:1 with the engine, without an engine" is possible for everything a page computes from state,
 samples and its own code; it is not possible for what the engine *paints*, *times* and *scores*. That is why the plan's
