@@ -457,10 +457,10 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
         return Err("the line isn't in the voucher".into());
     }
     // A failed line is kept too: past its payer's free-failure cap it pays as a passed one (R4.22), and the claim
-    // loop tries it only then (`chain::claim_owed`).
-    if let Some(why) = contradicts(paid, &chain::owed_of(v.payer)) {
-        refuse(v.payer, &why, epoch);
-        return Err(format!("this server doesn't serve {:#x} any more: {why}", v.payer));
+    // loop tries it only then, or to show a failure the payer's counts left out (`chain::claim_owed`, `shows`).
+    let lie = contradicts(paid, &chain::owed_of(v.payer));
+    if let Some(why) = &lie {
+        refuse(v.payer, why, epoch);
     }
     let me = chain::owner_address(keys)?;
     let wallet = crate::listing::lister_wallet(chain, keys).await?;
@@ -477,7 +477,13 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
     if l.amount < units {
         return Err(format!("the line pays {} USDC, under the fee of {fee}", d.usdc_f(l.amount)));
     }
-    chain::owe(paid.clone(), || take_served(me, v.payer, v.agent, l.entryId))
+    let kept = chain::owe(paid.clone(), || take_served(me, v.payer, v.agent, l.entryId));
+    // The line is kept even under counts that lie: what it pays doesn't rest on them, and a failed line they left out
+    // counts toward its payer's cap once this server claims it (issue #180).
+    match lie {
+        Some(why) => Err(format!("this server doesn't serve {:#x} any more: {why}", v.payer)),
+        None => kept,
+    }
 }
 
 /// The most servers a claim pays on one line (`LeanSettlement.MAX_SERVERS`). The line's leaf hashes every holder it
@@ -580,20 +586,39 @@ fn lift(payer: Address) {
 /// server holds failed below its count. The counts are the payer's own word and the chain can't check them; a server
 /// that holds the lines can.
 pub fn contradicts(paid: &chain::PaidLine, held: &[chain::PaidLine]) -> Option<String> {
-    let same = |o: &&chain::PaidLine| (o.agent, o.epoch) == (paid.agent, paid.epoch);
     let lines = paid.lines;
-    let failed_signed = paid.lines.saturating_sub(paid.passed_lines);
-    let mut stream: Vec<&chain::PaidLine> = held.iter().filter(same).filter(|o| o.index != paid.index).collect();
-    stream.push(paid);
+    let stream = stream_of(paid, held);
     let top = stream.iter().map(|o| o.index).max().unwrap_or_default();
     if U256::from(lines) <= top {
         return Some(format!("its voucher counts {lines} lines, and this server holds line {top} of it"));
     }
-    let failed_held = stream.iter().filter(|o| !o.passed && o.index < U256::from(lines)).count() as u64;
-    if failed_held > failed_signed {
-        return Some(format!("its voucher counts {failed_signed} failed lines, and this server holds {failed_held} failed lines of it"));
+    let (signed, failed) = failed_counts(paid, &stream);
+    if failed > signed {
+        return Some(format!("its voucher counts {signed} failed lines, and this server holds {failed} failed lines of it"));
     }
     None
+}
+
+/// `paid` and the other lines of its stream (its payer's agent, its epoch) in `held`.
+fn stream_of<'a>(paid: &'a chain::PaidLine, held: &'a [chain::PaidLine]) -> Vec<&'a chain::PaidLine> {
+    let same = |o: &&chain::PaidLine| (o.payer, o.agent, o.epoch) == (paid.payer, paid.agent, paid.epoch) && o.index != paid.index;
+    held.iter().filter(same).chain(std::iter::once(paid)).collect()
+}
+
+/// The failed lines `paid`'s voucher signs, and how many of `stream` failed below its line count.
+fn failed_counts(paid: &chain::PaidLine, stream: &[&chain::PaidLine]) -> (u64, u64) {
+    let failed = stream.iter().filter(|o| !o.passed && o.index < U256::from(paid.lines)).count() as u64;
+    (paid.lines.saturating_sub(paid.passed_lines), failed)
+}
+
+/// Whether a failed line within its payer's free-failure cap is still worth claiming: its voucher signs fewer failed
+/// lines than this server holds failed of the stream. The chain counts a stream's failures as the higher of what its
+/// vouchers signed and the failed lines claimed (`FailureCap.count`, issue #180), so a failure the counts left out
+/// counts only once a server shows it. Shown within the cap it pays nobody and costs its claim the gas, so a free
+/// failure under honest counts, which already hold it, is never sent.
+pub fn shows(paid: &chain::PaidLine, held: &[chain::PaidLine]) -> bool {
+    let (signed, failed) = failed_counts(paid, &stream_of(paid, held));
+    !paid.passed && failed > signed
 }
 
 /// Whether a voucher for epoch `voucher` can be claimed in epoch `now`: in its own epoch or the one after.
@@ -876,6 +901,40 @@ mod tests {
         other.agent = Address::repeat_byte(3);
         assert_eq!(contradicts(&other, &held), None, "another stream's lines say nothing");
         assert!(contradicts(&line(0, false, 1, 1), &[]).is_some(), "its own failed line, counted passed");
+    }
+
+    /// A free failure is claimed only to show one the payer's counts left out (issue #180): the chain counts a
+    /// stream's failures as the higher of what its vouchers signed and the failed lines claimed, so a failed line under
+    /// counts that already hold it would pay nobody and cost the claim its gas.
+    #[test]
+    fn a_free_failure_is_claimed_only_to_show_one_the_counts_left_out() {
+        let line = |index: u64, passed: bool, lines: u64, passed_lines: u64| chain::PaidLine {
+            payer: Address::repeat_byte(1),
+            agent: Address::repeat_byte(2),
+            epoch: 9,
+            cumulative: U256::ZERO,
+            lines,
+            passed_lines,
+            receipts_root: FixedBytes::ZERO,
+            signature: Default::default(),
+            index: U256::from(index),
+            entry_id: FixedBytes::ZERO,
+            amount: U256::ZERO,
+            passed,
+            holders: vec![],
+            bounty: U256::ZERO,
+            proof: vec![],
+        };
+        let held = vec![line(0, false, 1, 0), line(1, false, 2, 0), line(2, true, 3, 1)];
+        assert!(!shows(&held[1], &held), "two lines, two failed: the counts hold both");
+        let hidden = vec![line(0, false, 1, 1), line(1, false, 2, 2)];
+        assert!(shows(&hidden[1], &hidden), "the voucher says nothing failed, and this server holds two failures");
+        assert!(shows(&hidden[0], &hidden), "and its own failed line alone is one more than it counts");
+        let mut other = line(5, false, 6, 6);
+        other.payer = Address::repeat_byte(7);
+        let one = vec![line(0, false, 6, 5), other];
+        assert!(!shows(&one[0], &one), "another payer's lines say nothing of this stream");
+        assert!(!shows(&line(2, true, 3, 3), &hidden), "a passed line is no failure to show");
     }
 
     #[test]
