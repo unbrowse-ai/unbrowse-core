@@ -299,7 +299,7 @@ feature before the test can reach it; `unbrowse_policy`'s own tests check the re
 - `native::actions::tests::test_browser_use_canceled_setup_and_stop_preserve_state`
 - `plugins::tests::launch_mutator_plugin_returns_launch_changes`
 
-Everything else passes: 1,469 passed and 213 ignored in the binary's own tests (most of those need a
+Everything else passes: 1,473 passed and 213 ignored in the binary's own tests (most of those need a
 live browser), measured 8 November 2026. Two `native::stream::http` tests fail in a checkout whose path makes their
 socket path longer than macOS allows (`SUN_LEN`).
 
