@@ -1059,6 +1059,13 @@ async fn withdraw(node: St<'_>) -> Result<String, String> {
     done(node, chain::withdraw_to(&node.chain, node.key()?, to).await).await
 }
 
+/// Sends USDC from the node's own address on to one the owner names: the way out for a withdrawal or earnings paid
+/// here with no linked wallet (`chain::send_usdc`).
+async fn wallet_send(node: St<'_>, to: String, amount: f64) -> Result<String, String> {
+    let to: alloy::primitives::Address = to.trim().parse().map_err(|_| format!("{} isn't an address", to.trim()))?;
+    done(node, chain::send_usdc(&node.chain, node.key()?, to, amount).await).await
+}
+
 async fn withdraw_vested(node: St<'_>) -> Result<String, String> {
     let to = link::payout(node).await?;
     let tx = chain::withdraw_vested_to(&node.chain, node.key()?, to).await?;
