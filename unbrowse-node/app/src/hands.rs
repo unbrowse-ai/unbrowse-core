@@ -879,14 +879,6 @@ pub fn payment_question(pay: &Pay) -> String {
 /// the payment the owner said yes to in the node's dialog: any other payment, one that came after the question was
 /// asked among them, waits on. A decline answers every ask.
 pub async fn give_back_approving(site: &str, how: Answer, approved: Option<&Pay>, events: &Events) -> Result<Value, String> {
-    give_back_inner(site, how, approved, events).await
-}
-
-pub async fn give_back(site: &str, how: Answer, events: &Events) -> Result<Value, String> {
-    give_back_inner(site, how, None, events).await
-}
-
-async fn give_back_inner(site: &str, how: Answer, approved: Option<&Pay>, events: &Events) -> Result<Value, String> {
     match current(site) {
         Some(w) => end_typing(&w).await,
         None => put_away_unread(site).await,
@@ -927,6 +919,11 @@ async fn give_back_inner(site: &str, how: Answer, approved: Option<&Pay>, events
     events.emit("hands", json!({ "kind": "given_back", "site": site, "answer": how }));
     events.emit("activity", ());
     Ok(json!({ "site": site, "answered": answered }))
+}
+
+/// Gives `site`'s page back with no payment approved.
+pub async fn give_back(site: &str, how: Answer, events: &Events) -> Result<Value, String> {
+    give_back_approving(site, how, None, events).await
 }
 
 /// The browsers the owner can take over (the sites agents have open), the asks waiting, and the site watched.

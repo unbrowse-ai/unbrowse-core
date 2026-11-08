@@ -89,17 +89,13 @@ pub fn tab_of(session: &str) -> String {
     format!("u{}", hex::encode(&Keccak256::digest(session.as_bytes())[..8]))
 }
 
-/// Notes that `session`'s tab acted on `site`'s browser last.
-fn in_front(site: &str, session: &str) {
+/// Brings `session`'s tab on `site` to the front, the one the owner's window shows, as for an agent asking them: it
+/// is noted as the tab that acted on `site`'s browser last.
+pub fn to_front(site: &str, session: &str) {
     let tab = tab_of(session);
     let mut tabs = TABS.locked();
     tabs.retain(|h| !(h.site == site && h.tab == tab));
     tabs.push(Held { site: site.to_string(), tab, session: session.to_string(), at: std::time::Instant::now() });
-}
-
-/// Brings `session`'s tab on `site` to the front: the one the owner's window shows, as for an agent asking them.
-pub fn to_front(site: &str, session: &str) {
-    in_front(site, session);
 }
 
 /// The tab of `site`'s browser the owner sees: the one whose session acted there last.
@@ -1201,10 +1197,6 @@ fn spelled(site: &str) -> String {
     name
 }
 
-/// The browser engine's CLI, the browser add-on's program (`browsers.rs`): `UNBROWSE_BROWSER` when it names one, else
-/// `agent-browser` beside the node (an install from before the browser was an add-on), else the one the node
-/// installed (`unbrowse browser install`), else the CLI built beside the engine the node links. Never the PATH's: an
-/// `agent-browser` there may be a build without capture, and browsing through it would teach the node nothing.
 /// The browser program a route's browser step and a fallback mint run: the node's own (`binary`). A step that runs
 /// in the page (a call that needs the page's context, a value only its code computes) shells out to it, so naming
 /// anything else (the in-process engine has no program) fails every such step with "No such file or directory".
@@ -1212,6 +1204,10 @@ pub(crate) fn step_program() -> Option<String> {
     binary().ok().map(|p| std::path::absolute(&p).unwrap_or(p).display().to_string())
 }
 
+/// The browser engine's CLI, the browser add-on's program (`browsers.rs`): `UNBROWSE_BROWSER` when it names one, else
+/// `agent-browser` beside the node (an install from before the browser was an add-on), else the one the node
+/// installed (`unbrowse browser install`), else the CLI built beside the engine the node links. Never the PATH's: an
+/// `agent-browser` there may be a build without capture, and browsing through it would teach the node nothing.
 pub(crate) fn binary() -> Result<PathBuf, String> {
     let name = crate::browsers::program_file();
     let named = std::env::var_os("UNBROWSE_BROWSER").map(PathBuf::from);
@@ -1370,7 +1366,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
             drop(opened);
             // The node's own heal is never the page the owner is shown.
             if session != HEAL {
-                in_front(&site, session);
+                to_front(&site, session);
             }
         }
         out
@@ -1587,7 +1583,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     sent?;
     crate::vault::keep_new(&keep, &r, who)?;
     browsed(session, &site);
-    in_front(&site, session);
+    to_front(&site, session);
     // What a request carries of this typing is the login's name, as the walk record writes it.
     let mut typed = TYPED.locked();
     typed.push((site, r.name()));
@@ -1646,7 +1642,7 @@ static GRANTS: Mutex<Vec<(String, String, String, u64)>> = Mutex::new(Vec::new()
 /// is another purchase and asks again.
 pub fn grant_card(site: &str, label: &str, session: &str) {
     let now = store::now();
-    let mut g = GRANTS.lock().unwrap();
+    let mut g = GRANTS.locked();
     g.retain(|(s, l, w, until)| *until > now && !(s == site && l == label && w == session));
     g.push((site.to_string(), label.to_string(), session.to_string(), now + CARD_GRANT_SECS));
 }
@@ -1655,7 +1651,7 @@ pub fn grant_card(site: &str, label: &str, session: &str) {
 /// out.
 pub fn card_granted(site: &str, label: &str, session: &str) -> bool {
     let now = store::now();
-    GRANTS.lock().unwrap().iter().any(|(s, l, w, until)| s == site && l == label && w == session && *until > now)
+    GRANTS.locked().iter().any(|(s, l, w, until)| s == site && l == label && w == session && *until > now)
 }
 
 /// The site of the page `session`'s tab of `site`'s browser shows, if it came over https: the only page a card goes
@@ -1731,7 +1727,7 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
     });
     sent?;
     browsed(session, &site);
-    in_front(&site, session);
+    to_front(&site, session);
     // What a request carries of this typing: the reference for a named field, the value itself for the others.
     let mut typed = TYPED.locked();
     typed.push((site, if r.field.is_secret() { r.name() } else { value.to_string() }));
@@ -2371,7 +2367,7 @@ mod tests {
         let site = "went-away.example";
         runs_in(&sockets(), site, &store::profile_dir(site));
         OPENED.locked().push(site.to_string());
-        in_front(site, "1:went");
+        to_front(site, "1:went");
         set_goal(site, "1:went", "read the page");
         browsed("1:went", site);
         TYPED.locked().push((site.to_string(), "hello".to_string()));
@@ -2403,7 +2399,7 @@ mod tests {
         let home = short_home("taken");
         let (site, session) = ("taken.example", "1:taken");
         let tab = tab_of(session);
-        in_front(site, session);
+        to_front(site, session);
         browsed(session, site);
         tab_taken(site, &tab, false);
         let said = tab_taken_from(&tab, &args(&["snapshot"])).expect("told");
@@ -2454,8 +2450,8 @@ mod tests {
     #[test]
     fn a_route_one_session_learned_is_never_named_to_another() {
         let site = "learned.example";
-        super::in_front(site, "8:a");
-        super::in_front(site, "8:b");
+        super::to_front(site, "8:a");
+        super::to_front(site, "8:b");
         super::note_learned(site, "8:a", "read-archive");
         super::note_learned(site, "8:b", "post-listing");
         super::note_learned(site, "8:a", "read-archive");
@@ -2488,8 +2484,8 @@ mod tests {
     fn the_owner_sees_the_tab_of_the_session_that_asked() {
         let site = "front.example";
         assert_eq!(super::front_tab(site), None);
-        super::in_front(site, "10:a");
-        super::in_front(site, "10:b");
+        super::to_front(site, "10:a");
+        super::to_front(site, "10:b");
         assert_eq!(super::front_tab(site), Some(super::tab_of("10:b")));
         super::to_front(site, "10:a");
         assert_eq!(super::front_tab(site), Some(super::tab_of("10:a")));
@@ -2502,14 +2498,14 @@ mod tests {
     #[test]
     fn while_an_ask_waits_the_owner_sees_the_asking_sessions_tab() {
         let site = "asking.example";
-        super::in_front(site, "12:a");
+        super::to_front(site, "12:a");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let asking = super::tab_of("12:a");
         let waiting = rt.spawn(async move { crate::hands::ask("asking.example", Some(&asking), "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}).await });
         while !crate::hands::asks().iter().any(|a| a.site == site) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        super::in_front(site, "12:b");
+        super::to_front(site, "12:b");
         assert_eq!(super::shown_tab(site), Some(super::tab_of("12:a")), "the asking session's page, not the last to act");
         crate::hands::answer(site, crate::hands::Answer::Done);
         rt.block_on(waiting).unwrap();
@@ -2533,7 +2529,7 @@ mod tests {
         assert_eq!(super::closing(None, &mine, 0), Closing::Browser);
         // The heal tab is never another session's.
         let site = "heal.example";
-        super::in_front(site, super::HEAL);
+        super::to_front(site, super::HEAL);
         assert_eq!(super::others(site, &mine), 0);
     }
 
@@ -2622,7 +2618,7 @@ mod tests {
             super::note_learned("bounded.example", &format!("14:{n}"), "r");
         }
         assert!(super::LEARNED.locked().len() <= super::LEARNED_KEPT);
-        super::in_front("bounded.example", "14:gone");
+        super::to_front("bounded.example", "14:gone");
         super::note_learned("bounded.example", "14:gone", "r2");
         super::set_goal("bounded.example", "14:gone", "read");
         super::forget_session("bounded.example", "14:gone");
@@ -2910,7 +2906,7 @@ mod tests {
         assert!(card_granted("g.example", "visa", "1:a"));
         assert!(!card_granted("g.example", "amex", "1:a"), "another card asks again");
         assert!(!card_granted("h.example", "visa", "1:a"), "another site asks again");
-        GRANTS.lock().unwrap().iter_mut().filter(|(s, ..)| s == "g.example").for_each(|g| g.3 = store::now() - 1);
+        GRANTS.locked().iter_mut().filter(|(s, ..)| s == "g.example").for_each(|g| g.3 = store::now() - 1);
         assert!(!card_granted("g.example", "visa", "1:a"), "a later purchase asks again");
     }
 

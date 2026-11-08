@@ -43,27 +43,27 @@ pub(crate) async fn wallet(node: St<'_>) -> Result<chain::WalletView, String> {
     chain::wallet(&node.chain, node.key()?).await
 }
 
-pub(crate) async fn done(node: &Node, r: Result<String, String>) -> Result<String, String> {
+pub(crate) fn with_activity(node: &Node, r: Result<String, String>) -> Result<String, String> {
     node.events.emit("activity", ());
     r
 }
 
 pub(crate) async fn faucet(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(node, chain::faucet(&node.chain, node.key()?, amount).await).await
+    with_activity(node, chain::faucet(&node.chain, node.key()?, amount).await)
 }
 
 pub(crate) async fn deposit(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(node, chain::deposit(&node.chain, node.key()?, amount).await).await
+    with_activity(node, chain::deposit(&node.chain, node.key()?, amount).await)
 }
 
 pub(crate) async fn request_withdraw(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(node, chain::request_withdraw(&node.chain, node.key()?, amount).await).await
+    with_activity(node, chain::request_withdraw(&node.chain, node.key()?, amount).await)
 }
 
 pub(crate) async fn withdraw(node: St<'_>) -> Result<String, String> {
     // The owner's linked wallet, once confirmed, is where withdrawals go: earnings never wait at the node's own address.
     let to = link::payout(node).await?;
-    done(node, chain::withdraw_to(&node.chain, node.key()?, to).await).await
+    with_activity(node, chain::withdraw_to(&node.chain, node.key()?, to).await)
 }
 
 pub(crate) async fn withdraw_earned(node: St<'_>) -> Result<String, String> {
@@ -74,19 +74,19 @@ pub(crate) async fn withdraw_earned(node: St<'_>) -> Result<String, String> {
 }
 
 pub(crate) async fn stake_route(node: St<'_>, id: String, amount: f64) -> Result<String, String> {
-    done(node, chain::stake_route(&node.chain, node.key()?, &id, amount).await).await
+    with_activity(node, chain::stake_route(&node.chain, node.key()?, &id, amount).await)
 }
 
 pub(crate) async fn unstake_route(node: St<'_>, id: String, amount: f64) -> Result<String, String> {
-    done(node, chain::unstake_route(&node.chain, node.key()?, &id, amount).await).await
+    with_activity(node, chain::unstake_route(&node.chain, node.key()?, &id, amount).await)
 }
 
 pub(crate) async fn collect_pool(node: St<'_>, id: String) -> Result<String, String> {
-    done(node, chain::collect_pool(&node.chain, node.key()?, &id).await).await
+    with_activity(node, chain::collect_pool(&node.chain, node.key()?, &id).await)
 }
 
 pub(crate) async fn release_route(node: St<'_>, id: String) -> Result<String, String> {
-    done(node, chain::release_route(&node.chain, node.key()?, &id).await).await
+    with_activity(node, chain::release_route(&node.chain, node.key()?, &id).await)
 }
 
 /// The routes and entries this wallet backs, and the risk of backing them (spec §74.1 item 5).
@@ -95,7 +95,7 @@ pub(crate) async fn backing(node: St<'_>) -> Result<autostake::Backing, String> 
 }
 
 pub(crate) async fn withdraw_unb(node: St<'_>) -> Result<String, String> {
-    done(node, chain::withdraw_unb(&node.chain, node.key()?).await).await
+    with_activity(node, chain::withdraw_unb(&node.chain, node.key()?).await)
 }
 
 pub(crate) async fn positions(node: St<'_>) -> Result<Vec<chain::Position>, String> {

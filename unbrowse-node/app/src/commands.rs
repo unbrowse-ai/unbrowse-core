@@ -158,7 +158,7 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         "agent_create" => Some(format!(
             "Something on this computer is asking Unbrowse to make a new agent key, \"{}\", that may spend up to {} USDC an epoch for {} days, and to hand back its token. {only}",
             said("name").chars().take(60).collect::<String>(),
-            number(if a.get("cap_usdc").is_some_and(|v| !v.is_null()) { "cap_usdc" } else { "cap_unb" }),
+            number("cap_usdc"),
             number("days")
         )),
         "link_wallet" => Some(format!(
@@ -361,7 +361,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         web: Web::Sent,
         sdk_ts: "shareRoute",
         sdk_py: "share_route",
-        run: |node, a| Box::pin(async move { out(autolist::share_route(node, arg(a, "id")?, arg(a, "on")?).await?) }),
+        run: |node, a| Box::pin(async move { out(autolist::share_route(node, arg(a, "id")?, arg(a, "on")?)?) }),
     },
     OwnerCommand {
         name: "delist_all",
@@ -519,7 +519,8 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         web: Web::Asked,
         sdk_ts: "createAgent",
         sdk_py: "agent_create",
-        // A client from before the rename sends only `cap_unb`: the same amount, taken the same way.
+        // `cap_unb` is read as well as named in the input, which still lists it for older clients; `owner()` has
+        // already copied it to `cap_usdc` (`under_current_names`).
         run: |node, a| {
             Box::pin(async move {
                 let cap = arg::<Option<f64>>(a, "cap_usdc")?.or(arg::<Option<f64>>(a, "cap_unb")?).ok_or_else(|| OwnerError::Failed("cap_usdc: the key's cap a day, in USDC".into()))?;

@@ -639,7 +639,7 @@ async fn evict(node: &Node, content_id: &str) {
     if let Some(net) = node.net.get() {
         let _ = net.stop_providing_body(content_id).await;
     }
-    peers::listings_changed().await;
+    peers::listings_changed();
 }
 
 // ---- fetching ----
@@ -694,7 +694,7 @@ pub fn refused_for_what_it_says(route: &store::Route) -> bool {
 pub async fn drop_cached(node: &Node, route: &store::Route) {
     let Some(f) = &route.fetched else { return };
     let _ = store::delete_route(&route.id);
-    peers::listings_changed().await;
+    peers::listings_changed();
     if !held(&node.chain, &f.content_id).is_empty() {
         return;
     }
@@ -1072,7 +1072,7 @@ async fn recheck_held(node: &Node, entry: FixedBytes<32>) {
             held.extend(peers::release_all(node, me, vec![h]).await);
         }
     }
-    let _ = store::save_held(&held);
+    store::keep_held(&held);
 }
 
 /// Hands every change notice the network reads to `on_change`, one at a time, for as long as the network runs.

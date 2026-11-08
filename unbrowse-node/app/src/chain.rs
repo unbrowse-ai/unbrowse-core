@@ -821,7 +821,7 @@ pub(crate) use grants::{advance_day, agent_grant, agent_spend, agent_terms, auth
 pub(crate) use served::{BoardRow, PaidLine, backstop_overdue, board, chain_time, check_stream, claim_for_others, claim_owed, owe, owed_key, owed_of, spendable, spendable_usdc, stream, withdraw_earned_to};
 pub(crate) use discovery::{agent_room, check_agent, check_voucher_key, credit_history, domain, entry_by_hash, listed_entries, owner_address};
 pub(crate) use reputation::standings;
-pub(crate) use bounty::{ANSWER_LEAD, BOUNTY_UNIT, Board, Bounties, BountyDone, BountyView, REPORT_LIVE, REPORT_RELEASED, Rep, SKIP_DECLINE_SHARE, SKIP_MIN_DECLINES, Stake, bounty_board, bounty_decline, bounty_decline_through, bounty_list, bounty_nameable, bounty_post, bounty_report, bounty_show, bounty_state, bounty_units, bounty_withdraw, naming};
+pub(crate) use bounty::{STATE_OPEN, STATE_RELEASED, ANSWER_LEAD, BOUNTY_UNIT, Board, Bounties, BountyDone, BountyView, REPORT_LIVE, REPORT_RELEASED, Rep, SKIP_DECLINE_SHARE, SKIP_MIN_DECLINES, Stake, bounty_board, bounty_decline, bounty_decline_through, bounty_list, bounty_nameable, bounty_post, bounty_report, bounty_show, bounty_state, bounty_units, bounty_withdraw, naming};
 #[cfg(test)]
 use network::{V4Pool, existing_var, named_by_env, read_network_file, v4_pool};
 #[cfg(test)]

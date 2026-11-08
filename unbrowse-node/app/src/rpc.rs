@@ -177,8 +177,7 @@ macro_rules! mined {
                 #[allow(unused_imports)]
                 use alloy::providers::WalletProvider as _;
                 let payer = call.provider.default_signer_address();
-                let key = call.provider.wallet().key().clone();
-                let receipt = $crate::rpc::send_write(call, payer, &key, &$what.to_string()).await?;
+                let receipt = $crate::rpc::send_write(call, payer, &$what.to_string()).await?;
                 $crate::rpc::finalized(&call.provider, receipt).await.map_err(|e| $crate::rpc::unsettled_error(&$what.to_string(), e))?
             }
         }
@@ -213,7 +212,7 @@ macro_rules! once {
 pub(crate) use once;
 
 /// What `mined!` does once it is the node's turn to write: the signer's own, once it can pay for it.
-pub async fn send_write<P, D>(call: &alloy::contract::CallBuilder<P, D>, payer: Address, _key: &PrivateKeySigner, what: &str) -> Result<TransactionReceipt, String>
+pub async fn send_write<P, D>(call: &alloy::contract::CallBuilder<P, D>, payer: Address, what: &str) -> Result<TransactionReceipt, String>
 where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,

@@ -190,15 +190,15 @@ fn proven(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(
     }
 }
 
-/// A command's words: the plain ones (a goal), `--url <page>`, `name=value` inputs and `--fields <path,path>` (the
-/// answer's fields to get besides the defaults, or `*` for all of it). An older script's
-/// `--pays-usd <dollars>` is read past, never taken for goal words: the node no longer asks what a call pays.
 /// The browsing session `UNB_SESSION` names: each has its own tab of a site's browser on the node, so scripts browsing
 /// the same site at once each keep their own page. None names the key's own.
 fn env_session() -> String {
     std::env::var("UNB_SESSION").unwrap_or_default()
 }
 
+/// A command's words: the plain ones (a goal), `--url <page>`, `name=value` inputs and `--fields <path,path>` (the
+/// answer's fields to get besides the defaults, or `*` for all of it). An older script's
+/// `--pays-usd <dollars>` is read past, never taken for goal words: the node no longer asks what a call pays.
 fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<String, Value>, Vec<String>) {
     let (mut words, mut url, mut inputs, mut fields) = (Vec::new(), None, serde_json::Map::new(), Vec::new());
     let mut rest = args.iter();

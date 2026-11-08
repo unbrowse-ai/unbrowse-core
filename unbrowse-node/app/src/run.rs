@@ -133,25 +133,15 @@ impl CallEvent {
     }
 }
 
-/// `route` called with `inputs`, with a heal's re-walk (if the site has drifted) showing its pictures to `frames`.
+/// `route` called with `filled`, with a heal's re-walk (if the site has drifted) showing its pictures to `frames`.
 /// The route runs as the caller was shown it and the vault was checked against: this record, not whatever is on
 /// disk by the time it runs.
-/// `fields` are the answer's fields the caller adds to the route's defaults, by path, or `*` for the whole answer.
+/// `asked_for` are the answer's fields the caller adds to the route's defaults, by path, or `*` for the whole answer.
 /// `node` opens the vault, should the site need signing in again.
-pub fn call_watched(route: store::Route, inputs: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, fields: &[String], node: Option<std::sync::Arc<crate::node::Node>>) -> Result<CallResult, String> {
-    call_with(route, inputs, who, frames, fields, node)
-}
-
-/// Calls route `id` with `inputs` for `who`. Blocking.
-#[cfg(test)]
-pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<CallResult, String> {
-    let route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
-    call_with(route, &crate::vault::Filled::plain(inputs.clone()), who, None, &[], None)
-}
-
-/// Calls the route, in the owner's own session: a node runs routes for its owner's agents only. Another contributor's
-/// route runs here too, made from its body (`recipe::into_route`), under this owner's session for the site.
-fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::node::Node>>) -> Result<CallResult, String> {
+///
+/// It runs in the owner's own session: a node runs routes for its owner's agents only. Another contributor's route
+/// runs here too, made from its body (`recipe::into_route`), under this owner's session for the site.
+pub fn call_watched(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::node::Node>>) -> Result<CallResult, String> {
     let socket_before = route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok());
     // A host the owner excluded is one the node never learns from: no call goes there with its session, and no heal
     // walks it again, whoever calls and whenever the route was learned.
@@ -346,6 +336,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         note: whole,
     });
     Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more })
+}
+
+/// Calls route `id` with `inputs` for `who`. Blocking.
+#[cfg(test)]
+pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<CallResult, String> {
+    let route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
+    call_watched(route, &crate::vault::Filled::plain(inputs.clone()), who, None, &[], None)
 }
 
 /// Whether a call of `route` may change the site: any step that writes makes it a write, as the client that runs it
@@ -877,7 +874,7 @@ mod tests {
         assert!(shown.more.iter().any(|f| f.path == "items[].title" && f.kind == "long text"), "{shown:?}");
         // Asked for the whole of it, the answer is over a reply, and is cut.
         let route = store::load_route("big").unwrap();
-        let r = call_with(route, &crate::vault::Filled::plain(HashMap::new()), "You", None, &[unbrowse_learn::fields::ALL.to_string()], None).unwrap();
+        let r = call_watched(route, &crate::vault::Filled::plain(HashMap::new()), "You", None, &[unbrowse_learn::fields::ALL.to_string()], None).unwrap();
         assert!(r.ok, "{:?}", r.error);
         let t = r.truncated.expect("a cut answer says so");
         let kept = r.data.as_ref().unwrap()["items"].as_array().unwrap().len();

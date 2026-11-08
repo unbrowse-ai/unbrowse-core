@@ -16,6 +16,7 @@ use std::sync::Arc;
 use alloy::primitives::FixedBytes;
 use serde_json::{json, Value};
 
+use crate::chain::BountyView;
 use crate::{chain, store};
 use crate::node::Node;
 
@@ -145,44 +146,48 @@ pub fn request(args: &[String]) -> Result<(&'static str, Value, bool), String> {
 }
 
 /// One stake as a few lines a person reads.
-pub fn describe(v: &Value) -> String {
-    let n = |k: &str| v[k].as_u64().unwrap_or(0);
+pub fn describe(v: &BountyView) -> String {
     let mut out = format!(
         "bounty {} — {} UNB on \"{}\" ({}{})\n  poster {}{}; since epoch {}, now {}\n",
-        n("id"),
-        v["amount"].as_f64().unwrap_or(0.0),
-        v["intent"].as_str().unwrap_or(""),
-        v["state"].as_str().unwrap_or(""),
-        if v["burnable"] == true { ", burnable now" } else { "" },
-        v["poster"].as_str().unwrap_or(""),
-        if v["mine"] == true { " (you)" } else { "" },
-        n("since"),
-        n("epoch"),
+        v.id,
+        v.amount,
+        v.intent,
+        v.state,
+        if v.burnable { ", burnable now" } else { "" },
+        v.poster,
+        if v.mine { " (you)" } else { "" },
+        v.since,
+        v.epoch,
     );
-    match v["silence_deadline"].as_u64() {
-        Some(t) => out += &format!("  {} report(s) owe an answer; silence after epoch {t} lets anyone burn it\n", n("unanswered")),
-        None if v["state"] == "open" => out += "  no answer owed\n",
+    match v.silence_deadline {
+        Some(t) => out += &format!("  {} report(s) owe an answer; silence after epoch {t} lets anyone burn it\n", v.unanswered),
+        None if v.state == "open" => out += "  no answer owed\n",
         None => {}
     }
-    match v["withdraw"].as_str().unwrap_or("") {
-        "waiting" => out += &format!("  withdrawal asked: possible from epoch {}\n", n("exit_at")),
-        "blocked" => out += &format!("  withdrawal due since epoch {}, blocked until a batch decline answers the reports filed before it\n", n("exit_at")),
+    match v.withdraw.as_str() {
+        "waiting" => out += &format!("  withdrawal asked: possible from epoch {}\n", v.exit_at),
+        "blocked" => out += &format!("  withdrawal due since epoch {}, blocked until a batch decline answers the reports filed before it\n", v.exit_at),
         "ready" => out += "  withdrawal ready: `bounty withdraw` takes it back\n",
         _ => {}
     }
-    if let Some(e) = v["entry"].as_str() {
-        out += &format!("  released to {} (entry {e})\n", v["builder"].as_str().unwrap_or(""));
+    if let Some(e) = &v.entry {
+        out += &format!("  released to {} (entry {e})\n", v.builder.as_deref().unwrap_or(""));
     }
-    for r in v["reports"].as_array().into_iter().flatten() {
-        let mark = match r["status"].as_str().unwrap_or("") {
-            "live" if r["late"] == true => "live, filed after the withdrawal was asked: it can't burn the stake".to_string(),
-            "live" => format!("answer by epoch {}", r["respond_by"].as_u64().unwrap_or(0)),
+    for r in &v.reports {
+        let mark = match r.status.as_str() {
+            "live" if r.late => "live, filed after the withdrawal was asked: it can't burn the stake".to_string(),
+            "live" => format!("answer by epoch {}", r.respond_by),
             "answered" => "answered by your named call, which paid nothing: its entry wasn't live under its builder".to_string(),
             other => other.to_string(),
         };
-        out += &format!("  report {}: entry {} by {} at epoch {} — {mark}\n", r["id"], r["entry"].as_str().unwrap_or(""), r["builder"].as_str().unwrap_or(""), r["at"]);
+        out += &format!("  report {}: entry {} by {} at epoch {} — {mark}\n", r.id, r.entry, r.builder, r.at);
     }
     out
+}
+
+/// The stake a node's answer describes.
+fn view_of(v: &Value) -> BountyView {
+    serde_json::from_value(v.clone()).unwrap_or_default()
 }
 
 pub fn cli(args: &[String]) -> i32 {
@@ -207,8 +212,8 @@ pub fn cli(args: &[String]) -> i32 {
             match cmd {
                 "bounty_auto" => println!("{}", auto_line(v["on"] != false)),
                 "bounty_list" if v.as_array().is_some_and(Vec::is_empty) => println!("No bounty stakes yet."),
-                "bounty_list" => v.as_array().into_iter().flatten().for_each(|d| print!("{}", describe(d))),
-                "bounty_show" => print!("{}", describe(&v)),
+                "bounty_list" => v.as_array().into_iter().flatten().for_each(|d| print!("{}", describe(&view_of(d)))),
+                "bounty_show" => print!("{}", describe(&view_of(&v))),
                 _ => {
                     println!("{}", v["note"].as_str().unwrap_or(""));
                     for t in v["txs"].as_array().into_iter().flatten() {
@@ -315,7 +320,7 @@ mod tests {
             "silence_deadline": 39, "burnable": false, "entry": null, "route": null, "builder": null,
             "reports": [{ "id": 2, "entry": "0xE", "builder": "0xB", "at": 9, "respond_by": 39, "status": "live", "late": false }, { "id": 3, "entry": "0xF", "builder": "0xC", "at": 10, "respond_by": 40, "status": "declined", "late": false }]
         });
-        let s = describe(&v);
+        let s = describe(&view_of(&v));
         for want in ["2000 UNB on \"index facebook\"", "(you)", "silence after epoch 39", "possible from epoch 33", "report 2: entry 0xE by 0xB at epoch 9 — answer by epoch 39", "report 3: entry 0xF by 0xC at epoch 10 — declined"] {
             assert!(s.contains(want), "{want} in {s}");
         }

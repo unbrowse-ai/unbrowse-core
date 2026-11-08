@@ -232,8 +232,8 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     // its own, else waits for another walk launched in it to end before launching its own.
     let profile = store::profile_dir(&host);
     let mut cdp_endpoint = std::env::var("UNBROWSE_CDP").ok().or_else(|| crate::browse::browser_in(&host, &profile));
-    let _profile = cdp_endpoint.is_none().then(|| crate::browse::hold_profile(&profile));
-    if _profile.is_some() {
+    let profile_hold = cdp_endpoint.is_none().then(|| crate::browse::hold_profile(&profile));
+    if profile_hold.is_some() {
         cdp_endpoint = crate::browse::browser_in(&host, &profile);
     }
     let mut mint = BrowserMint {

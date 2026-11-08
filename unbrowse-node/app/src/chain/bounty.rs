@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use alloy::primitives::{keccak256, Address, FixedBytes, U256};
 use alloy::providers::Provider;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use unbrowse_core::KeyStore;
 
 use crate::rpc::ProviderBuilder;
@@ -63,13 +63,19 @@ pub fn bounty_units(amount: f64) -> Result<U256, String> {
     Ok(unb_units(amount))
 }
 
+/// `Bounties.State`, as it numbers where a bounty stake stands.
+pub const STATE_OPEN: u8 = 1;
+pub const STATE_RELEASED: u8 = 2;
+pub const STATE_WITHDRAWN: u8 = 3;
+pub const STATE_BURNED: u8 = 4;
+
 /// A bounty stake's state, as `Bounties.State` numbers it.
 pub fn state_name(state: u8) -> &'static str {
     match state {
-        1 => "open",
-        2 => "released",
-        3 => "withdrawn",
-        4 => "burned",
+        STATE_OPEN => "open",
+        STATE_RELEASED => "released",
+        STATE_WITHDRAWN => "withdrawn",
+        STATE_BURNED => "burned",
         _ => "none",
     }
 }
@@ -118,8 +124,9 @@ pub fn withdraw_blocked(x: &Bounties::Bounty) -> bool {
     x.exitAt != 0 && x.askedAt >= x.firstN && x.through < x.askedAt
 }
 
-/// One report on a bounty stake, as the stake sees it.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+/// One report on a bounty stake, as the stake sees it. A field a node of another version left out reads as empty.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct BountyReport {
     pub id: u64,
     pub entry: String,
@@ -136,8 +143,10 @@ pub struct BountyReport {
     pub late: bool,
 }
 
-/// A bounty stake as the owner reads it: what it holds, its reports, the silence deadline and its withdrawal.
-#[derive(Clone, Debug, Serialize)]
+/// A bounty stake as the owner reads it: what it holds, its reports, the silence deadline and its withdrawal. A field a
+/// node of another version left out reads as empty.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BountyView {
     pub id: u64,
     /// The intent as it was posted; empty when the post's log can't be read.
@@ -357,7 +366,7 @@ async fn view(p: &impl Provider, d: &Deployment, b: Address, id: u64, text: Stri
         return Err(format!("there is no bounty stake {id}"));
     }
     let now: u64 = LeanSettlement::new(d.settlement, p).epoch().call().await.map_err(e)?;
-    let open = x.state == 1;
+    let open = x.state == STATE_OPEN;
     let reports: Vec<BountyReport> = reports_of(p, b, d.block, id)
         .await?
         .into_iter()
@@ -373,7 +382,7 @@ async fn view(p: &impl Provider, d: &Deployment, b: Address, id: u64, text: Stri
         .collect();
     let unanswered = if open { reports.iter().filter(|r| r.status == "live").count() as u64 } else { 0 };
     let deadline = if open { silence_deadline(&reports) } else { None };
-    let released = x.state == 2;
+    let released = x.state == STATE_RELEASED;
     let open_on = bt.openOn(x.intent).call().await.map_err(e)?;
     Ok(BountyView {
         id,

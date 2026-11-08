@@ -1301,6 +1301,14 @@ pub fn save_held(held: &[HeldRoute]) -> Result<(), String> {
     write_json(&home().join("held.json"), &unbrowse_files::HELD, held)
 }
 
+/// `save_held`, saying in the log when the record can't be written: a hold on the chain whose record is lost is one
+/// no later tick knows to release.
+pub fn keep_held(held: &[HeldRoute]) {
+    if let Err(e) = save_held(held) {
+        eprintln!("holds: the record of the routes this node holds wasn't written ({e})");
+    }
+}
+
 pub fn settings_path() -> PathBuf {
     home().join("settings.json")
 }
