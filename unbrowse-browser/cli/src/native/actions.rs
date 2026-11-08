@@ -48,8 +48,20 @@ use super::webmcp;
 
 // Unbrowse fork: what the fork adds to the daemon's commands lives in `actions/`, so this upstream file carries only
 // the calls into it and rebases stay small.
+mod crashed_page;
+mod downloads;
 mod har_hops;
+mod login_outcome;
+mod node_requests;
+mod session_tabs;
+mod snapshot_baseline;
+use crashed_page::{crashed_page_refusal, TAB_CRASHED_PREFIX};
+use downloads::{restore_download_behavior, wait_for_download_to_end};
 use har_hops::{HarExtras, HarHop};
+use login_outcome::wait_for_login_outcome;
+pub use node_requests::WhileBusy;
+use session_tabs::{command_tab, enter_tab, Parked};
+use snapshot_baseline::{diff_snapshot_options, remember_snapshot, snapshot_baseline, snapshot_options_key, LastSnapshot};
 
 /// Wait strategy used by `auth_login` when navigating to the login page.
 ///
@@ -279,14 +291,6 @@ struct SnapshotRevision {
     options: String,
     tree: String,
     refs: serde_json::Map<String, Value>,
-}
-
-/// Unbrowse fork: the last snapshot taken of a page session, which `diff snapshot` compares with when it
-/// names no baseline. `options` says what the tree holds: trees taken differently differ everywhere.
-#[derive(Debug, Clone)]
-struct LastSnapshot {
-    options: String,
-    tree: String,
 }
 
 #[derive(Debug, Clone)]
@@ -839,67 +843,6 @@ pub(super) fn test_har_entry(request_id: &str, status: Option<i64>) -> HarEntry 
         response_body_base64: false,
         seen_at: 0.0,
         hop: HarHop::default(),
-    }
-}
-
-/// Unbrowse fork: what a labelled tab's session had numbered, parked while another session's command
-/// runs: its `@e` refs, the frame it was in, and the page they were made on.
-struct Parked {
-    refs: RefMap,
-    frame: Option<String>,
-    target: String,
-}
-
-/// Unbrowse fork: what the daemon can answer while a command holds its state lock (a script given
-/// minutes, a slow page): the node's own housekeeping must not wait behind an agent's command. A
-/// value the node asks the capture to forget is queued, and named before anything else is written
-/// ([`super::capture::apply_queued`]); the tab list and DevTools address are answered as they were
-/// after the last command.
-#[derive(Default)]
-pub struct WhileBusy {
-    seen: std::sync::Mutex<Option<(Vec<Value>, String)>>,
-    forgets: std::sync::Mutex<Vec<String>>,
-}
-
-impl WhileBusy {
-    /// Notes what the browser has open now, for answering while busy.
-    pub fn publish(&self, state: &DaemonState) {
-        self.seen(state.browser.as_ref().map(|mgr| (mgr.tab_list(), mgr.get_cdp_url().to_string())));
-    }
-
-    /// Notes the tabs and DevTools address the browser has (none when it isn't running).
-    pub(crate) fn seen(&self, seen: Option<(Vec<Value>, String)>) {
-        if let Ok(mut s) = self.seen.lock() {
-            *s = seen;
-        }
-    }
-
-    /// The answer to `cmd` while another command holds the state, when it has one without it.
-    pub fn answer(&self, cmd: &Value) -> Option<Value> {
-        let id = cmd.get("id").and_then(Value::as_str).unwrap_or_default();
-        match cmd.get("action").and_then(Value::as_str)? {
-            "capture_forget" => {
-                let Some(value) = cmd.get("value").and_then(Value::as_str) else {
-                    return Some(error_response(id, "capture_forget needs a value"));
-                };
-                self.forgets.lock().ok()?.push(value.to_string());
-                Some(success_response(id, json!({ "named": null, "queued": true })))
-            }
-            "tab_list" => {
-                let (tabs, _) = self.seen.lock().ok()?.clone()?;
-                Some(success_response(id, json!({ "tabs": tabs, "busy": true })))
-            }
-            "cdp_url" => {
-                let (_, url) = self.seen.lock().ok()?.clone()?;
-                Some(success_response(id, json!({ "cdpUrl": url })))
-            }
-            _ => None,
-        }
-    }
-
-    /// The values queued to forget, taken.
-    pub fn take_forgets(&self) -> Vec<String> {
-        self.forgets.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default()
     }
 }
 
@@ -3297,24 +3240,9 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
 
     let cmd_start = std::time::Instant::now();
 
-    // Unbrowse fork: what the node asked to forget while another command ran is named first.
-    super::capture::apply_queued(state);
-
-    // Unbrowse fork: the node's own questions over the socket (`noLaunch`) never launch a browser:
-    // one launched here would have none of the site's launch settings, its profile among them.
-    if cmd.get("noLaunch").and_then(Value::as_bool) == Some(true) && state.browser.is_none() && action != "capture_forget" {
-        return error_response(&id, "Browser not launched");
-    }
-
-    // Unbrowse fork: the node names a value its learner found the site only checks (a code typed into a plain
-    // field), so the walk record says the name, in what it already holds and from now on. Never launches anything.
-    if action == "capture_forget" {
-        super::capture::ensure(state);
-        return match (cmd.get("value").and_then(Value::as_str), state.capture.as_mut()) {
-            (Some(value), Some(log)) => success_response(&id, json!({ "named": log.forget(value) })),
-            (None, _) => error_response(&id, "capture_forget needs a value"),
-            (_, None) => success_response(&id, json!({ "named": null })),
-        };
+    // Unbrowse fork: the node's own requests (`node_requests`).
+    if let Some(answer) = node_requests::answer_first(state, cmd, action, &id) {
+        return answer;
     }
 
     if let Err(err) = validate_restore_config_from_command(cmd) {
@@ -8155,67 +8083,6 @@ async fn handle_state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value
 // Phase 6 handlers
 // ---------------------------------------------------------------------------
 
-/// Unbrowse fork: what `diff snapshot` compares with. A named baseline is a file, read as any file a command names is
-/// (`file_root`), so a mistyped path is an error, never text to compare. With none named it is the session's last
-/// snapshot. Upstream kept no such thing and compared with nothing, so every line read as added.
-fn snapshot_baseline(
-    named: Option<&str>,
-    last: Option<&LastSnapshot>,
-    options: &str,
-    root: &std::path::Path,
-) -> Result<String, String> {
-    let Some(named) = named else {
-        let last = last.ok_or("No snapshot to compare with yet: take one with `snapshot`, or pass --baseline <file>")?;
-        if last.options != options {
-            return Err("The last snapshot was taken differently: take one with the same options as this diff, or pass --baseline <file>".to_string());
-        }
-        return Ok(last.tree.clone());
-    };
-    let path = super::file_root::input_path_in(named, root)?;
-    let mut contents = std::fs::read_to_string(path).map_err(|e| format!("Failed to read baseline: {}", e))?;
-    // Plain CLI output ends with one newline when redirected to a baseline file.
-    if contents.ends_with('\n') {
-        contents.pop();
-        if contents.ends_with('\r') {
-            contents.pop();
-        }
-    }
-    Ok(contents)
-}
-
-/// What a snapshot was taken with, as a command would name it, so `snapshot_options` reads it back.
-fn snapshot_options_key(options: &SnapshotOptions) -> String {
-    json!({
-        "selector": options.selector,
-        "interactive": options.interactive,
-        "compact": options.compact,
-        "maxDepth": options.depth,
-        "urls": options.urls,
-    })
-    .to_string()
-}
-
-/// How `diff snapshot` takes its tree. Naming no options and no baseline, it is taken as the last snapshot was, so
-/// `snapshot -i`, an action, `diff snapshot` compares like with like.
-fn diff_snapshot_options(cmd: &Value, last: Option<&LastSnapshot>) -> SnapshotOptions {
-    let named = ["baseline", "selector", "maxDepth"].iter().any(|key| cmd.get(*key).is_some_and(|v| !v.is_null()))
-        || cmd.get("compact").and_then(Value::as_bool).unwrap_or(false);
-    match last {
-        Some(last) if !named => snapshot_options(&serde_json::from_str(&last.options).unwrap_or_default()),
-        _ => snapshot_options(cmd),
-    }
-}
-
-/// Keeps a page session's last snapshot, for as many sessions as `snapshot_revisions` keeps.
-fn remember_snapshot(state: &mut DaemonState, session_id: String, options: String, tree: String) {
-    if state.last_snapshots.len() >= 32 && !state.last_snapshots.contains_key(&session_id) {
-        if let Some(any) = state.last_snapshots.keys().next().cloned() {
-            state.last_snapshots.remove(&any);
-        }
-    }
-    state.last_snapshots.insert(session_id, LastSnapshot { options, tree });
-}
-
 async fn handle_diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -8573,118 +8440,6 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
     Ok(result)
 }
 
-/// Unbrowse fork: the tab a command names for itself, when it acts on a page. Tab management, browser
-/// lifecycle and commands that touch no page run where they always did.
-fn command_tab<'a>(cmd: &'a Value, action: &str, skip_launch: bool) -> Option<&'a str> {
-    let label = cmd.get("tab").and_then(Value::as_str).filter(|l| !l.is_empty())?;
-    let own_tab = matches!(action, "tab_list" | "tab_new" | "tab_switch" | "tab_close" | "window_new" | "capture_forget");
-    (!skip_launch && !own_tab).then_some(label)
-}
-
-/// Unbrowse fork: makes the page of the session whose tab is labelled `label` the active one: the
-/// newest page its tab opened that is still open (a popup, a `target=_blank` page, a 3-D Secure
-/// window, and what those opened), else the tab itself, else the browser's lone blank page, else a
-/// new tab. What the session being left had snapshotted (its `@e` refs) and the frame it was in are
-/// parked under its label and come back with it, on the page they were made on.
-async fn enter_tab(state: &mut DaemonState, label: &str) -> Result<(), String> {
-    if !super::browser::is_valid_label(label) {
-        return Err(format!("Invalid tab label `{}`", label));
-    }
-    state.tabs_by_session = true;
-    let (active_tab, active_target) = {
-        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-        (mgr.active_tab_id(), mgr.active_target_id().ok().map(String::from))
-    };
-    let want = session_page(state, label);
-    let refs_on = state.refs_target.clone().or_else(|| active_target.clone());
-    if want.is_some() && want == active_tab && refs_on == active_target {
-        return Ok(());
-    }
-    // The refs being left are the session's whose page they were made on, while that page is open.
-    let leaving = refs_on.as_deref().and_then(|t| session_of_page(state, t)).zip(refs_on.clone()).map(|(owner, target)| {
-        (owner, Parked { refs: state.ref_map.clone(), frame: state.active_frame_id.clone(), target })
-    });
-    match want {
-        Some(tab_id) if Some(tab_id) == active_tab => {}
-        Some(tab_id) => {
-            handle_tab_switch(&json!({ "tabId": super::browser::format_tab_id(tab_id) }), state).await?;
-        }
-        None => {
-            // Only the blank page a browser starts with is taken, never a page a session opened.
-            let adopted = state.browser.as_mut().is_some_and(|mgr| mgr.page_count() == 1 && mgr.adopt_blank_active(label));
-            if !adopted {
-                handle_tab_new(&json!({ "label": label }), state).await?;
-            }
-        }
-    }
-    if let Some((owner, parked)) = leaving {
-        state.parked_tabs.insert(owner, parked);
-    }
-    let now = state.browser.as_ref().and_then(|mgr| mgr.active_target_id().ok().map(String::from));
-    restore_parked(state, label, now);
-    Ok(())
-}
-
-/// Unbrowse fork: gives the active page `now`, a page of the session labelled `label`, the refs and
-/// frame that session parked on it, else none; and drops what was parked for tabs that have closed.
-fn restore_parked(state: &mut DaemonState, label: &str, now: Option<String>) {
-    let back = state.parked_tabs.remove(label).filter(|p| Some(&p.target) == now.as_ref());
-    let (mut refs, frame) = back.map_or_else(|| (RefMap::new(), None), |p| (p.refs, p.frame));
-    // Numbers go on from wherever the browser has reached: a session's old `@e3` must never come to name a new element.
-    refs.set_next_ref_num(refs.next_ref_num().max(state.ref_map.next_ref_num()));
-    state.ref_map = refs;
-    state.active_frame_id = frame;
-    state.refs_target = now;
-    super::element::set_active_frame(state.active_frame_id.as_deref());
-    if let Some(mgr) = state.browser.as_ref() {
-        state.per_browser.parked_tabs.retain(|l, p| mgr.has_label(l) && mgr.has_target(&p.target));
-        state.per_browser.opened_from.retain(|t, _| mgr.has_target(t));
-    }
-}
-
-/// Unbrowse fork: the tab a session labelled `label` acts in: the newest still-open page its own tab
-/// opened, or one of those opened, else its tab. None when it has no tab yet.
-fn session_page(state: &DaemonState, label: &str) -> Option<u32> {
-    let mgr = state.browser.as_ref()?;
-    let pages = mgr.pages_list();
-    let own = pages.iter().find(|p| p.label.as_deref() == Some(label))?;
-    let opened = pages
-        .iter()
-        .filter(|p| p.label.is_none() && opened_by(&state.opened_from, &p.target_id, &own.target_id))
-        .map(|p| p.tab_id)
-        .max();
-    Some(opened.unwrap_or(own.tab_id))
-}
-
-/// Unbrowse fork: whether the page `target` was opened by the page `by`, or by a page `by` opened.
-fn opened_by(opened_from: &HashMap<String, String>, target: &str, by: &str) -> bool {
-    let mut at = target;
-    for _ in 0..32 {
-        match opened_from.get(at) {
-            Some(opener) if opener == by => return true,
-            Some(opener) => at = opener,
-            None => return false,
-        }
-    }
-    false
-}
-
-/// Unbrowse fork: the label of the session whose page `target` is: its own tab's, or the tab's that
-/// opened it. None for a page no session's tab opened, or one that has closed.
-fn session_of_page(state: &DaemonState, target: &str) -> Option<String> {
-    let mgr = state.browser.as_ref()?;
-    let pages = mgr.pages_list();
-    let mut at = target;
-    for _ in 0..32 {
-        let page = pages.iter().find(|p| p.target_id == at)?;
-        if let Some(label) = &page.label {
-            return Some(label.clone());
-        }
-        at = state.opened_from.get(at)?;
-    }
-    None
-}
-
 async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let tab_id = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
@@ -8708,32 +8463,11 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     // Clear only after the close commits; a rejected close (last tab, bad
     // index) must not wipe the caller's refs and frame scope.
     //
-    // Unbrowse fork: and only when the page the refs were numbered on is the one that closed. Closing
-    // another tab (another session's, in a browser sessions share) leaves them as they are; the tab
-    // that is active once the refs' own page closed gets back what its session parked on it.
-    let closed = result.get("targetId").and_then(Value::as_str).map(String::from);
-    let (refs_gone, now) = {
-        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    // Unbrowse fork: and only when the page the refs were numbered on is the one that closed (`session_tabs`).
+    if let Some(mgr) = state.browser.as_ref() {
         state.webmcp.clear_closed_pages(|page| mgr.has_page_session(page));
-        let gone = refs_on.is_none() || closed == refs_on || refs_on.as_deref().is_some_and(|t| !mgr.has_target(t));
-        (gone, mgr.active_target_id().ok().map(String::from))
-    };
-    if refs_gone {
-        let owner = now.as_deref().and_then(|t| session_of_page(state, t));
-        state.active_iframe_sessions.clear();
-        match owner {
-            Some(owner) => restore_parked(state, &owner, now),
-            None => {
-                state.ref_map.begin_snapshot();
-                state.active_frame_id = None;
-                state.refs_target = None;
-                super::element::set_active_frame(None);
-            }
-        }
-        state.refresh_active_iframe_sessions().await;
-    } else if let Some(label) = result.get("label").and_then(Value::as_str) {
-        state.parked_tabs.remove(label);
     }
+    session_tabs::after_tab_close(state, refs_on, &result).await?;
     Ok(result)
 }
 
@@ -8801,78 +8535,6 @@ async fn handle_set_media(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         features: feat_list,
     });
     Ok(json!({ "set": true }))
-}
-
-/// What a download event says about the download a click started.
-#[derive(Debug, PartialEq)]
-enum DownloadNews {
-    Began(String),
-    Completed,
-    Canceled,
-    Nothing,
-}
-
-/// Read a download event for the download on `page_session`. Browser-domain events can arrive with no session, and any tab
-/// can raise one, so the guid is what ties them to this download: a page's own `downloadWillBegin` names it, and another
-/// download finishing says nothing about this one. Reading that as done renamed a file Chrome was still writing.
-fn download_news(event: &CdpEvent, page_session: &str, ours: Option<&str>) -> DownloadNews {
-    let on_our_page = event.session_id.as_deref() == Some(page_session);
-    let guid = event.params.get("guid").and_then(Value::as_str);
-    match event.method.as_str() {
-        "Page.downloadWillBegin" if on_our_page => guid.map_or(DownloadNews::Nothing, |g| DownloadNews::Began(g.to_string())),
-        "Browser.downloadWillBegin" if ours.is_none() => {
-            guid.map_or(DownloadNews::Nothing, |g| DownloadNews::Began(g.to_string()))
-        }
-        "Browser.downloadProgress" | "Page.downloadProgress"
-            if (event.method.starts_with("Browser.") || on_our_page) && (guid.is_none() || guid == ours) =>
-        {
-            match event.params.get("state").and_then(Value::as_str) {
-                Some("completed") => DownloadNews::Completed,
-                Some("canceled") => DownloadNews::Canceled,
-                _ => DownloadNews::Nothing,
-            }
-        }
-        _ => DownloadNews::Nothing,
-    }
-}
-
-/// Wait for the download a click on `page_session` started. Returns its guid, when one was seen.
-async fn wait_for_download_to_end(
-    rx: &mut broadcast::Receiver<CdpEvent>,
-    page_session: &str,
-    within: tokio::time::Duration,
-) -> Result<Option<String>, String> {
-    let deadline = tokio::time::Instant::now() + within;
-    let mut guid: Option<String> = None;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err("Timeout waiting for download to complete".to_string());
-        }
-        match tokio::time::timeout(remaining, rx.recv()).await {
-            Ok(Ok(event)) => match download_news(&event, page_session, guid.as_deref()) {
-                DownloadNews::Began(began) => guid = Some(began),
-                DownloadNews::Completed => return Ok(guid),
-                DownloadNews::Canceled => return Err("Download was canceled".to_string()),
-                DownloadNews::Nothing => {}
-            },
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(_)) => return Err("Event stream closed".to_string()),
-            Err(_) => return Err("Timeout waiting for download to complete".to_string()),
-        }
-    }
-}
-
-/// Put downloads back as the launch set them. `download` names files by guid so it can rename its own, and left on, every
-/// later download landed in that folder under a guid. `eventsEnabled` stays, for `waitfordownload`.
-async fn restore_download_behavior(mgr: &BrowserManager) {
-    let params = match mgr.download_path {
-        Some(ref path) => json!({ "behavior": "allow", "downloadPath": path, "eventsEnabled": true }),
-        None => json!({ "behavior": "default", "eventsEnabled": true }),
-    };
-    if let Err(error) = mgr.client.send_command("Browser.setDownloadBehavior", Some(params), None).await {
-        eprintln!("[download] could not restore the download behaviour: {error}");
-    }
 }
 
 async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -14239,74 +13901,6 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
     Ok(json!({ "loggedIn": true, "name": name }))
 }
 
-/// What a page shows that says a sign-in isn't over, read from its visible controls. Nothing about a site: a password box
-/// is how a page asks for a password, and `one-time-code` is the standard's name for the box that asks for a code.
-const LOGIN_FACTS_JS: &str = r#"(() => {
-  const shown = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
-    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
-  const any = selector => [...document.querySelectorAll(selector)].some(shown);
-  return { password: any('input[type=password]'), code: any('input[autocomplete=one-time-code]') };
-})()"#;
-
-/// What the page shows says about a login just sent: `Err` names what is still asked for. A page that has stopped asking
-/// is all a browser can see of a login that worked; one still asking has not logged anyone in, whatever the reason.
-fn login_outcome(password_showing: bool, code_asked: bool) -> Result<(), String> {
-    if code_asked {
-        return Err("the sign-in went through to a page asking for a one-time code: the session is not logged in yet".to_string());
-    }
-    if password_showing {
-        return Err(
-            "the sign-in form is still showing after it was sent: the password was refused, or the page wants more (a captcha). \
-             Take a snapshot to see what it says"
-                .to_string(),
-        );
-    }
-    Ok(())
-}
-
-/// Waits for a login form just sent to come to something and says what. The page gets `timeout_ms` to stop asking: a new
-/// document is read once it has loaded, and a page that answers in place is read until it has stopped asking twice over,
-/// since a form hidden behind a spinner comes back when the password was wrong.
-async fn wait_for_login_outcome(
-    mgr: &BrowserManager,
-    rx: &mut broadcast::Receiver<CdpEvent>,
-    session_id: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    const READ_EVERY: tokio::time::Duration = tokio::time::Duration::from_millis(250);
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
-    let (mut replaced, mut loading, mut clear_reads) = (false, false, 0);
-    let mut last = Ok(());
-    loop {
-        let tick = deadline.min(tokio::time::Instant::now() + READ_EVERY);
-        while let Ok(received) = tokio::time::timeout_at(tick, rx.recv()).await {
-            match received {
-                Ok(event) if event.session_id.as_deref() == Some(session_id) => match event.method.as_str() {
-                    "Page.frameNavigated" if event.params["frame"].get("parentId").is_none() => (replaced, loading) = (true, true),
-                    "Page.loadEventFired" => loading = false,
-                    _ => {}
-                },
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(_) => return Err("the browser went away while the sign-in was being sent".to_string()),
-            }
-        }
-        let timed_out = tokio::time::Instant::now() >= deadline;
-        // An open dialog or a page mid-load can hold the answer; nothing here may outlast the wait.
-        let facts = if loading { None } else { mgr.evaluate_within(LOGIN_FACTS_JS, READ_EVERY * 2).await.ok() };
-        if let Some(facts) = facts {
-            let (password, code) = (facts["password"] == true, facts["code"] == true);
-            last = login_outcome(password, code);
-            clear_reads = if last.is_ok() { clear_reads + 1 } else { 0 };
-            if code || (replaced && password) || clear_reads >= 2 {
-                return last;
-            }
-        }
-        if timed_out {
-            return last;
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Confirmation handlers (stub)
 // ---------------------------------------------------------------------------
@@ -15101,33 +14695,6 @@ fn inject_lifecycle(
     );
 }
 
-/// Unbrowse fork: what still works on a page whose renderer crashed: loading it again, leaving it, and whatever touches no
-/// page. Anything else waits out its whole timeout on a renderer that will never answer.
-fn works_on_a_crashed_page(action: &str) -> bool {
-    skip_launch_action(action)
-        || matches!(
-            action,
-            "navigate" | "reload" | "tab_list" | "tab_new" | "tab_switch" | "tab_close" | "window_new"
-        )
-}
-
-/// The answer to a command that needs a page that crashed, said at once instead of after a timeout.
-fn crashed_page_refusal(state: &DaemonState, action: &str) -> Option<String> {
-    if works_on_a_crashed_page(action) {
-        return None;
-    }
-    let session = state.browser.as_ref()?.active_session_id().ok()?;
-    state.per_browser.crashed_pages.contains(session).then(|| {
-        format!(
-            "{} the renderer of the active tab crashed. `reload` or `open <url>` loads it again; `tab new` or `tab <ref>` leaves it",
-            TAB_CRASHED_PREFIX
-        )
-    })
-}
-
-/// Prefix of the refusal above, and its machine-readable code.
-const TAB_CRASHED_PREFIX: &str = "tab_crashed:";
-
 fn error_response(id: &str, error: &str) -> Value {
     let mut resp = json!({
         "id": id,
@@ -15169,148 +14736,6 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 
 #[cfg(test)]
 mod tests {
-    /// Unbrowse fork: what `diff snapshot` compares with (`snapshot_baseline`).
-    mod diff_baseline {
-        use super::super::{
-            diff_snapshot_options, remember_snapshot, snapshot_baseline, snapshot_options, snapshot_options_key, DaemonState,
-            LastSnapshot,
-        };
-        use serde_json::json;
-
-        fn last(options: &str, tree: &str) -> LastSnapshot {
-            LastSnapshot { options: options.into(), tree: tree.into() }
-        }
-
-        #[test]
-        fn a_diff_before_any_snapshot_says_so_rather_than_calling_everything_added() {
-            let root = tempfile::tempdir().unwrap();
-            let refused = snapshot_baseline(None, None, "plain", root.path()).unwrap_err();
-            assert!(refused.contains("--baseline"), "{refused}");
-        }
-
-        #[test]
-        fn a_diff_compares_with_the_last_snapshot() {
-            let root = tempfile::tempdir().unwrap();
-            let taken = last("plain", "- button \"Save\"");
-            assert_eq!(snapshot_baseline(None, Some(&taken), "plain", root.path()).unwrap(), taken.tree);
-        }
-
-        #[test]
-        fn a_diff_taken_differently_from_the_last_snapshot_is_refused() {
-            let root = tempfile::tempdir().unwrap();
-            let taken = last("interactive", "- button \"Save\"");
-            let refused = snapshot_baseline(None, Some(&taken), "plain", root.path()).unwrap_err();
-            assert!(refused.contains("same options"), "{refused}");
-        }
-
-        #[test]
-        fn a_mistyped_baseline_is_an_error_not_the_text_to_compare() {
-            let root = tempfile::tempdir().unwrap();
-            assert!(snapshot_baseline(Some("befor.txt"), None, "plain", root.path()).is_err());
-        }
-
-        #[test]
-        fn a_named_baseline_wins_over_the_last_snapshot() {
-            let root = tempfile::tempdir().unwrap();
-            let file = root.path().join("before.txt");
-            std::fs::write(&file, "- link \"Home\"").unwrap();
-            let taken = last("plain", "- button \"Save\"");
-            let got = snapshot_baseline(file.to_str(), Some(&taken), "plain", root.path()).unwrap();
-            assert_eq!(got, "- link \"Home\"");
-        }
-
-        #[test]
-        fn a_baseline_outside_the_file_root_is_refused() {
-            let root = tempfile::tempdir().unwrap();
-            let elsewhere = tempfile::tempdir().unwrap();
-            let file = elsewhere.path().join("secret.txt");
-            std::fs::write(&file, "not the agent's to read").unwrap();
-            assert!(snapshot_baseline(file.to_str(), None, "plain", root.path()).is_err());
-        }
-
-        #[test]
-        fn a_diff_naming_nothing_is_taken_as_the_last_snapshot_was() {
-            let key = snapshot_options_key(&snapshot_options(&json!({ "interactive": true, "selector": "#main", "maxDepth": 3 })));
-            let taken = last(&key, "- button \"Save\"");
-            let options = diff_snapshot_options(&json!({ "action": "diff_snapshot" }), Some(&taken));
-            assert_eq!(snapshot_options_key(&options), key);
-        }
-
-        #[test]
-        fn a_diff_naming_its_own_options_or_a_baseline_keeps_them() {
-            let key = snapshot_options_key(&snapshot_options(&json!({ "interactive": true })));
-            let taken = last(&key, "- button \"Save\"");
-            let plain = snapshot_options_key(&snapshot_options(&json!({})));
-            let with_file = diff_snapshot_options(&json!({ "baseline": "before.txt" }), Some(&taken));
-            assert_eq!(snapshot_options_key(&with_file), plain);
-            let compact = diff_snapshot_options(&json!({ "compact": true }), Some(&taken));
-            assert!(compact.compact && !compact.interactive);
-            let root = tempfile::tempdir().unwrap();
-            let refused = snapshot_baseline(None, Some(&taken), &snapshot_options_key(&compact), root.path());
-            assert!(refused.is_err(), "own options unlike the last snapshot's can't be compared with it");
-        }
-
-        #[test]
-        fn a_snapshot_remembered_is_the_one_the_next_diff_compares_with() {
-            let mut state = DaemonState::new();
-            remember_snapshot(&mut state, "tab".into(), "plain".into(), "first".into());
-            remember_snapshot(&mut state, "tab".into(), "plain".into(), "second".into());
-            let root = tempfile::tempdir().unwrap();
-            let got = snapshot_baseline(None, state.last_snapshots.get("tab"), "plain", root.path()).unwrap();
-            assert_eq!(got, "second");
-            assert!(state.last_snapshots.get("another tab").is_none(), "each page session has its own");
-        }
-
-        #[test]
-        fn last_snapshots_stay_bounded_however_many_tabs_come_and_go() {
-            let mut state = DaemonState::new();
-            for tab in 0..100 {
-                remember_snapshot(&mut state, format!("tab-{tab}"), "plain".into(), "tree".into());
-            }
-            assert_eq!(state.last_snapshots.len(), 32);
-            assert!(state.last_snapshots.contains_key("tab-99"));
-        }
-
-        #[test]
-        fn a_saved_baseline_loses_the_newline_a_redirect_added() {
-            let root = tempfile::tempdir().unwrap();
-            let file = root.path().join("before.txt");
-            std::fs::write(&file, "- button \"Save\"\r\n").unwrap();
-            let got = snapshot_baseline(file.to_str(), None, "plain", root.path()).unwrap();
-            assert_eq!(got, "- button \"Save\"");
-        }
-    }
-
-    /// A crashed renderer answers nothing, so a command that needs one is refused; loading the page again and leaving it
-    /// are how an agent gets out.
-    #[test]
-    fn a_crashed_page_leaves_a_way_out_and_nothing_else() {
-        for way_out in ["reload", "navigate", "tab_new", "tab_switch", "tab_close", "tab_list", "close"] {
-            assert!(super::works_on_a_crashed_page(way_out), "{way_out} must work on a crashed page");
-        }
-        for needs_renderer in ["snapshot", "click", "evaluate", "fill", "url", "title", "screenshot"] {
-            assert!(!super::works_on_a_crashed_page(needs_renderer), "{needs_renderer} would wait on a dead renderer");
-        }
-        let resp = super::error_response("1", &format!("{} x", super::TAB_CRASHED_PREFIX));
-        assert_eq!(resp["code"], "tab_crashed");
-    }
-
-    /// Unbrowse fork: a command that acts on a page runs in the tab it names; managing tabs, the
-    /// browser's own lifecycle and commands that touch no page run where they always did.
-    #[test]
-    fn a_page_command_runs_in_the_tab_it_names() {
-        let named = |action: &str| {
-            super::command_tab(&json!({ "action": action, "tab": "ua" }), action, super::skip_launch_action(action)).map(String::from)
-        };
-        for action in ["navigate", "snapshot", "click", "evaluate", "url", "title", "gettext", "cookies_get"] {
-            assert_eq!(named(action).as_deref(), Some("ua"), "{action}");
-        }
-        for action in ["tab_list", "tab_new", "tab_switch", "tab_close", "close", "launch", "capture_forget"] {
-            assert_eq!(named(action), None, "{action}");
-        }
-        assert_eq!(super::command_tab(&json!({ "action": "click" }), "click", false), None);
-        assert_eq!(super::command_tab(&json!({ "action": "click", "tab": "" }), "click", false), None);
-    }
 
     /// Unbrowse fork: a script that runs past its time says so and what to do, while any other failure
     /// is told as it was.
@@ -15570,38 +14995,6 @@ mod tests {
         assert_eq!(error, "Recording already active");
         assert!(state.recording_state.active);
         assert!(state.browser.is_none());
-    }
-
-    fn download_event(method: &str, session: Option<&str>, params: serde_json::Value) -> super::CdpEvent {
-        super::CdpEvent { method: method.to_string(), params, session_id: session.map(String::from) }
-    }
-
-    /// Another tab's download finishing says nothing about this one, and only this one's end is the end of the wait.
-    #[tokio::test]
-    async fn a_download_waits_for_its_own_file() {
-        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
-        let progress = |guid: &str, state: &str| {
-            download_event("Browser.downloadProgress", None, serde_json::json!({ "guid": guid, "state": state }))
-        };
-        tx.send(download_event("Browser.downloadWillBegin", None, serde_json::json!({ "guid": "other" }))).unwrap();
-        tx.send(download_event("Page.downloadWillBegin", Some("PAGE"), serde_json::json!({ "guid": "mine" }))).unwrap();
-        tx.send(download_event("Page.downloadWillBegin", Some("ELSEWHERE"), serde_json::json!({ "guid": "third" }))).unwrap();
-        tx.send(progress("other", "completed")).unwrap();
-        tx.send(progress("third", "canceled")).unwrap();
-        tx.send(progress("mine", "inProgress")).unwrap();
-        tx.send(progress("mine", "completed")).unwrap();
-        drop(tx);
-
-        let ended = super::wait_for_download_to_end(&mut rx, "PAGE", tokio::time::Duration::from_secs(5)).await;
-
-        assert_eq!(ended, Ok(Some("mine".to_string())));
-        assert!(rx.try_recv().is_err(), "the wait must end on this download's own completion, the last event");
-    }
-
-    #[test]
-    fn a_download_with_no_guid_on_its_events_still_ends() {
-        let done = download_event("Page.downloadProgress", Some("PAGE"), serde_json::json!({ "state": "completed" }));
-        assert_eq!(super::download_news(&done, "PAGE", None), super::DownloadNews::Completed);
     }
 
     #[test]
@@ -16174,15 +15567,6 @@ mod tests {
         assert!(history_has_step(0, 2, 1));
         assert!(!history_has_step(1, 2, 1));
         assert!(!history_has_step(0, 0, 1));
-    }
-
-    /// A page still asking for a password or a code has logged nobody in: only one that has stopped asking may say so.
-    #[test]
-    fn a_login_is_over_only_when_the_page_has_stopped_asking() {
-        assert!(login_outcome(false, false).is_ok());
-        assert!(login_outcome(true, false).is_err_and(|e| e.contains("still showing")));
-        assert!(login_outcome(false, true).is_err_and(|e| e.contains("one-time code")));
-        assert!(login_outcome(true, true).is_err_and(|e| e.contains("one-time code")));
     }
 
     /// A page that closes between attach and setup is not a failure of the controls: only a target still there can leak.
