@@ -2,11 +2,6 @@
 //! It talks to the node over 127.0.0.1 with the owner's token, starts the
 //! node if nothing answers, and leaves it running when it closes: agents
 //! keep working without the window.
-//!
-//! `--web` shows the node's web window (app/ui) in a webview instead of the
-//! native screens; `--web=<url>` loads it from there (its dev server, for
-//! reloads as you edit). Without its build the native screens show instead.
-//! nanoui's webview is the Mac's: on Linux and Windows the window is native.
 const std = @import("std");
 const builtin = @import("builtin");
 const nanoui = @import("nanoui");
@@ -15,12 +10,6 @@ const fmt = @import("fmt.zig");
 const App = @import("app.zig").App;
 const shell = @import("shell.zig");
 const links = @import("links.zig");
-const door = @import("door.zig");
-const mac = builtin.os.tag == .macos;
-const web = if (mac) @import("web.zig") else struct {
-    pub const Owner = void;
-};
-const build_options = @import("build_options");
 
 /// The window only ever speaks plain HTTP to 127.0.0.1.
 pub const std_options: std.Options = .{ .http_disable_tls = true };
@@ -70,16 +59,6 @@ fn localOffset() i64 {
 
 var state: App = undefined;
 var net: api.Net = undefined;
-var owner: web.Owner = undefined;
-
-/// Where the built web window is read from: the app's Resources/ui (Unbrowse.app, where code signing wants
-/// everything that isn't code), else `ui/` beside this program, else the tree it was built from.
-fn uiDir(io: std.Io, arena: std.mem.Allocator, exe_dir: []const u8) []const u8 {
-    const resources = std.fmt.allocPrint(arena, "{s}/../Resources/ui", .{exe_dir}) catch return build_options.ui_dist;
-    if (std.Io.Dir.cwd().access(io, resources, .{})) |_| return resources else |_| {}
-    const beside = std.fmt.allocPrint(arena, "{s}/ui", .{exe_dir}) catch return build_options.ui_dist;
-    if (std.Io.Dir.cwd().access(io, beside, .{})) |_| return beside else |_| return build_options.ui_dist;
-}
 
 /// The U-magnet in the Dock (app/icons/icon.png). Unbrowse.app names its own icon; a window run from zig-out has no
 /// bundle to name one, so it sets it here either way.
@@ -92,33 +71,6 @@ fn dockIcon() void {
     const nsapp = objc.msg(objc.Object, objc.class("NSApplication"), "sharedApplication", .{});
     objc.msg(void, nsapp, "setApplicationIconImage:", .{image});
     objc.release(image);
-}
-
-/// The web window: the page, its line to the node, and the node's events. Its build is read before anything is
-/// bound, so a window without one goes on to the native screens.
-fn openWeb(init: std.process.Init, app: *nanoui.App, gpa: std.mem.Allocator, exe_dir: []const u8, url: ?[]const u8) !void {
-    var page: nanoui.PageOptions = .{ .url = url orelse "/" };
-    if (url == null) {
-        const dir = uiDir(init.io, init.arena.allocator(), exe_dir);
-        page.assets = web.assets(gpa, init.io, dir) catch |e| {
-            std.debug.print("the web window isn't built at {s} ({s}): the native screens instead (cd app/ui && bun run build)\n", .{ dir, @errorName(e) });
-            return e;
-        };
-    }
-    // The bridge answers this origin's page alone: a URL without a scheme is a path in the built window.
-    owner = .{ .net = &net, .gpa = gpa, .origin = door.origin(page.url) orelse "nanoui://localhost" };
-    try app.bind(&owner);
-    try app.registerEvent(web.Reply);
-    try app.registerEvent(web.NodeEvent);
-    owner.window = try app.newWindow(.{
-        .title = "Unbrowse",
-        .width = 1180,
-        .height = 780,
-        .min_width = 860,
-        .min_height = 560,
-        .content = .{ .page = page },
-    });
-    try web.listen(&owner);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -137,12 +89,6 @@ pub fn main(init: std.process.Init) !void {
     dockIcon();
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (mac) for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--web") or std.mem.startsWith(u8, arg, "--web=")) {
-            const url = if (arg.len > "--web=".len) arg["--web=".len..] else null;
-            if (openWeb(init, app, gpa, net.exe_dir, url)) |_| return app.run() else |_| break;
-        }
-    };
 
     state.init(gpa, init.io, &net);
     defer state.deinit();

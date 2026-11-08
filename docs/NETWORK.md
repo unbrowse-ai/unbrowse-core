@@ -517,7 +517,7 @@ unlocked. It claims what agents paid before their window closes, keeps the stake
 uses, finishes the domain rounds that drew its wallet as a witness (`witness`; a commit never revealed loses its fee
 and can burn the requester's deposit) and tops up its deposit (`top_up`). Each of those is a write from the node's own wallet to the chain, so
 off the network the node still sends to the chain, and to nothing else of the network. Settings says so beside the
-switch, in the window and the web window.
+switch.
 
 A search still asks the chain for listed entries matching the words (`network::search_network`), the work an index
 node does, so an agent may still see network routes it can't fetch.

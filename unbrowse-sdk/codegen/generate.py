@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the SDKs' typed layers and the web window's command lists from the node's API, `unbrowse-node/agent-api.json`.
+"""Writes the SDKs' typed layers from the node's API, `unbrowse-node/agent-api.json`.
 
 The node writes that file from its own registries (`PRIMITIVES`, `OWNER_COMMANDS`, the types in `apischema.rs`), so
 what is written here can't drift from what the node runs:
@@ -7,8 +7,6 @@ what is written here can't drift from what the node runs:
 - `unbrowse-sdk/typescript/src/generated.ts`: the wire types, the agent primitives' requests, and `OwnerCommands`,
   the owner client's base with one method per command;
 - `unbrowse-sdk/python/src/unbrowse/_generated.py`: the same for Python;
-- `unbrowse-node/window/src/door_commands.zig`: the commands the web window's page may send, and those it asks the
-  owner about first;
 - `unbrowse-sdk/typescript/src/adapters/tools.ts` and `unbrowse-sdk/python/src/unbrowse/adapters/_tools.py`: each agent
   primitive as a framework tool (LangChain, the Vercel AI SDK, Mastra, OpenAI Agents), with the MCP server's name,
   description and input schema, so the framework adapters offer exactly the tools the MCP server lists;
@@ -36,7 +34,6 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = ROOT / "unbrowse-node" / "agent-api.json"
 TS_OUT = ROOT / "unbrowse-sdk" / "typescript" / "src" / "generated.ts"
 PY_OUT = ROOT / "unbrowse-sdk" / "python" / "src" / "unbrowse" / "_generated.py"
-ZIG_OUT = ROOT / "unbrowse-node" / "window" / "src" / "door_commands.zig"
 TS_TOOLS_OUT = ROOT / "unbrowse-sdk" / "typescript" / "src" / "adapters" / "tools.ts"
 PY_TOOLS_OUT = ROOT / "unbrowse-sdk" / "python" / "src" / "unbrowse" / "adapters" / "_tools.py"
 
@@ -345,9 +342,6 @@ def ts_file(api: Schema) -> str:
         "}",
         'export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["args"];',
         'export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];',
-        "",
-        "/** The commands the web window's page may send, those the node runs only on the owner's yes in its own dialog (asked), and those it never sends. */",
-        f"export const OWNER_WEB = {ts_json({c['command']: c['web'] for c in api['owner']})} as const satisfies Record<keyof OwnerCommandTypes, \"sent\" | \"asked\" | \"never\">;",
         "",
         "/**",
         " * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`",
@@ -689,14 +683,6 @@ def py_file(api: Schema) -> str:
         "",
         "# ---- the owner's commands ----",
         "",
-        "# What the web window's page may do with each command: send it, send it for the node to ask the owner first (asked), or never.",
-        "OWNER_WEB: Dict[str, str] = {",
-    ]
-    for c in api["owner"]:
-        out.append(f"    {py_lit(c['command'])}: {py_lit(c['web'])},")
-    out += [
-        "}",
-        "",
         "",
         "def _args(given: Dict[str, Any], **optional: Any) -> Dict[str, Any]:",
         "    # An optional argument left as None isn't sent: the node reads a missing argument as null.",
@@ -714,35 +700,6 @@ def py_file(api: Schema) -> str:
     ]
     out += methods
     out.append("")
-    return "\n".join(out)
-
-
-# ---------------------------------------------------------------- Zig
-
-
-def zig_str(s: str) -> str:
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
-
-
-def zig_file(api: Schema) -> str:
-    # The bridge sends a command the node asks the owner about ("asked") as it sends any other: the node opens its own
-    # dialog, so the owner answers once and the bridge keeps no question of its own.
-    sent = [c["command"] for c in api["owner"] if c["web"] in ("sent", "asked")]
-    out = header(
-        "//!",
-        f"`{REGENERATE}`",
-        "Each owner command's `web` in the node's registry (`OWNER_COMMANDS` in app/src/commands.rs) says whether "
-        "it is in the list; door.zig judges the page's requests by it.",
-    ) + [
-        "",
-        "/// The owner commands the web window (app/ui) sends. Anything else the node",
-        "/// answers (exporting a site's cookies, say) never leaves the app from here.",
-        "/// The node itself asks the owner before those that hand out a secret, put",
-        "/// a new key in its place or let an agent spend more.",
-        "pub const sent = [_][]const u8{",
-    ]
-    out += [f"    {zig_str(c)}," for c in sent]
-    out += ["};", ""]
     return "\n".join(out)
 
 
@@ -891,7 +848,6 @@ def skill_copies() -> List[Tuple[Path, Callable[[Schema], str]]]:
 OUTPUTS: List[Tuple[Path, Callable[[Schema], str]]] = [
     (TS_OUT, ts_file),
     (PY_OUT, py_file),
-    (ZIG_OUT, zig_file),
     (TS_TOOLS_OUT, ts_tools_file),
     (PY_TOOLS_OUT, py_tools_file),
     (OPENCLAW, openclaw_file),

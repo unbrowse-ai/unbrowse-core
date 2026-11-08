@@ -1,5 +1,5 @@
 // Node.js only (`unbrowse/local`): where the node on this machine keeps what its owner reads. A page in a
-// browser can't read these files; it reaches the node through a proxy that does (see app/ui's vite.config.ts).
+// browser can't read these files; it reaches the node through a proxy that does.
 
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";

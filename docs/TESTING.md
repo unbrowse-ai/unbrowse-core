@@ -11,7 +11,7 @@ tests that fork Arc testnet only read code and state from its public RPC; every 
 - [3. The ignored tests](#3-the-ignored-tests)
 - [4. The contracts (forge)](#4-the-contracts-forge)
 - [5. The SDKs](#5-the-sdks)
-- [6. The UI and the window](#6-the-ui-and-the-window)
+- [6. The window](#6-the-window)
 - [7. The workers and the rest](#7-the-workers-and-the-rest)
 - [8. The Antithesis harness](#8-the-antithesis-harness)
 - [9. Flaky tests](#9-flaky-tests)
@@ -32,7 +32,6 @@ builds, so wall times run high.
 | Gas | `unbrowse-settlement/script/gas/` | three scripts (§4) | all exit 0 | no |
 | TypeScript SDK | `unbrowse-sdk/typescript/` | `npm ci && npm test` | 48 passed | `sdk-typescript` |
 | Python SDK | `unbrowse-sdk/python/` | `python -m unittest discover -s tests -v` | 34 passed | `sdk-python` (3.9, 3.13) |
-| The web window | `unbrowse-node/app/ui/` | `bun install --frozen-lockfile && bun run build` | builds | `ui` |
 | The native window | `unbrowse-node/window/` | `zig build test && zig build` | not run here: no Zig 0.17.0 | `window`; `elsewhere` builds it |
 | Telemetry worker | `unbrowse-telemetry/` | `node --test test/*.test.mjs` | 9 passed | `telemetry` |
 | Landing worker | the unbrowse-landing repository | `npm test` | 41 passed, the Anvil ones included (31 October 2026, the watchtower's included) | not here |
@@ -253,19 +252,7 @@ repository: copied elsewhere, three fail and one skips.
 
 ---
 
-## 6. The UI and the window
-
-**The web window**, `unbrowse-node/app/ui` (React, Vite, bun), has no unit tests. The check is the build, which
-typechecks:
-
-```sh
-cd unbrowse-node/app/ui
-bun install --frozen-lockfile
-bun run build          # tsc -b && vite build
-bun run typecheck      # tsc -b only
-```
-
-It builds, with one warning that the main chunk is over 500 kB.
+## 6. The window
 
 **The native window**, `unbrowse-node/window` (Zig, on nanoui v0.6.4), needs Zig 0.17.0 (`minimum_zig_version` in
 `build.zig.zon`; CI installs it with `mlugg/setup-zig@v2`).

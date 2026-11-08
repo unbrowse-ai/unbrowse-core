@@ -1,4 +1,4 @@
-//! Vault (Vault.tsx): logins agents get references to (never values) and
+//! Vault: logins agents get references to (never values) and
 //! the live sessions on this node. A revealed password is held only while
 //! shown, never logged, and wiped when hidden. A login can keep its site's
 //! one-time code key, so agents fill the code by reference too.

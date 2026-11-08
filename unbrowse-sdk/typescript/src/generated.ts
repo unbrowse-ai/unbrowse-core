@@ -857,7 +857,7 @@ export interface AgentPrimitives {
       route: string;
       /** The entry to check through: one of the route's entries listed there. */
       entry: string;
-      /** UNB points to have staked on the route; 0 takes it off. */
+      /** UNB to have staked on the route; 0 takes it off. */
       amount: number;
     };
     result: Verified;
@@ -1440,9 +1440,6 @@ export interface OwnerCommandTypes {
 export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["args"];
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
-/** The commands the web window's page may send, those the node runs only on the owner's yes in its own dialog (asked), and those it never sends. */
-export const OWNER_WEB = { accept_terms: "sent", activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "asked", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", bounty_auto: "sent", bounty_decline: "asked", bounty_list: "sent", bounty_post: "sent", bounty_report: "sent", bounty_show: "sent", bounty_verify: "asked", bounty_withdraw: "sent", browsers: "sent", call_route: "sent", card_limit: "asked", card_limits: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_earnings: "sent", collect_pool: "sent", confirm: "never", confirmations: "never", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", domain_prove_http: "sent", domain_status: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", keep_card_codes: "sent", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "asked", list_route: "sent", mark_broken: "sent", money: "sent", node_info: "sent", open_link: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", register_backers: "sent", release_route: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "asked", sessions: "sent", set_pricing: "sent", settings: "sent", share_approve: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", terms_text: "sent", unbond: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", wallet_send: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
-
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
  * extends it, adding what a command alone can't say (the live events, a walk's picture) and a few friendlier
@@ -1767,7 +1764,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"mark_broken">>("mark_broken", { id, version });
   }
 
-  /** Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings. */
+  /** Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB), and the page that adds funds. Sums are decimal strings. */
   money(): Promise<Money> {
     return this.command<OwnerResult<"money">>("money");
   }

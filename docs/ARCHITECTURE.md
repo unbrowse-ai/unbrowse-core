@@ -157,8 +157,7 @@ later presents.
 
 The node listens on `127.0.0.1:7788` and keeps everything under `~/.unbrowse`. Two faces: the **agent API**
 (`/v1/*` + MCP `/mcp`, with an agent's token) and the **owner API** (`/owner/*`, with the owner's token — only the
-window). The window is native on every platform (Zig on nanoui, GTK on Linux) and speaks to `/owner` directly; on a
-Mac, `--web` shows the web window inside it instead, built on the TypeScript SDK's owner client
+window). The window is native on every platform (Zig on nanoui, GTK on Linux) and speaks to `/owner` directly
 (`window/src/main.zig`). The owner token is minted fresh on every node start and the window re-reads it per
 request. Every command, owner command, agent primitive and environment variable is in [CLI.md](CLI.md).
 

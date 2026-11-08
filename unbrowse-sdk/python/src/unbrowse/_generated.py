@@ -1471,7 +1471,7 @@ class VerifyArgs(TypedDict):
     entry: str
     """The entry to check through: one of the route's entries listed there."""
     amount: float
-    """UNB points to have staked on the route; 0 takes it off."""
+    """UNB to have staked on the route; 0 takes it off."""
 
 
 class VoteCommitted(TypedDict):
@@ -1623,122 +1623,6 @@ def primitive_request(tool: str, args: Mapping[str, Any]) -> Tuple[str, str, Opt
 
 
 # ---- the owner's commands ----
-
-# What the web window's page may do with each command: send it, send it for the node to ask the owner first (asked), or never.
-OWNER_WEB: Dict[str, str] = {
-    "accept_terms": "sent",
-    "activity": "sent",
-    "add_funds": "sent",
-    "advance_day": "sent",
-    "agent_create": "asked",
-    "agent_revoke": "sent",
-    "agent_set_cap": "asked",
-    "agents_list": "sent",
-    "agents_spend": "sent",
-    "backing": "sent",
-    "board": "sent",
-    "bounty_auto": "sent",
-    "bounty_decline": "asked",
-    "bounty_list": "sent",
-    "bounty_post": "sent",
-    "bounty_report": "sent",
-    "bounty_show": "sent",
-    "bounty_verify": "asked",
-    "bounty_withdraw": "sent",
-    "browsers": "sent",
-    "call_route": "sent",
-    "card_limit": "asked",
-    "card_limits": "sent",
-    "chain_status": "sent",
-    "check_route": "sent",
-    "choose_browser": "sent",
-    "claim_now": "sent",
-    "collect_earnings": "sent",
-    "collect_pool": "sent",
-    "confirm": "never",
-    "confirmations": "never",
-    "delete_route": "sent",
-    "delist_all": "sent",
-    "delist_route": "sent",
-    "deposit": "sent",
-    "domain_prove_http": "sent",
-    "domain_status": "sent",
-    "download_browser": "sent",
-    "earn_from_use": "sent",
-    "earnings": "sent",
-    "entries": "sent",
-    "faucet": "sent",
-    "forget_session": "sent",
-    "fraud_close": "sent",
-    "fraud_commit": "never",
-    "fraud_reveal": "never",
-    "funding": "sent",
-    "hands": "sent",
-    "hands_give_back": "sent",
-    "hands_input": "sent",
-    "hands_stop": "sent",
-    "hands_watch": "sent",
-    "hold_route": "sent",
-    "identity": "sent",
-    "import_session": "never",
-    "keep_card_codes": "sent",
-    "leave": "sent",
-    "link_message": "sent",
-    "link_start": "sent",
-    "link_status": "sent",
-    "link_wallet": "asked",
-    "list_route": "sent",
-    "mark_broken": "sent",
-    "money": "sent",
-    "node_info": "sent",
-    "open_link": "sent",
-    "owner_nodes": "sent",
-    "passkey_enrol": "never",
-    "passkey_never": "never",
-    "passkey_remove": "never",
-    "passkey_use": "never",
-    "passkeys": "never",
-    "register_backers": "sent",
-    "release_route": "sent",
-    "request_withdraw": "sent",
-    "restart": "sent",
-    "routes": "sent",
-    "routes_on_chain": "sent",
-    "save_settings": "asked",
-    "sessions": "sent",
-    "set_pricing": "sent",
-    "settings": "sent",
-    "share_approve": "sent",
-    "share_route": "sent",
-    "share_status": "sent",
-    "sites": "sent",
-    "stake_route": "sent",
-    "terms_text": "sent",
-    "unbond": "sent",
-    "unlink": "sent",
-    "unstake_route": "sent",
-    "update_now": "sent",
-    "update_status": "sent",
-    "vault_add": "sent",
-    "vault_code": "sent",
-    "vault_import": "sent",
-    "vault_list": "sent",
-    "vault_remove": "sent",
-    "vault_reveal": "asked",
-    "vault_rotate": "sent",
-    "vote_commit": "never",
-    "vote_reveal": "never",
-    "wallet": "sent",
-    "wallet_export": "asked",
-    "wallet_grant": "sent",
-    "wallet_import": "asked",
-    "wallet_phrase": "asked",
-    "wallet_renew": "sent",
-    "wallet_restore": "asked",
-    "wallet_send": "asked",
-    "withdraw": "sent",
-    "withdraw_vested": "sent",
-}
 
 
 def _args(given: Dict[str, Any], **optional: Any) -> Dict[str, Any]:
@@ -2008,7 +1892,7 @@ class OwnerCommands:
         return self.command("mark_broken", {"id": id, "version": version})
 
     def money(self) -> Money:
-        """Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings."""
+        """Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB), and the page that adds funds. Sums are decimal strings."""
         return self.command("money")
 
     def node_info(self) -> NodeInfo:
