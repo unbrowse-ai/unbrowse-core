@@ -507,6 +507,8 @@ export type OwnerNodes = {
     this_node: boolean;
     name: string | null;
   }[];
+  bond_unb: number;
+  vested_usdc: number;
 };
 export type PageAnswer = {
   url: string;
@@ -1669,7 +1671,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"earn_from_use">>("earn_from_use", { on, budget_unb: budgetUnb });
   }
 
-  /** What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, and from verifying (route pools), each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals. */
+  /** What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, and from verifying (route pools), each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals. The wallet is the one this node lists under: the owner's, for a node linked to it (R6.1), which withdraws them itself; else the node's own. */
   earnings(): Promise<Earnings> {
     return this.command<OwnerResult<"earnings">>("earnings");
   }

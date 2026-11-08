@@ -297,7 +297,7 @@ pub const Earnings = struct { routes: EarningsLine = .{}, serving: EarningsLine 
 pub const WalletKey = struct { agent: []const u8 = "", cap_usdc: f64 = 0, expiry: f64 = 0, revoked: bool = false, spent_usdc: f64 = 0, this_node: bool = false, name: ?[]const u8 = null };
 /// The owner's wallet, its deposit, every key it granted, and when its grant to this node's keys runs out, once that
 /// is within a week (`owner_nodes`).
-pub const OwnerNodes = struct { wallet: []const u8 = "", deposit_usdc: f64 = 0, keys: []const WalletKey = &.{}, renew_by: ?f64 = null };
+pub const OwnerNodes = struct { wallet: []const u8 = "", deposit_usdc: f64 = 0, keys: []const WalletKey = &.{}, renew_by: ?f64 = null, bond_unb: f64 = 0, vested_usdc: f64 = 0 };
 /// A listing this node keeps for the owner's wallet to sign (`listings_to_sign`): the node lists under the wallet's
 /// identity and doesn't hold its key. `what` says what signing it does, in plain words.
 pub const ListingToSign = struct { id: []const u8 = "", site: []const u8 = "", description: []const u8 = "", wallet: []const u8 = "", what: []const u8 = "" };

@@ -887,12 +887,12 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "earnings",
-        description: "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, and from verifying (route pools), each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals.",
+        description: "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, and from verifying (route pools), each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals. The wallet is the one this node lists under: the owner's, for a node linked to it (R6.1), which withdraws them itself; else the node's own.",
         input: none,
         returns: || r("Earnings"),
         sdk_ts: "earnings",
         sdk_py: "earnings",
-        run: |node, _| Box::pin(async move { out(earnings::of(&node.chain, chain::owner_address(node.key()?)?).await?) }),
+        run: |node, _| Box::pin(async move { out(earnings::of(&node.chain, listing::lister_wallet(&node.chain, node.key()?).await?).await?) }),
     },
     OwnerCommand {
         name: "collect_earnings",

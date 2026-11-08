@@ -203,6 +203,12 @@ async fn uses(node: &Node, me: Address, now: u64) -> BTreeMap<String, u64> {
     out
 }
 
+/// Whether this node stakes by use from its own bond: not while its keys pay from the owner's wallet, nor while it lists
+/// under the wallet's identity, whose one bond stands behind every node of the wallet (R6.1).
+pub fn stakes_by_use(pays_from_wallet: bool, lists_under_wallet: bool) -> bool {
+    !pays_from_wallet && !lists_under_wallet
+}
+
 /// One pass, run with each claim pass: at an epoch close, rebalances the budget across the routes in use; at every
 /// pass, self-submits the check lines that are due.
 pub async fn pass(node: &Node) {
@@ -217,10 +223,13 @@ pub async fn pass(node: &Node) {
     };
     settle_kept(&mut book).await;
     reconcile(node, &mut book).await;
-    // A node whose keys pay from the owner's wallet checks for the wallet (spec §76.2 item 2): the wallet stakes, not
-    // this node's bond, so this node stakes nothing by use and leaves the wallet's stake to the wallet. The book still
-    // follows the chain, for the day the keys pay from the node again.
-    if crate::agents::list().iter().any(|a| !a.revoked && a.pays_from().is_some()) {
+    // A node whose keys pay from the owner's wallet checks for the wallet (spec §76.2 item 2), and a node that lists
+    // under the wallet has no bond of its own beside the wallet's one (R6.1): either way the wallet stakes, not this
+    // node, so this node stakes nothing by use and leaves the wallet's stake to the wallet. The book still follows the
+    // chain, for the day the node stakes for itself again.
+    let pays_from_wallet = crate::agents::list().iter().any(|a| !a.revoked && a.pays_from().is_some());
+    let under_wallet = crate::listing::lister_wallet(&node.chain, keys).await.is_ok_and(|w| w != me);
+    if !stakes_by_use(pays_from_wallet, under_wallet) {
         let _ = save(&book);
         return;
     }
@@ -609,6 +618,16 @@ pub async fn verify(node: &std::sync::Arc<Node>, route: &str, entry: &str, amoun
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One bond per wallet (R6.1): a node under its owner's wallet stakes nothing of its own by use, whether it lists
+    /// under the wallet or only pays from it; the wallet's bond is the one behind it.
+    #[test]
+    fn a_node_under_a_wallet_keeps_no_second_bond_beside_it() {
+        assert!(stakes_by_use(false, false), "a node on its own wallet stakes by use");
+        assert!(!stakes_by_use(false, true), "it lists under the wallet");
+        assert!(!stakes_by_use(true, false), "its keys pay from the wallet");
+        assert!(!stakes_by_use(true, true));
+    }
 
     /// A stake book that is there and can't be read is never read as empty: an empty one would stake the budget again
     /// and forget the stake that was sent.

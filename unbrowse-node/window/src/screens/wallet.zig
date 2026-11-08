@@ -152,6 +152,18 @@ fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
     defer r.end();
     if (look.primary(c, "Cash out", .{ .disabled = num(m.earnings.available) <= 0, .loading = a.store.isBusy("vested") })) a.store.act(.cash_out, "vested", "withdraw_vested", "{}");
     look.small(c, if (signed) "Cash out sends it to your linked wallet." else "Cash out sends it to this node's own wallet.");
+    walletEarnings(a, c);
+}
+
+/// Under a linked wallet the node lists and earns under the wallet's one identity (R6.1): what its routes earn vests
+/// to the wallet and builds the wallet's one bond, and only the wallet withdraws it. Said apart from the node's own
+/// balance above, which keeps what the node itself was paid for serving.
+fn walletEarnings(a: *App, c: *ui.Context) void {
+    const signed = if (a.store.get(.link_status)) |l| l.owner != null else false;
+    if (!signed) return;
+    const n = a.store.get(.owner_nodes) orelse return;
+    const fa = c.alloc();
+    look.small(c, c.print("Your wallet's own: {s} USDC from your routes ready to withdraw, and a security hold of {s} UNB behind every node of yours. Your wallet withdraws them itself: `unbrowse-node nodes grant` prints the call.", .{ fmt.usdcd(fa, n.vested_usdc, 2), fmt.usdcd(fa, n.bond_unb, 2) }));
 }
 
 /// Advanced: where the balance sits, in USDC on Arc, and the chain's day.
