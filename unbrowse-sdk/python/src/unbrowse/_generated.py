@@ -16,8 +16,6 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, TypedDict
 DEFAULT_PORT = 7788
 #: How long a client waits for one call, in seconds: ``do`` may walk a page, and a call may heal by walking it again.
 CALL_WAIT_SECS = 330
-#: A bounty stake is a whole number of this many UNB.
-BOUNTY_UNIT = 1000
 
 #: What a failed call means: (code, status, the class the SDK raises, or '' for a plain ``UnbrowseError``, what it
 #: says). The code comes from the answer's status, or the code its body names; status 0 is the client's own.
@@ -117,89 +115,11 @@ class BoardRow(TypedDict):
     sites: int
 
 
-class BountyAnswer(TypedDict):
-    answered: BountyAnswerAnswered
-    next: str
-
-
-class BountyAnswerAnswered(TypedDict):
-    route_id: str
-    intent_id: Optional[str]
-    bounty: Optional[int]
-    report: Optional[int]
-    does: bool
-
-
-class BountyAsks(TypedDict):
-    judge: List[BountyAsksJudgeItem]
-    release: List[BountyAsksReleaseItem]
-    owed: List[BountyAsksOwedItem]
-    next: str
-
-
-class BountyAsksJudgeItem(TypedDict):
-    route_id: str
-    intent_id: str
-    intent: str
-    open_unb: float
-
-
-class BountyAsksOwedItem(TypedDict):
-    bounty: int
-    report: int
-    intent: str
-    entry: str
-    answer_by: int
-    epochs_left: int
-
-
-class BountyAsksReleaseItem(TypedDict):
-    bounty: int
-    report: int
-    intent: str
-
-
-class BountyAuto(TypedDict):
-    on: bool
-
-
 class BountyDone(TypedDict):
-    id: int
-    did: Literal["posted", "reported", "named", "declined", "withdraw_requested", "withdrawn"]
+    site: str
+    did: Literal["pledged", "withdrawn"]
     txs: List[str]
     note: str
-
-
-class BountyReport(TypedDict):
-    id: int
-    entry: str
-    builder: str
-    at: int
-    respond_by: int
-    status: Literal["live", "declined", "void", "answered", "released"]
-    late: bool
-
-
-class BountyView(TypedDict):
-    id: int
-    intent: str
-    intent_id: str
-    poster: str
-    mine: bool
-    state: Literal["none", "open", "released", "withdrawn", "burned"]
-    amount: float
-    open_on_intent: float
-    since: int
-    epoch: int
-    withdraw: Literal["none", "waiting", "blocked", "ready", "closed"]
-    exit_at: int
-    unanswered: int
-    silence_deadline: Optional[int]
-    burnable: bool
-    reports: List[BountyReport]
-    entry: Optional[str]
-    route: Optional[str]
-    builder: Optional[str]
 
 
 class _BrowseArgsRequired(TypedDict):
@@ -279,7 +199,6 @@ class CallResult(_CallResultRequired, total=False):
     also_sends: List[RouteStep]
     notes: List[str]
     more: Dict[str, str]
-    bounties: BountyAsks
     network: CallResultNetwork
 
 
@@ -688,12 +607,6 @@ class JudgeArgs(_JudgeArgsRequired, total=False):
     """The paths in the answer that are what you asked for (e.g. ["items[].title", "items[].price"]): kept as the route's default fields."""
     writes: bool
     """true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true."""
-    intent: str
-    """A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)."""
-    bounty: int
-    """Your owner's bounty, from result.bounties.release, with report: verdict right says the reported route's answer does its intent, wrong that it doesn't; the node releases or declines only on your owner's yes."""
-    report: int
-    """The report on that bounty, with bounty."""
 
 
 class JudgeResult(TypedDict):
@@ -974,6 +887,16 @@ class PaymentRefused(TypedDict):
     why: str
 
 
+class PledgeView(TypedDict):
+    site: str
+    site_id: str
+    payer: str
+    pledger: str
+    mine: bool
+    open: float
+    withdrawable: bool
+
+
 class Position(TypedDict):
     id: int
     route: str
@@ -1222,7 +1145,6 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     gas_reserve_usdc: float
     claim_gas_share: float
     witness: bool
-    bounty_auto: bool
 
 
 class SearchArgs(TypedDict, total=False):
@@ -1273,7 +1195,6 @@ class _SettingsRequired(TypedDict):
     gas_reserve_usdc: float
     claim_gas_share: float
     witness: bool
-    bounty_auto: bool
 
 
 class Settings(_SettingsRequired, total=False):
@@ -1365,6 +1286,14 @@ class ShareStatus(TypedDict):
 class Site(TypedDict):
     host: str
     walked: Optional[int]
+
+
+class SiteBounty(TypedDict):
+    site: str
+    site_id: str
+    open: float
+    live_entries: int
+    pledges: List[PledgeView]
 
 
 class Split(TypedDict):
@@ -1551,7 +1480,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
-    "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "fields", "intent", "report", "route_id", "url", "verdict", "what", "why", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
+    "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "route_id", "url", "verdict", "what", "why", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_verify_candidates": {"tool": "unbrowse_verify_candidates", "method": "GET", "path": "/v1/verify", "renamed": [], "args": [], "required": [], "sdk": ["candidates"], "cli": "verify-candidates"},
     "unbrowse_verify": {"tool": "unbrowse_verify", "method": "POST", "path": "/v1/verify", "renamed": [], "args": ["amount", "entry", "route"], "required": ["route", "entry", "amount"], "sdk": ["verify"], "cli": "verify"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},
@@ -1595,13 +1524,9 @@ OWNER_WEB: Dict[str, str] = {
     "agents_spend": "sent",
     "backing": "sent",
     "board": "sent",
-    "bounty_auto": "sent",
-    "bounty_decline": "asked",
     "bounty_list": "sent",
-    "bounty_post": "sent",
-    "bounty_report": "sent",
+    "bounty_pledge": "sent",
     "bounty_show": "sent",
-    "bounty_verify": "asked",
     "bounty_withdraw": "sent",
     "browsers": "sent",
     "call_route": "sent",
@@ -1749,37 +1674,21 @@ class OwnerCommands:
         """The contributors' leaderboard, from the chain's own logs."""
         return self.command("board")
 
-    def bounty_auto(self, on: Optional[bool] = None) -> BountyAuto:
-        """Whether the node takes the bounty steps for the owner (spec §88), off until the owner turns them on: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route, says it does and the owner allows it, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way."""
-        return self.command("bounty_auto", _args({}, on=on))
-
-    def bounty_decline(self, id: int, report: Optional[int] = None) -> BountyDone:
-        """Declines one live report on one of the owner's open bounty stakes, or, when `report` is null, every live report on it in one batch decline: one transaction, free, final, public, and it stops those reports' silence burn."""
-        return self.command("bounty_decline", _args({"id": id}, report=report))
-
-    def bounty_list(self, mine: Optional[bool] = None) -> List[BountyView]:
-        """Every bounty stake on the network, newest first, each with its amount, state, reports, silence deadline and withdrawal; `mine` keeps the owner's own."""
+    def bounty_list(self, mine: Optional[bool] = None) -> List[PledgeView]:
+        """Every pledge on the network, newest first, each with its site, the payer wallet whose use releases it, what is open and whether it can be withdrawn now; `mine` keeps the owner's own."""
         return self.command("bounty_list", _args({}, mine=mine))
 
-    def bounty_post(self, intent: str, amount: float) -> BountyDone:
-        """Stakes UNB from the wallet on an intent no route answers yet ("index facebook"), a whole number of 1,000 UNB, with no fee and no deadline. Only the owner's own passed paid call to a route a builder reports for it releases it: half to that builder, the rest staked on the route in the owner's name. Each report must be verified or declined within 30 epochs, or anyone may burn the stake."""
-        return self.command("bounty_post", {"intent": intent, "amount": amount})
+    def bounty_pledge(self, site: str, amount: float) -> BountyDone:
+        """Pledges any amount of UNB from the wallet on a site (`facebook.com`), with no fee and no deadline. The owner's own passed paid call to a route for the site releases it, as that call is claimed: 40% to the route's builder as its stake there, 5% burned, 5% to the platform, and half staked on the route in the owner's name. Builders do nothing beyond listing."""
+        return self.command("bounty_pledge", {"site": site, "amount": amount})
 
-    def bounty_report(self, id: int, route: str) -> BountyDone:
-        """Reports a route this node lists (or an entry id of the wallet's) against one bounty stake, as the answer to its intent. It posts nothing and nobody judges it; the wallet holds one live report on a stake. Only the stake's poster's own named call to the entry releases the stake."""
-        return self.command("bounty_report", {"id": id, "route": route})
+    def bounty_show(self, site: str) -> SiteBounty:
+        """One site's bounty: the UNB pledged on it, each pledge, and how many routes for it are listed."""
+        return self.command("bounty_show", {"site": site})
 
-    def bounty_show(self, id: int) -> BountyView:
-        """One bounty stake: its intent, amount, state, the reports on its intent and which still owe an answer, the epoch after which silence lets anyone burn it, and where its withdrawal stands."""
-        return self.command("bounty_show", {"id": id})
-
-    def bounty_verify(self, id: int, report: int) -> BountyDone:
-        """The owner's word to release one of its open bounty stakes on a live report: the node's next passed paid call from the owner's wallet to that report's entry names the stake and the report in its receipt line, and the stake is released when that line is claimed. Nothing is sent now. A declined report never releases; calls that name nothing, and anyone else's, never count."""
-        return self.command("bounty_verify", {"id": id, "report": report})
-
-    def bounty_withdraw(self, id: int) -> BountyDone:
-        """Withdraws one of the owner's open bounty stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once a batch decline answers every report filed before the ask. Reports filed after the ask neither hold it up nor can burn it; a release inside the wait still pays."""
-        return self.command("bounty_withdraw", {"id": id})
+    def bounty_withdraw(self, site: str) -> BountyDone:
+        """Takes the owner's open pledge on a site back, at once, while no route for the site is listed. Once one is, the pledge stays until the owner's own paid call to it releases it."""
+        return self.command("bounty_withdraw", {"site": site})
 
     def browsers(self) -> Browsers:
         """The browser the node walks and browses in, the Chromium browsers on this machine it could use instead, its browser program, and whether it has its browser (state) and fetches it when needed (fetch)."""

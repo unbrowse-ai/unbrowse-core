@@ -33,7 +33,7 @@ WINDOWS = sys.platform == "win32"
 
 USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
        unbrowse call <id> [name=value ...] | unbrowse logins | unbrowse whoami | unbrowse connect
-       unbrowse agent new | unbrowse vault ... | unbrowse session ... | unbrowse passkey ... | unbrowse wallet ... | unbrowse max-fetch [usdc] | unbrowse auto-stake [on <unb> | off] | unbrowse bounty post|report|verify|decline|withdraw|list|show ... | unbrowse nodes [grant]
+       unbrowse agent new | unbrowse vault ... | unbrowse session ... | unbrowse passkey ... | unbrowse wallet ... | unbrowse max-fetch [usdc] | unbrowse auto-stake [on <unb> | off] | unbrowse bounty pledge|withdraw|list|show ... | unbrowse nodes [grant]
        unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-in [--wallet <address>]
        unbrowse browser [status] | unbrowse browser install [--from <path>] | unbrowse browser remove [--chromium] | unbrowse browser fetch on|off
        unbrowse skill [dir] | unbrowse where

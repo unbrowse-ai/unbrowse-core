@@ -304,19 +304,16 @@ the node's own snake-case dicts, typed as TypedDicts in `unbrowse.wire`, so a re
 `owner.save_settings(dict(owner.settings(), paused=True))`. On top: `command(name, args)` (any command by name),
 `address()`, `set_max_fetch(usdc)`, `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
 
-Bounties (spec §80, §84): `bounty_post(intent, amount)` stakes UNB from the wallet on a route that doesn't exist yet, a
-whole number of 1,000 (`BOUNTY_UNIT`; anything else raises `BadRequestError` before it is sent, `check_bounty_amount`);
-`bounty_report(id, route)` reports a route this node lists against that stake; `bounty_verify(id, report)` is your word to
-release the stake on that report, so your next passed paid call to its route names it and the stake is released when
-that call is claimed; `bounty_decline(id, report=None)` declines the report named, or every live report in one batch;
-`bounty_withdraw(id)` asks,
-then takes it back 30 epochs on; `bounty_list(mine=None)` and `bounty_show(id)` read amount, reports, `silence_deadline` and
-`withdraw`. The node signs each write with its own key. `bounty_auto(on=None)` reads or sets whether the node reports,
-releases and declines for you as its agent judges (spec §88), on by default.
+Bounties (spec §80): `bounty_pledge(site, amount)` pledges any amount of UNB above nothing from the wallet on a site
+(`facebook.com`; nothing, below it or not a number raises `BadRequestError` before it is sent, `check_bounty_amount`).
+Your own passed paid call to a route for the site releases it when that call is claimed: 40% staked on the route for
+its builder, 50% staked on it in your name, 5% burned, 5% to the platform. `bounty_withdraw(site)` takes your pledge
+back at once, while no route for the site is listed; `bounty_list(mine=None)` reads every pledge and `bounty_show(site)`
+one site's pledges and how many routes for it are listed. The node signs each write with its own key.
 
 ```python
-done = owner.bounty_post("index facebook", 2000)  # done["id"]; 1500 raises before anything is sent
-owner.bounty_show(done["id"])["silence_deadline"]
+done = owner.bounty_pledge("facebook.com", 250)  # done["did"] == "pledged"; 0 raises before anything is sent
+owner.bounty_show("facebook.com")["open"]
 ```
 
 `unbrowse.local` reads what the node keeps on this machine: `node_home()` (`UNBROWSE_HOME`, else `~/.unbrowse`),

@@ -15,16 +15,12 @@ from .client import DEFAULT_NODE, _send, error_for
 # A call the owner runs may heal by walking the site again: it can take minutes.
 DEFAULT_TIMEOUT = float(wire.CALL_WAIT_SECS)
 
-# ``bounty.minimum``: a bounty stake is a whole number of this many UNB (spec §80, ``Bounties.UNIT``).
-BOUNTY_UNIT = wire.BOUNTY_UNIT
-
-
 def check_bounty_amount(amount: float) -> None:
-    """Raise ``BadRequestError`` unless ``amount`` is a whole, positive number of ``BOUNTY_UNIT`` UNB (1,000, 2,000, …):
-    the stake the bounties take. ``bounty_post`` checks it before anything is sent."""
+    """Raise ``BadRequestError`` unless ``amount`` is a finite number of UNB above nothing: what a pledge takes, any
+    amount. ``bounty_pledge`` checks it before anything is sent."""
     ok = isinstance(amount, (int, float)) and not isinstance(amount, bool) and amount == amount and amount not in (float("inf"), float("-inf"))
-    if not ok or amount <= 0 or float(amount) != int(amount) or int(amount) % BOUNTY_UNIT != 0:
-        raise error_for(f"a bounty stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); {amount} isn't one", 0, "bad_request")
+    if not ok or amount <= 0:
+        raise error_for(f"a pledge is an amount of UNB above nothing; {amount} isn't one", 0, "bad_request")
 
 
 class UnbrowseOwner(OwnerCommands):
@@ -93,15 +89,13 @@ class UnbrowseOwner(OwnerCommands):
         self.earn_from_use(unb != 0, None if unb == 0 else unb)
         return self.settings()
 
-    def bounty_post(self, intent: str, amount: float) -> wire.BountyDone:
-        """Stake ``amount`` UNB from the wallet on ``intent``, a route that doesn't exist yet ("index facebook"): a whole
-        number of 1,000 UNB, no fee, no deadline. Only you release it, by a named call: ``bounty_verify(id, report)``
-        makes your next passed paid call to that report's route name the stake and the report, and the stake is released
-        when that call is claimed (spec §84); a declined report never releases. Answer each report within 30 epochs (a
-        named call, or ``bounty_decline``, which declines the report named, or every live report in one batch), or anyone
-        may burn it. An amount that isn't whole thousands is refused here, before anything reaches the node."""
+    def bounty_pledge(self, site: str, amount: float) -> wire.BountyDone:
+        """Pledge ``amount`` UNB from the wallet on ``site`` (``facebook.com``): any amount above nothing, no fee, no
+        deadline. Your own passed paid call to a route for the site releases it when that call is claimed: 40% staked on
+        the route for its builder, 50% staked on it in your name, 5% burned, 5% to the platform. An amount that is
+        nothing, below it or not a number is refused here, before anything reaches the node."""
         check_bounty_amount(amount)
-        return super().bounty_post(intent, amount)
+        return super().bounty_pledge(site, amount)
 
     def frame(self, walk: str = "") -> bytes:
         """The latest picture of a walk as JPEG bytes; the newest walk's when ``walk`` is left out."""

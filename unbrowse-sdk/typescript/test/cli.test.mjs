@@ -14,8 +14,8 @@ const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 test("start and the node's own commands go to the node; the rest to unb", () => {
   assert.deepEqual(route(["start"]), { program: "unbrowse-node", args: [] });
   assert.deepEqual(route(["wallet", "show"]), { program: "unbrowse-node", args: ["wallet", "show"] });
-  // Bounties are the owner's, signed by the node's key: `unbrowse bounty post "index facebook" 2000`.
-  assert.deepEqual(route(["bounty", "post", "index facebook", "2000"]), { program: "unbrowse-node", args: ["bounty", "post", "index facebook", "2000"] });
+  // Bounties are the owner's, signed by the node's key: `unbrowse bounty pledge facebook.com 250`.
+  assert.deepEqual(route(["bounty", "pledge", "facebook.com", "250"]), { program: "unbrowse-node", args: ["bounty", "pledge", "facebook.com", "250"] });
   // Imports run on the node from a shell, with no window: passwords under vault, cookies under session, passkeys under passkey.
   assert.deepEqual(route(["vault", "import", "export.csv"]), { program: "unbrowse-node", args: ["vault", "import", "export.csv"] });
   assert.deepEqual(route(["session", "import", "github.com", "--from", "cookies.txt"]), {

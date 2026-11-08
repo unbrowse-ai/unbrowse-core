@@ -1,7 +1,5 @@
 import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, type Line } from "./http.js";
-import { BOUNTY_UNIT, CALL_WAIT_MS, OwnerCommands, type BountyDone } from "./generated.js";
-
-export { BOUNTY_UNIT };
+import { CALL_WAIT_MS, OwnerCommands, type BountyDone } from "./generated.js";
 import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
 
 /** A call the owner runs may heal by walking the site again: it can take minutes. */
@@ -23,12 +21,12 @@ export type UnbrowseOwnerOptions = {
 
 
 /**
- * Throws a `BadRequestError` unless `amount` is a whole, positive number of `BOUNTY_UNIT` UNB (1,000, 2,000, …): the
- * stake the bounties take. `bountyPost` checks it before anything is sent.
+ * Throws a `BadRequestError` unless `amount` is a finite number of UNB above nothing: what a pledge takes, any amount.
+ * `bountyPledge` checks it before anything is sent.
  */
 export function checkBountyAmount(amount: number): void {
-  if (!Number.isFinite(amount) || amount <= 0 || !Number.isInteger(amount) || amount % BOUNTY_UNIT !== 0) {
-    throw errorFor(`a bounty stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); ${amount} isn't one`, 0, "bad_request");
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
+    throw errorFor(`a pledge is an amount of UNB above nothing; ${amount} isn't one`, 0, "bad_request");
   }
 }
 
@@ -288,16 +286,14 @@ export class UnbrowseOwner extends OwnerCommands {
   }
 
   /**
-   * Stake `amount` UNB from the wallet on `intent`, a route that doesn't exist yet ("index facebook"): a whole number of
-   * 1,000 UNB, no fee, no deadline. Only you release it, by a named call: `bountyVerify(id, report)` makes your next
-   * passed paid call to that report's route name the stake and the report, and the stake is released when that call is
-   * claimed (spec §84); a declined report never releases. Answer each report within 30 epochs (a named call, or
-   * `bountyDecline`, which declines the report named, or every live report in one batch), or anyone may burn it. An
-   * amount that isn't whole thousands is refused here, before anything reaches the node.
+   * Pledge `amount` UNB from the wallet on `site` (`facebook.com`): any amount above nothing, no fee, no deadline. Your
+   * own passed paid call to a route for the site releases it when that call is claimed: 40% staked on the route for its
+   * builder, 50% staked on it in your name, 5% burned, 5% to the platform. An amount that is nothing, below it or not a
+   * number is refused here, before anything reaches the node.
    */
-  async bountyPost(intent: string, amount: number): Promise<BountyDone> {
+  async bountyPledge(site: string, amount: number): Promise<BountyDone> {
     checkBountyAmount(amount);
-    return super.bountyPost(intent, amount);
+    return super.bountyPledge(site, amount);
   }
 
   /** Give the page back: `done` says the owner did what an agent asked, which hears it. */

@@ -128,7 +128,6 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     fields: r.fields
       ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
       : null,
-    ...(r.bounties && { bounties: r.bounties }),
   };
 }
 
@@ -471,18 +470,6 @@ export class UnbrowseNode {
       writes: x.judged?.writes === true,
       next: x.next ?? "",
     };
-  }
-
-  /**
-   * Answer what a call's `bounties` asked (spec §88), once each. `intent` (an `intent_id` from `bounties.judge`) with
-   * `right`: this route does that bounty's intent, and the node reports it for the bounty, free. `bounty` and `report`
-   * (from `bounties.release` or `bounties.owed`) with `right`: the reported route's answer does your owner's bounty, and
-   * your next paid call to the entry names it, so the bounty is released to the builder once that call is claimed (spec
-   * §84): call the entry once more. `wrong` declines that report.
-   */
-  async answerBounty(a: { routeId: string; verdict: "right" | "wrong"; intent?: string; bounty?: number; report?: number }, opts: { signal?: AbortSignal } = {}): Promise<W.BountyAnswer> {
-    const x = await this.primitive("unbrowse_judge", { route_id: a.routeId, verdict: a.verdict, intent: a.intent, bounty: a.bounty, report: a.report }, opts.signal);
-    return x as W.BountyAnswer;
   }
 
   /**

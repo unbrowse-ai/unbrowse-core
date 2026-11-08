@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { UnbrowseOwner, UnbrowseError, BadRequestError, BOUNTY_UNIT, checkBountyAmount } from "../dist/index.js";
+import { UnbrowseOwner, UnbrowseError, BadRequestError, checkBountyAmount } from "../dist/index.js";
 import { nodeAddress, nodePort, ownerToken } from "../dist/local.js";
 
 // The node's key waits on the Keychain until a test says it is unlocked.
@@ -68,23 +68,15 @@ const COMMANDS = {
   wallet: () => {
     throw [400, "the chain isn't up"];
   },
-  // Bounties, as the node answers them (a BountyDone, a BountyView): no chain behind them.
-  bounty_post: (a) => ({ id: 7, did: "posted", txs: ["0xpost"], note: `${a.amount} UNB on "${a.intent}"` }),
-  bounty_report: (a) => ({ id: a.id, did: "reported", txs: ["0xreport"], note: `report 2: ${a.route}` }),
-  bounty_verify: (a) => ({ id: a.id, did: "released", txs: ["0xrelease"], note: "released on report 2" }),
-  bounty_decline: (a) => ({ id: a.id, did: "declined", txs: ["0xd1", "0xd2"], note: a.report == null ? "Declined 2 reports" : `Declined report ${a.report}` }),
-  bounty_withdraw: (a) => ({ id: a.id, did: "withdraw_requested", txs: ["0xask"], note: "Withdrawable from epoch 40" }),
-  bounty_show: (a) => bountyView(a.id),
-  bounty_list: (a) => (a.mine ? [bountyView(7)] : [bountyView(8), bountyView(7)]),
-  bounty_auto: (a) => ({ on: a.on ?? true }),
+  // Bounties, as the node answers them (a BountyDone, a PledgeView, a SiteBounty): no chain behind them.
+  bounty_pledge: (a) => ({ site: a.site, did: "pledged", txs: ["0xpledge"], note: `${a.amount} UNB on ${a.site}` }),
+  bounty_withdraw: (a) => ({ site: a.site, did: "withdrawn", txs: ["0xback"], note: "2000 UNB back to the wallet" }),
+  bounty_show: (a) => ({ site: a.site, site_id: "0xs", open: 4000, live_entries: 0, pledges: [pledgeView("0xP", true), pledgeView("0xQ", false)] }),
+  bounty_list: (a) => (a.mine ? [pledgeView("0xP", true)] : [pledgeView("0xQ", false), pledgeView("0xP", true)]),
 };
 
-function bountyView(id) {
-  return {
-    id, intent: "index facebook", intent_id: "0xi", poster: "0xP", mine: id === 7, state: "open", amount: 2000, open_on_intent: 4000, since: 3, epoch: 10,
-    withdraw: "waiting", exit_at: 33, unanswered: 1, silence_deadline: 39, burnable: false, entry: null, route: null, builder: null,
-    reports: [{ id: 2, entry: "0xE", builder: "0xB", at: 9, respond_by: 39, counted: true, declined: false }],
-  };
+function pledgeView(pledger, mine) {
+  return { site: "facebook.com", site_id: "0xs", payer: "0xW", pledger, mine, open: 2000, withdrawable: mine };
 }
 
 before(async () => {
@@ -483,35 +475,30 @@ test("local reads the token and port where the node keeps them", () => {
 
 test("each bounty method posts its command with the arguments the node takes", async () => {
   const o = owner();
-  assert.equal((await o.bountyPost("index facebook", 2000)).id, 7);
-  assert.deepEqual([last().url, last().body], ["/owner/bounty_post", { intent: "index facebook", amount: 2000 }]);
-  await o.bountyReport(7, "kept-route");
-  assert.deepEqual([last().url, last().body], ["/owner/bounty_report", { id: 7, route: "kept-route" }]);
-  assert.equal((await o.bountyVerify(7, 2)).did, "released");
-  assert.deepEqual([last().url, last().body], ["/owner/bounty_verify", { id: 7, report: 2 }]);
-  assert.deepEqual((await o.bountyDecline(7)).txs, ["0xd1", "0xd2"]);
-  assert.equal(last().body.id, 7);
-  await o.bountyDecline(7, 2);
-  assert.deepEqual(last().body, { id: 7, report: 2 });
-  assert.equal((await o.bountyWithdraw(7)).did, "withdraw_requested");
-  assert.deepEqual([last().url, last().body], ["/owner/bounty_withdraw", { id: 7 }]);
-  const one = await o.bountyShow(7);
-  assert.deepEqual([one.amount, one.silence_deadline, one.withdraw, one.reports[0].respond_by], [2000, 39, "waiting", 39]);
-  assert.deepEqual((await o.bountyList()).map((d) => d.id), [8, 7]);
-  assert.deepEqual((await o.bountyList(true)).map((d) => d.id), [7]);
+  const pledged = await o.bountyPledge("facebook.com", 250);
+  assert.deepEqual([pledged.site, pledged.did], ["facebook.com", "pledged"]);
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_pledge", { site: "facebook.com", amount: 250 }]);
+  assert.equal((await o.bountyWithdraw("facebook.com")).did, "withdrawn");
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_withdraw", { site: "facebook.com" }]);
+  const one = await o.bountyShow("facebook.com");
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_show", { site: "facebook.com" }]);
+  assert.deepEqual([one.open, one.live_entries, one.pledges.length, one.pledges[0].withdrawable], [4000, 0, 2, true]);
+  assert.deepEqual((await o.bountyList()).map((p) => p.pledger), ["0xQ", "0xP"]);
+  assert.deepEqual((await o.bountyList(true)).map((p) => p.pledger), ["0xP"]);
   assert.deepEqual(last().body, { mine: true });
-  assert.equal((await o.bountyAuto(false)).on, false);
-  assert.deepEqual([last().url, last().body], ["/owner/bounty_auto", { on: false }]);
-  assert.equal((await o.bountyAuto()).on, true);
 });
 
-test("a bounty stake that isn't whole thousands of UNB is refused before anything is sent", async () => {
-  assert.equal(BOUNTY_UNIT, 1000);
+test("a bounty names a site, and nothing is left to verify or decline", () => {
+  const o = owner();
+  for (const gone of ["bountyVerify", "bountyDecline", "bountyPost", "bountyReport", "bountyAuto"]) assert.equal(typeof o[gone], "undefined", gone);
+});
+
+test("a pledge of nothing, below it or not a number is refused before anything is sent", async () => {
   const sent = seen.length;
-  for (const bad of [1500, 0, -1000, 999, 1000.5, NaN, Infinity]) {
-    await assert.rejects(owner().bountyPost("index facebook", bad), (e) => e instanceof BadRequestError && /whole number of 1,000 UNB/.test(e.message), String(bad));
+  for (const bad of [0, -1, -1000, NaN, Infinity, -Infinity, "1000"]) {
+    await assert.rejects(owner().bountyPledge("facebook.com", bad), (e) => e instanceof BadRequestError && /above nothing/.test(e.message), String(bad));
     assert.throws(() => checkBountyAmount(bad), BadRequestError);
   }
   assert.equal(seen.length, sent, "nothing reached the node");
-  checkBountyAmount(20_000);
+  for (const ok of [1, 0.5, 1500, 20_000]) checkBountyAmount(ok);
 });
