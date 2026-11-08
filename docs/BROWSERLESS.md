@@ -318,6 +318,14 @@ makes that once per TTL, not once per call.
   `learn.rs::a_list_that_says_no_word_of_the_search_is_not_its_answer` (kept: a widget that sends the term and answers a
   list that names none of it is still no route),
   `learn.rs::the_call_whose_records_say_back_the_search_wins`.
+- **A date and a time are pieces of the caller's ask.** A call carries `date: 2026-11-12` and `time: 19:00` beside
+  the page's `?dateTime=2026-11-12T19:00:00`; as constants, a call for another day asked for the walked one. A value
+  that is a piece of what the caller sent is now written again from their new value, at the same offset and length
+  (`Class::Piece`), when it sits in the caller's value once and is at least four characters. One-character values and
+  pieces that repeat (`2`, a year that appears twice) name no occurrence and stay as they were. Gates:
+  `graph.rs::a_date_and_a_time_are_pieces_of_what_the_caller_asked`,
+  `graph.rs::a_piece_of_a_caller_value_must_sit_there_once`,
+  `replay.rs::a_piece_of_the_callers_value_is_written_from_what_they_send_now`.
 - **A hole in a list is not a narrower call.** A value the walk put at an array's index and a call could not produce
   (its source moved, or the site's state no longer holds it) used to go out as `null` in the list: OpenTable reads a
   `restaurantIds` list with a hole as a malformed call and answers **400**, and the edge's refusal looked like the

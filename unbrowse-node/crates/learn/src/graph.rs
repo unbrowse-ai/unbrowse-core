@@ -51,6 +51,10 @@ pub enum Class {
     Constant { value: String, origin: Option<Origin> },
     /// Taken from an earlier response at call time.
     Derived { origin: Origin },
+    /// A piece of a caller's value: `date: 2026-11-12` and `time: 19:00` from `?dateTime=2026-11-12T19:00:00`. The
+    /// piece is written again from what the caller sends now, at the same offset and length, so a call for another day
+    /// asks for that day. Only a piece that occurs once in the caller's value, and is long enough to mean something.
+    Piece { input: String, from: usize, len: usize },
     /// Made by the page's own code; only a browser can produce it.
     Computed,
     /// Made by the page's own code from a producer the walk recorded ([`crate::signing::Producer`]): replay asks the
@@ -1079,10 +1083,20 @@ fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, 
         Some(origin) => Class::Constant { value: value.into(), origin: Some(origin) },
         // A plain word is too common to trace (`find_origin_on`), but whether it changed is what the second walk shows:
         // one sent otherwise there was made for each walk, however its letters fall (a hex signature can be all letters).
-        None if same || value.len() < MIN_TRACEABLE => {
-            Class::Constant { value: value.into(), origin: find_in_static(a, i, value) }
+        None => {
+            // A value that is a piece of what the caller sent (`date: 2026-11-12` for `?dateTime=2026-11-12T19:00:00`)
+            // is written again from what they send now, whether or not it moved between sightings: a call for another
+            // day must ask for that day. Only a piece that occurs once in the caller's value, and is long enough to
+            // mean something (see `piece_of_an_input`).
+            if let Some((input, from)) = piece_of_an_input(a, value) {
+                return Class::Piece { input, from, len: value.chars().count() };
+            }
+            if same || value.len() < MIN_TRACEABLE {
+                Class::Constant { value: value.into(), origin: find_in_static(a, i, value) }
+            } else {
+                minted_or_computed(a, i, value)
+            }
         }
-        None => minted_or_computed(a, i, value),
     }
 }
 
@@ -1117,6 +1131,25 @@ fn one_of_a_list(a: &Trace, origin: &Origin, value: &str) -> bool {
     answer.pointer(parent).and_then(Value::as_array).is_some_and(|items| items.iter().any(|item| item.as_str().is_some_and(|s| s != value)))
 }
 
+/// Whether `value` is a piece of one of the values the caller sent: `2026-11-12` and `19:00` inside
+/// `2026-11-12T19:00:00`, a `USD` inside `USD-SG`. Only a piece of at least four characters that occurs once in a
+/// longer caller value counts: a `2` or a `true` is every call's own setting, and a piece that repeats says nothing
+/// about which occurrence the call meant.
+fn piece_of_an_input(a: &Trace, value: &str) -> Option<(String, usize)> {
+    let piece: Vec<char> = value.chars().collect();
+    if piece.len() < 4 {
+        return None;
+    }
+    a.inputs.iter().find_map(|inp| {
+        let hay: Vec<char> = inp.value.chars().collect();
+        if hay.len() <= piece.len() {
+            return None;
+        }
+        let at: Vec<usize> = hay.windows(piece.len()).enumerate().filter(|(_, w)| *w == piece.as_slice()).map(|(n, _)| n).collect();
+        (at.len() == 1).then(|| (inp.name.clone(), at[0]))
+    })
+}
+
 /// From one sighting: a value found in the page or an API response is re-fetched each time;
 /// found only in static JS or CSS it is constant; found nowhere, a cookie is minted by an
 /// earlier visit and anything else is unconfirmed.
@@ -1124,8 +1157,16 @@ fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Clas
     match find_origin_on(a, i, value, host) {
         Some(origin) if one_of_a_list(a, &origin, value) => Class::Constant { value: value.into(), origin: Some(origin) },
         Some(origin) => Class::Derived { origin },
-        None if value.len() < MIN_TRACEABLE || crate::provenance::a_plain_word(value) => Class::Constant { value: value.into(), origin: None },
         None => {
+            // A value that is a piece of what the caller sent (`date: 2026-11-12` for `?dateTime=2026-11-12T19:00:00`)
+            // is written again from what they send now: a call for another day must ask for that day, not the walked
+            // one. Only a piece that occurs once in the caller's value, and is long enough to mean something.
+            if let Some((input, from)) = piece_of_an_input(a, value) {
+                return Class::Piece { input, from, len: value.chars().count() };
+            }
+            if value.len() < MIN_TRACEABLE || crate::provenance::a_plain_word(value) {
+                return Class::Constant { value: value.into(), origin: None };
+            }
             if let Some(origin) = find_in_static(a, i, value) {
                 return Class::Constant { value: value.into(), origin: Some(origin) };
             }
@@ -1399,6 +1440,7 @@ impl Graph {
                     Class::Input { name, .. } => format!("input `{name}`"),
                     Class::Constant { origin: Some(o), .. } => format!("constant, seen in {}", o.url),
                     Class::Constant { .. } => "constant".into(),
+                    Class::Piece { input, from, .. } => format!("piece of `{input}` at {from}"),
                     Class::Derived { origin } => {
                         let from = self.steps.iter().position(|s| s.exchange == origin.exchange).map(|p| p + 1);
                         let at = match &origin.at {
@@ -1495,6 +1537,52 @@ mod tests {
         assert!(graph.feeds_later(0), "b reads its answer");
         assert!(!graph.feeds_later(1), "nothing after b reads it");
         assert!(!graph.feeds_later(2), "the target feeds nothing");
+    }
+
+    /// A date and a time the call sends are pieces of the date-time the page was asked for: a call for another day
+    /// asks for that day, not the one that was walked. A short value (`2`, `true`) is every call's own setting, and a
+    /// piece that repeats in the caller's value says nothing about which occurrence the call meant.
+    #[test]
+    fn a_date_and_a_time_are_pieces_of_what_the_caller_asked() {
+        let mut page = walked("GET", "https://book.example/s/?dateTime=2026-11-12T19:00:00&covers=2", &[], None, "<html></html>");
+        page.response_mime = "text/html".into();
+        let mut call = walked(
+            "POST",
+            "https://book.example/api/availability",
+            &[("content-type", "application/json")],
+            None,
+            r#"{"data":{"availability":[{"restaurantId":1}]}}"#,
+        );
+        call.request_body = Some(r#"{"date":"2026-11-12","time":"19:00","partySize":2}"#.into());
+        let inputs = vec![
+            crate::trace::Input::new("dateTime", "2026-11-12T19:00:00"),
+            crate::trace::Input::new("covers", "2"),
+        ];
+        let walk = Trace { exchanges: vec![page, call], inputs };
+        let g = build(&[walk], |e| e.url.path() == "/api/availability").unwrap();
+        let step = g.steps.last().unwrap();
+        let class = |pointer: &str| step.fields.iter().find(|f| f.loc == Loc::Json(pointer.into())).map(|f| f.class.clone());
+        assert_eq!(class("/date"), Some(Class::Piece { input: "dateTime".into(), from: 0, len: 10 }));
+        assert_eq!(class("/time"), Some(Class::Piece { input: "dateTime".into(), from: 11, len: 5 }));
+        // A one-character value under another key (`partySize` beside the page's `covers`) is the call's own setting:
+        // the engine cannot know the two name the same thing.
+        assert_eq!(class("/partySize"), Some(Class::Constant { value: "2".into(), origin: None }));
+    }
+
+    /// A piece names the caller's value it came from only when it sits there once: a piece that repeats says nothing
+    /// about which occurrence the call meant, and a piece shorter than four characters is any call's own setting.
+    #[test]
+    fn a_piece_of_a_caller_value_must_sit_there_once() {
+        let inputs = vec![
+            crate::trace::Input::new("dateTime", "2026-11-12T19:00:00"),
+            crate::trace::Input::new("repeat", "2026/2026"),
+        ];
+        let trace = Trace { exchanges: Vec::new(), inputs };
+        assert_eq!(piece_of_an_input(&trace, "2026-11-12"), Some(("dateTime".into(), 0)));
+        assert_eq!(piece_of_an_input(&trace, "19:00"), Some(("dateTime".into(), 11)));
+        assert_eq!(piece_of_an_input(&trace, "2026"), Some(("dateTime".into(), 0)), "the year sits there once");
+        assert_eq!(piece_of_an_input(&trace, "2026/2026"), None, "a caller's value is not a piece of itself");
+        assert_eq!(piece_of_an_input(&trace, "11"), None, "too short to name anything");
     }
 
     /// The browser's own shape rides with the call: the client hints it sent (including what a site asked for with
