@@ -16,7 +16,7 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
 fn linkDialog(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const x = look.x(c);
-    const preview: ?types.LinkPreview = if (a.link) |text| std.json.parseFromSliceLeaky(types.LinkPreview, fa, text, types.parse_options) catch null else null;
+    const preview: ?types.LinkPreview = if (a.link) |text| types.parse(types.LinkPreview, fa, text) catch null else null;
     const d = kit.dialog(c, "open-link", &a.dialog_open, .{ .title = if (preview) |p| p.site else "Unbrowse link", .description = "Nothing has been called or paid.", .ok = "", .cancel = "" }) orelse return;
     if (a.err.len > 0) look.failText(c, a.err.get());
     if (preview) |p| {

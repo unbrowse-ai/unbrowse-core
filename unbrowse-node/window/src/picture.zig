@@ -52,7 +52,7 @@ pub const Picture = struct {
 
     /// The node has a new picture of a walk.
     pub fn note(p: *Picture, scratch: std.mem.Allocator, data: []const u8) void {
-        const n = std.json.parseFromSliceLeaky(types.FrameNote, scratch, data, types.parse_options) catch return;
+        const n = types.parse(types.FrameNote, scratch, data) catch return;
         p.want.set(n.walk);
         p.want_seq = n.seq;
         p.want_settled = n.settled;

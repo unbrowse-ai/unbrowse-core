@@ -368,7 +368,7 @@ const sources = [_][2][]const u8{
 /// The file's name is kept in `target` to say what to delete after.
 fn importLogins(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
-    const done: ?types.VaultImport = if (a.imported) |raw| std.json.parseFromSliceLeaky(types.VaultImport, fa, raw, types.parse_options) catch null else null;
+    const done: ?types.VaultImport = if (a.imported) |raw| types.parse(types.VaultImport, fa, raw) catch null else null;
     const d = kit.dialog(c, "import", &a.dialog_open, .{
         .title = "Import passwords",
         .description = "Export your passwords as a CSV from your browser or password manager, then choose the file. Each login goes into your Keychain; agents only ever get a reference to it.",
