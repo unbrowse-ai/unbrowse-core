@@ -753,13 +753,18 @@ impl Fetch for Runner {
 /// caller's own value does more than that (`graph::reaches_the_answer`): skipped, the value would never reach the site.
 /// So does a step the ledger marks, which is a write the route exists to make: `judged` as [`Ledger::of_route`]. So
 /// does any write the node can send: the cookie it answers with is the state it made, and the jar's copy is the state
-/// a previous call made. Only a write whose body the capture lost is left to the store, having no other way to run.
+/// a previous call made. Only a write whose body the capture lost is left to the store, having no other way to run:
+/// one that answered with a cookie before the route's last write, though the ledger marks it. Served from the store it
+/// is never sent, so its mark stays unsent.
 fn session_steps(graph: &Graph, judged: bool) -> HashMap<usize, Vec<String>> {
     let marked = Ledger::of_route(graph, judged);
+    let last_write = graph.steps.iter().rposition(crate::ledger::writes);
     let mut steps: HashMap<usize, Vec<String>> = HashMap::new();
     for (n, step) in graph.steps.iter().enumerate() {
         let sendable_write = crate::ledger::writes(step) && !matches!(step.body, Some(crate::graph::Body::Other));
-        if sendable_write || crate::graph::carries_the_caller(step) || marked.marks.iter().any(|m| m.step == n + 1) {
+        let sets_the_session = crate::ledger::writes(step) && step.sets_cookie && last_write != Some(n);
+        let commit = marked.marks.iter().any(|m| m.step == n + 1) && !sets_the_session;
+        if sendable_write || crate::graph::carries_the_caller(step) || commit {
             continue;
         }
         let mut serves: Vec<String> = Vec::new();
@@ -2046,6 +2051,88 @@ mod tests {
         assert!(answer.is_err(), "shop.example does not resolve: {answer:?}");
         assert!(ledger.possible_commit(), "the target POST may have reached the site");
         assert_eq!(ledger.retry(true), Retry::CheckFirst);
+    }
+
+    /// A walk that wrote twice: `first` (sending `first_body`) answered with a cookie, and `target` sent it back.
+    fn two_writes(first: &str, first_body: &str, target: &str) -> Graph {
+        let json = ("content-type".to_string(), "application/json".to_string());
+        let ex = |path: &str, body: &str, set: Option<&str>, sent: Option<&str>| Exchange {
+            method: "POST".into(),
+            url: format!("https://shop.example{path}").parse().unwrap(),
+            request_headers: sent.map(|c| vec![("cookie".to_string(), c.to_string()), json.clone()]).unwrap_or_else(|| vec![json.clone()]),
+            request_body: Some(body.into()),
+            status: 200,
+            response_headers: set.map(|c| vec![("set-cookie".to_string(), format!("{c}; Path=/"))]).unwrap_or_default(),
+            response_body: Some(r#"{"ok":true}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let sid = "sid=c4f9a1b2e7d34a60";
+        let exchanges = vec![ex(first, first_body, Some(sid), None), ex(target, r#"{"note":"leave at the door"}"#, None, Some(sid))];
+        build(&[Trace { exchanges, inputs: vec![] }], |e| e.url.path() == target).unwrap()
+    }
+
+    /// The site as a fake: what each path answers (a status, and a cookie it sets), and the paths it was sent, in order.
+    struct Site(std::sync::Arc<std::sync::Mutex<Vec<String>>>, fn(&str) -> (u16, Option<&'static str>));
+    impl Fetch for Site {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            let path = req.url.path().to_string();
+            self.0.lock().unwrap().push(path.clone());
+            let (status, set) = (self.1)(&path);
+            Ok(Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: vec![],
+                request_body: None,
+                status,
+                response_headers: set.map(|c| vec![("set-cookie".to_string(), format!("{c}; Path=/"))]).unwrap_or_default(),
+                response_body: Some(r#"{"ok":true}"#.into()),
+                response_mime: "application/json".into(),
+                resource_type: None,
+                main_frame: None,
+            })
+        }
+    }
+
+    /// Runs `g` once against a site that answers as `answers` says, its target refused: the paths sent, and the ledger.
+    fn run_refused(g: &Graph, answers: fn(&str) -> (u16, Option<&'static str>)) -> (Vec<String>, Ledger) {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut r = runner("https://shop.example/");
+        r.jar.clear();
+        r.transport = Box::new(Site(sent.clone(), answers));
+        let mut ledger = Ledger::of(g);
+        let run = crate::replay::replay_ledgered(g, &HashMap::new(), &mut r, &mut ledger);
+        assert!(run.is_err(), "the target was refused: {run:?}");
+        let sent = sent.lock().unwrap().clone();
+        (sent, ledger)
+    }
+
+    /// A write that answered with a cookie and isn't the route's last write may be the site's state all the same: a
+    /// cart line is often kept in a cookie. Once it went out it is a commit, so when a later step fails the call is
+    /// never healed and run again, which would add the line a second time. Read from the step's own traffic: it
+    /// wrote, the site answered with a cookie, and a later write followed.
+    #[test]
+    fn a_cookie_setting_write_mid_route_is_never_sent_again_on_a_heal() {
+        let g = two_writes("/api/cart", r#"{"sku":"lamp","qty":1}"#, "/api/checkout");
+        assert!(g.steps.len() == 2 && g.steps[0].sets_cookie && crate::ledger::writes(&g.steps[0]), "{:?}", g.steps);
+        let (sent, ledger) = run_refused(&g, |path| if path == "/api/cart" { (200, Some("sid=s2")) } else { (422, None) });
+        assert_eq!(sent, ["/api/cart", "/api/checkout"], "the cart line went out once");
+        assert!(ledger.possible_commit(), "the site may hold the cart line: {:?}", ledger.marks);
+        assert_ne!(ledger.retry(true), Retry::AsIs, "a heal would send the cart line again");
+        assert_eq!(Ledger::of(&g).retry(true), Retry::AsIs, "before anything goes out, the call may run again");
+    }
+
+    /// The cost of that rule, which the owner accepted: a sign-in that is a write answering with a cookie, in the
+    /// middle of a route, is a commit like any other, so a heal can't run it again when a later step is refused. Its
+    /// traffic can't tell it from a cart line, and a cart line sent twice costs more than a failed call.
+    #[test]
+    fn a_sign_in_mid_route_is_not_run_again_by_a_heal() {
+        let g = two_writes("/api/session", r#"{"user":"me"}"#, "/api/orders");
+        assert!(g.steps.len() == 2 && g.steps[0].sets_cookie, "{:?}", g.steps);
+        let (sent, ledger) = run_refused(&g, |path| if path == "/api/session" { (200, Some("sid=s2")) } else { (401, None) });
+        assert_eq!(sent, ["/api/session", "/api/orders"]);
+        assert_ne!(ledger.retry(true), Retry::AsIs, "the sign-in went out, so the call isn't healed");
     }
 
     /// A route this node didn't learn itself whose steps leave HTTPS or the public internet fails before any step is
