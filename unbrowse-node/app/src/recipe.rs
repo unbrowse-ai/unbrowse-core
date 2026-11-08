@@ -199,7 +199,7 @@ fn identity_param(loc: &Loc, value: &str, url_template: &str) -> Option<String> 
 /// Takes a promoted value out of the step's address and body, where it stood as a constant: the path segment becomes
 /// `{path[i]}`, the query pair `{k}`, the JSON leaf `null` (its type kept, so a number stays a number) and the form
 /// field empty. What is left is what the caller fills.
-pub(crate) fn promote(url: &mut String, body: &mut Option<Body>, loc: &Loc, value: &str) {
+fn promote(url: &mut String, body: &mut Option<Body>, loc: &Loc, value: &str) {
     let (head, query) = match url.split_once('?') {
         Some((h, q)) => (h.to_string(), Some(q.to_string())),
         None => (url.clone(), None),
@@ -249,7 +249,7 @@ pub(crate) fn promote(url: &mut String, body: &mut Option<Body>, loc: &Loc, valu
 }
 
 /// HTTP's own credential fields (RFC 9110 §11.6.2, §11.7.2): whatever sits in them is a credential, whoever set it.
-pub(crate) fn credential_field(loc: &Loc) -> bool {
+fn credential_field(loc: &Loc) -> bool {
     matches!(loc, Loc::Header(h) if h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("proxy-authorization"))
 }
 
@@ -391,10 +391,7 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
                     Source::Param { name: name.clone() }
                 }
                 Class::Input { name, secret, default, .. } => {
-                    // A default another route of the site showed to a call with no session is the site's to show
-                    // anyone (`feeds`): a record's slug, not the contributor's. It may stay wherever else it is.
-                    let personal = default.iter().filter(|d| *secret || !route.shown_publicly(d));
-                    removed.extend(personal.map(|d| (d.clone(), at.clone())));
+                    removed.extend(default.iter().map(|d| (d.clone(), at.clone())));
                     add_param(name, *secret, type_at(step, &f.loc));
                     Source::Param { name: name.clone() }
                 }
@@ -1424,31 +1421,4 @@ mod tests {
         assert!(only_its_site(&[step("https://{host}/api")], "shop.example").is_err(), "a host built at call time goes nowhere");
     }
 
-    /// A detail page learned from its own address keeps the record's slug in its root. Taken for the contributor's
-    /// own value, it could never be shared; once a list anyone can read has shown that slug, it is the site's.
-    #[test]
-    fn an_input_another_route_serves_publicly_is_not_personal() {
-        let graph: Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [step("https://pets.example/listing/{path[1]}/", serde_json::json!([
-            field(serde_json::json!({ "in": "path", "key": 0 }), serde_json::json!({ "class": "constant", "value": "listing", "origin": null })),
-            field(serde_json::json!({ "in": "path", "key": 1 }), serde_json::json!({ "class": "input", "name": "listing", "secret": false, "default": "spruce-cafe" })),
-        ]))] }))
-        .unwrap();
-        let mut route = store::Route::from_graph("d1".into(), "read a listing".into(), "https://pets.example/listing/spruce-cafe/".into(), graph).unwrap();
-        let refused = compile(&route).unwrap_err();
-        assert!(refused.contains("step 1 path[1] is personal"), "{refused}");
-        let feed = |shown: Option<&str>| crate::feeds::Feed {
-            route: "l1".into(),
-            records: "links[]".into(),
-            binds: vec![crate::feeds::Bind { step: 0, at: Loc::Path(1), from: crate::feeds::Source::Record { field: "links[].url".into() }, fit: crate::feeds::Fit::Piece { of: Loc::Path(1) } }],
-            shown: shown.map(String::from).into_iter().collect(),
-            check: Default::default(),
-        };
-        route.feeds = vec![feed(None)];
-        assert!(compile(&route).is_err(), "a feed read under a session vouches for nothing");
-        route.feeds = vec![feed(Some("maple-house"))];
-        assert!(compile(&route).is_err(), "another record shown publicly says nothing of this default");
-        route.feeds = vec![feed(Some("spruce-cafe"))];
-        let r = compile(&route).expect("the slug is the site's to show");
-        assert!(r.params.iter().any(|p| p.name == "listing"), "it is still the caller's to give: {:?}", r.params);
-    }
 }

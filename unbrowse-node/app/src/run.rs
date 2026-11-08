@@ -315,16 +315,15 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let (ok, data, error, whole) = match answer {
         Ok(v) => {
             let v = scrub.json(v);
-            // What the answer lists for the site's other routes to read further, read before it is cut to its fields.
-            let (offered, pending) = crate::feeds::follow(&route, &v, &values);
-            next = offered;
-            // A record's ids are made inputs only once a second record answers for them: two calls, made after this
-            // one is answered, so the caller doesn't wait on them.
-            if !pending.is_empty() {
-                std::thread::spawn(move || pending.into_iter().for_each(|p| {
-                    let _ = crate::feeds::check(p);
-                }));
-            }
+            // What the answer lists for the site's other routes to read further, read before it is cut to its fields,
+            // against what the call was asked. A secret the vault filled, and a file on this machine, are never among
+            // the values an edge is read from or kept against.
+            let asked: HashMap<String, String> = values
+                .iter()
+                .filter(|(k, v)| !route.inputs.iter().any(|i| (i.secret || i.file) && i.name == **k) && !filled.secrets.iter().any(|(s, _)| s == *v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            next = crate::feeds::follow(&route, &v, &asked);
             more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
             // Fields chosen from an answer of another shape than this one (the page's state, before the page answered
             // with what it renders) name nothing here: they are chosen again. One a value's answer happens to lack (a
