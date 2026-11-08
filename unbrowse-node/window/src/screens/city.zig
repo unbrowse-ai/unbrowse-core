@@ -16,15 +16,15 @@ const fmt = @import("../fmt.zig");
 const types = @import("../types.zig");
 const App = @import("../app.zig").App;
 
-const W: f32 = 1000;
-const H: f32 = 380;
-const GROUND: f32 = 322;
-const STREET_FROM: f32 = 236;
-const STREET_TO: f32 = 984;
-const MAX_BUILDINGS = 7;
-const MAX_DOORS = 4;
-const FLIGHT_S: f64 = 0.9;
-const ANSWER_S: f64 = 3.2;
+const street_w: f32 = 1000;
+const street_h: f32 = 380;
+const ground: f32 = 322;
+const street_from: f32 = 236;
+const street_to: f32 = 984;
+const max_buildings = 7;
+const max_doors = 4;
+const flight_s: f64 = 0.9;
+const answer_s: f64 = 3.2;
 
 /// The agent cyan, run blue and fail marks of Quartz's tokens (hue-1, hue-3, fail).
 const cyan = ui.Color.hex(0x3ee0f2);
@@ -75,14 +75,14 @@ fn layout(fa: std.mem.Allocator, sites: []const types.Site, routes: []const type
             return std.mem.lessThan(u8, a.host, b.host);
         }
     }.lt);
-    const n = @min(hosts.items.len, MAX_BUILDINGS);
+    const n = @min(hosts.items.len, max_buildings);
     const out = fa.alloc(Building, n) catch return .{ .buildings = &.{}, .more = 0 };
     const gap: f32 = 18;
-    const span = STREET_TO - STREET_FROM;
+    const span = street_to - street_from;
     const nf: f32 = @floatFromInt(@max(n, 1));
     const w = @min(150, (span - gap * (nf - 1)) / nf);
     const used = @as(f32, @floatFromInt(n)) * w + @as(f32, @floatFromInt(n -| 1)) * gap;
-    const start = STREET_FROM + (span - used) / 2;
+    const start = street_from + (span - used) / 2;
     for (hosts.items[0..n], 0..) |h, i| {
         const seed = std.hash.Fnv1a_32.hash(h.host);
         const doors: f32 = @floatFromInt(@min(h.routes.items.len, 4));
@@ -99,16 +99,16 @@ fn layout(fa: std.mem.Allocator, sites: []const types.Site, routes: []const type
 }
 
 fn doorAt(b: Building, i: usize) Door {
-    const n: f32 = @floatFromInt(@max(@min(b.routes.len, MAX_DOORS), 1));
+    const n: f32 = @floatFromInt(@max(@min(b.routes.len, max_doors), 1));
     const dw: f32 = 22;
     const pitch = @min(40, (b.w - 16) / n);
     const x = b.x + b.w / 2 - ((n - 1) * pitch) / 2 + @as(f32, @floatFromInt(i)) * pitch - dw / 2;
-    return .{ .x = x, .y = GROUND - 40, .w = dw, .h = 40 };
+    return .{ .x = x, .y = ground - 40, .w = dw, .h = 40 };
 }
 
 /// The door of `route`, if it is drawn.
 fn doorOf(buildings: []const Building, route: []const u8) ?Door {
-    for (buildings) |b| for (b.routes[0..@min(b.routes.len, MAX_DOORS)], 0..) |r, i| {
+    for (buildings) |b| for (b.routes[0..@min(b.routes.len, max_doors)], 0..) |r, i| {
         if (std.mem.eql(u8, r.id, route)) return doorAt(b, i);
     };
     return null;
@@ -120,7 +120,7 @@ const Arc = struct {
     p: [4][2]f32,
     fn of(fig: Figure, d: Door) Arc {
         const ax = fig.x + 30;
-        const ay = GROUND - 62;
+        const ay = ground - 62;
         const dx = d.x + d.w / 2;
         const dy = d.y - 4;
         const lift = 120 + @abs(dx - ax) * 0.12;
@@ -211,13 +211,13 @@ pub fn view(a: *App, c: *ui.Context) void {
     for (names.items, 0..) |n, i| figures[i] = .{ .name = n, .x = 22 + @as(f32, @floatFromInt(i)) * 68 };
 
     // The sky ends just above the tallest thing drawn: a building's roof or a call's arc.
-    var top: f32 = GROUND - 230;
-    for (street.buildings) |b| top = @min(top, GROUND - b.h - 44);
+    var top: f32 = ground - 230;
+    for (street.buildings) |b| top = @min(top, ground - b.h - 44);
     top = @max(0, top);
 
     // Scaled to the box's width last frame, as the web window's viewBox scales it; a new width draws once more.
-    const k = a.city_width / W;
-    const area = ui.div(c).wFull().h(@round((H - top) * k) + 16).p(8);
+    const k = a.city_width / street_w;
+    const area = ui.div(c).wFull().h(@round((street_h - top) * k) + 16).p(8);
     defer area.end();
     if (area.interaction().rect) |r| if (@abs(r.w - 16 - a.city_width) > 0.5) {
         a.city_width = @max(320, r.w - 16);
@@ -226,12 +226,12 @@ pub fn view(a: *App, c: *ui.Context) void {
     const pen: Pen = .{ .c = c, .k = k, .top = top };
 
     // The street, and the chalk line along it.
-    pen.hline(8, W - 8, GROUND, ink, 2.5);
+    pen.hline(8, street_w - 8, ground, ink, 2.5);
     var dash: f32 = 8;
-    while (dash < W - 8) : (dash += 32) pen.hline(dash, @min(dash + 18, W - 8), GROUND + 14, faint, 1.2);
+    while (dash < street_w - 8) : (dash += 32) pen.hline(dash, @min(dash + 18, street_w - 8), ground + 14, faint, 1.2);
 
     // The routes each agent has used, from the activity log: faint dotted arcs from the agent to the door.
-    for (figures) |fig| for (street.buildings) |b| for (b.routes[0..@min(b.routes.len, MAX_DOORS)], 0..) |r, i| {
+    for (figures) |fig| for (street.buildings) |b| for (b.routes[0..@min(b.routes.len, max_doors)], 0..) |r, i| {
         if (!usedBy(a, fig.name, r)) continue;
         const arc = Arc.of(fig, doorAt(b, i));
         var t: f32 = 0;
@@ -245,7 +245,7 @@ pub fn view(a: *App, c: *ui.Context) void {
 
     // The doors, each with its knob and the chalk U; a door lit once listed, and answering a call for a moment.
     var busy = false;
-    for (street.buildings) |b| for (b.routes[0..@min(b.routes.len, MAX_DOORS)], 0..) |r, i| {
+    for (street.buildings) |b| for (b.routes[0..@min(b.routes.len, max_doors)], 0..) |r, i| {
         const d = doorAt(b, i);
         const answer = answerFor(a, r.id);
         if (answer != null) busy = true;
@@ -258,31 +258,31 @@ pub fn view(a: *App, c: *ui.Context) void {
     };
 
     for (street.buildings) |b| {
-        const more = if (b.routes.len > MAX_DOORS) c.print(" +{d}", .{b.routes.len - MAX_DOORS}) else "";
+        const more = if (b.routes.len > max_doors) c.print(" +{d}", .{b.routes.len - max_doors}) else "";
         const host = if (b.host.len > 22) c.print("{s}…", .{b.host[0..20]}) else b.host;
-        pen.label(b.x + b.w / 2, GROUND + 36, c.print("{s}{s}", .{ host, more }), x.text2, 10.5);
+        pen.label(b.x + b.w / 2, ground + 36, c.print("{s}{s}", .{ host, more }), x.text2, 10.5);
     }
 
     for (figures) |fig| {
         {
-            const d = pen.box(fig.x, GROUND - 72, 60, 72).itemsEnd().justifyCenter();
+            const d = pen.box(fig.x, ground - 72, 60, 72).itemsEnd().justifyCenter();
             defer d.end();
             art.uni(c, moodOf(a, fig.name), 60 * k);
         }
         const name = if (fig.name.len > 11) c.print("{s}…", .{fig.name[0..10]}) else fig.name;
-        pen.label(fig.x + 30, GROUND + 36, name, x.text2, 10.5);
+        pen.label(fig.x + 30, ground + 36, name, x.text2, 10.5);
     }
 
     // Calls in the air: a light rides the arc from the agent to the door.
     for (calls) |*call| {
         const since = a.now_ms / 1000 - call.at;
-        if (call.done and since > FLIGHT_S + 0.26) continue;
+        if (call.done and since > flight_s + 0.26) continue;
         const fig = for (figures) |f| {
             if (std.mem.eql(u8, f.name, call.agent.get())) break f;
         } else continue;
         const door = doorOf(street.buildings, call.route.get()) orelse continue;
         busy = true;
-        const t: f32 = @floatCast(@min(1, @max(0, since / FLIGHT_S)));
+        const t: f32 = @floatCast(@min(1, @max(0, since / flight_s)));
         const e = 1 - std.math.pow(f32, 1 - t, 3);
         const arc = Arc.of(fig, door);
         var s: f32 = 0;
@@ -300,7 +300,7 @@ pub fn view(a: *App, c: *ui.Context) void {
 /// One building in the film's line: a body, a roof that differs by site, rows of windows. A site with no route yet
 /// is drawn faint.
 fn building(pen: Pen, b: Building, ink: ui.Color, paper: ui.Color, faint: ui.Color) void {
-    const top = GROUND - b.h;
+    const top = ground - b.h;
     const line = if (b.routes.len == 0) faint else ink;
     switch (b.roof) {
         0 => {
@@ -352,7 +352,7 @@ fn answerFor(a: *App, route: []const u8) ?Answer {
     for (a.calls.items[0..a.calls.len]) |*call| {
         if (!call.done or !std.mem.eql(u8, call.route.get(), route)) continue;
         const back = call.at + call.ms / 1000;
-        if (a.now_ms / 1000 - back < ANSWER_S) return .{ .ok = call.ok, .ms = call.ms };
+        if (a.now_ms / 1000 - back < answer_s) return .{ .ok = call.ok, .ms = call.ms };
         return null;
     }
     return null;
@@ -363,7 +363,7 @@ fn moodOf(a: *App, who: []const u8) art.Mood {
     for (a.calls.items[0..a.calls.len]) |*call| {
         if (!std.mem.eql(u8, call.agent.get(), who)) continue;
         if (!call.done) return .determined;
-        if (a.now_ms / 1000 - (call.at + call.ms / 1000) > ANSWER_S) return .neutral;
+        if (a.now_ms / 1000 - (call.at + call.ms / 1000) > answer_s) return .neutral;
         return if (call.ok) .happy else .nervous;
     }
     return .neutral;

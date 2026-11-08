@@ -15,6 +15,10 @@ const hands_mod = @import("hands.zig");
 const Res = types.Res;
 const unread_text = @import("api.zig").unread_text;
 
+fn is(x: []const u8, y: []const u8) bool {
+    return std.mem.eql(u8, x, y);
+}
+
 pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
 pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
@@ -213,6 +217,12 @@ pub const App = struct {
         a.hands_site.set(site);
     }
 
+    /// The kept route `id`, from the routes list (its path has the slots).
+    pub fn route(a: *App, id: []const u8) ?types.Route {
+        for (a.store.list(.routes)) |r| if (std.mem.eql(u8, r.id, id)) return r;
+        return null;
+    }
+
     /// The asks waiting on the owner.
     pub fn asks(a: *App) []const types.HandsAsk {
         return if (a.store.get(.hands)) |h| h.asks else &.{};
@@ -306,10 +316,10 @@ pub const App = struct {
     pub fn showWaitingSetup(a: *App) void {
         if (!a.setup_waiting or a.dialog_open) return;
         a.setup_waiting = false;
-        a.open_setup();
+        a.openSetup();
     }
 
-    fn open_setup(a: *App) void {
+    fn openSetup(a: *App) void {
         a.dialog = .new_key;
         a.dialog_open = true;
         a.err.len = 0;
@@ -378,11 +388,6 @@ pub const App = struct {
     }
 
     pub fn event(a: *App, name: []const u8, data: []const u8, scratch: std.mem.Allocator) void {
-        const is = struct {
-            fn f(x: []const u8, y: []const u8) bool {
-                return std.mem.eql(u8, x, y);
-            }
-        }.f;
         if (is(name, "closed")) {
             a.eye.lineDropped();
         } else if (is(name, "activity") or is(name, "tick")) {
@@ -538,11 +543,6 @@ pub const App = struct {
     /// live network's payments run.
     pub fn paymentsWord(a: *App) ?[]const u8 {
         const ch = a.store.get(.chain_status) orelse return "Starting";
-        const is = struct {
-            fn f(x: []const u8, y: []const u8) bool {
-                return std.mem.eql(u8, x, y);
-            }
-        }.f;
         if (is(ch.payments, "open")) return null;
         if (is(ch.payments, "test")) return "Test mode";
         if (is(ch.payments, "not_open")) return "Payments not open yet";

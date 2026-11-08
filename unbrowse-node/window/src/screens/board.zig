@@ -150,7 +150,3 @@ fn entries(a: *App, c: *ui.Context) void {
     look.small(c, "Each route's default is the entry agents are sent to first: the first to pass 30 counted uses keeps it until another is clearly better. A use counts when it was paid and passed, from a payer with a record that the entry's contributor doesn't fund or hold keys for. Unverified entries still get a small share of picks. Your node computes this from the network's public record itself; stake never enters it.");
 }
 
-pub fn dialogs(a: *App, c: *ui.Context) void {
-    _ = a;
-    _ = c;
-}

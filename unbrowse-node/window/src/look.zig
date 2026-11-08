@@ -408,6 +408,11 @@ test {
 
 /// A labelled field as wide as the dialog: its label, then the control
 /// (draw it, then `end`), then a hint.
+/// A dialog's row of buttons, at its foot and to the right.
+pub fn footer(c: *ui.Context) ui.Div {
+    return ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
+}
+
 pub const Field = struct {
     c: *ui.Context,
     box: ui.Div,

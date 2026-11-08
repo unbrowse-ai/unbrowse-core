@@ -32,7 +32,7 @@ fn linkDialog(a: *App, c: *ui.Context) void {
     } else if (a.err.len == 0) look.small(c, "Looking on the network");
     ui.text(c, a.target.get(), .{ .size = 11.5, .mono = true, .wrap = true, .color = x.text2 });
     {
-        const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Close", .{ .size = .md })) a.close();
     }

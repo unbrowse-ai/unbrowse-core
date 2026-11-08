@@ -36,7 +36,7 @@ pub fn view(a: *App, c: *ui.Context, width: f32) void {
         ui.text(c, "Calls", .{ .size = 14, .weight = .semibold });
         ui.text(c, "Straight to the site's own API, many at once", .{ .size = 12.5, .color = x.text3 });
         ui.spacer(c);
-        if (out > 0) look.status(c, .running, c.print("{d} in flight", .{out})) else if (!b.empty()) look.status(c, if (b.failed() > 0) .warn else .ok, "Answered") else look.status(c, .idle, "Idle");
+        if (out > 0) look.status(c, .running, c.print("{d} in flight", .{out})) else if (!b.empty()) look.status(c, if (b.failedCount() > 0) .warn else .ok, "Answered") else look.status(c, .idle, "Idle");
     }
     look.rule(c);
     const body = ui.div(c).column().wFull().p(16).gap(14);
@@ -79,7 +79,7 @@ pub fn view(a: *App, c: *ui.Context, width: f32) void {
 fn numbers(c: *ui.Context, b: *const burst.Burst, now: f64, fa: std.mem.Allocator) void {
     const x = look.x(c);
     const out = b.inFlight(now);
-    const done = b.done();
+    const done = b.answered();
     const wall = b.wall(now);
     const sum = b.sum();
     const r = ui.div(c).row().wFull().gap(24).itemsEnd();
@@ -93,8 +93,8 @@ fn numbers(c: *ui.Context, b: *const burst.Burst, now: f64, fa: std.mem.Allocato
         const words = ui.div(c).column().itemsEnd().gap(1);
         defer words.end();
         ui.text(c, c.print("{d:.1}× faster at once", .{sum / wall}), .{ .size = 13, .weight = .semibold, .color = x.run });
-        ui.text(c, if (b.failed() > 0) c.print("{d} failed", .{b.failed()}) else "No browser in any of them", .{ .size = 11.5, .color = if (b.failed() > 0) x.fail_text else x.text3 });
-    } else if (b.failed() > 0) ui.text(c, c.print("{d} failed", .{b.failed()}), .{ .size = 12, .color = x.fail_text });
+        ui.text(c, if (b.failedCount() > 0) c.print("{d} failed", .{b.failedCount()}) else "No browser in any of them", .{ .size = 11.5, .color = if (b.failedCount() > 0) x.fail_text else x.text3 });
+    } else if (b.failedCount() > 0) ui.text(c, c.print("{d} failed", .{b.failedCount()}), .{ .size = 12, .color = x.fail_text });
 }
 
 fn figure(c: *ui.Context, label: []const u8, value: []const u8, live: bool) void {
@@ -107,7 +107,7 @@ fn figure(c: *ui.Context, label: []const u8, value: []const u8, live: bool) void
 
 fn lane(c: *ui.Context, b: *const burst.Burst, l: burst.Lane, now: f64, span: f64, track: f32, fa: std.mem.Allocator) void {
     const x = look.x(c);
-    const running = burst.Burst.running(l, now);
+    const running = l.running(now);
     const lost = l.end == 0 and !running;
     const end = if (l.end != 0) l.end else @min(now, l.start + burst.lost_ms);
     const x0: f32 = @floatCast((l.start - b.t0) / span * track);
