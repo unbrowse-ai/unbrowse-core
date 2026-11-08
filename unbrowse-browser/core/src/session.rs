@@ -225,7 +225,7 @@ mod tests {
         // rename can put it in its place.
         assert_eq!(std::path::Path::new(&accepted).parent(), Some(dir.as_path()));
 
-        replace_profile(&remembered.to_string_lossy(), &accepted);
+        replace_profile(&remembered.to_string_lossy(), &accepted, &dir.join("set-aside"));
         assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "new");
         assert!(!std::path::Path::new(&accepted).exists());
         let kept: Vec<String> = std::fs::read_dir(dir.join("refused"))
@@ -236,6 +236,36 @@ mod tests {
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert!(kept[0].starts_with("site.example."), "{kept:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A profile set aside is listed for the owner, with its size and age, and listing it removes nothing: any one may
+    /// hold a sign-in, so only the owner removes one.
+    #[test]
+    fn a_profile_set_aside_is_listed_for_the_owner_and_never_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("set-aside");
+        let profiles = dir.path().join("profiles");
+        for (site, bytes) in [("a.example", 1500usize), ("b.example", 20)] {
+            let remembered = profiles.join(site);
+            std::fs::create_dir_all(remembered.join("Default")).unwrap();
+            std::fs::write(remembered.join("Default").join("Cookies"), vec![0u8; bytes]).unwrap();
+            let accepted = fresh_beside(&remembered.to_string_lossy());
+            std::fs::create_dir_all(&accepted).unwrap();
+            replace_profile(&remembered.to_string_lossy(), &accepted, &index);
+        }
+        let noted = std::fs::read_to_string(&index).unwrap();
+        assert_eq!(noted.lines().collect::<Vec<_>>(), [profiles.join("refused").to_string_lossy()], "one folder, noted once");
+
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3 * 86_400);
+        let kept = set_aside_profiles(&index, later);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        let a = kept.iter().find(|k| k.path.file_name().unwrap().to_string_lossy().starts_with("a.example.")).unwrap();
+        assert_eq!(a.bytes, 1500);
+        assert!((3 * 86_400..3 * 86_400 + 60).contains(&a.age_secs), "{}", a.age_secs);
+
+        set_aside_profiles(&index, later);
+        assert!(kept.iter().all(|k| k.path.join("Default").join("Cookies").exists()), "listing removes nothing");
+        assert!(set_aside_profiles(&dir.path().join("no-index"), later).is_empty());
     }
 
     /// A refused profile that can't be moved aside (here a file stands where the `refused` folder goes) is never
@@ -251,7 +281,7 @@ mod tests {
         std::fs::create_dir_all(&accepted).unwrap();
         std::fs::write(dir.join("refused"), "a file, not a folder").unwrap();
 
-        replace_profile(&remembered.to_string_lossy(), &accepted);
+        replace_profile(&remembered.to_string_lossy(), &accepted, &dir.join("set-aside"));
         assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old", "the old profile is kept");
         assert!(std::path::Path::new(&accepted).exists(), "the clean browser is left beside it");
         let _ = std::fs::remove_dir_all(&dir);
@@ -311,7 +341,7 @@ mod tests {
         std::fs::write(remembered.join("marker"), "old").unwrap();
         let gone = dir.path().join("never-there");
 
-        replace_profile(&remembered.to_string_lossy(), &gone.to_string_lossy());
+        replace_profile(&remembered.to_string_lossy(), &gone.to_string_lossy(), &dir.path().join("set-aside"));
         assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old");
         assert!(!replacing_record(&remembered).exists());
     }
@@ -943,7 +973,10 @@ pub(crate) fn finish_replacing(remembered: &std::path::Path) {
 ///
 /// Two renames can't be one, so what they will do is written down first: a process that dies between them leaves the
 /// profile's name empty, and the next launch reads the record and finishes (`finish_replacing`).
-fn replace_profile(remembered: &str, accepted: &str) {
+///
+/// Nothing ever removes a profile set aside on its own, since any one may hold a sign-in (ENGINE-01.4). Its folder is
+/// noted in `index` (`paths::set_aside_index`), and `doctor` lists what is there, with size and age, for the owner.
+fn replace_profile(remembered: &str, accepted: &str, index: &std::path::Path) {
     let path = std::path::Path::new(remembered);
     let parent = path
         .parent()
@@ -970,6 +1003,9 @@ fn replace_profile(remembered: &str, accepted: &str) {
             eprintln!("   [mint] the site refused this browser's memory, but {remembered} couldn't be set aside ({e}): it is kept, and the clean browser stays at {accepted}");
             return;
         }
+        if let Err(e) = note_set_aside(index, &parent.join("refused")) {
+            eprintln!("   [mint] {} couldn't be noted for doctor to list ({e})", aside.display());
+        }
     }
     if let Err(e) = std::fs::rename(accepted, remembered) {
         // The name must not stay empty: the next walk would open a new profile there, with the owner's out of sight.
@@ -985,6 +1021,71 @@ fn replace_profile(remembered: &str, accepted: &str) {
         "   [mint] the site refused this browser's memory; a clean browser took its place, the old one kept at {}",
         aside.display()
     );
+}
+
+/// Notes a `refused/` folder in the index, once.
+fn note_set_aside(index: &std::path::Path, refused: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let line = refused.to_string_lossy();
+    let known = std::fs::read_to_string(index).unwrap_or_default();
+    if known.lines().any(|l| l == line) {
+        return Ok(());
+    }
+    if let Some(dir) = index.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(index)?;
+    writeln!(file, "{line}")
+}
+
+/// A profile kept under `refused/` after a site refused it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetAside {
+    pub path: std::path::PathBuf,
+    /// What it holds on disk, every file under it.
+    pub bytes: u64,
+    /// How long ago it was set aside: from the stamp in its name (`<profile>.<seconds>`), else its folder's time.
+    pub age_secs: u64,
+}
+
+/// Every profile kept in the `refused/` folders `index` names, oldest first. Only reads: the owner decides what goes.
+pub fn set_aside_profiles(index: &std::path::Path, now: std::time::SystemTime) -> Vec<SetAside> {
+    let now_secs = now.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let known = std::fs::read_to_string(index).unwrap_or_default();
+    let mut kept: Vec<SetAside> = Vec::new();
+    for folder in known.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(entries) = std::fs::read_dir(folder) else { continue };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let stamp = name.rsplit_once('.').and_then(|(_, s)| s.parse::<u64>().ok()).or_else(|| {
+                let made = entry.metadata().ok()?.modified().ok()?;
+                made.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+            });
+            kept.push(SetAside {
+                path: entry.path(),
+                bytes: size_under(&entry.path()),
+                age_secs: stamp.map(|s| now_secs.saturating_sub(s)).unwrap_or(0),
+            });
+        }
+    }
+    kept.sort_by(|a, b| b.age_secs.cmp(&a.age_secs).then_with(|| a.path.cmp(&b.path)));
+    kept
+}
+
+/// The bytes of every file under `dir`, links not followed.
+fn size_under(dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => size_under(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// Writes `text` to `path` and waits for the disk, so nothing that follows can reach it first.
@@ -1613,7 +1714,7 @@ async fn walk_tab(
     // launched is ours to move; one it attached to belongs to its owner.
     if ours {
         if let (Some(remembered), Some(clean)) = (&opts.adopt, &opts.profile) {
-            replace_profile(remembered, clean);
+            replace_profile(remembered, clean, &crate::paths::set_aside_index());
         }
     }
     Ok(session)
