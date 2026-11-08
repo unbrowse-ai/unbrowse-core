@@ -6,6 +6,7 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const look = @import("../look.zig");
 const fmt = @import("../fmt.zig");
+const live = @import("../live.zig");
 const App = @import("../app.zig").App;
 const wallet = @import("wallet.zig");
 const eye = @import("eye.zig");
@@ -108,7 +109,8 @@ fn learned(a: *App, c: *ui.Context) void {
         var whats: std.ArrayList(u8) = .empty;
         var n: usize = 0;
         var listed = false;
-        for (rs) |r| if (std.mem.eql(u8, r.site, site.host) or std.mem.indexOf(u8, r.root, site.host) != null) {
+        // A route is the site's when it names the site, or its page is on it: by host, never by a part of one.
+        for (rs) |r| if (std.mem.eql(u8, r.site, site.host) or std.mem.eql(u8, live.routeHost(r), live.bare(site.host))) {
             if (n > 0) whats.appendSlice(fa, ", ") catch {};
             whats.appendSlice(fa, r.what) catch {};
             n += 1;

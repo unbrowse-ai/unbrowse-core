@@ -13,12 +13,6 @@ const App = @import("../app.zig").App;
 
 const sort_words = [_][]const u8{ "page", "data", "asset", "gate", "ping" };
 
-fn host(url: []const u8) []const u8 {
-    const after = if (std.mem.indexOf(u8, url, "://")) |i| url[i + 3 ..] else url;
-    const end = std.mem.indexOfAny(u8, after, "/?#") orelse after.len;
-    return after[0..end];
-}
-
 fn size(a: std.mem.Allocator, b: f64) []const u8 {
     if (b >= 1024) return std.fmt.allocPrint(a, "{d} KB", .{@round(b / 1024)}) catch "";
     if (b > 0) return std.fmt.allocPrint(a, "{d} B", .{b}) catch "";
@@ -48,7 +42,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         look.mono(c, walk.url, x.text2);
         const summary = if (walk.failed) |f| f else c.print("{s} from {s}: {d} with data, {s}, {s}, {s}{s}", .{
             fmt.plural(fa, walk.total, "response"),
-            host(walk.url),
+            live.authority(walk.url),
             walk.count(.data),
             fmt.plural(fa, walk.count(.page), "page"),
             fmt.plural(fa, walk.count(.asset), "asset"),
