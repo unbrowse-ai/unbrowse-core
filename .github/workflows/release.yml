@@ -223,6 +223,16 @@ jobs:
           name: programs-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
+      # The browser on its own, as the browser's npm package installs it (unbrowse-browser/scripts/postinstall.js): from
+      # this release only, and only when the release's SHA256SUMS lists its hash. Its name is the one postinstall asks
+      # for on that machine, apart from the programs the machine packages are packed from.
+      - name: The browser on its own
+        run: mkdir -p browser && cp "unbrowse-browser/cli/target/release/agent-browser$EXE" "browser/agent-browser-${{ matrix.platform }}$EXE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: browser-${{ matrix.platform }}
+          path: browser/*
+          if-no-files-found: error
 
   # Each machine's package and the manifest of their hashes. No secret: what runs here (setup-node, the packing
   # scripts) never shares a runner with a signing key.
@@ -403,7 +413,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: "{programs-*,sdks}"
+          pattern: "{programs-*,sdks,browser-*}"
           path: dist
           merge-multiple: true
       - name: Tag and publish
@@ -425,6 +435,10 @@ jobs:
           # The newest Mac app at a name that stays: releases/latest/download/Unbrowse-macos-<arch>.dmg.
           for arch in arm64 x64; do cp "Unbrowse-$VERSION-macos-$arch.dmg" "Unbrowse-macos-$arch.dmg"; done
           sha256sum -- * > SHA256SUMS
+          # The browser's npm postinstall installs a machine's browser only when its hash is listed here.
+          for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64.exe; do
+            grep -q "  agent-browser-$p\$" SHA256SUMS || { echo "::error::SHA256SUMS lists no agent-browser-$p"; exit 1; }
+          done
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           **On a Mac, download the disk image:** [\`Unbrowse-macos-arm64.dmg\`](https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/Unbrowse-macos-arm64.dmg)
           for Apple silicon, [\`Unbrowse-macos-x64.dmg\`](https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/Unbrowse-macos-x64.dmg)
