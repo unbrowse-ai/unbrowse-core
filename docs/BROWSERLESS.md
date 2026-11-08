@@ -100,6 +100,12 @@ load per call:
 - **Exit:** Trip.com (if any step still needs the bridge) and one other page-bridge site: warm latency < 5 s,
   launches/call ≤ 0.02.
 
+**Phase 2, attempted and reverted.** A stable page session per site and a read of the page's already-recorded calls
+(no clear, no open) was built and measured: it changed which call Trip.com's route answered with and the route
+stopped carrying flights. The page bridge's page is not safely reusable without the state the walk had — the call may
+be made only after the page does something, and a page left open is not a page that just walked. Reverted; the entry
+stands until there is a way to tell a warm page's calls from the walk's.
+
 ### Phase 3 — Request-shape fidelity (stop drawing walls at all)
 
 A wall is often the transport and headers, not a token.
@@ -147,6 +153,10 @@ makes that once per TTL, not once per call.
   route's site and the egress rule, and it must never be able to name another host.
 - **Measurement honesty.** The Trip.com call is a page bridge plus an SSE stream; the Phase 0 counters tell the two
   apart, and the plan's targets are stated per cause.
+- **The right tie-break was the record list's length, not its words.** A call that lists 78 itineraries beside a call
+  answering three fare policies: the rule now scores the longest list in an answer (`(n).ln_1p() × 1.5`) and reads an
+  event stream's keys from its last event. That picks Trip.com's SSE (83 itineraries) and Carousell's `/ds/` search
+  (49 titles) in fresh walks; the earlier name/price ratio promoted policies and had to go.
 - **Tie-breaks that cost more than they buy.** A records-shaped score (names/prices beat identifiers) was added to the
   rule and removed: on Trip.com it promoted a list of fare policies over the itinerary stream, and the route stopped
   answering flights. The learner's own bytes-and-words rule picked the right call on both Trip.com (83 itineraries)

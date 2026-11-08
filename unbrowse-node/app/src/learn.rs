@@ -396,11 +396,17 @@ fn answer_of(e: &Exchange) -> std::borrow::Cow<'_, str> {
 }
 
 fn candidate(index: usize, e: &Exchange) -> Candidate {
-    let keys = e
-        .json_body()
+    // A stream of events is a call like any other: its keys are the last event's, which is the one that carries the
+    // answer (a search's list arrives after its head).
+    let parsed = e.json_body().or_else(|| unbrowse_learn::trace::event_stream_json(e.response_body.as_deref().unwrap_or_default()));
+    let keys = parsed
         .map(|v| match v {
             serde_json::Value::Object(m) => m.keys().take(8).cloned().collect(),
-            serde_json::Value::Array(a) => vec![format!("{} items", a.len())],
+            serde_json::Value::Array(a) => a
+                .iter()
+                .rev()
+                .find_map(|v| v.as_object().map(|m| m.keys().take(8).cloned().collect()))
+                .unwrap_or_else(|| vec![format!("{} events", a.len())]),
             _ => Vec::new(),
         })
         .unwrap_or_default();
@@ -1049,6 +1055,17 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         }
         score += (c.bytes as f64 / 1024.0).ln_1p();
         reasons.push(format!("{} of data", if c.bytes >= 1024 { format!("{} KB", c.bytes / 1024) } else { format!("{} bytes", c.bytes) }));
+        // The answer that carries the list is the data call: a search's itineraries, a listing page's results. A call
+        // answering a few policies beside the same search is a piece of the answer, and a page's menu is not one.
+        let answer = answer_of(e);
+        let parsed = serde_json::from_str::<serde_json::Value>(&answer).ok().or_else(|| unbrowse_learn::trace::event_stream_json(&answer));
+        if let Some(parsed) = parsed {
+            let longest = longest_list(&parsed);
+            if longest >= 3 {
+                score += (longest as f64).ln_1p() * 1.5;
+                reasons.push(format!("its answer lists {longest} records"));
+            }
+        }
         // The same site often offers both: a call that answers with records a reader came for (names, prices) and one
         // that answers with identifiers. The first is the answer; the second is a hint at it.
 
@@ -1058,6 +1075,16 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
     out
 }
 
+
+
+/// The longest list anywhere in an answer: how many records the call actually carried.
+fn longest_list(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Array(a) => a.len().max(a.iter().map(longest_list).max().unwrap_or(0)),
+        serde_json::Value::Object(o) => o.values().map(longest_list).max().unwrap_or(0),
+        _ => 0,
+    }
+}
 
 /// Whether a call the page made as it loaded, with nothing typed, answers `goal`: it sends a value the url asked
 /// for (`?q=rust`), or its own path or its answer's keys say one of the goal's words. Answering with the most data
@@ -3118,6 +3145,16 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 #[cfg(test)]
 mod tests {
 
+    /// The call whose answer lists the records wins: a search of itineraries beside a call answering a few policies.
+    #[test]
+    fn the_longest_list_is_how_many_records_an_answer_carried() {
+        let search = serde_json::json!({"data": {"itineraryList": vec![1; 78], "head": {}}});
+        let policies = serde_json::json!({"policyList": vec![1; 3], "head": {}});
+        assert_eq!(longest_list(&search), 78);
+        assert_eq!(longest_list(&policies), 3);
+        assert_eq!(longest_list(&serde_json::json!({"a": "b"})), 0);
+    }
+
     /// A try that read nothing says nothing of the page: the route stays to be tried, but a site that refuses an empty
     /// profile costs a browser `PAGE_TRIES` times at most, however often the route is called.
     #[test]
@@ -3782,7 +3819,7 @@ mod tests {
         let mut stream = walked("POST", "https://air.example/restapi/FlightListSearchSSE", &events, false);
         stream.response_mime = "text/event-stream".into();
         assert!(is_candidate(&stream, "air.example"));
-        assert_eq!(candidate(0, &stream).keys, ["3 items"]);
+        assert_eq!(candidate(0, &stream).keys, ["flights"], "the last event carries the answer's keys");
         let mut chatter = walked("POST", "https://air.example/restapi/notify", "event: ping\ndata: still here\n\n", false);
         chatter.response_mime = "text/event-stream".into();
         assert!(!is_candidate(&chatter, "air.example"), "a stream that holds no data answers nothing");
