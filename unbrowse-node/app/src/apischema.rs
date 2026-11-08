@@ -83,6 +83,7 @@ pub fn types() -> Map<String, Value> {
             ] }),
         ),
         ("CardLimit", all(json!({ "card": s(), "site": s(), "per_payment": num(), "per_day": num(), "day": int(), "spent": num() }))),
+        ("CardCodes", all(json!({ "on": yes(), "forgotten": list(s()) }))),
         (
             "LinkPreview",
             obj(json!({ "link": s(), "site": s(), "entry": s(), "routes": list(r("Route")), "checked": yes(), "unavailable": s(), "next": s() }),
@@ -201,7 +202,9 @@ pub fn types() -> Map<String, Value> {
         ("Login", obj(json!({ "ref": s(), "site": s(), "code": s() }), &["ref", "site"])),
         (
             "Card",
-            all(json!({ "label": s(), "last4": s(), "number": s(), "expiry": s(), "month": s(), "year": s(), "yy": s(), "cvv": s(), "name": s() })),
+            // `cvv` only for a card kept with its security code, which the vault keeps only when the owner chose to (#185).
+            obj(json!({ "label": s(), "last4": s(), "number": s(), "expiry": s(), "month": s(), "year": s(), "yy": s(), "cvv": s(), "name": s() }),
+                &["label", "last4", "number", "expiry", "month", "year", "yy", "name"]),
         ),
         // ---- the owner's commands ----
         ("Identity", all(json!({ "address": s(), "created": yes() }))),
@@ -483,7 +486,7 @@ pub fn settings(taking: bool) -> Value {
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes, "fetch_browser": yes, "headless_only": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "auto_stake_unb": num, "check_budget_usdc": num,
-        "gas_reserve_usdc": num, "claim_gas_share": num, "witness": yes, "bounty_auto": yes
+        "gas_reserve_usdc": num, "claim_gas_share": num, "witness": yes, "bounty_auto": yes, "keep_card_codes": yes
     });
     if taking {
         return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);

@@ -88,8 +88,7 @@ pub(super) async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool)
     // A passed use of an entry the owner gave its word to release a bounty on is its named call (R8.26).
     let line = crate::autobounty::write_use(node.keys.as_ref(), held, a.index, u.epoch, u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
     let mut note = None;
-    // To the node that served the body, which keeps and claims it (R3.22); the contributor's own when none is named. A
-    // contributor that is an owner's wallet runs no node of its own: its nodes serve and claim for it (spec §76.2 item 1).
+    // To the node that served the body, which keeps and claims it (R3.22); the contributor's own when none is named.
     let to = u.server.unwrap_or(u.contributor);
     let mut sent = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{to:#x}")).await;
     if sent.is_err() && to != u.contributor {
@@ -326,14 +325,14 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let cards = vault::cards_in(&route, &inputs);
     if !cards.is_empty() {
-        vault::check_cards(&route, &inputs).map_err(|e| (StatusCode::FORBIDDEN, e))?;
+        vault::check_cards(&route, &inputs, store::load_settings().keep_card_codes).map_err(|e| (StatusCode::FORBIDDEN, e))?;
         // A call that pays with a card waits for the owner unless it fits their limit (spec §103); no approval carries
         // over to the next call.
         approve_route_payment(node, a, &route, &inputs, &cards, &keep).await?;
     }
     // The vault's passwords for the route's site, so an answer that shows one says its name (`run::call_with`).
     crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), keys).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let inputs = vault::fill_inputs(&keep, keys, &route, &inputs, !cards.is_empty())
+    let inputs = vault::fill_inputs(&keep, keys, &route, &inputs, !cards.is_empty(), store::load_settings().keep_card_codes)
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
     let who = a.name.clone();
     let started = run::CallEvent::start(&route, &a.name, Some(a.index));

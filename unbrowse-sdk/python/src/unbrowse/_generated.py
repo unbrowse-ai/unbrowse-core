@@ -320,7 +320,7 @@ class Candidates(TypedDict):
     routes: List[Candidate]
 
 
-class Card(TypedDict):
+class _CardRequired(TypedDict):
     label: str
     last4: str
     number: str
@@ -328,8 +328,16 @@ class Card(TypedDict):
     month: str
     year: str
     yy: str
-    cvv: str
     name: str
+
+
+class Card(_CardRequired, total=False):
+    cvv: str
+
+
+class CardCodes(TypedDict):
+    on: bool
+    forgotten: List[str]
 
 
 class CardLimit(TypedDict):
@@ -1246,6 +1254,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     claim_gas_share: float
     witness: bool
     bounty_auto: bool
+    keep_card_codes: bool
 
 
 class SearchArgs(TypedDict, total=False):
@@ -1297,6 +1306,7 @@ class _SettingsRequired(TypedDict):
     claim_gas_share: float
     witness: bool
     bounty_auto: bool
+    keep_card_codes: bool
 
 
 class Settings(_SettingsRequired, total=False):
@@ -1671,6 +1681,7 @@ OWNER_WEB: Dict[str, str] = {
     "hold_route": "sent",
     "identity": "sent",
     "import_session": "never",
+    "keep_card_codes": "sent",
     "leave": "sent",
     "link_message": "sent",
     "link_start": "sent",
@@ -1962,6 +1973,10 @@ class OwnerCommands:
     def import_session(self, host: str) -> ImportSessionResult:
         """Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept."""
         return self.command("import_session", {"host": host})
+
+    def keep_card_codes(self, on: Optional[bool] = None) -> CardCodes:
+        """Whether the vault keeps card security codes (#185), off until the owner turns it on. Card rules (PCI DSS) forbid keeping a code after a payment is authorised, even encrypted. Off, a card is kept with no code and a checkout asks the owner to type it; on, a card added from then on keeps its code, and an agent pays with it where a checkout asks, a route call too. Turning it on asks the owner first; turning it off forgets every kept code at once. `on` sets it; null only reads it. Answers whether it is on and the cards whose code it just forgot."""
+        return self.command("keep_card_codes", _args({}, on=on))
 
     def leave(self) -> LeftNetwork:
         """Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves; the stake leaves the bond after the unbonding delay (claims.unbond), and the node pays the UNB back to the wallet by itself. Stake frozen by a fraud proof must be settled first."""
