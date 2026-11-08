@@ -5,9 +5,6 @@ const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 
-/// The film's paper, 512 pixels square, drawn at twice that: the ground the window sits on.
-pub const paper = @embedFile("art_paper");
-
 pub const Mood = enum { neutral, happy, sleepy, nervous, surprised, idea, thinking, proud, determined };
 
 const moods = [_][]const u8{
