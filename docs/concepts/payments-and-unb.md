@@ -68,41 +68,25 @@ nothing (R6.1).
 
 ## Bounties
 
-A bounty is a **bounty stake**: UNB a holder locks on a route that doesn't exist yet, for an intent it wants answered
-("index facebook"). This is the one bounty kind of spec §80 (papers PR lekt9/unbrowse-papers#46, merged); the reserve bounties, launch sponsorship and USDC bounties before it are retired.
+A bounty is a **pledge**: UNB a holder locks on a site no route serves yet, for the use it wants ("index facebook").
+This is the one bounty kind of spec §80, made the plain pledge by the owner on 8 November 2026; the reserve bounties,
+launch sponsorship, USDC bounties, reports and repairs before it are retired.
 
-- **Posting.** Anyone holding UNB posts any multiple of **1,000 UNB**. No fee, no deadline; stakes on one intent stack,
-  each keeping its poster (R8.1 to R8.3). There is no reserve or founder pool: the founder posts as any holder (R8.12).
-- **Reporting.** A builder names its live entry against one bounty stake. Nobody judges it. A builder holds one live
-  report per stake (R8.4).
-- **Release.** Only the poster's named call releases its stake: a passed paid call to that entry whose signed receipt
-  line names the stake and the report. The stake is released when that line is claimed. A call that names nothing
-  releases nothing, nobody else's calls count, and a declined report is never released (R8.26, R8.31, spec §84).
-- **The split** of a stake `x` (R8.9, R8.10, R8.27): the builder's part, **50%** (`bounty.builder_share`), less
-  5% of `x` burned and 5% to the platform, is staked on the reported route in the builder's name: its bond, which leaves
-  only by unstaking and which a fraud proof forfeits (R8.10, R8.11). The other **50%** goes into the poster's bond, staked
-  on that route in its name: ordinary
-  route stake, earning from the route's pool while it checks, and taken back with `unstakeFrom`.
-- **Withdrawing** an unreleased stake waits the 30-epoch unstake period; a release due inside it still pays (R8.6).
-  Reports filed before the request still owe an answer, and one batch decline answers them all. Reports filed after it
-  neither hold the withdrawal up nor can burn the stake.
-- **A failed route** (its entry goes dark, or the builder is taken down or convicted): the poster's stake still on it
-  comes back to the bounty and moves on to the next reported route the poster verifies by use (R8.5). That is a release
-  of what remains: the next builder nets 40% of it, 5% burns, 5% to the platform, the rest stays staked on the new
-  route. A 20,000 UNB stake leaves 10,000, then 5,000, 2,500, 1,250.
-- **Fraud.** A verified builder's conviction burns none of the poster's bounty stake (R8.30, owner, 2 November 2026).
-- **Self-dealing** only moves the poster's own UNB, less the 10% burn and platform: it never profits (R8.29).
-- **Respond window** (R8.28, `bounty.respond_window` 30 epochs): a poster must verify or decline (free, public) each
-  report within 30 epochs, or its whole stake burns; anyone may call the burn.
-- **The node does these steps once the owner turns them on** (`bounty auto on`; spec §88, R8.32 to R8.35, off by default
-  since the security review of 4 November 2026, and the owner answers its own reports until then, told with 3 epochs
-  left), each judged by the owner's agent: it reports a
-  listed route the agent says does an open bounty's intent (skipping posters whose public record is mostly declines:
-  `bounty.skip_min_declines` 3, `bounty.skip_decline_share` 0.8); it releases the owner's bounty when the agent uses a
-  reported route and says it does, or declines the report when it says it doesn't; and it tells the agent when a report
-  has `bounty.answer_lead` 3 epochs left, then declines what is unanswered at the window's last epoch, so a stake never
-  burns by silence. The owner switches it off with `unbrowse-node bounty auto off` or in Settings. These are client
-  rules: nothing on chain changes.
+- **Pledging.** Anyone holding UNB, the treasury too, pledges any amount above zero on a site (`Bounties.pledge`). No
+  fee, no deadline. A pledge names the payer wallet whose use releases it: the pledger's own, or one that signed its
+  link. Each (site, payer wallet) is one record, its first pledger's, and pledges on it stack (R8.1 to R8.3). There is
+  no reserve or founder pool (R8.12).
+- **Release.** Builders do nothing beyond listing. When a claimed line counts (passed, paying at least the entry's fee
+  and more than nothing) and its payer has an open pledge on the site the entry's listing names, the pledge is released
+  to the entry's contributor on the entry's route. Nobody else's use releases it (R8.26).
+- **The split** of a pledge `x` (R8.9, R8.10, R8.27): the builder's part, **50%** (`bounty.builder_share`), less
+  5% of `x` burned and 5% to the platform, is staked on the route in the builder's name. The other **50%** is staked on
+  that route in the pledger's name. Both are ordinary route stake, earning from the route's pool while they count, and
+  leave only by unstaking (R8.11).
+- **Withdrawing** is at once, and only while no entry for the site is live (R8.6), so a pledger can't use a route and
+  then pull the pledge that would pay for it.
+- **A failed route** is not repaired: a better listing replaces it, through the site's ordinary bounty.
+- **Self-dealing** only moves the pledger's own UNB, less the 10% burn and platform: it never profits (R8.29).
 
 ## Getting started, in the papers
 

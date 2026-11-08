@@ -75,10 +75,10 @@ never to broken.
   every contributor's entry for the same endpoint competes under one id (R2.3). The code's entry id is
   `keccak256("unbrowse/entry/" ‖ route id)` (`chain::entry_id`), and a route id is the node's own (from its walk). So
   two contributors who learn the same endpoint list two unrelated entries.
-- **Credit goes to whoever listed the entry, not to the earliest root.** The contract records the first `listEntry` of
-  an entry id as its contributor (`listEntry`, `EntryTaken`). It never reads a listing or its root at claim time, and
-  there is no `correctCredit` (R2.18, R3.22). Copying is stopped on the client instead: a node refuses to list a body
-  it fetched from another contributor (`main.rs` `list_route`).
+- **Credit goes to the first listing shown, not to the earliest root.** `Listings` credits a content to the first
+  signed listing of it shown under a posted root, at its first claim, for good; a later listing changes nothing, and
+  there is no `correctCredit` (R2.18). A node refuses a listing of a content already credited to another contributor
+  (`listing::verify`).
 - **Signed-in routes.** The spec lists a route learned behind a sign-in like any other (R2.13). The code lists a route
   learned from the owner's own browsing as its recipe, with placeholders, once the node is on the network, and refuses any
   whose body would need a credential removed to be shared (`recipe::of_route`). A body that needs a cookie session is shared, and the caller's own session supplies it.

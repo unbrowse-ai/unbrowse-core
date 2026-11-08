@@ -67,28 +67,19 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 
 ### bounty
 
-Bounties (spec §80, `Bounties.sol`): UNB staked on a route that doesn't exist yet, released only by the poster's
-own passed paid call to a route a builder reports for it. Every command is **running node**: it sends a `bounty_*` owner
-command (§6), and the node signs with its own key, paying the gas; nothing is written by hand. On a network whose
-Settlement names no bounties (`LeanSettlement.bounties()` zero, the default deployment) each says so and sends nothing.
+Bounties (spec §80, docs/STAKE-ROUTES.md rule 2, `Bounties.sol`): UNB pledged on a site no route serves yet. A pledge is
+released by its pledger's own paid, passed call to a route for the site, as that call is claimed: 40% to the route's
+builder as its stake there, 5% burned, 5% to the platform, and half staked on the route in the pledger's name. Builders
+do nothing beyond listing. Every command is **running node**: it sends a `bounty_*` owner command (§6), and the node
+signs with its own key, paying the gas; nothing is written by hand. On a network whose Settlement names no bounties
+(`LeanSettlement.bounties()` zero) each says so and sends nothing.
 
 | Command | What it does and prints |
 |---|---|
-| `bounty post <intent…> <amount>` | Stakes `amount` UNB from the node's wallet on the intent (the words before it, `"index facebook"`), approving the bounties first when it must (`bounty_post`). The amount is a whole number of 1,000 UNB (`2000`, `20,000`); anything else is refused here, exit 2, before the node is asked. No fee, no deadline. Prints the stake's id, that each report must be answered within 30 epochs, and the transaction |
-| `bounty report <bounty id> <route>` | Reports a route this node lists (its id, or an entry id `0x…` of the wallet's) against that stake, as the answer to its intent (`bounty_report`). Refused for a route not listed yet, a stake that isn't open, or a stake this wallet already holds a live report on. Prints the report's id |
-| `bounty verify <bounty id> <report id>` | The owner's word to release its open stake on that live report (`bounty_verify`): the node's next passed paid call from the owner's wallet to the report's entry names the stake and the report in its receipt line, and the stake is released when that line is claimed (spec §84). Nothing is sent now. A body this node keeps is fetched and paid for again for that call, and the node claims the named line itself. Half goes to the builder (5% of the stake burned and 5% to the platform from that half); the rest stays the owner's stake on the route (`unstake_route` takes it off). Refused for a report that isn't live (a declined report never releases) |
-| `bounty decline <bounty id> [report id]` | Declines the report named, or with none, every live report on the stake in one batch decline (`bounty_decline`): one transaction, free, final, public, and it stops those reports' silence burn |
-| `bounty withdraw <bounty id>` | The first time asks to withdraw (`requestWithdraw`) and prints the epoch it can be done from (30 epochs on); run again then, it takes the UNB back. Refused while a report filed before the ask is unanswered by a batch decline, saying so; reports filed after the ask don't hold it |
-| `bounty list [--mine] [--json]` | Every stake on the network, newest first (`--mine`: the owner's own), each with its amount, state, reports, silence deadline and withdrawal (`bounty_list`) |
-| `bounty show <bounty id> [--json]` | One stake (`bounty_show`): `--json` prints the `BountyView` record |
-| `bounty auto [on\|off]` | Whether the node takes the bounty steps for you (spec §88, `bounty_auto`), off until you turn it on: it reports a route it lists when your agent says the route does an open bounty's intent (skipping an intent whose open stakes all belong to posters with at least 3 declines that are at least 80% of the reports they answered); it releases your bounty when your agent makes a passed paid call to a reported entry and says its answer does the intent, and you allow it in the node's own question, once that call is claimed; it declines a report your agent says doesn't, on your yes too (only the agent the reply asked can answer, after its own call to that entry); it lists an unanswered report with 3 epochs of its window left in your agent's replies (`result.bounties.owed`, never as something to call) and the activity log; and at the window's last epoch it declines what is still unanswered, after trying any release your agent approved, so the stake never burns by silence. `off` stops all of it; the commands above work either way. With no argument it prints the state, which `bounty list` also prints first. Settings in both windows has the same switch (Answer bounties for me) |
-
-What the node asks its agent rides on a passed `unbrowse_do` or `unbrowse_call` result as `result.bounties`
-(`BountyAsks`: `judge`, `release`, `owed`, `next`), and the agent answers with `unbrowse_judge`: `intent` with verdict
-`right` or `wrong` for a route, or `bounty` and `report` for one of the owner's stakes (`unb judge <route> right
---bounty 4 --report 2`). Each is asked once: the node keeps what the agent said in
-`~/.unbrowse/<chain>/bounty-auto-<wallet>.json`. On a network whose Settlement names no bounties the node does none of
-this and says nothing.
+| `bounty pledge <site> <amount>` | Pledges `amount` UNB, any amount above zero, from the node's wallet on the site (`facebook.com`), released by the node's own use, approving the bounties first when it must (`bounty_pledge`). A zero or unreadable amount is refused here, exit 2, before the node is asked. No fee, no deadline; pledges on one site stack. Prints what releases it and the transaction |
+| `bounty withdraw <site>` | Takes the node's open pledge on the site back at once (`bounty_withdraw`), only while no route for the site is listed (`LeanSettlement.liveOn`). Once one is, the pledge stays until the node's own paid call to it releases it |
+| `bounty list [--mine] [--json]` | Every pledge on the network, newest first (`--mine`: the owner's own), each with its site, its pledger, the payer wallet whose use releases it, what is open and whether it can be withdrawn now (`bounty_list`, `PledgeView`) |
+| `bounty show <site> [--json]` | One site (`bounty_show`): what is pledged on it, each pledge and how many routes for it are listed; `--json` prints the `SiteBounty` record |
 
 ### domain
 
@@ -450,14 +441,10 @@ its own.
 | `agents_spend` | | Each agent's spend this epoch against its cap |
 | `claim_now` | | Claims every line at once, the lines it holds as a watchtower for other payers included |
 | `board` | | The leaderboard |
-| `bounty_post` | `{intent, amount}` | Stakes UNB (a whole number of 1,000) on an intent no route answers yet; answers a `BountyDone` with the stake's id |
-| `bounty_report` | `{id, route}` | Reports a route this node lists, or an entry id of the wallet's, for a stake's intent |
-| `bounty_verify` | `{id, report}` | Releases one of the owner's open stakes on the report named, with the owner's own claimed, passed paid call to its entry |
-| `bounty_decline` | `{id, report?}` | Declines through one report (it and every one before it), or every report counted |
-| `bounty_withdraw` | `{id}` | Asks to withdraw an open stake, or takes it back once the 30 epochs have passed and no counted report is undeclined |
-| `bounty_list` | `{mine?}` | Every stake as a `BountyView`: amount, state, reports, `silence_deadline`, `burnable`, `withdraw` (`none`, `waiting`, `blocked`, `ready`, `closed`) and `exit_at` |
-| `bounty_show` | `{id}` | One `BountyView` |
-| `bounty_auto` | `{on?}` | Whether the node takes the bounty steps for the owner (spec §88): `on` sets it, null reads it; answers `{on}` |
+| `bounty_pledge` | `{site, amount}` | Pledges any amount of UNB on a site, released by the owner's own use; answers a `BountyDone` (`did`: `pledged`) |
+| `bounty_withdraw` | `{site}` | Takes the owner's open pledge on a site back at once, while no route for the site is listed; answers a `BountyDone` (`did`: `withdrawn`) |
+| `bounty_list` | `{mine?}` | Every pledge as a `PledgeView`: `site`, `site_id`, `payer`, `pledger`, `mine`, `open`, `withdrawable` |
+| `bounty_show` | `{site}` | One site's `SiteBounty`: `site`, `site_id`, `open`, `live_entries` and its `pledges` |
 | `hands` | | Pages the owner can take |
 | `hands_watch` | `{site}` | Starts the live picture of a site's page |
 | `hands_stop` | | Stops it |
