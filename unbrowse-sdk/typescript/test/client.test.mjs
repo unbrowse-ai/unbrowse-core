@@ -79,6 +79,7 @@ function answer(req, body) {
         return [200, { how: "network", entry, result: { ...call, paid_usdc: 0.02, paid_unb: 0.02, network: { entry_id: entry.id, cached: false } } }];
       }
       if (body.goal === "an empty answer") return [200, null];
+      if (body.goal === "a new way") return [200, { how: "teleported", result: call }];
       if (body.goal === "search hotels") {
         const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, why: "1 route other contributors list for this site do this, but the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch" };
         return [200, { how: "browse", site: "hotels.example", page: "- searchbox [ref=e1]", why: "no call on the page answers the goal", network_skipped: skipped }];
@@ -648,4 +649,8 @@ test("an empty UNBROWSE_NODE counts as unset", () => {
   } finally {
     delete process.env.UNBROWSE_NODE;
   }
+});
+
+test("a do answer this client doesn't know is said as such, never read as a call", async () => {
+  await assert.rejects(node().do("a new way"), (e) => e.code === "unsupported" && /teleported/.test(e.message));
 });

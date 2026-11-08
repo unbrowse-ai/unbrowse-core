@@ -1,7 +1,7 @@
 {
   "name": "unbrowse",
   "version": "0.1.0",
-  "description": "Unbrowse on your machine: the node, its browser, the agent skill and the TypeScript client. Search, learn and call website routes, drive the node's browser by hand, and run the node as its owner.",
+  "description": "Unbrowse on your machine: the node, the agent skill and the TypeScript client. Search, learn and call website routes, drive the node's browser by hand, and run the node as its owner.",
   "license": "Apache-2.0",
   "type": "module",
   "main": "dist/index.js",

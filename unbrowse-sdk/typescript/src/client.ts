@@ -377,8 +377,11 @@ export class UnbrowseNode {
       };
       return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }) };
     }
+    // Called or learned: a route, and the call's answer. Anything else is a way the node answers that this client
+    // doesn't know yet, said as such rather than read as a call.
+    if ((r.how !== "called" && r.how !== "learned") || !r.route) throw errorFor(`the node answered do with how: ${String(r.how)}, which this client can't read: update it`, 0, "unsupported");
     return {
-      how: r.how === "learned" ? "learned" : "called",
+      how: r.how,
       route: toRoute(r.route),
       result: toCall<T>(r.result),
       pickedBy: str(r.picked_by),
