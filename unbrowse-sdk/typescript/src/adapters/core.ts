@@ -2,7 +2,7 @@
 // (ai-sdk.ts, langchain.ts, mastra.ts, openai-agents.ts) only wraps these in its framework's tool type.
 import { UnbrowseNode, type UnbrowseNodeOptions } from "../client.js";
 import { UnbrowseError } from "../http.js";
-import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs } from "../generated.js";
+import type { AgentPrimitives, PrimitiveArgs } from "../generated.js";
 import { TOOLS, type ToolName, type ToolSpec } from "./tools.js";
 
 export { TOOLS, type ToolName, type ToolSpec, type InputSchema } from "./tools.js";
@@ -42,8 +42,8 @@ export function chosen(opts: UnbrowseToolsOptions = {}): ToolSpec[] {
 
 // A node without a browser can still call the routes it has and other contributors' routes; only walking a page it
 // hasn't learned needs one. A node that has the browser add-on names the case itself (`code: "browser_missing"` in its
-// answer, which an SDK that knows the code raises as BrowserMissingError and an older one as a 422) and says how to get
-// the browser (`install`); an older node says it only in its words, which the pattern catches.
+// answer) and says how to get the browser (`install`); an older node
+// says it only in its words, which the pattern catches.
 const NO_BROWSER = /has no browser|downloading its browser/i;
 const STILL = "unbrowse_do still calls the routes the node has, and routes other contributors list for the site";
 
@@ -57,8 +57,8 @@ function browserHint(e: UnbrowseError): string {
 /** A thrown error as the tool's answer, so the model reads what went wrong instead of the run crashing. */
 export function toolError(e: unknown): ToolError {
   if (e instanceof UnbrowseError) {
-    const named = (e.body as { code?: unknown } | undefined)?.code === "browser_missing";
-    const missing = named || e.name === "BrowserMissingError" || e.code === "browser_missing" || NO_BROWSER.test(e.message);
+    // The node's code, which raises BrowserMissingError; or, from an older node, its words.
+    const missing = e.code === "browser_missing" || NO_BROWSER.test(e.message);
     return { error: e.message, code: missing ? "browser_missing" : e.code, ...(missing && { hint: browserHint(e) }) };
   }
   return { error: e instanceof Error ? e.message : String(e), code: "error" };
@@ -87,8 +87,7 @@ export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown
     // names is one of this client's.
     if ("session" in spec.inputSchema.properties) args.session = args.session ? `${node.session}:${args.session}` : node.session;
     const tool = spec.name as keyof AgentPrimitives;
-    const req = primitiveRequest(tool, args as PrimitiveArgs<typeof tool>);
-    return await node.request(req.method, req.path, req.body);
+    return await node.primitive(tool, args as PrimitiveArgs<typeof tool>);
   } catch (e) {
     return toolError(e);
   }

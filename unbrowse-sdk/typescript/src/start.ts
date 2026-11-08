@@ -3,12 +3,10 @@
 // a goal needs it (or never, when its owner says so).
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { binDir, platformPackage } from "./cli.js";
-import { UnbrowseNode, type Started, type UnbrowseNodeOptions } from "./client.js";
-import { env, errorFor, trimBase } from "./http.js";
+import type { UnbrowseNodeOptions } from "./client.js";
+import { env, errorFor, noAgentToken, trimBase } from "./http.js";
 import { nodeHome, nodePort } from "./local.js";
+import { nodeProgram, platformPackage } from "./programs.js";
 
 export type StartOptions = Omit<UnbrowseNodeOptions, "autoStart"> & {
   /** The node's home (`UNBROWSE_HOME`) for a node this starts. Defaults to the environment's, else `~/.unbrowse`. */
@@ -25,15 +23,14 @@ export type StartOptions = Omit<UnbrowseNodeOptions, "autoStart"> & {
   output?: "ignore" | "inherit";
 };
 
-/** The `unbrowse-node` program on this machine: `program`, else `UNBROWSE_BIN`'s, else the platform package's. */
-export function nodeProgram(program?: string): string | undefined {
-  const name = process.platform === "win32" ? "unbrowse-node.exe" : "unbrowse-node";
-  const dir = binDir();
-  return [program, dir && join(dir, name)].find((p): p is string => !!p && existsSync(p));
-}
+/** The node process a client started, which `close()` stops. */
+export type Started = { stop(): Promise<void>; exited(): boolean };
+
+/** Where the node is, a token for it, and the process to stop when this started it. */
+export type Found = { baseUrl: string; token: string; started: Started | null };
 
 /** Whether anything answers HTTP at `base`. */
-async function answers(base: string, f: typeof fetch): Promise<boolean> {
+async function nodeAnswers(base: string, f: typeof fetch): Promise<boolean> {
   try {
     const r = await f(`${base}/v1/node/proof?challenge=${"00".repeat(32)}`, { signal: AbortSignal.timeout(2_000) });
     await r.arrayBuffer();
@@ -46,7 +43,7 @@ async function answers(base: string, f: typeof fetch): Promise<boolean> {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** The last lines a node this started wrote, for an error that says why it didn't come up. */
-function tail(child: ChildProcess): () => string {
+function lastLines(child: ChildProcess): () => string {
   const lines: string[] = [];
   const keep = (b: Buffer) => {
     lines.push(...b.toString("utf8").split("\n").filter((l) => l.trim()));
@@ -79,10 +76,10 @@ async function agentToken(program: string, nodeEnv: NodeJS.ProcessEnv, deadline:
   }
 }
 
-/** Starts `program` with no window and answers how to stop it. */
-function launch(program: string, nodeEnv: NodeJS.ProcessEnv, output: "ignore" | "inherit"): { said: () => string; exited: () => boolean; started: Started } {
+/** Starts `program` with no window: what it last wrote, and the process, to stop. */
+function launch(program: string, nodeEnv: NodeJS.ProcessEnv, output: "ignore" | "inherit"): { wrote: () => string; started: Started } {
   const child = spawn(program, [], { env: nodeEnv, stdio: output === "inherit" ? "inherit" : ["ignore", "pipe", "pipe"] });
-  const said = tail(child);
+  const wrote = lastLines(child);
   let exited = false;
   child.on("exit", () => (exited = true));
   child.on("error", () => (exited = true));
@@ -103,44 +100,48 @@ function launch(program: string, nodeEnv: NodeJS.ProcessEnv, output: "ignore" | 
     await gone;
     clearTimeout(late);
   };
-  return { said, exited: () => exited, started: { stop, exited: () => exited } };
+  return { wrote, started: { stop, exited: () => exited } };
 }
 
 /**
  * Finds the node a client talks to, starting one when none answers: its address, a token for it, and the process to
  * stop when this started it. @internal
  */
-export async function bring(opts: StartOptions = {}): Promise<{ baseUrl: string; token?: string; started: Started | null }> {
+export async function findOrStart(opts: StartOptions = {}): Promise<Found> {
   const home = opts.home ?? nodeHome();
   const port = opts.port ?? nodePort(home);
-  const baseUrl = trimBase(opts.baseUrl ?? (opts.home || opts.port ? `http://127.0.0.1:${port}` : env("UNBROWSE_NODE") ?? `http://127.0.0.1:${port}`));
+  // A home or port named here is the node to use; else the environment's address, else this machine's on its port.
+  const named = opts.baseUrl ?? (opts.home || opts.port ? undefined : env("UNBROWSE_NODE"));
+  const baseUrl = trimBase(named ?? `http://127.0.0.1:${port}`);
   const f = opts.fetch ?? globalThis.fetch.bind(globalThis);
   const deadline = Date.now() + (opts.readyTimeoutMs ?? 60_000);
   const program = nodeProgram(opts.program);
   const nodeEnv: NodeJS.ProcessEnv = { ...process.env, UNBROWSE_HOME: home, ...(opts.port && { UNBROWSE_PORT: String(opts.port) }), ...opts.env };
   let started: Started | null = null;
-  if (!(await answers(baseUrl, f))) {
+  if (!(await nodeAnswers(baseUrl, f))) {
     if (!program) {
       throw errorFor(
-        `no node answers at ${baseUrl}, and there's no unbrowse-node here to start: install Unbrowse (npm install -g unbrowse, or pip install unbrowse; ${platformPackage()} brings the node for this machine), or set UNBROWSE_BIN to the folder that holds unbrowse-node`,
+        opts.program !== undefined
+          ? `no node answers at ${baseUrl}, and there's no node program at ${opts.program} to start`
+          : `no node answers at ${baseUrl}, and there's no unbrowse-node here to start: install Unbrowse (npm install -g unbrowse, or pip install unbrowse; ${platformPackage()} brings the node for this machine), or set UNBROWSE_BIN to the folder that holds unbrowse-node`,
         0,
         "unreachable",
       );
     }
     const l = launch(program, nodeEnv, opts.output ?? "ignore");
     started = l.started;
-    while (!(await answers(baseUrl, f))) {
-      const gone = l.exited();
-      if (gone && (await answers(baseUrl, f))) break;
+    while (!(await nodeAnswers(baseUrl, f))) {
+      const gone = l.started.exited();
+      if (gone && (await nodeAnswers(baseUrl, f))) break;
       if (gone || Date.now() > deadline) {
         await l.started.stop();
-        const why = l.said();
+        const why = l.wrote();
         throw errorFor(`the node at ${program} didn't come up at ${baseUrl}${why ? `:\n${why}` : ""}`, 0, "unreachable");
       }
       await sleep(250);
     }
     // Two starters: this one's node lost the port and exited, and what answers is the other's, not this one's to stop.
-    if (l.exited()) {
+    if (l.started.exited()) {
       await l.started.stop();
       started = null;
     }
@@ -156,16 +157,6 @@ export async function bring(opts: StartOptions = {}): Promise<{ baseUrl: string;
       throw e;
     }
   }
-  if (!token) {
-    throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)", 401, "unauthorized");
-  }
+  if (!token) throw noAgentToken();
   return { baseUrl, token, started };
-}
-
-/** The node on this machine, started when none is running (`Unbrowse.start`). */
-export async function start(opts: StartOptions = {}): Promise<UnbrowseNode> {
-  const found = await bring(opts);
-  const node = new UnbrowseNode({ ...opts, baseUrl: found.baseUrl, token: found.token });
-  node.adopt(found.baseUrl, found.token, found.started, opts);
-  return node;
 }

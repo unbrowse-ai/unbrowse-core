@@ -60,6 +60,11 @@ function answer(req, body) {
       }
       return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] }] }];
     case "POST /v1/do": {
+      // A node from before pages reads past them: "search HN stories" is answered here as such a node would.
+      if (Array.isArray(body.pages) && body.goal !== "search HN stories") {
+        const pages = body.pages.map((p, i) => ({ url: p.url, how: "called", ms: 40 + i, ok: true, route_id: "coin-price", data: { price: i + 1, goal: p.goal ?? body.goal, inputs: { ...body.inputs, ...p.inputs } } }));
+        return [200, { how: "pages", ms: 95, count: { called: pages.length }, pages, fields: { "coin-price": [{ path: "volume", kind: "number", example: "12" }] }, pending: [] }];
+      }
       if (!body.goal) return [400, { error: "say what you want in goal, e.g. 'search Hacker News stories'" }];
       const hn = { id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] };
       const call = { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q ?? "rust" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" };
@@ -113,6 +118,10 @@ function answer(req, body) {
       }];
     case "POST /v1/routes/hn-search/judge": {
       if (!["right", "wrong"].includes(body.verdict)) return [400, { error: "verdict is right or wrong" }];
+      if (body.intent || body.bounty) {
+        const answered = { route_id: "hn-search", intent_id: body.intent ?? null, bounty: body.bounty ?? null, report: body.report ?? null, does: body.verdict === "right" };
+        return [200, { answered, next: "Reported for the bounty." }];
+      }
       const hn = { id: "hn-search", site: "hn.algolia.com", what: body.what ?? "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] };
       const wrong_pages = body.verdict === "wrong" && body.url ? [{ page: "https://hn.algolia.com/?q=x", why: body.why }] : [];
       return [200, { route: hn, judged: { wrong_pages, named: !!body.what, fields: body.fields ?? [] }, next: "unbrowse_do with your goal and this url now passes the route over" }];
@@ -156,7 +165,11 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
 });
 
-after(() => server.close());
+// Idle keep-alive connections would hold the server open past the last test.
+after(() => {
+  server.closeAllConnections();
+  server.close();
+});
 
 const node = () => new UnbrowseNode({ token: TOKEN, baseUrl: base + "/" });
 const last = () => seen[seen.length - 1];
@@ -519,4 +532,63 @@ test("every primitive the node has is reachable from the SDK", async () => {
       assert.ok(seen.slice(before).some((r) => r.method === p.method && new URL(r.url, "http://x").pathname === want), `${m}() reaches ${p.method} ${want}`);
     }
   }
+});
+
+test("doPages asks for many pages in one call and answers each in the client's names", async () => {
+  const r = await node().doPages("get a coin's price", ["https://coins.example/btc", { url: "https://coins.example/eth", goal: "get ether's price", inputs: { days: 7 } }], { inputs: { currency: "usd" }, fields: ["volume"] });
+  assert.equal(last().url, "/v1/do");
+  assert.deepEqual(last().body.pages, [{ url: "https://coins.example/btc" }, { url: "https://coins.example/eth", goal: "get ether's price", inputs: { days: "7" } }]);
+  assert.deepEqual([last().body.inputs, last().body.fields, typeof last().body.session], [{ currency: "usd" }, ["volume"], "string"]);
+  assert.equal(last().body.url, undefined, "pages go in place of url");
+  assert.deepEqual(r.pages.map((p) => [p.url, p.routeId, p.data.price]), [["https://coins.example/btc", "coin-price", 1], ["https://coins.example/eth", "coin-price", 2]]);
+  assert.deepEqual(r.pages[1].data.inputs, { currency: "usd", days: "7" });
+  assert.deepEqual(r.fields, { "coin-price": [{ path: "volume", kind: "number", example: "12" }] });
+  assert.deepEqual([r.ms, r.pending, r.pages[0].error, r.pages[0].routeFailed], [95, [], null, null]);
+});
+
+test("doPages refuses a node that answers one page as do does", async () => {
+  await assert.rejects(node().doPages("search HN stories", ["https://hn.algolia.com/?q=x"]), (e) => e.code === "unsupported" && /from before do's pages/.test(e.message));
+});
+
+test("a bounty is answered in the node's own record, and a judgment is never read as one", async () => {
+  const a = await node().answerBounty({ routeId: "hn-search", verdict: "right", intent: "0x0i" });
+  assert.deepEqual(last().body, { verdict: "right", intent: "0x0i" });
+  assert.deepEqual(a.answered, { route_id: "hn-search", intent_id: "0x0i", bounty: null, report: null, does: true });
+  const r = await node().answerBounty({ routeId: "hn-search", verdict: "wrong", bounty: 4, report: 9 });
+  assert.deepEqual([r.answered.bounty, r.answered.report, r.answered.does], [4, 9, false]);
+  await assert.rejects(node().answerBounty({ routeId: "hn-search", verdict: "right" }), (e) => e.code === "unsupported");
+});
+
+test("setting baseUrl sends the next request there", async () => {
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: "http://127.0.0.1:9" });
+  n.baseUrl = base + "/";
+  assert.equal(n.baseUrl, base);
+  assert.equal((await n.whoami()).node, "lewis-mac");
+  assert.equal(n.mcpServer().url, `${base}/mcp`);
+});
+
+test("a framework tool keeps a call off the browser only where the node can keep it", async () => {
+  const { runTool, TOOLS } = await import("../dist/adapters/core.js");
+  const before = seen.length;
+  const old = new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base });
+  const r = await runTool(old, TOOLS.do, { goal: "search HN stories", browser: "never" });
+  assert.equal(r.code, "unsupported");
+  assert.ok(!seen.slice(before).some((x) => x.url.startsWith("/v1/do")), "nothing was sent to the old node's do");
+  const ok = await runTool(node(), TOOLS.do, { goal: "search HN stories", inputs: { q: "rust" }, browser: "never" });
+  assert.equal(ok.how, "called");
+  assert.equal(last().body.browser, "never");
+});
+
+test("one message says a token is missing, wherever it's found missing", async () => {
+  const n = new UnbrowseNode({ baseUrl: base });
+  const said = [];
+  await n.whoami().catch((e) => said.push(e.message));
+  try {
+    n.mcpServer();
+  } catch (e) {
+    said.push(e.message);
+  }
+  assert.equal(said.length, 2);
+  assert.equal(said[0], said[1]);
+  assert.match(said[0], /Unbrowse app, Wallet, New agent key/);
 });
