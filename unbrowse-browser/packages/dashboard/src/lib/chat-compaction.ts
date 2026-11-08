@@ -2,8 +2,8 @@
  * What the chat keeps after the server compacted a turn. The server rebuilds
  * the model's context from the messages the browser sends, and holds nothing
  * between turns, so its summary lasts past one turn only if the browser sends
- * it back. The summary travels as a `system` message in the shape the server
- * built for that turn (`handle_chat_request` in cli/src/native/stream/chat.rs).
+ * it back. The server writes that `system` message itself and the browser keeps
+ * it as sent (`handle_chat_request` in cli/src/native/stream/chat.rs).
  */
 
 export interface ChatMessage {
@@ -35,10 +35,11 @@ export function compactMessages<M extends ChatMessage>(messages: M[]): M[] | nul
   if (reply < 0) return null;
 
   const meta = messages[reply].metadata as
-    | { compacted?: boolean; summary?: unknown; keepLastN?: unknown }
+    | { compacted?: boolean; summaryMessage?: { role?: unknown; parts?: unknown }; keepLastN?: unknown }
     | undefined;
   if (!meta?.compacted || typeof meta.keepLastN !== "number") return null;
-  if (typeof meta.summary !== "string" || !meta.summary) return null;
+  const sent = meta.summaryMessage;
+  if (sent?.role !== "system" || !Array.isArray(sent.parts) || sent.parts.length === 0) return null;
 
   const id = `${COMPACTION_PREFIX}${messages[reply].id}`;
   if (messages.some((m) => m.id === id)) return null;
@@ -46,10 +47,6 @@ export function compactMessages<M extends ChatMessage>(messages: M[]): M[] | nul
   const firstKept = reply - meta.keepLastN;
   if (firstKept <= 0) return null;
 
-  const summary = {
-    id,
-    role: "system",
-    parts: [{ type: "text", text: `[Conversation summary]\n${meta.summary}` }],
-  } as unknown as M;
+  const summary = { ...sent, id } as unknown as M;
   return [summary, ...messages.slice(firstKept)];
 }

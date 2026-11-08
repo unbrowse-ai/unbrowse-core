@@ -69,11 +69,6 @@ const SUPPORTED_ENGINES = ["chrome", "lightpanda", "obscura"] as const;
 const BROWSER_OPTIONS: { id: string; label: string; engine?: string; provider?: string }[] = [
   { id: "chrome", label: "Chrome", engine: "chrome" },
   { id: "lightpanda", label: "Lightpanda", engine: "lightpanda" },
-  { id: "agentcore", label: "AgentCore", provider: "agentcore" },
-  { id: "browserbase", label: "Browserbase", provider: "browserbase" },
-  { id: "browserless", label: "Browserless", provider: "browserless" },
-  { id: "browser-use", label: "Browser Use", provider: "browser-use" },
-  { id: "kernel", label: "Kernel", provider: "kernel" },
 ];
 
 function BrandLogo({ name, logos }: { name: string; logos: Record<string, string> }) {

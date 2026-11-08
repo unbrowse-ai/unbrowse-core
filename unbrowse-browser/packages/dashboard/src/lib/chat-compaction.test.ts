@@ -7,6 +7,12 @@ const say = (id: string, role = "user"): ChatMessage => ({
   parts: [{ type: "text", text: id }],
 });
 
+/** The message the server writes for a summary. */
+const summaryMessage = (summary: string) => ({
+  role: "system",
+  parts: [{ type: "text", text: `[Conversation summary]\n${summary}` }],
+});
+
 /** A conversation of `count` messages, then the reply that carried the compaction. */
 function afterCompaction(count: number, keepLastN: number, summary = "The user is buying a ticket."): ChatMessage[] {
   const sent = Array.from({ length: count }, (_, i) => say(`m${i}`, i % 2 ? "assistant" : "user"));
@@ -16,7 +22,7 @@ function afterCompaction(count: number, keepLastN: number, summary = "The user i
       id: "reply",
       role: "assistant",
       parts: [{ type: "text", text: "done" }],
-      metadata: { compacted: true, summary, keepLastN },
+      metadata: { compacted: true, summaryMessage: summaryMessage(summary), keepLastN },
     },
   ];
 }
@@ -24,10 +30,9 @@ function afterCompaction(count: number, keepLastN: number, summary = "The user i
 const textOf = (m: ChatMessage) => (m.parts[0] as { text: string }).text;
 
 describe("a compacted conversation", () => {
-  test("the next turn carries the summary the server wrote", () => {
+  test("the next turn carries the summary message the server wrote, as it wrote it", () => {
     const next = compactMessages(afterCompaction(20, 5))!;
-    expect(next[0].role).toBe("system");
-    expect(textOf(next[0])).toBe("[Conversation summary]\nThe user is buying a ticket.");
+    expect(next[0]).toEqual({ id: "compaction-reply", ...summaryMessage("The user is buying a ticket.") });
   });
 
   test("every message the server kept stays, with the reply after them", () => {
@@ -47,7 +52,7 @@ describe("a compacted conversation", () => {
       id: "reply-2",
       role: "assistant",
       parts: [{ type: "text", text: "ok" }],
-      metadata: { compacted: true, summary: "second", keepLastN: 2 },
+      metadata: { compacted: true, summaryMessage: summaryMessage("second"), keepLastN: 2 },
     };
     const next = compactMessages([...first, say("ask"), later])!;
     expect(next.map((m) => m.id)).toEqual(["compaction-reply-2", "reply", "ask", "reply-2"]);

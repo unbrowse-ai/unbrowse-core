@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
+  chatsToForget,
   CLOSE_LIMIT_MS,
   LISTED_WITHIN_MS,
   START_LIMIT_MS,
   endSession,
   nextActivePort,
-  omitPorts,
+  omitKeys,
   settleClosing,
   settlePending,
   stalePorts,
@@ -102,20 +103,30 @@ describe("the session on screen", () => {
 
 describe("what is cached by port", () => {
   test("a port that left the list is forgotten", () => {
-    expect(stalePorts({ 1: "a", 2: "b" }, [{ session: "b", port: 2 }]).stale).toEqual([1]);
+    expect(stalePorts({ 1: "a", 2: "b" }, [{ session: "b", port: 2 }]).gone).toEqual([{ session: "a", port: 1 }]);
   });
 
   test("a port taken by another session is forgotten", () => {
-    expect(stalePorts({ 1: "a" }, [{ session: "new", port: 1 }]).stale).toEqual([1]);
+    expect(stalePorts({ 1: "a" }, [{ session: "new", port: 1 }]).gone).toEqual([{ session: "a", port: 1 }]);
   });
 
   test("a session keeping its port keeps its cache", () => {
-    expect(stalePorts({ 1: "a" }, [{ session: "a", port: 1 }]).stale).toEqual([]);
+    expect(stalePorts({ 1: "a" }, [{ session: "a", port: 1 }]).gone).toEqual([]);
   });
 
   test("the rest of the cache stands", () => {
-    const cache = { 1: "chrome", 2: "lightpanda" };
-    expect(omitPorts(cache, [1])).toEqual({ 2: "lightpanda" });
-    expect(omitPorts(cache, [3])).toBe(cache);
+    const cache: Record<number, string> = { 1: "chrome", 2: "lightpanda" };
+    expect(omitKeys(cache, [1])).toEqual({ 2: "lightpanda" });
+    expect(omitKeys(cache, [3])).toBe(cache);
+  });
+});
+
+describe("what is kept for a session that is gone", () => {
+  test("its chat goes with it", () => {
+    expect(chatsToForget([{ session: "a", port: 1 }], new Set(["b"]))).toEqual(["a"]);
+  });
+
+  test("a session back under its name on a new port keeps its chat", () => {
+    expect(chatsToForget([{ session: "a", port: 1 }], new Set(["a"]))).toEqual([]);
   });
 });
