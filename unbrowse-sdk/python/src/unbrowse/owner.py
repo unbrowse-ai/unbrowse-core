@@ -12,7 +12,7 @@ from . import _generated as wire
 from ._generated import OwnerCommands
 from .client import DEFAULT_NODE, _send, error_for
 
-# A call the owner runs may heal by walking the site again: it can take minutes.
+# A call the owner runs may walk the site for a fresh session, or learn a broken route again: it can take minutes.
 DEFAULT_TIMEOUT = float(wire.CALL_WAIT_SECS)
 
 # ``bounty.minimum``: a bounty stake is a whole number of this many UNB (spec §80, ``Bounties.UNIT``).

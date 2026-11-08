@@ -48,11 +48,11 @@ pub struct CallResult {
     /// browserless work is judged by: a warm route should answer with this false.
     #[serde(default)]
     pub browser: bool,
-    /// The call failed in a way a fresh walk of the route's page could mend: the site answered something the route
-    /// no longer reads. A caller learns the page again from scratch (`api::call`); the call itself never changes the
-    /// route.
+    /// The call failed on every rung of the session ladder, on an answer that says the route no longer reads the site
+    /// (`unbrowse_learn::client::spent_by`): evidence the route is broken, which its caller weighs (`api::call::broken`).
+    /// The call itself never changes the route.
     #[serde(skip)]
-    pub mendable: bool,
+    pub spent: bool,
     /// The rung of the session ladder the call answered on, when it needed more than the cookies the jar held: a
     /// session recomputed from the route's page, a sign-in, or the browser (`unbrowse_learn::client::Session`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,8 +192,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         return Err(format!("{} is a login from this node's vault: only its owner or an agent of theirs can call with it", i.name));
     }
     let t0 = Instant::now();
-    // Whether a fresh walk of the route's page could mend the failure (`CallResult::mendable`).
-    let mut mendable = false;
+    // Whether the failure is evidence the route is broken (`CallResult::spent`).
+    let mut spent = false;
     // The rung of the session ladder past the jar that answered, if one did.
     let mut session = None;
     // Whether a route this node didn't learn opened its browser to mint its own session: the owner's setting let it,
@@ -276,7 +276,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         browser_used = client.used_browser();
         foreign_minted = !own && browser_used;
-        mendable = answer.as_ref().err().is_some_and(unbrowse_learn::client::a_walk_can_mend);
+        spent = answer.is_err() && client.spent();
         session = client.answered_on().filter(|s| *s != unbrowse_learn::client::Session::Stored);
         if let Err(unbrowse_learn::ReplayError::Refused(why) | unbrowse_learn::ReplayError::RefusedHop(why)) = &answer {
             refused = Some(why.clone());
@@ -374,21 +374,39 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         tx: None,
         note: whole,
     });
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, mendable: mendable && !ok, session })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, spent: spent && !ok, session })
 }
 
-/// Whether `route` still answers the values it was learned with, on the cookies its jar holds now: no fresh session is
-/// made, no browser opens, and nothing of the call is kept. A route that does works, whatever another call of it was
-/// turned down for.
-pub fn answers_its_own_values(route: &store::Route) -> bool {
-    if route.socket.is_some() || writes(route) {
-        return false;
+/// What a route's own values say of it (`own_values`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// The route answers the values it was learned with: it works.
+    Answers,
+    /// It fails on them too, on an answer it can't read (`unbrowse_learn::client::spent_by`).
+    Spent,
+    /// The check can't tell: a value only a caller gives, a step only a browser makes, or a failure the network, the
+    /// site's load or a wall explains.
+    Unknown,
+}
+
+/// Whether `route` still answers the values it was learned with, on the cookies its jar holds now. No fresh session is
+/// made and no browser opens: the check confirms what a call that climbed the whole session ladder found, and never
+/// convicts on its own. Of the call it keeps only the cookies the site sets in its answer, as any call does.
+pub fn own_values(route: &store::Route) -> Probe {
+    let needs_a_caller = route.inputs.iter().any(|i| !i.optional && i.default.is_none());
+    let needs_a_browser = route.graph.steps.iter().any(|s| s.needs_browser || s.fields.iter().any(|f| matches!(f.class, unbrowse_learn::Class::Computed | unbrowse_learn::Class::Script { .. })));
+    if route.socket.is_some() || writes(route) || needs_a_caller || needs_a_browser {
+        return Probe::Unknown;
     }
     let values: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     let mut graph = route.graph.clone();
     graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
     let mut client = RouteClient::new(graph).with_chrome_transport().with_egress(crate::share::egress(route)).with_judged_write(route.judged.writes).with_session_store(store::jars_dir());
-    client.call(&values).is_ok()
+    match client.call(&values) {
+        Ok(_) => Probe::Answers,
+        Err(e) if unbrowse_learn::client::spent_by(&e) => Probe::Spent,
+        Err(_) => Probe::Unknown,
+    }
 }
 
 /// Whether a call of `route` may change the site: any step that writes makes it a write, as the client that runs it
@@ -754,7 +772,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, mendable: false, session: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, spent: false, session: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);

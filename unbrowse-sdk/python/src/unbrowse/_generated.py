@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, TypedDict
 
 #: The port a node listens on until its owner names another.
 DEFAULT_PORT = 7788
-#: How long a client waits for one call, in seconds: ``do`` may walk a page, and a call may heal by walking it again.
+#: How long a client waits for one call, in seconds: ``do`` may walk a page, and a call may walk it for a fresh session or learn it again.
 CALL_WAIT_SECS = 330
 #: A bounty stake is a whole number of this many UNB.
 BOUNTY_UNIT = 1000

@@ -45,13 +45,13 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         let sites: Vec<String> = sites.into_iter().collect();
         return Err((StatusCode::CONFLICT, format!("routes on {} do that: give url, a page of the site you mean", sites.join(", "))));
     }
-    // A read that failed even after its page was walked again is learned afresh below; the route that failed is said.
+    // A read whose route failed even on a fresh session is learned afresh below; the route that failed is said.
     // So is a route an agent judged wrong for this page (`unbrowse_judge`): it is passed over, and the page learned
     // afresh or opened for the agent's hands.
     let mut failed = found.iter().find_map(|r| r.wrong_for(&url).map(|w| json!({ "route_id": r.id, "error": format!("an agent judged its answer wrong for this page: {}", w.why) })));
     // The entry whose cached body was just tried, if one was: the network isn't asked for it again.
     let mut tried = Vec::new();
-    // The routes whose calls broke (`call::broken`): purged before the page is learned again, so it is learned clean.
+    // The routes whose calls broke (`call::broken`): what is learned below takes their place (`call::replaced`).
     let mut broke: Vec<store::Route> = Vec::new();
     // A stored route with no inputs cannot answer a different value in the
     // requested page's query, even if its HTTP call returns 200. Older walks
@@ -84,10 +84,13 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             continue;
         }
         let asked = inputs.clone();
-        let mut called = super::call::call_fields_for_mending(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
-        if let Ok(r) = called.as_mut() {
-            broke.extend(super::call::broken(&route.id, r, &asked).await);
-        }
+        let mut called = match super::call::call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await {
+            Ok((mut r, spent)) => {
+                broke.extend(super::call::broken(&route.id, &mut r, spent, &asked).await);
+                Ok(r)
+            }
+            Err(e) => Err(e),
+        };
         if came_back_empty(&called, &route, &url) {
             called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
         }
@@ -136,8 +139,9 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
         return Err((StatusCode::FORBIDDEN, why));
     }
-    // The page is learned again from here: a route whose calls broke goes first, so what is learned starts clean.
-    for route in &broke {
+    // The page is learned again from here. A broken route with a place on the network goes first: its listing holds the
+    // id, and what is learned under it is kept only once the listing is gone (`store::keep_learned`).
+    for route in broke.iter().filter(|r| r.listing.is_some()) {
         if let Err(e) = super::call::purge(node, route).await {
             eprintln!("   [do] route {} broke and couldn't be purged: {e}", route.id);
         }
@@ -252,6 +256,10 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             // A route that does the goal for the pages older ones were learned on too takes their place.
             for old in superseded(&routes, &goal, &url, &route) {
                 let _ = store::retire_route(&old.id);
+            }
+            // So does it for the routes that broke on the way here: only routes that work are kept.
+            for old in broke.iter().filter(|r| r.listing.is_none()) {
+                super::call::replaced(node, old, &route).await;
             }
             json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })
         }
@@ -1042,6 +1050,14 @@ pub(super) async fn learn_again(node: &Arc<Node>, a: &Agent, url: &str, goal: &s
     if route.write && unbrowse_learn::goal::only_reads(goal) {
         let _ = store::drop_learned(&route.id);
         return Err("the page's read goal only matched a write call".into());
+    }
+    // What agents said of a call stands: one they judged wrong for this page, or named for something else, isn't what
+    // the page is learned as again.
+    if let Some(w) = route.wrong_for(url) {
+        return Err(format!("loading the page only finds a call an agent judged wrong for it ({})", w.why));
+    }
+    if route.judged.named && unbrowse_learn::goal::words(&route.what) != unbrowse_learn::goal::words(goal) {
+        return Err(format!("loading the page only finds a call an agent said does something else (\"{}\")", route.what));
     }
     if let Some(name) = deaf_to(node, a, &route, &inputs_for(&route, url, HashMap::new()), url).await {
         let _ = store::drop_learned(&route.id);

@@ -1,4 +1,4 @@
-//! Pictures of what the node's browser sees while it walks a page (a learn, or a heal's re-walk), for the owner's
+//! Pictures of what the node's browser sees while it walks a page (a learn, or a walk for a fresh session), for the owner's
 //! window. The engine's screencast hands over a few JPEG frames a second; the node keeps only the latest per walk,
 //! and the last one stays as the walk's poster. Only a few walks' posters are kept: memory stays a few hundred KB.
 //!

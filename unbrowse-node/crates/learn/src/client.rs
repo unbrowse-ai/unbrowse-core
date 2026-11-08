@@ -71,6 +71,9 @@ pub struct RouteClient {
     root: Option<String>,
     /// Which rung of the session ladder the last call answered on (`Session`).
     answered_on: Option<Session>,
+    /// The last call failed on every rung of the ladder there was to try, on an answer that says the route no longer
+    /// reads the site (`spent_by`).
+    spent: bool,
     /// Whether the route writes: a read may be retried on a fresh session, a write only when it sent nothing.
     writes: bool,
     /// Someone saw a call of the route change the site, whatever the rule reads of its requests ([`Ledger::of_route`]).
@@ -91,7 +94,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, answered_on: None, writes, judged_write: false, egress }
+        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, answered_on: None, spent: false, writes, judged_write: false, egress }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -477,12 +480,19 @@ impl RouteClient {
         self.answered_on
     }
 
+    /// Whether the last call is evidence that the route no longer reads the site: every rung of the session ladder ran,
+    /// the browser's sighting among them, and the site still answered with what the route can't read (`spent_by`).
+    /// A failure the network, the site's load, a wall or a rung that couldn't run explains is never that evidence.
+    pub fn spent(&self) -> bool {
+        self.spent
+    }
 
     /// Calls the route, and says what the call did to the site whether or not it answered: a write that may have
     /// reached the site is never sent twice, and the ledger is how the caller learns it must check before retrying.
     pub fn call_with_ledger(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
+        self.spent = false;
         let (answer, ledger, on) = self.ladder(inputs);
-        self.answered_on = on.filter(|_| answer.is_ok());
+        self.answered_on = answer.is_ok().then_some(on);
         (answer, ledger)
     }
 
@@ -490,13 +500,12 @@ impl RouteClient {
     /// The cookies the jar holds; the session recomputed from the route's own page, with no browser; a sign-in, or a
     /// browser's sighting of the page for what only a browser can earn. A route whose calls none of these mends is
     /// learned again from scratch by the caller (the last rung, outside the call): no rung here changes the route.
-    fn ladder(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger, Option<Session>) {
+    fn ladder(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger, Session) {
         let (a, l) = self.stored(inputs);
         if a.is_ok() {
-            return (a, l, Some(Session::Stored));
+            return (a, l, Session::Stored);
         }
-        let (a, l, on) = self.mend(inputs, a, l);
-        (a, l, Some(on))
+        self.mend(inputs, a, l)
     }
 
     /// The first rung: the chain run as it is, on the cookies the jar holds.
@@ -561,9 +570,8 @@ impl RouteClient {
         let home = self.home().map(|(_, h)| h);
         // The second rung: the session recomputed with no browser, the route's page fetched once over the same transport
         // and the cookies it hands back put in the jar, the chain run again. It is tried for every failure a fresh
-        // session could mend, before any browser: only a page that hands back nothing new, or one behind a wall, costs
-        // the browser a walk (the Eden report's Lazada call, which opened a browser for a session cookie that the page
-        // itself had re-issued).
+        // session could mend, before any browser: a session cookie the page itself re-issues never costs a browser walk,
+        // which only a page that hands back nothing new, or one behind a wall, does.
         if self.refresh_session() {
             let (again, ledger) = self.run(inputs);
             if again.is_ok() || ledger.retry(self.writes) != Retry::AsIs {
@@ -634,6 +642,7 @@ impl RouteClient {
         if again.is_ok() {
             self.save_jar();
         }
+        self.spent = again.as_ref().err().is_some_and(spent_by);
         (again, first_ledger.fold(again_ledger), Session::Browser)
     }
 
@@ -1236,6 +1245,19 @@ pub fn secure_context(url: &url::Url) -> bool {    if matches!(url.scheme(), "ht
     }
 }
 
+/// Whether an answer says the route no longer reads the site, rather than that the session, the network or the site's
+/// load stood in the way: a status the site refuses the route's request with (any 4xx but a timeout's 408 and a rate
+/// limit's 429), an answer of another shape, a value an earlier answer no longer holds, or a page that isn't the answer
+/// and isn't a challenge. A transport failure, a 5xx, a wall and a step that needs a browser say nothing of the route.
+pub fn spent_by(e: &ReplayError) -> bool {
+    match e {
+        ReplayError::Failed { status, .. } => (400..500).contains(status) && *status != 408 && *status != 429,
+        ReplayError::ShapeMismatch { .. } | ReplayError::SourceMissing { .. } | ReplayError::MissingMinted(_) => true,
+        ReplayError::NotAnAnswer { challenge, .. } => !challenge,
+        _ => false,
+    }
+}
+
 /// The rung of the session ladder a call answered on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1264,7 +1286,7 @@ fn session_gone(e: &ReplayError) -> bool {
 /// wrongly, a request or a redirect the call's rule refused and an address that can't be made are the same after any
 /// walk, and a site answering 5xx is down rather than moved. 503 is the exception: it is how a door refuses
 /// (`Trace::door`).
-pub fn a_walk_can_mend(e: &ReplayError) -> bool {
+fn a_walk_can_mend(e: &ReplayError) -> bool {
     match e {
         ReplayError::MissingInput(_) | ReplayError::File { .. } | ReplayError::BreaksBody { .. } | ReplayError::BadUrl(_) | ReplayError::Refused(_) | ReplayError::RefusedHop(_) => false,
         ReplayError::Failed { status, .. } => *status < 500 || *status == 503,
@@ -2298,6 +2320,18 @@ mod tests {
         merge_sighting(&mut jar, Some("www.shop.example"), "https://www.shop.example/", session(), &HashSet::new(), &mut domains);
         assert_eq!(jar.get("root_sid").map(String::as_str), Some("dummy_a"));
         assert_eq!(domains.get("root_sid").map(String::as_str), Some(".shop.example"), "the reach joins with the cookie it describes");
+    }
+
+    /// Only an answer that says the route no longer reads the site is evidence it is broken: the network, the site's load,
+    /// a rate limit and a wall say nothing of the route, however a fresh walk might mend them.
+    #[test]
+    fn only_an_answer_the_route_cant_read_spends_it() {
+        let failed = |status| ReplayError::Failed { step: 0, url: "https://shop.example/api".into(), status, body: String::new() };
+        assert!(spent_by(&failed(404)) && spent_by(&failed(410)) && spent_by(&failed(422)) && spent_by(&failed(403)));
+        assert!(!spent_by(&failed(408)) && !spent_by(&failed(429)) && !spent_by(&failed(500)) && !spent_by(&failed(503)));
+        assert!(!spent_by(&ReplayError::Transport("connection reset".into())));
+        assert!(!spent_by(&ReplayError::MissingInput("q".into())));
+        assert!(spent_by(&ReplayError::ShapeMismatch { expected: serde_json::json!({}), got: serde_json::json!([]) }));
     }
 
     /// Every client walks under its own capture: two sightings running at once never share a log.
