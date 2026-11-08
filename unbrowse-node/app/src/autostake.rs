@@ -2,7 +2,7 @@
 //! for. A passed line that pays another identity's entry at its listed price is already a check on the entry's route
 //! (R6.27), so an agent that uses a route and finds it working has verified it; what the wallet lacks is stake there.
 //!
-//! - **Staking.** At each epoch close the node spreads up to the budget of its free bond across the routes its agents
+//! - **Staking.** At each epoch close the node spreads up to the budget of its free UNB across the routes its agents
 //!   paid for in the last `route_pool.check_every` epochs, weighted by paid passed uses on another identity's entry at
 //!   at least its fee, and rebalances with `stakeOn` and `unstakeFrom`. A route the agents stop using drops out; its
 //!   stake cools (R6.24). Only stake this pass assigned is moved: the owner's own `stake_route` stake is left alone.
@@ -10,14 +10,14 @@
 //!   refresh. Stake that isn't counting gets one paid fetch from the verifier (`chain::check_due`).
 //! - **Self-submit.** A line of the node's own on a staked route still unclaimed in the last epoch of its claim window,
 //!   or on a route whose stake isn't counting yet, is claimed by the node itself (R6.29). Every other line goes the
-//!   batched way: a check through the court costs a line about four times the gas (docs/MONEY.md).
+//!   batched way: a check through `Checks` costs a line about four times the gas (docs/MONEY.md).
 //! - **Picking routes (§74.1 item 5).** The agent may also stake on routes it doesn't use and check them: the node
 //!   offers it the listed routes ranked by expected pool take per UNB, less the cost of checks (`candidates`), and the
 //!   agent picks a route and the entry it checks through, the entry it answers for (`verify`). Picks share the same
 //!   budget, and their checks spend at most `agent.check_budget` an epoch.
 //! - **The risk shows.** `backing` lists every route and entry the wallet backs; the setting's description, the CLI and
-//!   the window say before it is turned on that a fraud proof on one of them can take that stake (R6.31) and mark the
-//!   wallet (R6.33).
+//!   the window say before it is turned on what the stake risks: nothing can take it, so only the route losing its
+//!   demand (docs/STAKE-ROUTES.md rule 11).
 //!
 //! Every rule here is a client rule a peer gains by following, and changes nothing for a peer that doesn't run it.
 
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::{agents, chain, share, store, Node};
 
 /// What the setting says before it is turned on (§74.1 item 5).
-pub const RISK: &str = "Stake the node assigns to routes your agents use is backing: a fraud proof on an entry your agents checked through can take that stake, up to ten times the fraudster's own bond across all its backers, and mark this wallet for 90 epochs, during which its pool earnings are burned.";
+pub const RISK: &str = "Stake the node puts on routes your agents use earns a share of those routes' fees. Nothing can take it: its only risk is a route losing its demand, so it earns less. Taking it off cools it one epoch.";
 
 /// The pass's own book: the epoch it last rebalanced at, the stake it assigned on each route (by key), and each
 /// route's running sum at recent epochs, for the expected pool take.
@@ -115,7 +115,7 @@ pub fn moves(current: &BTreeMap<String, f64>, target: &BTreeMap<String, f64>) ->
     (off, on)
 }
 
-/// Whether a passed line of the node's own, signed for epoch `e`, goes through the court now rather than the batched
+/// Whether a passed line of the node's own, signed for epoch `e`, goes through `Checks` now rather than the batched
 /// claim: its claim window is in its last epoch, so no payee can hold the check back (R6.29), or the wallet's stake on
 /// the line's route isn't counting and this check starts it from the next close (R6.27).
 pub fn submit_now(e: u64, now: u64, stake: &chain::RouteStake) -> bool {
@@ -161,7 +161,7 @@ pub async fn pass(node: &Node) {
     let Ok(me) = chain::owner_address(keys) else { return };
     let budget = store::load_settings().auto_stake();
     // A node whose keys pay from the owner's wallet checks for the wallet (spec §76.2 item 2): the wallet stakes, not
-    // this node's bond, so this node stakes nothing by use and leaves the wallet's stake to the wallet.
+    // this node's UNB, so this node stakes nothing by use and leaves the wallet's stake to the wallet.
     if crate::agents::list().iter().any(|a| !a.revoked && a.pays_from().is_some()) {
         return;
     }
@@ -225,8 +225,8 @@ async fn rebalance(node: &Node, book: &mut Book, me: Address, now: u64, budget: 
         };
         activity(&format!("Verifying by use: route {r} is used less"), &note);
     }
-    // Stake goes on only from free bond: the wallet's own UNB out of the bond.
-    let mut free = chain::free_bond(&node.chain, keys).await.unwrap_or(0.0);
+    // Stake goes on only from free UNB: the wallet's own, off every route or in the wallet.
+    let mut free = chain::free_unb(&node.chain, keys).await.unwrap_or(0.0);
     for (r, amount) in on {
         let amount = amount.min(free).floor();
         if amount <= 0.0 {
@@ -245,8 +245,8 @@ async fn rebalance(node: &Node, book: &mut Book, me: Address, now: u64, budget: 
 }
 
 /// Submits, by the node itself, its own passed lines on staked routes that `submit_now` says are due (§74.1 item 4), as
-/// checks through the court, each carrying its entry's signed listing (R6.29): no payee can hold the check back. Lines
-/// the court won't count are left to the claim pass.
+/// checks through `Checks`, each carrying its entry's signed listing (R6.29): no payee can hold the check back. Lines
+/// it won't count are left to the claim pass.
 async fn self_submit(node: &Node, now: u64) {
     let Ok(keys) = node.key() else { return };
     let staked: Vec<FixedBytes<32>> = store::load_stakes().iter().filter_map(|id| chain::route_key(id).ok()).collect();
@@ -287,7 +287,7 @@ fn activity(what: &str, note: &str) {
         who: "verifier".into(),
         site: String::new(),
         what: what.into(),
-        kind: "bond".into(),
+        kind: "stake".into(),
         result: "done".into(),
         ms: None,
         unb: None,
@@ -300,12 +300,10 @@ fn activity(what: &str, note: &str) {
 #[derive(Serialize)]
 pub struct Backed {
     pub route: String,
-    /// The entries the wallet's checks on the route went through in the last `route_pool.check_every` epochs: a fraud
-    /// proof about any of them reaches its stake there (R6.31).
+    /// The entries the wallet's checks on the route went through.
     pub entries: Vec<String>,
     pub staked: f64,
     pub counts: bool,
-    pub lapse: u64,
     pub cooling: f64,
     /// Whether the stake is the node's own, by its agents' use or pick (`agent.auto_stake`), not one the owner made.
     pub by_use: bool,
@@ -334,7 +332,6 @@ pub async fn backing(node: &Node) -> Result<Backing, String> {
             entries: st.checked.clone(),
             staked: st.staked,
             counts: st.counts,
-            lapse: st.lapse,
             cooling: st.cooling,
         });
     }
@@ -477,7 +474,7 @@ pub async fn verify(node: &std::sync::Arc<Node>, route: &str, entry: &str, amoun
     }
     let mut stake_tx = None;
     if amount > had {
-        let more = (amount - had).min(chain::free_bond(&node.chain, keys).await?).floor();
+        let more = (amount - had).min(chain::free_unb(&node.chain, keys).await?).floor();
         if more > 0.0 {
             stake_tx = Some(chain::stake_route(&node.chain, keys, &rk, more).await?);
         }
@@ -586,13 +583,12 @@ mod tests {
         assert!(b.check_fits(6, 0.05, 0.10), "a new epoch, a new budget");
     }
 
-    /// A counted stake leaves a line to the batched claim until its window's last epoch. Once any stake was checked the
-    /// chain's `lapse` is never zero and only ever in the past, so the old test of it, `lapse <= now + 1`, sent every line
-    /// through the court, at about four times the gas, on every pass.
+    /// A counted stake leaves a line to the batched claim until its window's last epoch: sending every line through
+    /// `Checks` would cost about four times the gas, on every pass.
     #[test]
     fn a_counted_stake_leaves_todays_lines_to_the_batched_claim() {
-        let counted = chain::RouteStake { staked: 10.0, lapse: 7, ..Default::default() };
-        let waiting = chain::RouteStake { staked: 10.0, lapse: 0, ..Default::default() };
+        let counted = chain::RouteStake { staked: 10.0, counts: true, last_check: 7, ..Default::default() };
+        let waiting = chain::RouteStake { staked: 10.0, ..Default::default() };
         assert!(!submit_now(20, 20, &counted), "this epoch's line can wait for the claim");
         assert!(submit_now(19, 20, &counted), "the last epoch of its window: no payee can hold the check back");
         assert!(submit_now(20, 20, &waiting), "this line starts the stake counting from the next close");

@@ -447,7 +447,7 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
         return Err("this node doesn't serve that body".into());
     }
     if crate::leak::taken_down(content_id) {
-        return Err("that body was proven to leak a credential and is taken down".into());
+        return Err("that body leaks a credential: it is never served".into());
     }
     let bytes = recipe::load_body(content_id).ok_or("this node doesn't hold that body")?;
     let v = network::BodyVoucher::from_bytes(payment)?;
@@ -771,9 +771,9 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
     // The identifier comes from the contributor's signed word, never from whoever serves the body.
     let content_id = l.content_id.as_str();
     let entry = l.entry();
-    // A body proven to leak is never fetched or paid for again (R7.20).
+    // A body flagged as leaking a credential is never fetched or paid for again (R7.20).
     if crate::leak::taken_down(content_id) {
-        return Err(NoBody { why: "the body was proven to leak a credential and is taken down".into(), dark: false, refused: true });
+        return Err(NoBody { why: "the body leaks a credential: it is never fetched, run or paid for".into(), dark: false, refused: true });
     }
     let net = node.peers().ok_or_else(|| fail("the node isn't on the peer network".into()))?;
     let d = node.chain.deployed().map_err(fail)?;
@@ -841,8 +841,8 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
             }
             Err(recipe::Refusal::Leaks(hit)) => {
                 node.share.providers().served(content_id, peer);
-                crate::leak::found(node, &v.proven, &body, hit);
-                let why = format!("{}: it is set aside, and this node reports it", recipe::Refusal::Leaks(hit));
+                crate::leak::found(node, &v.proven, hit);
+                let why = format!("{}: it is set aside for good, never run, kept or paid for", recipe::Refusal::Leaks(hit));
                 return Err(NoBody { why, dark: false, refused: true });
             }
             Err(recipe::Refusal::SetAside(e)) => {
@@ -2244,16 +2244,16 @@ mod tests {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
-    /// Earnings show where they came from, exactly (the owner, 1 Nov 2026). Node x lists a route and verifies y's
-    /// route, and v verifies y's route too, with twice x's stake; p's agent pays both routes. Then x's earnings read:
-    /// from its routes, 55% of every line on its entry (nobody stakes there, so no pool takes part of it); from
-    /// verifying, what it collected from y's route pool, its stake's share of it. Each role's vesting, withdrawable, withdrawn and withheld add up to what it earned, and the roles to
-    /// the wallet's own totals. With UNBROWSE_HOLD_FOR_WINDOW set to a folder, x's owner API stays up for a few
+    /// Earnings show where they came from, exactly (the owner, 1 Nov 2026). Node x lists a route and stakes on y's
+    /// route, and v stakes on y's route too, with twice x's stake; p's agent pays both routes. Then x's earnings read:
+    /// nothing for its own entry's lines, whose contributor share goes to its route's pool (docs/STAKE-ROUTES.md rule 1,
+    /// held for the route's bounty while nobody stakes there); from staking, what it collected from y's route pool, its
+    /// stake's share of it, which it can withdraw at once. With UNBROWSE_HOLD_FOR_WINDOW set to a folder, x's owner API stays up for a few
     /// minutes (UNBROWSE_HOLD_SECS) afterwards with that folder as its home's stand-in (`owner.token`, `settings.json`), so a window can look.
     /// `cargo test -p unbrowse-node-app earnings_show -- --ignored --nocapture`
     #[test]
     #[ignore = "needs Anvil"]
-    fn earnings_show_routes_and_verifying_apart() {
+    fn earnings_show_staking_apart_from_listing() {
         let _one = crate::testchain::one_at_a_time_blocking();
         let scratch = std::env::temp_dir().join(format!("unbrowse-earnings-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
@@ -2280,7 +2280,8 @@ mod tests {
         let (ex, ey) = (chain::test_entry("route-x"), chain::test_entry("route-y"));
         let ry = x.on(move |n| async move { chain::entry_route(&n.chain, ey).await.unwrap() });
         let listing_y = y.on(|n| async move { crate::listing::load_book(&n.chain).listings[0].listing.clone() });
-        // x and v stake on y's route, a top-up that is their bond, and check it with a paid line of their own.
+        // x and v stake on y's route, a top-up, and check it with a paid line of their own, which fixes their stake's
+        // early weight (rule 4).
         let (agent_x, agent_v, agent_p) = (x.caller(), v.caller(), p.caller());
         for (peer, agent) in [(&x, agent_x.clone()), (&v, agent_v.clone())] {
             let l = listing_y.clone();
@@ -2320,36 +2321,23 @@ mod tests {
             let txs = crate::earnings::collect_all(&n.chain, keys).await.unwrap();
             (before, txs, crate::earnings::of(&n.chain, me).await.unwrap())
         });
-        assert!(before.verifying.uncollected > 0.0, "to collect: {before:?}");
-        assert_eq!(before.verifying.earned, 0.0, "nothing collected yet");
+        assert!(before.staking.uncollected > 0.0, "to collect: {before:?}");
+        assert_eq!(before.staking.earned, 0.0, "nothing collected yet");
         assert_eq!(txs.len(), 1, "one tap collects the route's pool");
-        assert!((earned.verifying.earned - before.verifying.uncollected).abs() < 1e-12, "what was to collect is what was collected");
-        // y's route: four lines of 0.01 put 30% of their 55% in the pool, shared by x's 50,000 and v's 100,000 of stake,
-        // all of it each wallet's own (spec §89). y lists, so half of each claim of its is withheld and staked on
-        // its route (R6.9): those few thousandths of a UNB count beside the 150,000 too, which is why the split is within
-        // a millionth, not exact.
-        let pool = 4.0 * 0.0055 * 0.3;
-        let near = |got: f64, want: f64| (got - want).abs() <= want * 1e-6 && got <= want;
-        assert!(near(earned.verifying.earned, pool / 3.0), "verifying {}", earned.verifying.earned);
+        assert!((earned.staking.earned - before.staking.uncollected).abs() < 1e-12, "what was to collect is what was collected");
+        // y's route: four lines of 0.01 put all of their 55% in the pool, shared by x's 50,000 and v's 100,000 of stake.
+        // Each stake's weight was fixed at its first check, a cent or two of paid use apart (the early weight halves
+        // every 693 USDC), so x's third is within a ten-thousandth, not exact.
+        let pool = 4.0 * 0.0055;
+        let near = |got: f64, want: f64| (got - want).abs() <= want * 1e-4;
+        assert!(near(earned.staking.earned, pool / 3.0), "staking {}", earned.staking.earned);
         println!("x's earnings: {}", serde_json::to_string_pretty(&earned).unwrap());
 
-        // From its routes: 55% of each line, in whole units, with no pool on its route.
-        let units = x.on(|n| async move { n.chain.deployed().unwrap().fee_units(0.01) });
-        let each = units * alloy::primitives::U256::from(55u8) / alloy::primitives::U256::from(100u8);
-        let want = x.on(move |n| async move { n.chain.deployed().unwrap().usdc_f(each * alloy::primitives::U256::from(lines_x)) });
-        assert!((earned.routes.earned - want).abs() < 1e-12, "routes {} want {want}", earned.routes.earned);
-        assert!(earned.verifying.earned > 0.0, "x collected y's pool");
-        assert_eq!(earned.serving.earned, 0.0, "x served nothing");
-        for (name, l) in [("routes", &earned.routes), ("verifying", &earned.verifying)] {
-            let parts = l.vesting + l.withdrawable + l.withdrawn + l.to_bond;
-            assert!((parts - l.earned).abs() < 1e-12, "{name}: {parts} of {}", l.earned);
-            assert_eq!(l.uncollected, 0.0, "{name}: all collected");
-        }
-        let roles = [&earned.routes, &earned.serving, &earned.verifying];
-        let vesting: f64 = roles.iter().map(|l| l.vesting).sum();
-        assert!((vesting - earned.vesting).abs() < 1e-12, "the roles' vesting {vesting} is the wallet's {}", earned.vesting);
-        let withdrawable: f64 = roles.iter().map(|l| l.withdrawable).sum();
-        assert!((withdrawable - earned.withdrawable).abs() < 1e-12);
+        // Its own route's three lines paid it nothing: their contributor share went to route-x's pool.
+        assert_eq!(earned.serving.earned, 0.0, "x served nothing, and its entry's lines pay it nothing");
+        assert_eq!(earned.staking.uncollected, 0.0, "all collected");
+        assert!((earned.withdrawable - earned.staking.earned).abs() < 1e-12, "collected is withdrawable at once: {earned:?}");
+        assert_eq!(earned.withdrawn, 0.0);
 
         if let Ok(dir) = std::env::var("UNBROWSE_HOLD_FOR_WINDOW") {
             let dir = PathBuf::from(dir);
@@ -2465,7 +2453,7 @@ mod tests {
         run_as_own_in_tests(&cid);
         a.on(move |n| async move {
             let keys = n.keys.as_ref();
-            // The faucet's USDC and UNB; nothing is bonded up front (spec §85: the bond starts at zero).
+            // The faucet's USDC and UNB; nothing is staked up front.
             chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
             chain::set_fee(&n.chain, keys, 0.5, None).await.unwrap();
             // Learned after its owner signed in, and the owner shown what it shares.

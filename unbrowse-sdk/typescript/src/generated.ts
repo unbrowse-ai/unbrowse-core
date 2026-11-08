@@ -73,12 +73,11 @@ export type Backed = {
   entries: string[];
   staked: number;
   counts: boolean;
-  lapse: number;
   cooling: number;
   by_use: boolean;
 };
 export type Backing = { budget: number; risk: string; routes: Backed[] };
-export type BoardRow = { contributor: string; entries: number; lines: number; earned: number; sites: number };
+export type BoardRow = { contributor: string; entries: number; lines: number; pooled: number; sites: number };
 export type BountyAnswer = {
   answered: {
     route_id: string;
@@ -243,6 +242,7 @@ export type Deployment = {
   domains: string;
   escrow_wait: number;
   bounties: string | null;
+  positions: string | null;
   chain_id: number;
   block: number;
   code: string;
@@ -321,21 +321,13 @@ export type DomainStatus = {
 };
 export type Earning = { budget_unb: number; risk: string };
 export type Earnings = {
-  routes: EarningsLine;
   serving: EarningsLine;
-  verifying: EarningsLine;
-  vesting: number;
-  withdrawable: number;
-};
-export type EarningsLine = {
-  earned: number;
-  vesting: number;
+  staking: EarningsLine;
+  positions: EarningsLine;
   withdrawable: number;
   withdrawn: number;
-  to_bond: number;
-  uncollected: number;
-  held: number;
 };
+export type EarningsLine = { earned: number; uncollected: number };
 export type EntryStanding = {
   id: string;
   contributor: string;
@@ -356,7 +348,6 @@ export type FetchedFrom = {
   fetched_at: number;
 };
 export type Fields = { returned: string[]; more: AnswerField[]; more_total: number; whole: boolean; add?: string };
-export type FraudCommitted = { tx: string; pair: string };
 export type Funding = {
   live: string | null;
   short: GasShort | null;
@@ -425,7 +416,6 @@ export type KeptRoute = {
 export type KeptRouteInput = { name: string; secret: boolean; default: string | null };
 export type KeyBackup = { address: string; backup: string };
 export type LearnedRoute = { route_id: string; what: string; inputs: string[]; write: boolean };
-export type LeftNetwork = { tx: string; back_at: number };
 export type LinkMessage = { message: string; nonce: string; owner: string };
 export type LinkPreview = {
   link: string;
@@ -458,7 +448,7 @@ export type Money = {
     spent_today: string;
     pays_from: "node" | "account";
   }[];
-  earnings: { available: string; on_hold: string; security_hold: string };
+  earnings: { available: string; staked: string };
 };
 export type NetworkEntry = {
   id: string;
@@ -519,17 +509,18 @@ export type Passkey = {
 export type PasskeyArmed = { site: string; until: number; how: string };
 export type Passkeys = { on: boolean; never: string[]; passkeys: Passkey[] };
 export type PaymentRefused = { entry_id: string; error: string; why: string };
-export type Pricing = { auto: boolean; floor: number; ceiling: number; epoch: number; block: number; lines: number };
-export type ProofListing = {
-  routeId: string;
-  site: string;
-  contentId: string;
-  agentId: string;
-  version: number;
-  supersedes: string;
-  terms: string;
+export type Position = {
+  id: number;
+  route: string;
+  wallet: string;
+  staked: number;
+  counts: boolean;
+  uncollected: number;
+  earned: number;
+  cooling: number;
+  cool_until: number;
 };
-export type ProofListings = { a: ProofListing; sig_a: string; b: ProofListing; sig_b: string };
+export type Pricing = { auto: boolean; floor: number; ceiling: number; epoch: number; block: number; lines: number };
 export type ReportContents = {
   kind: "wrong_data" | "false_success" | "failed" | "slow" | "confusing" | "other";
   summary?: string;
@@ -608,7 +599,6 @@ export type RouteChain = {
   stake_counts: boolean;
   pool_earned: number;
   last_check: number;
-  lapse: number;
   cooling: number;
 };
 export type RouteEntries = { site: string; what: string; default: string | null; entries: EntryStanding[] };
@@ -626,7 +616,6 @@ export type RouteStake = {
   counts: boolean;
   earned: number;
   last_check: number;
-  lapse: number;
   checked: string[];
   cooling: number;
   cool_until: number;
@@ -722,7 +711,6 @@ export type Verified = {
   check: unknown;
   note: string;
 };
-export type VoteCommitted = { tx: string; salt: string };
 export type Wallet = {
   address: string;
   chain_id: number;
@@ -737,15 +725,11 @@ export type Wallet = {
   deposit: number;
   pending_withdrawal: number;
   withdraw_epoch: number;
-  bond: number;
-  bond_cooling: number;
-  bond_free: number;
-  bond_left: boolean;
-  marked_until: number;
-  marks: number;
-  earned: { entries: number; holding: number; pool: number; lines: number; by_day: number[][] };
-  vesting: number;
-  vested: number;
+  staked: number;
+  stake_cooling: number;
+  unb_free: number;
+  earned: { holding: number; pool: number; lines: number; pooled: number; by_day: number[][] };
+  withdrawable: number;
   fee: number;
   pricing: Pricing;
   split: Split;
@@ -1067,6 +1051,10 @@ export interface OwnerCommandTypes {
     args: { id: string };
     result: string;
   };
+  collect_position: {
+    args: { id: number };
+    result: string;
+  };
   confirm: {
     args: { id: string; passphrase?: string | null };
     result: string;
@@ -1123,18 +1111,6 @@ export interface OwnerCommandTypes {
     args: { host: string };
     result: null;
   };
-  fraud_close: {
-    args: { pair: string; id: string };
-    result: string;
-  };
-  fraud_commit: {
-    args: { proof: ProofListings };
-    result: FraudCommitted;
-  };
-  fraud_reveal: {
-    args: { proof: ProofListings };
-    result: string;
-  };
   funding: {
     args: Record<string, never>;
     result: Funding;
@@ -1171,10 +1147,6 @@ export interface OwnerCommandTypes {
     args: { host: string };
     result: { cookies: number };
   };
-  leave: {
-    args: Record<string, never>;
-    result: LeftNetwork;
-  };
   link_message: {
     args: { owner: string };
     result: LinkMessage;
@@ -1194,10 +1166,6 @@ export interface OwnerCommandTypes {
   list_route: {
     args: { id: string };
     result: KeptRoute;
-  };
-  mark_broken: {
-    args: { id: string; version: number };
-    result: string;
   };
   money: {
     args: Record<string, never>;
@@ -1235,9 +1203,9 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: Passkeys;
   };
-  register_backers: {
-    args: { id: string };
-    result: number;
+  positions: {
+    args: Record<string, never>;
+    result: Position[];
   };
   release_route: {
     args: { id: string };
@@ -1333,10 +1301,6 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: TermsText;
   };
-  unbond: {
-    args: Record<string, never>;
-    result: string;
-  };
   unlink: {
     args: Record<string, never>;
     result: Record<string, never>;
@@ -1381,14 +1345,6 @@ export interface OwnerCommandTypes {
     args: { site: string; account: string };
     result: VaultLogin;
   };
-  vote_commit: {
-    args: { pair: string; accidental: boolean };
-    result: VoteCommitted;
-  };
-  vote_reveal: {
-    args: { pair: string; accidental: boolean; salt: string };
-    result: string;
-  };
   wallet: {
     args: Record<string, never>;
     result: Wallet;
@@ -1421,7 +1377,11 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: string;
   };
-  withdraw_vested: {
+  withdraw_earned: {
+    args: Record<string, never>;
+    result: string;
+  };
+  withdraw_unb: {
     args: Record<string, never>;
     result: string;
   };
@@ -1430,7 +1390,7 @@ export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C][
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
 /** The commands the web window's page may send, those the node runs only on the owner's yes in its own dialog (asked), and those it never sends. */
-export const OWNER_WEB = { accept_terms: "sent", activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "asked", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", bounty_auto: "sent", bounty_decline: "asked", bounty_list: "sent", bounty_post: "sent", bounty_report: "sent", bounty_show: "sent", bounty_verify: "asked", bounty_withdraw: "sent", browsers: "sent", call_route: "sent", card_limit: "asked", card_limits: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_earnings: "sent", collect_pool: "sent", confirm: "never", confirmations: "never", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", domain_prove_http: "sent", domain_status: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "asked", list_route: "sent", mark_broken: "sent", money: "sent", node_info: "sent", open_link: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", register_backers: "sent", release_route: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "asked", sessions: "sent", set_pricing: "sent", settings: "sent", share_approve: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", terms_text: "sent", unbond: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
+export const OWNER_WEB = { accept_terms: "sent", activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "asked", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", bounty_auto: "sent", bounty_decline: "asked", bounty_list: "sent", bounty_post: "sent", bounty_report: "sent", bounty_show: "sent", bounty_verify: "asked", bounty_withdraw: "sent", browsers: "sent", call_route: "sent", card_limit: "asked", card_limits: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_earnings: "sent", collect_pool: "sent", collect_position: "sent", confirm: "never", confirmations: "never", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", domain_prove_http: "sent", domain_status: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "asked", list_route: "sent", money: "sent", node_info: "sent", open_link: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", positions: "sent", release_route: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "asked", sessions: "sent", set_pricing: "sent", settings: "sent", share_approve: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", terms_text: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_earned: "sent", withdraw_unb: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -1486,7 +1446,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"agents_spend">>("agents_spend");
   }
 
-  /** The routes and entries this wallet backs with stake, which of them it staked on by its agents' use or pick (Earn from routes I use), the budget, and the risk: a fraud proof on one of those entries can take that stake and mark the wallet. */
+  /** The routes and entries this wallet backs with stake, which of them it staked on by its agents' use or pick (Earn from routes I use), the budget, and the risk: nothing can take the stake, so its only risk is the route losing its demand. */
   backing(): Promise<Backing> {
     return this.command<OwnerResult<"backing">>("backing");
   }
@@ -1561,7 +1521,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"chain_status">>("chain_status");
   }
 
-  /** Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2). */
+  /** Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which makes the stake count from the next epoch's close until it is taken off, and fixes the weight of stake staked before it. The verifier does this on its own for stake never checked. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2). */
   checkRoute(id: string, inputs?: Record<string, string> | null): Promise<Checked> {
     return this.command<OwnerResult<"check_route">>("check_route", { id, inputs });
   }
@@ -1576,14 +1536,19 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"claim_now">>("claim_now");
   }
 
-  /** Collects everything still to collect: what this wallet's stake earned on each route's pool. Each collection vests like a claim. Answers the transactions. */
+  /** Collects everything still to collect: what this wallet's stake earned on each route's pool, and the fees of each stake position it holds. Each is paid in full in USDC at once. Answers the transactions. */
   collectEarnings(): Promise<string[]> {
     return this.command<OwnerResult<"collect_earnings">>("collect_earnings");
   }
 
-  /** Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked. */
+  /** Collects what the stake on a route earned from its pool, answering the transaction: paid in full in USDC, to withdraw at once with withdraw_earned. */
   collectPool(id: string): Promise<string> {
     return this.command<OwnerResult<"collect_pool">>("collect_pool", { id });
+  }
+
+  /** Collects a stake position's fees and pays the wallet all the USDC its position's wallet earned, answering the transaction, or an empty string when there was nothing. Only the position's holder may. */
+  collectPosition(id: number): Promise<string> {
+    return this.command<OwnerResult<"collect_position">>("collect_position", { id });
   }
 
   /** Answers one of the questions confirmations lists: with the owner passphrase (set with `unbrowse-node passphrase`) it is allowed, with none it is refused. A wrong passphrase leaves it waiting, three times at most, and five wrong in a row lock every question for 15 minutes. `unbrowse-node confirm` sends it from the owner's terminal: never put the passphrase where an agent reads it. */
@@ -1631,12 +1596,12 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"download_browser">>("download_browser");
   }
 
-  /** Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB of the bond the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks. */
+  /** Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks. */
   earnFromUse(on: boolean, budgetUnb?: number | null): Promise<Earning> {
     return this.command<OwnerResult<"earn_from_use">>("earn_from_use", { on, budget_unb: budgetUnb });
   }
 
-  /** What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, and from verifying (route pools), each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals. */
+  /** What the wallet earned, by where it came from: from serving (the serving share of lines that named this node), from staking (route pools its stake earned, which is how a lister earns from the routes it lists: an entry's contributor share goes whole to its route's pool), and from the stake positions it holds, each with what is still to collect, in USDC; and what it can withdraw now and has withdrawn. Nothing vests. */
   earnings(): Promise<Earnings> {
     return this.command<OwnerResult<"earnings">>("earnings");
   }
@@ -1654,21 +1619,6 @@ export abstract class OwnerCommands {
   /** Drops a site's kept session, so its next call walks the site again. */
   forgetSession(host: string): Promise<null> {
     return this.command<OwnerResult<"forget_session">>("forget_session", { host });
-  }
-
-  /** Closes a fraud case, answering the transaction: once its vote is over it decides and settles the route's frozen backers; once no earlier commitment can still be revealed (14 epochs after the first reveal) it pays the reporter's share. */
-  fraudClose(pair: string, id: string): Promise<string> {
-    return this.command<OwnerResult<"fraud_close">>("fraud_close", { pair, id });
-  }
-
-  /** Commits to a fraud proof: two listings one key signed for one route and one version with different bodies. Answers the transaction and the case's pair id; reveal it with fraud_reveal from the next epoch. */
-  fraudCommit(proof: ProofListings): Promise<FraudCommitted> {
-    return this.command<OwnerResult<"fraud_commit">>("fraud_commit", { proof });
-  }
-
-  /** Reveals a committed fraud proof, answering the transaction: the first reveal forfeits the signer's whole bond and freezes its route's backers while jurors vote. */
-  fraudReveal(proof: ProofListings): Promise<string> {
-    return this.command<OwnerResult<"fraud_reveal">>("fraud_reveal", { proof });
   }
 
   /** What the node's own key needs in USDC on Arc, which is also its gas: what it lacks for a write, what its identity registration needs once, and its deposit against the floor it keeps. */
@@ -1716,11 +1666,6 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"import_session">>("import_session", { host });
   }
 
-  /** Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves; the stake leaves the bond after the unbonding delay (claims.unbond), and the node pays the UNB back to the wallet by itself. Stake frozen by a fraud proof must be settled first. */
-  leave(): Promise<LeftNetwork> {
-    return this.command<OwnerResult<"leave">>("leave");
-  }
-
   /** Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it. */
   linkMessage(owner: string): Promise<LinkMessage> {
     return this.command<OwnerResult<"link_message">>("link_message", { owner });
@@ -1746,12 +1691,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"list_route">>("list_route", { id });
   }
 
-  /** Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers. */
-  markBroken(id: string, version: number): Promise<string> {
-    return this.command<OwnerResult<"mark_broken">>("mark_broken", { id, version });
-  }
-
-  /** Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings. */
+  /** Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available in USDC, and the stake on routes in UNB points), and the page that adds funds. Sums are decimal strings. */
   money(): Promise<Money> {
     return this.command<OwnerResult<"money">>("money");
   }
@@ -1796,12 +1736,12 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"passkeys">>("passkeys");
   }
 
-  /** Freezes every backer of a route that an open fraud proof reaches, answering how many it judged. */
-  registerBackers(id: string): Promise<number> {
-    return this.command<OwnerResult<"register_backers">>("register_backers", { id });
+  /** The stake positions the wallet holds (docs/STAKE-ROUTES.md rule 10): each an NFT holding stake on one route through its own wallet, with its route, its stake and whether it counts, its pool fees not yet collected, the USDC its wallet holds to pay out, and stake cooling. Empty on a deployment without route positions. */
+  positions(): Promise<Position[]> {
+    return this.command<OwnerResult<"positions">>("positions");
   }
 
-  /** Frees stake taken off a route once it has cooled, answering the transaction. */
+  /** Frees stake taken off a route once it has cooled one epoch, answering the transaction: its UNB is then free to withdraw (withdraw_unb) or stake again. */
   releaseRoute(id: string): Promise<string> {
     return this.command<OwnerResult<"release_route">>("release_route", { id });
   }
@@ -1866,7 +1806,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"sites">>("sites");
   }
 
-  /** Stakes UNB on any route, answering the transaction: the wallet's own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on. */
+  /** Stakes UNB on any route, answering the transaction: the wallet's own free UNB in Settlement first, the rest a top-up from the wallet. It earns its share of all the route's contributor fees from the epoch after this wallet first checks the route, and keeps counting until taken off; its weight is fixed at that first check, more the earlier the route is in its use. The node's verifier checks the routes it stakes on. */
   stakeRoute(id: string, amount: number): Promise<string> {
     return this.command<OwnerResult<"stake_route">>("stake_route", { id, amount });
   }
@@ -1876,17 +1816,12 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"terms_text">>("terms_text");
   }
 
-  /** Frees every route stake that has finished cooling and withdraws the wallet's own UNB out of the bond, answering the transaction. There is no second wait: the cooling was it. */
-  unbond(): Promise<string> {
-    return this.command<OwnerResult<"unbond">>("unbond");
-  }
-
   /** Forgets the owner's signature, leaving the wallet itself untouched. */
   unlink(): Promise<Record<string, never>> {
     return this.command<OwnerResult<"unlink">>("unlink");
   }
 
-  /** Takes UNB of stake off a route at once, answering the transaction: it stops earning and cools for the unbonding delay, still reachable by a fraud proof about the route, before release_route frees it; what it earned stays to collect. */
+  /** Takes UNB of stake off a route at once, answering the transaction: it stops earning now and cools one epoch before release_route frees it, and the node frees and withdraws it by itself then; what it earned stays to collect. */
   unstakeRoute(id: string, amount: number): Promise<string> {
     return this.command<OwnerResult<"unstake_route">>("unstake_route", { id, amount });
   }
@@ -1936,22 +1871,12 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"vault_rotate">>("vault_rotate", { site, account });
   }
 
-  /** Commits this wallet's juror vote on a fraud case, answering the transaction and the salt to reveal it with. */
-  voteCommit(pair: string, accidental: boolean): Promise<VoteCommitted> {
-    return this.command<OwnerResult<"vote_commit">>("vote_commit", { pair, accidental });
-  }
-
-  /** Reveals a committed juror vote in the vote's last epoch, answering the transaction. */
-  voteReveal(pair: string, accidental: boolean, salt: string): Promise<string> {
-    return this.command<OwnerResult<"vote_reveal">>("vote_reveal", { pair, accidental, salt });
-  }
-
-  /** The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split. */
+  /** The owner's wallet on the chain: what it holds, the deposit, its stake on routes, earnings, and the node's fee and how it is split. */
   wallet(): Promise<Wallet> {
     return this.command<OwnerResult<"wallet">>("wallet");
   }
 
-  /** An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens. */
+  /** An encrypted backup of this node's key, its wallet with the identity, deposit, stake and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens. */
   walletExport(passphrase: string): Promise<KeyBackup> {
     return this.command<OwnerResult<"wallet_export">>("wallet_export", { passphrase });
   }
@@ -1986,8 +1911,13 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"withdraw">>("withdraw");
   }
 
-  /** Withdraws every vested earning to the wallet, answering the transaction, or an empty string when nothing had vested. */
-  withdrawVested(): Promise<string> {
-    return this.command<OwnerResult<"withdraw_vested">>("withdraw_vested");
+  /** Withdraws everything the wallet has earned, paid in full in USDC with nothing left to vest, to the owner's linked wallet once confirmed, else the node's, answering the transaction, or an empty string when nothing was earned. */
+  withdrawEarned(): Promise<string> {
+    return this.command<OwnerResult<"withdraw_earned">>("withdraw_earned");
+  }
+
+  /** Withdraws the wallet's own UNB that is off its routes, stake that cooled one epoch and was freed, answering the transaction. There is no second wait: the cooling was it. */
+  withdrawUnb(): Promise<string> {
+    return this.command<OwnerResult<"withdraw_unb">>("withdraw_unb");
   }
 }

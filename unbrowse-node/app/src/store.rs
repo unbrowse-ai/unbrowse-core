@@ -810,7 +810,7 @@ pub fn over_bound(stored: &[Stored], bound: u64) -> Vec<String> {
 }
 
 /// One thing the node did. Amounts are what moved (negative out, positive in): USDC for fees, deposits and earnings,
-/// UNB for the bond. The field is still named `unb` for the files and replies that already carry it.
+/// UNB for stake. The field is still named `unb` for the files and replies that already carry it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Activity {
     pub at: u64,
@@ -818,7 +818,7 @@ pub struct Activity {
     pub who: String,
     pub site: String,
     pub what: String,
-    /// call, learn, list, deposit, withdraw, bond, key, claim, approval, vault
+    /// call, learn, list, deposit, withdraw, stake (bond, in lines from before), key, claim, approval, vault, leak
     pub kind: String,
     /// passed, failed, waiting, declined, done
     pub result: String,
@@ -949,10 +949,9 @@ pub struct Settings {
     /// (`chain::top_up`). 0: the node never deposits by itself.
     #[serde(default = "deposit_floor")]
     pub deposit_floor_usdc: f64,
-    /// Earn from routes I use (`agent.auto_stake`, spec §74, R6.35): the most UNB of the wallet's bond the node assigns
-    /// across the routes its agents pay for, by paid use, rebalanced at each epoch close. 0, the default: off. The stake
-    /// is backing: a fraud proof on an entry the agents checked through can take it and mark the wallet
-    /// (`autostake::RISK`).
+    /// Earn from routes I use (`agent.auto_stake`, spec §74, R6.35): the most of the wallet's UNB the node stakes across
+    /// the routes its agents pay for, by paid use, rebalanced at each epoch close. 0, the default: off. Nothing can take
+    /// the stake (`autostake::RISK`).
     #[serde(default)]
     pub auto_stake_unb: f64,
     /// `agent.check_budget`: the most USDC the node spends an epoch on check fetches for routes its agent picked to
@@ -969,8 +968,8 @@ pub struct Settings {
     /// owner's claim sends them whatever they pay.
     #[serde(default = "claim_gas_share")]
     pub claim_gas_share: f64,
-    /// Whether the node is a domain witness (R4.15, `witness.rs`): with its bond filled it enlists, and it answers the
-    /// requests that draw its wallet, staking part of the bond on each answer and paid a fee for it. Off until the
+    /// Whether the node is a domain witness (R4.15, `witness.rs`): with counted stake of its own it enlists, and it
+    /// answers the requests that draw its wallet, putting part of that stake behind each answer and paid a fee for it. Off until the
     /// owner turns it on (`unbrowse-node domain witness on`): it puts the wallet's counted stake behind its answers,
     /// which a site that shows witnesses different files can make the losing ones (external security review round 3,
     /// 2026-11-04). Off, it leaves the list.

@@ -220,7 +220,7 @@ async fn a_deploy_run_again_uses_what_the_last_run_made() {
     // A first run that stopped once it had made its test UNB.
     let p = paying(owner_signer(&operator).unwrap(), DEPLOY_GAS).await.unwrap();
     let unb = *UNB::deploy(&p).await.unwrap().address();
-    let asked = asked_of(&file.existing, None, None, escrow_wait(file.escrow_wait).unwrap(), &DEVNET_OPEN, LeakVerifier::Groth16);
+    let asked = asked_of(&file.existing, None, None, escrow_wait(file.escrow_wait).unwrap(), &DEVNET_OPEN);
     let record = |asked: String| Progress { by: owner, chain_id: net.chain_id, asked, unb: Some(unb), ..Default::default() };
     let at = deploying_path(net);
     let read = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
@@ -242,22 +242,6 @@ async fn a_deploy_run_again_uses_what_the_last_run_made() {
 /// UNB's v4 pool is named by all six of its variables or none; a partial set, or one that doesn't read, is refused
 /// with the variable's name. On mainnet the key alone is enough for the guard, with UNB named beside it, and never
 /// together with an `IUnbPool` or a seed.
-#[test]
-fn a_shared_network_never_gets_the_mock_leak_verifier() {
-    // The mock takes empty proofs: on a network others share, anyone could forfeit any bond with it (audit H2, #178).
-    let e = shared_leak_verifier(true).unwrap_err();
-    assert!(e.contains("UNBROWSE_LEAK_VERIFIER=mock") && e.contains("Groth16"), "{e}");
-    assert_eq!(shared_leak_verifier(false).unwrap(), LeakVerifier::Groth16);
-    // And a deploy makes the mock only on a chain at this machine's loopback, whatever chain id it answers with: a
-    // devnet forked from a live network answers with that network's.
-    for local in ["http://127.0.0.1:8546", "http://localhost:8545", "http://LOCALHOST:1", "http://[::1]:8545", "http://127.0.0.2:8545"] {
-        assert!(loopback(&local.parse().unwrap()), "{local}");
-    }
-    for shared in ["https://rpc.testnet.arc.network", "http://10.0.0.1:8545", "http://0.0.0.0:8545", "http://127.0.0.1.example.com", "http://localhost.example.com"] {
-        assert!(!loopback(&shared.parse().unwrap()), "{shared}");
-    }
-}
-
 #[test]
 fn a_v4_pool_is_named_by_all_its_variables_or_none() {
     let net = &arc::ARC_MAINNET;
@@ -317,23 +301,6 @@ fn a_buffer_the_repayment_would_swallow_sends_no_batch() {
     let at_18 = 6_187_500_000_000_000u64;
     assert!(!batch_pays(U256::from(at_18), 20 * gwei, 18), "the same gas on the devnet's 18 decimals");
     assert!(batch_pays(U256::from(at_18 + 1), 20 * gwei, 18));
-}
-
-/// A claim on a line a wallet earned while it listed stakes the withheld half even after it left, and only it can take
-/// that off. Stake of a wallet still in stays where it is.
-#[test]
-fn only_a_wallet_that_left_takes_stake_off_by_itself() {
-    assert!(stake_left_behind(true, U256::from(1)));
-    assert!(!stake_left_behind(true, U256::ZERO), "nothing there, nothing to send");
-    assert!(!stake_left_behind(false, U256::from(1)), "a wallet that lists keeps its stake");
-}
-
-/// Only a convicted wallet can hold a void record: nothing is sent for the route's other stakers.
-#[test]
-fn only_convicted_stakers_are_candidates_for_a_clear() {
-    let (a, b, c) = (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3));
-    assert_eq!(void_candidates(&[a, b], &[b, c]), vec![b]);
-    assert!(void_candidates(&[a], &[]).is_empty());
 }
 
 #[test]
@@ -414,7 +381,7 @@ fn the_owners_network_file_is_read_over_the_built_in_one() {
     assert!(f.deployment.is_none(), "absent: no deployment recorded");
     assert_eq!(f.registry_from, Some(7));
 
-    let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), domains: Address::repeat_byte(7), escrow_wait: ESCROW_WAIT, bounties: None, chain_id: net.chain_id, block: 9, code: code_hash() };
+    let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), domains: Address::repeat_byte(7), escrow_wait: ESCROW_WAIT, bounties: None, positions: None, chain_id: net.chain_id, block: 9, code: code_hash() };
     let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
     store::write_json(&home, &unbrowse_files::NETWORK, &mine).unwrap();
     let f = read_network_file(net, &home, shipped).unwrap();
@@ -446,8 +413,7 @@ async fn a_live_chain_refuses_what_only_a_devnet_does() {
 }
 
 /// A live network is judged by what runs on it, not by what its file records. A real deployment passes whatever its
-/// file says of its code; one byte of any contract it is made of, right code behind the wrong link, or the mock leak
-/// verifier, is refused. `cargo test -p unbrowse-node-app live_network_is_judged -- --ignored` (needs Anvil).
+/// file says of its code; one byte of any contract it is made of, or right code behind the wrong link, is refused. `cargo test -p unbrowse-node-app live_network_is_judged -- --ignored` (needs Anvil).
 #[tokio::test]
 #[ignore = "needs Anvil"]
 async fn a_live_network_is_judged_by_the_code_on_it() {
@@ -484,8 +450,9 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
     };
     let s = LeanSettlement::new(d.settlement, &p);
     let books = RouteStakes::new(s.stakes().call().await.unwrap(), &p);
-    let court = books.court().call().await.unwrap();
-    let verifier = FraudCourt::new(court, &p).verifier().call().await.unwrap();
+    let checks = books.checks().call().await.unwrap();
+    let positions = d.positions.expect("a deployment makes its route positions");
+    let wallet = RoutePositions::new(positions, &p).implementation().call().await.unwrap();
     let bounties = s.bounties().call().await.unwrap();
     let breaks = conform::BountiesLinks::new(bounties, &p).breaks().call().await.unwrap();
     let every = [
@@ -493,13 +460,14 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
         ("Listings", s.listings().call().await.unwrap()),
         ("FailureCap", s.failures().call().await.unwrap()),
         ("RouteStakes", *books.address()),
-        ("FraudCourt", court),
-        ("SP1VerifierGroth16", verifier),
+        ("Checks", checks),
         ("Domains", d.domains),
         ("FixedDNSSEC", d.dnssec),
         ("Bounties", bounties),
         ("Breaks", breaks),
         ("UnbPool", d.pool),
+        ("RoutePositions", positions),
+        ("PositionWallet", wallet),
     ];
     for (name, at) in every {
         let good = p.get_code_at(at).await.unwrap().to_vec();
@@ -520,18 +488,10 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
         set_code(at, &good).await;
     }
 
-    // The mock verifier, which takes empty proofs, behind the right court.
-    let good = p.get_code_at(verifier).await.unwrap().to_vec();
-    set_code(verifier, &SP1MockVerifier::DEPLOYED_BYTECODE).await;
-    refused(usable(&p, net, &d).await, "leak verifier", "the mock");
-    set_code(verifier, &good).await;
-
     // The right code behind the wrong link: Settlement's immutable names books made for another Settlement. Its code
     // is unchanged once blanked, and so are the books', so only the link can tell.
     let signer = as_signer(owner_signer(&operator).unwrap()).await.unwrap();
-    let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().unwrap();
-    let (juror_stake, ..) = DEVNET_OPEN.units(d.usdc_decimals).unwrap();
-    let r = RouteStakes::deploy_builder(&signer, Address::repeat_byte(7), EPOCH, verifier, program, juror_stake).send().await.unwrap().get_receipt().await.unwrap();
+    let r = RouteStakes::deploy_builder(&signer, Address::repeat_byte(7), EPOCH).send().await.unwrap().get_receipt().await.unwrap();
     let other = r.contract_address.unwrap();
     let good = p.get_code_at(d.settlement).await.unwrap().to_vec();
     let at = books.address().to_vec();
@@ -820,7 +780,7 @@ fn link_identity() -> f64 {
 
 /// Arc testnet's gas price on 30 October 2026: its 20 gwei base fee floor and a 5 gwei tip.
 const ARC_PRICE: u128 = 25_000_000_000;
-/// A top-up staked on a route in the tests: a test amount, no protocol value (the bond starts at zero, spec §85).
+/// A top-up staked on a route in the tests: a test amount, no protocol value.
 const STAKE: f64 = 250_000.0;
 
 #[test]
@@ -1025,9 +985,8 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     let _: serde_json::Value = probe.raw_request("anvil_setCode".into(), (net.identity, registry)).await.unwrap();
     list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
     let w = wallet(&chain, &keys).await.unwrap();
-    assert_eq!((w.chain_id, w.deposit, w.bond, w.held), (net.chain_id, 1_000.0, STAKE, 8_000.0));
+    assert_eq!((w.chain_id, w.deposit, w.staked, w.held), (net.chain_id, 1_000.0, STAKE, 8_000.0));
     let s = LeanSettlement::new(d.settlement, &probe);
-    assert!(!leak_verifier_is_mock(&chain).await.unwrap(), "a shared network's court checks Groth16 proofs, even in the node's own tests");
     assert_eq!(s.account(owner).call().await.unwrap().balance, U256::from(1_000_000_000u64), "a thousand USDC, in 6 decimals");
     assert_eq!(s.feeOf(owner).call().await.unwrap(), U256::from(500_000u64));
     assert_eq!(entry(&chain, "route-a").await.unwrap().unwrap().fee, 0.5);
@@ -1376,14 +1335,12 @@ fn an_entry_is_its_bodys() {
 /// The open values (R10.11) have no default: each is checked before a deploy sends anything, as the contracts check it.
 #[test]
 fn the_open_values_are_the_deployers_and_never_zero() {
-    let ok = OpenValues { juror_stake: 500.0, domain_deposit: 10.0, witness_fee: 0.5, minority_loss: 0.25 };
-    let (juror, deposit, fee, bps) = ok.units(6).unwrap();
-    assert_eq!(juror, U256::from(500u64) * U256::from(10u64).pow(U256::from(18u64)));
+    let ok = OpenValues { domain_deposit: 10.0, witness_fee: 0.5, minority_loss: 0.25 };
+    let (deposit, fee, bps) = ok.units(6).unwrap();
     assert_eq!(deposit, U256::from(10_000_000u64));
     assert_eq!(fee, U256::from(500_000u64));
     assert_eq!(bps, U256::from(2_500u64));
     for bad in [
-        OpenValues { juror_stake: 0.0, ..ok },
         OpenValues { domain_deposit: 0.0, ..ok },
         OpenValues { witness_fee: 0.0, ..ok },
         OpenValues { witness_fee: 2.5, ..ok },
@@ -1570,11 +1527,11 @@ async fn a_chain_the_node_did_not_start_is_never_taken_for_its_devnet() {
     drop(own);
     let _ = std::fs::remove_dir_all(&scratch);
 }
-/// The verifier checks a staked route once its stake would lapse within the coming epoch, and a route whose pool
-/// didn't repay a check's price half as often (R6.27, §73.1 item 3).
+/// The verifier checks a staked route once, while its stake has never been checked: that check makes it count, and
+/// fixes its early weight (R6.27, docs/STAKE-ROUTES.md rule 4).
 #[test]
 fn the_verifier_checks_once_and_never_runs_repeated_refresh_checks() {
-    let st = |lapse: u64| RouteStake { staked: 10.0, lapse, last_check: lapse.saturating_sub(CHECK_EVERY), ..Default::default() };
+    let st = |last_check: u64| RouteStake { staked: 10.0, counts: last_check != 0, last_check, ..Default::default() };
     assert!(check_due(&st(0)), "never checked: initial check is due");
     assert!(!check_due(&st(14)), "spec §91: counting stake takes no refresh check; ongoing checks come from use");
     assert!(!check_due(&RouteStake::default()), "nothing staked: no check");
@@ -1623,11 +1580,11 @@ async fn pays_and_claims(decimals: u8) {
     set_fee(&chain, &keys, 0.5, None).await.unwrap();
     list_entry(&chain, &keys, "route-a", "hn.algolia.com", "Search stories").await.unwrap();
     assert_eq!(entry(&chain, "route-a").await.unwrap().unwrap().fee, 0.5, "the entry is priced at the node's fee");
-    // Listing joined the node for nothing: its bond starts at zero (spec §85), and half of every claim is withheld.
-    assert_eq!(wallet(&chain, &keys).await.unwrap().bond, 0.0, "the node's bond starts at zero");
+    // Listing joined the node for nothing: no bond, and nothing staked (docs/STAKE-ROUTES.md rule 11).
+    assert_eq!(wallet(&chain, &keys).await.unwrap().staked, 0.0, "listing stakes nothing");
     hold(&chain, &keys, "route-a", true).await.unwrap();
     let w = wallet(&chain, &keys).await.unwrap();
-    println!("held {} deposit {} bond {}", w.held, w.deposit, w.bond);
+    println!("held {} deposit {} staked {}", w.held, w.deposit, w.staked);
     assert_eq!(w.deposit, 20_000.0);
 
     authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
@@ -1661,34 +1618,33 @@ async fn pays_and_claims(decimals: u8) {
     assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "nothing left to claim");
 
     let w = wallet(&chain, &keys).await.unwrap();
-    println!("after claim: deposit {} earned entries {} holding {} lines {}", w.deposit, w.earned.entries, w.earned.holding, w.earned.lines);
-    // Two passed lines of 0.5: 1.0 left the deposit. The node is this route's contributor and nothing is staked on
-    // the route, so it earns the whole contributor share, 0.55 USDC (with stake counting there, 30% of it would go
-    // to the route's pool) —
-    // but earnings vest (§33), so they sit in the contract, not the wallet. The lines name no server, so the
-    // serving share's 0.05 burns with the burn's 0.05; 0.3 went to the site escrow, 0.05 to the platform. Half of the
-    // 0.55 is withheld and staked on the route as UNB (R6.9, no target); the UNB is apart from the USDC balance, which is
-    // just faucet − deposit.
+    println!("after claim: deposit {} pooled {} holding {} lines {}", w.deposit, w.earned.pooled, w.earned.holding, w.earned.lines);
+    // Two passed lines of 0.5: 1.0 left the deposit. The node is this route's contributor and is paid none of it: the
+    // whole contributor share, 0.55 USDC, goes to the route's pool (docs/STAKE-ROUTES.md rule 1), and with no stake
+    // counting there the pool holds it for the route's bounty (rule 6). The lines name no server, so the serving
+    // share's 0.05 burns with the burn's 0.05; 0.3 went to the site escrow, 0.05 to the platform. Nothing is withheld
+    // and nothing staked: the USDC balance is just faucet − deposit.
     assert!((w.deposit - 19_999.0).abs() < 1e-9);
-    assert!((w.held - (300_000.0 - 20_000.0)).abs() < 1e-9, "held {} (earnings vest; the bond is UNB)", w.held);
-    assert!((w.vesting - 0.275).abs() < 1e-9, "half the contributor's share vesting, never the payer's own serving share: {}", w.vesting);
-    assert!(w.bond > 0.0, "the other half staked on the route, the bond");
-    assert_eq!(w.vested, 0.0, "nothing vested yet");
+    assert!((w.held - (300_000.0 - 20_000.0)).abs() < 1e-9, "held {}", w.held);
+    assert_eq!(w.withdrawable, 0.0, "a lister is paid nothing for its entries' lines");
+    assert_eq!(w.staked, 0.0, "nothing withheld into stake");
     assert_eq!(w.earned.lines, 2);
+    assert!((w.earned.pooled - 0.55).abs() < 1e-9, "the contributor share went to the route's pool: {}", w.earned.pooled);
     assert!(w.earned.holding.abs() < 1e-9, "no serving share for lines that name no server: {}", w.earned.holding);
     assert_eq!(paid_since(&chain, &keys, 0).await.unwrap().0, 2, "both passed lines count as demand");
+    let route_a = entry_route(&chain, test_entry("route-a")).await.unwrap();
     // The burn share waits in Settlement's burn buffer (R4.6): 5% of the 1.0 claimed, and the 5% serving share no
     // server was named for, so 0.1 USDC. The pool the devnet was deployed with is untouched until `burnBatch`.
     {
         let p = ProviderBuilder::new().connect_http(url());
         let s = LeanSettlement::new(d.settlement, &p);
+        let st = RouteStakes::new(stakes_of(&p, &d).await.unwrap(), &p);
         assert_eq!(s.pool().call().await.unwrap(), d.pool);
         assert_eq!(d.usdc_f(s.burnBuffer().call().await.unwrap()), 0.1, "the burn share is in the buffer");
-        // The pool took only the withheld half of the contributor's share, swapped for the UNB staked (R6.9): no claim
-        // swapped to burn.
+        assert_eq!(d.usdc_f(st.idleOf(route_a).call().await.unwrap()), 0.55, "held for the route's bounty");
+        // No claim swaps: nothing is withheld, and the burn waits for its batch.
         let reserve = UnbPool::new(d.pool, &p).reserveUsdc().call().await.unwrap();
-        let withheld = d.fee_units(0.5) * U256::from(55u8) / U256::from(100u8);
-        assert_eq!(reserve, d.usdc_units(POOL_SEED as f64) + withheld, "and no claim swapped to burn");
+        assert_eq!(reserve, d.usdc_units(POOL_SEED as f64), "no claim swapped");
         // The node runs this epoch's burn batch: the buffer, less the caller's repayment, buys UNB through the pool
         // and burns it, and the batch can't run again until the next epoch.
         let unb = UNB::new(d.unb, &p);
@@ -1700,6 +1656,14 @@ async fn pays_and_claims(decimals: u8) {
         assert!(swapped > U256::ZERO && swapped + left <= d.usdc_units(0.1), "the buffer paid the swap and the repayment");
         assert_eq!(s.nextBurnEpoch().call().await.unwrap(), U256::from(epoch + 1));
         assert!(burn_batch(&chain, &keys, ClaimWhen::Now).await.unwrap().is_none(), "once an epoch");
+        // Beside it, the route's held income buys UNB for its bounty (`fundBounty`, rule 6): the pool's USDC grows by
+        // all of it, and the route holds nothing more.
+        let reserve = UnbPool::new(d.pool, &p).reserveUsdc().call().await.unwrap();
+        let funded = fund_bounties(&chain, &keys, ClaimWhen::Now).await.unwrap();
+        assert_eq!(funded.len(), 1, "one route held income");
+        assert!(st.idleOf(route_a).call().await.unwrap().is_zero(), "all of it bought for the bounty");
+        assert_eq!(UnbPool::new(d.pool, &p).reserveUsdc().call().await.unwrap() - reserve, d.usdc_units(0.55));
+        assert!(fund_bounties(&chain, &keys, ClaimWhen::Now).await.unwrap().is_empty(), "nothing left to fund");
     }
 
     // A use of another node's entry, whose body that node served, is paid from this node's deposit, to that node,
@@ -1734,25 +1698,19 @@ async fn pays_and_claims(decimals: u8) {
     assert!(claim_owed(&chain, &server, ClaimWhen::Now).await.unwrap().is_none(), "a line is kept once and claimed once");
 
     let s_after = wallet(&chain, &server).await.unwrap();
-    // 0.25 from the payer: 55% contributor + 5% holder = 0.15 USDC, both the serving node's: half is withheld and
-    // staked on the route (R6.9), half vests (§33) rather than land in the wallet; 30% escrow, 5% platform, 5% burned.
-    assert!((s_after.held - s_held).abs() < 1e-9, "earnings vest, not in the wallet: {} then {}", s_held, s_after.held);
-    assert!((s_after.vesting - 0.075).abs() < 1e-9, "half the server's contributor + serving shares vesting: {}", s_after.vesting);
+    // 0.25 from the payer: the serving node is paid the 5% holder share, 0.0125 USDC, in full and withdrawable at once;
+    // the 55% contributor share goes to route-r's pool, never to its lister; 30% escrow, 5% platform, 5% burned.
+    assert!((s_after.held - s_held).abs() < 1e-9, "earnings wait in Settlement until withdrawn: {} then {}", s_held, s_after.held);
+    assert!((s_after.withdrawable - 0.0125).abs() < 1e-9, "the serving share, withdrawable now: {}", s_after.withdrawable);
     assert!((s_after.earned.holding - 0.0125).abs() < 1e-9, "the serving share, read back: {}", s_after.earned.holding);
     assert!((wallet(&chain, &keys).await.unwrap().deposit - (deposit_before - 0.25)).abs() < 1e-9, "paid from the caller's deposit");
 
-    // Vesting (§33): nothing to draw yet; after the vesting window the serving node withdraws its earnings in USDC.
-    assert!(withdraw_vested_to(&chain, &server, None).await.unwrap().is_none(), "nothing vested yet");
-    for _ in 0..14 {
-        advance_day(&chain).await.unwrap();
-    }
-    let before = wallet(&chain, &server).await.unwrap();
-    assert!((before.vested - 0.075).abs() < 1e-9, "all of the unwithheld half vested after the window: {}", before.vested);
-    assert_eq!(before.vesting, 0.0, "none left vesting");
-    withdraw_vested_to(&chain, &server, None).await.unwrap().expect("vested earnings to withdraw");
+    // Nothing vests: the serving node withdraws its earnings in USDC at once, and then has nothing left to.
+    withdraw_earned_to(&chain, &server, None).await.unwrap().expect("earnings to withdraw");
     let drawn = wallet(&chain, &server).await.unwrap();
-    assert!((drawn.held - (s_held + 0.075)).abs() < 1e-9, "vested earnings paid out: {} then {}", s_held, drawn.held);
-    assert_eq!(drawn.vested, 0.0, "nothing left to withdraw");
+    assert!((drawn.held - (s_held + 0.0125)).abs() < 1e-9, "earnings paid out: {} then {}", s_held, drawn.held);
+    assert_eq!(drawn.withdrawable, 0.0, "nothing left to withdraw");
+    assert!(withdraw_earned_to(&chain, &server, None).await.unwrap().is_none(), "nothing more to send");
     assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "the payer's own claim skips the line its payee claimed");
     assert!(receipts(0, epoch).unwrap()[line.index as usize].claimed, "and marks it claimed");
 
@@ -1764,7 +1722,7 @@ async fn pays_and_claims(decimals: u8) {
     let w = wallet(&chain, &keys).await.unwrap();
     assert!((w.deposit - (19_000.0 - 0.25)).abs() < 1e-9, "999 withdrawn after the served call's 0.25");
     let board = board(&chain).await.unwrap();
-    println!("board: {} contributor(s), top {} lines {:.2} USDC", board.len(), board[0].lines, board[0].earned);
+    println!("board: {} contributor(s), top {} lines {:.2} USDC pooled", board.len(), board[0].lines, board[0].pooled);
 
     // One unpayable line never blocks the rest. Three lines of 4 under a cap of 10 (one slipped past the cap, as
     // lines another device signed would): the contract refuses the three together, so the claim pays the two that
@@ -2124,12 +2082,11 @@ async fn a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again() 
 }
 
 /// What claims take in gas, read from the receipts of claims the node sends, against `CLAIM_GAS`, which the node
-/// sizes its batches, its claims' worth and its gas reserve by: 1 to 40 lines for an entry whose contributor lists, so
-/// every claim withholds half, swaps it and stakes it on the route (R6.9), each naming a server other than the payer;
-/// then lines paying ten contributors, each withheld from. No claim takes more than the model says, and the model is
-/// never far above what one took. An earner's very first claim, which writes its storage fresh, and the next, the
-/// first to renew the stake the first withheld, are shown apart: the model leaves them out, and the write's own
-/// estimate guards them. `cargo test -p unbrowse-node-app claim_gas -- --ignored
+/// sizes its batches, its claims' worth and its gas reserve by: 1 to 40 lines for one entry, each naming a server other
+/// than the payer, whose contributor share goes to the entry's route's pool; then lines for ten entries of ten
+/// contributors, each on its own route. No claim takes more than the model says, and the model is never far above what
+/// one took. An earner's very first claim, which writes its storage fresh, and the next are shown apart: the model
+/// leaves the first out, and the write's own estimate guards it. `cargo test -p unbrowse-node-app claim_gas -- --ignored
 /// --nocapture`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
@@ -2142,7 +2099,7 @@ async fn claim_gas_is_a_call_plus_its_lines() {
         unbrowse_core::load_or_create(&c).unwrap();
         set_fee(&chain, &c, 0.01, None).await.unwrap();
         list_entry(&chain, &c, &format!("route-c{i}"), &format!("site{i}.example"), "Search").await.unwrap();
-        assert_eq!(wallet(&chain, &c).await.unwrap().bond, 0.0, "a contributor's bond starts at zero");
+        assert_eq!(wallet(&chain, &c).await.unwrap().staked, 0.0, "listing stakes nothing");
         entries.push(test_entry(&format!("route-c{i}")));
     }
     let server = Address::repeat_byte(0x5e);
@@ -2160,17 +2117,13 @@ async fn claim_gas_is_a_call_plus_its_lines() {
     };
     let first = claimed(vec![entries[0]]).await;
     println!("the first claim ever for its contributor and server, 1 line: {first} gas");
-    // The first claim stakes the withheld half on the route (R6.9) after its line was judged, so the next one is the
-    // first to renew that stake as a serve (R6.27) and writes the record's lapse and its juror clock fresh: once ever
-    // for a route's stake, like the first claim.
-    let renew = claimed(vec![entries[0]]).await;
-    println!("its next, the first to renew the stake withheld onto its route, 1 line: {renew} gas");
+    let next = claimed(vec![entries[0]]).await;
+    println!("its next, 1 line: {next} gas");
     let mut shapes: Vec<(usize, usize, u64)> = Vec::new();
     for n in [1usize, 2, 5, 10, 20, 40] {
         shapes.push((n, 2, claimed(vec![entries[0]; n]).await));
     }
-    claimed(entries[1..].to_vec()).await; // each of the other contributors' first claim
-    claimed(entries[1..].to_vec()).await; // and the first to renew the stake it withheld
+    claimed(entries[1..].to_vec()).await; // each of the other routes' first claim
     shapes.push((10, 11, claimed(entries.clone()).await));
     // Every shape is printed before any is judged, so a model that drifts shows all it is off by at once.
     for &(n, earners, used) in &shapes {

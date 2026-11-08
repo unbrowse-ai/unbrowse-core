@@ -214,7 +214,7 @@ pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), intent: &s
     let tx = tx_hash(&receipt);
     let id = receipt.inner.logs().iter().find_map(|l| Bounties::Posted::decode_log(&l.inner).ok()).map(|e| e.data.id).unwrap_or_default();
     let id: u64 = id.try_into().unwrap_or(0);
-    log("Posted a bounty stake", "bond", Some(-amount), &tx, Some(format!("Released only by your own named call to a route a builder reports for \"{intent}\"")));
+    log("Posted a bounty stake", "stake", Some(-amount), &tx, Some(format!("Released only by your own named call to a route a builder reports for \"{intent}\"")));
     crate::inflight::done(&key)?;
     Ok(BountyDone {
         id,
@@ -255,7 +255,7 @@ pub async fn bounty_report(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64,
     }
     let tx = tx_hash(&receipt);
     let rid = receipt.inner.logs().iter().find_map(|l| Bounties::Reported::decode_log(&l.inner).ok()).map(|e| e.data.rid).unwrap_or_default();
-    log("Reported a route for a bounty stake", "bond", None, &tx, Some("Only the poster's own named call to the entry releases it".into()));
+    log("Reported a route for a bounty stake", "stake", None, &tx, Some("Only the poster's own named call to the entry releases it".into()));
     Ok(BountyDone {
         id,
         did: "reported".into(),
@@ -449,7 +449,7 @@ pub async fn bounty_decline(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64
                 return Err(format!("report {r} on bounty stake {id} is already answered (or void): nothing to decline"));
             }
             let tx = send!(bt.decline(U256::from(r)), format!("declining report {r}"));
-            log("Declined a report on a bounty stake", "bond", None, &tx, None);
+            log("Declined a report on a bounty stake", "stake", None, &tx, None);
             Ok(BountyDone { id, did: "declined".into(), txs: vec![tx], note: format!("Declined report {r}: final, free and public.") })
         }
         None => {
@@ -459,7 +459,7 @@ pub async fn bounty_decline(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64
                 return Err(format!("bounty stake {id} has no report left to decline"));
             };
             let tx = send!(bt.declineThrough(U256::from(id), U256::from(last)), format!("declining every report through {last}"));
-            log("Declined every report on a bounty stake", "bond", None, &tx, None);
+            log("Declined every report on a bounty stake", "stake", None, &tx, None);
             let k = live.len();
             Ok(BountyDone { id, did: "declined".into(), txs: vec![tx], note: format!("Declined {k} live report{} in one batch, through report {last}: {live:?}", if k == 1 { "" } else { "s" }) })
         }
@@ -477,7 +477,7 @@ pub async fn bounty_decline_through(chain: &Chain, keys: &(dyn KeyStore + Sync),
     let bt = Bounties::new(b, &p);
     my_open(&bt, id, me).await?;
     let tx = send!(bt.declineThrough(U256::from(id), U256::from(rid)), format!("declining every report through {rid}"));
-    log("Declined reports on a bounty stake in one batch", "bond", None, &tx, None);
+    log("Declined reports on a bounty stake in one batch", "stake", None, &tx, None);
     Ok(BountyDone { id, did: "declined".into(), txs: vec![tx], note: format!("Declined every live report on bounty stake {id} through report {rid}, in one batch.") })
 }
 
@@ -504,7 +504,7 @@ pub async fn bounty_withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u6
         "none" => {
             let tx = send!(bt.requestWithdraw(U256::from(id)), "asking to withdraw the bounty stake");
             let at: u64 = now.saturating_add(LeanSettlement::new(d.settlement, &p).unbondEpochs().call().await.map_err(|e| e.to_string())?);
-            log("Asked to withdraw a bounty stake", "bond", None, &tx, None);
+            log("Asked to withdraw a bounty stake", "stake", None, &tx, None);
             Ok(BountyDone {
                 id,
                 did: "withdraw_requested".into(),
@@ -516,7 +516,7 @@ pub async fn bounty_withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u6
         "blocked" => Err(format!("bounty stake {id} has reports filed before the withdrawal was asked that no batch decline answers: `bounty decline {id}` answers them all")),
         _ => {
             let tx = send!(bt.withdraw(U256::from(id)), "withdrawing the bounty stake");
-            log("Withdrew a bounty stake", "bond", Some(unb_f(x.amount)), &tx, None);
+            log("Withdrew a bounty stake", "stake", Some(unb_f(x.amount)), &tx, None);
             Ok(BountyDone { id, did: "withdrawn".into(), txs: vec![tx], note: format!("{} UNB back in the wallet", unb_f(x.amount)) })
         }
     }
@@ -713,7 +713,6 @@ mod tests {
             since: 0,
             exitAt: exit_at,
             askedAt: asked_at,
-            frauds: 0,
             count: 2,
             firstN: first_n,
             through,
@@ -724,6 +723,7 @@ mod tests {
             builder: Address::ZERO,
             brk: U256::ZERO,
             proverPaid: false,
+            fund: U256::ZERO,
         };
         assert!(!withdraw_blocked(&stake(0, 0, 1, 0)), "none asked");
         assert!(!withdraw_blocked(&stake(40, 0, 1, 0)), "no report before the ask");

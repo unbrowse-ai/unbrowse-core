@@ -3,7 +3,7 @@
 //! for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily
 //! limit and what it spent today, the earnings, and the page that adds funds (`link::fund_page`).
 //!
-//! Every sum is a decimal string of USDC, except `earnings.security_hold`, which is UNB points. The node never offers
+//! Every sum is a decimal string of USDC, except `earnings.staked`, which is UNB points. The node never offers
 //! to withdraw the balance from here: the deposit's withdrawal stays under Advanced.
 
 use alloy::primitives::Address;
@@ -59,12 +59,10 @@ pub struct AgentMoney {
 
 #[derive(Serialize, Debug, Default)]
 pub struct EarningsMoney {
-    /// Ready to cash out to the owner's account, in USDC.
+    /// Ready to cash out to the owner's account, in USDC: everything earned, since nothing waits.
     pub available: String,
-    /// Earned and waiting (14 days) before it can be cashed out, in USDC.
-    pub on_hold: String,
-    /// The security hold, in UNB points: what stands behind the routes this node lists.
-    pub security_hold: String,
+    /// UNB points staked on routes, earning their share of the routes' fees.
+    pub staked: String,
 }
 
 /// What a node needs before its agents can pay, all in USDC: its identity registration (none once registered, or
@@ -185,7 +183,7 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
             signed: usdc(signed),
         },
         agents,
-        earnings: EarningsMoney { available: usdc(parts.vested), on_hold: usdc(parts.vesting), security_hold: points(parts.bond) },
+        earnings: EarningsMoney { available: usdc(parts.withdrawable), staked: points(parts.staked) },
     })
 }
 

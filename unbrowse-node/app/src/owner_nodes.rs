@@ -14,7 +14,7 @@
 //! - **The identity** (spec §76.2 item 1). A key the wallet granted signs listings for the wallet's one ERC-8004
 //!   identity while its grant is live (`Listings` checks it at the listing's first claim), so every node under the
 //!   wallet lists, serves and earns under that identity, and its entries and earnings are the wallet's
-//!   (`listing::lister`). A fraud one of its keys signs is the wallet's too (R6.15).
+//!   (`listing::lister`).
 //! - **Checks** (spec §76.2 item 2). The wallet stakes, and a line paid from its deposit is its check, whichever of its
 //!   keys signed the voucher: the node sends the check (`chain::check_lines`) naming the wallet as staker, with no
 //!   signature of the wallet's, since nothing links the line to another staker.

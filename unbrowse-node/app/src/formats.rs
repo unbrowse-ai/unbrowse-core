@@ -72,7 +72,6 @@ fn checks() -> Vec<Check> {
         Check { format: &f::RECEIPTS, at: "devnet/receipts/1-3.json", round: round::<Vec<crate::chain::Receipt>>, found: |v| v[0]["amount"] == 0.4 && v[0]["entry"].is_null() },
         Check { format: &f::REFUSED_PAYERS, at: "devnet/refused-payers.json", round: round::<BTreeMap<String, crate::network::Refused>>, found: |v| v["0x00000000000000000000000000000000000000aa"]["until"] == 40 },
         Check { format: &f::SPENT_VOUCHERS, at: "devnet/spent-vouchers.json", round: round::<Vec<crate::network::Spent>>, found: |v| v[0]["epoch"] == 3 },
-        Check { format: &f::COURT, at: "devnet/court.json", round: round::<crate::chain::CaseBook>, found: |v| v["votes"]["0xabc"]["accidental"] == true },
         Check { format: &f::OWED, at: "devnet/owed.json", round: round::<Vec<crate::chain::PaidLine>>, found: |v| v[0]["epoch"] == 3 && v[0]["holders"].as_array().is_some_and(|h| h.len() == 1) },
         Check { format: &f::SENDING, at: "devnet/sending.json", round: round::<Vec<crate::inflight::Sending>>, found: |v| v[0]["key"] == "deposit" && v[0]["nonce"] == 7 && v[0]["book"].is_null() },
         Check { format: &f::WITNESS, at: "devnet/witness-0x00000000000000000000000000000000000000cc.json", round: round::<crate::witness::Duty>, found: |v| v["cursor"] == 3 && v["open"][1] == 3 && v["answers"]["2"].is_string() },
@@ -87,7 +86,8 @@ fn checks() -> Vec<Check> {
         // (`crates/net`); here they read as the JSON they hold.
         Check { format: &f::PEER_TABLE, at: "peer-table.json", round: round::<Vec<Value>>, found: |v| v[0]["addrs"][0] == "/ip4/127.0.0.1/tcp/47123" },
         Check { format: &f::SET_ASIDE, at: "set-aside.json", round: round::<Vec<Value>>, found: |v| v[0]["until"] == 9 },
-        Check { format: &f::LEAKS, at: "leaks/leaks.json", round: round::<crate::leak::Leaks>, found: |v| v["findings"][0]["pattern"] == 5 && v["read_to"] == 42 && v["taken_down"][0].as_str().is_some_and(|c| c.starts_with("sha256:cd")) },
+        // A finding a node from before kept to prove joins the bodies set aside.
+        Check { format: &f::LEAKS, at: "leaks/leaks.json", round: round::<crate::leak::Leaks>, found: |v| v.get("findings").is_none() && v.get("read_to").is_none() && v["taken_down"][0].as_str().is_some_and(|c| c.starts_with("sha256:ab")) && v["taken_down"][1].as_str().is_some_and(|c| c.starts_with("sha256:cd")) },
         Check { format: &f::DARK_ENTRIES, at: "dark-entries.json", round: round::<Vec<crate::share::KeptDark>>, found: |v| v[0]["count"] == 2 },
         Check { format: &f::DEMOTED, at: "demoted.json", round: round::<Vec<crate::rank::reputation::KeptDemotion>>, found: |v| v[0]["at"] == 1762400000 },
         Check { format: &f::NODE_AD, at: "network/0x1111111111111111111111111111111111111111.json", round: round::<crate::network::NodeAd>, found: |v| v["name"] == "a-node" && v["peer_id"] == "" },
