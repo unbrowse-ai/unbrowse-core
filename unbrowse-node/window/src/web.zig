@@ -86,13 +86,52 @@ const Job = struct {
         const net = job.owner.net;
         if (job.post) {
             const r = net.post(a, job.path["/owner/".len..], job.body);
-            Reply.emit(job.window, .{ .id = job.id, .status = r.status, .body = r.body, .base64 = false });
+            Out.send(job.owner, job.window, .{ .reply = .{ .id = job.id, .status = r.status, .base64 = false } }, r.body, "");
         } else {
             // A GET is a walk's picture: bytes, carried as base64.
             const r = net.get(a, job.path);
             const enc = std.base64.standard.Encoder;
-            const text = a.alloc(u8, enc.calcSize(r.body.len)) catch return Reply.emit(job.window, .{ .id = job.id, .status = 0, .body = "", .base64 = false });
-            Reply.emit(job.window, .{ .id = job.id, .status = r.status, .body = enc.encode(text, r.body), .base64 = true });
+            const text = a.alloc(u8, enc.calcSize(r.body.len)) catch return Out.send(job.owner, job.window, .{ .reply = .{ .id = job.id, .status = 0, .base64 = false } }, "", "");
+            Out.send(job.owner, job.window, .{ .reply = .{ .id = job.id, .status = r.status, .base64 = true } }, enc.encode(text, r.body), "");
+        }
+    }
+};
+
+/// What goes back to the page, checked on the main thread just before it goes: only the page the app loaded hears the
+/// node's answers and events. One that navigated elsewhere since (a link it followed) gets nothing, as it gets nothing
+/// when it asks (`Owner.request`).
+const Out = struct {
+    owner: *Owner,
+    window: *nanoui.Window,
+    what: union(enum) {
+        reply: struct { id: u32, status: u16, base64: bool },
+        event,
+    },
+    /// The reply's body, or the event's data; and the event's name.
+    body: []u8,
+    name: []u8,
+
+    fn send(owner: *Owner, window: *nanoui.Window, what: @FieldType(Out, "what"), body: []const u8, name: []const u8) void {
+        const gpa = owner.gpa;
+        const out = gpa.create(Out) catch return;
+        out.* = .{ .owner = owner, .window = window, .what = what, .body = gpa.dupe(u8, body) catch &.{}, .name = gpa.dupe(u8, name) catch &.{} };
+        nanoui.App.onMain(out, deliver);
+    }
+
+    fn deliver(ctx: ?*anyopaque) callconv(.c) void {
+        const out: *Out = @ptrCast(@alignCast(ctx));
+        const gpa = out.owner.gpa;
+        defer {
+            // An answer may hold a secret the owner said yes to: gone once delivered.
+            std.crypto.secureZero(u8, out.body);
+            gpa.free(out.body);
+            gpa.free(out.name);
+            gpa.destroy(out);
+        }
+        if (!door.isOurs(out.owner.origin, pageUrl(out.window))) return;
+        switch (out.what) {
+            .reply => |r| Reply.emit(out.window, .{ .id = r.id, .status = r.status, .body = out.body, .base64 = r.base64 }),
+            .event => NodeEvent.emit(out.window, .{ .name = out.name, .data = out.body }),
         }
     }
 };
@@ -107,7 +146,7 @@ fn onEvent(ctx: *anyopaque, name: []const u8, data: []const u8) void {
     const owner: *Owner = @ptrCast(@alignCast(ctx));
     if (std.mem.eql(u8, name, "open")) owner.up.store(true, .release);
     if (std.mem.eql(u8, name, "closed")) owner.up.store(false, .release);
-    if (owner.window) |w| NodeEvent.emit(w, .{ .name = name, .data = data });
+    if (owner.window) |w| Out.send(owner, w, .event, data, name);
 }
 
 /// The built web window, read from `dir` into memory: every file, served to
