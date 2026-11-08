@@ -951,13 +951,15 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     walked
 }
 
-/// The walk itself, in the page session the mint chose.
-async fn walk_tab(
+
+/// Readies the walk's tab before its page is asked for: the network and page domains, a relay subscribed before the
+/// page's first exchange, the browser's own identity, interception when asked for (its guard ends it when dropped),
+/// and the session the caller keeps for the site.
+async fn open_walk(
     client: &std::sync::Arc<crate::cdp::client::CdpClient>,
     session_id: &String,
-    chrome: &mut Option<crate::cdp::chrome::ChromeProcess>,
     opts: &MintOptions,
-) -> Result<MintedSession, String> {
+) -> Result<(crate::cdp::client::Relay, Option<crate::intercept::InterceptGuard>), String> {
     // A walk with the network off would land with no calls and say nothing of why.
     client
         .send_command(
@@ -968,8 +970,7 @@ async fn walk_tab(
         .await?;
     // Subscribe before navigating: the walk's first exchange is the page
     // itself, and a subscription made after the navigation misses it.
-    let mut events = client.relay();
-    let mut missed: u64 = 0;
+    let events = client.relay();
     client
         .send_command(
             "Page.enable",
@@ -996,7 +997,7 @@ async fn walk_tab(
     // and public-IP validation. The browser cannot connect out on its own.
     // Off unless asked for: the connection is part of what the browser is,
     // and a request answered from Rust carries Rust's handshake, not Chrome's.
-    let _intercept = if opts.intercept {
+    let intercept = if opts.intercept {
         let tap = client.subscribe_methods(&["Fetch.requestPaused"]);
         match crate::intercept::enable_fetch_interception(&client, &session_id).await {
             Ok(()) => Some(crate::intercept::InterceptGuard::new(
@@ -1024,6 +1025,347 @@ async fn walk_tab(
             eprintln!("[mint] the walk starts without the site's session: {e}");
         }
     }
+    Ok((events, intercept))
+}
+
+/// Waits for the page to be let through, the settle time to run out or the line to close, pumping the pictures meanwhile.
+async fn wait_for_the_door(
+    client: &crate::cdp::client::CdpClient,
+    session_id: &String,
+    events: &crate::cdp::client::Relay,
+    mut cast: Option<&mut crate::screencast::Screencast>,
+    settle_ms: u64,
+) {
+    // Wait for the door, not for the clock: a challenge page runs its own
+    // script and reloads when it passes, so a fixed wait harvests the
+    // challenge. Poll the document until it is no longer a challenge (or the
+    // caller's settle time runs out), and only then harvest.
+    let pass_deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(settle_ms.max(3_000));
+    loop {
+        if tokio::time::Instant::now() >= pass_deadline || events.line_closed() {
+            break;
+        }
+        if page_state(&client, &session_id).await == "ready" {
+            break;
+        }
+        match cast.as_deref_mut() {
+            Some(c) => c.pump(&client, &session_id, std::time::Duration::from_millis(400)).await,
+            None => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
+        }
+    }
+    if let Some(c) = cast {
+        c.stop_pumping();
+    }
+}
+
+/// Takes in one thing the browser said during the walk: the page's calls still on their way, a picture, the tokens a
+/// request carries, and the log's lines for requests and the answers they got.
+#[allow(clippy::too_many_arguments)]
+async fn read_walk_message(
+    client: &crate::cdp::client::CdpClient,
+    session_id: &String,
+    msg: &crate::cdp::client::RawCdpMessage,
+    in_flight: &mut std::collections::HashSet<String>,
+    cast: Option<&mut crate::screencast::Screencast>,
+    header_tokens: &mut Vec<(String, String, String)>,
+    log: Option<&mut CaptureLog>,
+    awaiting_body: &mut std::collections::HashMap<String, serde_json::Value>,
+) {
+    if msg.text.contains("\"Network.") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+            let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
+            match v.get("method").and_then(|m| m.as_str()).unwrap_or_default() {
+                "Network.requestWillBeSent" if matches!(v.pointer("/params/type").and_then(|t| t.as_str()), Some("XHR" | "Fetch")) => {
+                    in_flight.insert(id);
+                }
+                "Network.loadingFinished" | "Network.loadingFailed" => {
+                    in_flight.remove(&id);
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(c) = cast {
+        c.tick();
+        if msg.text.contains("\"Page.screencastFrame\"") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+                c.take(&client, &session_id, &v).await;
+            }
+            return;
+        }
+    }
+    // Before the log: these tokens are part of the session the walk hands back, log or no log.
+    if msg.text.contains("\"Network.requestWillBeSent\"") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+            note_header_tokens(&v, header_tokens);
+        }
+    }
+    if let Some(log) = log {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+            // Responses too: the route DAG is built from the whole
+            // walk — requests and what they answered — not just the
+            // requests. A trace without responses cannot be learned.
+            // A response's headers arrive before its body has loaded (a fetch or XHR streams in
+            // after `responseReceived`), so the headers wait here and the body is read when Chrome
+            // reports the load finished. Asking at `responseReceived` returns nothing for most API calls.
+            let method = v.get("method").and_then(|m| m.as_str()).unwrap_or_default();
+            let request_id = v
+                .pointer("/params/requestId")
+                .and_then(|r| r.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if method == "Network.responseReceived" {
+                let resp = v.pointer("/params/response").cloned().unwrap_or_default();
+                awaiting_body.insert(request_id.clone(), resp);
+            }
+            if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
+                if let Some(resp) = awaiting_body.remove(&request_id) {
+                    let body = if method == "Network.loadingFinished" {
+                        response_body(&client, &session_id, &request_id).await
+                    } else {
+                        String::new()
+                    };
+                    log.write(response_line(&request_id, &resp, &body));
+                }
+            }
+            if v.get("method").and_then(|m| m.as_str()) == Some("Network.requestWillBeSent") {
+                let req = v.pointer("/params/request").cloned().unwrap_or_default();
+                let headers: serde_json::Map<String, serde_json::Value> = req
+                    .get("headers")
+                    .and_then(|h| h.as_object())
+                    .map(|h| {
+                        h.iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                log.write(serde_json::json!({
+                    "type": "request",
+                    "t": now_secs(),
+                    "requestId": request_id,
+                    "method": req.get("method").cloned().unwrap_or_default(),
+                    "url": req.get("url").cloned().unwrap_or_default(),
+                    "headers": headers,
+                    // A POST's body: the route needs it to know what the call sends.
+                    "postData": req.get("postData").cloned().unwrap_or_default(),
+                    // What Chrome says the request is, and which frame made it: measured, not
+                    // guessed from the answer's type. The walk's first document is the main frame.
+                    "resourceType": v.pointer("/params/type").cloned().unwrap_or_default(),
+                    "frameId": v.pointer("/params/frameId").cloned().unwrap_or_default(),
+                }));
+            }
+        }
+    }
+}
+
+
+/// A walk whose page wasn't let through (`state`): asked again in the browser the refusal calls for, left open for a
+/// person, or closed with what happened said.
+async fn unresolved_walk(
+    state: &str,
+    chrome: &mut Option<crate::cdp::chrome::ChromeProcess>,
+    opts: &MintOptions,
+) -> Result<MintedSession, String> {
+    let handoff = if let Some(c) = chrome.take() {
+        if opts.headed {
+            // Already headed: a person can see it. Keep it open for them.
+            let endpoint = c.ws_url.clone();
+            c.preserve_until_closed();
+            format!("browser left open for verification; reconnect at {endpoint}")
+        } else {
+            drop(c);
+            match next_after_refusal(opts, &state) {
+                // The site refused a browser that remembers. What it
+                // remembers may be the refusal itself: a clearance it has
+                // since revoked, a history it holds against this browser. A
+                // browser that remembers nothing is the honest retry, and it
+                // costs no window; a past the site has already judged is not
+                // made better by asking a person to look at it.
+                Next::Clean => {
+                    let remembered = opts.profile.clone().unwrap_or_default();
+                    // Beside the remembered profile, so what the site
+                    // accepts can take its place with one rename.
+                    let clean = fresh_beside(&remembered);
+                    let mut retry = opts.clone();
+                    retry.profile = Some(clean.clone());
+                    retry.adopt = Some(remembered);
+                    let throwaway = Throwaway(Some(clean));
+                    let walked = Box::pin(mint(retry)).await;
+                    // This browser was refused and closed. Even when the
+                    // walk goes on to leave a *headed* browser open for a
+                    // person, that is another browser and another profile:
+                    // this one remembers nothing the site wants, and no
+                    // walk will open from it.
+                    if walked.is_ok() {
+                        throwaway.keep();
+                    }
+                    return walked;
+                }
+                // What is left to change is the window. It is still asked
+                // by a browser that carries nothing from the refusal: what a
+                // refused browser holds — including the cookies the refusal
+                // itself handed it — is one more thing the site may be
+                // judging, and a window on a browser it has already judged
+                // shows a person the same answer.
+                Next::Person => {
+                    let mut retry = opts.clone();
+                    retry.headed = true;
+                    if let Some(remembered) = opts.adopt.clone().or_else(|| opts.profile.clone()) {
+                        // The clean browser that brought the walk here was refused too, and the window is a new
+                        // browser: no walk opens from this one, whatever the window finds.
+                        if opts.adopt.is_some() {
+                            if let Some(refused) = &opts.profile {
+                                let _ = std::fs::remove_dir_all(refused);
+                            }
+                        }
+                        let clean = fresh_beside(&remembered);
+                        retry.profile = Some(clean.clone());
+                        retry.adopt = Some(remembered);
+                        let throwaway = Throwaway(Some(clean));
+                        let walked = Box::pin(mint(retry)).await;
+                        // A refusal that ends the walk left no memory worth
+                        // keeping; one left open for a person keeps its
+                        // profile for whatever they finish there.
+                        if !walked.as_ref().is_err_and(|e| !e.contains("browser left open")) {
+                            throwaway.keep();
+                        }
+                        return walked;
+                    }
+                    return Box::pin(mint(retry)).await;
+                }
+                Next::Window => return Box::pin(mint(MintOptions { headed: true, ..opts.clone() })).await,
+                Next::Stop if site_refused(&state) => "the browser is closed: only a window could ask again, and the owner keeps windows off".to_string(),
+                Next::Stop => "the page never answered, so the site refused nothing: the browser is closed and its profile stays as it was".to_string(),
+            }
+        }
+    } else if state == "challenge" {
+        "attached browser left open for verification".to_string()
+    } else {
+        "the walk's tab is closed: it had nothing on it for a person to do".to_string()
+    };
+    Err(format!("mint unresolved ({state}); {handoff}"))
+}
+
+/// What the walk hands back: the cookies the browser would send to the walked page, the tokens its calls carried, and
+/// the cookies the walk's own log saw set.
+async fn harvest(
+    client: &crate::cdp::client::CdpClient,
+    session_id: &String,
+    opts: &MintOptions,
+    header_tokens: &[(String, String, String)],
+) -> Result<MintedSession, String> {
+    // Harvest: the cookies the browser would send are the session.
+    let cookies = client
+        .send_command("Network.getAllCookies", Some(serde_json::json!({})), Some(&session_id))
+        .await
+        .map_err(|e| format!("cookies: {e}"))?;
+    let mut session = MintedSession::default();
+    // Only the cookies the browser would send to the walked page: the browser also holds every frame's and every
+    // other site's, and sent along they swell the request past what the site accepts.
+    let host = url::Url::parse(&opts.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    let mut jar_domains: Vec<String> = Vec::new();
+    if let Some(list) = cookies.pointer("/cookies").and_then(|v| v.as_array()) {
+        for c in list {
+            if let (Some(n), Some(v)) = (
+                c.get("name").and_then(|x| x.as_str()),
+                c.get("value").and_then(|x| x.as_str()),
+            ) {
+                let domain = c.get("domain").and_then(|x| x.as_str()).unwrap_or_default();
+                if !sent_to(domain, &host) {
+                    continue;
+                }
+                // DevTools reports a cookie set with a `Domain` with the leading dot, a host-only one bare: the
+                // domain cookie's reach is kept beside its value, so a caller can send it down the site.
+                if domain.starts_with('.') {
+                    session.domains.insert(n.to_string(), domain.to_ascii_lowercase());
+                }
+                jar_domains.push(domain.to_string());
+                session.cookies.insert(n.to_string(), v.to_string());
+            }
+        }
+    }
+    session.tokens.extend(tokens_for_host(header_tokens, &host, &jar_domains));
+
+    // The walk's own log, if the caller wants it.
+    if let Some(dir) = &opts.capture_dir {
+        let path = capture_path(dir, &opts.session);
+        for line in read_capture(&path) {
+            if line.get("type").and_then(|v| v.as_str()) == Some("exchange") {
+                if let Some(headers) = line
+                    .pointer("/entry/response/headers")
+                    .and_then(|v| v.as_array())
+                {
+                    for h in headers {
+                        if h.get("name").and_then(|v| v.as_str()) == Some("set-cookie") {
+                            if let Some(raw) = h.get("value").and_then(|v| v.as_str()) {
+                                if let Some((pair, _)) = raw.split_once(';') {
+                                    if let Some((n, v)) = pair.split_once('=') {
+                                        session
+                                            .cookies
+                                            .insert(n.trim().to_string(), v.trim().to_string());
+                                        if let Some(domain) = set_cookie_domain(raw) {
+                                            session.domains.insert(n.trim().to_string(), domain);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(session)
+}
+
+/// Ends the walk's browser: one it launched closes through Chrome, so the profile keeps what the site handed it, and a
+/// clean profile the site accepted takes the refused one's place. One it attached to is left to its owner.
+async fn close_walk(
+    client: &crate::cdp::client::CdpClient,
+    chrome: &mut Option<crate::cdp::chrome::ChromeProcess>,
+    opts: &MintOptions,
+) {
+    let ours = chrome.is_some();
+    if ours {
+        // Close through Chrome, not around it: what the site handed this
+        // browser (its cookies, its storage) is the profile, and a browser
+        // killed outright may not have written it. The memory is the point of
+        // walking in a profile at all.
+        let _ = client.send_command_no_params("Browser.close", None).await;
+        if let Some(c) = chrome.as_mut() {
+            // Waited for here, not in a blocking call: this runs on a worker other walks may share.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !c.has_exited() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if !c.has_exited() {
+                c.kill();
+            }
+        }
+    } else if let Some(c) = chrome.as_mut() {
+        c.kill();
+    }
+    // The site accepted a browser that remembered nothing, so what that browser
+    // remembers now is what the site agrees with: it takes the refused
+    // profile's place, and the next walk opens from it. Only a browser the walk
+    // launched is ours to move; one it attached to belongs to its owner.
+    if ours {
+        if let (Some(remembered), Some(clean)) = (&opts.adopt, &opts.profile) {
+            replace_profile(remembered, clean);
+        }
+    }
+}
+
+/// The walk itself, in the page session the mint chose.
+async fn walk_tab(
+    client: &std::sync::Arc<crate::cdp::client::CdpClient>,
+    session_id: &String,
+    chrome: &mut Option<crate::cdp::chrome::ChromeProcess>,
+    opts: &MintOptions,
+) -> Result<MintedSession, String> {
+    let (mut events, _intercept) = open_walk(client, session_id, opts).await?;
+    let mut missed: u64 = 0;
 
     // Pictures for whoever watches the walk: started before the page, so the first paint is in them.
     let mut cast = match opts.frames.clone() {
@@ -1052,27 +1394,7 @@ async fn walk_tab(
             "t": now_secs(),
         }));
     }
-    // Wait for the door, not for the clock: a challenge page runs its own
-    // script and reloads when it passes, so a fixed wait harvests the
-    // challenge. Poll the document until it is no longer a challenge (or the
-    // caller's settle time runs out), and only then harvest.
-    let pass_deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
-    loop {
-        if tokio::time::Instant::now() >= pass_deadline || events.line_closed() {
-            break;
-        }
-        if page_state(&client, &session_id).await == "ready" {
-            break;
-        }
-        match cast.as_mut() {
-            Some(c) => c.pump(&client, &session_id, std::time::Duration::from_millis(400)).await,
-            None => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
-        }
-    }
-    if let Some(c) = cast.as_mut() {
-        c.stop_pumping();
-    }
+    wait_for_the_door(client, session_id, &events, cast.as_mut(), opts.settle_ms).await;
 
     let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
     // Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
@@ -1135,91 +1457,8 @@ async fn walk_tab(
         };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Some(Ok(msg))) => {
-                if msg.text.contains("\"Network.") {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
-                        let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
-                        match v.get("method").and_then(|m| m.as_str()).unwrap_or_default() {
-                            "Network.requestWillBeSent" if matches!(v.pointer("/params/type").and_then(|t| t.as_str()), Some("XHR" | "Fetch")) => {
-                                in_flight.insert(id);
-                            }
-                            "Network.loadingFinished" | "Network.loadingFailed" => {
-                                in_flight.remove(&id);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if let Some(c) = cast.as_mut() {
-                    c.tick();
-                    if msg.text.contains("\"Page.screencastFrame\"") {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
-                            c.take(&client, &session_id, &v).await;
-                        }
-                        continue;
-                    }
-                }
-                // Before the log: these tokens are part of the session the walk hands back, log or no log.
-                if msg.text.contains("\"Network.requestWillBeSent\"") {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
-                        note_header_tokens(&v, &mut header_tokens);
-                    }
-                }
-                if let Some(log) = log.as_mut() {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
-                        // Responses too: the route DAG is built from the whole
-                        // walk — requests and what they answered — not just the
-                        // requests. A trace without responses cannot be learned.
-                        // A response's headers arrive before its body has loaded (a fetch or XHR streams in
-                        // after `responseReceived`), so the headers wait here and the body is read when Chrome
-                        // reports the load finished. Asking at `responseReceived` returns nothing for most API calls.
-                        let method = v.get("method").and_then(|m| m.as_str()).unwrap_or_default();
-                        let request_id = v
-                            .pointer("/params/requestId")
-                            .and_then(|r| r.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        if method == "Network.responseReceived" {
-                            let resp = v.pointer("/params/response").cloned().unwrap_or_default();
-                            awaiting_body.insert(request_id.clone(), resp);
-                        }
-                        if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
-                            if let Some(resp) = awaiting_body.remove(&request_id) {
-                                let body = if method == "Network.loadingFinished" {
-                                    response_body(&client, &session_id, &request_id).await
-                                } else {
-                                    String::new()
-                                };
-                                log.write(response_line(&request_id, &resp, &body));
-                            }
-                        }
-                        if v.get("method").and_then(|m| m.as_str()) == Some("Network.requestWillBeSent") {
-                            let req = v.pointer("/params/request").cloned().unwrap_or_default();
-                            let headers: serde_json::Map<String, serde_json::Value> = req
-                                .get("headers")
-                                .and_then(|h| h.as_object())
-                                .map(|h| {
-                                    h.iter()
-                                        .map(|(k, v)| (k.clone(), v.clone()))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            log.write(serde_json::json!({
-                                "type": "request",
-                                "t": now_secs(),
-                                "requestId": request_id,
-                                "method": req.get("method").cloned().unwrap_or_default(),
-                                "url": req.get("url").cloned().unwrap_or_default(),
-                                "headers": headers,
-                                // A POST's body: the route needs it to know what the call sends.
-                                "postData": req.get("postData").cloned().unwrap_or_default(),
-                                // What Chrome says the request is, and which frame made it: measured, not
-                                // guessed from the answer's type. The walk's first document is the main frame.
-                                "resourceType": v.pointer("/params/type").cloned().unwrap_or_default(),
-                                "frameId": v.pointer("/params/frameId").cloned().unwrap_or_default(),
-                            }));
-                        }
-                    }
-                }
+                let (cast, log) = (cast.as_mut(), log.as_mut());
+                read_walk_message(client, session_id, &msg, &mut in_flight, cast, &mut header_tokens, log, &mut awaiting_body).await;
             }
             // Events came faster than the walk read them: those are missed, and the walk goes on with the rest. Only
             // the line closing ends it.
@@ -1253,177 +1492,12 @@ async fn walk_tab(
     // successful mint, so a human can finish verification in this session.
     let state = page_state(&client, &session_id).await;
     if state != "ready" {
-        let handoff = if let Some(c) = chrome.take() {
-            if opts.headed {
-                // Already headed: a person can see it. Keep it open for them.
-                let endpoint = c.ws_url.clone();
-                c.preserve_until_closed();
-                format!("browser left open for verification; reconnect at {endpoint}")
-            } else {
-                drop(c);
-                match next_after_refusal(opts, &state) {
-                    // The site refused a browser that remembers. What it
-                    // remembers may be the refusal itself: a clearance it has
-                    // since revoked, a history it holds against this browser. A
-                    // browser that remembers nothing is the honest retry, and it
-                    // costs no window; a past the site has already judged is not
-                    // made better by asking a person to look at it.
-                    Next::Clean => {
-                        let remembered = opts.profile.clone().unwrap_or_default();
-                        // Beside the remembered profile, so what the site
-                        // accepts can take its place with one rename.
-                        let clean = fresh_beside(&remembered);
-                        let mut retry = opts.clone();
-                        retry.profile = Some(clean.clone());
-                        retry.adopt = Some(remembered);
-                        let throwaway = Throwaway(Some(clean));
-                        let walked = Box::pin(mint(retry)).await;
-                        // This browser was refused and closed. Even when the
-                        // walk goes on to leave a *headed* browser open for a
-                        // person, that is another browser and another profile:
-                        // this one remembers nothing the site wants, and no
-                        // walk will open from it.
-                        if walked.is_ok() {
-                            throwaway.keep();
-                        }
-                        return walked;
-                    }
-                    // What is left to change is the window. It is still asked
-                    // by a browser that carries nothing from the refusal: what a
-                    // refused browser holds — including the cookies the refusal
-                    // itself handed it — is one more thing the site may be
-                    // judging, and a window on a browser it has already judged
-                    // shows a person the same answer.
-                    Next::Person => {
-                        let mut retry = opts.clone();
-                        retry.headed = true;
-                        if let Some(remembered) = opts.adopt.clone().or_else(|| opts.profile.clone()) {
-                            // The clean browser that brought the walk here was refused too, and the window is a new
-                            // browser: no walk opens from this one, whatever the window finds.
-                            if opts.adopt.is_some() {
-                                if let Some(refused) = &opts.profile {
-                                    let _ = std::fs::remove_dir_all(refused);
-                                }
-                            }
-                            let clean = fresh_beside(&remembered);
-                            retry.profile = Some(clean.clone());
-                            retry.adopt = Some(remembered);
-                            let throwaway = Throwaway(Some(clean));
-                            let walked = Box::pin(mint(retry)).await;
-                            // A refusal that ends the walk left no memory worth
-                            // keeping; one left open for a person keeps its
-                            // profile for whatever they finish there.
-                            if !walked.as_ref().is_err_and(|e| !e.contains("browser left open")) {
-                                throwaway.keep();
-                            }
-                            return walked;
-                        }
-                        return Box::pin(mint(retry)).await;
-                    }
-                    Next::Window => return Box::pin(mint(MintOptions { headed: true, ..opts.clone() })).await,
-                    Next::Stop if site_refused(&state) => "the browser is closed: only a window could ask again, and the owner keeps windows off".to_string(),
-                    Next::Stop => "the page never answered, so the site refused nothing: the browser is closed and its profile stays as it was".to_string(),
-                }
-            }
-        } else if state == "challenge" {
-            "attached browser left open for verification".to_string()
-        } else {
-            "the walk's tab is closed: it had nothing on it for a person to do".to_string()
-        };
-        return Err(format!("mint unresolved ({state}); {handoff}"));
+        return unresolved_walk(&state, chrome, opts).await;
     }
 
-    // Harvest: the cookies the browser would send are the session.
-    let cookies = client
-        .send_command("Network.getAllCookies", Some(serde_json::json!({})), Some(&session_id))
-        .await
-        .map_err(|e| format!("cookies: {e}"))?;
-    let mut session = MintedSession::default();
-    // Only the cookies the browser would send to the walked page: the browser also holds every frame's and every
-    // other site's, and sent along they swell the request past what the site accepts.
-    let host = url::Url::parse(&opts.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
-    let mut jar_domains: Vec<String> = Vec::new();
-    if let Some(list) = cookies.pointer("/cookies").and_then(|v| v.as_array()) {
-        for c in list {
-            if let (Some(n), Some(v)) = (
-                c.get("name").and_then(|x| x.as_str()),
-                c.get("value").and_then(|x| x.as_str()),
-            ) {
-                let domain = c.get("domain").and_then(|x| x.as_str()).unwrap_or_default();
-                if !sent_to(domain, &host) {
-                    continue;
-                }
-                // DevTools reports a cookie set with a `Domain` with the leading dot, a host-only one bare: the
-                // domain cookie's reach is kept beside its value, so a caller can send it down the site.
-                if domain.starts_with('.') {
-                    session.domains.insert(n.to_string(), domain.to_ascii_lowercase());
-                }
-                jar_domains.push(domain.to_string());
-                session.cookies.insert(n.to_string(), v.to_string());
-            }
-        }
-    }
-    session.tokens.extend(tokens_for_host(&header_tokens, &host, &jar_domains));
+    let session = harvest(client, session_id, opts, &header_tokens).await?;
 
-    // The walk's own log, if the caller wants it.
-    if let Some(dir) = &opts.capture_dir {
-        let path = capture_path(dir, &opts.session);
-        for line in read_capture(&path) {
-            if line.get("type").and_then(|v| v.as_str()) == Some("exchange") {
-                if let Some(headers) = line
-                    .pointer("/entry/response/headers")
-                    .and_then(|v| v.as_array())
-                {
-                    for h in headers {
-                        if h.get("name").and_then(|v| v.as_str()) == Some("set-cookie") {
-                            if let Some(raw) = h.get("value").and_then(|v| v.as_str()) {
-                                if let Some((pair, _)) = raw.split_once(';') {
-                                    if let Some((n, v)) = pair.split_once('=') {
-                                        session
-                                            .cookies
-                                            .insert(n.trim().to_string(), v.trim().to_string());
-                                        if let Some(domain) = set_cookie_domain(raw) {
-                                            session.domains.insert(n.trim().to_string(), domain);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let ours = chrome.is_some();
-    if ours {
-        // Close through Chrome, not around it: what the site handed this
-        // browser (its cookies, its storage) is the profile, and a browser
-        // killed outright may not have written it. The memory is the point of
-        // walking in a profile at all.
-        let _ = client.send_command_no_params("Browser.close", None).await;
-        if let Some(c) = chrome.as_mut() {
-            // Waited for here, not in a blocking call: this runs on a worker other walks may share.
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !c.has_exited() && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            if !c.has_exited() {
-                c.kill();
-            }
-        }
-    } else if let Some(c) = chrome.as_mut() {
-        c.kill();
-    }
-    // The site accepted a browser that remembered nothing, so what that browser
-    // remembers now is what the site agrees with: it takes the refused
-    // profile's place, and the next walk opens from it. Only a browser the walk
-    // launched is ours to move; one it attached to belongs to its owner.
-    if ours {
-        if let (Some(remembered), Some(clean)) = (&opts.adopt, &opts.profile) {
-            replace_profile(remembered, clean);
-        }
-    }
+    close_walk(client, chrome, opts).await;
     Ok(session)
 }
 
