@@ -266,6 +266,26 @@ impl Exchange {
     }
 }
 
+#[cfg(test)]
+impl Exchange {
+    /// A recorded exchange for a test: `method url` answered `status` with `body`, typed `mime`, and nothing else
+    /// recorded of either side.
+    pub(crate) fn answered(method: &str, url: &str, status: u16, mime: &str, body: Option<&str>) -> Exchange {
+        Exchange {
+            method: method.to_string(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: vec![],
+            response_body: body.map(str::to_string),
+            response_mime: mime.to_string(),
+            resource_type: None,
+            main_frame: None,
+        }
+    }
+}
+
 /// Pulls the data out of a server-side-rendered page: many sites embed the
 /// page's state as JSON inside `<script type="application/json">` tags (with
 /// `/` escaped as `\u002F` so the blob stays script-safe). The largest such
