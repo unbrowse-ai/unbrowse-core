@@ -508,13 +508,21 @@ Found while measuring.
   goes a little later than the share says; the write's own estimate still guards the gas (§2).
 - **A claim's batch is one agent's lines for one epoch.** Lines of several agents, or of two epochs, are claimed in
   separate transactions, each paying the call's part. `claimBatch` takes different vouchers, so they could share one.
-- **A payer's line counts are its own word, and a server can't bound them from above.** The free-failure cap reads
-  `lines` and `passedLines` from the vouchers (R4.21). One voucher of nothing saying a billion lines makes a quarter of
-  a billion failures free for 30 epochs, and a voucher with `passedLines` equal to `lines` says nothing failed. Either
-  way a failed line reverts `LineFailed`, so the servers and contributors behind it are paid nothing for a body they
-  served. A server holds only its own lines, so `network::contradicts` catches a count that is too low for them and
-  never one that is too high. What a server can lose this way is what it served on failed lines, within its payers'
-  windows; a passed line is untouched. Open: issue #180.
+- **The free-failure cap counts what the chain saw, so a payer's signed counts buy nothing** (issue #180,
+  `FailureCap`). `n` is the payer's paid lines: passed lines claimed that paid at least their contributor's fee. A
+  voucher of nothing saying a billion lines adds no paid line. `f` is, stream by stream, the higher of the failed
+  lines the vouchers signed and the failed lines claimed, and a free failed line is recorded, paying nobody, rather
+  than refused. So a voucher with `passedLines` equal to `lines` hides no failure from a server that claims the line.
+  - *When failed lines may be claimed:* whenever their window is open, as any line. `n` counts only the window's
+    epochs whose claims have closed, all but the voucher's own epoch and the one before, so a failed line costs the
+    same whenever it is claimed, before or after the passed lines beside it. The cost: an honest payer's free failures
+    lag its paid lines by two epochs, and a fresh payer has only the floor's 5 until then.
+  - *What showing costs a server:* a free failed line claimed pays nobody and costs its gas, less than a passed
+    line's: four in one batch took 470,398 gas against 750,880 for four passed lines, in the forge harness. A server
+    sends one only when the voucher's counts are below the failed lines it holds of the stream (`network::shows`), so
+    a payer whose counts are honest costs it nothing more. A server also keeps a line whose voucher's counts
+    contradict it (`network::accept_receipt`), and stops serving that payer.
+  - *Left open:* a failure whose line the payer never sends its server can't be claimed, so it can't be shown.
 - **A deposit pays the first claims made on it.** Lines are paid in the order they are claimed, so a payer holding a
   server's unclaimed line can sign lines to an entry of its own and claim those first, leaving nothing in the deposit
   or under the key's cap for the server's line. The contributor share of those lines comes back to the payer's own

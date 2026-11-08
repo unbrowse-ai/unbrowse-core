@@ -189,20 +189,25 @@ mod tests {
     }
 
     /// One epoch is the blocks a network makes in 24 hours (R1.28): how the owner measures the `epoch_blocks` a network's
-    /// file takes, and sees whether a deployed one has drifted from a day. Prints each network's pace, and holds a file
-    /// that names a number to within 5% of it. Read only. Needs the network:
-    /// `cargo test -p unbrowse-node-app epoch_blocks_are_a_day -- --ignored --nocapture`
+    /// file takes, and sees whether a deployed one has drifted from a day. The pace is read over the last week of
+    /// blocks, the span the owner measures a network over before its deploy (docs/OPERATIONS.md §3), so a slow hour or
+    /// a quiet day moves it little. Prints each network's pace, and holds a file that names a number to within 5% of
+    /// it: a drift that small is accepted, since the number is fixed for the deployment's life. Read only. Needs the
+    /// network: `cargo test -p unbrowse-node-app epoch_blocks_are_a_day -- --ignored --nocapture`
     #[tokio::test]
     #[ignore = "needs the network"]
     async fn a_networks_epoch_blocks_are_a_day_of_its_blocks() {
-        const BACK: u64 = 100_000;
+        const PROBE: u64 = 100_000;
         for n in NETWORKS {
             let p = ProviderBuilder::new().connect_http(n.rpc.parse().unwrap());
             let block = async |at: u64| p.get_block_by_number(at.into()).await.unwrap().unwrap().header.timestamp;
             let head = p.get_block_number().await.unwrap();
-            let span = block(head).await - block(head - BACK).await;
-            let a_day = BACK * crate::chain::EPOCH / span;
-            println!("{}: {a_day} blocks in 24 hours, over the last {BACK}", n.name);
+            // A first pace over the last `PROBE` blocks says how far back a week is; the pace is then read over that week.
+            let probe = PROBE * crate::chain::EPOCH / (block(head).await - block(head - PROBE).await);
+            let back = (7 * probe).min(head);
+            let span = block(head).await - block(head - back).await;
+            let a_day = back * crate::chain::EPOCH / span;
+            println!("{}: {a_day} blocks in 24 hours, over the last {back} (about a week)", n.name);
             let file: crate::chain::NetworkFile = serde_json::from_str(n.file).unwrap();
             if let Some(blocks) = file.epoch_blocks {
                 assert!(blocks.abs_diff(a_day) * 20 <= a_day, "{}: the file says {blocks}, the chain makes {a_day}", n.name);
