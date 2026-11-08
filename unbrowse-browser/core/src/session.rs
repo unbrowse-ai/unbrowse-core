@@ -1007,6 +1007,19 @@ async fn walk_tab(
             Some(&session_id),
         )
         .await?;
+    // Workers and out-of-process frames make calls of their own: attach to them as they start, so their traffic is
+    // in the walk too (a signed call made inside a worker is otherwise invisible). Flattened, so one connection
+    // carries every session's events.
+    if let Err(e) = client
+        .send_command(
+            "Target.setAutoAttach",
+            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })),
+            Some(&session_id),
+        )
+        .await
+    {
+        eprintln!("[mint] workers weren't attached: {e}");
+    }
     // The probe goes in before any page script, so the page's own fingerprinting is what is recorded.
     if let Err(e) = client
         .send_command(
@@ -1116,6 +1129,8 @@ async fn walk_tab(
     }
 
     let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    // The session each logged request came from: its body is read on that session, not the page's.
+    let mut request_sessions: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
     // its cookies, bound to them, and often handed to the page where no response shows them on their own. Each is
     // kept with the host its call went to, in the order sent, so only the walked host's are harvested.
@@ -1176,6 +1191,29 @@ async fn walk_tab(
         };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Some(Ok(msg))) => {
+                // Which session the event is from: the page's, or a worker's/out-of-process frame's. Its requests
+                // are logged under the session's name so a same-numbered request on another session never pairs
+                // with the wrong answer.
+                let event_session = msg.session_id.clone().unwrap_or_else(|| session_id.clone());
+                if msg.text.contains("Target.attachedToTarget") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+                        if let Some(child) = v.pointer("/params/sessionId").and_then(|x| x.as_str()) {
+                            let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
+                            // A worker waits at its first line until it is told to run: without this it never calls.
+                            let _ = client
+                                .send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child))
+                                .await;
+                            // A worker may start a worker.
+                            let _ = client
+                                .send_command(
+                                    "Target.setAutoAttach",
+                                    Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })),
+                                    Some(child),
+                                )
+                                .await;
+                        }
+                    }
+                }
                 if msg.text.contains("\"Network.") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
                         let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
@@ -1219,18 +1257,23 @@ async fn walk_tab(
                             .and_then(|r| r.as_str())
                             .unwrap_or_default()
                             .to_string();
+                        let log_id = if event_session == *session_id { request_id.clone() } else { format!("{event_session}:{request_id}") };
+                        if method == "Network.requestWillBeSent" {
+                            request_sessions.insert(log_id.clone(), event_session.clone());
+                        }
                         if method == "Network.responseReceived" {
                             let resp = v.pointer("/params/response").cloned().unwrap_or_default();
-                            awaiting_body.insert(request_id.clone(), resp);
+                            awaiting_body.insert(log_id.clone(), resp);
                         }
                         if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
-                            if let Some(resp) = awaiting_body.remove(&request_id) {
+                            if let Some(resp) = awaiting_body.remove(&log_id) {
+                                let from = request_sessions.get(&log_id).cloned().unwrap_or_else(|| session_id.clone());
                                 let body = if method == "Network.loadingFinished" {
-                                    response_body(&client, &session_id, &request_id).await
+                                    response_body(&client, &from, &request_id).await
                                 } else {
                                     String::new()
                                 };
-                                log.write(response_line(&request_id, &resp, &body));
+                                log.write(response_line(&log_id, &resp, &body));
                             }
                         }
                         if v.get("method").and_then(|m| m.as_str()) == Some("Network.requestWillBeSent") {
@@ -1247,7 +1290,7 @@ async fn walk_tab(
                             log.write(serde_json::json!({
                                 "type": "request",
                                 "t": now_secs(),
-                                "requestId": request_id,
+                                "requestId": log_id,
                                 "method": req.get("method").cloned().unwrap_or_default(),
                                 "url": req.get("url").cloned().unwrap_or_default(),
                                 "headers": headers,
