@@ -48,6 +48,9 @@ pub const Settings = struct {
     check_budget_usdc: f64 = 0.10,
     /// The node takes the bounty steps for the owner as its agent judges (spec §88): off until the owner turns them on.
     bounty_auto: bool = false,
+    /// The vault keeps cards' security codes, so agents pay where a checkout asks for one without the owner: off until
+    /// the owner turns it on (#185), through its own command (`keep_card_codes`), never a settings save.
+    keep_card_codes: bool = false,
 };
 
 /// Where the node's updates stand (update.rs).
