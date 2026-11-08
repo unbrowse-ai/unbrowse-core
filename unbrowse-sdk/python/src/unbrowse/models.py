@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional
 
 from . import _generated as wire
+from ._http import error_for
 
 Retry = wire.Retry
 """What the caller may do with a call that did not pass.
@@ -18,6 +19,13 @@ Retry = wire.Retry
 - ``check_first``: the site may hold the write; look at the site before running it again.
 - ``never``: the write landed, or whether it landed is yours to settle; do not send it again.
 """
+
+
+def _text(d: Mapping[str, Any], key: str, default: Optional[str]) -> Optional[str]:
+    """A field that should be text: itself when it is, else ``default`` (a node older or newer than this client may
+    send something else, or nothing)."""
+    v = d.get(key)
+    return v if isinstance(v, str) else default
 
 
 @dataclass
@@ -129,7 +137,7 @@ class Route:
             inputs=[RouteInput.of(i) for i in d.get("inputs") or []],
             contributor=d.get("contributor"),
             fee=d.get("fee"),
-            over_max=d.get("over_max") if isinstance(d.get("over_max"), str) else None,
+            over_max=_text(d, "over_max", None),
             listed_site=listed.get("site") or "",
             listed_what=listed.get("what") or "",
             reputation=Reputation.of(d.get("reputation")),
@@ -235,8 +243,8 @@ class Truncated:
             kept_bytes=int(d.get("kept_bytes") or 0),
             total_bytes=int(d.get("total_bytes") or 0),
             cuts=[Cut.of(c) for c in d.get("cuts") or [] if isinstance(c, dict)],
-            whole=d.get("whole") if isinstance(d.get("whole"), str) else None,
-            note=d.get("note") if isinstance(d.get("note"), str) else "",
+            whole=_text(d, "whole", None),
+            note=_text(d, "note", ""),
         )
 
 
@@ -280,7 +288,7 @@ class CallResult:
             ok=d.get("ok") is True,
             ms=d.get("ms") or 0,
             data=d.get("data"),
-            error=d.get("error") if isinstance(d.get("error"), str) else None,
+            error=_text(d, "error", None),
             paid_usdc=float(paid) if isinstance(paid, (int, float)) else None,
             possible_commit=d.get("possible_commit") is True,
             retry=d.get("retry"),
@@ -316,6 +324,10 @@ class SkippedEntry:
     entry_id: str
     fee_usdc: float
 
+    @classmethod
+    def of(cls, d: Mapping[str, Any]) -> "SkippedEntry":
+        return cls(entry_id=str(d.get("entry_id", "")), fee_usdc=float(d.get("fee_usdc") or 0))
+
 
 @dataclass
 class NetworkSkipped:
@@ -330,15 +342,22 @@ class NetworkSkipped:
     def of(cls, d: Optional[wire.NetworkSkipped]) -> Optional["NetworkSkipped"]:
         if not isinstance(d, dict) or not isinstance(d.get("entries"), list):
             return None
-        entries = [SkippedEntry(entry_id=str(e.get("entry_id", "")), fee_usdc=float(e.get("fee_usdc") or 0)) for e in d["entries"]]
-        return cls(entries=entries, max_fetch_usdc=float(d.get("max_fetch_usdc") or 0), why=d.get("why") if isinstance(d.get("why"), str) else "")
+        entries = [SkippedEntry.of(e) for e in d["entries"]]
+        return cls(entries=entries, max_fetch_usdc=float(d.get("max_fetch_usdc") or 0), why=_text(d, "why", ""))
 
 
 @dataclass
 class OfferedEntry:
+    """A route another contributor lists for the site in other words: its entry, what its lister says it does, and its
+    fee to fetch, in USDC."""
+
     entry_id: str
     what: str
     fee_usdc: float
+
+    @classmethod
+    def of(cls, d: Mapping[str, Any]) -> "OfferedEntry":
+        return cls(entry_id=str(d.get("entry_id", "")), what=str(d.get("what") or ""), fee_usdc=float(d.get("fee_usdc") or 0))
 
 
 @dataclass
@@ -354,8 +373,8 @@ class NetworkOffers:
     def of(cls, d: Optional[wire.NetworkOffers]) -> Optional["NetworkOffers"]:
         if not isinstance(d, dict) or not isinstance(d.get("entries"), list):
             return None
-        entries = [OfferedEntry(entry_id=str(e.get("entry_id", "")), what=str(e.get("what") or ""), fee_usdc=float(e.get("fee_usdc") or 0)) for e in d["entries"]]
-        return cls(entries=entries, next=d.get("next") if isinstance(d.get("next"), str) else "")
+        entries = [OfferedEntry.of(e) for e in d["entries"]]
+        return cls(entries=entries, next=_text(d, "next", ""))
 
 
 @dataclass
@@ -371,8 +390,7 @@ class PaymentRefused:
     def of(cls, d: Optional[wire.PaymentRefused]) -> Optional["PaymentRefused"]:
         if not isinstance(d, dict):
             return None
-        text = lambda k: d.get(k) if isinstance(d.get(k), str) else ""  # noqa: E731
-        return cls(entry_id=str(d.get("entry_id", "")), error=text("error"), why=text("why"))
+        return cls(entry_id=str(d.get("entry_id", "")), error=_text(d, "error", ""), why=_text(d, "why", ""))
 
 
 @dataclass
@@ -425,7 +443,7 @@ class PageAnswer:
             ok=d.get("ok") is True,
             route_id=d.get("route_id"),
             data=d.get("data"),
-            error=d.get("error") if isinstance(d.get("error"), str) else None,
+            error=_text(d, "error", None),
             why=d.get("why"),
             route_failed=RouteFailure.of(d.get("route_failed")),
         )
@@ -497,11 +515,16 @@ class DoResult:
         if d.get("how") == "network":
             entry = NetworkEntry.of(d.get("entry") or {})
             return cls(how="network", entry=entry, result=CallResult.of(d.get("result") or {}), route_failed=failed, explored=d.get("explored") is True)
+        # Called or learned: a route, and the call's answer. Anything else is a way the node answers that this client
+        # doesn't know yet, said as such rather than read as a call.
+        how = d.get("how")
+        if how not in ("called", "learned") or not d.get("route"):
+            raise error_for(f"the node answered do with how: {how}, which this client can't read: update it", 0, "unsupported")
         return cls(
-            how="learned" if d.get("how") == "learned" else "called",
+            how=str(how),
             route=Route.of(d["route"]),
             result=CallResult.of(d.get("result") or {}),
-            picked_by=d.get("picked_by") if isinstance(d.get("picked_by"), str) else None,
+            picked_by=_text(d, "picked_by", None),
             route_failed=failed,
             network_skipped=skipped,
             network_offers=offers,
@@ -552,9 +575,9 @@ class BrowseReply:
             output=d.get("output", ""),
             learned=[LearnedRoute.of(r) for r in d.get("learned") or []],
             route_for_goal=LearnedRoute.of(rfg) if rfg else None,
-            note=d.get("note") if isinstance(d.get("note"), str) else None,
+            note=_text(d, "note", None),
             owner=d.get("owner") if d.get("owner") in ("done", "declined", "no_answer") else None,
-            url=d.get("url") if isinstance(d.get("url"), str) else None,
+            url=_text(d, "url", None),
             needs_owner=d.get("needs_owner") is True,
             next=[x for x in d.get("next") or [] if isinstance(x, str)] or None,
         )
@@ -580,12 +603,11 @@ class ReportResult:
 
     @classmethod
     def of(cls, d: wire.ReportResult) -> "ReportResult":
-        s = lambda k: d.get(k) if isinstance(d.get(k), str) else None  # noqa: E731
         return cls(
             report=str(d.get("report", "")),
-            issue=s("issue"),
+            issue=_text(d, "issue", None),
             new_issue=d.get("new_issue") is True,
-            why=s("why"),
+            why=_text(d, "why", None),
             fingerprint=str(d.get("fingerprint", "")),
             scrubbed=dict(d.get("scrubbed") or {}),
             contents=d.get("contents"),
@@ -598,6 +620,10 @@ class WrongPage:
 
     page: str
     why: str
+
+    @classmethod
+    def of(cls, d: Mapping[str, Any]) -> "WrongPage":
+        return cls(page=str(d.get("page", "")), why=str(d.get("why", "")))
 
 
 @dataclass
@@ -620,7 +646,7 @@ class JudgeResult:
         j = d.get("judged") or {}
         return cls(
             route=Route.of(d.get("route") or {}),
-            wrong_pages=[WrongPage(page=str(w.get("page", "")), why=str(w.get("why", ""))) for w in j.get("wrong_pages") or []],
+            wrong_pages=[WrongPage.of(w) for w in j.get("wrong_pages") or []],
             named=j.get("named") is True,
             fields=[str(f) for f in j.get("fields") or []],
             writes=j.get("writes") is True,

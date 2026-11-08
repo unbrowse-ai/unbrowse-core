@@ -263,8 +263,8 @@ that calls no model API.
 
 ## MCP
 
-The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
-`unbrowse_call`. `mcp_server()` returns the config agent frameworks take:
+The node is also an MCP server (Streamable HTTP) with every agent tool it serves (`unbrowse_do`, `unbrowse_browse`,
+`unbrowse_search`, `unbrowse_call` and the rest). `mcp_server()` returns the config agent frameworks take:
 
 ```python
 node.mcp_server()  # {"type": "http", "url": "http://127.0.0.1:7788/mcp", "headers": {"Authorization": "Bearer …"}}
@@ -302,7 +302,8 @@ password=None)`, `wallet()`, ...), generated from the node's `agent-api.json`: e
 with its arguments in order, required ones first. An optional argument left as None isn't sent. Records come back as
 the node's own snake-case dicts, typed as TypedDicts in `unbrowse.wire`, so a record goes back as it came:
 `owner.save_settings(dict(owner.settings(), paused=True))`. On top: `command(name, args)` (any command by name),
-`address()`, `set_max_fetch(usdc)`, `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
+`address()`, `set_max_fetch(usdc)`, `set_auto_stake(unb)` (Earn from routes I use: the most UNB the node stakes, 0 off;
+spec §74), `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
 
 Bounties (spec §80, §84): `bounty_post(intent, amount)` stakes UNB from the wallet on a route that doesn't exist yet, a
 whole number of 1,000 (`BOUNTY_UNIT`; anything else raises `BadRequestError` before it is sent, `check_bounty_amount`);

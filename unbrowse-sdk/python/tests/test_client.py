@@ -99,6 +99,8 @@ def answer(method, path, query, headers, body):
         if goal == "find python libraries":
             offers = {"entries": [{"entry_id": "0x" + "d" * 64, "what": "search PyPI packages", "fee_usdc": 0.01}], "next": "If one does what you asked, call it with unbrowse_call and its entry_id"}
             return 200, {"how": "learned", "picked_by": "the rule", "route": dict(HN, id="pypi", what=goal), "result": call, "network_offers": offers}
+        if goal == "a new way":
+            return 200, {"how": "teleported", "result": call}
         if goal == "search stories":
             return 409, {"error": "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean"}
         # No route does it, so the page is walked: a node without its browser says so, and so does one told never.
@@ -193,6 +195,7 @@ class ClientTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.server.server_close()
 
     def node(self):
         return UnbrowseNode(token=TOKEN, base_url=self.base + "/")
@@ -616,8 +619,8 @@ class ClientTest(unittest.TestCase):
     def test_auto_start_takes_the_clients_own_options_as_start_does(self):
         n = UnbrowseNode(token=TOKEN, base_url=self.base, auto_start={"timeout": 5, "session": "mine", "program": "/nowhere"})
         self.assertEqual((n.timeout, n.session), (5, "mine"))
-        self.assertNotIn("timeout", n._find)
-        self.assertNotIn("session", n._find)
+        self.assertNotIn("timeout", n._find_options)
+        self.assertNotIn("session", n._find_options)
 
     def test_an_answer_that_isnt_json_is_said_where_it_arrives(self):
         class Page(BaseHTTPRequestHandler):
@@ -642,6 +645,17 @@ class ClientTest(unittest.TestCase):
         finally:
             page.shutdown()
             page.server_close()
+
+    def test_a_do_answer_this_client_doesnt_know_is_said_never_read_as_a_call(self):
+        with self.assertRaises(UnbrowseError) as e:
+            self.node().do("a new way")
+        self.assertEqual(e.exception.code, "unsupported")
+        self.assertIn("teleported", str(e.exception))
+
+    def test_a_timeout_passed_here_wins_over_auto_starts_even_the_default(self):
+        n = UnbrowseNode(token=TOKEN, base_url=self.base, timeout=330, auto_start={"timeout": 5})
+        self.assertEqual(n.timeout, 330)
+        self.assertEqual(UnbrowseNode(token=TOKEN, base_url=self.base).timeout, 330)
 
     def test_one_message_says_a_token_is_missing_wherever_its_found_missing(self):
         n = UnbrowseNode(base_url=self.base)

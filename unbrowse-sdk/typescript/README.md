@@ -301,8 +301,8 @@ that calls no model API.
 
 ## MCP
 
-The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
-`unbrowse_call`. `mcpServer()` returns the config agent frameworks take:
+The node is also an MCP server (Streamable HTTP) with every agent tool it serves (`unbrowse_do`, `unbrowse_browse`,
+`unbrowse_search`, `unbrowse_call` and the rest). `mcpServer()` returns the config agent frameworks take:
 
 ```ts
 node.mcpServer(); // { type: "http", url: "http://127.0.0.1:7788/mcp", headers: { Authorization: "Bearer …" } }

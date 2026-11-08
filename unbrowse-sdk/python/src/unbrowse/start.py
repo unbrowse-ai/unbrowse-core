@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Deque, Dict, Mapping, Optional, Tuple, Union
 
 from ._http import error_for, no_agent_token
-from ._programs import node_program
+from ._programs import make_runnable, node_program
 from .local import node_home, node_port
 
 
@@ -141,7 +141,12 @@ def find_or_start(
                 0,
                 "unreachable",
             )
-        started = _launch(found, node_env, output)
+        # A wheel may be unpacked without the programs' mode, as the command finds them too.
+        make_runnable(found.parent, [found.name[: -len(".exe")] if found.name.endswith(".exe") else found.name])
+        try:
+            started = _launch(found, node_env, output)
+        except OSError as e:
+            raise error_for(f"couldn't run the node at {found} ({e.strerror or e})", 0, "unreachable") from None
         while not _node_answers(url):
             gone = started.exited
             if gone and _node_answers(url):

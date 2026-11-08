@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "unbrowse"
 version = "0.1.0"
-description = "Unbrowse on your machine: the window, the node, its browser, the agent skill and the Python client. Search, learn and call website routes, and drive the node's browser by hand."
+description = "Unbrowse on your machine: the window, the node, the agent skill and the Python client. Search, learn and call website routes, and drive the node's browser by hand."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.9"

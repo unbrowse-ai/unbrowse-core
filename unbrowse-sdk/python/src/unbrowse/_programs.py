@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Iterable, List, Optional, Union
@@ -78,3 +79,15 @@ def node_program(program: Union[str, Path, None] = None) -> Optional[Path]:
     d = bin_dir()
     found = d / exe("unbrowse-node") if d else None
     return found if found is not None and found.exists() else None
+
+
+def make_runnable(d: Path, programs: Iterable[str]) -> None:
+    """A wheel may be unpacked without the programs' mode."""
+    for p in programs:
+        f = d / exe(p)
+        try:
+            if f.exists() and not os.access(f, os.X_OK):
+                f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        except OSError:
+            # Read-only: they keep the mode they came with, and running one says so if that isn't enough.
+            continue

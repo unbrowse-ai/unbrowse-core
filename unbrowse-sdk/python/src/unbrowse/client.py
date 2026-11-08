@@ -64,7 +64,7 @@ class UnbrowseNode:
         self,
         token: Optional[str] = None,
         base_url: Optional[str] = None,
-        timeout: float = DEFAULT_TIMEOUT,
+        timeout: Optional[float] = None,
         session: Optional[str] = None,
         auto_start: Union[bool, Mapping[str, Any]] = False,
     ):
@@ -74,24 +74,24 @@ class UnbrowseNode:
         named = base_url or os.environ.get("UNBROWSE_NODE")
         self.base_url = (named or DEFAULT_NODE).rstrip("/")
         self._token = token or os.environ.get("UNBROWSE_AGENT_TOKEN")
-        self.timeout = own.get("timeout", timeout) if timeout == DEFAULT_TIMEOUT else timeout
+        self.timeout: float = timeout if timeout is not None else own.get("timeout", DEFAULT_TIMEOUT)
         self.session = session or own.get("session") or uuid.uuid4().hex
         # The node process this client started, which ``close()`` stops.
         self._started: Optional[Started] = None
         self._caps: Optional[Capabilities] = None
-        # The node ``_find`` found or started, as far as this client has seen, is still there.
+        # The node ``_find_options`` found or started, as far as this client has seen, is still there.
         self._found = False
         # One start at a time: a request made during one waits for it, and ``close`` stops what it brought.
         self._starting = threading.Lock()
         # How to find or start the node (``find_or_start``'s options); None when this client never starts one. The
         # address goes to it only when it was named, and a token only when it was given.
-        self._find: Optional[Dict[str, Any]] = None
+        self._find_options: Optional[Dict[str, Any]] = None
         if auto_start:
-            self._find = dict(given)
+            self._find_options = dict(given)
             if named:
-                self._find.setdefault("base_url", named)
+                self._find_options.setdefault("base_url", named)
             if token:
-                self._find.setdefault("token", token)
+                self._find_options.setdefault("token", token)
 
     @classmethod
     def start(
@@ -121,7 +121,7 @@ class UnbrowseNode:
         find = dict(home=home, port=port, program=program, token=token, base_url=base_url, ready_timeout=ready_timeout, env=env, output=output)
         found_url, found_token, started = find_or_start(**find)
         node = cls(token=found_token, base_url=found_url, timeout=timeout, session=session)
-        node._started, node._find, node._found = started, find, True
+        node._started, node._find_options, node._found = started, find, True
         return node
 
     def close(self) -> None:
@@ -145,7 +145,7 @@ class UnbrowseNode:
         node this client started is known gone by its process, so the request waits for the next one. One started
         elsewhere shows only as a request that couldn't reach it (``_request``), which is answered as it failed: it may
         have been a write, and the node that takes the next request is a new one."""
-        if self._find is None:
+        if self._find_options is None:
             return
         with self._starting:
             if self._found and not (self._started is not None and self._started.exited):
@@ -154,7 +154,7 @@ class UnbrowseNode:
                 # Its process has gone; this takes it off the list of what ends with the script.
                 self._started.stop()
                 self._started = None
-            base_url, token, started = find_or_start(**self._find)
+            base_url, token, started = find_or_start(**self._find_options)
             self.base_url, self._token, self._started, self._caps = base_url.rstrip("/"), token, started, None
             self._found = True
 
@@ -178,7 +178,7 @@ class UnbrowseNode:
         The framework tools call through here too, so what holds for ``do`` holds for theirs: ``browser="never"`` is
         never sent to a node that can't keep it."""
         if tool == "unbrowse_do" and args.get("browser") == "never":
-            self._may_keep_off_browser()
+            self._require_browser_option()
         method, path, body = primitive_request(tool, args)
         answer = self._request(method, path, body, timeout=timeout)
         # Every primitive answers a record; nothing at all came from something else on the node's address.
@@ -186,7 +186,7 @@ class UnbrowseNode:
             raise error_for(f"the node answered {tool} with nothing", 0, "unsupported")
         return answer
 
-    def _may_keep_off_browser(self) -> None:
+    def _require_browser_option(self) -> None:
         """Raises unless the node takes ``do``'s ``browser`` option: one from before it reads past it and may open its
         browser."""
         if self._caps is None:
@@ -274,7 +274,7 @@ class UnbrowseNode:
 
         ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
-        _ignored(pays_usd, pays)
+        _warn_ignored(pays_usd, pays)
         args = {"goal": goal, "url": url or "", **self._do_args(inputs, browser, fields)}
         return DoResult.of(self._primitive("unbrowse_do", args))
 
@@ -331,7 +331,7 @@ class UnbrowseNode:
         again. ``data`` holds the fields the route's goal names and each record's name; ``fields`` adds others by the
         paths ``result.fields.more`` lists, or ``["*"]`` for the whole answer.
         """
-        _ignored(pays_usd, pays)
+        _warn_ignored(pays_usd, pays)
         args: Dict[str, Any] = {"route_id": route_id, "inputs": _strings(inputs)}
         if fields:
             args["fields"] = list(fields)
@@ -456,8 +456,9 @@ class UnbrowseNode:
     def mcp_server(self) -> Dict[str, Any]:
         """The node as an MCP server (Streamable HTTP), for agent frameworks that take one.
 
-        Tools ``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search``, ``unbrowse_call`` and ``unbrowse_report``.
-        Carries the token: keep it out of logs.
+        Every agent tool the node serves (``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search``, ``unbrowse_call``
+        and the rest). Carries the token: keep it out of logs. With ``auto_start`` and no token given, make a request
+        first, so the node is started and its token read.
         """
         if not self._token:
             raise no_agent_token()
@@ -476,7 +477,7 @@ def _strings(inputs: Optional[Mapping[str, Value]]) -> Dict[str, str]:
     return {k: _str(v) for k, v in (inputs or {}).items()}
 
 
-def _ignored(pays_usd: Optional[float], pays: bool) -> None:
+def _warn_ignored(pays_usd: Optional[float], pays: bool) -> None:
     # Code written for nodes that asked what a call pays still runs: the words are dropped, never sent, and said once.
     if pays_usd is not None or pays:
         warnings.warn(

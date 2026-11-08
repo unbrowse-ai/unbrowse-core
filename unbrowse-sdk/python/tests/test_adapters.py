@@ -67,6 +67,7 @@ class Server:
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.server.server_close()
         test_client.answer = _answer
 
     def node(self):
