@@ -12,9 +12,10 @@
 //! - **as values**: a field of the record holds an input's default, whole, with its separators dropped
 //!   (`1234567890-12-345678` for `123456789012345678`), or as the same number (`0000123456` for `123456`). A value the
 //!   call was itself asked with doesn't anchor a record: an answer that says back what it was asked is no list of what
-//!   to ask next. Any other input is filled from a field of the record only when its default is long enough to trace,
-//!   or the field holds it on every record: a short value (`1`, `en`) that one record happens to hold says nothing of
-//!   where it came from.
+//!   to ask next. A value found is evidence of where it came from only when what matched is long enough to trace (a
+//!   number's digits after its leading zeros): a short value (`1`, `en`, the `42` in `0000000042`) that a record, the
+//!   answer or the ask happens to hold says nothing. An input with a short default is filled only from a field that
+//!   holds it on every record, and only for an answer whose records all still hold it there.
 //! - **as an address**: a field holds a link to the route's own address, every piece of it that isn't an input the
 //!   same. An address made only of inputs fixes nothing, so it never matches on shape alone.
 //!
@@ -24,13 +25,19 @@
 //! them must be filled from a field whose value changes from record to record: a call filled only from what every
 //! record shares reads the same thing for each, the record the route was learned on.
 //!
-//! A constant of the route is looked for the same way, whatever its shape. One the list holds at a field that changes
-//! from record to record is one record's: the route reads that record alone, and the list feeds it nothing. One the
-//! list holds the same on every record, outside the list, or in what the call was asked is the list's, and the edge
-//! keeps where it is held: it is offered only for an answer that holds it there too (a store every record is in). One
-//! the list never mentions is left as it is, and the caller is told the route's address (`Next::address`), every value
-//! it sends as learned written out, to judge for itself. A constant is any value the call sends as learned, in its
-//! address or its body, whether the walk confirmed it or saw it once.
+//! A constant of the route is looked for the same way, whatever its shape, and by the same evidence. One the list holds
+//! at a field that changes from record to record is one record's: the route reads that record alone, and the list
+//! feeds it nothing. One the list holds the same on every record, or outside the list or in what the call was asked,
+//! is the list's, and the edge keeps where it is held: it is offered only for an answer that holds it there too (a
+//! store every record is in). A short constant is the list's only on every record; anywhere else it is no evidence of
+//! anything. A constant is any value the call sends as learned, in its address or its body, whether the walk confirmed
+//! it or saw it once.
+//!
+//! From one list the node can't tell a word of the site's address stored as a constant (`listing`, `best-of`) from a
+//! value pinned to the record the route was learned on, so it doesn't guess: each route offered says every value its
+//! call sends as learned, in every step and wherever it sits (`Next::keeps`), for the caller to judge. A value is
+//! written out only where the node shows it to an agent anyway (`api::shows_value`); one seen once (a nonce, a token)
+//! and one where a site's key can sit are said by their place alone.
 //!
 //! The edge is kept on the route it feeds (`store::Route::feeds`) and handed to the caller of the route that feeds it
 //! (`Next`), once each answer in hand is checked against it. A route that writes is never fed: what a list feeds is a
@@ -142,6 +149,18 @@ impl Fit {
         let joined: String = field.chars().filter(|c| c.is_alphanumeric()).collect();
         (want.chars().all(char::is_alphanumeric) && joined.len() < field.len() && joined == want && want.chars().count() >= MIN_TRACEABLE).then_some(Fit::Joined)
     }
+
+    /// Whether `want`, found as this fit, says where it came from: what matched is long enough to trace. A number
+    /// matches on its digits after the leading zeros (`0000000042` on a `42`, two of them), and a link on its address's
+    /// shape, which a value's length has nothing to do with.
+    fn traces(&self, want: &str) -> bool {
+        let matched = match self {
+            Fit::Piece { .. } => return true,
+            Fit::Number { .. } => want.trim_start_matches('0').chars().count().max(1),
+            Fit::Same | Fit::Joined => want.chars().count(),
+        };
+        matched >= MIN_TRACEABLE
+    }
 }
 
 /// A route the answer just given feeds: each record of `records` is one call of `route`, with its inputs from where
@@ -150,15 +169,40 @@ impl Fit {
 pub struct Next {
     pub route: String,
     pub what: String,
-    /// The address a call of the route goes to, each input's place named in braces (`{item}`) and every value it sends
-    /// as learned written out: what stays the same whichever record it reads, for the caller to judge.
+    /// The address a call of the route goes to, its last step's: each input's place named in braces (`{item}`), and
+    /// every value the node shows an agent written out. Any other place in braces is one `keeps` lists, or one filled
+    /// at call time from elsewhere (an earlier answer, the session).
     pub address: String,
     /// What a call of the route reads, said from the edge itself rather than the record it was learned on: one record
-    /// of `records`, by the inputs it takes.
+    /// of `records`, by the inputs it takes, and what `keeps` lists the same for each.
     pub reads: String,
     pub records: String,
+    /// The inputs this edge fills, by name: where in this answer each one's value is.
     pub inputs: BTreeMap<String, Value>,
     pub example: BTreeMap<String, String>,
+    /// Every value the call sends as it was learned, whichever record it reads: in any step, wherever it sits.
+    pub keeps: Vec<Kept>,
+}
+
+/// A value a call sends as it was learned, the same whichever record it reads: at `at` of step `step`, and the value
+/// itself when it is a constant the node shows an agent anyway (`api::shows_value`). One seen once (a nonce, a token),
+/// and one at a place the node never shows (a query, a body, a header, a cookie), is said by its place alone.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Kept {
+    pub step: usize,
+    pub at: Loc,
+    pub value: Option<String>,
+    pub learned: Learned,
+}
+
+/// How the walk learned a value a call sends as it was learned.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Learned {
+    /// A constant: a value the walk confirmed is the call's own.
+    Constant,
+    /// Seen once, with no source the walk shows: the site's, or one sighting's own (a nonce, a token).
+    SeenOnce,
 }
 
 /// Reads `answer`, the answer `called` just gave a call asked with `asked`, for the records the site's other routes
@@ -289,9 +333,10 @@ fn edge(called: &Route, other: &Route, read: &Read, base: Option<&url::Url>, ask
     best.map(|(f, _)| f)
 }
 
-/// Where `list`'s answer holds each constant of the route it mentions: a field the same on every record, a field of the
-/// answer outside the list, or a value the call was asked with. None when the list holds one at a field that isn't the
-/// same on every record: that constant is one record's, and the route reads that record alone.
+/// Where `list`'s answer holds each constant of the route it mentions: a field the same on every record, or, for a
+/// value long enough to trace, a field of the answer outside the list or a value the call was asked with. None when
+/// the list holds one, by a value long enough to trace, at a field that isn't the same on every record: that constant
+/// is one record's, and the route reads that record alone. A short constant another field happens to hold says nothing.
 fn held(slots: &[Slot], list: &List, read: &Read, asked: &HashMap<String, String>) -> Option<Vec<Bind>> {
     let mut binds = Vec::new();
     for s in slots.iter().filter(|s| s.input.is_none()) {
@@ -304,18 +349,16 @@ fn held(slots: &[Slot], list: &List, read: &Read, asked: &HashMap<String, String
                 }
             }
         }
-        let on_every = |rel: &str| list.records.iter().all(|r| r.iter().any(|(k, v)| k == rel && Fit::of(v, want).is_some()));
-        let bind = if let Some((rel, fit)) = fields.first() {
-            if !fields.iter().all(|(r, _)| on_every(r)) {
-                return None;
-            }
-            Some((Source::Record { field: full(&list.at, rel) }, fit.clone()))
-        } else {
-            read.top
-                .iter()
-                .find_map(|(at, v)| Some((Source::Answer { field: at.clone() }, Fit::of(v, want)?)))
-                .or_else(|| asked.iter().find_map(|(k, v)| Some((Source::Asked { input: k.clone() }, Fit::of(v, want)?))))
-        };
+        let on_every = |rel: &str| on_every(list, rel, want);
+        if fields.iter().any(|(rel, fit)| fit.traces(want) && !on_every(rel)) {
+            return None;
+        }
+        let bind = fields
+            .iter()
+            .find(|(rel, _)| on_every(rel))
+            .map(|(rel, fit)| (Source::Record { field: full(&list.at, rel) }, fit.clone()))
+            .or_else(|| in_top(read, want))
+            .or_else(|| in_asked(asked, want));
         if let Some((from, fit)) = bind {
             binds.push(Bind { step: s.step, at: s.at.clone(), from, fit });
         }
@@ -323,15 +366,34 @@ fn held(slots: &[Slot], list: &List, read: &Read, asked: &HashMap<String, String
     Some(binds)
 }
 
+/// Whether every record of `list` holds `want` at `rel`.
+fn on_every(list: &List, rel: &str, want: &str) -> bool {
+    list.records.iter().all(|r| r.iter().any(|(k, v)| k == rel && Fit::of(v, want).is_some()))
+}
+
+/// The field of the answer outside any list that holds `want` as evidence of it, the first in the answer's order.
+fn in_top(read: &Read, want: &str) -> Option<(Source, Fit)> {
+    read.top.iter().find_map(|(at, v)| Some((Source::Answer { field: at.clone() }, Fit::of(v, want).filter(|f| f.traces(want))?)))
+}
+
+/// The value the call was asked with that holds `want` as evidence of it, the first by the input's name: which one is
+/// read never turns on the order a map happens to keep.
+fn in_asked(asked: &HashMap<String, String>, want: &str) -> Option<(Source, Fit)> {
+    let mut names: Vec<&String> = asked.keys().collect();
+    names.sort_unstable();
+    names.into_iter().find_map(|k| Some((Source::Asked { input: k.clone() }, Fit::of(&asked[k], want).filter(|f| f.traces(want))?)))
+}
+
 /// The binds the values of `list`'s records make to the route's inputs: the record holding the most of the inputs'
-/// defaults whole is the anchor, and each input is found in it, in the answer outside the list, or in what the call
-/// was asked. An input is found in the anchor only at a field that is evidence of it: its default is long enough to
-/// trace, or the field holds it on every record. A short default one record happens to hold (`page=1` beside a
-/// `rank` of 1) is a coincidence, and the input is left for the answer outside the list, or unfilled.
+/// defaults whole, by values long enough to trace, is the anchor, and each input is found in it, in the answer outside
+/// the list, or in what the call was asked. A value found is evidence of the input only when it is long enough to
+/// trace; a short default (`page=1`) is found only at a field that holds it on every record. One a record, the answer
+/// or the ask happens to hold (`page=1` beside a `rank` of 1, a list's own `page: 1`) is a coincidence, and the input
+/// is left unfilled.
 fn by_value(slots: &[Slot], list: &List, read: &Read, asked: &HashMap<String, String>) -> (Vec<Bind>, Option<usize>) {
     let inputs: Vec<&Slot> = slots.iter().filter(|s| s.input.is_some()).collect();
-    let anchors_on = |s: &&Slot| s.value.clone().filter(|v| v.chars().count() >= MIN_TRACEABLE && !asked.values().any(|a| a == v));
-    let found = |r: usize, want: &str| list.records[r].iter().find_map(|(rel, v)| Some((rel.clone(), Fit::of(v, want)?)));
+    let anchors_on = |s: &&Slot| s.value.clone().filter(|v| !asked.values().any(|a| a == v));
+    let found = |r: usize, want: &str| list.records[r].iter().find_map(|(rel, v)| Some((rel.clone(), Fit::of(v, want).filter(|f| f.traces(want))?)));
     let wanted: Vec<String> = inputs.iter().filter_map(anchors_on).collect();
     let anchor = (0..list.records.len())
         .map(|r| (r, wanted.iter().filter(|w| found(r, w).is_some()).count()))
@@ -341,17 +403,8 @@ fn by_value(slots: &[Slot], list: &List, read: &Read, asked: &HashMap<String, St
     let mut binds = Vec::new();
     for s in inputs {
         let Some(want) = s.value.as_deref() else { continue };
-        let traceable = want.chars().count() >= MIN_TRACEABLE;
-        let on_every = |rel: &str| list.records.iter().all(|r| r.iter().any(|(k, v)| k == rel && Fit::of(v, want).is_some()));
-        let in_record = list.records[anchor].iter().find_map(|(rel, v)| Fit::of(v, want).filter(|_| traceable || on_every(rel)).map(|fit| (rel.clone(), fit)));
-        let bind = match in_record {
-            Some((rel, fit)) => Some((Source::Record { field: full(&list.at, &rel) }, fit)),
-            None => read
-                .top
-                .iter()
-                .find_map(|(at, v)| Some((Source::Answer { field: at.clone() }, Fit::of(v, want)?)))
-                .or_else(|| asked.iter().find_map(|(k, v)| Some((Source::Asked { input: k.clone() }, Fit::of(v, want)?)))),
-        };
+        let in_record = list.records[anchor].iter().find_map(|(rel, v)| Fit::of(v, want).filter(|fit| fit.traces(want) || on_every(list, rel, want)).map(|fit| (rel.clone(), fit)));
+        let bind = in_record.map(|(rel, fit)| (Source::Record { field: full(&list.at, &rel) }, fit)).or_else(|| in_top(read, want)).or_else(|| in_asked(asked, want));
         if let Some((from, fit)) = bind {
             binds.push(Bind { step: s.step, at: s.at.clone(), from, fit });
         }
@@ -421,10 +474,10 @@ fn constant_at(route: &Route, step: usize, at: &Loc) -> Option<String> {
 
 /// What a caller of the feeding route is told of edge `f`, read against the answer in hand rather than the one the edge
 /// was learned on: offered only when it fills every input of `route` that has a default, when every constant it holds
-/// is held the same in this answer (each record of the list, the answer outside it, or what this call was asked), and
-/// when this list holds none of `route`'s constants at a field that changes from record to record, and when one of the
-/// inputs it fills changes from record to record in this list. A list's records are never read through another list's
-/// store, company or record.
+/// is held the same in this answer (each record of the list, the answer outside it, or what this call was asked), when
+/// an input whose default is too short to trace is still held as learned on every record, when this list holds none of
+/// `route`'s constants at a field that changes from record to record, and when one of the inputs it fills changes from
+/// record to record in this list. A list's records are never read through another list's store, company or record.
 fn offer(route: &Route, f: &Feed, read: &Read, base: Option<&url::Url>, asked: &HashMap<String, String>) -> Option<Next> {
     if !fills_every_default(route, &f.binds) {
         return None;
@@ -435,6 +488,15 @@ fn offer(route: &Route, f: &Feed, read: &Read, base: Option<&url::Url>, asked: &
         return None;
     }
     let (inputs_of, constants): (Vec<&Bind>, Vec<&Bind>) = f.binds.iter().partition(|b| input_at(&route.graph, b.step, &b.at).is_some());
+    // A short default is no evidence of where it came from: it is filled only from a field every record holds it at,
+    // so it reads as learned, and the edge holds it there like a constant.
+    for b in &inputs_of {
+        let Some(want) = default_at(&route.graph, b.step, &b.at) else { continue };
+        let every = |r: usize| value_of(route, b, list, r, read, base, asked).as_deref() == Some(want.as_str());
+        if !b.fit.traces(&want) && !(matches!(b.from, Source::Record { .. }) && !list.records.is_empty() && (0..list.records.len()).all(every)) {
+            return None;
+        }
+    }
     for b in constants {
         let want = constant_at(route, b.step, &b.at)?;
         let is_want = |r: usize| value_of(route, b, list, r, read, base, asked).as_deref() == Some(want.as_str());
@@ -460,14 +522,47 @@ fn offer(route: &Route, f: &Feed, read: &Read, base: Option<&url::Url>, asked: &
         example.insert(name, v);
     }
     let names: Vec<&str> = inputs.keys().map(String::as_str).collect();
-    let reads = format!("one record of {}, by {}", f.records, names.join(", "));
-    (!inputs.is_empty()).then(|| Next { route: route.id.clone(), what: route.what.clone(), address: address(route), reads, records: f.records.clone(), inputs, example })
+    let keeps = keeps(route);
+    let mut reads = format!("one record of {}, by {}", f.records, names.join(", "));
+    if !keeps.is_empty() {
+        reads.push_str(", each call sending what keeps lists as it was learned");
+    }
+    (!inputs.is_empty()).then(|| Next { route: route.id.clone(), what: route.what.clone(), address: address(route), reads, records: f.records.clone(), inputs, example, keeps })
+}
+
+/// The default of the input at step `step`'s `at` in `graph`, when it has one.
+fn default_at(graph: &Graph, step: usize, at: &Loc) -> Option<String> {
+    graph.steps.get(step)?.fields.iter().find_map(|f| match &f.class {
+        Class::Input { default: Some(d), .. } if f.loc == *at && !d.is_empty() => Some(d.clone()),
+        _ => None,
+    })
+}
+
+/// What a call of `route` sends as it was learned, whichever record it reads: each constant and each value the walk
+/// saw once, in every step, wherever it sits. The browser's own shape and a body's content type are left out: they say
+/// how a call is made, the same for every call of the site, never which record it reads. A value is written out only
+/// for a constant at a place the node shows an agent anyway (`api::shows_value`).
+fn keeps(route: &Route) -> Vec<Kept> {
+    let how_it_is_made = |at: &Loc| matches!(at, Loc::Header(h) if h.eq_ignore_ascii_case("content-type") || unbrowse_learn::slots::is_carried_browser_header(&h.to_ascii_lowercase()));
+    let mut out = Vec::new();
+    for (n, s) in route.graph.steps.iter().enumerate() {
+        for f in s.fields.iter().filter(|f| !how_it_is_made(&f.loc)) {
+            let (value, learned) = match &f.class {
+                Class::Constant { value, .. } => (crate::api::shows_value(&f.loc).then(|| value.clone()), Learned::Constant),
+                Class::Unconfirmed { .. } => (None, Learned::SeenOnce),
+                _ => continue,
+            };
+            out.push(Kept { step: n, at: f.loc.clone(), value, learned });
+        }
+    }
+    out
 }
 
 /// The address a call of `route` goes to, its last step's: each input's place named in braces by the input's name, and
-/// each constant the call sends as learned written out, so a caller sees what stays the same whichever record it reads.
-/// A value the walk saw once, with no source (a nonce, a token), is never written out: it keeps the template's own
-/// mark, as does a place filled at call time from elsewhere (an earlier answer, the session).
+/// each value the call sends as learned written out where the node shows it to an agent anyway (`api::shows_value`): a
+/// constant piece of the path. A query value that isn't an input's is never written out: it keeps the template's own
+/// mark (`{key}`), as do a value the walk saw once (a nonce, a token) and a place filled at call time from elsewhere
+/// (an earlier answer, the session). `Next::keeps` lists each one the call sends as learned.
 fn address(route: &Route) -> String {
     let Some(step) = route.graph.steps.last() else { return String::new() };
     let said = |at: &Loc| {
@@ -489,9 +584,11 @@ fn address(route: &Route) -> String {
             .map(|pair| {
                 let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
                 let name: String = url::form_urlencoded::parse(key.as_bytes()).next().map(|(k, _)| k.into_owned()).unwrap_or_default();
-                match said(&Loc::Query(name.clone())) {
+                let at = Loc::Query(name.clone());
+                match said(&at) {
                     Some(to) if value == format!("{{{name}}}") => format!("{key}={to}"),
-                    _ => pair.to_string(),
+                    _ if crate::api::shows_value(&at) => pair.to_string(),
+                    _ => format!("{key}={{{name}}}"),
                 }
             })
             .collect();
@@ -516,12 +613,14 @@ fn keep(feeds: &mut Vec<Feed>, f: Feed) {
     }
 }
 
-/// One piece of a step's address path: a fixed piece (a word, or any value the call sends as learned), or an input's
-/// place (its default).
+/// One piece of a step's address path: a fixed piece (a word, or any value the call sends as learned), an input's
+/// place (its default), or a place the call fills at call time from elsewhere (an earlier answer, the session, the
+/// page's code), which takes any value and is never a list's to fill.
 #[derive(Clone, Debug)]
 enum Piece {
     Fixed(String),
     Input(Option<String>),
+    Elsewhere,
 }
 
 /// A step's address: its host, its path pieces, and its query's constants. Only an address with a fixed piece in it
@@ -542,7 +641,7 @@ impl Shape {
             .map(|(k, p)| match fields.iter().find(|f| f.loc == Loc::Path(k)).map(|f| &f.class) {
                 Some(Class::Input { default, .. }) => Piece::Input(default.clone()),
                 Some(Class::Unconfirmed { value }) => Piece::Fixed(value.clone()),
-                _ if p.starts_with('{') && p.ends_with('}') => Piece::Input(None),
+                _ if p.starts_with('{') && p.ends_with('}') => Piece::Elsewhere,
                 _ => Piece::Fixed(p),
             })
             .collect();
@@ -571,7 +670,7 @@ impl Shape {
     /// Whether `got` is the step's own address: every input's default the same.
     fn is_own(&self, got: &[String]) -> bool {
         got.iter().zip(&self.pieces).all(|(g, p)| match p {
-            Piece::Fixed(_) => true,
+            Piece::Fixed(_) | Piece::Elsewhere => true,
             Piece::Input(d) => d.as_ref().is_some_and(|d| d == g),
         })
     }
@@ -743,7 +842,6 @@ fn full(list: &str, rel: &str) -> String {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,8 +902,9 @@ mod tests {
         assert_eq!(next[0].records, "links[]");
         assert_eq!(next[0].inputs["listing"], json!({ "in": "record", "field": "links[].url", "fit": { "fit": "piece", "of": { "in": "path", "key": 1 } } }));
         assert_eq!(next[0].example["listing"], "maple-house");
-        assert_eq!(next[0].reads, "one record of links[], by listing");
         assert_eq!(next[0].address, "https://pets.example/listing/{listing}/");
+        assert_eq!(next[0].keeps, vec![Kept { step: 0, at: Loc::Path(0), value: Some("listing".into()), learned: Learned::Constant }], "the word the address keeps is the caller's to judge");
+        assert_eq!(next[0].reads, "one record of links[], by listing, each call sending what keeps lists as it was learned");
         fits_schema(&next[0]);
     }
 
@@ -970,7 +1069,7 @@ mod tests {
     /// picks a record by is in them, with nothing chosen for it.
     #[test]
     fn a_list_read_further_comes_back_whole() {
-        let n = |records: &str| Next { route: "r".into(), what: String::new(), address: String::new(), reads: String::new(), records: records.into(), inputs: BTreeMap::new(), example: BTreeMap::new() };
+        let n = |records: &str| Next { route: "r".into(), what: String::new(), address: String::new(), reads: String::new(), records: records.into(), inputs: BTreeMap::new(), example: BTreeMap::new(), keeps: Vec::new() };
         assert_eq!(lists_read_further(&[n("filings.recent"), n("filings.recent")]), ["filings.recent"]);
         assert_eq!(lists_read_further(&[n("results[]"), n("data.items{}")]), ["results", "data.items"]);
         assert_eq!(lists_read_further(&[n("[]")]), [unbrowse_learn::fields::ALL]);
@@ -1110,10 +1209,10 @@ mod tests {
         fits_schema(&next[0]);
     }
 
-    /// A value a call sends as learned is one record's wherever it sits, in the address or a read's body, whether the
-    /// walk confirmed it or saw it once: held at a field that changes from record to record, it means no edge. Left
-    /// unmentioned, the edge is offered; its address keeps a value seen once as a mark, never written out (a nonce or
-    /// a token is seen once too).
+    /// A value a call sends as learned is one record's wherever it sits, in the address or a read's body, in any step,
+    /// whether the walk confirmed it or saw it once: held at a field that changes from record to record, it means no
+    /// edge. Left unmentioned, the edge is offered and `keeps` says each one: a constant piece of a path written out,
+    /// a body's constant and a value seen once (a nonce or a token is seen once too) by their place alone.
     #[test]
     fn a_value_sent_as_learned_in_a_body_or_seen_once_is_held_like_a_constant() {
         let by_item = json!({ "loc": { "in": "query", "key": "item" }, "class": "input", "name": "item", "secret": false, "default": "lamp-0042" });
@@ -1125,16 +1224,20 @@ mod tests {
             f
         };
         let cases = [
-            ("https://shop.example/api/listings/reviews/search?item={item}", at(json!({ "in": "json", "key": "/listing" }), "constant")),
-            ("https://shop.example/api/listings/reviews/search?item={item}", at(json!({ "in": "form", "key": "listing" }), "constant")),
-            ("https://shop.example/api/{path[1]}/reviews/search?item={item}", at(json!({ "in": "path", "key": 1 }), "unconfirmed")),
-            ("https://shop.example/api/listings/reviews/search?listing={listing}&item={item}", at(json!({ "in": "query", "key": "listing" }), "unconfirmed")),
+            ("https://shop.example/api/listings/reviews/search?item={item}", json!({ "in": "json", "key": "/listing" }), "constant", Loc::Json("/listing".into()), Learned::Constant),
+            ("https://shop.example/api/listings/reviews/search?item={item}", json!({ "in": "form", "key": "listing" }), "constant", Loc::Form("listing".into()), Learned::Constant),
+            ("https://shop.example/api/{path[1]}/reviews/search?item={item}", json!({ "in": "path", "key": 1 }), "unconfirmed", Loc::Path(1), Learned::SeenOnce),
+            ("https://shop.example/api/listings/reviews/search?listing={listing}&item={item}", json!({ "in": "query", "key": "listing" }), "unconfirmed", Loc::Query("listing".into()), Learned::SeenOnce),
         ];
         let search = route("search", "shop.example", "https://shop.example/api/search", json!([]), json!([]));
-        for (n, (url, held)) in cases.into_iter().enumerate() {
+        for (n, (url, loc, class, kept_at, learned)) in cases.into_iter().enumerate() {
             store::scratch_home(&format!("feeds-sent-as-learned-{n}"));
-            let mut reviews = route("reviews", "shop.example", url, json!([held, by_item]), json!([input("item", "lamp-0042")]));
+            let mut reviews = route("reviews", "shop.example", url, json!([at(loc, class), by_item]), json!([input("item", "lamp-0042")]));
             reviews.graph.steps[0].method = "POST".into();
+            // The catalog the session opens first, in an earlier step: its name is sent as learned too.
+            let opens = json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/catalogs/spring-2026", "needs_browser": false,
+                                "fields": [constant(0, "catalogs"), constant(1, "spring-2026")] });
+            reviews.graph.steps.insert(0, serde_json::from_value(opens).unwrap());
             store::save_route(&reviews).unwrap();
             let pinned = json!({ "items": [{ "id": 1468878166_u64, "sku": "lamp-0042" }, { "id": 1468000001_u64, "sku": "desk-0007" }] });
             assert!(follow(&search, &pinned, &none()).is_empty(), "case {n}");
@@ -1142,10 +1245,107 @@ mod tests {
             let unmentioned = json!({ "items": [{ "sku": "lamp-0042" }, { "sku": "desk-0007" }] });
             let next = follow(&search, &unmentioned, &none());
             assert_eq!(next.len(), 1, "case {n}: {next:?}");
-            if n >= 2 {
-                assert!(!next[0].address.contains("1468878166") && next[0].address.ends_with("item={item}"), "case {n}: {}", next[0].address);
-            }
+            assert!(!next[0].address.contains("1468878166") && next[0].address.ends_with("item={item}"), "case {n}: {}", next[0].address);
+            let keeps = &next[0].keeps;
+            assert!(keeps.contains(&Kept { step: 0, at: Loc::Path(1), value: Some("spring-2026".into()), learned: Learned::Constant }), "case {n}: {keeps:?}");
+            assert!(keeps.contains(&Kept { step: 1, at: kept_at, value: None, learned }), "case {n}: {keeps:?}");
+            assert!(!serde_json::to_string(keeps).unwrap().contains("1468878166"), "case {n}: {keeps:?}");
+            fits_schema(&next[0]);
         }
+    }
+
+    /// A constant in an address's query is said by its place alone, there and in `keeps`: a step is shown by its
+    /// path, never its query, where a site's key can sit.
+    #[test]
+    fn a_query_constant_is_kept_by_its_place_alone() {
+        store::scratch_home("feeds-query-withheld");
+        let store_at = json!({ "loc": { "in": "query", "key": "store" }, "class": "constant", "value": "7801", "origin": null });
+        let item = route("item", "shop.example", "https://shop.example/items/{path[1]}?store=7801", json!([constant(0, "items"), path_input(1, "item", "lamp-0042"), store_at]), json!([input("item", "lamp-0042")]));
+        store::save_route(&item).unwrap();
+        let search = route("search", "shop.example", "https://shop.example/api/search", json!([]), json!([]));
+        let next = follow(&search, &json!({ "items": [{ "sku": "lamp-0042" }, { "sku": "desk-0007" }] }), &none());
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert_eq!(next[0].address, "https://shop.example/items/{item}?store={store}");
+        assert!(next[0].keeps.contains(&Kept { step: 0, at: Loc::Query("store".into()), value: None, learned: Learned::Constant }), "{:?}", next[0].keeps);
+        assert!(!serde_json::to_string(&next[0]).unwrap().contains("7801"));
+        fits_schema(&next[0]);
+    }
+
+    /// The guide route of `a_short_default_one_record_happens_to_hold_binds_nothing`: a guide read by slug and page
+    /// number, the page 1 by default.
+    fn guide() -> (Route, Route) {
+        let page = json!({ "loc": { "in": "query", "key": "page" }, "class": "input", "name": "page", "secret": false, "default": "1" });
+        let guide = route("guide", "dogs.example", "https://dogs.example/guides/{path[1]}?page={page}", json!([constant(0, "guides"), path_input(1, "slug", "dog-parks-2026"), page]), json!([input("slug", "dog-parks-2026"), input("page", "1")]));
+        (guide, route("index", "dogs.example", "https://dogs.example/guides", json!([]), json!([])))
+    }
+
+    /// A paged index says its own page outside the list, and is asked for it: a page number that short is no evidence
+    /// that the guide's page is the index's, so neither fills it, and with the guide's page left as learned there is
+    /// no edge. Reading the index's page 3 never tells the caller to read each guide's page 3.
+    #[test]
+    fn a_short_value_the_answer_or_the_ask_happens_to_hold_fills_nothing() {
+        store::scratch_home("feeds-short-top-asked");
+        let (guide, index) = guide();
+        store::save_route(&guide).unwrap();
+        let guides = |page: u64| json!({ "page": page, "guides": [{ "slug": "dog-parks-2026" }, { "slug": "dog-cafes-2026" }] });
+        assert!(follow(&index, &guides(1), &none()).is_empty(), "never page <- answer.page");
+        assert!(follow(&index, &guides(2), &none()).is_empty());
+        let unpaged = json!({ "guides": [{ "slug": "dog-parks-2026" }, { "slug": "dog-cafes-2026" }] });
+        for page in ["1", "3"] {
+            let asked = HashMap::from([("page".to_string(), page.to_string()), ("per".to_string(), page.to_string())]);
+            assert!(follow(&index, &unpaged, &asked).is_empty(), "never page <- asked, page {page}");
+        }
+        assert!(store::load_route("guide").unwrap().feeds.is_empty());
+    }
+
+    /// A short default every record holds at one field is filled from there, and only while every record still holds
+    /// it: a list where that field differs from record to record, or holds another value, says it was never the
+    /// guide's page.
+    #[test]
+    fn a_short_value_every_record_shares_is_held_as_learned() {
+        store::scratch_home("feeds-short-shared");
+        let (guide, index) = guide();
+        store::save_route(&guide).unwrap();
+        let next = follow(&index, &json!({ "guides": [{ "slug": "dog-parks-2026", "status": 1 }, { "slug": "dog-cafes-2026", "status": 1 }] }), &none());
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert_eq!(next[0].example, BTreeMap::from([("page".into(), "1".into()), ("slug".into(), "dog-parks-2026".into())]));
+        let differs = json!({ "guides": [{ "slug": "dog-runs-2026", "status": 2 }, { "slug": "dog-cafes-2026", "status": 1 }] });
+        assert!(follow(&index, &differs, &none()).is_empty(), "page never differs from record to record");
+        let other = json!({ "guides": [{ "slug": "dog-runs-2026", "status": 2 }, { "slug": "dog-cafes-2026", "status": 2 }] });
+        assert!(follow(&index, &other, &none()).is_empty(), "nor takes another value");
+    }
+
+    /// A number matches on its digits after the leading zeros: a ten-digit id padded from `42` is two digits of
+    /// evidence, and never anchors on a rank of 42. One padded from six digits traces.
+    #[test]
+    fn a_padded_default_is_measured_on_its_own_digits() {
+        let filer = |default: &str| route("filer", "sec.example", "https://sec.example/filers/{path[1]}", json!([constant(0, "filers"), path_input(1, "id", default)]), json!([input("id", default)]));
+        let list = route("list", "sec.example", "https://sec.example/api/filers", json!([]), json!([]));
+        store::scratch_home("feeds-padded-short");
+        store::save_route(&filer("0000000042")).unwrap();
+        assert!(follow(&list, &json!({ "items": [{ "rank": 41 }, { "rank": 42 }] }), &none()).is_empty(), "never id <- rank");
+        assert!(store::load_route("filer").unwrap().feeds.is_empty());
+        store::scratch_home("feeds-padded-long");
+        store::save_route(&filer("0000123456")).unwrap();
+        let next = follow(&list, &json!({ "items": [{ "cik": 123456 }, { "cik": 654321 }] }), &none());
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert_eq!(next[0].example, BTreeMap::from([("id".into(), "0000123456".into())]));
+    }
+
+    /// A templated piece of an address that the call fills from elsewhere (the page's code, an earlier answer) takes
+    /// any value in a link and is never a list's to fill: only an input's piece is.
+    #[test]
+    fn a_place_filled_from_elsewhere_is_never_a_lists_to_fill() {
+        store::scratch_home("feeds-elsewhere");
+        let signed = json!({ "loc": { "in": "path", "key": 2 }, "class": "computed" });
+        let item = route("item", "shop.example", "https://shop.example/items/{path[1]}/{path[2]}", json!([constant(0, "items"), path_input(1, "item", "lamp-0042"), signed]), json!([input("item", "lamp-0042")]));
+        store::save_route(&item).unwrap();
+        let search = route("search", "shop.example", "https://shop.example/api/search", json!([]), json!([]));
+        let next = follow(&search, &json!({ "links": [{ "url": "/items/lamp-0042/x91" }, { "url": "/items/desk-0007/k22" }] }), &none());
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert_eq!(next[0].example, BTreeMap::from([("item".into(), "lamp-0042".into())]));
+        let feed = &store::load_route("item").unwrap().feeds[0];
+        assert!(feed.binds.iter().all(|b| b.at == Loc::Path(1)), "{feed:?}");
     }
 
     /// A route file holding an edge this node can't read (an older shape, or a newer node's) still reads, with the

@@ -113,10 +113,26 @@ pub fn types() -> Map<String, Value> {
         (
             "Next",
             all(json!({ "route": s(), "what": s(),
-                "address": { "type": "string", "description": "Where a call of the route goes: each input's place in braces by its name ({item}), and every value it sends as it was learned written out, the same whichever record it reads." },
-                "reads": s(), "records": s(),
-                "inputs": { "type": "object", "additionalProperties": r("NextInput"), "description": "Each input of the route, by its name: where in this answer its value is, for any record of records." },
-                "example": { "type": "object", "additionalProperties": s(), "description": "The inputs for the first record that has them all, ready to send." } })),
+                "address": { "type": "string", "description": "Where a call of the route goes (its last step): each input's place in braces by its name ({item}), and each constant piece of the path written out. Any other place in braces is one keeps lists (a query value is never written out), or one filled at call time from elsewhere (an earlier answer, the session)." },
+                "reads": { "type": "string", "description": "What a call of the route reads: one record of records, by the inputs it fills, each call sending what keeps lists as it was learned." },
+                "records": s(),
+                "inputs": { "type": "object", "additionalProperties": r("NextInput"), "description": "The inputs this edge fills, by name: where in this answer each one's value is, for any record of records. An input it doesn't fill is one with no default, yours to give or leave out, or a secret the node fills from the vault." },
+                "example": { "type": "object", "additionalProperties": s(), "description": "The inputs for the first record that has them all, ready to send." },
+                "keeps": { "type": "array", "items": r("NextKept"), "description": "Every value the call sends as it was learned, in any step and wherever it sits: what stays the same whichever record it reads. From one list the node can't tell a word of the site's address from a value pinned to the record the route was learned on: judge them before you read a record by it." } })),
+        ),
+        // A value a route `next` names sends as it was learned (`feeds::Kept`).
+        (
+            "NextKept",
+            all(json!({
+                "step": { "type": "integer", "description": "The call's step it is sent in, 0 for the first; the last is the one address names." },
+                "at": { "anyOf": [
+                    variant("in", &["path"], json!({ "key": int() }), &["key"], true),
+                    variant("in", &["query", "header", "cookie", "json", "form"], json!({ "key": s() }), &["key"], true),
+                    variant("in", &["part"], json!({ "key": list(s()) }), &["key"], true),
+                    variant("in", &["url"], json!({}), &[], true),
+                ], "description": "Where it sits: the path piece at key (0 is the first after the host), the query value, header or cookie named key, a JSON body's leaf at the pointer key (/listing), a form body's field named key, or a multipart part (its name, and the leaf's pointer inside it)." },
+                "value": { "type": ["string", "null"], "description": "The value, written out for a constant piece of the path; null for one at a place the node never shows (a query, a body, a header, a cookie) and for one seen once (a nonce, a token)." },
+                "learned": { "type": "string", "enum": ["constant", "seen_once"], "description": "constant: the walk confirmed it is the call's own. seen_once: seen once with no source the walk shows; the site's, or that one sighting's." } })),
         ),
         // Where one input of a route `next` names is in the answer (`feeds::Source`, with `feeds::Fit` beside it).
         (

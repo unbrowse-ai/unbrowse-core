@@ -477,14 +477,17 @@ export type NewAgent = { agent: Agent; setup: string };
 export type Next = {
   route: string;
   what: string;
-  /** Where a call of the route goes: each input's place in braces by its name ({item}), and every value it sends as it was learned written out, the same whichever record it reads. */
+  /** Where a call of the route goes (its last step): each input's place in braces by its name ({item}), and each constant piece of the path written out. Any other place in braces is one keeps lists (a query value is never written out), or one filled at call time from elsewhere (an earlier answer, the session). */
   address: string;
+  /** What a call of the route reads: one record of records, by the inputs it fills, each call sending what keeps lists as it was learned. */
   reads: string;
   records: string;
-  /** Each input of the route, by its name: where in this answer its value is, for any record of records. */
+  /** The inputs this edge fills, by name: where in this answer each one's value is, for any record of records. An input it doesn't fill is one with no default, yours to give or leave out, or a secret the node fills from the vault. */
   inputs: Record<string, NextInput>;
   /** The inputs for the first record that has them all, ready to send. */
   example: Record<string, string>;
+  /** Every value the call sends as it was learned, in any step and wherever it sits: what stays the same whichever record it reads. From one list the node can't tell a word of the site's address from a value pinned to the record the route was learned on: judge them before you read a record by it. */
+  keeps: NextKept[];
 };
 export type NextFit =
   | { fit: "joined" }
@@ -517,6 +520,20 @@ export type NextInput =
       input: string;
       fit?: NextFit;
     };
+export type NextKept = {
+  /** The call's step it is sent in, 0 for the first; the last is the one address names. */
+  step: number;
+  /** Where it sits: the path piece at key (0 is the first after the host), the query value, header or cookie named key, a JSON body's leaf at the pointer key (/listing), a form body's field named key, or a multipart part (its name, and the leaf's pointer inside it). */
+  at: 
+    | { in: "path"; key: number }
+    | { in: "query" | "header" | "cookie" | "json" | "form"; key: string }
+    | { in: "part"; key: string[] }
+    | { in: "url" };
+  /** The value, written out for a constant piece of the path; null for one at a place the node never shows (a query, a body, a header, a cookie) and for one seen once (a nonce, a token). */
+  value: string | null;
+  /** constant: the walk confirmed it is the call's own. seen_once: seen once with no source the walk shows; the site's, or that one sighting's. */
+  learned: "constant" | "seen_once";
+};
 export type NodeInfo = { name: string; version: string; api_port: number; dev: boolean; terms_version: string };
 export type OwnerCallResult = {
   ok: boolean;

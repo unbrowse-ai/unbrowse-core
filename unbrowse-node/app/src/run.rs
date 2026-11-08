@@ -324,10 +324,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             next = crate::feeds::follow(&route, &v, &asked);
-            // The address a route it feeds goes to writes out what that route sends as learned: never a secret of the
-            // site's, said in it.
+            // The address a route it feeds goes to, and what it keeps, write out values that route sends as learned:
+            // never a secret of the site's, said in them.
             for n in &mut next {
                 n.address = scrub.text(&n.address);
+                for k in &mut n.keeps {
+                    k.value = k.value.as_deref().map(|v| scrub.text(v));
+                }
             }
             more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
             // Fields chosen from an answer of another shape than this one (the page's state, before the page answered
