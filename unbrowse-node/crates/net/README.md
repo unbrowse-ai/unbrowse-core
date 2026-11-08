@@ -15,6 +15,9 @@ finds the rest through a Kademlia table keyed by site, and each route's body by 
 | `providers` | Which of a body's providers a caller still tries: one that failed is set aside for that body on the doubling schedule, `min(2^(k-1), 32)` epochs on its `k`-th failure; kept on disk across restarts (`Providers::open`, `load_kept`, `save_kept`) |
 | `tower` | `/unbrowse/tower/1`: a node hands a peer one stream's signed running voucher and lines, as opaque bytes, for the peer to claim if the node doesn't; the peer's node keeps them through the `Towers` trait (`Net::start_with`) or says why not (`HandError::Refused`). 256 KiB a hand-over, 8 checked at once, each peer a burst of 16 then one every 5 s |
 | `node` | The running swarm, and the handle the node uses: `provide` a site, `find` a site's listings; `provide_body`, `find_body_providers`, `fetch_body`; `hand_over`; `stop`, a clean goodbye; the table's own liveness check |
+| `reach` | Where a node can be reached from another machine: the addresses it publishes and takes from a peer, without loopback, unspecified or link-local ones (R1.15) |
+| `wire` | The node's own wire protocols, `/unbrowse/<name>/<version>`, and the versions of each it speaks |
+| `dial` | Every dial a behaviour asks for by peer opens a port of its own, as the node's own dials do |
 
 ## How a lookup runs
 
