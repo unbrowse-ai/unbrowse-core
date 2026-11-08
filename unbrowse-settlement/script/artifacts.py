@@ -22,6 +22,8 @@ ARTIFACTS = {
     "RouteStakes": ("RouteStakes.sol", "RouteStakes"),
     "Domains": ("Domains.sol", "Domains"),
     "Bounties": ("Bounties.sol", "Bounties"),
+    # Deployed after Settlement, naming it: stake positions you can sell (docs/STAKE-ROUTES.md rule 10).
+    "RoutePositions": ("RoutePositions.sol", "RoutePositions"),
     "UNB": ("UNB.sol", "UNB"),
     "USDC": ("USDC.sol", "USDC"),
     "UnbPool": ("Pool.sol", "UnbPool"),
