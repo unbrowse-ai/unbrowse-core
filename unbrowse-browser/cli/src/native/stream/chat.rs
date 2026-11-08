@@ -1,5 +1,6 @@
 use std::sync::OnceLock;
 
+use crate::agent_gate::{is_cli_global_flag, read_call, AgentCall};
 use serde_json::{json, Value};
 
 use tokio::io::AsyncWriteExt;
@@ -155,7 +156,7 @@ The following skill references describe agent-browser capabilities in detail. Us
     })
 }
 
-pub(crate) const CHAT_TOOLS: &str = r#"[{"type":"function","function":{"name":"agent_browser","description":"Execute an agent-browser command. Runs against the active session by default. Add --session <name> to target or create a different session, and --engine <engine> to choose a browser engine.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"The command to execute, e.g. 'agent-browser open https://google.com' or 'agent-browser --session new-session open https://example.com' or 'agent-browser snapshot -i' or 'agent-browser click @e3'"}},"required":["command"]}}}]"#;
+pub(crate) const CHAT_TOOLS: &str = r#"[{"type":"function","function":{"name":"agent_browser","description":"Execute an agent-browser command. Runs against the active session by default. Add --session <name> to create a session of its own (the chat reaches only the sessions it started), and --engine <engine> to choose a browser engine.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"The command to execute, e.g. 'agent-browser open https://google.com' or 'agent-browser --session new-session open https://example.com' or 'agent-browser snapshot -i' or 'agent-browser click @e3'"}},"required":["command"]}}}]"#;
 
 pub(crate) const COMPACT_THRESHOLD_CHARS: usize = 200_000;
 pub(crate) const KEEP_RECENT_MESSAGES: usize = 6;
@@ -475,12 +476,6 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "skills",
 ];
 
-/// Commands the chat never runs, because each widens what the model can reach
-/// or decides what only the owner may decide: `inspect` opens a raw DevTools
-/// endpoint that outlives the turn, `connect` points the session at another
-/// browser, and `confirm`/`deny` answer a confirmation the owner was asked for.
-const OWNER_ONLY_COMMANDS: &[&str] = &["inspect", "connect", "confirm", "deny"];
-
 /// Global flags the model may use. Every other CLI global flag (a profile, an
 /// executable, extensions, init scripts, a CDP endpoint, a policy ...) changes
 /// what the session's browser is or may do, and the CLI reads global flags at
@@ -501,12 +496,7 @@ const ALLOWED_GLOBAL_FLAGS: &[&str] = &[
 ];
 
 fn is_allowed_chat_command(command: &str) -> bool {
-    ALLOWED_COMMANDS.contains(&command) && !OWNER_ONLY_COMMANDS.contains(&command)
-}
-
-/// Whether the CLI reads `word` as one of its global flags, wherever it sits.
-fn is_cli_global_flag(word: &str) -> bool {
-    word.starts_with('-') && crate::flags::clean_args(&[word.to_string()]).is_empty()
+    ALLOWED_COMMANDS.contains(&command)
 }
 
 /// Returns the text before the first unquoted `;` or `&&`, using the same
@@ -532,20 +522,15 @@ fn first_chat_command(command: &str) -> &str {
     command.trim()
 }
 
-/// Builds CLI arguments for one chat tool call, blocking commands outside the
-/// chat allowlist. The whole argv is checked, not just its first word, because
-/// the CLI reads global flags anywhere in it. A `--session` other than the
-/// chat's own is refused here; `execute_chat_tool` also lets the chat drive a
-/// session it started itself.
-fn chat_command_args(session: &str, command: &str) -> Result<Vec<String>, String> {
-    chat_command_args_with(session, command, &|_| false)
-}
-
-fn chat_command_args_with(
+/// The gate for one chat tool call: the call as the CLI will run it, or why it is refused. The whole argv is checked,
+/// not just its first word, because the CLI reads global flags anywhere in it. A session other than the chat's own is
+/// reached only when `may_use_session` says the chat started it. Nothing is recorded here: a refused call leaves no
+/// grant behind (`ChatGrant` records one once a call has settled).
+fn chat_command_args(
     session: &str,
     command: &str,
     may_use_session: &dyn Fn(&str) -> bool,
-) -> Result<Vec<String>, String> {
+) -> Result<AgentCall, String> {
     let single = first_chat_command(command);
     let stripped = single.strip_prefix("agent-browser ").unwrap_or(single);
     let words = crate::commands::shell_words_split(stripped);
@@ -559,35 +544,22 @@ fn chat_command_args_with(
         ));
     }
 
-    let mut global_flags: Vec<String> = Vec::new();
-    let mut cmd_words: Vec<String> = Vec::new();
-    let mut has_session_flag = false;
-    let mut i = 0;
-    while i < words.len() {
-        if words[i] == "--session" || words[i] == "--engine" {
-            if words[i] == "--session" {
-                let target = words.get(i + 1).map(String::as_str).unwrap_or("");
-                if target != session && !may_use_session(target) {
-                    return Err(format!(
-                        "Blocked: the chat drives its own session '{session}' or one it started, not '{target}'."
-                    ));
-                }
-                has_session_flag = true;
-            }
-            global_flags.push(words[i].clone());
-            if i + 1 < words.len() {
-                global_flags.push(words[i + 1].clone());
-                i += 2;
-            } else {
-                i += 1;
-            }
-        } else {
-            cmd_words.push(words[i].clone());
-            i += 1;
-        }
+    let mut args: Vec<String> = Vec::new();
+    if !words.iter().any(|word| word == "--session") {
+        args.push("--session".into());
+        args.push(session.into());
+    }
+    args.extend(words);
+    let call = read_call(args).map_err(|e| format!("Blocked: {e}"))?;
+
+    if call.session != session && !may_use_session(&call.session) {
+        return Err(format!(
+            "Blocked: the chat drives its own session '{session}' or one it started, not '{}'.",
+            call.session
+        ));
     }
 
-    let first_cmd = cmd_words.first().map(|s| s.as_str()).unwrap_or("");
+    let first_cmd = call.command.first().map(|s| s.as_str()).unwrap_or("");
     if !is_allowed_chat_command(first_cmd) {
         return Err(format!(
             "Blocked: '{}' is not a valid agent-browser command.",
@@ -595,96 +567,71 @@ fn chat_command_args_with(
         ));
     }
 
-    // A batch runs each argument as a command of its own, in the outer
-    // session, so each one passes the same gate.
+    // A batch runs each of its commands as a command of its own, in the outer session, so each one passes the same
+    // gate. Its commands are read by the CLI's own parser; a batch naming none would read them from stdin, past the gate.
     if first_cmd == "batch" {
-        for inner in cmd_words[1..].iter().filter(|word| *word != "--bail") {
-            let inner_args = chat_command_args(session, inner)?;
-            if inner_args.iter().any(|word| word == "batch") {
+        let batch = crate::commands::parse_command(&call.command, &call.flags).map_err(|e| e.format())?;
+        let inner: Vec<&str> = batch["commands"]
+            .as_array()
+            .map(|commands| commands.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if inner.is_empty() {
+            return Err("Blocked: a batch from the chat names its commands.".to_string());
+        }
+        for inner in inner {
+            let inner_call = chat_command_args(session, inner, may_use_session)?;
+            if inner_call.command.first().map(String::as_str) == Some("batch") {
                 return Err("Blocked: a batch cannot hold another batch.".to_string());
             }
         }
     }
 
-    let mut args: Vec<String> = Vec::new();
-    if !has_session_flag {
-        args.push("--session".into());
-        args.push(session.into());
-    }
-    args.extend(global_flags);
-    args.extend(cmd_words);
-    Ok(args)
+    Ok(call)
 }
 
-/// Sessions this chat process started, each with the daemon that came of it once one has been seen. A name is not a
-/// grant: the session can close, and the owner's next daemon under that name is theirs.
-static CHAT_STARTED_SESSIONS: std::sync::Mutex<Vec<(String, Option<u32>)>> = std::sync::Mutex::new(Vec::new());
+/// The daemons calls from this chat process started, by session. A name is not a grant: the session can close, and the
+/// owner's next daemon under that name is theirs.
+static CHAT_GRANTS: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
 
-/// Whether the chat may drive a session, from the grant it `held` (with the daemon it was for, if seen) and the daemon
-/// `running` under that name; and what it holds after. A session not running is this call's to start. A running one is
-/// the chat's only if it is the daemon the grant was for.
-fn chat_grant(held: Option<Option<u32>>, running: Option<u32>) -> (bool, Option<Option<u32>>) {
-    match (held, running) {
-        (_, None) => (true, Some(None)),
-        (Some(None), Some(pid)) => (true, Some(Some(pid))),
-        (Some(Some(granted)), Some(pid)) if granted == pid => (true, Some(Some(pid))),
-        _ => (false, None),
-    }
+fn chat_grants() -> std::sync::MutexGuard<'static, Vec<(String, u32)>> {
+    CHAT_GRANTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The daemon now answering for a session, if one is.
-fn running_daemon(session: &str) -> Option<u32> {
-    if !crate::connection::daemon_ready(session) {
-        return None;
-    }
-    let path = crate::connection::get_socket_dir().join(format!("{session}.pid"));
-    Some(std::fs::read_to_string(path).ok().and_then(|pid| pid.trim().parse().ok()).unwrap_or(0))
-}
-
-/// A session other than the chat's own is the chat's only when the chat
-/// started it: it is not running yet (this call starts it), or it is the very
-/// daemon an earlier call from this process started. A running session someone
-/// else started, such as another tool's logged-in browser, is out of reach,
-/// also when it took a name the chat once used.
+/// A session other than the chat's own is the chat's when no daemon holds it (the call starts one) or when the daemon
+/// holding it is the very one an earlier call from this process started. A session someone else started, such as
+/// another tool's logged-in browser, is out of reach, also when it took a name the chat once used.
 fn chat_may_use_session(target: &str) -> bool {
-    if target.is_empty() || target.starts_with('-') {
-        return false;
+    match crate::connection::daemon_of(target) {
+        None => true,
+        Some(running) => chat_grants().iter().any(|(name, pid)| name == target && *pid == running),
     }
-    let mut started = CHAT_STARTED_SESSIONS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let held = started.iter().find(|(name, _)| name == target).map(|(_, daemon)| *daemon);
-    let (allowed, now_held) = chat_grant(held, running_daemon(target));
-    started.retain(|(name, _)| name != target);
-    if let Some(daemon) = now_held {
-        started.push((target.to_string(), daemon));
-    }
-    allowed
 }
 
-/// After a call, ties a grant to the daemon the call left running, or ends it if none is: a call that closed the session
-/// or never started one leaves nothing for the chat to keep.
-fn settle_chat_grant(args: &[String]) {
-    let Some(target) = args.iter().position(|word| word == "--session").and_then(|at| args.get(at + 1)) else {
-        return;
-    };
-    let mut started = CHAT_STARTED_SESSIONS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(at) = started.iter().position(|(name, _)| name == target) else {
-        return;
-    };
-    match running_daemon(target) {
-        Some(pid) => started[at].1 = started[at].1.or(Some(pid)),
-        None => {
-            started.remove(at);
+/// A call to a session the chat may start, from the moment it runs until it settles: then the grant is tied to the
+/// daemon the call left holding the session, or ends if none does. A call the chat's timeout gives up on is dropped
+/// mid-way, and settles the same way.
+struct ChatGrant(String);
+
+impl Drop for ChatGrant {
+    fn drop(&mut self) {
+        let left = crate::connection::daemon_of(&self.0);
+        let mut grants = chat_grants();
+        grants.retain(|(name, _)| *name != self.0);
+        if let Some(pid) = left {
+            grants.push((self.0.clone(), pid));
         }
     }
 }
 
+/// Runs a chat call, settling the grant for `target` however the call ends.
+async fn settled<F: std::future::Future>(target: Option<String>, call: F) -> F::Output {
+    let _grant = target.map(ChatGrant);
+    call.await
+}
+
 pub(crate) async fn execute_chat_tool(session: &str, command: &str) -> String {
-    let args = match chat_command_args_with(session, command, &chat_may_use_session) {
-        Ok(args) => args,
+    let call = match chat_command_args(session, command, &chat_may_use_session) {
+        Ok(call) => call,
         Err(e) => return e,
     };
     let exe = match std::env::current_exe() {
@@ -694,13 +641,12 @@ pub(crate) async fn execute_chat_tool(session: &str, command: &str) -> String {
 
     let mut cmd = tokio::process::Command::new(&exe);
     super::strip_server_env(&mut cmd);
-    cmd.args(&args);
+    cmd.args(&call.args);
     // A call given up on by the chat's timeout stops here, not at some later point nobody is watching.
     cmd.kill_on_drop(true);
 
-    let output = cmd.output().await;
-    settle_chat_grant(&args);
-    match output {
+    let other_session = (call.session != session).then(|| call.session.clone());
+    match settled(other_session, cmd.output()).await {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1223,33 +1169,66 @@ mod tests {
         }
     }
 
-    /// A grant is for the daemon the chat started. The name alone reaches nothing once the owner's daemon has it.
-    #[test]
-    fn a_grant_ends_with_the_daemon_it_was_for() {
-        assert_eq!(chat_grant(None, None), (true, Some(None)), "not running: this call starts it");
-        assert_eq!(chat_grant(Some(None), Some(7)), (true, Some(Some(7))), "the daemon the call started");
-        assert_eq!(chat_grant(Some(Some(7)), Some(7)), (true, Some(Some(7))));
-        assert_eq!(chat_grant(Some(Some(7)), Some(8)), (false, None), "another's daemon under the same name");
-        assert_eq!(chat_grant(None, Some(8)), (false, None), "never the chat's");
-        assert_eq!(chat_grant(Some(Some(7)), None), (true, Some(None)), "gone: starting it again is starting it");
+    /// The gate on its own, with no session but the chat's within reach.
+    fn chat_command_args(session: &str, command: &str) -> Result<Vec<String>, String> {
+        super::chat_command_args(session, command, &|_| false).map(|call| call.args)
     }
 
-    /// The same through the gate itself, against the session files a daemon leaves.
-    #[cfg(unix)]
-    #[test]
-    fn the_chat_cannot_reach_a_daemon_that_took_a_name_it_once_used() {
+    /// Commands the chat never runs, because each widens what the model can reach or decides what only the owner may
+    /// decide: `inspect` opens a raw DevTools endpoint that outlives the turn, `connect` points the session at another
+    /// browser, and `confirm`/`deny` answer a confirmation the owner was asked for.
+    const OWNER_ONLY_COMMANDS: &[&str] = &["inspect", "connect", "confirm", "deny"];
+
+    /// A socket dir of the test's own, where `hold` stands in for daemons.
+    fn socket_dir() -> (tempfile::TempDir, crate::test_utils::EnvGuard<'static>) {
         let dir = tempfile::tempdir().unwrap();
-        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
         guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
-        let name = "chat-grant-work";
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        (dir, guard)
+    }
 
-        assert!(chat_may_use_session(name), "not running: the chat may start it");
-        let _socket = std::os::unix::net::UnixListener::bind(dir.path().join(format!("{name}.sock"))).unwrap();
-        std::fs::write(dir.path().join(format!("{name}.pid")), "1111").unwrap();
-        assert!(chat_may_use_session(name), "the daemon it started");
+    /// A daemon `pid` holding `session`, for as long as this is kept: the session's lock, and the pid file it writes.
+    fn hold(session: &str, pid: u32) -> impl Sized {
+        let claim = crate::connection::claim_session(session).expect("nobody holds it yet");
+        std::fs::write(crate::connection::SessionFile::Pid.path(session), pid.to_string()).unwrap();
+        claim
+    }
 
-        std::fs::write(dir.path().join(format!("{name}.pid")), "2222").unwrap();
-        assert!(!chat_may_use_session(name), "the owner's daemon now has the name");
+    /// A call the gate refuses leaves nothing behind: the owner's daemon that later takes the name is out of reach.
+    /// The grant used to be written while the call was checked, so a refused one later admitted the owner's session.
+    #[tokio::test]
+    async fn a_refused_call_leaves_no_grant() {
+        let (_dir, _guard) = socket_dir();
+        let name = "grant-refused";
+
+        let refused = execute_chat_tool("chat-own", &format!("--session {name} bash")).await;
+        assert!(refused.starts_with("Blocked"), "{refused}");
+
+        let _owner = hold(name, 2222);
+        assert!(!chat_may_use_session(name), "the owner's daemon reached through a refused call");
+    }
+
+    /// A call the chat's timeout gives up on settles its grant as one that finished does. Gave up on before a daemon
+    /// came of it, it leaves no grant; once its daemon holds the session, the grant is that daemon's alone.
+    #[tokio::test]
+    async fn a_timed_out_call_settles_its_grant() {
+        let (_dir, _guard) = socket_dir();
+        let name = "grant-timed-out";
+        let give_up = || tokio::time::timeout(std::time::Duration::from_millis(20), settled(Some(name.to_string()), std::future::pending::<()>()));
+
+        assert!(chat_may_use_session(name), "no daemon holds it: the call may start one");
+        assert!(give_up().await.is_err());
+        let owner = hold(name, 2222);
+        assert!(!chat_may_use_session(name), "the owner's daemon reached through a call that timed out");
+        drop(owner);
+
+        let started = hold(name, 1111);
+        assert!(give_up().await.is_err());
+        assert!(chat_may_use_session(name), "the daemon the chat's call started is the chat's");
+        drop(started);
+        let _owner = hold(name, 2222);
+        assert!(!chat_may_use_session(name), "the owner's daemon under a name the chat once used");
     }
 
     #[test]
@@ -1340,12 +1319,7 @@ mod tests {
             "screenshot --annotate",
             "--engine lightpanda open example.com",
         ] {
-            let args = chat_command_args("s", command).unwrap();
-            let flags = crate::flags::parse_flags(&args);
-            assert!(
-                flags.profile.is_none() && flags.executable_path.is_none(),
-                "{command}"
-            );
+            assert!(chat_command_args("s", command).is_ok(), "{command}");
         }
     }
 
@@ -1358,10 +1332,21 @@ mod tests {
         assert!(later.is_err(), "reached another session: {later:?}");
 
         let started = |name: &str| name == "mine-new";
-        assert_eq!(
-            chat_command_args_with("s", "--session mine-new open example.com", &started).unwrap(),
-            ["--session", "mine-new", "open", "example.com"]
-        );
+        let call = super::chat_command_args("s", "--session mine-new open example.com", &started).unwrap();
+        assert_eq!(call.args, ["--session", "mine-new", "open", "example.com"]);
+        assert_eq!(call.session, "mine-new");
+    }
+
+    /// A batch's commands pass the gate the batch does, read as the CLI reads them, and a batch the chat sends names
+    /// them: one that names none would read its commands from stdin, past the gate.
+    #[test]
+    fn a_batchs_commands_pass_the_same_gate() {
+        assert!(chat_command_args("s", "batch --bail 'snapshot -i' 'fill @e1 batch'").is_ok());
+        assert!(chat_command_args("s", "batch").is_err());
+        assert!(chat_command_args("s", "batch --bail").is_err());
+        let started = |name: &str| name == "mine-new";
+        assert!(super::chat_command_args("s", "batch 'get title --session mine-new'", &started).is_ok());
+        assert!(chat_command_args("s", "batch 'get title --session browse_other'").is_err());
     }
 
     #[test]

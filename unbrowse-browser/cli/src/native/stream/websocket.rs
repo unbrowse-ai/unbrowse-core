@@ -313,7 +313,7 @@ async fn handle_ws_client(
                 .get("authorization")
                 .and_then(|v| v.to_str().ok());
             let has_token =
-                super::presents_token(authorization, req.uri().query(), super::stream_token());
+                super::super::secrets::presents_token(authorization, req.uri().query(), super::stream_token());
             if !has_token || !is_allowed_origin(origin.as_deref()) {
                 let mut reject =
                     tokio_tungstenite::tungstenite::handshake::server::ErrorResponse::new(Some(
