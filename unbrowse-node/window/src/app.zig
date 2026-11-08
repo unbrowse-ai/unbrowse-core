@@ -392,12 +392,14 @@ pub const App = struct {
         } else if (is(name, "activity") or is(name, "tick")) {
             a.refresh();
         } else if (is(name, "call")) {
-            a.calls.apply(scratch, data);
-            a.burst.apply(scratch, data);
-            if (a.screen != .live and std.mem.indexOf(u8, data, "\"phase\":\"start\"") != null) a.live_news = true;
+            const ev = types.parse(types.CallEvent, scratch, data) catch return;
+            a.calls.apply(ev);
+            a.burst.apply(ev);
+            if (a.screen != .live and is(ev.phase, "start")) a.live_news = true;
         } else if (is(name, "eye")) {
-            a.eye.apply(scratch, data);
-            if (a.screen != .live and std.mem.indexOf(u8, data, "\"kind\":\"started\"") != null) a.live_news = true;
+            const ev = types.parse(types.Eye, scratch, data) catch return;
+            a.eye.apply(ev);
+            if (a.screen != .live and is(ev.kind, "started")) a.live_news = true;
         } else if (is(name, "frame")) {
             a.picture.note(scratch, data);
             a.fetchPicture();

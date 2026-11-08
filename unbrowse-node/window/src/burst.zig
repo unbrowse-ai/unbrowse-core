@@ -51,8 +51,7 @@ pub const Burst = struct {
     gen: u64 = 0,
     seq: u64 = 0,
 
-    pub fn apply(b: *Burst, scratch: std.mem.Allocator, data: []const u8) void {
-        const ev = std.json.parseFromSliceLeaky(types.CallEvent, scratch, data, types.parse_options) catch return;
+    pub fn apply(b: *Burst, ev: types.CallEvent) void {
         const at = if (ev.at_ms > 0) ev.at_ms else ev.at * 1000;
         const end = std.mem.eql(u8, ev.phase, "end");
         if (end) {
@@ -161,13 +160,13 @@ test "a burst past the lanes drawn ends when its calls are answered" {
     const a = arena.allocator();
     var b: Burst = .{};
     var buf: [256]u8 = undefined;
-    for (0..max + 3) |i| b.apply(a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"start\",\"route\":\"r\",\"at_ms\":1000}}", .{i + 1}));
+    for (0..max + 3) |i| b.apply(try types.parse(types.CallEvent, a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"start\",\"route\":\"r\",\"at_ms\":1000}}", .{i + 1})));
     try std.testing.expectEqual(@as(usize, max + 3), b.inFlight(1100));
-    for (0..max + 3) |i| b.apply(a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"end\",\"route\":\"r\",\"ok\":true,\"ms\":500,\"at_ms\":1500}}", .{i + 1}));
+    for (0..max + 3) |i| b.apply(try types.parse(types.CallEvent, a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"end\",\"route\":\"r\",\"ok\":true,\"ms\":500,\"at_ms\":1500}}", .{i + 1})));
     try std.testing.expectEqual(@as(usize, 0), b.inFlight(2000));
     // So the next call after a quiet spell starts a new burst.
     const gen = b.gen;
-    b.apply(a, "{\"id\":99,\"phase\":\"start\",\"route\":\"r\",\"at_ms\":9000}");
+    b.apply(try types.parse(types.CallEvent, a, "{\"id\":99,\"phase\":\"start\",\"route\":\"r\",\"at_ms\":9000}"));
     try std.testing.expectEqual(gen + 1, b.gen);
 }
 
@@ -177,7 +176,7 @@ test "calls past the lanes that are never answered stop counting as in flight" {
     const a = arena.allocator();
     var b: Burst = .{};
     var buf: [256]u8 = undefined;
-    for (0..max + 3) |i| b.apply(a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"start\",\"route\":\"r\",\"at_ms\":1000}}", .{i + 1}));
+    for (0..max + 3) |i| b.apply(try types.parse(types.CallEvent, a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"start\",\"route\":\"r\",\"at_ms\":1000}}", .{i + 1})));
     try std.testing.expectEqual(@as(usize, 0), b.inFlight(1000 + lost_ms));
 }
 
@@ -187,10 +186,10 @@ test "a burst of calls at once: in flight, done, wall time against the sum" {
     const a = arena.allocator();
     var b: Burst = .{};
     var buf: [256]u8 = undefined;
-    for (0..4) |i| b.apply(a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"start\",\"route\":\"r{d}\",\"what\":\"w\",\"site\":\"s\",\"agent\":\"A\",\"at_ms\":{d}}}", .{ i + 1, i % 2, 1000 + i * 10 }));
+    for (0..4) |i| b.apply(try types.parse(types.CallEvent, a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"start\",\"route\":\"r{d}\",\"what\":\"w\",\"site\":\"s\",\"agent\":\"A\",\"at_ms\":{d}}}", .{ i + 1, i % 2, 1000 + i * 10 })));
     try std.testing.expectEqual(@as(usize, 4), b.inFlight(1100));
     try std.testing.expectEqual(@as(usize, 2), b.groups_len);
-    for (0..4) |i| b.apply(a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"end\",\"route\":\"r{d}\",\"ok\":{s},\"ms\":500,\"at_ms\":{d}}}", .{ i + 1, i % 2, if (i == 3) "false" else "true", 1500 + i * 10 }));
+    for (0..4) |i| b.apply(try types.parse(types.CallEvent, a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"end\",\"route\":\"r{d}\",\"ok\":{s},\"ms\":500,\"at_ms\":{d}}}", .{ i + 1, i % 2, if (i == 3) "false" else "true", 1500 + i * 10 })));
     try std.testing.expectEqual(@as(usize, 0), b.inFlight(2000));
     try std.testing.expectEqual(@as(usize, 4), b.answered());
     try std.testing.expectEqual(@as(usize, 1), b.failedCount());
@@ -198,7 +197,7 @@ test "a burst of calls at once: in flight, done, wall time against the sum" {
     try std.testing.expectEqual(@as(f64, 530), b.wall(5000));
     // After a quiet spell, the next call starts a new burst.
     const gen = b.gen;
-    b.apply(a, "{\"id\":9,\"phase\":\"start\",\"route\":\"r0\",\"at_ms\":9000}");
+    b.apply(try types.parse(types.CallEvent, a, "{\"id\":9,\"phase\":\"start\",\"route\":\"r0\",\"at_ms\":9000}"));
     try std.testing.expectEqual(gen + 1, b.gen);
     try std.testing.expectEqual(@as(usize, 1), b.len);
     // A call never answered stops counting as in flight.
