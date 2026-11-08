@@ -42,6 +42,27 @@ const vm = require('vm');
 const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const scripts = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 const out = [];
+let errors = 0;
+const errs = [];
+// The answer is written once the page has been quiet for the settle window, or at the hard cap: a page that signs a
+// moment late is still read, and one that never settles cannot hold the call.
+let settleTimer = null;
+const done = () => { process.stdout.write(JSON.stringify({ requests: out, errors, errs })); process.exit(0); };
+const arm = () => { if (settleTimer) clearTimeout(settleTimer); settleTimer = setTimeout(done, spec.settleMs); };
+// A page's own code throws: in a promise it never awaited, in a timer, in a callback. That is the page's business, not
+// the end of the answer — the call it already made, or makes after, is still the page's.
+const why = (e) => {
+  const head = String((e && e.message) || e);
+  const at = String((e && e.stack) || '').split('\n').slice(1, 4).join(' ');
+  return (head + ' ' + at).slice(0, 400);
+};
+const oops = (what) => (e) => {
+  errors += 1;
+  if (errs.length < 8) errs.push(what + ': ' + why(e));
+  arm();
+};
+process.on('uncaughtException', oops('uncaught'));
+process.on('unhandledRejection', oops('rejected'));
 const text = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 const headersOf = (h) => {
   const o = {};
@@ -54,6 +75,7 @@ const headersOf = (h) => {
 const record = (url, init) => {
   init = init || {};
   out.push({ url: text(url), method: text(init.method || 'GET').toUpperCase(), headers: headersOf(init.headers), body: init.body == null ? null : text(init.body) });
+  arm();
 };
 const response = () => ({ ok: true, status: 200, headers: { get: () => null, forEach: () => {} }, text: async () => '{}', json: async () => ({}), clone() { return this; } });
 class XHR {
@@ -96,8 +118,13 @@ const responseOf = (r) => {
 };
 // A bundle's lazily loaded chunk: fetched from the node (the same line as its fetch), run in this context, and its
 // new globals handed back as the module's namespace. A chunk written as a browser script (webpack, UMD, a vite
-// classic chunk) registers what it exports on `self`; this is the loader for those.
+// classic chunk) registers what it exports on `self`; this is the loader for those. While a chunk is in flight the
+// answer stays open: a slow chunk is not a page that said nothing.
 const doImport = async (what) => {
+  if (settleTimer) clearTimeout(settleTimer);
+  try { return await chunk(what); } finally { arm(); }
+};
+const chunk = async (what) => {
   let abs = String(what);
   try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
   const r = await bridge({ method: 'GET', url: abs, headers: {}, body: null });
@@ -122,6 +149,7 @@ const doImport = async (what) => {
 const moduleCache = new Map();
 const loadModule = async (abs, src) => {
   if (moduleCache.has(abs)) return moduleCache.get(abs);
+  if (settleTimer) clearTimeout(settleTimer);
   if (typeof vm.SourceTextModule !== 'function') throw new Error('import: this runtime has no module support');
   const mod = new vm.SourceTextModule(src, {
     identifier: abs,
@@ -142,6 +170,7 @@ const loadModule = async (abs, src) => {
     return loadModule(dep, r.body);
   });
   await mod.evaluate();
+  arm();
   return mod;
 };
 
@@ -273,11 +302,21 @@ const elementOf = (el) => {
   out.textContent = close < 0 ? '' : src.slice(el.end, close).replace(/<[^>]*>/g, '');
   out.innerText = out.textContent;
   out.innerHTML = close < 0 ? '' : src.slice(el.end, close);
-  return out;
+  return Object.assign(out, dom(), out);
 };
 const q = (sel) => { const el = tags.find((t) => matches(t, sel)); return el ? elementOf(el) : null; };
 const qa = (sel) => tags.filter((t) => matches(t, sel)).map(elementOf);
-const el = () => ({ style: {}, dataset: {}, setAttribute: noop, getAttribute: () => null, appendChild: noop, removeChild: noop, addEventListener: noop, removeEventListener: noop, querySelector: (s) => q(s), querySelectorAll: (s) => qa(s), insertBefore: noop, contains: () => false, getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }) });
+// What any node a page touches can do: a script it inserts, a node it removes, a listener it adds. A page's boot code
+// appends its own `<script>` and would otherwise die on a stub that only looks like an element.
+const dom = () => ({
+  style: {}, dataset: {}, setAttribute: noop, getAttribute: () => null, removeAttribute: noop, hasAttribute: () => false,
+  appendChild: (c) => c, insertBefore: (c) => c, append: noop, prepend: noop, removeChild: (c) => c, remove: noop,
+  addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true,
+  querySelector: (s) => q(s), querySelectorAll: (s) => qa(s), getElementsByTagName: (t) => qa(t),
+  contains: () => false, cloneNode: () => el(), getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }),
+  children: [], childNodes: [], parentNode: null, ownerDocument: null, focus: noop, click: noop, offsetWidth: 0, offsetHeight: 0,
+});
+const el = () => dom();
 // A canvas is what the page's own code saw it draw: its output is the strings the walk's probe recorded, and a WebGL
 // parameter answers what the browser answered. A producer that hashes the drawing gets the browser's hash back.
 const webglOf = () => ({
@@ -312,7 +351,7 @@ const g = {
   OffscreenCanvas: function (w, h) { const c = canvasEl(); if (w) c.width = w; if (h) c.height = h; return c; },
   crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
-  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), createElement: create, createTextNode: () => ({}), head: el(), body: el(), documentElement: el(), addEventListener: noop, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), writes: [] },
+  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [] },
   navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 } },
   screen: { width: (F.screen && F.screen.width) || 1920, height: (F.screen && F.screen.height) || 1080, availWidth: (F.screen && F.screen.availWidth) || 1920, availHeight: (F.screen && F.screen.availHeight) || 1055, colorDepth: (F.screen && F.screen.colorDepth) || 24, pixelDepth: (F.screen && F.screen.pixelDepth) || 24 },
   innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 800, devicePixelRatio: F.dpr || 2, screenX: 0, screenY: 0,
@@ -325,6 +364,18 @@ const g = {
   removeEventListener: (t, f) => { const l = listeners[t]; if (l) { const i = l.indexOf(f); if (i >= 0) l.splice(i, 1); } },
   dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; },
   requestAnimationFrame: (f) => setTimeout(() => f(Date.now()), 16), cancelAnimationFrame: noop,
+  requestIdleCallback: (f) => setTimeout(() => f({ timeRemaining: () => 50, didTimeout: false }), 1), cancelIdleCallback: noop,
+  // What a page's code measures and watches: a computed style, an observer it starts. A stub that answers '' keeps the
+  // code running; the values that matter are the ones the page records in its own state, which the sandbox carries.
+  getComputedStyle: () => ({ getPropertyValue: () => '', ...{} }),
+  Event: function (t, o) { Object.assign(this, { type: t }, o || {}); },
+  CustomEvent: function (t, o) { Object.assign(this, { type: t, detail: (o || {}).detail }, o || {}); },
+  EventTarget: function () {},
+  Node: function () {}, Element: function () {}, HTMLElement: function () {},
+  MutationObserver: function () { this.observe = noop; this.disconnect = noop; this.takeRecords = () => []; },
+  IntersectionObserver: function (f) { this.observe = (e) => { try { f([{ target: e, isIntersecting: true, intersectionRatio: 1 }]); } catch (_) {} }; this.unobserve = noop; this.disconnect = noop; this.takeRecords = () => []; },
+  ResizeObserver: function () { this.observe = noop; this.unobserve = noop; this.disconnect = noop; },
+  PerformanceObserver: function () { this.observe = noop; this.disconnect = noop; this.takeRecords = () => []; },
   matchMedia: () => ({ matches: false, addListener: noop, removeListener: noop, addEventListener: noop, removeEventListener: noop }),
 };
 g.window = g; g.self = g; g.globalThis = g; g.top = g; g.parent = g; g.frames = g; g.document.defaultView = g;
@@ -332,11 +383,10 @@ g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;
 nudge(g.document);
 vm.createContext(g);
-let errors = 0;
-const errs = [];
 // The answer is written on the clock, not after the scripts finish: a chunk that never loads must not cost the call
-// its output (what the page did say so far is the answer).
-setTimeout(() => { process.stdout.write(JSON.stringify({ requests: out, errors, errs })); process.exit(0); }, spec.settleMs);
+// its output (what the page did say so far is the answer). The window slides with each call, up to the hard cap.
+arm();
+setTimeout(done, spec.settleMs + 4000);
 (async () => {
   for (const s of scripts) {
     try {
@@ -348,7 +398,7 @@ setTimeout(() => { process.stdout.write(JSON.stringify({ requests: out, errors, 
       try {
         if (!/export|import|module/i.test(String(e && e.message))) throw e;
         await loadModule(s.url, String(s.body));
-      } catch (e2) { errors += 1; if (errs.length < 8) errs.push(String((e2 && e2.message) || e2).slice(0, 240)); }
+      } catch (e2) { errors += 1; if (errs.length < 8) errs.push(why(e2)); }
     }
   }
   // The document is ready, and then loaded: the events a page's own start-up listens for.
