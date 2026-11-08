@@ -1321,8 +1321,13 @@ fn rebuilt(old: &Graph, trace: crate::trace::Trace, method: &str, frag: &str, or
     }
     // The fresh walk's scripts name the values the page computes, as the walk that learned the route did: without them
     // a healed chain asks the browser for a signature it already has the producer of.
-    crate::signing::discover(&mut g, &trace);
     let site = origin.and_then(|o| url::Url::parse(o).ok()).and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    // The page is the route's own, not the fresh chain's: a healed call still boots the page's scripts against the
+    // page it was learned on (with the caller's values), which is what a signing bridge reads its state from.
+    let seen = trace.exchanges.iter().rev().find(|e| e.is_main_document()).map(|e| e.url.to_string());
+    g.page_origin = old.page_origin.clone().or_else(|| origin.map(|o| o.to_string()));
+    g.page = old.page.clone().or(seen);
+    crate::signing::discover(&mut g, &trace);
     if !g.scripts.is_empty() {
         g.page_html = crate::trace::page_html_of(&trace, &site);
     }
@@ -1393,11 +1398,57 @@ mod tests {
         assert!(new.steps[0].fields.iter().any(|f| f.loc == Loc::Query("sort".into()) && matches!(f.class, crate::graph::Class::Input { optional: true, .. })));
     }
 
+    /// A healed chain is rebuilt from a fresh sighting, and it still carries the route's page: a signing bridge is
+    /// booted against the page the call was learned on (the caller's values in it), not against nothing. A route that
+    /// predates the field gets the sighting's own page.
+    #[test]
+    fn a_heal_keeps_the_page_it_boots_the_scripts_on() {
+        let api = Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/search".parse().unwrap(),
+            request_headers: vec![("x-sig".into(), "1".into())],
+            request_body: Some("{}".into()),
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(r#"{"items":[1]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let doc = Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/search".parse().unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some("<html><head></head></html>".into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let trace = || Trace { exchanges: vec![doc.clone(), api.clone()], inputs: Vec::new() };
+        let old = |page: Option<&str>| -> Graph {
+            serde_json::from_value(serde_json::json!({
+                "provisional": false,
+                "page": page,
+                "page_origin": "https://shop.example",
+                "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api/search", "fields": [], "needs_browser": true }]
+            }))
+            .unwrap()
+        };
+        let g = rebuilt(&old(Some("https://shop.example/search?q={q}")), trace(), "POST", "/api/search", Some("https://shop.example"), &[]).expect("a rebuilt chain");
+        assert_eq!(g.page.as_deref(), Some("https://shop.example/search?q={q}"), "the route's page, with its inputs");
+        assert_eq!(g.page_origin.as_deref(), Some("https://shop.example"));
+        // A route saved before the page field existed still gets the page the sighting walked.
+        let g = rebuilt(&old(None), trace(), "POST", "/api/search", Some("https://shop.example"), &[]).expect("a rebuilt chain");
+        assert_eq!(g.page.as_deref(), Some("https://shop.example/search"));
+    }
+
     /// The flags a graph carries say what its fields are: a place the caller fills is no longer one the page computes
     /// or one seen once.
     #[test]
-    fn a_heal_leaves_no_flag_for_a_value_the_caller_now_fills() {
-        let g = |class: crate::graph::Class| -> Graph {
+    fn a_heal_leaves_no_flag_for_a_value_the_caller_now_fills() {        let g = |class: crate::graph::Class| -> Graph {
             let mut g: Graph = serde_json::from_value(serde_json::json!({ "provisional": true, "steps": [
                 { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api", "fields": [], "needs_browser": true }
             ]}))

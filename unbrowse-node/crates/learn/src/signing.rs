@@ -58,6 +58,29 @@ fn named(loc: &crate::slots::Loc) -> Option<&str> {
     }
 }
 
+/// The page's document, as the walk saw it: the page's own account of which scripts it boots. The walk's last main
+/// document on the page's origin is the page; a walk that met a wall first kept the page it was let through to.
+fn page_document<'a>(trace: &'a Trace, origin: &str) -> Option<&'a str> {
+    trace
+        .exchanges
+        .iter()
+        .rev()
+        .filter(|e| e.is_main_document() && (origin.is_empty() || e.url.origin().ascii_serialization() == origin))
+        .next()
+        .or_else(|| trace.exchanges.iter().rev().find(|e| e.is_main_document()))
+        .and_then(|e| e.response_body.as_deref())
+}
+
+/// Whether the page's document names `url`: the script tag it wrote, or the path it wrote for its own bundle. A hash
+/// in a bundle's name makes the path alone the page's own declaration, wherever a content host serves it from.
+fn names(html: &str, url: &str) -> bool {
+    if html.contains(url) {
+        return true;
+    }
+    let path = url::Url::parse(url).ok().map(|u| u.path().to_string()).unwrap_or_default();
+    path.len() > 8 && html.contains(path.as_str())
+}
+
 /// Every computed field the walk's scripts can produce, made a [`Class::Script`]. Returns how many were found.
 ///
 /// A field is rewritten only when a script the page loaded names it: the producer is the code around that name. A
@@ -101,6 +124,30 @@ pub fn discover(graph: &mut Graph, trace: &Trace) -> usize {
         // A step with nothing left to compute is a step plain HTTP can send.
         step.needs_browser = step.fields.iter().any(|f| f.class == Class::Computed);
     }
+    // The page's own start-up: the scripts its document named, in the order the page loaded them, not only the
+    // fragments that name a header. The app code that makes the call is what a producer lives in; a fragment alone
+    // signs nothing. The document is the page's account of its own code, so this keeps a bundle a content host serves
+    // (a CDN is where the site's own code lives) and drops a third party's. A chunk the entry loads later arrives
+    // through the sandbox's own loader, over the runner line.
+    let needs = graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Script { .. } | Class::Computed));
+    if needs {
+        let document = page_document(trace, graph.page_origin.as_deref().unwrap_or_default());
+        let mut bytes: usize = kept.iter().map(|s| s.body.len()).sum();
+        let mut boot: Vec<Script> = Vec::new();
+        for (url, body) in &scripts {
+            if kept.iter().any(|s| s.url == *url) || boot.iter().any(|s| s.url == *url) {
+                continue;
+            }
+            if !document.is_some_and(|html| names(html, url)) || bytes + body.len() > SCRIPTS_CAP {
+                continue;
+            }
+            bytes += body.len();
+            boot.push(Script { url: url.to_string(), body: body.to_string() });
+        }
+        let order = |u: &str| scripts.iter().position(|(x, _)| *x == u).unwrap_or(usize::MAX);
+        kept.extend(boot);
+        kept.sort_by_key(|s| order(&s.url));
+    }
     graph.scripts.extend(kept);
     found
 }
@@ -124,6 +171,25 @@ mod tests {
             response_mime: "application/javascript".into(),
             resource_type: Some("Script".into()),
             main_frame: None,
+        }
+    }
+
+    fn served(url: &str, body: &str) -> Exchange {
+        Exchange { url: url.parse().unwrap(), ..script(body) }
+    }
+
+    fn document(url: &str, html: &str) -> Exchange {
+        Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "text/html".into())],
+            response_body: Some(html.into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
         }
     }
 
@@ -189,5 +255,79 @@ mod tests {
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
         assert_eq!(discover(&mut graph, &none), 0);
         assert!(graph.steps[0].needs_browser);
+    }
+
+    /// The page's own document names the scripts it boots: those ride on the route in load order, wherever a content
+    /// host serves them from, and a third party's do not. This is what a signing bridge runs to get the app's own
+    /// start-up, which is the code that makes the call.
+    #[test]
+    fn the_pages_own_boot_scripts_ride_in_load_order_and_a_third_partys_do_not() {
+        let html = r#"<html><head>
+            <script src="https://cdn.shop-cdn.example/b.9f8e7d.js"></script>
+            <script src="https://cdn.shop-cdn.example/a.1a2b3c.js"></script>
+        </head></html>"#;
+        let trace = Trace {
+            exchanges: vec![
+                document("https://shop.example/search", html),
+                served("https://ads.tracker.example/t.js", "var ad=1"),
+                served("https://cdn.shop-cdn.example/b.9f8e7d.js", "var b=1"),
+                served("https://cdn.shop-cdn.example/a.1a2b3c.js", "var a=1"),
+            ],
+            inputs: vec![],
+        };
+        let mut graph = Graph {
+            steps: vec![step_with(Class::Computed, "x-sig")],
+            provisional: false,
+            page_origin: Some("https://shop.example".into()),
+            ..Graph::default()
+        };
+        discover(&mut graph, &trace);
+        let kept: Vec<&str> = graph.scripts.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(kept, vec!["https://cdn.shop-cdn.example/b.9f8e7d.js", "https://cdn.shop-cdn.example/a.1a2b3c.js"], "the document names both, in the order the page loaded them");
+    }
+
+    /// A page that names no script cannot say which are its own: the sandbox carries only the producer the walk found,
+    /// rather than guessing at a host.
+    #[test]
+    fn a_document_that_names_no_script_carries_only_the_producer() {
+        let trace = Trace {
+            exchanges: vec![
+                document("https://shop.example/search", "<html><body>app</body></html>"),
+                served("https://cdn.other.example/t.js", "var t=1"),
+            ],
+            inputs: vec![],
+        };
+        let mut graph = Graph {
+            steps: vec![step_with(Class::Computed, "x-sig")],
+            provisional: false,
+            page_origin: Some("https://shop.example".into()),
+            ..Graph::default()
+        };
+        discover(&mut graph, &trace);
+        assert!(graph.scripts.is_empty(), "{:?}", graph.scripts.iter().map(|s| &s.url).collect::<Vec<_>>());
+    }
+
+    /// A route carries a page's scripts up to its cap, in load order: the ones past it stay in the walk.
+    #[test]
+    fn the_boot_scripts_stop_at_the_routes_cap() {
+        let big = "x".repeat(SCRIPTS_CAP / 2 + 9);
+        let html = r#"<script src="/one.aaaaaaaa.js"></script><script src="/two.bbbbbbbb.js"></script>"#;
+        let trace = Trace {
+            exchanges: vec![
+                document("https://shop.example/search", html),
+                served("https://shop.example/one.aaaaaaaa.js", &big),
+                served("https://shop.example/two.bbbbbbbb.js", &big),
+            ],
+            inputs: vec![],
+        };
+        let mut graph = Graph {
+            steps: vec![step_with(Class::Computed, "x-sig")],
+            provisional: false,
+            page_origin: Some("https://shop.example".into()),
+            ..Graph::default()
+        };
+        discover(&mut graph, &trace);
+        assert_eq!(graph.scripts.len(), 1, "the second would pass the cap");
+        assert_eq!(graph.scripts[0].url, "https://shop.example/one.aaaaaaaa.js");
     }
 }
