@@ -511,13 +511,7 @@ fn deployer() -> Result<PrivateKeySigner, String> {
         return hex.trim().parse().map_err(|e: alloy::signers::local::LocalSignerError| e.to_string());
     }
     let key = PrivateKeySigner::random();
-    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
-    std::fs::write(&path, format!("{:#x}", key.to_bytes())).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    unbrowse_files::private::write(&path, format!("{:#x}", key.to_bytes()).as_bytes()).map_err(|e| e.to_string())?;
     Ok(key)
 }
 
@@ -532,13 +526,7 @@ fn devnet_mark() -> Result<(Address, U256), String> {
         None => {
             let mut s = [0u8; 32];
             getrandom::fill(&mut s).map_err(|e| e.to_string())?;
-            std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
-            std::fs::write(&path, hex::encode(s)).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
+            unbrowse_files::private::write(&path, hex::encode(s).as_bytes()).map_err(|e| e.to_string())?;
             s
         }
     };
