@@ -121,8 +121,13 @@ A wall is often the transport and headers, not a token.
   from a mint that recorded none sends nothing. Gates `http.rs::the_client_hints_are_the_browsers_own`,
   `http.rs::a_routes_own_hint_shape_wins_over_the_browsers_default`,
   `sandbox.rs::the_client_hints_a_browser_reports_are_the_walks`.
-  *Still open*: high-entropy hints a site asks for with `Accept-CH` (a per-site shape the walk's own headers should
-  carry), `priority`, and the measured header order/casing.
+  *Also built*: the walk's own browser-shape headers ride the route as constants — `accept`, `accept-language`,
+  `priority`, `sec-fetch-*`, `sec-ch-ua*` including the high-entropy values a site asked for with `Accept-CH`, and
+  `dnt`/`cache-control`/`pragma`. `slots` keeps them out of the session's reach (not the jar's) and `classify` holds
+  them constant, so a replay presents what the site was shown instead of guessing; the transport's `user-agent`, the
+  jar's `cookie` and the framing headers (`host`, `content-length`, `connection`, `accept-encoding`) stay theirs.
+  Gate: `graph.rs::the_browsers_own_shape_rides_with_the_call`.
+  *Still open*: the measured header order/casing against a TLS echo page.
 - Verify header order and casing against the browser with a TLS/HTTP echo page (`UNBROWSE_TLS_DEBUG`), the same way
   the JA4 is measured.
 - Cookies already go out longest-path-first, oldest-first, with expiry; keep the metadata in the jar.

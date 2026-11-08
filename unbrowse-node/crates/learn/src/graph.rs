@@ -976,6 +976,13 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
                 (Loc::Header(name), _) if name.eq_ignore_ascii_case("content-type") => {
                     Class::Constant { value: slot.value.clone(), origin: None }
                 }
+                // The browser's own shape is the walk's word, not the session's: the client hints it sent (including
+                // what a site asked for with `Accept-CH`), its fetch metadata, its priority and accepted languages.
+                // Kept constant so a replay presents what the site was shown; the transport's UA and the jar's cookie
+                // stay theirs.
+                (Loc::Header(name), _) if crate::slots::is_carried_browser_header(&name.to_ascii_lowercase()) => {
+                    Class::Constant { value: slot.value.clone(), origin: None }
+                }
                 _ => class,
             };
             Field { class, loc: slot.loc }
@@ -1488,6 +1495,48 @@ mod tests {
         assert!(graph.feeds_later(0), "b reads its answer");
         assert!(!graph.feeds_later(1), "nothing after b reads it");
         assert!(!graph.feeds_later(2), "the target feeds nothing");
+    }
+
+    /// The browser's own shape rides with the call: the client hints it sent (including what a site asked for with
+    /// `Accept-CH`), its fetch metadata, its priority and accepted languages are the walk's word, kept as constants, so
+    /// a replay presents the shape the site was shown instead of guessing one. The session's cookie, the transport's
+    /// framing and the identity are not carried.
+    #[test]
+    fn the_browsers_own_shape_rides_with_the_call() {
+        let ex = walked(
+            "POST",
+            "https://shop.example/api/search",
+            &[
+                ("accept", "*/*"),
+                ("accept-language", "en-GB,en;q=0.9"),
+                ("priority", "u=1, i"),
+                ("sec-ch-ua", "\"Chromium\";v=\"156\", \"Not.A/Brand\";v=\"99\""),
+                ("sec-ch-ua-arch", "\"arm\""),
+                ("sec-ch-ua-platform", "\"macOS\""),
+                ("sec-fetch-site", "same-origin"),
+                ("sec-fetch-mode", "cors"),
+                ("user-agent", "Mozilla/5.0 (a browser)"),
+                ("cookie", "sid=s-123"),
+                ("content-length", "2"),
+            ],
+            None,
+            r#"{"items":[1]}"#,
+        );
+        let walk = Trace { exchanges: vec![ex], inputs: Vec::new() };
+        let g = build(&[walk], |e| e.url.path() == "/api/search").unwrap();
+        let step = &g.steps[0];
+        let value = |name: &str| step.fields.iter().find(|f| f.loc == Loc::Header(name.into())).map(|f| match &f.class {
+            Class::Constant { value, .. } => value.as_str(),
+            other => panic!("{name} is not the walk's own word: {other:?}"),
+        });
+        assert_eq!(value("accept"), Some("*/*"), "the walk's accept, not a guess");
+        assert_eq!(value("accept-language"), Some("en-GB,en;q=0.9"));
+        assert_eq!(value("priority"), Some("u=1, i"));
+        assert_eq!(value("sec-ch-ua-arch"), Some("\"arm\""), "a hint the site asked for with Accept-CH");
+        assert_eq!(value("sec-fetch-site"), Some("same-origin"));
+        for name in ["user-agent", "cookie", "content-length"] {
+            assert!(!step.fields.iter().any(|f| f.loc == Loc::Header(name.into())), "{name} is not the route's to carry");
+        }
     }
 
     fn walked(method: &str, url: &str, sent: &[(&str, &str)], set_cookie: Option<&str>, body: &str) -> Exchange {
