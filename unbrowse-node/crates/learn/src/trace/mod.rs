@@ -3,6 +3,13 @@
 use serde::Deserialize;
 use url::Url;
 
+mod body;
+mod text;
+
+pub use body::{embedded_json, embedded_json_like, event_stream_json, shares_top_keys};
+pub use text::{carries_text, carries_whole};
+use body::json_blobs;
+
 #[derive(Debug, thiserror::Error)]
 pub enum TraceError {
     #[error("not a HAR file: {0}")]
@@ -266,174 +273,28 @@ impl Exchange {
     }
 }
 
-/// Pulls the data out of a server-side-rendered page: many sites embed the
-/// page's state as JSON inside `<script type="application/json">` tags (with
-/// `/` escaped as `\u002F` so the blob stays script-safe). The largest such
-/// blob is the page's data; a learned route's response is that JSON, not the
-/// surrounding HTML.
-pub fn embedded_json(body: &str) -> Option<String> {
-    embedded_json_like(body, None)
-}
-
-/// The page's JSON state blob shaped `like` (the answer a route recorded from this page): the blob that shares the
-/// most top-level keys with it, else the largest. The largest isn't always the state: a search with no results
-/// shrinks its state below a settings blob the page also carries, and that page is the route's answer all the same.
-/// An event stream's answer as JSON (`text/event-stream`, a search that sends its results as they come): the `data` of
-/// each of its events that is JSON, in order, as one list. Read from the body's own shape, whatever its type says:
-/// every line is a field of an event (`data:`, `event:`, `id:`, `retry:`) or a comment (`:`), and a blank line ends one.
-/// None for any other body, and for a stream none of whose events holds JSON.
-pub fn event_stream_json(body: &str) -> Option<serde_json::Value> {
-    let lines: Vec<&str> = body.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let field = |l: &str| ["data:", "event:", "id:", "retry:", ":"].iter().any(|f| l.starts_with(f)) || ["data", "event", "id", "retry"].contains(&l);
-    if !lines.iter().any(|l| l.starts_with("data")) || !lines.iter().all(|l| l.is_empty() || field(l)) {
-        return None;
-    }
-    let mut events = Vec::new();
-    let mut data: Vec<&str> = Vec::new();
-    for l in lines.iter().chain(std::iter::once(&"")) {
-        if l.is_empty() {
-            if !data.is_empty() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data.join("\n")) {
-                    events.push(v);
-                }
-                data.clear();
-            }
-        } else if let Some(d) = l.strip_prefix("data") {
-            let d = d.strip_prefix(':').unwrap_or(d);
-            data.push(d.strip_prefix(' ').unwrap_or(d));
+#[cfg(test)]
+impl Exchange {
+    /// A recorded exchange for a test: `method url` answered `status` with `body`, typed `mime`, and nothing else
+    /// recorded of either side.
+    pub(crate) fn answered(method: &str, url: &str, status: u16, mime: &str, body: Option<&str>) -> Exchange {
+        Exchange {
+            method: method.to_string(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: vec![],
+            response_body: body.map(str::to_string),
+            response_mime: mime.to_string(),
+            resource_type: None,
+            main_frame: None,
         }
-    }
-    (!events.is_empty()).then_some(serde_json::Value::Array(events))
-}
-
-pub fn embedded_json_like(body: &str, like: Option<&serde_json::Value>) -> Option<String> {
-    let keys: Vec<&String> = like.and_then(|l| l.as_object()).map(|o| o.keys().collect()).unwrap_or_default();
-    if !keys.is_empty() {
-        let shared = |c: &str| serde_json::from_str::<serde_json::Value>(c).ok().and_then(|v| v.as_object().map(|o| keys.iter().filter(|k| o.contains_key(k.as_str())).count())).unwrap_or(0);
-        let best = json_blobs(body).into_iter().map(|c| (shared(c), c.len(), c)).filter(|(n, _, _)| *n > 0).max_by_key(|(n, len, _)| (*n, *len));
-        if let Some((_, _, c)) = best {
-            return Some(c.to_string());
-        }
-    }
-    json_blobs(body).into_iter().max_by_key(|c| c.len()).map(String::from)
-}
-
-/// Each script on the page whose tag says it holds JSON, and that parses, in the page's order.
-fn json_blobs(body: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(start) = body[from..].find("<script") {
-        let tag_start = from + start;
-        let Some(tag_len) = body[tag_start..].find('>') else { break };
-        let attrs = body[tag_start..tag_start + tag_len].to_ascii_lowercase();
-        let content_start = tag_start + tag_len + 1;
-        let Some(rel_end) = body[content_start..].find("</script>") else { break };
-        // A state blob's tag says it holds JSON, whatever else it carries (`id="__NEXT_DATA__"` before or after).
-        let json = attrs.contains(r#"type="application/json""#) || attrs.contains("type='application/json'");
-        let candidate = &body[content_start..content_start + rel_end];
-        if json && serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
-            out.push(candidate);
-        }
-        from = content_start + rel_end;
-    }
-    out
-}
-
-/// Whether `v` has at least half the top-level keys of `like`: the same kind of answer, as a replay weighs it.
-pub fn shares_top_keys(v: &serde_json::Value, like: &serde_json::Value) -> bool {
-    match (v.as_object(), like.as_object()) {
-        (Some(o), Some(l)) if !l.is_empty() => l.keys().filter(|k| o.contains_key(k.as_str())).count() * 2 >= l.len(),
-        _ => false,
     }
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-}
-
-/// Whether `text` (an address, a body, a frame) sends `value`, read the way a server reads it: each layer of
-/// escaping undone in turn (`%20` or `+` for a space, `\"` or `é` inside a JSON string) until nothing changes,
-/// so a value nested at any depth (a form string inside JSON inside a query) is still seen. Case is ignored.
-pub fn carries_text(text: &str, value: &str) -> bool {
-    let value = value.to_lowercase();
-    !value.trim().is_empty() && readings(text).iter().any(|r| r.contains(&value))
-}
-
-/// Whether `text` holds `value` whole, read the same way as [`carries_text`]: not as part of a longer word or number
-/// (`1234` isn't said back by `12345`), so a short value doesn't turn up in a big answer by chance.
-pub fn carries_whole(text: &str, value: &str) -> bool {
-    let value = value.to_lowercase();
-    if value.trim().is_empty() {
-        return false;
-    }
-    readings(text).iter().any(|r| {
-        r.match_indices(value.as_str()).any(|(at, _)| {
-            let before = r[..at].chars().next_back();
-            let after = r[at + value.len()..].chars().next();
-            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
-        })
-    })
-}
-
-/// Every layer of a text, from as sent to fully unescaped, in lower case.
-fn readings(text: &str) -> Vec<String> {
-    let mut out = vec![text.to_lowercase()];
-    let mut cur = text.to_string();
-    // Each pass undoes one layer; the depth is bounded so a text that keeps changing can't loop.
-    for _ in 0..8 {
-        let unquoted = percent_encoding::percent_decode_str(&cur.replace('+', " ")).decode_utf8_lossy().into_owned();
-        let next = unescape_json(&unquoted);
-        if next == cur {
-            break;
-        }
-        out.push(unquoted.to_lowercase());
-        out.push(next.to_lowercase());
-        cur = next;
-    }
-    out
-}
-
-/// A text with JSON's string escapes undone wherever they sit; anything that isn't one is left as it was.
-fn unescape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    let hex4 = |chars: &mut std::iter::Peekable<std::str::Chars>| -> Option<u32> {
-        let code: String = (0..4).filter_map(|_| chars.next_if(|c| c.is_ascii_hexdigit())).collect();
-        (code.len() == 4).then(|| u32::from_str_radix(&code, 16).ok()).flatten()
-    };
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
-            Some('/') => out.push('/'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('b') => out.push('\u{8}'),
-            Some('f') => out.push('\u{c}'),
-            Some('u') => match hex4(&mut chars) {
-                Some(hi @ 0xD800..=0xDBFF) => {
-                    let lo = (chars.next_if_eq(&'\\').is_some() && chars.next_if_eq(&'u').is_some()).then(|| hex4(&mut chars)).flatten();
-                    match lo {
-                        Some(lo @ 0xDC00..=0xDFFF) => out.extend(char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))),
-                        _ => out.push('\u{FFFD}'),
-                    }
-                }
-                Some(code) => out.push(char::from_u32(code).unwrap_or('\u{FFFD}')),
-                None => out.push_str("\\u"),
-            },
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
 }
 
 /// Something the agent typed during the flow. Secrets, such as passwords, are never published;

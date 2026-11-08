@@ -174,7 +174,6 @@ mod tests {
     const DATE: &str = "Fri, 30 Oct 2026 18:09:54 GMT";
     const ID: &str = "1793383794019";
 
-    #[allow(clippy::too_many_arguments)]
     fn ex(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, status: u16, answer_headers: &[(&str, &str)], answer: &str, mime: &str) -> Exchange {
         let mut response_headers: Vec<(String, String)> = answer_headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         response_headers.push(("date".into(), DATE.into()));
