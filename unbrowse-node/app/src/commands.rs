@@ -168,6 +168,11 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             said("site"),
             said("cdp")
         )),
+        // Keeping card security codes lets agents pay without the owner at the page; it goes on only on their yes.
+        "keep_card_codes" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().keep_card_codes => Some(format!(
+            "Something on this computer is asking Unbrowse to keep your cards' security codes, so agents can pay where a checkout asks for one without you. {} {only}",
+            crate::vault::KEEPING_CODES_COSTS
+        )),
         // The two commands that set what `save_settings` asks about one at a time ask the same.
         "bounty_auto" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().bounty_auto => {
             Some(format!("Something on this computer is asking Unbrowse to take bounty steps for you. {only}"))
@@ -546,6 +551,19 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, _| Box::pin(async move {
             let keep = crate::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
             out(crate::vault::card_limits(&keep))
+        }),
+    },
+    OwnerCommand {
+        name: "keep_card_codes",
+        description: "Whether the vault keeps card security codes (#185), off until the owner turns it on. Card rules (PCI DSS) forbid keeping a code after a payment is authorised, even encrypted. Off, a card is kept with no code and a checkout asks the owner to type it; on, a card added from then on keeps its code, and an agent pays with it where a checkout asks, a route call too. Turning it on asks the owner first; turning it off forgets every kept code at once. `on` sets it; null only reads it. Answers whether it is on and the cards whose code it just forgot.",
+        input: || args(json!({ "on": { "type": ["boolean", "null"] } }), &[]),
+        returns: || r("CardCodes"),
+        web: Web::Sent,
+        sdk_ts: "keepCardCodes",
+        sdk_py: "keep_card_codes",
+        run: |node, a| Box::pin(async move {
+            let keep = crate::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
+            out(crate::vault::set_keep_codes(&keep, arg::<Option<bool>>(a, "on")?, "You")?)
         }),
     },
     OwnerCommand {
@@ -1771,6 +1789,8 @@ mod tests {
             ("vault_add", json!({ "site": "b.example", "account": "me", "kind": "derived", "password": null })),
             ("vault_list", json!({})),
             ("card_limits", json!({})),
+            ("keep_card_codes", json!({ "on": false })),
+            ("keep_card_codes", json!({ "on": null })),
             ("vault_reveal", json!({ "site": "a.example", "account": "me" })),
             ("vault_rotate", json!({ "site": "b.example", "account": "me" })),
             ("vault_code", json!({ "site": "a.example", "account": "me", "key": "JBSWY3DPEHPK3PXP" })),

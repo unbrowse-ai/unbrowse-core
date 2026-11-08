@@ -378,7 +378,11 @@ fn settings() -> store::Settings {
 fn save_settings(mut settings: store::Settings) -> Result<store::Settings, String> {
     let _held = store::settings_held();
     // A window saves the whole object from its last read, which can predate an acknowledgement made from a shell.
-    settings.terms_accepted = store::load_settings().terms_accepted;
+    let kept = store::load_settings();
+    settings.terms_accepted = kept.terms_accepted;
+    // Keeping card security codes changes only through `keep_card_codes`, which asks the owner before it goes on and
+    // forgets every code as it goes off: a save from a stale read turns it neither way.
+    settings.keep_card_codes = kept.keep_card_codes;
     store::check_max_fetch(settings.max_fetch_usdc)?;
     store::check_auto_stake(settings.auto_stake_unb)?;
     store::check_max_fetch(settings.check_budget_usdc).map_err(|_| "the check budget is a sum of USDC, zero or more".to_string())?;
@@ -424,7 +428,7 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     share::bound(&route)?;
     share::may_run_kept(node, &route)?;
     crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), node.key()?)?;
-    let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs, false)?;
+    let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs, false, store::load_settings().keep_card_codes)?;
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
     let frames = api::heal_frames(node, &id);
@@ -1992,6 +1996,7 @@ fn nodes_cli(args: &[String]) -> i32 {
                 if keys.is_empty() {
                     println!("it has granted no node's key yet: `unbrowse-node nodes grant` says what to send");
                 }
+                println!("a key the wallet grants only pays, up to its cap: each node signs its listings with its own wallet's key");
                 for k in keys {
                     let whose = if k["this_node"] == true { format!("this node, {}", k["name"].as_str().unwrap_or_default()) } else { "another node".into() };
                     let state = if k["revoked"] == true { "revoked".to_string() } else { format!("{} of {} USDC this epoch", k["spent_usdc"], k["cap_usdc"]) };
@@ -3110,6 +3115,7 @@ fn vault_cli(args: &[String]) -> i32 {
             Ok(())
         }
         ("card", 3) if a(1) == "add" => card_add_cli(a(2)),
+        ("card", 2 | 3) if a(1) == "codes" => card_codes_cli(args.get(2).map(String::as_str)),
         ("card", 2) if a(1) == "limits" => cli_vault_keep().map(|k| {
             for l in vault::card_limits(&k) {
                 println!("{} on {}: {} a payment, {} a day, {} today", l.card, l.site, l.per_payment, l.per_day, l.spent);
@@ -3138,7 +3144,7 @@ fn vault_cli(args: &[String]) -> i32 {
         }
         ("import", 2) => read_input(a(1)).and_then(|text| vault_import_cli(&text, a(1))),
         _ => {
-            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> (a site's cookies: `unbrowse-node session import`)");
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) (a site's cookies: `unbrowse-node session import`)");
             return 2;
         }
     };
@@ -3151,8 +3157,8 @@ fn vault_cli(args: &[String]) -> i32 {
     }
 }
 
-/// `vault card add <label>`: a card from stdin, one line each: the number, the expiry (MM/YY), the security code and the
-/// name on the card. Never from a command line, where it would sit in the shell's history and the process list.
+/// `vault card add <label>`: a card from stdin, one line each: the number, the expiry (MM/YY), the security code (only
+/// while the vault keeps them, `vault card codes on`) and the name on the card. Never from a command line, where it would sit in the shell's history and the process list.
 /// `vault card limit <card> <site> <per payment> [per day]`. An agent can reach a shell, so this asks as the window does:
 /// a limit lets agents spend without asking.
 fn card_limit_cli(card: &str, site: &str, per_payment: &str, per_day: Option<&str>) -> Result<(), String> {
@@ -3172,8 +3178,11 @@ fn card_limit_cli(card: &str, site: &str, per_payment: &str, per_day: Option<&st
 }
 
 fn card_add_cli(label: &str) -> Result<(), String> {
+    // The security code is asked for only while the owner keeps card security codes (#185).
+    let codes = store::load_settings().keep_card_codes;
+    let asked: &[&str] = if codes { &["card number", "expiry (MM/YY)", "security code", "name on the card"] } else { &["card number", "expiry (MM/YY)", "name on the card"] };
     let mut lines = Vec::new();
-    for what in ["card number", "expiry (MM/YY)", "security code", "name on the card"] {
+    for what in asked {
         if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             eprint!("{what}: ");
         }
@@ -3182,10 +3191,40 @@ fn card_add_cli(label: &str) -> Result<(), String> {
         lines.push(line);
     }
     let t = |n: usize| lines[n].trim_end_matches(['\n', '\r']);
-    let card = zeroize::Zeroizing::new(unbrowse_core::Card::read(t(0), t(1), t(2), t(3))?);
+    let card = zeroize::Zeroizing::new(match codes {
+        true => unbrowse_core::Card::read(t(0), t(1), Some(t(2)), t(3))?,
+        false => unbrowse_core::Card::read(t(0), t(1), None, t(2))?,
+    });
     let keep = cli_vault_keep()?;
-    let c = vault::add_card(&keep, label, &card, "You")?;
-    println!("added the card {}, ending {} ({}): agents fill vault:card:{}:number, :expiry, :cvv and :name, and each checkout asks you first", c.label, c.last4, kept_where(keep.is_sealed()), c.label);
+    let c = vault::add_card(&keep, label, &card, codes, "You")?;
+    let code = if c.code { "and :cvv, and each checkout asks you first" } else { "and each checkout asks you first; the vault keeps no security code, so you type it on the page (`unbrowse-node vault card codes` says how to keep them)" };
+    println!("added the card {}, ending {} ({}): agents fill vault:card:{}:number, :expiry, :name {code}", c.label, c.last4, kept_where(keep.is_sealed()), c.label);
+    Ok(())
+}
+
+/// `vault card codes [on | off]`: whether the vault keeps card security codes (#185), said with what keeping them
+/// costs. On is asked about as the window asks, since an agent can reach a shell; off forgets every kept code at once.
+fn card_codes_cli(on: Option<&str>) -> Result<(), String> {
+    let on = match on {
+        None => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(w) => return Err(format!("{w}: say on or off")),
+    };
+    if let Some(question) = commands::asks_the_owner("keep_card_codes", &serde_json::json!({ "on": on })) {
+        let keys = root_store()?;
+        shell_owner_yes(keys.as_ref(), root_in_file(), &question)?;
+    }
+    let c = vault::set_keep_codes(&cli_vault_keep()?, on, "You")?;
+    if c.on {
+        println!("The vault keeps card security codes: `vault card add` asks for one, and agents pay with it where a checkout asks, within your limits. A card added before keeps none: remove it and add it again. `vault card codes off` forgets them all.");
+    } else {
+        println!("The vault keeps no card security codes: you type one at each checkout. `vault card codes on` keeps them, for agents to pay without you.");
+    }
+    if !c.forgotten.is_empty() {
+        println!("Forgot the security code of {}.", c.forgotten.join(", "));
+    }
+    println!("{}", vault::KEEPING_CODES_COSTS);
     Ok(())
 }
 
@@ -3984,6 +4023,10 @@ fn main() {
                 // The first agent key, made by the node itself so agents connect with no key for the owner to make
                 // (`unb connect`); local, no chain write. Then its grants kept current, hourly.
                 if let Ok(keys) = n.key() {
+                    // Card security codes an older node kept, or kept before the owner turned keeping them off (#185).
+                    if let Ok(keep) = vault_keep(Ok(keys as &dyn KeyStore)) {
+                        vault::forget_unchosen_codes(&keep, store::load_settings().keep_card_codes);
+                    }
                     match agents::ensure_first(keys, n.info.api_port) {
                         Ok(Some(a)) => eprintln!("agents: made the first agent key, {} (`unbrowse connect` registers it with Claude Code)", a.name),
                         Ok(None) => {}
