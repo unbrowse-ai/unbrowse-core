@@ -167,3 +167,16 @@ test("the worker's lists are the shared schema's", () => {
   assert.equal(schema.MAX_EVENTS, shared.max_events);
   assert.equal(schema.MAX_BODY_BYTES, shared.max_body_bytes);
 });
+
+test("each endpoint says why it refused a body, in its own words", async () => {
+  const env = { TELEMETRY_DB: fakeDb() };
+  const at = (path, init) => handle(new Request(`https://telemetry.unbrowse.ai${path}`, init), env);
+  const why = async (r) => (await r.json()).error;
+  const json = { "content-type": "application/json" };
+  assert.equal(await why(await at("/v1/events")), "POST a batch of events");
+  assert.equal(await why(await at("/v1/reports")), "POST a report");
+  assert.equal(await why(await at("/v1/events", { method: "POST", headers: json, body: " ".repeat(schema.MAX_BODY_BYTES + 1) })), `at most ${schema.MAX_BODY_BYTES} bytes a batch`);
+  assert.equal(await why(await at("/v1/reports", { method: "POST", headers: json, body: " ".repeat(16_385) })), "at most 16384 bytes a report");
+  assert.equal(await why(await at("/v1/reports", { method: "POST", headers: json, body: "{" })), "not JSON");
+  assert.equal(await why(await at("/v1/events", { method: "POST", body: "{}" })), "send JSON");
+});

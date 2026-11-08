@@ -54,6 +54,22 @@ async function readCapped(request, limit) {
   return new TextDecoder().decode(all);
 }
 
+/**
+ * A POST's JSON body, at most `limit` bytes: `{ body }`, or `{ refused }`, the answer that says why not (405, 415, 413
+ * or 400). `what` names what is posted and `unit` what the limit is per, for the answers.
+ */
+async function readJson(request, limit, what, unit) {
+  if (request.method !== "POST") return { refused: answer(405, { error: `POST ${what}` }) };
+  if (!isJson(request)) return { refused: answer(415, { error: "send JSON" }) };
+  const text = await readCapped(request, limit);
+  if (text === null) return { refused: answer(413, { error: `at most ${limit} bytes ${unit}` }) };
+  try {
+    return { body: JSON.parse(text) };
+  } catch {
+    return { refused: answer(400, { error: "not JSON" }) };
+  }
+}
+
 /** The start of the hour `now` is in, in Unix seconds. */
 export function hourOf(now) {
   return Math.floor(now / 3_600_000) * 3600;
@@ -63,16 +79,8 @@ export async function handle(request, env, now = Date.now(), fetcher = (url, ini
   const { pathname } = new URL(request.url);
   if (pathname === "/v1/reports") return relay(request, env, now, fetcher);
   if (pathname !== "/v1/events") return answer(404, { error: "not found" });
-  if (request.method !== "POST") return answer(405, { error: "POST a batch of events" });
-  if (!isJson(request)) return answer(415, { error: "send JSON" });
-  const text = await readCapped(request, MAX_BODY_BYTES);
-  if (text === null) return answer(413, { error: `at most ${MAX_BODY_BYTES} bytes a batch` });
-  let body;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    return answer(400, { error: "not JSON" });
-  }
+  const { body, refused } = await readJson(request, MAX_BODY_BYTES, "a batch of events", "a batch");
+  if (refused) return refused;
   const { events, error } = checkBatch(body);
   if (error) return answer(400, { error });
   const hour = hourOf(now);
@@ -152,17 +160,14 @@ async function write(stmt) {
   }
 }
 
+/** The answer for a report that opened an issue. */
+function opened(issue, fp) {
+  return answer(201, { issue: issue.html_url, number: issue.number, new: true, reports: 1, fingerprint: fp });
+}
+
 async function relay(request, env, now, fetcher) {
-  if (request.method !== "POST") return answer(405, { error: "POST a report" });
-  if (!isJson(request)) return answer(415, { error: "send JSON" });
-  const text = await readCapped(request, report.MAX_BODY_BYTES);
-  if (text === null) return answer(413, { error: `at most ${report.MAX_BODY_BYTES} bytes a report` });
-  let body;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    return answer(400, { error: "not JSON" });
-  }
+  const { body, refused } = await readJson(request, report.MAX_BODY_BYTES, "a report", "a report");
+  if (refused) return refused;
   const why = report.check(body);
   if (why) return answer(400, { error: why });
   if (!env.GITHUB_TOKEN || !env.TELEMETRY_DB) return answer(503, { error: "reports aren't taken yet; the node keeps it and tries later" });
@@ -215,7 +220,7 @@ async function relay(request, env, now, fetcher) {
           ? answer(429, { error: "the relay has opened as many issues as it opens in a day; the node tries tomorrow" })
           : answer(502, { error: "GitHub didn't take the issue; the node tries later" });
       }
-      return answer(201, { issue: issue.html_url, number: issue.number, new: true, reports: 1, fingerprint: fp });
+      return opened(issue, fp);
     }
     if (row.issue_number === 0) return answer(202, { issue: null, new: false, reports: row.reports, fingerprint: fp });
     if (row.last_comment_day < day) {
@@ -223,7 +228,7 @@ async function relay(request, env, now, fetcher) {
       if (known && known.state === "closed") {
         // Closed means fixed, or not a bug: the problem seen again is a new issue, pointing at the old one.
         const { issue } = await file(row.issue_number);
-        if (issue) return answer(201, { issue: issue.html_url, number: issue.number, new: true, reports: 1, fingerprint: fp });
+        if (issue) return opened(issue, fp);
       } else {
         const said = await db.prepare(BUMP).bind(`comments:${day}`, day).first();
         if (said.count <= report.COMMENTS_PER_DAY) {
