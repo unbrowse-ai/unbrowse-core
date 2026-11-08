@@ -237,7 +237,57 @@ class UbWorker {
     ctx.self = ctx; ctx.globalThis = ctx;
     vm.createContext(ctx);
     this._ctx = ctx;
-    try { vm.runInContext(String(r.body || ''), ctx, { filename: abs, timeout: spec.scriptMs }); }
+    // A worker's other half is importScripts, which is synchronous while the line to the node is not. So the scripts a
+    // worker names — the literals its body passes — are fetched before the body runs, and run at the moment it calls
+    // for them, once each, in the order it asks. A URL the page computes rather than writes is the one case this
+    // cannot serve, and it says so by name instead of failing anonymously.
+    const imports = new Map();
+    const ran = new Set();
+    // The literal URLs a script names to importScripts: the shape a worker's loader is written in.
+    const named = (src) => {
+      const out = [];
+      const call = /importScripts\s*\(([^)]*)\)/g;
+      let m;
+      while ((m = call.exec(src))) {
+        const lit = /(['"])((?:(?!\1).)*)\1/g;
+        let a;
+        while ((a = lit.exec(m[1]))) out.push(a[2]);
+      }
+      return out;
+    };
+    // Fetch what the body names, and what those name, so the synchronous calls have somewhere to read from.
+    const fetchNamed = async (src, base, depth) => {
+      for (const u of named(src)) {
+        let dep = String(u);
+        try { dep = new URL(dep, base).href; } catch (e) { continue; }
+        if (imports.has(dep)) continue;
+        let rr = null;
+        if (settleTimer) clearTimeout(settleTimer);
+        try { rr = await bridge({ method: 'GET', url: dep, headers: {}, body: null }); } finally { arm(); }
+        if (!rr || !rr.status) { imports.set(dep, null); continue; }
+        const body = String(rr.body || '');
+        imports.set(dep, body);
+        if (depth > 0 && body.indexOf('importScripts') >= 0) await fetchNamed(body, dep, depth - 1);
+      }
+    };
+    const runImport = (dep) => {
+      const src = imports.get(dep);
+      if (src == null) throw new Error('importScripts: ' + dep);
+      if (ran.has(dep)) return;
+      ran.add(dep);
+      vm.runInContext(src, ctx, { filename: dep, timeout: spec.scriptMs });
+    };
+    ctx.importScripts = (...urls) => {
+      for (const u of urls) {
+        let dep = String(u && u.href ? u.href : u);
+        try { dep = new URL(dep, abs).href; } catch (e) {}
+        if (!imports.has(dep)) throw new Error('importScripts: ' + dep + ' is not a literal this worker named');
+        runImport(dep);
+      }
+    };
+    const body = String(r.body || '');
+    try { await fetchNamed(body, abs, 3); } catch (e) { this._dead = true; return; }
+    try { vm.runInContext(body, ctx, { filename: abs, timeout: spec.scriptMs }); }
     catch (e) { this._dead = true; return; }
     const q = this._queue; this._queue = [];
     for (const m of q) this._deliver(m);
@@ -420,7 +470,16 @@ const g = {
   crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
   location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [] },
-  navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 } },
+  navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 },
+    // The client hints the browser reported: a producer that reads the platform or the brand list from the high-
+    // entropy API gets the walk's own answer, not a made-up one.
+    userAgentData: (function () {
+      const d = F.uaData || {};
+      const brands = d.brands || [];
+      const mobile = !!d.mobile;
+      const platform = d.platform || F.platform || 'macOS';
+      return { brands, mobile, platform, getHighEntropyValues: async () => ({ brands, mobile, platform, architecture: F.arch || 'x86', bitness: F.bitness || '64', model: '', platformVersion: F.platformVersion || '15.0.0', uaFullVersion: (F.ua || '').split('Chrome/')[1] || '', fullVersionList: brands }) };
+    })() },
   screen: { width: (F.screen && F.screen.width) || 1920, height: (F.screen && F.screen.height) || 1080, availWidth: (F.screen && F.screen.availWidth) || 1920, availHeight: (F.screen && F.screen.availHeight) || 1055, colorDepth: (F.screen && F.screen.colorDepth) || 24, pixelDepth: (F.screen && F.screen.pixelDepth) || 24 },
   innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 800, devicePixelRatio: F.dpr || 2, screenX: 0, screenY: 0,
   chrome: { runtime: {}, loadTimes: noop, csi: noop, app: { isInstalled: false } },
@@ -847,6 +906,28 @@ mod tests {
         assert_eq!(sig, "data:image/png;base64,AAAA|Apple GPU|1440|10", "{:?}", signed.headers);
     }
 
+    /// The client hints the browser reported: a producer that reads the platform, the brand list, or awaits the
+    /// high-entropy API signs with the walk's own answer — the same hints the transport sends on the wire.
+    #[test]
+    fn the_client_hints_a_browser_reports_are_the_walks() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (async function () {
+                var d = navigator.userAgentData;
+                var hi = await d.getHighEntropyValues(['architecture']);
+                fetch('/api/search', { method: 'POST', headers: { 'x-hints': d.platform + '|' + d.brands.length + '|' + hi.architecture }, body: '{}' });
+            })();
+        "#.into())];
+        let fp = serde_json::json!({ "uaData": { "brands": [{ "brand": "Chromium", "version": "156" }], "mobile": false, "platform": "macOS" } });
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 1200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-hints")).map(|(_, v)| v.as_str());
+        assert_eq!(got, Some("macOS|1|x86"), "{:?}", signed.headers);
+    }
+
 
     /// A page's script fetches while it signs: the node answers it (the caller here), and the script signs with what
     /// came back. The sandbox never makes the request itself, so the fetch leaves as the client the token is bound to.
@@ -1014,6 +1095,43 @@ mod tests {
         let signed = sign_with(Some("node"), 1200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-w")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("w-hello"), "{:?}", signed.headers);
+    }
+
+    /// A worker's `importScripts`: the scripts it names are fetched over the same line as its own, run in the order it
+    /// calls them, and one of those scripts may name another — the loader a worker's bundle is written with.
+    #[test]
+    fn a_workers_import_scripts_ride_the_line_and_run_in_order() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (function () {
+                var w = new Worker('/worker.js');
+                w.onmessage = function (e) {
+                    fetch('/api/search', { method: 'POST', headers: { 'x-imports': e.data }, body: '{}' });
+                };
+                w.postMessage('go');
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            let body = match r.url.path() {
+                "/worker.js" => "importScripts('/lib-a.js', '/lib-b.js'); self.onmessage = function () { self.postMessage(self.order + '|' + self.extra); };",
+                "/lib-a.js" => "self.order = 'a';",
+                "/lib-b.js" => "importScripts('/lib-c.js'); self.order = (self.order || '') + 'b';",
+                "/lib-c.js" => "self.extra = 'c';",
+                _ => return Err("not asked".into()),
+            };
+            Ok(crate::trace::Exchange {
+                method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                response_headers: vec![("content-type".into(), "text/javascript".into())],
+                response_body: Some(body.into()), response_mime: "text/javascript".into(), resource_type: None, main_frame: None,
+            })
+        };
+        let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-imports")).map(|(_, v)| v.as_str());
+        assert_eq!(got, Some("ab|c"), "{:?}", signed.headers);
     }
 
 

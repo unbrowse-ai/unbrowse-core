@@ -967,6 +967,31 @@ fn words(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// What a goal is about: its words, without the ones that ask for something rather than name it. `search`, `find` and
+/// `list` are in every goal and in half the calls on a page (`/api/certified-search`), so they name no answer; a subject
+/// (`availability`, `restaurants`, `listings`) does.
+fn subject_words(goal: &str) -> Vec<String> {
+    const ASKS: &[&str] = &[
+        "search", "find", "list", "get", "show", "browse", "return", "give", "fetch", "look", "want", "need", "all",
+        "every", "each", "with", "from", "that", "this", "their", "them", "what", "page", "the", "and", "for",
+    ];
+    words(goal).into_iter().filter(|w| w.chars().count() >= 4 && !ASKS.contains(&w.as_str())).collect()
+}
+
+/// Whether a call's own address names what the goal is about: `opname=RestaurantsAvailability` for a goal about
+/// restaurant availability. The site's own word for the call, in its path or its query, is the strongest evidence a
+/// call answers the goal when its answer names nothing (`data.availability[].restaurantId`) — the site answered by its
+/// own ids, not by repeating the words it was asked.
+fn names_the_goal(e: &Exchange, goal: &str) -> bool {
+    let subject = subject_words(goal);
+    if subject.is_empty() {
+        return false;
+    }
+    let mut said = path_words(e.url.path());
+    said.extend(path_words(e.url.query().unwrap_or_default()));
+    subject.iter().any(|w| said.iter().any(|p| p.starts_with(w.as_str())))
+}
+
 /// The walked page's address, host and path, as a beacon would send it back: `www.sistic.com.sg/search-results`.
 fn page_address(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
@@ -1004,7 +1029,9 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         // words (`unread-message-count` is unread, message, count), never by letters inside one (`read` in `unread`).
         let path = path_words(&bare(&c.path));
         let body = answer_of(e).to_lowercase();
-        let keys = c.keys.join(" ").to_lowercase();
+        // What the answer calls its own data, at any depth: a GraphQL call names what it answers in its body
+        // (`data.availability`), not in its path (`/dapi/fe/gql`), and a stream names it in each event.
+        let keys = answer_key_words(e);
         let mut score = 0.0;
         let mut reasons = Vec::new();
         let (mut in_path, mut in_keys, mut in_body) = (Vec::new(), Vec::new(), 0);
@@ -1013,7 +1040,7 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
                 score += 3.0;
                 in_path.push(w.clone());
             }
-            if keys.contains(w.as_str()) {
+            if keys.iter().any(|k| k.starts_with(w.as_str())) {
                 score += 2.0;
                 in_keys.push(w.clone());
             }
@@ -1082,6 +1109,61 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
 
 
 /// The longest list anywhere in an answer: how many records the call actually carried.
+/// The words in an answer's own key names, wherever they sit: a JSON body's keys at any depth, or a stream's events'
+/// keys. A GraphQL call names what it answers in its body (`data.availability`), not in its path (`/dapi/fe/gql`), and a
+/// stream names it in each event. Bounded: the first 256 KB, four levels, four items of a list, and 400 words.
+fn answer_key_words(e: &Exchange) -> Vec<String> {
+    fn walk(v: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
+        if depth > 4 || out.len() > 400 {
+            return;
+        }
+        match v {
+            serde_json::Value::Object(o) => {
+                for (k, x) in o {
+                    out.extend(goal::key_words(k));
+                    walk(x, depth + 1, out);
+                }
+            }
+            serde_json::Value::Array(a) => {
+                for x in a.iter().take(4) {
+                    walk(x, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let body = e.response_body.as_deref().unwrap_or_default();
+    let body = if body.len() > 262_144 {
+        let mut end = 262_144;
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        &body[..end]
+    } else {
+        body
+    };
+    let mut out = Vec::new();
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(v) => walk(&v, 0, &mut out),
+        // A stream: each event is its own JSON, and the keys it carries are the answer's.
+        Err(_) => {
+            for line in body.lines().take(400) {
+                let line = line.trim();
+                let line = line.strip_prefix("data:").or_else(|| line.strip_prefix("event:")).unwrap_or(line).trim();
+                if !line.starts_with('{') {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    walk(&v, 0, &mut out);
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn longest_list(v: &serde_json::Value) -> usize {
     match v {
         serde_json::Value::Array(a) => a.len().max(a.iter().map(longest_list).max().unwrap_or(0)),
@@ -1332,7 +1414,14 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     // the words it matched. A list that says not one word of it (a strip of featured items, a banner's cards) answers
     // whatever was searched the same, and a route made of it would hand every search that strip.
     // A call that asks for it by itself is a search, whatever its answer echoes: the call-time check reads its answers.
-    if !wants_one(goal) && !e.is_main_document() && asks_for_itself(e, asked) != Some(true) && never_says_a_word(e, asked) {
+    // A call that sends it as a value of its own (`variables: {term: "london"}`) asks the site for it too; the answer
+    // names what it found by the site's own ids (a metro id, a restaurant id), and need not repeat the word.
+    if !wants_one(goal)
+        && !e.is_main_document()
+        && asks_for_itself(e, asked) != Some(true)
+        && !names_the_goal(e, goal)
+        && never_says_a_word(e, asked)
+    {
         return Some(format!("its answer never says a word of \"{}\"", asked.join("\" or \"")));
     }
     if short_for_a_list(&h, goal, asked) && !e.is_main_document() {
@@ -1509,6 +1598,13 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         subject.push(last);
     }
     let one = wants_one(goal) && !subject.is_empty();
+    // What the call itself calls its ask: a call whose own address names what the goal names (`opname=RestaurantsAvailability`,
+    // `/availability`) is the goal's answer, ahead of a call that only echoes the words it was asked back.
+    let named: std::collections::HashMap<usize, bool> = held
+        .iter()
+        .map(|(_, _, i, _)| (*i, names_the_goal(&trace.exchanges[*i], goal)))
+        .collect();
+    let names_goal = |i: usize| named.get(&i).copied().unwrap_or(false);
     // Of the calls that ask for it by itself, the site's data call over the page that renders it.
     // A call for a part of it (`/repos/react/react/pulls`) comes after one that doesn't name it at all.
     let markup = |e: &Exchange| unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), e.response_body.as_deref().unwrap_or_default());
@@ -1536,11 +1632,13 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let itself = one && (names == Some(true) || says_its_name(e, &subject));
         if one {
             // Then, of the rest, a data call over the page: it holds the thing's figures, the page its words about it.
-            (itself, itself && !e.is_main_document(), names != Some(false), 0, h.shaped > 0, false, h.covered.len(), h.echoes as usize)
+            (itself, itself && !e.is_main_document(), names != Some(false), 0, h.shaped > 0, false, h.shaped, h.echoes as usize)
         } else {
             // The site's data call before the page that renders it: HTML is the fallback, and a call that answers the
-            // same question with records is the route. Everything after this is a tie-break among calls of a kind.
-            (answers(i), !e.is_main_document() && !markup(e), h.echoes, carried(i), h.shaped > 0, false, h.shaped, h.covered.len())
+            // same question with records is the route. A call whose own address names the goal (`opname=…Availability`)
+            // comes before one that only echoes the words it was asked: a search box's suggestions echo the term and
+            // hold many more records than the answer, and counting them picked the wrong call.
+            (answers(i) || (names_goal(i) && !e.is_main_document() && !markup(e)), !e.is_main_document() && !markup(e), names_goal(i), carried(i), h.shaped > 0, h.echoes, h.shaped, h.covered.len())
         }
     };
     held.sort_by(|a, b| rank(&b.0, b.2).cmp(&rank(&a.0, a.2)).then(b.1.total_cmp(&a.1)));
@@ -3449,6 +3547,38 @@ mod tests {
         let scores = rule_scores(&trace, &view, "find listings for kettle", &values, &[]);
         let (i, _) = rule_pick(&trace, &view, "find listings for kettle", &values, scores).expect("a pick");
         assert_eq!(trace.exchanges[i].url.path(), "/api/search", "the call, not the page that renders it");
+    }
+
+    /// A search box's suggestions echo the term and hold many more records than the answer. The call whose own answer
+    /// names the goal (`availability` for a goal about availability) is the answer — the shape OpenTable's
+    /// `RestaurantsAvailability` has against its `Autocomplete`, told apart by the answer's keys, not its path (both are
+    /// `/dapi/fe/gql`).
+    #[test]
+    fn a_calls_own_answer_beats_a_suggestion_list_that_echoes_the_term() {
+        let url = "https://book.example/s/?covers=2&term=london";
+        let html = format!("<html><head><title>London</title></head><body>{}</body></html>", "<p>london</p>".repeat(120));
+        let page = main_page(200, url, &html);
+        let post = |op: &str, body: serde_json::Value| Exchange {
+            method: "POST".into(),
+            url: url::Url::parse(&format!("https://book.example/dapi/fe/gql?optype=query&opname={op}")).unwrap(),
+            request_headers: vec![],
+            request_body: Some(serde_json::json!({ "variables": { "term": "london", "covers": 2 } }).to_string()),
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(body.to_string()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let suggestions = post("Autocomplete", serde_json::json!({ "data": { "autocomplete": { "autocompleteResults": (0..40).map(|i| serde_json::json!({ "id": i, "name": format!("London {i}"), "macroName": null })).collect::<Vec<_>>() } } }));
+        let availability = post("RestaurantsAvailability", serde_json::json!({ "data": { "availability": (0..3).map(|i| serde_json::json!({ "restaurantId": i, "availabilityDays": [{ "slots": [{ "time": "19:00", "isAvailable": true }] }] })).collect::<Vec<_>>() } }));
+        let trace = Trace { exchanges: vec![page, suggestions, availability], inputs: vec![] };
+        let site = site_of("book.example");
+        let view = view_of("t", url, &site, &trace, 0);
+        let values = vec!["london".to_string()];
+        let scores = rule_scores(&trace, &view, "find restaurant availability", &values, &[]);
+        let (i, reasons) = rule_pick(&trace, &view, "find restaurant availability", &values, scores).expect("a pick");
+        assert_eq!(trace.exchanges[i].url.query_pairs().find(|(k, _)| k == "opname").map(|(_, v)| v.to_string()).as_deref(), Some("RestaurantsAvailability"), "the availability call, not the suggestions: {reasons:?}");
     }
 
     /// A page is handed over only where someone on it could get further: a sign-in or a wall is what hands are for, and
