@@ -36,6 +36,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         a.toaster.view(c);
         return;
     }
+    shortcuts(a, c);
     const x = look.x(c);
     const root = ui.div(c).row().sizeFull().bg(x.canvas);
     {
@@ -77,6 +78,25 @@ pub fn view(a: *App, c: *ui.Context) void {
     a.toaster.view(c);
 }
 
+/// The keys a developer reaches for: Command (Control off a Mac) with 1 to 9 and 0 for the screens in the sidebar's
+/// order, F to find a route, R to read everything again. An open dialog keeps the keys to itself.
+fn shortcuts(a: *App, c: *ui.Context) void {
+    if (a.dialog_open) return;
+    for (0..app_mod.screen_labels.len) |i| {
+        if (c.shortcut(.{ .key = screenKey(i), .cmd = true })) a.go(@enumFromInt(i));
+    }
+    if (c.shortcut(.{ .key = 'f', .cmd = true })) {
+        a.go(.routes);
+        a.routes_find = true;
+    }
+    if (c.shortcut(.{ .key = 'r', .cmd = true })) a.refresh();
+}
+
+/// The digit that opens the `i`th screen: 1 to 9, then 0.
+fn screenKey(i: usize) u21 {
+    return if (i == 9) '0' else @intCast('1' + i);
+}
+
 fn sidebar(a: *App, c: *ui.Context) void {
     const x = look.x(c);
     const side = ui.div(c).column().w(216).hFull().pt(46).px(12).pb(16).gap(2);
@@ -97,6 +117,8 @@ fn sidebar(a: *App, c: *ui.Context) void {
         if (item.clicked()) a.go(s);
         ui.text(c, label, .{ .size = 13.5, .weight = if (on) .semibold else .medium, .color = if (on) c.theme.text else x.text2 });
         ui.spacer(c);
+        // Its shortcut, while the pointer is on it: there when looked for, quiet otherwise.
+        if (item.hovered()) ui.text(c, c.print("{s}{u}", .{ if (@import("builtin").os.tag == .macos) "\u{2318}" else "Ctrl+", screenKey(i) }), .{ .size = 11.5, .color = x.text3 });
         if (s == .hands and a.asks().len > 0) look.chip(c, c.print("{d}", .{a.asks().len}), true);
         // Something started while Live was closed: a quiet dot, no motion.
         if (s == .live and !on and a.live_news) {
