@@ -347,6 +347,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             } else {
                 route.fields.clone()
             };
+            // The fields the routes this answer feeds read their values from come back too: `next` points at them.
+            let mut defaults = defaults;
+            for f in next.iter().flat_map(|n| n.inputs.values()).filter_map(|from| from["field"].as_str()) {
+                if !defaults.iter().any(|d| d == f) {
+                    defaults.push(f.to_string());
+                }
+            }
             let (v, s) = unbrowse_learn::fields::shown(&v, &defaults, asked_for);
             let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
             shown = Some(s);

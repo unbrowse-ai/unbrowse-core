@@ -183,6 +183,7 @@ export type CallResult = {
   bounties?: BountyAsks;
   browser?: boolean;
   session?: "recomputed" | "signed_in" | "browser";
+  next?: Next[];
   network?: {
     entry_id: string;
     content_id: string;
@@ -473,6 +474,14 @@ export type NetworkEntry = {
 export type NetworkOffers = { entries: { entry_id: string; what: string; fee_usdc: number }[]; next: string };
 export type NetworkSkipped = { entries: { entry_id: string; fee_usdc: number }[]; max_fetch_usdc: number; why: string };
 export type NewAgent = { agent: Agent; setup: string };
+export type Next = {
+  route: string;
+  what: string;
+  reads: string;
+  records: string;
+  inputs: Record<string, Record<string, unknown>>;
+  example: Record<string, string>;
+};
 export type NodeInfo = { name: string; version: string; api_port: number; dev: boolean; terms_version: string };
 export type OwnerCallResult = {
   ok: boolean;

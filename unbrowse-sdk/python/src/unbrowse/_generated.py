@@ -283,6 +283,7 @@ class CallResult(_CallResultRequired, total=False):
     bounties: BountyAsks
     browser: bool
     session: Literal["recomputed", "signed_in", "browser"]
+    next: List[Next]
     network: CallResultNetwork
 
 
@@ -904,6 +905,15 @@ class NetworkSkippedEntriesItem(TypedDict):
 class NewAgent(TypedDict):
     agent: Agent
     setup: str
+
+
+class Next(TypedDict):
+    route: str
+    what: str
+    reads: str
+    records: str
+    inputs: Dict[str, Dict[str, Any]]
+    example: Dict[str, str]
 
 
 class NodeInfo(TypedDict):
