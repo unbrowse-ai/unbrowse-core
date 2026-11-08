@@ -675,7 +675,9 @@ impl RouteClient {
         let proxy = self.local_proxy();
         let transport: Box<dyn Fetch> = match self.chrome {
             true => match crate::http::ChromeFetch::held_to_proxy(self.egress, proxy.as_deref()) {
-                Ok(t) => Box::new(t),
+                // The request shape the walk's browser had: a Chrome-shaped ClientHello, and the client hints that
+                // browser sent on every request. A sample from a mint that recorded none says nothing.
+                Ok(t) => Box::new(t.with_client_hints(crate::http::ClientHints::of(&self.fingerprint))),
                 Err(e) => return (Err(e), ledger),
             },
             false => match HttpFetch::held_to_proxy(self.egress, proxy.as_deref()) {
