@@ -106,7 +106,9 @@ identity is the wallet address, the folder of node ads in `~/.unbrowse-network` 
 16 bits of `sha256("unbrowse/position/v1" ‖ identity ‖ anchor ‖ index)` (`position::target`). The anchor didn't exist
 while the owner chose keys, so nobody can grind a key next to one site's key. The node grinds its own key once, about
 2^16 tries (`position::grind`), and keeps it in `~/.unbrowse/peer-key.json` with the identity, anchor and index it was
-ground for (`peers::key_for`). A node always runs as index 0 (`peers::INDEX`).
+ground for (`peers::key_for`). A node on its own identity runs as index 0 (`peers::INDEX`). A node under its owner's
+wallet takes its own place in the wallet's identity, up to 16, with a key ground for that place and kept in
+`~/.unbrowse/peer-key-wallet.json` (`peers::shared_place`), and joins as it once the wallet's metadata lists it.
 
 **One owner is one source.** Several nodes of one identity answering a lookup count once (`Net::find`, `counted`).
 

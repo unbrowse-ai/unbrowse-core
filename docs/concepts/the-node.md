@@ -71,10 +71,11 @@ identity, and they share its record, bond and earnings (R1.12, R7.22). See [Iden
 - The spec's server is paid on a passed line only, and on a failed one its share is burned (R4.3, R4.22). In the code a
   failed line within the cap pays nothing at all, so nothing is burned for it either: `_claim` records it and pays
   nobody. See [Payments and UNB](payments-and-unb.md).
-- One identity, many nodes: each node runs as index 0 of its identity (`peers::INDEX`), so a second node of the same
-  owner is a second identity today ([NETWORK.md §13](../NETWORK.md#13-not-built-yet)). Admission already allows up to
-  16 per identity (`crates/net/src/admission.rs`). What the nodes of one wallet do share is the wallet's deposit: each
-  node's agent keys pay from it once the wallet grants them, each up to its own cap (`owner_nodes.rs`,
+- One identity, many nodes: every node linked to one wallet lists, earns and builds its bond under the wallet's one
+  identity, and the wallet signs each of their listings (`listing::lister`, `listings_to_sign`). Each keeps its own
+  peer ID at its own place in the identity's metadata, up to 16 (`peers::shared_place`, `crates/net/src/admission.rs`),
+  which the wallet writes. The nodes also share the wallet's deposit: each node's agent keys pay from it once the
+  wallet grants them, each up to its own cap (`owner_nodes.rs`,
   [Identity and the vault](identity-and-vault.md#in-the-code-today)).
 
 **Not built yet.**
