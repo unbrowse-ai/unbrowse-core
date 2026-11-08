@@ -158,11 +158,16 @@ export async function send<T = unknown>(line: Connection, method: "GET" | "POST"
   if (res.ok && opts.raw) return res as T;
   const text = await res.text();
   let parsed: { error?: unknown; code?: unknown } | undefined = undefined;
+  let json = true;
   try {
     parsed = text ? JSON.parse(text) : undefined;
   } catch {
-    // Not JSON: kept as text in the error below.
+    // Not JSON: a refusal keeps it as text, below; an answer can't be read at all.
+    json = false;
   }
+  // The node answers JSON, or nothing. Anything else came from something else on its address (a proxy's page), and
+  // reading it as nothing would fail later, as a TypeError far from here.
+  if (res.ok && !json) throw errorFor(`the node at ${line.baseUrl || "this page's origin"} answered ${path} with something that isn't JSON`, res.status, "unsupported", text);
   if (!res.ok) {
     const why = typeof parsed?.error === "string" ? parsed.error : text || res.statusText;
     // A code the node names (`browser_missing`) says more than the status; a node from before codes names none.

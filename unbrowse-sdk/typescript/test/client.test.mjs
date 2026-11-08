@@ -592,3 +592,18 @@ test("one message says a token is missing, wherever it's found missing", async (
   assert.equal(said[0], said[1]);
   assert.match(said[0], /Unbrowse app, Wallet, New agent key/);
 });
+
+test("an answer that isn't JSON is said where it arrives, not as a TypeError later", async () => {
+  const page = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end("<html>a captive portal</html>");
+  });
+  await new Promise((r) => page.listen(0, "127.0.0.1", r));
+  try {
+    const n = new UnbrowseNode({ token: TOKEN, baseUrl: `http://127.0.0.1:${page.address().port}` });
+    await assert.rejects(n.do("search HN stories"), (e) => e instanceof UnbrowseError && e.code === "unsupported" && e.status === 200 && /isn't JSON/.test(e.message) && /captive/.test(e.body));
+  } finally {
+    page.closeAllConnections();
+    page.close();
+  }
+});
