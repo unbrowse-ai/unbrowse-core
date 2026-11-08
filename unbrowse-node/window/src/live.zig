@@ -194,18 +194,7 @@ pub const Call = struct {
     seq: u64 = 0,
 };
 
-/// A short string kept in place (no allocation per event).
-pub const Text = struct {
-    buf: [256]u8 = undefined,
-    len: usize = 0,
-    pub fn set(t: *Text, s: []const u8) void {
-        t.len = @min(s.len, t.buf.len);
-        @memcpy(t.buf[0..t.len], s[0..t.len]);
-    }
-    pub fn get(t: *const Text) []const u8 {
-        return t.buf[0..t.len];
-    }
-};
+const Text = @import("text.zig").Text;
 
 pub const Calls = struct {
     pub const max = 6;

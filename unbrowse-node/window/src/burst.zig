@@ -4,7 +4,7 @@
 //! each call is paired with its answer by the node's id for it.
 const std = @import("std");
 const types = @import("types.zig");
-const Text = @import("live.zig").Text;
+const Text = @import("text.zig").Text;
 
 /// Calls a burst keeps; past it they are only counted.
 pub const max = 48;

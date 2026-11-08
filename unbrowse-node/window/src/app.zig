@@ -12,6 +12,8 @@ const live = @import("live.zig");
 const burst_mod = @import("burst.zig");
 const picture_mod = @import("picture.zig");
 const hands_mod = @import("hands.zig");
+const text = @import("text.zig");
+const links = @import("links.zig");
 const Res = types.Res;
 const unread_text = @import("api.zig").unread_text;
 
@@ -25,7 +27,7 @@ pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes",
 pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
 
-pub const Text = live.Text;
+pub const Text = text.Text;
 
 pub const Run = struct { ok: bool, ms: f64, text: []u8, err: []u8 };
 
@@ -65,7 +67,7 @@ pub const App = struct {
     dialog: Dialog = .none,
     dialog_open: bool = false,
     /// What the dialog acts on: a route's id, a site and account, a host.
-    target: Text = .{},
+    target: text.Fixed(links.max_link) = .{},
     target2: Text = .{},
     index: u32 = 0,
     move: Move = .faucet,

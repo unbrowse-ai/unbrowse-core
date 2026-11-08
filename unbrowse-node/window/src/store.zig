@@ -27,21 +27,10 @@ const Slot = struct {
 pub const Tag = enum { generic, settings, cash_out, call_route, agent_create, vault_reveal, vault_import, wallet_phrase, wallet_restore, open_link, card_limit, close };
 
 /// An action's name while it runs. Long enough for the labels made of a site and an account ("site|account").
-const Label = struct {
-    const cap = 320;
-    buf: [cap]u8 = undefined,
-    len: usize = 0,
+const Label = @import("text.zig").Fixed(320);
 
-    fn of(s: []const u8) Label {
-        var l: Label = .{ .len = @min(s.len, cap) };
-        @memcpy(l.buf[0..l.len], s[0..l.len]);
-        return l;
-    }
-
-    fn get(l: *const Label) []const u8 {
-        return l.buf[0..l.len];
-    }
-};
+/// Asks for a frame from a background job's answer.
+pub const Redraw = struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque) void };
 
 pub const Done = struct {
     tag: Tag,

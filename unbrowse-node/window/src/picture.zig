@@ -9,7 +9,7 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const api = @import("api.zig");
 const types = @import("types.zig");
-const Text = @import("live.zig").Text;
+const Text = @import("text.zig").Text;
 
 pub const Picture = struct {
     gpa: std.mem.Allocator,
@@ -83,7 +83,7 @@ pub const Picture = struct {
     }
 };
 
-pub const Redraw = struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque) void };
+pub const Redraw = @import("store.zig").Redraw;
 
 const Job = struct {
     pic: *Picture,
@@ -143,7 +143,7 @@ extern "c" const kCGColorSpaceSRGB: CFTypeRef;
 /// Premultiplied BGRA, as the renderers take it.
 const bgra_premultiplied: u32 = 2 | (2 << 12);
 
-pub const Decoded = struct { bgra: []u8, w: u32, h: u32 };
+pub const Decoded = @import("png.zig").Decoded;
 
 /// A picture as premultiplied BGRA: on the Mac anything ImageIO reads (the
 /// node sends JPEG there), elsewhere a PNG, decoded here (png.zig; the node
@@ -151,8 +151,7 @@ pub const Decoded = struct { bgra: []u8, w: u32, h: u32 };
 /// side are refused: the node sends at most 1280.
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) !Decoded {
     if (builtin.os.tag != .macos) {
-        const d = try @import("png.zig").decode(gpa, bytes);
-        return .{ .bgra = d.bgra, .w = d.w, .h = d.h };
+        return @import("png.zig").decode(gpa, bytes);
     }
     const data = CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.Data;
     defer CFRelease(data);
