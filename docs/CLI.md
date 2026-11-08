@@ -121,7 +121,7 @@ this and says nothing.
 |---|---|
 | `network` | `off`, `on`, or `on, light`, with what each means |
 | `network on` | Joins the peer network as soon as the running node sees it, once the terms are acknowledged |
-| `network off` | Stays off the peer network from the next start ([NETWORK.md §10](NETWORK.md#10-opting-out)) |
+| `network off` | Stays off the peer network from the next start; claims, staking and witness duties on the chain go on ([NETWORK.md §10](NETWORK.md#10-opting-out)) |
 | `network light` \| `network full` | Light mode on or off from the next start: only asks the network, seeds no fetched body ([NETWORK.md §8](NETWORK.md#8-seeding-light-mode-and-the-dark-set)) |
 
 ### browser
