@@ -102,7 +102,11 @@ wallet of their own: the wallet signs one message naming the node (`app/src/link
    (`link_message`, `link_wallet`), where you name the address yourself, needs neither.
 
 The node holds a signature, never a key: the wallet stays the owner's. `unlink` forgets the signature; linking again
-links again.
+links again. From the next voucher epoch a key hasn't begun, the node's keys pay from its own deposit again
+(`owner_nodes::follow`). A grant the wallet made to this node's keys (`authorizeAgent`, sent from the wallet) stays on
+the chain until it runs out or the wallet revokes it (`revokeAgent`, sent from the wallet): Settlement takes a revoke only
+from the payer, so the node can't send it. Revoke them from the wallet if the node's keys should no longer be able to
+draw on its deposit; `unbrowse-node nodes`, run before unlinking, lists them.
 
 **What the link is for.**
 

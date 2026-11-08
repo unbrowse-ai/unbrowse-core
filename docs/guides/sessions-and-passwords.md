@@ -100,5 +100,9 @@ limit in the app (Vault, Card limits) or with `unbrowse-node vault card limit <c
 what costs more than that asks.
 The node can't see what a checkout really charges: it goes by the amount the agent states, which on a page must also be on
 the page, so give a limit only to agents and sites you trust. Every payment that goes without asking is in Activity.
+The vault keeps no card security code unless you choose to: a checkout that asks for one waits for you to type it on the
+page, and a route call that needs one is refused. Card rules (PCI DSS) forbid keeping a code after a payment is
+authorised, even encrypted. To keep them anyway, so agents pay without you, turn on Keep card security codes in Settings
+or run `unbrowse-node vault card codes on`; a card added from then on keeps its code. Turning it off forgets every code.
 
 Related: [Unbrowse a site](unbrowse-a-site.md) · [CLI.md §2](../CLI.md#vault).

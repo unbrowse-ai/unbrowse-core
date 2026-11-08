@@ -35,6 +35,8 @@ import urllib.parse
 import urllib.request
 
 MNEMONIC = "test test test test test test test test test test test junk"
+# An epoch here, in blocks (R1.28): few, so a day passes in a moment.
+EPOCH_BLOCKS = 7200
 REGISTRY = "0x8004A818BFB912233c491871b3d84c89A494BD9e"
 USDC = "0x3600000000000000000000000000000000000000"
 ZERO_WORD = "0x" + "0" * 64
@@ -276,11 +278,12 @@ def bring_up(a, root):
     (deployer / ".unbrowse/networks").mkdir()
     (deployer / ".unbrowse/devnet/root.key").write_text(platform.removeprefix("0x"))
     shipped = json.loads((repo / "unbrowse-node/app/networks/arc-testnet.json").read_text())
-    shipped["deployment"], shipped["registry_from"] = None, 0
+    shipped["deployment"], shipped["registry_from"], shipped["epoch_blocks"] = None, 0, EPOCH_BLOCKS
     (deployer / ".unbrowse/networks/arc-testnet.json").write_text(json.dumps(shipped))
     e = {k: v for k, v in os.environ.items() if k in ("PATH", "TMPDIR", "LANG")}
     e.update(HOME=str(deployer), UNBROWSE_HOME=str(deployer / ".unbrowse"), UNBROWSE_CHAIN="arc-testnet", UNBROWSE_RPC=chain.rpc,
              UNBROWSE_TELEMETRY="0")
+    chain.rpc_call("anvil_mine", hex(EPOCH_BLOCKS))  # past epoch 0, as every chain Settlement runs on is
     out = run(a.bin, "chain", "deploy", "--juror-stake", "1000", "--domain-deposit", "10", "--witness-fee", "1", "--minority-loss", "0.25",
               "--pool", "1000", "1000", env=e, timeout=200)
     network = json.loads((deployer / ".unbrowse/networks/arc-testnet.json").read_text())
@@ -728,8 +731,7 @@ def s_money(a, chain, network, nodes):
     usdc, before, _ = W.baseline
     log("before any payment", before)
     log("before the epoch ends", mid)
-    chain.rpc_call("evm_increaseTime", str(86400 + 60))
-    chain.rpc_call("evm_mine")
+    chain.rpc_call("anvil_mine", hex(EPOCH_BLOCKS + 60), hex(86400 // EPOCH_BLOCKS))
     for n in nodes:
         n.kill(signal.SIGTERM)
     for n in nodes:

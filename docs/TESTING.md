@@ -355,7 +355,7 @@ details. `main` calls `antithesis_sdk::antithesis_init()` first under the featur
 |---|---|
 | `parallel_driver_call.py` | callers search, fetch and pay for the contributor's routes |
 | `parallel_driver_owner.py` | one owner command at a time: the contributor reprices, delists, lists again and claims; callers turn holding and light mode on and off, leave and rejoin the peer network, move the per-fetch maximum, top up, withdraw, make and revoke agent keys |
-| `singleton_driver_epoch.py` | moves the chain's clock 1, 2 or 15 epochs, up to 3 times |
+| `singleton_driver_epoch.py` | jumps the chain's clock, which must move no epoch, then mines 1, 2 or 15 epochs of blocks, up to 3 times |
 | `anytime_settlement_invariants.py` | Settlement's balances against its liabilities, at any time |
 | `eventually_network_recovers.py` | once faults stop, the nodes find each other and converge |
 | `eventually_lines_claimed.py` | once faults stop, every payable line is claimed |

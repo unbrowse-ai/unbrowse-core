@@ -1026,6 +1026,12 @@ pub struct Settings {
     /// yes (external security review round 3, 2026-11-04); the `bounty` commands stay either way.
     #[serde(default)]
     pub bounty_auto: bool,
+    /// Whether the vault keeps a card's security code beside the card, so a call that pays with it needs no one at the
+    /// page (#185). Off unless the owner turns it on (`unbrowse-node vault card codes on`, or Settings): card rules (PCI
+    /// DSS) forbid keeping a code after authorisation, so off, `vault card add` asks for none and a checkout asks the
+    /// owner to type it. Turning it off forgets every kept code at once (`vault::set_keep_codes`).
+    #[serde(default)]
+    pub keep_card_codes: bool,
 }
 
 fn claim_gas_share() -> f64 {
@@ -1209,6 +1215,7 @@ impl Default for Settings {
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
             witness: false,
             bounty_auto: false,
+            keep_card_codes: false,
         }
     }
 }
@@ -1253,9 +1260,10 @@ impl Pricing {
         rounded.clamp(self.floor, self.ceiling.max(self.floor))
     }
 
-    /// Whether an auto-priced node looks at its fee in `epoch`: once an epoch, the first look after the last.
+    /// Whether an auto-priced node looks at its fee in `epoch`: once an epoch. Any other epoch than the last look's, not
+    /// a later one: a new deployment may count from a lower number (`chain::claimable`), and a look must not wait for it.
     pub fn due(&self, epoch: u64) -> bool {
-        self.auto && epoch > self.epoch
+        self.auto && epoch != self.epoch
     }
 
     /// This epoch's look: records it (the epoch, the block it ended on and the paid fetches it counted) and gives the
@@ -1559,6 +1567,7 @@ mod pricing_tests {
         // Had it looked again it would have moved from the new fee once more, to 0.121.
         assert_eq!(p.next_fee(0.11, 5, None), 0.11, "and against this epoch's record, the same demand holds the fee");
         assert!(p.due(8), "the next epoch looks again");
+        assert!(p.due(6), "and a new deployment's lower count");
         assert_eq!(p.look(8, 200, 5, 0.11, None, true), None, "steady demand holds it");
         assert_eq!(p.look(9, 300, 0, 0.11, None, false), None, "nothing listed: nothing to send");
         assert_eq!((p.epoch, p.block, p.lines), (9, 300, 0));

@@ -557,7 +557,10 @@ pub fn link_wallet(node: St, owner: &str, nonce: &str, signature: &str) -> Resul
     status(node)
 }
 
-/// `unlink`: forgets the owner's signature. The owner's wallet is untouched; signing in again links it again.
+/// `unlink`: forgets the owner's signature. The owner's wallet is untouched; signing in again links it again. Its
+/// grants to this node's keys stay on the chain: Settlement takes `revokeAgent` only from the payer, so only the wallet
+/// can revoke them (TRUST-03.6). The node stops naming the wallet as payer (`owner_nodes::follow`), so nothing here
+/// draws on them, and the docs tell the owner to revoke from the wallet (docs/ONBOARDING.md §2).
 pub fn unlink(node: St) -> Result<Value, String> {
     tell(node, "owner_unlinked");
     forget()?;

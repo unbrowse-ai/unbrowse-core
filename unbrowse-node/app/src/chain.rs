@@ -267,8 +267,13 @@ fn port() -> u16 {
 }
 /// Spec values (§26, protocol/params.toml [claims]): a 24-hour epoch, and stake taken off a route cooling 30 epochs
 /// before it leaves the bond (it must outlast the 14-epoch vesting). The bond is stake on routes only, from zero, with
-/// no price (spec §85).
+/// no price (spec §85). `EPOCH` is what an epoch is meant to last, in seconds: the chain counts it in blocks
+/// (`Deployment::epoch_blocks`, R1.28), so a rule that says when something falls due counts blocks, and this only turns
+/// a count of blocks into a time to show or wait.
 pub const EPOCH: u64 = 86_400;
+/// A devnet's epoch, in blocks. Anvil mines a block per write, so it takes more writes than a test makes to cross one
+/// by chance, and few enough that `advance_day` mines it in a moment and Anvil's saved state stays small.
+pub(crate) const DEVNET_EPOCH_BLOCKS: u64 = 14_400;
 const UNBOND: u64 = 30;
 /// `claims.vest`: a claim vests this many epochs after it is made, and a fraud commitment not revealed within it is void
 /// (R6.14, R6.16).
@@ -509,6 +514,10 @@ pub struct Deployment {
     /// (`Domains.escrowWait()`).
     #[serde(default)]
     pub escrow_wait: u64,
+    /// One epoch, in this chain's blocks (`LeanSettlement.epochBlocks()`, R1.28): the unit of every rule that says when
+    /// something falls due. A live network's is the chain's word, read when the deployment is checked (`usable`).
+    #[serde(default)]
+    pub epoch_blocks: u64,
     /// The bounties Settlement names (`LeanSettlement.bounties()`, spec §80, §84): every deployment made since bounties
     /// ship by default (R8.11, 4 November 2026) has them. None in a deployment made before, or a file that names none.
     #[serde(default)]
@@ -532,6 +541,7 @@ impl Default for Deployment {
             dnssec: Address::ZERO,
             domains: Address::ZERO,
             escrow_wait: 0,
+            epoch_blocks: 0,
             bounties: None,
             chain_id: 0,
             block: 0,
@@ -541,6 +551,11 @@ impl Default for Deployment {
 }
 
 impl Deployment {
+    /// One epoch in blocks, never zero: every rule below divides by it, and a hand-written file may not say.
+    pub fn blocks_per_epoch(&self) -> u64 {
+        self.epoch_blocks.max(1)
+    }
+
     /// A sum of this deployment's USDC moved or capped, in its units (`usdc_units`).
     pub fn usdc_units(&self, x: f64) -> U256 {
         usdc_units(x, self.usdc_decimals)
@@ -748,7 +763,7 @@ impl Chain {
     async fn settle(&self, l: &Live, file: &NetworkFile) -> Result<Deployment, Missing> {
         let p = ProviderBuilder::new().connect_http(l.rpc.clone());
         let found = match &file.deployment {
-            Some(d) => usable(&p, l.net, d).await,
+            Some(d) => usable(&p, l.net, d, file.epoch_blocks).await,
             None => Err(Missing::Absent(format!("Settlement isn't deployed on {} yet", l.net.name))),
         };
         // A folder still holding another deployment's state is no state to run on: Settlement waits until it is moved.
@@ -839,7 +854,12 @@ impl Chain {
             }
         }
         let verifier = if leak_mock() { LeakVerifier::Mock } else { LeakVerifier::Groth16 };
-        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN, verifier, Progress::default(), &|_: &Progress| Ok(())).await?;
+        // A new Anvil is at block 0, in epoch 0, which the contracts read as "never" in places: a chain they run on is
+        // always past its first epoch (Arc is hundreds in), so a devnet starts past it too.
+        if probe.get_block_number().await.map_err(|e| e.to_string())? < DEVNET_EPOCH_BLOCKS {
+            mine_epochs(&probe, DEVNET_EPOCH_BLOCKS, 1).await?;
+        }
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, DEVNET_EPOCH_BLOCKS, &DEVNET_OPEN, verifier, Progress::default(), &|_: &Progress| Ok(())).await?;
         own_folder(&d, true)?;
         *self.deployment.locked() = Some(d.clone());
         Ok(d)

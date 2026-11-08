@@ -1,6 +1,6 @@
 """Reads the chain the nodes settle on, over plain JSON-RPC, with the ABIs the node itself embeds
-(unbrowse-node/app/contracts/*.json). Read only, except `advance_time`, which is the custom fault that moves the
-chain's clock (and so its epoch) the way days passing would.
+(unbrowse-node/app/contracts/*.json). Read only, except `advance_time`, the custom fault that jumps the chain's
+clock, and `mine_epochs`, which moves its epoch the way days passing would.
 
 Every call can fail under a fault: callers retry or give up for this round, never treat a failed read as a finding.
 """
@@ -14,6 +14,8 @@ from Crypto.Hash import keccak
 RPC = os.environ.get("UNBROWSE_RPC", "http://unbrowse-chain:8545")
 CONTRACTS = "/opt/unbrowse-antithesis/contracts"
 NETWORK_FILE = "/shared/arc-testnet.json"
+# What an epoch is meant to last (R1.28). The chain counts it in blocks: `epochBlocks`.
+EPOCH_SECONDS = 86400
 
 
 class ChainError(Exception):
@@ -201,7 +203,16 @@ def block_gas_limit():
     return int(rpc("eth_getBlockByNumber", ["latest", False])["gasLimit"], 16)
 
 
+def block_number():
+    return int(rpc("eth_blockNumber", []), 16)
+
+
 def advance_time(seconds):
-    """Moves the chain's clock by `seconds` and mines a block: the epoch is the block's timestamp over the epoch length."""
+    """Moves the chain's clock by `seconds` and mines one block: a jump of the block timestamp, which no epoch counts."""
     rpc("evm_increaseTime", [int(seconds)])
     rpc("evm_mine", [])
+
+
+def mine_epochs(epochs, length):
+    """Mines `epochs` of `length` blocks, the only way an epoch passes (R1.28), the clock moving at a day an epoch."""
+    rpc("anvil_mine", [hex(epochs * length), hex(max(EPOCH_SECONDS // length, 1))])

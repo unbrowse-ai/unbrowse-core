@@ -12,7 +12,6 @@ pub(super) struct UseRecord {
     settlement: Address,
     /// The last block read.
     to: u64,
-    epoch_length: u64,
     platform: Address,
     /// Each entry's latest listing: contributor, domain, description, (block, log index).
     listed: std::collections::HashMap<FixedBytes<32>, (Address, String, String, (u64, u64))>,
@@ -28,7 +27,6 @@ pub(super) struct UseRecord {
     sent: std::collections::BTreeSet<(Address, Address)>,
     /// Each wallet whose USDC sends have been read, and up to which block.
     sends_read: std::collections::HashMap<Address, u64>,
-    stamps: std::collections::HashMap<u64, u64>,
     /// Each domain's escrow claimant now, by its hash: the wallet its latest DNSSEC proof (`claimEscrow`, R4.14) or
     /// HTTP binding (R4.15) names, gone once that binding is undone. What decides where reputation travels (R5.5).
     claims: std::collections::HashMap<FixedBytes<32>, Address>,
@@ -93,16 +91,6 @@ pub(super) async fn agreed_block(p: &impl Provider) -> Result<u64, String> {
     }
 }
 
-/// The epoch block `n` was made in, as Settlement counts epochs: its timestamp over the epoch's length.
-pub(super) async fn epoch_of_block(p: &impl Provider, r: &mut UseRecord, n: u64, stamp: Option<u64>) -> Result<u64, String> {
-    let t = match stamp.or_else(|| r.stamps.get(&n).copied()) {
-        Some(t) => t,
-        None => p.get_block_by_number(n.into()).await.map_err(|e| e.to_string())?.ok_or_else(|| format!("block {n} isn't on the chain"))?.header.timestamp,
-    };
-    r.stamps.insert(n, t);
-    Ok(t / r.epoch_length.max(1))
-}
-
 /// What the chain shows for reputation, up to the block every node agrees on: entries as listed, delisted and left;
 /// each claimed line, every one paid from its payer's deposit; each agent key a wallet authorised; and
 /// USDC sent between wallets Settlement knows (payers and contributors), the edges an audit can link payers by (R6.13).
@@ -118,9 +106,8 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
     let mut kept = match held.take() {
         Some(r) if r.settlement == d.settlement => r,
         _ => {
-            let epoch_length = s.epochLength().call().await.map_err(|e| e.to_string())?;
             let platform = s.platform().call().await.map_err(|e| e.to_string())?;
-            UseRecord { settlement: d.settlement, to: d.block.saturating_sub(1), epoch_length, platform, ..UseRecord::default() }
+            UseRecord { settlement: d.settlement, to: d.block.saturating_sub(1), platform, ..UseRecord::default() }
         }
     };
     let r = &mut kept;
@@ -162,8 +149,7 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
             } else if let Ok(ev) = LeanSettlement::FeeSet::decode_log(&l.inner) {
                 r.fees.insert(ev.contributor, ev.fee);
             } else if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
-                let epoch = epoch_of_block(&p, r, block, l.block_timestamp).await?;
-                record_claim(r, &ev, d.usdc_f(ev.amount), epoch);
+                record_claim(r, &ev, d.usdc_f(ev.amount), block / d.blocks_per_epoch());
             } else if let Ok(ev) = LeanSettlement::AgentAuthorized::decode_log(&l.inner) {
                 r.keys.insert((ev.payer, ev.agent));
             }
@@ -220,11 +206,8 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
         let (contributor, domain, description, at) = r.listed[&id].clone();
         let ends = r.delisted.get(&id).into_iter().flatten().chain(r.left.get(&contributor).into_iter().flatten()).copied();
         let ended = ended_at(at, ends, r.relisted.get(&id).map(|b| b.as_slice()).unwrap_or(&[])).map(|m| m.0);
-        let listed_epoch = epoch_of_block(&p, r, at.0, None).await?;
-        let ended_epoch = match ended {
-            Some(b) => Some(epoch_of_block(&p, r, b, None).await?),
-            None => None,
-        };
+        let listed_epoch = at.0 / d.blocks_per_epoch();
+        let ended_epoch = ended.map(|b| b / d.blocks_per_epoch());
         h.entries.push(Listed {
             id,
             contributor,
