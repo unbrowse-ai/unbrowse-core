@@ -91,9 +91,12 @@ pub const Sender = struct {
 
 pub const Redraw = @import("store.zig").Redraw;
 
+/// A key as nanoui reports it (`c.input.key`), which it doesn't export by name.
+const Key = @typeInfo(@FieldType(@FieldType(nanoui.ui.Context, "input"), "key")).optional.child;
+
 /// Where a click at `mouse` lands on a picture drawn in `rect`: fractions of
 /// its width and height from its top left, or null off the picture.
-pub fn fraction(rect: anytype, mouse: anytype) ?[2]f64 {
+pub fn fraction(rect: nanoui.ui.Rect, mouse: nanoui.ui.Point) ?[2]f64 {
     if (rect.w <= 0 or rect.h <= 0) return null;
     const fx = (mouse.x - rect.x) / rect.w;
     const fy = (mouse.y - rect.y) / rect.h;
@@ -102,7 +105,7 @@ pub fn fraction(rect: anytype, mouse: anytype) ?[2]f64 {
 }
 
 /// The name the node takes for a key the window passes on.
-pub fn keyName(k: anytype) ?[]const u8 {
+pub fn keyName(k: Key) ?[]const u8 {
     return switch (k) {
         .enter => "Enter",
         .tab => "Tab",
@@ -122,8 +125,8 @@ pub fn keyName(k: anytype) ?[]const u8 {
 }
 
 test "a click is the same point on the picture however big it is drawn" {
-    const R = struct { x: f32, y: f32, w: f32, h: f32 };
-    const P = struct { x: f32, y: f32 };
+    const R = nanoui.ui.Rect;
+    const P = nanoui.ui.Point;
     // A picture drawn 640 × 320 at (100, 50): its middle is the page's middle.
     const r: R = .{ .x = 100, .y = 50, .w = 640, .h = 320 };
     const mid = fraction(r, P{ .x = 420, .y = 210 }).?;
@@ -143,7 +146,7 @@ test "a click is the same point on the picture however big it is drawn" {
 }
 
 test "keys that move about a form pass on by name" {
-    const K = enum { enter, tab, backspace, delete, escape, left, right, up, down, home, end, page_up, page_down, f1 };
+    const K = Key;
     try std.testing.expectEqualStrings("Enter", keyName(K.enter).?);
     try std.testing.expectEqualStrings("Tab", keyName(K.tab).?);
     try std.testing.expectEqualStrings("Backspace", keyName(K.backspace).?);
