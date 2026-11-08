@@ -1,10 +1,8 @@
 import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, type Line } from "./http.js";
 import { BOUNTY_UNIT, CALL_WAIT_MS, OwnerCommands, type BountyDone } from "./generated.js";
-
-export { BOUNTY_UNIT };
 import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
 
-/** A call the owner runs may heal by walking the site again: it can take minutes. */
+export { BOUNTY_UNIT };
 
 export type UnbrowseOwnerOptions = {
   /**
@@ -21,7 +19,6 @@ export type UnbrowseOwnerOptions = {
   fetch?: typeof globalThis.fetch;
 };
 
-
 /**
  * Throws a `BadRequestError` unless `amount` is a whole, positive number of `BOUNTY_UNIT` UNB (1,000, 2,000, …): the
  * stake the bounties take. `bountyPost` checks it before anything is sent.
@@ -33,6 +30,16 @@ export function checkBountyAmount(amount: number): void {
 }
 
 type Listener = (payload: any) => void;
+
+/**
+ * One listener's failure is its own: the stream and the other listeners carry on. A browser reports it as it would any
+ * page error; elsewhere it is logged, never rethrown, since an uncaught error ends a Node process.
+ */
+function reportUncaught(e: unknown) {
+  const report = (globalThis as { reportError?: (e: unknown) => void }).reportError;
+  if (report) report(e);
+  else console.error(e);
+}
 
 /**
  * The node's live events over `GET /owner/events` (server-sent events), on one connection that comes back by itself
@@ -78,12 +85,21 @@ export class EventStream {
       try {
         fn(payload);
       } catch (e) {
-        // One listener's failure is its own: the stream and the other listeners carry on. A browser reports it as
-        // it would any page error; elsewhere it is logged, never rethrown, since an uncaught error ends a Node process.
-        const report = (globalThis as { reportError?: (e: unknown) => void }).reportError;
-        if (report) report(e);
-        else console.error(e);
+        reportUncaught(e);
       }
+    }
+  }
+
+  /**
+   * Tells `onError` what broke. Without one, a line that comes back is not worth a word, and only an end that no retry
+   * mends is logged (`stop`); a throwing `onError` is reported as a listener's would be.
+   */
+  private tell(e: UnbrowseError, stop = false) {
+    try {
+      if (this.onError) this.onError(e);
+      else if (stop) console.error(e);
+    } catch (thrown) {
+      reportUncaught(thrown);
     }
   }
 
@@ -91,7 +107,7 @@ export class EventStream {
     let wait = 500;
     while (!this.closed) {
       try {
-        const res: Response = await send(this.line, "GET", "/owner/events", { raw: true, accept: "text/event-stream", signal: this.stop.signal, timeoutMs: 0 });
+        const res = await send<Response>(this.line, "GET", "/owner/events", { raw: true, accept: "text/event-stream", signal: this.stop.signal, timeoutMs: 0 });
         if (!res.body) throw errorFor("the node's event stream had no body", 0, "unreachable");
         wait = 500;
         this.emit("open", null);
@@ -100,13 +116,11 @@ export class EventStream {
         if (this.closed) return;
         if (this.fixedToken && e instanceof UnbrowseError && e.status === 401) {
           // No retry can pass: the node holds this token's successor until its next start, which makes another.
-          const told = errorFor(`the node refused this token, and the stream has stopped (${e.message}): the node makes a fresh one every start, so pass \`token: ownerToken\` to read it each time`, e.status, e.code, e.body);
-          if (this.onError) this.onError(told);
-          else console.error(told);
+          this.tell(errorFor(`the node refused this token, and the stream has stopped (${e.message}): the node makes a fresh one every start, so pass \`token: ownerToken\` to read it each time`, e.status, e.code, e.body), true);
           this.close();
           return;
         }
-        this.onError?.(e instanceof UnbrowseError ? e : errorFor(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable"));
+        this.tell(e instanceof UnbrowseError ? e : errorFor(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable"));
       }
       if (this.closed) return;
       await new Promise((r) => setTimeout(r, wait));
@@ -190,7 +204,7 @@ export class UnbrowseOwner extends OwnerCommands {
 
   /** Any owner command by name, with its arguments as the node takes them: `command("activity", { limit: 50 })`. */
   command<T = unknown>(cmd: string, args: Record<string, unknown> = {}, opts: { signal?: AbortSignal } = {}): Promise<T> {
-    return send(this.line, "POST", `/owner/${encodeURIComponent(cmd)}`, { body: args, signal: opts.signal });
+    return send<T>(this.line, "POST", `/owner/${encodeURIComponent(cmd)}`, { body: args, signal: opts.signal });
   }
 
   /** The node's live events. One connection per stream: share it. */
@@ -200,7 +214,7 @@ export class UnbrowseOwner extends OwnerCommands {
 
   /** The latest picture of a walk as a JPEG; the newest walk's when `walk` is left out. */
   async frame(walk = "", opts: { signal?: AbortSignal } = {}): Promise<Blob> {
-    const res: Response = await send(this.line, "GET", `/owner/frame?walk=${encodeURIComponent(walk)}`, { raw: true, signal: opts.signal });
+    const res = await send<Response>(this.line, "GET", `/owner/frame?walk=${encodeURIComponent(walk)}`, { raw: true, signal: opts.signal });
     return res.blob();
   }
 
@@ -225,7 +239,7 @@ export class UnbrowseOwner extends OwnerCommands {
    * is a route losing its demand (`backing()` lists what it backs, and says so).
    */
   async setAutoStake(unb: number): Promise<Settings> {
-    await this.earnFromUse(unb !== 0, unb === 0 ? null : (unb ?? null));
+    await this.earnFromUse(unb !== 0, unb === 0 ? null : unb);
     return this.settings();
   }
 

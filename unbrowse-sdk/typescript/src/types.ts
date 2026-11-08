@@ -108,7 +108,10 @@ export type CallResult<T = Json> = {
   /** The site may now hold something this call wrote. The node never sends a failed write twice. */
   possibleCommit: boolean;
   retry: Retry | null;
-  /** The call ran on another node. */
+  /**
+   * Always false: every call runs on this node, a network route's included (its body is fetched and run here, which
+   * `network.ran_on` says). Kept for code written when a call could run elsewhere.
+   */
   remote: boolean;
   /**
    * Which of the answer's fields `data` holds (`returned`), and every other one by its path (`more`): pass the paths

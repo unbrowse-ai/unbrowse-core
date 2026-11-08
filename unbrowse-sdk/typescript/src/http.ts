@@ -90,9 +90,17 @@ const BY_NAME: Record<string, typeof UnbrowseError> = {
 
 const CLASSES: Record<string, typeof UnbrowseError> = Object.fromEntries(ERRORS.filter((e) => e.class).map((e) => [e.code, BY_NAME[e.class]]));
 
+/** Whether `code` is one the node raises a class of its own for (never a name every object has, like `constructor`). */
+const isNamedCode = (code: unknown): code is string => typeof code === "string" && Object.hasOwn(CLASSES, code);
+
 /** The error for a failure: the class its `code` names, else a plain `UnbrowseError`. */
 export function errorFor(message: string, status: number, code: string, body?: unknown): UnbrowseError {
-  return new (CLASSES[code] ?? UnbrowseError)(message, status, code, body);
+  return new (isNamedCode(code) ? CLASSES[code] : UnbrowseError)(message, status, code, body);
+}
+
+/** The refusal for a request an agent client would send without its key's token. */
+export function noAgentToken(): UnbrowseError {
+  return errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)", 401, "unauthorized");
 }
 
 /** Each status the node answers with, as its code: the first `ERRORS` names for it (422 is `unprocessable` unless the
@@ -107,7 +115,11 @@ export function env(name: string): string | undefined {
 /** Where a client sends, and with what. */
 export type Line = {
   baseUrl: string;
-  /** Sent as a Bearer token. Absent: sent without one (a proxy in front of the node adds it). */
+  /**
+   * Sent as a Bearer token. Absent: sent without one, for a proxy in front of the node that adds it. Only the owner's
+   * client sends without one (a page served beside the node); an agent client refuses to, since no proxy holds an
+   * agent's key.
+   */
   token?: string;
   timeoutMs: number;
   fetch: typeof globalThis.fetch;
@@ -119,9 +131,10 @@ export function trimBase(url: string): string {
 
 /**
  * One request to the node. Answers are JSON unless `raw`, which hands back the response itself. `timeoutMs` 0 waits
- * as long as the caller's signal lets it (a stream of events).
+ * as long as the caller's signal lets it (a stream of events). `T` is what the caller knows the node answers (its
+ * wire record, generated from agent-api.json): nothing here checks it.
  */
-export async function send(line: Line, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number } = {}): Promise<any> {
+export async function send<T = unknown>(line: Line, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number } = {}): Promise<T> {
   const limit = opts.timeoutMs ?? line.timeoutMs;
   const timeout = limit > 0 ? AbortSignal.timeout(limit) : undefined;
   const signals = [opts.signal, timeout].filter((s): s is AbortSignal => !!s);
@@ -142,9 +155,9 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
     if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
     throw errorFor(`couldn't reach the node at ${line.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
   }
-  if (res.ok && opts.raw) return res;
+  if (res.ok && opts.raw) return res as T;
   const text = await res.text();
-  let parsed: any = undefined;
+  let parsed: { error?: unknown; code?: unknown } | undefined = undefined;
   try {
     parsed = text ? JSON.parse(text) : undefined;
   } catch {
@@ -153,8 +166,8 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
   if (!res.ok) {
     const why = typeof parsed?.error === "string" ? parsed.error : text || res.statusText;
     // A code the node names (`browser_missing`) says more than the status; a node from before codes names none.
-    const code = typeof parsed?.code === "string" && parsed.code in CLASSES ? parsed.code : CODES[res.status] ?? `http_${res.status}`;
+    const code = isNamedCode(parsed?.code) ? parsed.code : CODES[res.status] ?? `http_${res.status}`;
     throw errorFor(why, res.status, code, parsed ?? text);
   }
-  return parsed;
+  return parsed as T;
 }

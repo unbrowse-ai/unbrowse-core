@@ -435,6 +435,20 @@ test("a stream whose token can't change stops at the refusal, and says why", asy
   assert.equal(seen.filter((r) => r.url === "/owner/events" && r.headers.authorization === "Bearer wrong").length, tries, "it never asks again");
 });
 
+test("an onError that throws is reported, and the stream still ends as it would", async () => {
+  const logged = [];
+  const was = console.error;
+  console.error = (e) => logged.push(e);
+  try {
+    const stream = owner("wrong").events({ onError: () => { throw new Error("the listener broke"); } });
+    await until(() => stream.closed);
+    await until(() => logged.length === 1);
+    assert.equal(logged[0].message, "the listener broke");
+  } finally {
+    console.error = was;
+  }
+});
+
 test("a refusal with no token of ours is a proxy's to mend: the stream keeps trying", async () => {
   let refused = 0;
   const proxied = (url, init) => (refused++ < 1 ? Promise.resolve(new Response(JSON.stringify({ error: "the proxy has no token yet" }), { status: 401 })) : fetch(url, init));
