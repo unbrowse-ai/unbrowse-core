@@ -213,25 +213,37 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
 6. **Request-shape details the walk's own headers already carry** (client hints, `priority`): keep them as constants,
    never invent them — a hint that disagrees with the transport's TLS/UA is worse than none.
 
+**The boot set is the document's own scripts, all of them.** Trip.com's results page names 22 scripts (7.8 MB): under
+a 4 MB cap the route kept 15 and dropped `vendor`, `biz-common`, `list-ssr-gateway` and `list-main` — its entry
+bundles. The sandbox then booted the page's start-up only (three calls, no errors) and never reached the flight list.
+The cap is now 8 MB, the measured size of that page's own code; a smaller page carries less.
+
 **Script selection is built, and it changed what the sandbox does.** The lever above was taken: `discover` now keeps
 the scripts the page's own **document** names, in the order the page loaded them, up to the 4 MB cap — a content host's
 bundle is the site's own code, so a CDN is not a third party, and the document is what says so. Gates:
 `signing.rs::the_pages_own_boot_scripts_ride_in_load_order_and_a_third_partys_do_not`,
 `a_document_that_names_no_script_carries_only_the_producer`, `the_boot_scripts_stop_at_the_routes_cap`.
 
-Measured, on one lean walk of the Trip.com flight page: the route carried **15 scripts, 3.9 MB** (foundation, list-main,
-ssr-gateway, searchBox, common, locale…), and the sandbox **ran the page's boot code**:
+Measured, on the Trip.com flight page: its document names **22 scripts, 7.8 MB**. A 4 MB cap kept 15 of them and dropped
+`vendor`, `biz-common`, `list-ssr-gateway` and `list-main` — the entry bundles — so the sandbox booted the start-up only.
+With the cap at 8 MB the route carries the page's own code, and the sandbox **runs it**:
 
-| Before selection | After selection |
+| 4 MB cap | 8 MB cap |
 |---|---|
-| 0 errors, **0 calls** (fragments only) | the app boots; it makes `getAppConfig.json` and `uploadDeviceData` **through the bridge**, with the call's session and the pinned address |
+| 0 errors, **3 calls** (`getAppConfig`, `uploadDeviceData`, `userRecognize`), no flight list | the app's bundles run (`list-main` included); the remaining error is inside the app, not the harness |
+
+Two platform pieces the bundles needed are now there: `Storage` (the web storage interface a bundle feature-detects;
+its stores were already the page's) and `UNBROWSE_SIGN_SETTLE_MS` (a page whose boot is slow to reach its call gets
+longer than the 2 s constant — Trip.com's route needs ≥ 10 s). The debug line (`[sign] sandbox: N errors [...]`) names
+each stop.
 
 So the sandbox is now executing the page's own application, not a fragment of it. Two facts still keep the Trip.com
 call on the page bridge, and they are the next work rather than a mystery:
 
-- **The boot stops at the config call.** One error remains, thrown inside the app's own generator (`undefined.auto`);
-  the app never reaches the flight-search call the route asks for. Each site's stop is a missing platform piece (here a
-  config/DOM field the app reads), found from the harness's error list — `UNBROWSE_SIGN_DEBUG=1` prints it.
+- **The boot stops inside the app.** The error now is the app's own (`Cannot read properties of undefined (reading
+  'data')`, in `list-main`), and the app never reaches the flight-search call the route asks for. Each site's stop is a
+  missing platform piece (here a DOM/state field the bundle reads, probably a `data-` attribute or an inline state
+  block), found from the harness's error list — `UNBROWSE_SIGN_DEBUG=1` prints it.
 - **A page error must not cost the answer.** The sandbox now survives `uncaughtException` and `unhandledRejection`,
   counting the error and sliding the settle window: a page's own throw no longer ends the run with no output. The
   settle window also slides with each call the page makes, so a slow chunk is not a page that said nothing.

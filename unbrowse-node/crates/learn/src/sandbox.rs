@@ -31,6 +31,12 @@ pub struct Storage {
 /// How long the page's scripts get to boot and make their call, in milliseconds.
 const SETTLE_MS: u64 = 2_000;
 
+/// How long the page's scripts are given to boot before the sandbox reads what they made: the constant, or
+/// `UNBROWSE_SIGN_SETTLE_MS` for a page whose bundle is slow to reach its call (measured, not guessed by site).
+fn settle_ms() -> u64 {
+    std::env::var("UNBROWSE_SIGN_SETTLE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(SETTLE_MS)
+}
+
 /// The scripts a walk captured, in the order the page loaded them: (url, body).
 pub type Bundle = Vec<(String, String)>;
 
@@ -485,6 +491,9 @@ const g = {
   chrome: { runtime: {}, loadTimes: noop, csi: noop, app: { isInstalled: false } },
   history: { length: 1, state: null, pushState: noop, replaceState: noop, back: noop, forward: noop, go: noop },
   localStorage: store(spec.localStorage), sessionStorage: store(spec.sessionStorage),
+  // The web storage interface itself: a bundle feature-detects it (`typeof Storage !== 'undefined'`) and reaches its
+  // `prototype`; the stores above are the page's own, read back from the walk.
+  Storage: function Storage() {},
   fetch: doFetch,
   XMLHttpRequest: XHR,
   addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); },
@@ -515,6 +524,7 @@ const g = {
   matchMedia: () => ({ matches: false, addListener: noop, removeListener: noop, addEventListener: noop, removeEventListener: noop }),
 };
 g.window = g; g.self = g; g.globalThis = g; g.top = g; g.parent = g; g.frames = g; g.document.defaultView = g;
+g.Storage.prototype = { getItem: () => null, setItem: noop, removeItem: noop, clear: noop, key: () => null, length: 0 };
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;
 nudge(g.document);
@@ -613,7 +623,7 @@ pub type Net<'a> = dyn FnMut(&Request) -> Result<crate::trace::Exchange, String>
 /// the session): a bundle that keeps its key or a nonce there reads it back here.
 #[allow(clippy::too_many_arguments)]
 pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<Signed> {
-    run(runtime().as_deref(), SETTLE_MS, bundle, page_url, asked, cookies, storage, html, fingerprint, answers, net)
+    run(runtime().as_deref(), settle_ms(), bundle, page_url, asked, cookies, storage, html, fingerprint, answers, net)
 }
 
 /// The same, in a named runtime with the page's scripts given `settle_ms` to boot: the seam tests use it directly so
