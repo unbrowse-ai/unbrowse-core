@@ -4,12 +4,13 @@ Without them the wheel is the client alone, for any Python 3."""
 
 import os
 from pathlib import Path
+from typing import Any, Dict
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 
 class CustomBuildHook(BuildHookInterface):
-    def initialize(self, version, build_data):
+    def initialize(self, version: str, build_data: Dict[str, Any]) -> None:
         if self.target_name != "wheel":
             return
         here = Path(self.root) / "src" / "unbrowse"
