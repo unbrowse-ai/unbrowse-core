@@ -5,8 +5,8 @@ import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@
 import { Status } from "@/components/quartz/ui/status";
 import { Switch } from "@/components/quartz/ui/switch";
 import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
-import type { Browsers, OwnerLink, Settings as SettingsData, ShareMode, UpdateStatus, Wallet as WalletData } from "../core";
-import { amount, short, usd } from "../lib/money";
+import type { Settings as SettingsData, ShareMode, UpdateStatus } from "../core";
+import { amount, shortHex, usd } from "../lib/format";
 import { useAction, useLive, useNode, useSaveSettings } from "../node";
 import { Field } from "../parts/Field";
 import { Advanced } from "../parts/Advanced";
@@ -20,7 +20,7 @@ export function Settings() {
   const saving = useSaveSettings();
   // A figure the window refuses before saving: it reads as nothing the node would take.
   const [invalid, setInvalid] = useState<string | null>(null);
-  const update = useUpdates();
+  const update = useLive("update_status", undefined, 60000).data;
   if (!s) return <p className="type-body text-text-2">{node.settings.error ?? "Loading settings…"}</p>;
   const save = (patch: Partial<SettingsData>) => {
     setInvalid(null);
@@ -42,11 +42,11 @@ export function Settings() {
         <Section title="This node">
           <ToggleRow label="Paused" checked={s.paused} onChange={(v) => save({ paused: v })} />
           <ToggleRow label="Map while browsing" checked={s.map_while_browsing} onChange={(v) => save({ map_while_browsing: v })} />
-          <ToggleRow label="Join the peer network" hint="From the next start" checked={s.peer_network ?? true} onChange={(v) => save({ peer_network: v })} />
-          <ToggleRow label="Reach private networks" checked={s.private_network ?? false} onChange={(v) => save({ private_network: v })} />
+          <ToggleRow label="Join the peer network" hint="From the next start" checked={s.peer_network} onChange={(v) => save({ peer_network: v })} />
+          <ToggleRow label="Reach private networks" checked={s.private_network} onChange={(v) => save({ private_network: v })} />
           <ToggleRow label="Keep copies of others' routes" hint={`Up to ${s.storage_gb} GB`} checked={s.hold_routes} onChange={(v) => save({ hold_routes: v })} />
-          <ToggleRow label="Keep up to date" hint={updates(update, s.auto_update ?? true)} checked={s.auto_update ?? true} onChange={(v) => save({ auto_update: v })} />
-          <ToggleRow label="Answer bounties for me" hint="Your agent judges; the node reports, and asks you before it releases or declines" checked={s.bounty_auto ?? false} onChange={(v) => save({ bounty_auto: v })} />
+          <ToggleRow label="Keep up to date" hint={updateHint(update, s.auto_update)} checked={s.auto_update} onChange={(v) => save({ auto_update: v })} />
+          <ToggleRow label="Answer bounties for me" hint="Your agent judges; the node reports, and asks you before it releases or declines" checked={s.bounty_auto} onChange={(v) => save({ bounty_auto: v })} />
           <Field label="Agent API port" inputMode="numeric" defaultValue={String(s.api_port)} onBlur={(e) => { const p = Number(e.target.value); if (p > 1023 && p < 65536 && p !== s.api_port) save({ api_port: p }); }} hint="From the next start" />
         </Section>
 
@@ -57,19 +57,18 @@ export function Settings() {
             label="Most the node pays to fetch one route"
             suffix="$"
             inputMode="decimal"
-            defaultValue={String(s.max_fetch_usdc ?? 0.05)}
+            defaultValue={String(s.max_fetch_usdc)}
             onBlur={(e) => {
-              const v = e.target.value.trim();
-              const n = Number(v);
-              if (v === "" || !Number.isFinite(n) || n < 0) return setInvalid("The most the node pays to fetch one route is a sum of dollars, zero or more.");
-              if (n !== (s.max_fetch_usdc ?? 0.05)) save({ max_fetch_usdc: n });
+              const n = sumOf(e.target.value);
+              if (n === null) return setInvalid("The most the node pays to fetch one route is a sum of dollars, zero or more.");
+              if (n !== s.max_fetch_usdc) save({ max_fetch_usdc: n });
             }}
             hint="0: free and your own routes only"
           />
         </Section>
-        <AccountSection />
+        <LinkedWalletSection />
 
-        <SecuritySection />
+        <BackupKeySection />
 
         <BrowserSection />
 
@@ -97,11 +96,11 @@ export function Settings() {
             label="Keep this much in the deposit"
             suffix="USDC"
             inputMode="decimal"
-            defaultValue={String(s.deposit_floor_usdc ?? 0.5)}
+            defaultValue={String(s.deposit_floor_usdc)}
             onBlur={(e) => {
-              const n = Number(e.target.value.trim());
-              if (!Number.isFinite(n) || n < 0) return setInvalid("The deposit to keep is a sum of USDC, zero or more.");
-              if (n !== (s.deposit_floor_usdc ?? 0.5)) save({ deposit_floor_usdc: n });
+              const n = sumOf(e.target.value);
+              if (n === null) return setInvalid("The deposit to keep is a sum of USDC, zero or more.");
+              if (n !== s.deposit_floor_usdc) save({ deposit_floor_usdc: n });
             }}
             hint="0 never moves it"
           />
@@ -111,12 +110,15 @@ export function Settings() {
   );
 }
 
-function useUpdates() {
-  return useLive("update_status", undefined, 60000).data;
+/** A typed sum, zero or more; null for anything else, an empty field included (Number("") is 0). */
+function sumOf(text: string): number | null {
+  const v = text.trim();
+  const n = Number(v);
+  return v !== "" && Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 /** Where updates stand, in a line: what the node runs, what it's waiting to run, and what the network takes. */
-function updates(u: UpdateStatus | null, on: boolean): string | undefined {
+function updateHint(u: UpdateStatus | null, on: boolean): string | undefined {
   if (!u) return undefined;
   if (u.outdated) return `Version ${u.running} is older than the network takes (${u.min_version ?? ""}): the node stays off it until it updates.`;
   if (!on) return `Off: the node stays at version ${u.running}.`;
@@ -133,7 +135,7 @@ function updates(u: UpdateStatus | null, on: boolean): string | undefined {
 /** Share routes I learn: which routes the node lists on the network by itself, how many a day, and delisting them all. */
 function ShareSection({ settings: s, save }: { settings: SettingsData; save: (patch: Partial<SettingsData>) => Promise<void> }) {
   const act = useAction();
-  const mode: ShareMode = s.share_routes ?? "used";
+  const mode: ShareMode = s.share_routes;
   const perDay = s.list_per_day ?? (mode === "all" ? 20 : mode === "used" ? 5 : 0);
   return (
     <Section title="Share routes I learn">
@@ -174,7 +176,7 @@ function EarnSection({ settings: s }: { settings: SettingsData }) {
   const node = useNode();
   const w = useLive("wallet", undefined, 30000);
   const act = useAction();
-  const budget = s.auto_stake_unb ?? 0;
+  const budget = s.auto_stake_unb;
   const on = budget > 0;
   const [asking, setAsking] = useState(false);
   const [typed, setTyped] = useState("");
@@ -193,7 +195,7 @@ function EarnSection({ settings: s }: { settings: SettingsData }) {
         <li>Your node stakes UNB points on the routes your agents pay for, more on the ones they use most, up to your budget.</li>
         <li>Every paid use is a check of that exact recipe. A route's stakers share its contributor fees, by stake, from the epoch after they first check it.</li>
         <li>A route your agents stop using drops out; its stake cools for one epoch before it is free again.</li>
-        <li>Your agent may also check routes it doesn't use, spending at most {usd(s.check_budget_usdc ?? 0.1)} a day on checks.</li>
+        <li>Your agent may also check routes it doesn't use, spending at most {usd(s.check_budget_usdc)} a day on checks.</li>
       </ul>
       <Status status="idle">
         Stake the node puts on routes your agents use earns a share of those routes' fees. Nothing can take it: its only risk is a route losing its demand, so it earns less. Taking it off cools it one epoch.
@@ -247,7 +249,7 @@ function EarnSection({ settings: s }: { settings: SettingsData }) {
 
 /** A linked wallet, which is optional: signed in with email or Google in the browser, linked to this node by one
  *  signature. The node needs none: it is on the network with its own wallet (spec §86). */
-function AccountSection() {
+function LinkedWalletSection() {
   const link = useLive("link_status");
   const act = useAction();
   const l = link.data;
@@ -260,7 +262,7 @@ function AccountSection() {
       <div className="flex items-center justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-0.5">
           <span className="type-label font-medium text-text-1">{l?.owner ? "Linked" : l?.waiting ? "Waiting for you in the browser" : "None linked"}</span>
-          {l?.owner && <span className="type-code-sm text-text-3">Wallet {short(l.owner)}</span>}
+          {l?.owner && <span className="type-code-sm text-text-3">Wallet {shortHex(l.owner)}</span>}
           {(act.error ?? l?.error) && <span className="type-body-sm text-fail-text">{act.error ?? l?.error}</span>}
         </div>
         {l?.owner ? (
@@ -275,7 +277,7 @@ function AccountSection() {
 
 /** Security: the node's backup key, as its recovery phrase (12 seed words, or 24 for an older node) or an encrypted file.
  *  The words show only when asked for; the file only when a passphrase is typed twice. */
-function SecuritySection() {
+function BackupKeySection() {
   const node = useNode();
   return (
     <Section title="Backup key">

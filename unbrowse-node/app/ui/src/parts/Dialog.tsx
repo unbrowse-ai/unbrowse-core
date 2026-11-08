@@ -39,4 +39,3 @@ export function Dialog({ open, onOpenChange, title, description, children, foote
   );
 }
 
-export const DialogClose = D.Close;

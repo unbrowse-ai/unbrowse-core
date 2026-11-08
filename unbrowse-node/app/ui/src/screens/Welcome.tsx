@@ -2,16 +2,17 @@ import { useState } from "react";
 import { Button } from "@/components/quartz/ui/button";
 import { Checkbox } from "@/components/quartz/ui/checkbox";
 import { Status } from "@/components/quartz/ui/status";
-import { PRIVACY_URL, TERMS_URL, type AddFunds, type Money } from "../core";
-import { useAction, useLive, useNode } from "../node";
+import { PRIVACY_URL, said, TERMS_URL } from "../core";
+import { useLive, useNode } from "../node";
 import { cityMap } from "../parts/art";
 import { Advanced } from "../parts/Advanced";
 import { Mark, Uni } from "../parts/Uni";
-import { isDevnet, payments } from "../lib/payments";
+import { isDevnet, payments, PAYMENTS_WORD } from "../lib/payments";
 import { hasAnswer, keepsOff, termsDue } from "../lib/terms";
-import { usd } from "../lib/money";
+import { dollars, usd } from "../lib/format";
 import { CopyButton } from "@/components/quartz/ui/copy-button";
 import { Fail } from "../parts/Fail";
+import { SendYourself, TopUpOpened, useAddFunds } from "../parts/AddFunds";
 
 /**
  * First run (US-001, US-028). The left half is the film's city from above at night: every building's side door with
@@ -25,20 +26,23 @@ export function Welcome({ onDone }: { onDone: () => void }) {
   // not be saved as their answer.
   const [choice, setChoice] = useState<boolean | null>(null);
   const stayOff = keepsOff(choice, settings?.peer_network);
-  const [saving, setSaving] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
 
   // The node holds off the peer network until the owner answers here (or from a shell): opening the node records that
   // they were shown the terms it carries, and whether they keep it off. Looking at this screen records nothing.
   const open = async () => {
     if (settings && hasAnswer(termsDue(settings.terms_accepted, node.info.terms_version), choice)) {
-      setSaving("");
+      setSaving(true);
+      setFailed(null);
       try {
         await node.acceptTerms(stayOff);
       } catch (e) {
-        setSaving(String(e));
+        setFailed(said(e));
         return;
+      } finally {
+        setSaving(false);
       }
-      setSaving(null);
     }
     onDone();
   };
@@ -58,7 +62,7 @@ export function Welcome({ onDone }: { onDone: () => void }) {
         <h1 className="type-heading-lg tracking-heading text-text-1 max-sm:type-heading">Your node is ready</h1>
 
         <ol className="flex max-w-(--measure) flex-col gap-6">
-          <Step n="1. Connect your agent">
+          <Step title="1. Connect your agent">
             <div className="flex items-center gap-2 rounded-md bg-well p-3">
               <code className="min-w-0 flex-1 type-code text-text-1">unbrowse connect</code>
               <CopyButton value="unbrowse connect" label="unbrowse connect" />
@@ -69,7 +73,7 @@ export function Welcome({ onDone }: { onDone: () => void }) {
 
         <Advanced>
           <ol className="flex max-w-(--measure) flex-col gap-6">
-            <Step n="Node key" status={id.error ? "fail" : id.data ? "ok" : "running"} word={id.error ? "Failed" : id.data ? "Created" : "Creating"}>
+            <Step title="Node key" status={id.error ? "fail" : id.data ? "ok" : "running"} word={id.error ? "Failed" : id.data ? "Created" : "Creating"}>
               {id.error ? (
                 <p className="type-body text-fail-text">This computer's keychain refused the key: {id.error}</p>
               ) : (
@@ -77,7 +81,7 @@ export function Welcome({ onDone }: { onDone: () => void }) {
               )}
             </Step>
             {isDevnet(node.chain.data) && (
-              <Step n="Local chain" status={node.chain.data?.up ? "ok" : node.chain.data?.error ? "fail" : "running"} word={node.chain.data?.up ? "Running" : node.chain.data?.error ? "Failed" : "Starting"}>
+              <Step title="Local chain" status={node.chain.data?.up ? "ok" : node.chain.data?.error ? "fail" : "running"} word={node.chain.data?.up ? "Running" : node.chain.data?.error ? "Failed" : "Starting"}>
                 {node.chain.data?.error && <p className="type-body text-fail-text">{node.chain.data.error}</p>}
               </Step>
             )}
@@ -97,10 +101,10 @@ export function Welcome({ onDone }: { onDone: () => void }) {
             <span>Keep my node off the network</span>
           </label>
         </div>
-        {saving ? <p className="type-body-sm text-fail-text">Saving failed: {saving}</p> : null}
+        <Fail error={failed && `Saving failed: ${failed}`} />
 
         <div>
-          <Button size="lg" disabled={saving === "" || !settings} onClick={open}>Open my node</Button>
+          <Button size="lg" pending={saving} disabled={!settings} onClick={open}>Open my node</Button>
         </div>
       </main>
     </div>
@@ -113,47 +117,31 @@ export function Welcome({ onDone }: { onDone: () => void }) {
 function AddToStart() {
   const node = useNode();
   const m = useLive("money", undefined, 10000);
-  const act = useAction();
-  const [opened, setOpened] = useState<AddFunds | null>(null);
-  const [own, setOwn] = useState(false);
+  const topUp = useAddFunds();
   const pay = payments(node.chain.data);
   const d = m.data;
   const need = Number(d?.needed_to_start ?? 0);
-  if (pay === "not_open" || pay === "offline" || pay === "starting") {
-    return (
-      <Step n="2. Add funds" status="idle" word={pay === "not_open" ? "Not open yet" : pay === "offline" ? "Offline" : "Starting"}>
-      </Step>
-    );
-  }
+  if (pay === "not_open" || pay === "offline" || pay === "starting") return <Step title="2. Add funds" status="idle" word={PAYMENTS_WORD[pay]} />;
   const ready = d !== null && need === 0;
   return (
-    <Step n={ready ? "2. Funds added" : `2. Add ${d ? usd(need) : "funds"} to start`} status={ready ? "ok" : "idle"} word={ready ? `Balance ${usd(Number(d?.balance ?? 0))}` : pay === "test" ? "Test mode" : "Needed"}>
+    <Step title={ready ? "2. Funds added" : `2. Add ${d ? usd(need) : "funds"} to start`} status={ready ? "ok" : "idle"} word={ready ? `Balance ${dollars(d?.balance)}` : pay === "test" ? PAYMENTS_WORD.test : "Needed"}>
       {!ready && (
-        <div className="flex flex-wrap items-center gap-3">
-          <Button pending={act.busy === "add"} onClick={async () => setOpened((await act.run("add", "add_funds")) ?? null)}>Add funds</Button>
-          <button type="button" className="type-body-sm text-text-2 underline hover:text-text-1" onClick={() => setOwn((v) => !v)}>Already have USDC?</button>
+        <div>
+          <Button pending={topUp.pending} onClick={topUp.add}>Add funds</Button>
         </div>
       )}
-      {opened && <p className="type-body-sm text-text-2">{opened.opened ? "Opened in your browser." : <>Open <code className="type-code-sm break-all text-text-1">{opened.url}</code> to add funds.</>}</p>}
-      {own && (
-        <div className="flex flex-col gap-1 rounded-md bg-well p-3">
-          <span className="type-body-sm text-text-2">Send USDC on Arc to</span>
-          <div className="flex items-center gap-2">
-            <code className="min-w-0 type-code-sm break-all text-text-1">{node.identity.data?.address}</code>
-            {node.identity.data && <CopyButton value={node.identity.data.address} label="node address" />}
-          </div>
-        </div>
-      )}
-      <Fail error={act.error} />
+      <TopUpOpened opened={topUp.opened} />
+      {!ready && <SendYourself />}
+      <Fail error={topUp.error} />
     </Step>
   );
 }
 
-function Step({ n, status, word, children }: { n: string; status?: "ok" | "warn" | "fail" | "running" | "waiting" | "idle"; word?: string; children?: React.ReactNode }) {
+function Step({ title, status, word, children }: { title: string; status?: "ok" | "warn" | "fail" | "running" | "waiting" | "idle"; word?: string; children?: React.ReactNode }) {
   return (
     <li className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-4">
-        <h2 className="type-heading-xs text-text-1">{n}</h2>
+        <h2 className="type-heading-xs text-text-1">{title}</h2>
         {status && <Status status={status}>{word}</Status>}
       </div>
       {children}

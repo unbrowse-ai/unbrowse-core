@@ -34,11 +34,13 @@ export function useLive<C extends Command>(cmd: C, args?: ArgsOf<C>, every?: num
       if (t) clearInterval(t);
     };
   }, [reload, every]);
-  return { ...state, reload };
+  // The same object until the answer changes: NodeProvider's value, and any memo over a live view, hold between draws.
+  return useMemo(() => ({ ...state, reload }), [state, reload]);
 }
 
-/** Runs a node command for an action, with its pending state and its error, and refreshes nothing itself:
- *  the node emits "activity" when it changes something, and every live view reloads. An action already running sends
+/** Runs a node command for an action, with its pending state and its error, and refreshes nothing itself. Every live
+ *  view reloads on the node's "activity" event, which the node sends after many writes but not all of them: a caller
+ *  reloads the views its own write changed. An action already running sends
  *  nothing. The answer is undefined when nothing was done (it was already running, or it failed: `error` says why);
  *  a command that answers null did run, so a caller checks `!== undefined`, never truthiness. */
 export function useAction() {

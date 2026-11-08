@@ -1,9 +1,9 @@
 import { Badge } from "@/components/quartz/ui/badge";
 import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { BoardRow, RouteEntries, Wallet } from "../core";
+import type { RouteEntries } from "../core";
 import { useLive } from "../node";
-import { count, short, usd3 } from "../lib/money";
+import { count, shortHex, usd3 } from "../lib/format";
 
 /** US-023: contributors ranked by paid uses that passed, read from the chain's own logs. Stake never appears. */
 export function Leaderboard() {
@@ -45,7 +45,7 @@ export function Leaderboard() {
                   <TableCell className="text-end data">{i + 1}</TableCell>
                   <TableCell>
                     <span className="flex items-center gap-2">
-                      <span className="type-code-sm text-text-1">{short(r.contributor)}</span>
+                      <span className="type-code-sm text-text-1">{shortHex(r.contributor)}</span>
                       {you && <Badge kind="run" label="You" />}
                     </span>
                   </TableCell>
@@ -104,14 +104,14 @@ function Entries({ live }: { live: { data: RouteEntries[] | null; error: string 
                   </TableCell>
                   <TableCell>
                     <span className="flex flex-wrap items-center gap-2">
-                      <span className="type-code-sm text-text-1">{short(e.id)}</span>
+                      <span className="type-code-sm text-text-1">{shortHex(e.id)}</span>
                       {e.default && <Badge kind="run" label="Default" />}
                       {e.unverified && <Badge variant="outline">Unverified</Badge>}
                       {e.unavailable && <Badge status="warn">Unavailable</Badge>}
                       {e.yours && <Badge kind="run" label="You" />}
                     </span>
                   </TableCell>
-                  <TableCell className="type-code-sm text-text-1">{short(e.contributor)}</TableCell>
+                  <TableCell className="type-code-sm text-text-1">{shortHex(e.contributor)}</TableCell>
                   <TableCell className="text-end data">{count(e.counted_uses)}</TableCell>
                   <TableCell className="text-end data">{Math.round(e.pass_rate * 100)}%</TableCell>
                   <TableCell className="text-end data">{usd3(e.fee)}</TableCell>

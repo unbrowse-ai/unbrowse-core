@@ -2,9 +2,8 @@ import { CopyButton } from "@/components/quartz/ui/copy-button";
 import { Item, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
 import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
-import type { Agent } from "../core";
 import { useLive, useNode } from "../node";
-import { date, usd } from "../lib/money";
+import { date, usd } from "../lib/format";
 
 export function Access() {
   const node = useNode();

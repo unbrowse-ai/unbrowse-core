@@ -2,29 +2,25 @@ import { useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/quartz/ui/badge";
 import { Button } from "@/components/quartz/ui/button";
 import { CopyButton } from "@/components/quartz/ui/copy-button";
-import { type OwnerLink } from "../core";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
 import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Status } from "@/components/quartz/ui/status";
 import { Switch } from "@/components/quartz/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { AddFunds, Agent, Earnings, EarningsLine, Money as MoneyData, OwnerNodes, Restored, WalletGrant, WalletRenew, Wallet as WalletData } from "../core";
-import { call } from "../core";
+import type { Agent, Earnings, Money as MoneyData, WalletRenew, Wallet as WalletData } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Field";
 import { Advanced } from "../parts/Advanced";
-import { amount, cashedOut, count, date, duration, short, START_FEE, usd } from "../lib/money";
+import { amount, cashedOut, count, date, dollars, duration, shortHex, START_FEE, usd } from "../lib/format";
 import { askable, askAgainNote, leaving, withdrawReady } from "../lib/withdraw";
 import { isDevnet, payments, PAYMENTS_WORD } from "../lib/payments";
 import { Fail } from "../parts/Fail";
+import { SendYourself, TopUpOpened, useAddFunds } from "../parts/AddFunds";
 
 /** The two moves of the Settlement deposit Advanced offers. */
 type Move = "deposit" | "withdraw";
-
-/** A decimal string of USDC from the node, as dollars. */
-const dollars = (s: string | null | undefined) => usd(Number(s ?? 0));
 
 /**
  * Money (the dollar account): one balance in dollars, Add funds, each agent's daily limit, and earnings with Cash out.
@@ -97,7 +93,7 @@ function notUp(c: Parameters<typeof payments>[0]): string {
   if (isDevnet(c)) return c?.error ? `The local chain didn't start: ${c.error}` : "Starting the local chain…";
   switch (payments(c)) {
     case "not_open":
-      return "Payments aren't open on this network yet.";
+      return `${PAYMENTS_WORD.not_open}.`;
     case "offline":
       return `${PAYMENTS_WORD.offline}: ${c?.error ?? "the network doesn't answer"}.`;
     default:
@@ -119,12 +115,9 @@ function Header() {
 
 /** The one figure, Add funds, and "Add $X to start" while it is too low to start. */
 function Balance({ money: d, arrived, test }: { money: MoneyData | null; arrived: string | null; test: boolean }) {
-  const act = useAction();
-  const [opened, setOpened] = useState<AddFunds | null>(null);
+  const topUp = useAddFunds();
   const [testFunds, setTestFunds] = useState(false);
-  const [own, setOwn] = useState(false);
   const need = Number(d?.needed_to_start ?? 0);
-  const add = async () => setOpened((await act.run("add", "add_funds")) ?? null);
   return (
     <Panel>
       <PanelBody className="gap-4 p-6">
@@ -136,7 +129,7 @@ function Balance({ money: d, arrived, test }: { money: MoneyData | null; arrived
           </div>
           <div className="flex flex-wrap gap-2">
             {test && <Button variant="secondary" onClick={() => setTestFunds(true)}>Add test funds</Button>}
-            <Button size="lg" pending={act.busy === "add"} onClick={add}>Add funds</Button>
+            <Button size="lg" pending={topUp.pending} onClick={topUp.add}>Add funds</Button>
           </div>
         </div>
         {arrived && <Status status="ok">Your balance rose by {arrived}.</Status>}
@@ -145,34 +138,12 @@ function Balance({ money: d, arrived, test }: { money: MoneyData | null; arrived
             Add {usd(need)} to start.
           </p>
         )}
-        {opened && (
-          <p className="type-body-sm text-text-2">
-            {opened.opened ? "Opened in your browser." : <>Open <code className="type-code-sm break-all text-text-1">{opened.url}</code> to add funds.</>}
-          </p>
-        )}
-        <div>
-          <button type="button" className="type-body-sm text-text-2 underline hover:text-text-1" onClick={() => setOwn((v) => !v)}>Already have USDC?</button>
-        </div>
-        {own && <SendYourself />}
-        <Fail error={act.error} />
+        <TopUpOpened opened={topUp.opened} />
+        <SendYourself />
+        <Fail error={topUp.error} />
       </PanelBody>
       {testFunds && <TestFundsDialog onClose={() => setTestFunds(false)} />}
     </Panel>
-  );
-}
-
-/** For someone who already holds USDC: where to send it. The node moves it into its balance by itself. */
-function SendYourself() {
-  const node = useNode();
-  const me = node.identity.data?.address;
-  return (
-    <div className="flex flex-col gap-2 rounded-md bg-well p-3">
-      <p className="type-body-sm text-text-2">Send USDC on Arc to</p>
-      <div className="flex items-center gap-2">
-        <code className="min-w-0 type-code-sm break-all text-text-1">{me ?? "Reading the address…"}</code>
-        {me && <CopyButton value={me} label="node address" />}
-      </div>
-    </div>
   );
 }
 
@@ -208,7 +179,7 @@ function Agents({ money: d }: { money: MoneyData | null }) {
   const agents = useLive("agents_list");
   const act = useAction();
   const [newKey, setNewKey] = useState(false);
-  const [limit, setLimit] = useState<Agent | null>(null);
+  const [capAgent, setCapAgent] = useState<Agent | null>(null);
   const [removing, setRemoving] = useState<Agent | null>(null);
   const live = (agents.data ?? []).filter((a) => !a.revoked);
   const now = Date.now() / 1000;
@@ -238,7 +209,7 @@ function Agents({ money: d }: { money: MoneyData | null }) {
                 <TableCell className="text-end data">{s ? dollars(s.spent_today) : <span className="text-text-3">None</span>}</TableCell>
                 <TableCell className="text-end data">{usd(a.cap_usdc)}</TableCell>
                 <TableCell className="text-end">
-                  <Button size="xs" variant="ghost" aria-label={`Change limit of ${a.name}`} onClick={() => setLimit(a)}>Change limit</Button>
+                  <Button size="xs" variant="ghost" aria-label={`Change limit of ${a.name}`} onClick={() => setCapAgent(a)}>Change limit</Button>
                   <Button size="xs" variant="ghost" aria-label={`Remove ${a.name}`} onClick={() => setRemoving(a)}>Remove</Button>
                 </TableCell>
               </TableRow>
@@ -247,7 +218,7 @@ function Agents({ money: d }: { money: MoneyData | null }) {
         )}
       </TableBody>
       {newKey && <NewKeyDialog onClose={() => { setNewKey(false); agents.reload(); }} />}
-      {limit && <LimitDialog agent={limit} onClose={() => { setLimit(null); agents.reload(); }} />}
+      {capAgent && <LimitDialog agent={capAgent} onClose={() => { setCapAgent(null); agents.reload(); }} />}
       <Dialog
         open={removing != null}
         onOpenChange={(o) => !o && setRemoving(null)}
@@ -294,11 +265,10 @@ function LimitDialog({ agent, onClose }: { agent: Agent; onClose: () => void }) 
 /** Earnings in plain words: what can be cashed out now, and the stake on routes in UNB points. */
 function EarningsSummary({ money: d }: { money: MoneyData | null }) {
   const link = useLive("link_status");
-  const act = useAction();
   const e = d?.earnings;
   const available = Number(e?.available ?? 0);
   const signedIn = !!link.data?.owner;
-  const [out, setOut] = useState<string | null>(null);
+  const cash = useCashOut();
   return (
     <Panel>
       <PanelHeader>
@@ -310,14 +280,26 @@ function EarningsSummary({ money: d }: { money: MoneyData | null }) {
           <Figure label="Staked" value={`${amount(Number(e?.staked ?? 0), { decimals: 0 })} UNB points`} hint="On routes; its value can change" />
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <Button disabled={!(available > 0)} pending={act.busy === "out"} onClick={async () => { const tx = await act.run("out", "withdraw_earned"); setOut(tx === undefined ? null : cashedOut(tx)); }}>Cash out{available > 0 ? ` ${dollars(e?.available)}` : ""}</Button>
+          <Button disabled={!(available > 0)} pending={cash.pending} onClick={cash.out}>Cash out{available > 0 ? ` ${dollars(e?.available)}` : ""}</Button>
           <span className="type-body-sm text-text-2">{signedIn ? "To your linked wallet" : "To this node's wallet"}</span>
         </div>
-        {out && <p className="type-body text-text-2">{out}</p>}
-        <Fail error={act.error} />
+        {cash.done && <p className="type-body text-text-2">{cash.done}</p>}
+        <Fail error={cash.error} />
       </PanelBody>
     </Panel>
   );
+}
+
+/** Cash out what earnings hold, as both earnings panels do it: the press, and what it came to. */
+function useCashOut(after?: () => void) {
+  const act = useAction();
+  const [done, setDone] = useState<string | null>(null);
+  const out = async () => {
+    const tx = await act.run("out", "withdraw_earned");
+    setDone(tx === undefined ? null : cashedOut(tx));
+    after?.();
+  };
+  return { out, pending: act.busy === "out", done, error: act.error };
 }
 
 function Figure({ label, value, hint }: { label: string; value: string; hint?: string }) {
@@ -627,7 +609,7 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
 }
 
 /** Stake, said plainly (docs/STAKE-ROUTES.md rules 1, 10 and 11: a route's contributor share goes to the stake on it). */
-export function StakeExplained() {
+function StakeExplained() {
   return (
     <ul className="flex list-disc flex-col gap-1 ps-5 type-body-sm text-text-2">
       <li>Your stake is the UNB points you put on routes. A route's stakers share its contributor fees, by stake. Routes you list pay you nothing by themselves: stake on them to earn from them.</li>
@@ -652,6 +634,7 @@ const SOURCES: { key: keyof Pick<Earnings, "serving" | "staking" | "positions">;
 function EarningsPanel() {
   const e = useLive("earnings", undefined, 30000);
   const act = useAction();
+  const cash = useCashOut(e.reload);
   const d = e.data;
   const shown = SOURCES.filter((s) => s.always || (d && (d[s.key].earned > 0 || d[s.key].uncollected > 0)));
   // collect_earnings collects the stake's pool shares and every position's fees.
@@ -685,16 +668,17 @@ function EarningsPanel() {
           <Button size="sm" variant="secondary" disabled={!(toCollect > 0)} pending={act.busy === "collect"} onClick={() => act.run("collect", "collect_earnings").then(() => e.reload())}>
             {toCollect > 0 ? `Collect ${usdc(toCollect)} USDC` : "Nothing to collect"}
           </Button>
-          <Button size="sm" disabled={!(d && d.withdrawable > 0)} pending={act.busy === "out"} onClick={() => act.run("out", "withdraw_earned").then(() => e.reload())}>Cash out</Button>
+          <Button size="sm" disabled={!(d && d.withdrawable > 0)} pending={cash.pending} onClick={cash.out}>Cash out</Button>
         </div>
-        <Fail error={e.error ?? act.error} />
+        {cash.done && <p className="type-body text-text-2">{cash.done}</p>}
+        <Fail error={e.error ?? act.error ?? cash.error} />
       </PanelBody>
     </Panel>
   );
 }
 
 /** Asked before the wallet's grant to this node's agents runs out (§76.2 item 3): renew it in one step. */
-export function RenewBanner() {
+function RenewBanner() {
   const link = useLive("link_status");
   const nodes = useLive("owner_nodes", undefined, 60000);
   const act = useAction();
@@ -746,7 +730,7 @@ function WalletNodes() {
             <TableBody>
               {n.keys.map((k) => (
                 <TableRow key={k.agent}>
-                  <TableCell className="data">{short(k.agent)}</TableCell>
+                  <TableCell className="data">{shortHex(k.agent)}</TableCell>
                   <TableCell>{k.this_node ? `This node (${k.name ?? "agent"})` : "Another node"}</TableCell>
                   <TableCell className="text-end data">{k.revoked ? "Revoked" : `${amount(k.spent_usdc)} of ${amount(k.cap_usdc)} USDC`}</TableCell>
                 </TableRow>
@@ -756,7 +740,7 @@ function WalletNodes() {
         )}
         {g && g.calls.length > 0 && (
           <div className="flex flex-col gap-2">
-            <p className="type-body text-text-1">Allow this node's agents to pay from {short(g.wallet)}, in your browser or by sending these yourself.</p>
+            <p className="type-body text-text-1">Allow this node's agents to pay from {shortHex(g.wallet)}, in your browser or by sending these yourself.</p>
             <div>
               <Button size="sm" pending={act.busy === "grant"} onClick={() => act.run("grant", "wallet_renew")}>Allow in my browser</Button>
             </div>

@@ -3,11 +3,11 @@ import { Button } from "@/components/quartz/ui/button";
 import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Status } from "@/components/quartz/ui/status";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { Activity } from "../core";
 import { useLive } from "../node";
 import { Tabs } from "../parts/Tabs";
-import { clock, count, date, short, amount, usd } from "../lib/money";
+import { clock, count, date, shortHex } from "../lib/format";
 import { download } from "../lib/download";
+import { amountText, resultStatus, resultWord, toCsv } from "../lib/activity";
 
 type View = "all" | "calls" | "money" | "node";
 const views: Record<View, (k: string) => boolean> = {
@@ -38,21 +38,6 @@ const kindWord: Record<string, string> = {
   vault: "Vault",
   leak: "Leak check",
 };
-
-/**
- * The currency of a line's amount. The node calls the field `unb` from before fees were USDC: every amount in it is
- * USDC (fees, deposits, claims), except a stake line's (and an old bond or pledge line's), which is UNB.
- */
-export const unitOf = (a: Pick<Activity, "kind">) => (["stake", "bond", "pledge"].includes(a.kind) ? "UNB" : "USDC");
-
-const resultStatus = (r: string) => (r === "failed" || r === "declined" ? "fail" : r === "passed" || r === "done" ? "ok" : "idle");
-
-function toCsv(rows: Activity[]) {
-  const q = (v: unknown) => `"${String(v ?? "").replaceAll('"', '""')}"`;
-  const head = ["time", "who", "site", "what", "kind", "result", "ms", "amount", "currency", "reference", "note"];
-  const body = rows.map((r) => [new Date(r.at * 1000).toISOString(), r.who, r.site, r.what, r.kind, r.result, r.ms ?? "", r.unb ?? "", r.unb == null ? "" : unitOf(r), r.tx ?? "", r.note ?? ""].map(q).join(","));
-  return [head.join(","), ...body].join("\n");
-}
 
 export function ActivityLog() {
   const log = useLive("activity", { limit: 500 });
@@ -113,13 +98,13 @@ export function ActivityLog() {
                     <div className="type-label text-text-1">{r.what}</div>
                     <div className="type-label-sm text-text-3">
                       {r.who} on {r.site}
-                      {r.tx && <span className="font-mono" title={`Reference ${r.tx}`}> Ref. {short(r.tx)}</span>}
+                      {r.tx && <span className="font-mono" title={`Reference ${r.tx}`}> Ref. {shortHex(r.tx)}</span>}
                     </div>
                     {r.note && <div className="type-body-sm text-text-2">{r.note}</div>}
                   </TableCell>
                   <TableCell className="type-label text-text-2 align-top">{kindWord[r.kind] ?? r.kind}</TableCell>
-                  <TableCell className="text-end data align-top">{r.unb == null ? null : unitOf(r) === "UNB" ? `${amount(r.unb, { sign: true })} UNB points` : `${r.unb < 0 ? "-" : "+"}${usd(Math.abs(r.unb))}`}</TableCell>
-                  <TableCell className="align-top"><Status status={resultStatus(r.result)}>{r.result[0].toUpperCase() + r.result.slice(1)}</Status></TableCell>
+                  <TableCell className="text-end data align-top">{amountText(r)}</TableCell>
+                  <TableCell className="align-top"><Status status={resultStatus(r.result)}>{resultWord(r.result)}</Status></TableCell>
                   <TableCell className="text-end data align-top">{r.ms != null ? `${count(r.ms)} ms` : null}</TableCell>
                 </TableRow>
               ))
