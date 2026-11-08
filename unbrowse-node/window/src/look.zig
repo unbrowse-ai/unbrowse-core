@@ -407,6 +407,19 @@ pub fn stat(c: *ui.Context, lbl: []const u8, value: []const u8, unit: []const u8
 }
 
 /// A bar chart of `values` with `labels` under them, drawn as boxes in the run blue mark (Quartz's hue-3).
+/// The last two weeks of `days` ([day, USDC] pairs, as the node's `earned.by_day` has them) as bars, each under its day.
+pub fn dayBars(c: *ui.Context, days: []const [2]f64) void {
+    const fa = c.alloc();
+    const n = @min(days.len, 14);
+    const vals = fa.alloc(f64, n) catch return;
+    const labels = fa.alloc([]const u8, n) catch return;
+    for (days[days.len - n ..], 0..) |d, i| {
+        vals[i] = d[1];
+        labels[i] = @import("fmt.zig").day(fa, d[0] * 86400);
+    }
+    bars(c, vals, labels, 110);
+}
+
 pub fn bars(c: *ui.Context, values: []const f64, labels: []const []const u8, height: f32) void {
     var top: f64 = 0;
     for (values) |v| top = @max(top, v);

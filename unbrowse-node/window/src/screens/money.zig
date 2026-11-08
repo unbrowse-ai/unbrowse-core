@@ -6,6 +6,7 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const look = @import("../look.zig");
+const dialog = @import("dialog.zig");
 const fmt = @import("../fmt.zig");
 const types = @import("../types.zig");
 const app_mod = @import("../app.zig");
@@ -26,18 +27,6 @@ fn num(s: []const u8) f64 {
 /// Money (Money.tsx): one balance in dollars with Add funds and "Add $X to start", each agent's daily limit, earnings
 /// with Cash out, and an Advanced fold for everything that withdraws or puts money at risk. No control on the main
 /// path withdraws the balance.
-/// What the Money screen keeps between frames.
-pub const State = struct {
-    /// The Advanced fold: closed until the owner opens it.
-    advanced: bool = false,
-    /// "Already have USDC?" opened (here or on the overview): the node's address to send it to.
-    own: bool = false,
-    /// The balance last read, and a rise in it ("Funds arrived"): how much and when, shown for a minute.
-    seen: f64 = -1,
-    arrived: f64 = 0,
-    arrived_at: f64 = 0,
-};
-
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     if (!a.chainUp()) {
@@ -109,14 +98,7 @@ pub fn view(a: *App, c: *ui.Context) void {
             defer b.end();
             const days = w.earned.by_day;
             if (days.len > 0) {
-                const n = @min(days.len, 14);
-                const vals = fa.alloc(f64, n) catch return;
-                const labels = fa.alloc([]const u8, n) catch return;
-                for (days[days.len - n ..], 0..) |d, i| {
-                    vals[i] = d[1];
-                    labels[i] = fmt.day(fa, d[0] * 86400);
-                }
-                look.bars(c, vals, labels, 110);
+                look.dayBars(c, days);
             } else look.body(c, c.print("Nothing collected yet. {d}% of each paid fetch goes to the stake on its route: stake on routes to earn from them.", .{w.split.contributor}));
             look.kvRow(c, "From staking, collected from route pools", c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.pool, 3)}));
             look.kvRow(c, c.print("As the serving node (your share of {d}%)", .{w.split.serving}), c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.holding, 3)}));
@@ -436,11 +418,9 @@ fn pricingDialog(a: *App, c: *ui.Context) void {
         }
     }
     if (bad_bounds) look.failText(c, "Set a floor above zero and a ceiling at or above it.");
-    if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = look.footer(c);
+        const f = dialog.foot(a, c, "Cancel");
         defer f.end();
-        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         if (look.primary(c, "Save price", .{ .size = .md, .disabled = !(fee > 0) or bad_bounds, .loading = a.store.isBusy("set_pricing") }))
             a.store.actWith(.close, "set_pricing", .{ .fee = fee, .auto = a.auto_fee, .floor = if (a.auto_fee) floor else 0.01, .ceiling = if (a.auto_fee) ceiling else 1 });
     }
@@ -566,11 +546,9 @@ fn moveDialog(a: *App, c: *ui.Context) void {
         else
             c.print("{s} USDC is already leaving. Asking again adds to it and starts the two days over for all of it.", .{fmt.usdc(fa, leaving(w))}));
     }
-    if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = look.footer(c);
+        const f = dialog.foot(a, c, "Cancel");
         defer f.end();
-        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         if (look.primary(c, m.button, .{ .size = .md, .disabled = !(n > 0) or too_much, .loading = a.store.isBusy(m.cmd) })) a.store.actWith(.close, m.cmd, .{ .amount = n });
     }
     _ = d.end();
@@ -619,11 +597,9 @@ fn newKey(a: *App, c: *ui.Context) void {
         _ = ui.textField(c, &a.fields[i], .{ .width = .fill, .placeholder = r[1] });
         f.end();
     }
-    if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = look.footer(c);
+        const f = dialog.foot(a, c, "Cancel");
         defer f.end();
-        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const name = a.field(NewKey.name);
         if (look.primary(c, "Add the agent", .{ .size = .md, .disabled = name.len == 0, .loading = a.store.isBusy("agent_create") })) {
             a.target.set(name);
@@ -641,11 +617,9 @@ fn newKey(a: *App, c: *ui.Context) void {
 fn revoke(a: *App, c: *ui.Context) void {
     const name = a.target.get();
     const d = kit.dialog(c, "revoke", &a.dialog_open, .{ .title = c.print("Remove {s}?", .{name}), .description = "It stops working at once. What it already used is still paid; nothing it asks for after is.", .ok = "", .cancel = "" }) orelse return;
-    if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = look.footer(c);
+        const f = dialog.foot(a, c, "Keep the key");
         defer f.end();
-        if (look.secondary(c, "Keep the key", .{ .size = .md })) a.close();
         if (look.danger(c, c.print("Remove {s}", .{name}), .{ .loading = a.store.isBusy("agent_revoke") })) a.store.actWith(.close, "agent_revoke", .{ .index = a.index });
     }
     _ = d.end();

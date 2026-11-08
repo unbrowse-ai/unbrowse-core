@@ -24,6 +24,9 @@ pub fn Fixed(comptime cap: usize) type {
     };
 }
 
+/// The longest unbrowse:// link the window takes (link_scheme.zig) and holds whole.
+pub const max_link = 512;
+
 /// Room for a host, a route's name, an agent's, an error line.
 pub const Text = Fixed(256);
 

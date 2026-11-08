@@ -9,14 +9,6 @@ const look = @import("../look.zig");
 const art = @import("../art.zig");
 const App = @import("../app.zig").App;
 
-/// What the first-run screen keeps between frames: which document it shows, whether it has asked the node for them,
-/// and the owner's choice on the network, none until they make one.
-pub const State = struct {
-    tab: usize = 0,
-    asked: bool = false,
-    keep_off: ?bool = null,
-};
-
 pub fn view(a: *App, c: *ui.Context) void {
     if (!a.first_run.asked) {
         a.first_run.asked = true;

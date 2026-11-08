@@ -5,27 +5,11 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const look = @import("../look.zig");
+const dialog = @import("dialog.zig");
 const Text = @import("../text.zig").Text;
 const types = @import("../types.zig");
 const App = @import("../app.zig").App;
 const money = @import("money.zig");
-
-/// What the Settings screen keeps between frames: its folds, and the fields the owner types in, each seeded from the
-/// node's settings (`App.seed`) with the value it last showed.
-pub const State = struct {
-    /// The Security fold and the Advanced fold: closed until the owner opens them.
-    security_open: bool = false,
-    advanced: bool = false,
-    exclude: ui.TextBuffer = .{},
-    port_field: ui.TextBuffer = .{},
-    port_seen: Text = .{},
-    /// The per-fetch maximum.
-    max_fetch_field: ui.TextBuffer = .{},
-    max_fetch_seen: Text = .{},
-    /// The earn-from-use stake budget.
-    auto_stake_field: ui.TextBuffer = .{},
-    auto_stake_seen: Text = .{},
-};
 
 pub fn view(a: *App, c: *ui.Context) void {
     const s = a.store.get(.settings) orelse {
@@ -165,11 +149,9 @@ fn restoreKey(a: *App, c: *ui.Context) void {
         _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .multiline = true, .max_lines = 4, .placeholder = "word word word …" });
         f.end();
     }
-    if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = look.footer(c);
+        const f = dialog.foot(a, c, "Cancel");
         defer f.end();
-        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const words = a.field(0);
         if (look.danger(c, "Replace this node's key", .{ .disabled = words.len == 0, .loading = a.store.isBusy("wallet_restore") }))
             a.store.actWith(.wallet_restore, "wallet_restore", .{ .words = words });

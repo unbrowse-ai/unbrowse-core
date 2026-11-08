@@ -63,9 +63,6 @@ const cols = [_]look.Col{
 
 const row_h: f32 = 58;
 
-/// What the Activity screen keeps between frames: which of its views is open.
-pub const State = struct { tab: usize = 0 };
-
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const x = look.x(c);

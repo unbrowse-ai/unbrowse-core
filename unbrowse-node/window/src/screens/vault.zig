@@ -7,6 +7,7 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const look = @import("../look.zig");
+const dialog = @import("dialog.zig");
 const fmt = @import("../fmt.zig");
 const types = @import("../types.zig");
 const App = @import("../app.zig").App;
@@ -230,8 +231,8 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
 
 
 /// The add-login dialog's fields, by slot in `App.fields`.
-pub const AddLogin = struct {
-    pub const site = 0;
+const AddLogin = struct {
+    const site = @import("state.zig").add_login_site;
     const account = 1;
     const password = 2;
 };
@@ -320,11 +321,9 @@ fn rotateLogin(a: *App, c: *ui.Context) void {
     const site = a.target.get();
     const account = a.target2.get();
     const d = kit.dialog(c, "rotatelogin", &a.dialog_open, .{ .title = c.print("Rotate the password for {s} on {s}?", .{ account, site }), .description = rotate_said, .ok = "", .cancel = "" }) orelse return;
-    if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = look.footer(c);
+        const f = dialog.foot(a, c, "Keep this password");
         defer f.end();
-        if (look.secondary(c, "Keep this password", .{ .size = .md })) a.close();
         if (look.danger(c, "Rotate password", .{ .loading = a.store.isBusy("vault_rotate") })) {
             a.hideReveal();
             a.store.actWith(.close, "vault_rotate", .{ .site = site, .account = account });
@@ -343,11 +342,9 @@ fn removeLogin(a: *App, c: *ui.Context) void {
         .ok = "",
         .cancel = "",
     }) orelse return;
-    if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = look.footer(c);
+        const f = dialog.foot(a, c, "Keep it");
         defer f.end();
-        if (look.secondary(c, "Keep it", .{ .size = .md })) a.close();
         if (look.danger(c, "Remove login", .{ .loading = a.store.isBusy("vault_remove") })) a.store.actWith(.close, "vault_remove", .{ .site = site, .account = account });
     }
     _ = d.end();
@@ -361,11 +358,9 @@ fn forget(a: *App, c: *ui.Context) void {
         .ok = "",
         .cancel = "",
     }) orelse return;
-    if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = look.footer(c);
+        const f = dialog.foot(a, c, "Keep session");
         defer f.end();
-        if (look.secondary(c, "Keep session", .{ .size = .md })) a.close();
         if (look.danger(c, c.print("Sign out of {s}", .{host}), .{ .loading = a.store.isBusy("forget_session") })) a.store.actWith(.close, "forget_session", .{ .host = host });
     }
     _ = d.end();
@@ -432,11 +427,9 @@ fn importSession(a: *App, c: *ui.Context) void {
         _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .placeholder = "github.com" });
         f.end();
     }
-    if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = look.footer(c);
+        const f = dialog.foot(a, c, "Cancel");
         defer f.end();
-        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const host = a.field(0);
         if (look.primary(c, "Import session", .{ .size = .md, .disabled = host.len == 0, .loading = a.store.isBusy("import_session") }))
             a.store.actWith(.close, "import_session", .{ .host = host });
