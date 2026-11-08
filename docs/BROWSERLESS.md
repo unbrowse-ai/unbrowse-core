@@ -37,7 +37,7 @@ The fourth row is the gap that keeps the page bridge on the call path.
 
 | Site | What happens | Why |
 |---|---|---|
-| Trip.com | route learned (`POST …/FlightListSearchSSE`), warm call returns 79–85 itineraries in **22 s** | the signing sandbox misses the first signed call, turns itself off, and the **page bridge opens a browser page per call** |
+| Trip.com | **the results page's URL was retired, the search form was not.** The old deep link (`dcity=sg`) redirects to `/flights/`; the site's own form submits `dcity=sin&acity=tyo&dcityid=73&acityid=228&ddate=…`. Vanilla `agent-browser` typed the cities, clicked the suggestion, submitted, and landed on the results page — the control that settled fork-vs-site. With that URL the walk learns `POST …/FlightListSearchSSE` and a warm call answers `how: called` with **66 KB of itineraries** (policies, prices, segments) in **24 s** | the signing sandbox misses the first signed call (`x-ctx-wclient-req`), turns itself off, and the **page bridge opens one browser page per run** (299 calls the page made, including the SSE's own signature). The owner's Chrome profile gets the page through; a fresh one is challenged |
 | eBay | **the wall was a URL shape, not the client**: `https://ebay.com/` and the homepage redirect answer Radware's 403 to anyone, while the search path (`/sch/i.html?_nkw=…`) served a fresh headless browser. Learned and called browserless: the second query (`rtx 5090`) came back `how: called` with real listings. After a dozen walks in a row the address itself was flagged — every client, including the owner's profile, now gets the 403 from this IP — so the route is right and the refusal is the site's rate limit, lifted by time or a pinned egress | `Trace::door` would have called this a door and it isn't one: a URL the site refuses is not the same as a client it refuses |
 | OpenTable | **the wall was `/s` vs `/s/`**: Akamai denies `/s?covers=…` at the edge (a bare `Access Denied`, no challenge) and serves `/s/?covers=…`. With the owner's own Chrome profile attached (`UNBROWSE_CDP`, a real visit) the walk learned the page route `/s/?covers={covers}&term={term}&dateTime={dateTime}` — the results are the page's `__INITIAL_STATE__` — and the next call (`term=Manchester`) answered `how: called` with **50 restaurants** and their names. The GraphQL `RestaurantsAvailability` call is picked over `Autocomplete` when the walk makes it; its replay answered 400 because a value the walk had at an array index could not be produced and the body went out with a `null` in the list — the engine now refuses that request (`SourceMissing`) instead of sending it (the hole-in-a-list rule, below). The page is the answer the site actually gives for this goal | the suggestions echo the term and hold more records; counting them picked the wrong call |
 | Carousell | 49 listings, cold 1.9 s / warm 2.2 s, no browser | values are derived from the page; no script producer |
@@ -269,6 +269,16 @@ contributor's session data, and a shared route generalizes the route, never the 
 **The page's state survives the cap.** `page_html` is cut at 128 KB, and the cut now backs off to the last complete
 element (half a script is not a script), then carries the page's `<script type="application/json">` blocks even when
 they sit past the cut — the state a bundle boots from. Markup past the cut stays in the walk.
+
+**The ask is not evidence.** Four rules keep a page and its settings from beating the call that answers:
+the goal page's own query values earn nothing for being sent (it carries them by being asked), and its path naming a
+goal word is not it naming the answer; a call that carries the page's address along (`"url":"…?dcity=sin&acity=tyo"`,
+what a site's header asks its settings by) sends none of those values, only its own; a plural head word (`flights from
+Singapore to Tokyo`) makes the goal a list, not one thing; and a call answering markup (a "more results" fragment)
+earns nothing over the page it belongs to. With them the Trip.com walk picks `FlightListSearchSSE` (153 records, the
+route and the day said back) over the `showfarefirst` page, the site header, and the neighbouring-days calendar.
+Gates: `learn.rs::the_pages_own_query_is_the_ask_not_evidence_it_answers`,
+`learn.rs::a_page_carried_along_sends_none_of_its_values`, `learn.rs::a_plural_goal_wants_a_list`.
 
 **HTML is the fallback, in the pick too.** When a walk holds both the page and the call that fills it, the call is the
 route: `rule_pick` ranks a data call above the page that renders it, and the page answers only when no call does
