@@ -544,10 +544,13 @@ pub const App = struct {
     /// live network's payments run.
     pub fn paymentsWord(a: *App) ?[]const u8 {
         const ch = a.store.get(.chain_status) orelse return "Starting";
-        if (is(ch.payments, "open")) return null;
-        if (is(ch.payments, "test")) return "Test mode";
-        if (is(ch.payments, "not_open")) return "Payments not open yet";
-        return if (is(ch.payments, "offline")) "Payments offline" else "Starting";
+        return switch (types.word(types.Payments, ch.payments)) {
+            .open => null,
+            .@"test" => "Test mode",
+            .not_open => "Payments not open yet",
+            .offline => "Payments offline",
+            .starting, .other => "Starting",
+        };
     }
 
     /// Why the money isn't up, as the Money and Home screens say it: the devnet's local chain, or a live network's
