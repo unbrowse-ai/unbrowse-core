@@ -281,6 +281,7 @@ class CallResult(_CallResultRequired, total=False):
     notes: List[str]
     more: Dict[str, str]
     bounties: BountyAsks
+    browser: bool
     network: CallResultNetwork
 
 

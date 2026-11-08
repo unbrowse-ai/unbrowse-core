@@ -181,6 +181,7 @@ export type CallResult = {
   notes?: string[];
   more?: Record<string, string>;
   bounties?: BountyAsks;
+  browser?: boolean;
   network?: {
     entry_id: string;
     content_id: string;
