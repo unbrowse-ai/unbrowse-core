@@ -1,7 +1,30 @@
 //! The burn batch, then the agents' own receipts, running vouchers and claims (spec §27.1): what this node's agents
 //! spent, kept on disk, and claimed from Settlement.
 
-use super::*;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use alloy::primitives::{keccak256, Address, Bytes, FixedBytes, U256};
+use alloy::providers::{Provider, WalletProvider};
+use alloy::signers::SignerSync;
+use serde::{Deserialize, Serialize};
+use unbrowse_core::KeyStore;
+
+use crate::rpc::ProviderBuilder;
+use crate::store::{self, Activity};
+use crate::sync::Locked;
+use super::amounts::{gas_f, usdc_fee_units};
+use super::discovery::domain;
+use super::gas::{as_signer, can_send, gas_price, log, logs, needs_gas, short_of};
+use super::grants::payer_of;
+use super::listing::{entry_id, listings_of};
+use super::served::{backstop_due, chain_time};
+use super::stake::{fixed, keep_fixed, stakes_of};
+use super::wallet::SPLIT;
+use super::{Chain, Checks, Deployment, FailureCap, LeanSettlement, ListingsDigest, RouteStakes, agent_signer, dir, live, owner_signer, url};
+
+#[cfg(test)]
+use super::listing::test_entry;
 
 /// Runs Settlement's burn batch (R4.6) once this epoch's is due: it swaps the burn buffer, a capped share of the pool
 /// at a time, for UNB, and burns it. Anyone may run it, and it repays its caller from the buffer
@@ -624,7 +647,6 @@ impl Claim {
         Ok(send!(call, format!("{what}, showing {} listing{} at its first claim", self.shown.len(), if self.shown.len() == 1 { "" } else { "s" })))
     }
 }
-
 
 /// The key the contract marks a claimed line spent under (`spentLine`).
 pub fn spent_key(v: &LeanSettlement::Voucher, leaf: FixedBytes<32>) -> FixedBytes<32> {

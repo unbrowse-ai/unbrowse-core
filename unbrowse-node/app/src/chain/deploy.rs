@@ -1,6 +1,21 @@
 //! Deploying the contracts: the devnet's own, and a live network's shared set, with the guards a mainnet deploy needs.
 
-use super::*;
+use std::path::PathBuf;
+
+use alloy::primitives::{Address, Bytes, U256};
+use alloy::providers::{Provider, WalletProvider};
+use alloy::signers::local::PrivateKeySigner;
+use serde::{Deserialize, Serialize};
+use unbrowse_core::KeyStore;
+
+use crate::arc;
+use crate::rpc::ProviderBuilder;
+use crate::store::{self};
+use super::amounts::{UNB_DECIMALS, unb_units, usdc_units, whole};
+use super::bounty::Bounties;
+use super::gas::{DEPLOY_GAS, paying};
+use super::network::{Existing, NetworkFile, V4Pool, V4_VARS, existing_var, home_network_file, network_file, v4_pool};
+use super::{Deployment, Domains, EPOCH, LeanSettlement, Live, OpenValues, POOL_SEED, ROOT_ANCHORS, RoutePositions, RouteStakes, UNB, UNBOND, USDC, UnbPool, V4Manager, V4UnbPool, check_rpc, code_hash, escrow_wait, owner_signer, set_live};
 
 /// What a stand-in pool is seeded with, in whole tokens of each: its depth and its opening price (USDC a UNB is
 /// `usdc / unb`). Set by whoever deploys; the devnet's is `POOL_SEED` of each, minted from its own faucets.

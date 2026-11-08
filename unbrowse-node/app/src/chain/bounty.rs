@@ -7,8 +7,19 @@
 //! The bounties are the ones the deployment's Settlement names (`LeanSettlement.bounties()`): every deployment since
 //! 4 November 2026 has them; one made before names zero, and then the network has none.
 
-use super::*;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use alloy::primitives::{keccak256, Address, FixedBytes, U256};
+use alloy::providers::Provider;
+use serde::Serialize;
+use unbrowse_core::KeyStore;
+
+use crate::rpc::ProviderBuilder;
+use super::amounts::{unb_f, unb_units};
+use super::gas::{as_signer, log, logs};
+use super::wallet::approve;
+use super::{Chain, Deployment, LeanSettlement, owner_signer, tx_hash, url};
 
 /// The artifact's bindings, kept apart: it names Settlement's `Line` as a library of its own, which would hide the
 /// node's `LeanSettlement` here.
