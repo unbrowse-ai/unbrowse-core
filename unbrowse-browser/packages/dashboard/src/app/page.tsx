@@ -7,6 +7,7 @@ import { useStreamSync, hasConsoleErrorsAtom, consoleLogsAtom } from "@/store/st
 import { useActivitySync } from "@/store/activity";
 import { activeExtensionsAtom } from "@/store/sessions";
 import { useChatStatusSync } from "@/store/chat";
+import { forgetChatFor } from "@/store/chat-book";
 import { initializeDashboardAccessToken } from "@/lib/dashboard-routes";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { Viewport } from "@/components/viewport";
@@ -30,7 +31,7 @@ export default function DashboardPage() {
   initializeDashboardAccessToken();
   const activePort = useAtomValue(activePortAtom);
   useStreamSync(activePort);
-  useSessionsSync();
+  useSessionsSync(forgetChatFor);
   useActivitySync();
   useChatStatusSync();
 

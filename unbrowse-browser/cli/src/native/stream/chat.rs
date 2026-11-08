@@ -979,7 +979,7 @@ pub(super) async fn handle_chat_request(
     let client = http_client();
 
     let total_chars = estimate_chars(&openai_messages);
-    let mut compaction_summary: Option<String> = None;
+    let mut compaction_summary: Option<Value> = None;
     let mut compaction_failed = false;
     let mut keep_last_n: usize = frontend_count;
 
@@ -990,10 +990,8 @@ pub(super) async fn handle_chat_request(
         if let Some(summary) =
             summarize_for_compaction(client, &url, &api_key, &model, to_summarize).await
         {
-            let summary_msg = json!({
-                "role": "system",
-                "content": format!("[Conversation summary]\n{}", summary)
-            });
+            let text = format!("[Conversation summary]\n{}", summary);
+            let summary_msg = json!({"role": "system", "content": text});
             let recent = openai_messages[split..].to_vec();
             openai_messages = vec![openai_messages[0].clone(), summary_msg];
             openai_messages.extend(recent);
@@ -1003,7 +1001,9 @@ pub(super) async fn handle_chat_request(
                 .filter(|&&boundary| boundary >= split)
                 .count();
             keep_last_n = kept_frontend;
-            compaction_summary = Some(summary);
+            // The browser keeps this message as sent and sends it back on every later turn.
+            compaction_summary =
+                Some(json!({"role": "system", "parts": [{"type": "text", "text": text}]}));
         } else {
             compaction_failed = true;
         }
@@ -1025,14 +1025,14 @@ pub(super) async fn handle_chat_request(
         return;
     }
 
-    if let Some(ref summary) = compaction_summary {
+    if let Some(summary_message) = compaction_summary {
         let ev = format!(
             "data: {}\n\n",
             json!({
                 "type": "message-metadata",
                 "messageMetadata": {
                     "compacted": true,
-                    "summary": summary,
+                    "summaryMessage": summary_message,
                     "keepLastN": keep_last_n
                 }
             })

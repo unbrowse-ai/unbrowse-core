@@ -88,26 +88,38 @@ export function nextActivePort(active: number, sessions: ListedSession[]): numbe
   return live?.port ?? sessions[0]?.port ?? 0;
 }
 
+/** A session the dashboard stops keeping anything for. */
+export interface GoneSession {
+  session: string;
+  port: number;
+}
+
 /**
- * Which ports' cached tabs and engine no longer describe their session. Ports
- * are the OS's to reuse: a port that left the list, or came back under another
- * name, says nothing about what it held before.
+ * The sessions whose port left the list or came back under another name. Ports
+ * are the OS's to reuse, so what was kept for a port says nothing about the
+ * session holding it now.
  */
 export function stalePorts(
   owners: Record<number, string>,
   sessions: { session: string; port: number }[],
-): { owners: Record<number, string>; stale: number[] } {
+): { owners: Record<number, string>; gone: GoneSession[] } {
   const next: Record<number, string> = {};
   for (const s of sessions) next[s.port] = s.session;
-  const stale = Object.keys(owners)
+  const gone = Object.keys(owners)
     .map(Number)
-    .filter((port) => next[port] !== owners[port]);
-  return { owners: next, stale };
+    .filter((port) => next[port] !== owners[port])
+    .map((port) => ({ session: owners[port], port }));
+  return { owners: next, gone };
 }
 
-export function omitPorts<T>(cache: Record<number, T>, ports: number[]): Record<number, T> {
-  if (!ports.some((port) => port in cache)) return cache;
-  const next = { ...cache };
-  for (const port of ports) delete next[port];
-  return next;
+/** A chat is kept by name, so it stays while a live session still has that name. */
+export function chatsToForget(gone: GoneSession[], listed: Set<string>): string[] {
+  return [...new Set(gone.map((g) => g.session))].filter((name) => !listed.has(name));
+}
+
+export function omitKeys<C extends Record<PropertyKey, unknown>>(cache: C, keys: PropertyKey[]): C {
+  if (!keys.some((key) => key in cache)) return cache;
+  const next: Record<PropertyKey, unknown> = { ...cache };
+  for (const key of keys) delete next[key];
+  return next as C;
 }

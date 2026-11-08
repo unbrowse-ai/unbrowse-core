@@ -7,7 +7,7 @@
  * An entry is keyed by name and port: a new session under an old name has a new
  * daemon and starts from the browser's defaults.
  */
-import type { ExecResult } from "./exec";
+import type { CliRead } from "./cli-output";
 
 export type ColorScheme = "light" | "dark" | "no-preference";
 
@@ -43,28 +43,16 @@ export function withSetting(
   return { ...book, [key]: { ...settingsFor(book, key), ...change } };
 }
 
-/** Why a command failed. With `--json` the reason is in stdout, not stderr. */
-export function whyFailed(res: ExecResult): string {
-  if (res.stderr) return res.stderr;
-  try {
-    const error = JSON.parse(res.stdout)?.error;
-    if (typeof error === "string" && error) return error;
-  } catch {
-    // Not the daemon's response: there is no reason to read.
-  }
-  return "The command failed";
-}
-
 /**
  * Runs a command and records its setting only if it took. Returns why it
  * didn't, or "" when it did.
  */
 export async function confirmSetting(
-  run: () => Promise<ExecResult>,
+  run: () => Promise<CliRead<unknown>>,
   record: () => void,
 ): Promise<string> {
-  const res = await run();
-  if (!res.success) return whyFailed(res);
+  const answer = await run();
+  if (!answer.ok) return answer.error;
   record();
   return "";
 }

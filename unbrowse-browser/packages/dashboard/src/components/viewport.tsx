@@ -1,19 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useAtom, useAtomValue, useSetAtom } from "jotai/react";
+import { useAtomValue, useSetAtom } from "jotai/react";
 import { ArrowLeft, ArrowRight, Camera, Circle, FileCode, Maximize, Moon, RotateCw, Smartphone, Square, Sun, Wifi, WifiOff } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { execCommand, sessionArgs } from "@/lib/exec";
-import {
-  type ColorScheme,
-  type SessionSettings,
-  confirmSetting,
-  settingsFor,
-  settingsKey,
-  withSetting,
-} from "@/lib/session-settings";
-import { sessionSettingsAtom } from "@/store/session-settings";
+import type { ColorScheme } from "@/lib/session-settings";
+import { useSessionSetting } from "@/store/session-settings";
 import { getSessionStreamUrl } from "@/lib/dashboard-routes";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
@@ -158,10 +151,11 @@ export function Viewport() {
   const [recordDialogOpen, setRecordDialogOpen] = useState(false);
   const [recordPath, setRecordPath] = useState("recording.webm");
   const recordInputRef = useRef<HTMLInputElement>(null);
-  const [settingsBook, setSettingsBook] = useAtom(sessionSettingsAtom);
-  const settingKey = settingsKey(sessionName, streamPort);
-  const { device: activeDevice, colorScheme, offline } = settingsFor(settingsBook, settingKey);
-  const [settingError, setSettingError] = useState("");
+  const {
+    settings: { device: activeDevice, colorScheme, offline },
+    apply: applySetting,
+    error: settingError,
+  } = useSessionSetting(sessionName, streamPort);
 
   useEffect(() => {
     if (customDialogOpen) {
@@ -178,23 +172,6 @@ export function Viewport() {
   useEffect(() => {
     setAddressValue(url);
   }, [url]);
-
-  useEffect(() => {
-    setSettingError("");
-  }, [settingKey]);
-
-  const applySetting = useCallback(
-    async (args: string[], change: Partial<SessionSettings>) => {
-      const key = settingKey;
-      setSettingError(
-        await confirmSetting(
-          () => execCommand(args),
-          () => setSettingsBook((book) => withSetting(book, key, change)),
-        ),
-      );
-    },
-    [settingKey, setSettingsBook],
-  );
 
   useEffect(() => {
     const el = canvasAreaRef.current;

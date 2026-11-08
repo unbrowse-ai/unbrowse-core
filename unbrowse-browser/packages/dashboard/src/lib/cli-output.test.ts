@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { latestOnly, readCookies, readStorage } from "./cli-output";
+import { latestOnly, readCli, readCookies, readStorage } from "./cli-output";
 
 /** What `/api/exec` returns: the CLI's stdout, which is the daemon's response (`Response` in cli/src/connection.rs). */
 const printed = (response: unknown, success = true) => ({
@@ -45,7 +45,7 @@ describe("reading what the CLI printed", () => {
   });
 
   test("a refusal from the dashboard server has no stdout and still says why", () => {
-    const res = { success: false, error: "Missing \"args\" array" } as never;
+    const res = { success: false, exit_code: null, stdout: "", stderr: "Missing \"args\" array" };
     expect(readCookies(res)).toEqual({ ok: false, error: "Missing \"args\" array" });
   });
 
@@ -53,6 +53,24 @@ describe("reading what the CLI printed", () => {
     const res = { success: true, exit_code: 0, stdout: "not json", stderr: "" };
     expect(readCookies(res).ok).toBe(false);
     expect(readStorage(res).ok).toBe(false);
+  });
+});
+
+describe("any command's answer", () => {
+  test("a command that answers no data, such as a close, took", () => {
+    expect(readCli(printed({ success: true, data: null, error: null }))).toEqual({ ok: true, value: null });
+  });
+
+  test("the daemon's reason comes before what was printed around it", () => {
+    const res = { ...printed({ success: false, data: null, error: "Browser not launched" }, false), stderr: "warning" };
+    expect(readCli(res)).toEqual({ ok: false, error: "Browser not launched" });
+  });
+
+  test("a failure with no reason anywhere still says it failed", () => {
+    expect(readCli(printed({ success: false, data: null, error: null }, false))).toEqual({
+      ok: false,
+      error: "The command failed",
+    });
   });
 });
 

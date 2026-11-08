@@ -24,8 +24,17 @@ export interface ModelInfo {
   context_window?: number;
 }
 
+const DEFAULT_MODEL = "anthropic/claude-sonnet-4.6";
+
 export const chatEnabledAtom = atom(false);
+/** The server's default model. */
 export const chatModelAtom = atom<string | undefined>(undefined);
+const pickedModelAtom = atom<string | undefined>(undefined);
+/** The model every chat sends: the one picked, else the server's default. */
+export const selectedModelAtom = atom(
+  (get) => get(pickedModelAtom) ?? get(chatModelAtom) ?? DEFAULT_MODEL,
+  (_get, set, model: string) => set(pickedModelAtom, model),
+);
 export const availableModelsAtom = atom<ModelInfo[]>([]);
 
 export function useChatStatusSync() {
