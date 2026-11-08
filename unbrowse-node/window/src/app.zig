@@ -241,7 +241,7 @@ pub const App = struct {
     pub fn offerLogin(a: *App, site: []const u8) void {
         a.open(.add_login);
         a.login_tab = 1;
-        a.fields[0].set(site);
+        a.fields[@import("screens/vault.zig").AddLogin.site].set(site);
         a.hands_offer.len = 0;
     }
 

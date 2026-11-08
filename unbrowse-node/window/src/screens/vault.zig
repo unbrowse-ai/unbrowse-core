@@ -179,6 +179,14 @@ fn cardLimits(a: *App, c: *ui.Context) void {
     }
 }
 
+/// The card-limit dialog's fields, by slot in `App.fields`.
+const Limit = struct {
+    const card = 0;
+    const site = 1;
+    const one = 2;
+    const day = 3;
+};
+
 fn cardLimit(a: *App, c: *ui.Context) void {
     const d = kit.dialog(c, "cardlimit", &a.dialog_open, .{
         .title = "Add a card limit",
@@ -186,22 +194,22 @@ fn cardLimit(a: *App, c: *ui.Context) void {
         .ok = "",
         .cancel = "",
     }) orelse return;
-    inline for (.{ .{ 0, "Card", "visa" }, .{ 1, "Site", "shop.example" }, .{ 2, "Most for one payment", "20" }, .{ 3, "Most in a day", "50" } }) |f_of| {
+    inline for (.{ .{ Limit.card, "Card", "visa" }, .{ Limit.site, "Site", "shop.example" }, .{ Limit.one, "Most for one payment", "20" }, .{ Limit.day, "Most in a day", "50" } }) |f_of| {
         const f = look.field(c, f_of[1], .{});
         _ = ui.textField(c, &a.fields[f_of[0]], .{ .width = .fill, .placeholder = f_of[2] });
         f.end();
     }
-    const one = a.number(2) orelse 0;
-    const day = a.number(3) orelse one;
+    const one = a.number(Limit.one) orelse 0;
+    const day = a.number(Limit.day) orelse one;
     if (a.err.len > 0) look.failText(c, a.err.get());
     look.small(c, "You'll be asked to confirm this. Past either amount, or when an agent doesn't say what it costs, the node asks you again.");
     {
         const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
-        const ready = a.field(0).len > 0 and a.field(1).len > 0 and one > 0 and day >= one;
+        const ready = a.field(Limit.card).len > 0 and a.field(Limit.site).len > 0 and one > 0 and day >= one;
         if (look.primary(c, "Add limit", .{ .size = .md, .disabled = !ready, .loading = a.store.isBusy("card_limit") }))
-            a.store.actWith(.card_limit, "card_limit", .{ .card = a.field(0), .site = a.field(1), .per_payment = one, .per_day = day });
+            a.store.actWith(.card_limit, "card_limit", .{ .card = a.field(Limit.card), .site = a.field(Limit.site), .per_payment = one, .per_day = day });
     }
     _ = d.end();
 }
@@ -221,6 +229,13 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
 }
 
 
+/// The add-login dialog's fields, by slot in `App.fields`.
+pub const AddLogin = struct {
+    pub const site = 0;
+    const account = 1;
+    const password = 2;
+};
+
 fn addLogin(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const stored = a.login_tab == 1;
@@ -233,17 +248,17 @@ fn addLogin(a: *App, c: *ui.Context) void {
     _ = kit.tabs(c, &.{ "Derived password", "Stored password" }, &a.login_tab, .{ .variant = .segmented, .size = .sm });
     {
         const f = look.field(c, "Site", .{});
-        _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .placeholder = "github.com" });
+        _ = ui.textField(c, &a.fields[AddLogin.site], .{ .width = .fill, .placeholder = "github.com" });
         f.end();
     }
     {
         const f = look.field(c, "Account", .{});
-        _ = ui.textField(c, &a.fields[1], .{ .width = .fill, .placeholder = "lewis@unbrowse.ai" });
+        _ = ui.textField(c, &a.fields[AddLogin.account], .{ .width = .fill, .placeholder = "lewis@unbrowse.ai" });
         f.end();
     }
     if (stored) {
         const f = look.field(c, "Password", .{});
-        _ = ui.textField(c, &a.fields[2], .{ .width = .fill, .password = true });
+        _ = ui.textField(c, &a.fields[AddLogin.password], .{ .width = .fill, .password = true });
         f.end();
     }
     if (a.err.len > 0) look.failText(c, a.err.get());
@@ -252,9 +267,9 @@ fn addLogin(a: *App, c: *ui.Context) void {
         const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
-        const site = a.field(0);
-        const account = a.field(1);
-        const pw = a.fields[2].text();
+        const site = a.field(AddLogin.site);
+        const account = a.field(AddLogin.account);
+        const pw = a.fields[AddLogin.password].text();
         if (look.primary(c, "Add login", .{ .size = .md, .disabled = site.len == 0 or account.len == 0 or (stored and pw.len == 0), .loading = a.store.isBusy("vault_add") })) {
             a.store.actWith(.close, "vault_add", .{ .site = site, .account = account, .kind = if (stored) "stored" else "derived", .password = if (stored) @as(?[]const u8, pw) else null });
         }
