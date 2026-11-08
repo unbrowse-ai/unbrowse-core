@@ -5,7 +5,7 @@ the node's records as they cross the wire, generated from its agent-api.json."""
 from . import _generated as wire
 from ._generated import OwnerCommands
 from .browser import Browser
-from .client import (
+from ._http import (
     DEFAULT_NODE,
     AuthenticationError,
     BadRequestError,
@@ -18,9 +18,9 @@ from .client import (
     PaymentRequiredError,
     PermissionDeniedError,
     UnbrowseError,
-    UnbrowseNode,
     UnprocessableEntityError,
 )
+from .client import UnbrowseNode
 
 # The familiar name: ``Unbrowse()`` reads UNBROWSE_AGENT_TOKEN and UNBROWSE_NODE, as ``OpenAI()`` reads its key.
 Unbrowse = UnbrowseNode

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import socket
 import urllib.parse
 import warnings
 from typing import Any, Callable, Dict, Iterator, Optional, Tuple, Union
@@ -110,7 +109,7 @@ class UnbrowseOwner(OwnerCommands):
         try:
             with res:
                 return res.read()
-        except (OSError, socket.timeout) as e:
+        except OSError as e:  # timeouts and resets included
             # The picture stopped part way: said as any request that got no answer is.
             raise unreachable(self.base_url, e, self.timeout) from None
 
@@ -151,5 +150,5 @@ class UnbrowseOwner(OwnerCommands):
         try:
             for raw in res:
                 yield raw.decode("utf-8", "replace").rstrip("\r\n")
-        except (OSError, socket.timeout) as e:
+        except OSError as e:  # timeouts and resets included
             raise unreachable(self.base_url, e, None) from None

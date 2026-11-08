@@ -16,13 +16,12 @@ fetches now: no install downloads it.
 
 import os
 import shutil
-import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
-from ._programs import HERE, WINDOWS, app_bundle, bin_dir, exe
+from ._programs import HERE, WINDOWS, app_bundle, bin_dir, exe, make_runnable
 
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {
@@ -40,7 +39,7 @@ The node runs without a browser: search, call and whoami need none. Learning a p
 node fetches it then (unless `unbrowse browser fetch off`), or `unbrowse browser install` gets it now."""
 
 
-def not_installed(what: str) -> str:
+def install_hint(what: str) -> str:
     """What to say when the programs aren't here."""
     return (
         f"{what} comes in the wheel for this machine, and this one is the client alone. Install unbrowse on a "
@@ -77,18 +76,6 @@ def install_skill(to: Optional[str] = None) -> Path:
     return dest
 
 
-def make_runnable(d: Path, programs: Iterable[str]) -> None:
-    """A wheel may be unpacked without the programs' mode."""
-    for p in programs:
-        f = d / exe(p)
-        try:
-            if f.exists() and not os.access(f, os.X_OK):
-                f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        except OSError:
-            # Read-only: they keep the mode they came with, and running one says so if that isn't enough.
-            continue
-
-
 def open_app() -> int:
     """Opens the window, which starts the node itself when none is running."""
     app = app_bundle()
@@ -102,7 +89,7 @@ def open_app() -> int:
     d = bin_dir()
     window = d / exe("unbrowse-window") if d else None
     if window is None or not window.exists():
-        print(f"unbrowse: there's no Unbrowse app here. {not_installed('The window')}", file=sys.stderr)
+        print(f"unbrowse: there's no Unbrowse app here. {install_hint('The window')}", file=sys.stderr)
         return 1
     make_runnable(d, (*PROGRAMS, "unbrowse-window"))
     # On its own: the window outlives this command, as an app opened from a launcher would.
@@ -126,7 +113,7 @@ def run(program: str, args: List[str]) -> int:
             return subprocess.call([path, *args])
         os.execv(path, [path, *args])
     except OSError as e:
-        print(f"unbrowse: can't run {program} ({e.strerror}). {not_installed(program)}", file=sys.stderr)
+        print(f"unbrowse: can't run {program} ({e.strerror}). {install_hint(program)}", file=sys.stderr)
         return 127
     return 0  # not reached: execv replaced this process
 

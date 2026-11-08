@@ -7,7 +7,8 @@ import json
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
-from ..client import UnbrowseError, UnbrowseNode
+from .._http import UnbrowseError
+from ..client import UnbrowseNode
 from ._tools import TOOLS
 
 # The tools an adapter gives when ``include`` is left out. ``browse`` (driving the node's browser by hand) and

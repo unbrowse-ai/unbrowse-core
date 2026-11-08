@@ -20,9 +20,9 @@ DEFAULT_TIMEOUT = float(wire.CALL_WAIT_SECS)
 # Each status the node answers with, as its code: the first ``ERRORS`` names for it (422 is ``unprocessable`` unless the
 # body names ``browser_missing``).
 CODES: Dict[int, str] = {}
-for _code, _status, _class, _means in wire.ERRORS:
-    if _status > 0:
-        CODES.setdefault(_status, _code)
+for code_, status_, _class, _means in wire.ERRORS:
+    if status_ > 0:
+        CODES.setdefault(status_, code_)
 
 
 class UnbrowseError(Exception):
@@ -136,7 +136,17 @@ _BY_NAME = {
         NodeTimeoutError,
     )
 }
-_CLASSES = {code: _BY_NAME[name] for code, _status, name, _means in wire.ERRORS if name}
+
+def _classes() -> Dict[str, type]:
+    """Each code the node raises a class of its own for, and that class. The generator and this module ship together,
+    so a class the table names and this module lacks is a release fault, said plainly."""
+    missing = sorted({name for _code, _status, name, _means in wire.ERRORS if name and name not in _BY_NAME})
+    if missing:
+        raise ImportError(f"unbrowse._generated.ERRORS names error classes this SDK lacks: {', '.join(missing)}")
+    return {code: _BY_NAME[name] for code, _status, name, _means in wire.ERRORS if name}
+
+
+_CLASSES = _classes()
 
 
 def error_for(message: str, status: int, code: str, body: Any = None) -> UnbrowseError:
@@ -171,8 +181,8 @@ def send(base_url: str, token: Optional[str], method: str, path: str, body: Opti
         raise refusal(e.code, e.read().decode("utf-8", "replace"), e.reason) from None
     except urllib.error.URLError as e:
         raise unreachable(base_url, e.reason, timeout) from None
-    except (OSError, ConnectionError) as e:
-        # A socket that timed out or was reset outside urlopen's own wrapping (Python's TimeoutError is an OSError).
+    except OSError as e:
+        # A socket that timed out or was reset outside urlopen's own wrapping (timeouts and resets are OSErrors).
         raise unreachable(base_url, e, timeout) from None
     try:
         return json.loads(text) if text else None

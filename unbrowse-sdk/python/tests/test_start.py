@@ -246,6 +246,17 @@ class StartTest(unittest.TestCase):
             Unbrowse.start(program=gone, home=self.home("gone"), port=free_port())
         self.assertIn(str(gone), c.exception.message)
 
+    def test_a_node_program_unpacked_without_its_mode_is_made_runnable(self):
+        bare = self.dir / "bare-node"
+        bare.write_text(STUB)
+        bare.chmod(0o644)
+        port = free_port()
+        node = Unbrowse.start(program=bare, home=self.home("bare"), port=port, env={"STUB_TOKEN": TOKEN})
+        try:
+            self.assertEqual(node.whoami().node, "stub")
+        finally:
+            node.close()
+
     def test_a_node_that_exits_before_it_answers_is_said_with_what_it_wrote(self):
         broken = self.dir / "broken-node"
         broken.write_text(f"#!{sys.executable}\nimport sys\nprint('settings written by a newer node', file=sys.stderr)\nsys.exit(1)\n")
