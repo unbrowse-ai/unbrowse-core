@@ -1329,6 +1329,33 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
     try std.testing.expectEqualStrings("earn_from_use {\"on\":false,\"budget_unb\":null}", a.store.lastLog());
 }
 
+test "Keeping card security codes is off until the owner turns it on, and says what it costs" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2400 });
+    defer t.deinit();
+    a.go(.settings);
+    t.settle(1);
+    // A node from before the setting says nothing of it: off.
+    try std.testing.expect(!a.store.get(.settings).?.keep_card_codes);
+    try std.testing.expect(t.hasText("Off: the vault keeps no code, and you type it at each checkout."));
+    try std.testing.expect(t.hasText(@import("screens/settings.zig").codesCost));
+    // Its own command, never a settings save: the node asks the owner before it goes on.
+    try t.clickText("Keep the codes");
+    try std.testing.expectEqualStrings("keep_card_codes {\"on\":true}", a.store.lastLog());
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"keep_card_codes\":true}");
+    a.store.running_n = 0;
+    t.settle(1);
+    try std.testing.expect(t.hasText(@import("screens/settings.zig").codesCost));
+    try t.clickText("Forget every code and stop keeping them");
+    try std.testing.expectEqualStrings("keep_card_codes {\"on\":false}", a.store.lastLog());
+}
+
 const earnings_some = "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
     "\"serving\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
     "\"verifying\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0.0033,\"held\":0}," ++

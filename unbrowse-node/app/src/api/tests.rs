@@ -203,6 +203,43 @@ async fn only_the_owners_token_takes_over_a_page() {
     assert!(tools.contains("ask_owner"), "an agent can only ask");
 }
 
+/// Keeping card security codes is the owner's alone to turn on (#185): an agent's token, or none, sends neither the
+/// command nor a settings save, no agent tool reaches it, a settings save that names it turns it neither way, and the
+/// owner's own token is asked about it in the node's dialog, which says what keeping codes costs.
+#[tokio::test]
+async fn an_agent_cannot_switch_keeping_card_codes_on() {
+    let _home = store::scratch_home("codes-owner-only");
+    let node = Arc::new(Node {
+        keys: Box::new(unbrowse_core::MemoryStore::default()),
+        identity: std::sync::RwLock::new(None),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain: chain::Chain::default(),
+        chain_error: std::sync::Mutex::new(None),
+        events: Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    let door = Door { node, owner: Arc::new("the-owners-token".into()) };
+    let mut as_agent = HeaderMap::new();
+    as_agent.insert("authorization", "Bearer an-agents-token".parse().unwrap());
+    let on = serde_json::to_value(store::Settings { keep_card_codes: true, ..store::load_settings() }).unwrap();
+    for (cmd, body) in [("keep_card_codes", json!({ "on": true })), ("save_settings", json!({ "settings": on }))] {
+        for headers in [as_agent.clone(), HeaderMap::new()] {
+            let (status, _) = owner_command(State(door.clone()), Path(cmd.into()), headers, Some(Json(body.clone()))).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{cmd}");
+        }
+    }
+    assert!(!store::load_settings().keep_card_codes);
+    assert!(!tools().to_string().contains("keep_card_codes"), "no agent tool reaches it");
+    let asked = crate::commands::asks_the_owner("keep_card_codes", &json!({ "on": true })).expect("turning it on asks the owner");
+    assert!(asked.contains("PCI DSS") && asked.contains("security codes"), "{asked}");
+    assert!(crate::commands::asks_the_owner("keep_card_codes", &json!({ "on": false })).is_none(), "turning it off only asks less");
+    // A save that names it, from a window's stale read or anything else holding the token, leaves it as it was.
+    crate::save_settings(store::Settings { keep_card_codes: true, ..store::load_settings() }).unwrap();
+    assert!(!store::load_settings().keep_card_codes);
+}
+
 fn route(id: &str, site: &str, what: &str, inputs: &[&str]) -> store::Route {
     serde_json::from_value(json!({
         "id": id, "site": site, "what": what, "method": "GET", "path": "/", "root": format!("https://{site}/"),
@@ -1279,7 +1316,7 @@ fn an_mcp_agent_lists_the_vaults_references_as_http_does() {
     let h = home.clone();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
     std::fs::write(home.join("vault.json"), r#"[{"site":"github.com","account":"me","kind":"stored","counter":0,"created":1,"code":true}]"#).unwrap();
-    std::fs::write(home.join("cards.json"), r#"[{"label":"visa","last4":"4242","created":1}]"#).unwrap();
+    std::fs::write(home.join("cards.json"), r#"[{"label":"visa","last4":"4242","created":1,"code":true},{"label":"mc","last4":"4444","created":1}]"#).unwrap();
     let keys = unbrowse_core::MemoryStore::default();
     let id = unbrowse_core::load_or_create(&keys).unwrap();
     let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
@@ -1308,7 +1345,14 @@ fn an_mcp_agent_lists_the_vaults_references_as_http_does() {
     let seen: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(seen, rt.block_on(async { logins_view() }), "the same view GET /v1/logins gives");
     assert_eq!(seen["logins"][0], json!({ "ref": "vault:github.com:me", "site": "github.com", "code": "vault:code:github.com:me" }));
-    assert_eq!((seen["cards"][0]["last4"].clone(), seen["cards"][0]["number"].clone(), seen["cards"][0]["cvv"].clone()), (json!("4242"), json!("vault:card:visa:number"), json!("vault:card:visa:cvv")));
+    // A security code's reference only while the owner keeps them, and only for a card kept with one (#185).
+    assert_eq!((seen["cards"][0]["last4"].clone(), seen["cards"][0]["number"].clone(), seen["cards"][0]["cvv"].clone()), (json!("4242"), json!("vault:card:visa:number"), json!(null)));
+    store::save_settings(&store::Settings { keep_card_codes: true, ..store::load_settings() }).unwrap();
+    let view = logins_view();
+    assert_eq!((view["cards"][0]["cvv"].clone(), view["cards"][1]["cvv"].clone()), (json!("vault:card:visa:cvv"), json!(null)));
+    for card in view["cards"].as_array().unwrap() {
+        crate::apischema::check(&crate::apischema::r("Card"), card, &crate::apischema::types()).unwrap();
+    }
     // An agent with no key gets nothing.
     let refused = call(HeaderMap::new(), json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "unbrowse_logins", "arguments": {} } }));
     assert!(refused.get("error").is_some() && !refused.to_string().contains("vault:"), "{refused}");
@@ -1498,8 +1542,8 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
     let id = unbrowse_core::load_or_create(&keys).unwrap();
     let keep = crate::vault_keep(Ok(&keys as &dyn unbrowse_core::KeyStore)).unwrap();
     assert!(keep.is_sealed(), "a test build seals the vault in its scratch home, never the system's keystore");
-    let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", "123", "Ada Lovelace").unwrap();
-    vault::add_card(&keep, "visa", &card, "You").unwrap();
+    let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", None, "Ada Lovelace").unwrap();
+    vault::add_card(&keep, "visa", &card, false, "You").unwrap();
     let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
     let node = Arc::new(Node {
         keys: Box::new(keys),

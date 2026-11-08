@@ -103,7 +103,10 @@ function answer(req, body) {
       return [200, {
         logins: [{ ref: "vault:example.com:me", site: "example.com" }],
         cards: [{ label: "visa", last4: "4242", number: "vault:card:visa:number", expiry: "vault:card:visa:expiry", month: "vault:card:visa:month",
-          year: "vault:card:visa:year", yy: "vault:card:visa:yy", cvv: "vault:card:visa:cvv", name: "vault:card:visa:name" }],
+          year: "vault:card:visa:year", yy: "vault:card:visa:yy", cvv: "vault:card:visa:cvv", name: "vault:card:visa:name" },
+          // A card kept without its security code, as the vault keeps every card unless the owner chose otherwise.
+          { label: "mc", last4: "4444", number: "vault:card:mc:number", expiry: "vault:card:mc:expiry", month: "vault:card:mc:month",
+            year: "vault:card:mc:year", yy: "vault:card:mc:yy", name: "vault:card:mc:name" }],
       }];
     case "POST /v1/report":
       if (!body.kind || !body.summary) return [400, { error: "unbrowse_report needs kind" }];
@@ -462,7 +465,7 @@ test("the MCP server config points at /mcp with the token", () => {
 test("cards come from the vault as references, never numbers", async () => {
   const cards = await new UnbrowseNode({ token: TOKEN, baseUrl: base }).cards();
   assert.equal(last().url, "/v1/logins");
-  assert.deepEqual(cards.map((c) => [c.label, c.last4, c.number, c.cvv]), [["visa", "4242", "vault:card:visa:number", "vault:card:visa:cvv"]]);
+  assert.deepEqual(cards.map((c) => [c.label, c.last4, c.number, c.cvv]), [["visa", "4242", "vault:card:visa:number", "vault:card:visa:cvv"], ["mc", "4444", "vault:card:mc:number", undefined]]);
 });
 
 test("a report goes in the API's names and comes back saying it was scrubbed and queued", async () => {
