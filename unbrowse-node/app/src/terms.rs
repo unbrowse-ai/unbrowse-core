@@ -148,6 +148,14 @@ mod tests {
         document.lines().find_map(|l| l.strip_prefix("Version ")).and_then(|l| l.split('.').next()).expect("a document says its version")
     }
 
+    /// The node joins only once its owner has answered (`standing`), so terms saying it joins when it runs describe a
+    /// node this isn't. On a machine with no window the answer is `terms accept`, which the node names when it waits.
+    #[test]
+    fn the_terms_say_the_node_waits_for_its_owners_answer() {
+        assert!(due().contains("`unbrowse-node terms accept`"));
+        assert!(TERMS.contains("`unbrowse-node terms accept`"), "TERMS.md names how an owner with no window answers");
+    }
+
     #[test]
     fn the_version_asked_about_is_the_latest_the_documents_carry() {
         assert_eq!(TERMS_VERSION, version_of(TERMS).max(version_of(PRIVACY)));
