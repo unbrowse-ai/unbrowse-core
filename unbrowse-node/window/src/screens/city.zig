@@ -166,13 +166,13 @@ const Pen = struct {
         if (line) |l| d = d.border(l).borderW(@max(1, 1.6 * p.k));
         d.end();
     }
-    /// A short label centred on `x`, in the street's units like the rest: it shrinks with the city, as the web
-    /// window's text inside its drawing does, so neighbours never overlap.
+    /// A short label centred on `x`, in the street's units like the rest: it shrinks with the city, so neighbours never
+    /// overlap, but never below 10 px, the smallest the window draws text at that must be read.
     fn label(p: Pen, x: f32, y: f32, s: []const u8, color: ui.Color, size: f32) void {
         const half: f32 = 80;
         const d = p.box(x - half, y - 14, half * 2, 18).center();
         defer d.end();
-        ui.text(p.c, s, .{ .size = @max(7.5, size * p.k * 1.15), .color = color });
+        ui.text(p.c, s, .{ .size = @max(10, size * p.k * 1.15), .color = color });
     }
 };
 

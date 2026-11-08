@@ -8,7 +8,8 @@ The window is native on every platform: `unbrowse-node/window`, Zig on nanoui.
 
 ## The screens
 
-The sidebar, in order (`window/src/app.zig` `screen_labels`):
+The sidebar, in order (`window/src/app.zig` `screen_labels`); ⌘1 to ⌘9 and ⌘0 open them in that order (Ctrl off a Mac),
+⌘F finds a route on My routes, and ⌘R reads everything from the node again:
 
 | Screen | What it holds | Code |
 |---|---|---|
@@ -16,9 +17,9 @@ The sidebar, in order (`window/src/app.zig` `screen_labels`):
 | **Live** | A walk as it happens: the browser's pictures, the calls weighed against the goal and the one kept, with what picked it; a heal's re-walk too | `screens/live.zig`, `kept.zig` |
 | **Browser** | The node's browsers, one per site agents use. Click and type on the live picture to sign in, enter a code or pass a check | `screens/hands.zig` |
 | **My routes** | Every route this node knows, with its inputs, last call and standing (`Not listed`, `Listed, held here`, …). Try one, list one, delete one | `screens/routes.zig` |
-| **Money** | Your **Balance**, one number in dollars, with **Add funds**, or "Add $X to start" while it is too low to start; each agent's daily limit and what it spent today; earnings as **Available**, **On hold** (14 days) and the **Security hold** in UNB points, with **Cash out**, which sends what is available to your account; the **agent keys** (New agent key, Revoke). Network fees come out of the same balance. In test mode, Add test funds sits beside Add funds. **Advanced**: where the balance sits, what was earned by day and from where, the security hold, your fee, the deposit and withdrawing it, the node's address and your linked account; in a dev build, Advance a day. The backup key and restoring from it are in Settings, Security | `screens/wallet.zig` |
+| **Money** | Your **Balance**, one number in dollars, with **Add funds**, or "Add $X to start" while it is too low to start; what agents spent today, in a line, with **Agent keys** to manage them; earnings as **Available**, **On hold** (14 days) and the **Security hold** in UNB points, with **Cash out**, which sends what is available to your account. Network fees come out of the same balance. In test mode, Add test funds sits beside Add funds. **Advanced**: where the balance sits, what was earned by day and from where, the security hold, your fee, the deposit and withdrawing it, the node's address and your linked account; in a dev build, Advance a day. The backup key and restoring from it are in Settings, Security | `screens/wallet.zig` |
 | **Vault** | Logins (add, rotate, remove, a one-time code key, import passwords) and the live sessions on this node (import a site's session, forget one) | `screens/vault.zig` |
-| **Agent access** | The agents that can reach this node, each key's daily limit and expiry, and how an agent connects, with example requests to copy | `screens/access.zig` |
+| **Agent access** | The agent keys: each one's daily limit and what it spent today, **Add agent** and **Revoke**; and how an agent connects, with example requests to copy | `screens/access.zig`, `wallet.zig` `keys` |
 | **Activity** | Every call, walk and payment, with its result and its reference. Export it as CSV | `screens/activity.zig` |
 | **Leaderboard** | Contributors ranked by the paid fetches their routes served, counted from the network's listings and the usage it collected | `screens/board.zig` |
 | **Settings** | Pause, map while browsing, the peer network, private networks, serving routes for others, updates, the API port, sharing, the per-fetch maximum, the linked wallet, the backup key, the browser, excluded sites. Each control saves itself ([node-settings.md](../reference/node-settings.md)) | `screens/settings.zig` |

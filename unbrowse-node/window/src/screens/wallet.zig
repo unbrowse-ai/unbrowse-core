@@ -79,7 +79,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     // Above the fold: past that date agents quietly pay from this node's own balance instead.
     renewBanner(a, c);
-    keys(a, c, m);
+    agentsSummary(a, c, m);
     earningsSummary(a, c, m);
     advancedFold(a, c);
     if (!a.money_advanced) return;
@@ -549,9 +549,24 @@ const key_cols = [_]look.Col{
     .{ .name = "", .w = 72, .end = true },
 };
 
-/// Each agent with its daily limit and what it spent today, as `money` says; add one, or remove one.
-fn keys(a: *App, c: *ui.Context, m: types.Money) void {
+/// What agents spent today, in a line; their keys are kept on Agent access.
+fn agentsSummary(a: *App, c: *ui.Context, m: types.Money) void {
     const fa = c.alloc();
+    var n: f64 = 0;
+    for (a.store.list(.agents_list)) |ag| n += @floatFromInt(@intFromBool(!ag.revoked and ag.expires > a.now));
+    var spent: f64 = 0;
+    for (m.agents) |x| spent += num(x.spent_today);
+    const r = ui.div(c).row().wFull().gap(12).itemsCenter();
+    defer r.end();
+    look.body(c, if (n == 0) "No agents can reach this node yet." else c.print("{s} spent {s} today, each within its daily limit.", .{ fmt.plural(fa, n, "agent"), dollars(c, c.print("{d:.2}", .{spent})) }));
+    ui.spacer(c);
+    if (look.secondary(c, "Agent keys", .{})) a.go(.access);
+}
+
+/// Each agent with its daily limit and what it spent today, as `money` says; add one, or revoke one. On Agent access.
+pub fn keys(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const m = a.store.get(.money) orelse types.Money{};
     const agents = a.store.list(.agents_list);
     var live: f64 = 0;
     var usable: f64 = 0;
@@ -594,7 +609,7 @@ fn keys(a: *App, c: *ui.Context, m: types.Money) void {
         }
         const cell = look.cellBox(c, key_cols[3]);
         defer cell.end();
-        if (look.ghost(c, "Remove", .{})) {
+        if (look.ghost(c, "Revoke", .{})) {
             a.open(.revoke);
             a.index = ag.index;
             a.target.set(ag.name);
@@ -730,13 +745,13 @@ fn newKey(a: *App, c: *ui.Context) void {
 
 fn revoke(a: *App, c: *ui.Context) void {
     const name = a.target.get();
-    const d = kit.dialog(c, "revoke", &a.dialog_open, .{ .title = c.print("Remove {s}?", .{name}), .description = "It stops working at once. What it already used is still paid; nothing it asks for after is.", .ok = "", .cancel = "" }) orelse return;
+    const d = kit.dialog(c, "revoke", &a.dialog_open, .{ .title = c.print("Revoke {s}?", .{name}), .description = "It stops working at once. What it already used is still paid; nothing it asks for after is.", .ok = "", .cancel = "" }) orelse return;
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
         const f = footer(c);
         defer f.end();
         if (look.secondary(c, "Keep the key", .{ .size = .md })) a.close();
-        if (look.danger(c, c.print("Remove {s}", .{name}), .{ .loading = a.store.isBusy("revoke") })) a.store.actWith(.close, "revoke", "agent_revoke", .{ .index = a.index });
+        if (look.danger(c, c.print("Revoke {s}", .{name}), .{ .loading = a.store.isBusy("revoke") })) a.store.actWith(.close, "revoke", "agent_revoke", .{ .index = a.index });
     }
     _ = d.end();
 }

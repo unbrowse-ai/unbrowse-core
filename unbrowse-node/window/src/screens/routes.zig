@@ -103,6 +103,10 @@ fn search(a: *App, c: *ui.Context) void {
     const r = ui.div(c).row().wFull().gap(8).itemsCenter();
     defer r.end();
     ui.key(c, "routes-search");
+    if (a.routes_find) {
+        c.focus = c.peekId(null);
+        a.routes_find = false;
+    }
     if (ui.textField(c, &a.routes_query, .{ .width = .{ .px = 420 }, .placeholder = "Search by what a route does, its site, path or inputs" }).changed) a.routes_page = 0;
     if (a.routes_query.len > 0 and look.ghost(c, "Clear", .{ .size = .sm })) {
         a.routes_query.clear();
@@ -147,6 +151,8 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
             if (r.browser_assisted) ", one step in the browser" else "",
             if (r.provisional) ", one sighting so far" else "",
         }), .{ .size = 11.5, .color = x.text3 });
+        // Why the last call failed, in a line: Try it calls it again with its inputs.
+        if (r.broken()) ui.text(c, look.clipTo(c, r.stats.last_error orelse "", 160), .{ .size = 11.5, .color = x.fail_text, .wrap = true });
     }
     {
         const cell = look.cellBox(c, cols[1]);
@@ -211,7 +217,7 @@ fn shareOf(a: *App, id: []const u8) ?types.ShareRoute {
 
 /// Whether the route is shared, why it waits if it isn't yet, and a toggle to share it or keep it off.
 fn sharing(a: *App, c: *ui.Context, id: []const u8) void {
-    const r = shareOf(a, id) orelse return look.figure(c, "…", true);
+    const r = shareOf(a, id) orelse return look.figure(c, "Reading\u{2026}", true);
     const w = struct {
         status: look.Status,
         word: []const u8,

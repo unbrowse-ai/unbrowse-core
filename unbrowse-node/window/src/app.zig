@@ -90,6 +90,8 @@ pub const App = struct {
     /// My routes: what the owner searches them for, and the page of what it finds shown, from 0.
     routes_query: ui.TextBuffer = .{},
     routes_page: usize = 0,
+    /// Command-F was pressed: the search takes the keys when it is next drawn.
+    routes_find: bool = false,
     exclude: ui.TextBuffer = .{},
     port_field: ui.TextBuffer = .{},
     port_seen: Text = .{},
@@ -150,12 +152,12 @@ pub const App = struct {
 
     fn wants(s: Screen) []const Res {
         return switch (s) {
-            .node => &.{ .routes, .sites, .activity, .wallet, .agents_spend, .agents_list, .money, .link_status },
+            .node => &.{ .routes, .sites, .activity, .wallet, .agents_spend, .agents_list, .money, .link_status, .hands },
             .live => &.{.routes},
             .hands => &.{.hands},
             .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet, .share_status },
             .activity => &.{.activity},
-            .access => &.{.agents_list},
+            .access => &.{ .agents_list, .money },
             .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .owner_nodes },
             .vault => &.{ .sessions, .vault_list, .card_limits },
             .board => &.{ .board, .entries, .wallet },
