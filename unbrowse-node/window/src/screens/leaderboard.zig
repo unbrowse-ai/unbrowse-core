@@ -65,7 +65,7 @@ pub fn view(a: *App, c: *ui.Context) void {
             }
             const cell = look.cellBox(c, cols[5]);
             defer cell.end();
-            look.figure(c, c.print("${s}", .{fmt.usdcd(fa, r.pooled, 3)}), false);
+            look.figure(c, fmt.usd(fa, r.pooled, 3), false);
         }
     }
     look.small(c, "Past amounts only, never a projection. Ranking counts paid fetches that passed; stake and holdings never enter it. Into pools is what their paid fetches put into their routes' stake pools.");
@@ -143,7 +143,7 @@ fn entries(a: *App, c: *ui.Context) void {
                 }
                 const cell = look.cellBox(c, entry_cols[5]);
                 defer cell.end();
-                look.figure(c, c.print("${s}", .{fmt.usdcd(fa, e.fee, 3)}), false);
+                look.figure(c, fmt.usd(fa, e.fee, 3), false);
             }
         }
     }

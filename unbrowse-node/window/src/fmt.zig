@@ -1,7 +1,7 @@
 //! Figures as the screens show them (lib/money.ts): amounts of USDC (fees,
 //! deposits, caps, earnings) and of UNB (stake) with thousands separators,
-//! dollars, percentages, "3 min ago", dates and short addresses. Each names
-//! its token, so a screen never shows one token's amount as the other's.
+//! dollars, percentages, "3 min ago", dates and short addresses. Amounts are
+//! plain f64: the formatter's name says which token a call site means.
 //! Each writes into the frame's memory through `c.print`-like allocation.
 const std = @import("std");
 
@@ -45,8 +45,9 @@ pub fn signed(a: std.mem.Allocator, n: f64) []const u8 {
     return std.fmt.allocPrint(a, "{s}{s}", .{ if (n < 0) "-" else "+", s }) catch "";
 }
 
-pub fn usd(a: std.mem.Allocator, n: f64) []const u8 {
-    return std.fmt.allocPrint(a, "${s}", .{fixed(a, n, 2)}) catch "";
+/// Dollars, "$1.25", to `decimals` places.
+pub fn usd(a: std.mem.Allocator, n: f64, decimals: u8) []const u8 {
+    return std.fmt.allocPrint(a, "${s}", .{fixed(a, n, decimals)}) catch "";
 }
 
 pub fn pct(a: std.mem.Allocator, n: f64, decimals: u8) []const u8 {
@@ -164,7 +165,8 @@ test "figures" {
     try std.testing.expectEqualStrings("-1,000", fixed(a, -1000, 0));
     try std.testing.expectEqualStrings("999", count(a, 999));
     try std.testing.expectEqualStrings("+0.50", signed(a, 0.5));
-    try std.testing.expectEqualStrings("$25.00", usd(a, 25));
+    try std.testing.expectEqualStrings("$25.00", usd(a, 25, 2));
+    try std.testing.expectEqualStrings("$0.015", usd(a, 0.015, 3));
     try std.testing.expectEqualStrings("3 min ago", ago(a, 1000, 1000 + 180));
     try std.testing.expectEqualStrings("0xabcd…7890", short(a, "0xabcdef1234567890"));
     offset = 0;
