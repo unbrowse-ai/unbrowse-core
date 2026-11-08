@@ -121,8 +121,13 @@ pub const most_shown = 600;
 
 /// `s`, or its first `most_shown` bytes cut where a character starts, with "…".
 pub fn clip(c: *ui.Context, s: []const u8) []const u8 {
-    if (s.len <= most_shown) return s;
-    var end: usize = most_shown;
+    return clipTo(c, s, most_shown);
+}
+
+/// `s`, or its first `n` bytes cut where a character starts, with "…": a reason short enough for one line of a row.
+pub fn clipTo(c: *ui.Context, s: []const u8, n: usize) []const u8 {
+    if (s.len <= n) return s;
+    var end: usize = n;
     while (end > 0 and s[end] & 0xC0 == 0x80) end -= 1;
     return c.print("{s}\u{2026}", .{s[0..end]});
 }
@@ -405,7 +410,8 @@ pub fn bars(c: *ui.Context, values: []const f64, labels: []const []const u8, hei
     defer r.end();
     for (values, 0..) |v, i| {
         ui.key(c, c.print("bar-{d}", .{i}));
-        const col = ui.div(c).column().grow().gap(4).itemsCenter();
+        // A few days are a few bars, not slabs across the panel.
+        const col = ui.div(c).column().grow().maxW(56).gap(4).itemsCenter();
         defer col.end();
         const h: f32 = @floatCast(@max(2, v / top * height));
         const b = ui.div(c).wFull().h(h).rounded(3).bg(Color.hex(0x7ea4ff));

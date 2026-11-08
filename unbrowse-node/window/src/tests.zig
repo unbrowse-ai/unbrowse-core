@@ -248,7 +248,7 @@ test "a field follows the node until the owner types in it" {
     try std.testing.expectEqualStrings("0.7", field.text());
 }
 
-test "an expired agent key says so on Money" {
+test "an expired agent key says so on Agent access, and Money sends the owner there" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -262,6 +262,12 @@ test "an expired agent key says so on Money" {
     a.go(.wallet);
     a.now = 1000;
     t.settle(1);
+    // Money says what agents spent in a line; the keys are on Agent access.
+    try std.testing.expect(t.hasText("No agents can reach this node yet."));
+    try std.testing.expect(!t.hasText("Old key"));
+    try t.clickText("Agent keys");
+    t.settle(1);
+    try std.testing.expectEqual(@import("app.zig").Screen.access, a.screen);
     try std.testing.expect(t.hasText("Old key"));
     try std.testing.expect(t.containsText("Expired: this key is refused"));
 }
@@ -551,7 +557,7 @@ test "a new agent key's setup is shown once and wiped on close" {
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1500 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.access);
     t.settle(1);
     try t.clickText("Add agent");
     t.settle(1);
@@ -1637,4 +1643,83 @@ test "a failing route's error as long as a page is shown cut short, so the Node 
         .text => |tx| try std.testing.expect(tx.str.len <= most + "\u{2026}".len),
         else => {},
     };
+}
+
+test "an agent waiting on the owner leads Needs a look on the Node screen, with its time left and Open" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.now = 1000;
+    a.store.put(.hands, "{\"browsers\":[],\"asks\":[{\"id\":\"k1\",\"site\":\"linkedin.com\",\"why\":\"sign in to LinkedIn\",\"agent\":\"Claude Code\",\"asked_at\":990,\"expires_at\":1290}],\"watching\":null}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
+    defer t.deinit();
+    a.go(.node);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Claude Code asks you to sign in to LinkedIn"));
+    try std.testing.expect(t.hasText("On linkedin.com. Waits 4:50 more"));
+    // Above the fold: the ask sits in the first row, beside the city.
+    const ask = t.findText("Claude Code asks you to sign in to LinkedIn").?;
+    try std.testing.expect(ask.y + ask.h < 900);
+    // The broken route of the canned data follows it, and the count holds both.
+    try std.testing.expect(t.containsText("search npm packages failed its last call"));
+    try std.testing.expect(t.hasText("2"));
+    snap(&t, "test-node-ask");
+    try t.clickText("Open");
+    t.settle(1);
+    try std.testing.expectEqual(@import("app.zig").Screen.hands, a.screen);
+}
+
+test "Command with a digit opens that screen, Command-F finds a route, and a dialog keeps its keys" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
+    defer t.deinit();
+    const Screen = @import("app.zig").Screen;
+    t.settle(1);
+    try std.testing.expect(t.shortcut(.{ .key = '5', .cmd = true }));
+    try std.testing.expectEqual(Screen.wallet, a.screen);
+    try std.testing.expect(t.shortcut(.{ .key = '0', .cmd = true }));
+    try std.testing.expectEqual(Screen.settings, a.screen);
+    // Command-F: to My routes, and typing goes into its search.
+    try std.testing.expect(t.shortcut(.{ .key = 'f', .cmd = true }));
+    t.settle(1);
+    try std.testing.expectEqual(Screen.routes, a.screen);
+    t.typeText("npm");
+    t.settle(1);
+    try std.testing.expectEqualStrings("npm", a.routes_query.text());
+    try std.testing.expect(t.hasText("1 of 2"));
+    // With a dialog open, Command-1 is the dialog's, not a screen change.
+    try t.clickText("Try it");
+    t.settle(1);
+    try std.testing.expect(a.dialog_open);
+    _ = t.shortcut(.{ .key = '1', .cmd = true });
+    try std.testing.expectEqual(Screen.routes, a.screen);
+}
+
+test "a failed route says why in a line and offers Try it, from the Node screen and from My routes" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
+    defer t.deinit();
+    a.go(.node);
+    t.settle(1);
+    try std.testing.expect(t.hasText("the target answered, but not in the recorded shape"));
+    try t.clickText("Try it");
+    t.settle(1);
+    // The route's own dialog, on My routes, where the reason shows under its name too.
+    try std.testing.expectEqual(@import("app.zig").Screen.routes, a.screen);
+    try std.testing.expect(a.dialog_open);
+    try std.testing.expect(t.hasText("Call the route"));
+    try std.testing.expect(t.hasText("the target answered, but not in the recorded shape"));
 }
