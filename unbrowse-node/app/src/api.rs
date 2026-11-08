@@ -344,7 +344,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/routes/{id}/judge",
         renamed: &[("id", "route_id")],
-        description: "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page: what you searched is yours, not the page, so a verdict on one search holds for every value the route takes there. Bounties (spec §88): when a call's result.bounties asks, answer in a call of its own: intent (an intent_id from bounties.judge) with verdict right when this route does that intent, and the node reports it for the bounty; or bounty and report (from bounties.release, in the reply to your own call to the reported entry) with verdict right when the answer you got from it does your owner's bounty, or wrong when it doesn't: the node asks your owner, and releases the bounty to the builder or declines the report only on their yes. Never call a reported entry only to answer: calls are paid. Each is asked once.",
+        description: "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page: what you searched is yours, not the page, so a verdict on one search holds for every value the route takes there.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -354,24 +354,14 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "why": { "type": "string", "description": "What you saw, in a line, for the owner to read: e.g. 'no listings: the page opened on the Certified tab'. Needed with verdict wrong and url." },
                 "what": { "type": "string", "description": "What the route's answer really is, in plain words, when its name says something else." },
                 "fields": { "type": "array", "items": { "type": "string" }, "description": "The paths in the answer that are what you asked for (e.g. [\"items[].title\", \"items[].price\"]): kept as the route's default fields." },
-                "writes": { "type": "boolean", "description": "true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true." },
-                "intent": { "type": "string", "description": "A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)." },
-                "bounty": { "type": "integer", "description": "Your owner's bounty, from result.bounties.release, with report: verdict right says the reported route's answer does its intent, wrong that it doesn't; the node releases or declines only on your owner's yes." },
-                "report": { "type": "integer", "description": "The report on that bounty, with bounty." }
+                "writes": { "type": "boolean", "description": "true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true." }
             },
             "required": ["route_id", "verdict"]
         }),
-        returns: || json!({ "anyOf": [r("JudgeResult"), r("BountyAnswer")] }),
+        returns: || r("JudgeResult"),
         sdk: &["judge"],
         cli: "judge",
-        run: |node, a, args| {
-            Box::pin(async move {
-                match crate::autobounty::is_answer(&args) {
-                    true => crate::autobounty::answer(node, a, &args).await,
-                    false => do_judge(a, &args),
-                }
-            })
-        },
+        run: |_, a, args| Box::pin(async move { do_judge(a, &args) }),
     },
     Primitive {
         tool: "unbrowse_verify_candidates",
@@ -489,11 +479,7 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
         return Err((StatusCode::BAD_REQUEST, format!("{} needs {k}", p.tool)));
     }
     let started = std::time::Instant::now();
-    let mut r = (p.run)(node, a, args.clone()).await;
-    // What the node asks the agent about bounties, beside a passed call's answer (spec §88).
-    if let Ok(v) = &mut r {
-        crate::autobounty::attach(p.tool, &args, a.index, v);
-    }
+    let r = (p.run)(node, a, args.clone()).await;
     if let Some(t) = telemetry::tool(counted_as) {
         telemetry::tool_call(t, started.elapsed(), &r);
     }
@@ -566,7 +552,7 @@ pub(crate) fn manifest() -> Value {
     json!({
         "about": "The node's API, written from PRIMITIVES in app/src/api.rs (the agent API), OWNER_COMMANDS in app/src/commands.rs (the owner's) and the types in app/src/apischema.rs: rewrite it with UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current. The tests of unb and of both SDKs read it, so a primitive added there fails them until each has it.",
         "version": 2,
-        "local": { "default_port": crate::store::DEFAULT_API_PORT, "call_wait_secs": CALL_WAIT_SECS, "bounty_unit_unb": crate::chain::BOUNTY_UNIT },
+        "local": { "default_port": crate::store::DEFAULT_API_PORT, "call_wait_secs": CALL_WAIT_SECS },
         "errors": ERRORS.iter().map(|(code, status, class, means)| json!({ "code": code, "status": status, "class": class, "means": means })).collect::<Vec<_>>(),
         "types": crate::apischema::types(),
         "primitives": PRIMITIVES.iter().map(|p| {

@@ -6,7 +6,6 @@ mod api;
 mod apischema;
 mod applinks;
 mod arc;
-mod autobounty;
 mod autolist;
 mod autostake;
 mod browse;
@@ -1486,9 +1485,7 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
 /// nodes' agents sent for calls this node served, and those it holds as a watchtower: now, when the owner asks, or once
 /// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due
-/// (`chain::burn_batch`), and then buys UNB for the bounties of routes whose income waited for stake
-/// (`chain::fund_bounties`). One claim that fails
-/// doesn't hold up the others: each is tried, and the first failure is reported after.
+/// (`chain::burn_batch`). One claim that fails doesn't hold up the others: each is tried, and the first failure is reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
     let mut n = 0;
@@ -1510,10 +1507,6 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     count(watchtower::claim_watched(node, when).await);
     // The burn batch is no claim, so it isn't counted, but its failure is said like one.
     if let Err(e) = chain::burn_batch(&node.chain, node.key()?, when).await {
-        failed.get_or_insert(e);
-    }
-    // Income a route earned while no stake counted there goes to its bounty (docs/STAKE-ROUTES.md rule 6).
-    if let Err(e) = chain::fund_bounties(&node.chain, node.key()?, when).await {
         failed.get_or_insert(e);
     }
     if n > 0 {
@@ -3540,8 +3533,6 @@ async fn claim_loop(n: &Arc<Node>) {
         share::watch(n).await;
         share::trim(n).await;
         autolist::tick(n).await;
-        // Bounty reports, releases and answers the owner's agent judged, and declines before a window ends (spec §88).
-        autobounty::pass(n).await;
         // Roots for listings that wait on the reserve's poster, and, on the poster, its root when one is due (R2.20).
         reserve::tick(n).await;
         // Stake that finished cooling off its routes (R6.24), one epoch, comes back with no word from the owner.
@@ -3794,12 +3785,6 @@ fn main() {
                     async move {
                         loop {
                             agents::keep_granted(&n).await;
-                            // A copy's credit goes final a week after its first paid use: an hourly look is ample.
-                            if let Ok(keys) = n.key() {
-                                if let Err(e) = listing::contest(&n.chain, keys).await {
-                                    eprintln!("listing: contesting a credit: {e}");
-                                }
-                            }
                             tokio::select! {
                                 _ = tokio::time::sleep(std::time::Duration::from_secs(3_600)) => {}
                                 _ = link::SIGNED_IN.notified() => {}

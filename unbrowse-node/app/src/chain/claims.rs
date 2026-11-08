@@ -62,85 +62,6 @@ const BATCH_MARGIN_BPS: u64 = 1_000;
 /// the 250,000 the contract repays (`BATCH_GAS` in `LeanSettlement.sol`).
 pub(super) const BURN_BATCH_GAS: u64 = 400_000;
 
-/// Routes whose pools may hold income for their bounties, by Settlement: the routes of every `Pooled` log read so far,
-/// and the block read to. Kept for the run, so each pass reads only the blocks since the last.
-static POOLED: std::sync::Mutex<Vec<(Address, u64, std::collections::BTreeSet<FixedBytes<32>>)>> = std::sync::Mutex::new(Vec::new());
-
-/// The most routes one pass funds: each is a swap the node pays the gas of.
-const FUND_PER_PASS: usize = 4;
-
-/// Buys UNB for each route's bounty with the income its pool holds because no stake counted there when it was paid
-/// (`fundBounty`, docs/STAKE-ROUTES.md rule 6), run beside the burn batch. Anyone may, and nothing repays the caller,
-/// so the node sends one only where the route holds enough that the gas is at most `CLAIM_GAS_SHARE` of it, at most
-/// `FUND_PER_PASS` a pass, and, when `when` is `Worth`, past its own point in the epoch as the burn batch is
-/// (`burn_offset`), so that nodes don't all send the same one. A swap the pool can't make yet is left for a later pass.
-/// Answers the transactions sent.
-pub async fn fund_bounties(chain: &Chain, keys: &(dyn KeyStore + Sync), when: ClaimWhen) -> Result<Vec<String>, String> {
-    use alloy::sol_types::SolEvent;
-    let d = chain.deployed()?;
-    if d.bounties.is_none() {
-        return Ok(Vec::new());
-    }
-    let p = as_signer(owner_signer(keys)?).await?;
-    let me = p.default_signer_address();
-    let s = LeanSettlement::new(d.settlement, &p);
-    if let ClaimWhen::Worth(_) = when {
-        let length: u64 = s.epochLength().call().await.map_err(|e| e.to_string())?;
-        let at = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
-        if at % length.max(1) < burn_offset(me, length) {
-            return Ok(Vec::new());
-        }
-    }
-    let st_addr = stakes_of(&p, &d).await?;
-    let head = p.get_block_number().await.map_err(|e| e.to_string())?;
-    let from = POOLED.locked().iter().find(|(a, ..)| *a == d.settlement).map(|(_, b, _)| b + 1).unwrap_or(d.block);
-    let mut found = std::collections::BTreeSet::new();
-    if from <= head {
-        let f = alloy::rpc::types::Filter::new().address(st_addr).event_signature(RouteStakes::Pooled::SIGNATURE_HASH);
-        for l in logs(&p, f, from, Some(head)).await? {
-            if let Ok(ev) = RouteStakes::Pooled::decode_log(&l.inner) {
-                found.insert(ev.route);
-            }
-        }
-    }
-    let routes = {
-        let mut all = POOLED.locked();
-        if !all.iter().any(|(a, ..)| *a == d.settlement) {
-            all.push((d.settlement, 0, Default::default()));
-        }
-        let kept = all.iter_mut().find(|(a, ..)| *a == d.settlement).expect("just added");
-        kept.1 = head.max(kept.1);
-        kept.2.extend(found);
-        kept.2.clone()
-    };
-    let st = RouteStakes::new(st_addr, &p);
-    let price = gas_price(&p).await?;
-    let mut txs = Vec::new();
-    for r in routes {
-        if txs.len() >= FUND_PER_PASS {
-            break;
-        }
-        let idle = st.idleOf(r).call().await.map_err(|e| e.to_string())?;
-        if idle.is_zero() {
-            // Funded, by this node or another: it is read again only if a new line pools there.
-            if let Some((.., set)) = POOLED.locked().iter_mut().find(|(a, ..)| *a == d.settlement) {
-                set.remove(&r);
-            }
-            continue;
-        }
-        let call = s.fundBounty(r);
-        // A swap the pool can't make yet reverts (`Refused`): the USDC waits.
-        let Ok(gas) = call.estimate_gas().await else { continue };
-        if gas_f(U256::from(price) * U256::from(gas)) > CLAIM_GAS_SHARE * d.usdc_f(idle) {
-            continue;
-        }
-        let tx = send!(call, "funding a route's bounty");
-        log("Bought UNB for a route's bounty", "claim", None, &tx, Some("Income the route earned while no stake counted there, for the next repair bounty on it".into()));
-        txs.push(tx);
-    }
-    Ok(txs)
-}
-
 /// How far into an epoch of `length` seconds the claim loop lets `me` run the burn batch: a point in its first half,
 /// drawn from the address, so that nodes spread out and one has usually run it before the next would.
 pub fn burn_offset(me: Address, length: u64) -> u64 {
@@ -168,11 +89,6 @@ pub struct Receipt {
     /// none.
     #[serde(default)]
     pub holders: Option<Vec<Address>>,
-    /// The bounty stake and the report on it this line names, when the payer's call is its named call (R3.14, R8.26):
-    /// written with the line, before any voucher covers it, and never changed. None names nothing, as every line kept
-    /// from before did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bounty: Option<[u64; 2]>,
 }
 
 pub(super) fn receipts_path(agent: u32, epoch: u64) -> PathBuf {
@@ -255,17 +171,13 @@ impl Reserved {
     /// within the free-failure cap and charged in full past it (R4.20, R4.22), so it keeps the room the call took. The
     /// place is given back either way. It is the only line a node writes: a route it learned itself is free to its own
     /// agents.
-    pub fn network_line(self, entry: FixedBytes<32>, server: Option<Address>, passed: bool) -> Result<Receipt, String> {
-        self.named_line(entry, server, passed, None)
-    }
-
-    /// The same, naming bounty stake `bounty.0` and report `bounty.1` on it when set: the line is then the payer's
-    /// named call, which releases the stake once it is claimed, if it counts (R8.26, R4.33).
-    pub fn named_line(mut self, entry: FixedBytes<32>, server: Option<Address>, passed: bool, bounty: Option<[u64; 2]>) -> Result<Receipt, String> {
+    /// A line names no bounty: the payer's own counting line releases its pledge on the entry's site when it is
+    /// claimed, whatever it says.
+    pub fn network_line(mut self, entry: FixedBytes<32>, server: Option<Address>, passed: bool) -> Result<Receipt, String> {
         self.open = false;
         let _one = ledger();
         self.give_back();
-        let written = write_line(self.agent, self.epoch, entry, server.into_iter().collect(), self.amount, passed, bounty, self.spent, self.cap, self.deposit);
+        let written = write_line(self.agent, self.epoch, entry, server.into_iter().collect(), self.amount, passed, self.spent, self.cap, self.deposit);
         // The place was taken under the same lock before the call reached the site, so the cap and the deposit can't
         // refuse its line now: only a receipt file that can't be read or written can.
         if let Err(e) = &written {
@@ -382,7 +294,6 @@ pub(super) fn write_line(
     holders: Vec<Address>,
     amount: f64,
     passed: bool,
-    bounty: Option<[u64; 2]>,
     spent: f64,
     cap: f64,
     deposit: f64,
@@ -402,7 +313,6 @@ pub(super) fn write_line(
         at: store::now(),
         entry: Some(entry),
         holders: Some(holders),
-        bounty,
     };
     all.push(r.clone());
     // A line is written only within the cap as it stands now (an owner may have lowered the cap under lines signed
@@ -427,16 +337,15 @@ pub(super) fn line_of(r: &Receipt, decimals: u8) -> LeanSettlement::Line {
         amount: usdc_fee_units(r.amount, decimals),
         passed: r.passed,
         holders: r.holders.clone().unwrap_or_default(),
-        bounty: r.bounty.map_or(U256::ZERO, |[id, rid]| super::naming(id, rid)),
     }
 }
 
 /// The Merkle leaf the contract computes for a line (`lineLeaf`): OpenZeppelin's double hash over the line, with
-/// the holders packed as 32-byte words and the bounty it names last, so the voucher's signature covers the naming.
+/// the holders packed as 32-byte words.
 pub fn line_leaf(l: &LeanSettlement::Line) -> FixedBytes<32> {
     use alloy::sol_types::SolValue;
     let packed: Vec<u8> = l.holders.iter().flat_map(|h| h.into_word().0).collect();
-    keccak256(keccak256((l.index, l.entryId, l.amount, l.passed, keccak256(&packed), l.bounty).abi_encode_params()))
+    keccak256(keccak256((l.index, l.entryId, l.amount, l.passed, keccak256(&packed)).abi_encode_params()))
 }
 
 /// Submits this node's own passed, unclaimed lines on `entry` in agent `agent`'s stream for `epoch` as checks (R6.29):
@@ -490,7 +399,7 @@ pub async fn check_lines(
         if !lines[i].passed || lines[i].claimed || r.entryId != entry || r.amount < price {
             continue;
         }
-        let fl = Checks::Line { index: r.index, entryId: r.entryId, amount: r.amount, passed: r.passed, holders: r.holders.clone(), bounty: r.bounty };
+        let fl = Checks::Line { index: r.index, entryId: r.entryId, amount: r.amount, passed: r.passed, holders: r.holders.clone() };
         let call = checks.check(fv.clone(), run.sig.clone(), fl, run.proofs[i].clone(), staker, staker_sig.clone(), l.clone(), lsig.clone(), terms.clone());
         if call.call().await.is_err() {
             continue;
@@ -564,7 +473,7 @@ impl Claim {
     }
 
     fn listings_line(l: &LeanSettlement::Line) -> ListingsDigest::Line {
-        ListingsDigest::Line { index: l.index, entryId: l.entryId, amount: l.amount, passed: l.passed, holders: l.holders.clone(), bounty: l.bounty }
+        ListingsDigest::Line { index: l.index, entryId: l.entryId, amount: l.amount, passed: l.passed, holders: l.holders.clone() }
     }
 
     /// Whether the chain would take it now.
@@ -750,13 +659,14 @@ impl ClaimGas {
 
 /// The node's claim gas model, measured: the receipts' `gasUsed` of claims the node itself sent on local Anvil
 /// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above
-/// it). Measured on 8 November 2026, each line's whole contributor share going to its route's pool and each naming one
-/// server: 180,176 gas for 1 line, 700,459 for 10 and 2,485,646 for 40 (about 59,100 a line); 10 lines on ten routes
-/// of ten contributors, 969,433, some 30,000 for each earner past the first two. The model sits 0.1% to 2.4% above
-/// each. An earner's very first claim writes its storage fresh and costs about 208,000 more, once each; the model leaves
-/// that out, and the write's own estimate, checked as it is sent, shrinks a batch that can't pay for it (`claim`). A
-/// first claim that shows a listing (`showAndClaim`) costs more again, once a body.
-pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 62_000, line: 59_500, earner: 30_500 };
+/// it). Measured again on 8 November 2026 under the plain pledge, every counting line asking the bounties whether it
+/// releases its payer's pledge (`Bounties.paid`), each line's whole contributor share going to its route's pool and each
+/// naming one server: 186,140 gas for 1 line, 719,092 for 10 and 2,548,506 for 40 (about 60,900 a line); 10 lines on
+/// ten routes of ten contributors, 1,005,940, some 30,000 for each earner past the first two. The model sits 0.5% to
+/// 3.3% above each. An earner's very first claim writes its storage fresh and costs about 208,000 more, once
+/// each; the model leaves that out, and the write's own estimate, checked as it is sent, shrinks a batch that can't pay
+/// for it (`claim`). A first claim that shows a listing (`showAndClaim`) costs more again, once a body.
+pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 64_200, line: 61_800, earner: 30_500 };
 
 /// The most earners the lines can pay: each entry's route pool and each server named, counted once each. An entry is
 /// counted as one of its own though two may share a route, so this is never below the true number.

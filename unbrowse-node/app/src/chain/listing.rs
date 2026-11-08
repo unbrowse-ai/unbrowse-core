@@ -228,34 +228,10 @@ pub async fn root_block(chain: &Chain, root: FixedBytes<32>) -> Result<u64, Stri
 }
 
 /// Shows a signed listing under its posted root to `Listings` (anyone may), which credits its body's entry to its
-/// contributor if no earlier listing of it is credited (R2.18).
+/// contributor if no listing of it is credited yet (R2.18).
 pub async fn show_listing(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &crate::listing::Proven) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let ls = LeanSettlement::new(d.settlement, &p).listings().call().await.map_err(|e| e.to_string())?;
     Ok(send!(ListingsDigest::new(ls, &p).show(vec![proven.shown()?]), "showing the listing"))
-}
-
-/// Where the chain credits `entry`: the contributor, its listing's root's block and its leaf's place in that root. A zero
-/// contributor is no credit yet.
-pub async fn place_of(chain: &Chain, entry: FixedBytes<32>) -> Result<(Address, u64, u64), String> {
-    let d = chain.deployed()?;
-    let p = ProviderBuilder::new().connect_http(url());
-    let ls = LeanSettlement::new(d.settlement, &p).listings().call().await.map_err(|e| e.to_string())?;
-    let at = ListingsDigest::new(ls, &p).placeOf(entry).call().await.map_err(|e| e.to_string())?;
-    Ok((at.contributor, at.rootBlock, at.leaf.to::<u64>()))
-}
-
-/// Moves a body's credit to `proven`, an earlier listing of it (`Listings.correctCredit`, R2.18; anyone may). `None`,
-/// with nothing sent, when the chain wouldn't take it: the credit is final, or nothing is left to move.
-pub async fn correct_credit(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &crate::listing::Proven) -> Result<Option<String>, String> {
-    let d = chain.deployed()?;
-    let p = as_signer(owner_signer(keys)?).await?;
-    let ls = LeanSettlement::new(d.settlement, &p).listings().call().await.map_err(|e| e.to_string())?;
-    let at = ListingsDigest::new(ls, &p);
-    let call = at.correctCredit(proven.shown()?);
-    if call.call().await.is_err() {
-        return Ok(None);
-    }
-    Ok(Some(send!(call, "moving a credit to the earlier listing")))
 }

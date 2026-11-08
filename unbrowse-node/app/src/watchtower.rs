@@ -345,7 +345,6 @@ mod tests {
             amount: U256::from(1),
             passed: true,
             holders: vec![],
-            bounty: U256::ZERO,
             proof: vec![],
         }
     }

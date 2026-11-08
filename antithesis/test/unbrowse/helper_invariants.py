@@ -91,8 +91,8 @@ def _check():
     earned = {w: s.call("earnedOf", w, block=at)[0] for w in wallets}
     burn_buffer = s.call("burnBuffer", block=at)[0]
     platform_owed = s.call("platformOwed", block=at)[0]
-    # Only a claimed line adds to a route pool's USDC, and each that does emits `Pooled`; collections and the idle part
-    # bought for the route's bounty leave it (`RoutePool.take`, `takeIdle`), so `held` is what it still holds.
+    # Only a claimed line adds to a route pool's USDC, and each that does emits `Pooled`; only collections take it out
+    # (`RoutePool.take`), so `held` is what it still holds.
     routes = {l["route"].lower() for l in st.logs("Pooled", at)}
     routes |= {s.call("entryRoute", e, block=at)[0].lower() for e in known}
     pooled = sum(st.call("routePool", r, block=at).held for r in routes)
