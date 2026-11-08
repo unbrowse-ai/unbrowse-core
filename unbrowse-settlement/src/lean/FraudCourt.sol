@@ -237,15 +237,15 @@ contract FraudCourt {
         Commit memory c = commits[commitment(pair, msg.sender, evidenceOf(sigA, sigB))];
         uint64 now_ = _epoch();
         bool committed = _stands(c, now_);
-        uint64 at = committed ? c.epoch : now_;
-        // Signed by the identity's wallet or a key it granted: a fraud a granted key signed is the wallet's (R6.15). An
-        // identity moved on since leaves the wallet it was credited to answering for what that wallet signed (R6.21).
+        // Signed by the identity's wallet itself: a key it granted only spends within its cap (R1.20; the owner decided
+        // issue #184). An identity moved on since leaves the wallet it was credited to answering for what that wallet
+        // signed (R6.21).
         address w = _ownerNow(L, a.agentId);
-        if (!_both(w, da, sigA, db, sigB, at)) {
+        if (!_both(w, da, sigA, db, sigB)) {
             (w,,,) = s.entry(L.entryIdOf(a.contentId));
-            if (!_both(w, da, sigA, db, sigB, at)) {
+            if (!_both(w, da, sigA, db, sigB)) {
                 (w,,,) = s.entry(L.entryIdOf(b.contentId));
-                if (!_both(w, da, sigA, db, sigB, at)) revert BadSignature();
+                if (!_both(w, da, sigA, db, sigB)) revert BadSignature();
             }
         }
         Case storage C = cases[pair];
@@ -285,12 +285,12 @@ contract FraudCourt {
     }
 
     /// @dev Whether both signatures are evidence against `w`.
-    function _both(address w, bytes32 da, bytes calldata sigA, bytes32 db, bytes calldata sigB, uint64 at)
+    function _both(address w, bytes32 da, bytes calldata sigA, bytes32 db, bytes calldata sigB)
         private
         view
         returns (bool)
     {
-        return w != address(0) && _evidence(w, da, sigA, at) && _evidence(w, db, sigB, at);
+        return w != address(0) && _evidence(w, da, sigA) && _evidence(w, db, sigB);
     }
 
     /// @notice The case id of a leak of the body whose SHA-256 is `digest`.
@@ -319,7 +319,7 @@ contract FraudCourt {
     }
 
     /// @dev What a leak proof (R6.15 (b)) and a skill-calls-a-site proof (R6.15 (c)) share, under the case `key`: `l`,
-    ///      signed by its identity's wallet or a key the wallet granted (`signedFor`), ties the body to its contributor,
+    ///      signed by its identity's wallet itself (`signedFor`), ties the body to its contributor,
     ///      whose entry for it must be credited and live; the commitment and reveal of R6.16; and the penalty: the
     ///      contributor's own bond and claims still vesting forfeited, its entries on the route taken down, the reporter
     ///      paid 25% of the bond at `close`, no backer reached and nobody marked (`RouteStakes.forfeitLeak`). A later
@@ -333,13 +333,12 @@ contract FraudCourt {
         Commit memory c = commits[commitment(key, msg.sender, evidence)];
         uint64 now_ = _epoch();
         committed = _stands(c, now_);
-        uint64 at = committed ? c.epoch : now_;
         bytes32 d = L.digest(l);
         // As `reveal`: an identity moved on since leaves the wallet the body is credited to answering for it (R6.21).
         w = _ownerNow(L, l.agentId);
-        if (w == address(0) || !_evidence(w, d, sig, at)) {
+        if (w == address(0) || !_evidence(w, d, sig)) {
             (w,,,) = s.entry(L.entryIdOf(l.contentId));
-            if (w == address(0) || !_evidence(w, d, sig, at)) revert BadSignature();
+            if (w == address(0) || !_evidence(w, d, sig)) revert BadSignature();
         }
         Case storage C = cases[key];
         if (C.fraudster == address(0)) {
@@ -390,19 +389,12 @@ contract FraudCourt {
         return id;
     }
 
-    /// @notice Whether `sig` over `digest` speaks for `wallet` (R2.14, spec §76.2 item 1): the wallet's own signature (an
-    ///         EOA's, or ERC-1271 for one with code), or one by an agent key the wallet granted in Settlement
-    ///         (`authorizeAgent`), so several nodes under one wallet list for its one identity. With `live`, the grant
-    ///         must be authorised, unexpired and unrevoked now, as a listing's first claim requires; without it, any
-    ///         grant the wallet ever made, as a fraud proof requires (R6.15: a fraud a granted key signed is the
-    ///         wallet's, and revoking the key afterwards doesn't undo it).
-    function signedFor(address wallet, bytes32 digest_, bytes calldata sig, bool live) public view returns (bool) {
-        if (SignatureChecker.isValidSignatureNow(wallet, digest_, sig)) return true;
-        (address k, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest_, sig);
-        if (err != ECDSA.RecoverError.NoError) return false;
-        (uint256 cap, uint64 expiry, bool revoked,) = stakes.settlement().agentOf(wallet, k);
-        if (cap == 0) return false;
-        return !live || (!revoked && (expiry == 0 || expiry > block.number));
+    /// @notice Whether `sig` over `digest` is `wallet`'s own (R2.14): an EOA's, or ERC-1271 for one with code. A key the
+    ///         wallet granted (`authorizeAgent`) doesn't speak for it here: a grant is a spending cap (R1.20), and a key
+    ///         that could sign listings could sign two of one version and forfeit the wallet's whole bond, its thief
+    ///         taking the reporter's quarter. The owner decided this on issue #184, reversing spec §76.2 item 1.
+    function signedFor(address wallet, bytes32 digest_, bytes calldata sig) public view returns (bool) {
+        return SignatureChecker.isValidSignatureNow(wallet, digest_, sig);
     }
 
     /// @notice The key `pinned` keeps `sig` over `digest_` for `wallet` under.
@@ -410,33 +402,25 @@ contract FraudCourt {
         return keccak256(abi.encode(wallet, digest_, keccak256(sig)));
     }
 
-    /// @notice Records that `sig` over `digest_` speaks for `wallet` now (`signedFor`, live), so it stays evidence
+    /// @notice Records that `sig` over `digest_` speaks for `wallet` now (`signedFor`), so it stays evidence
     ///         against the wallet whatever the wallet's key or code does later (R-3). Anyone may: a reporter that holds
     ///         a smart account's conflicting listing pins it, after its commitment, before the account can rotate.
     ///         Listings pins every listing it credits to a wallet with code.
     function pin(address wallet, bytes32 digest_, bytes calldata sig) external {
-        if (!signedFor(wallet, digest_, sig, true)) revert BadSignature();
+        if (!signedFor(wallet, digest_, sig)) revert BadSignature();
         pinned[pinKey(wallet, digest_, sig)] = true;
         emit Pinned(wallet, digest_);
     }
 
-    /// @dev Whether `sig` over `digest_` is evidence against `wallet` in a proof whose commitment (or reveal, if none)
-    ///      was in epoch `at` (R6.15): pinned while it was valid; valid for the wallet now (an EOA's, or ERC-1271); by
-    ///      the wallet's own key, whatever code it has since delegated to (EIP-7702); or by a key the wallet granted,
-    ///      unrevoked and unexpired at `at`. A key revoked before anyone committed to a proof can't frame the wallet
-    ///      with what it signs after (R-7); a fraud signed before the revocation is caught by a commitment made then.
-    function _evidence(address wallet, bytes32 digest_, bytes calldata sig, uint64 at) private view returns (bool) {
+    /// @dev Whether `sig` over `digest_` is evidence against `wallet` (R6.15): pinned while it was valid; valid for the
+    ///      wallet now (an EOA's, or ERC-1271); or by the wallet's own key, whatever code it has since delegated to
+    ///      (EIP-7702). Never a key it granted (`signedFor`, issue #184), so no granted key can frame it (R-7).
+    function _evidence(address wallet, bytes32 digest_, bytes calldata sig) private view returns (bool) {
         if (pinned[pinKey(wallet, digest_, sig)] || SignatureChecker.isValidSignatureNow(wallet, digest_, sig)) {
             return true;
         }
         (address k, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest_, sig);
-        if (err != ECDSA.RecoverError.NoError) return false;
-        if (k == wallet) return true;
-        LeanSettlement s = stakes.settlement();
-        (uint256 cap, uint64 expiry,,) = s.agentOf(wallet, k);
-        if (cap == 0) return false;
-        uint64 r = s.revokedAt(wallet, k);
-        return (r == 0 || at < r) && (expiry == 0 || expiry > uint256(at) * stakes.epochBlocks());
+        return err == ECDSA.RecoverError.NoError && k == wallet;
     }
 
     /// @dev The least a line pays for it to be a check: `MIN_CHECK_CENTS` in USDC's units.
@@ -600,7 +584,7 @@ contract FraudCourt {
         if (L.entryIdOf(l.contentId) != entryId && L.routeKeyOf(l.routeId) != entryId) return 0;
         if (keccak256(terms) != l.terms) return 1;
         (address c,,,) = s.entry(entryId);
-        if (c == address(0) || L.walletOf(l.agentId) != c || !signedFor(c, L.digest(l), sig, false)) {
+        if (c == address(0) || L.walletOf(l.agentId) != c || !signedFor(c, L.digest(l), sig)) {
             return 2;
         }
         return 3;
