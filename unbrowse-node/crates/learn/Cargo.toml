@@ -9,7 +9,6 @@ version.workspace = true
 agent-browser-core = { path = "../../../unbrowse-browser/core" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
 futures-util = "0.3"
-base64 = "0.22"
 percent-encoding = "2"
 psl = "2"
 regex = "1"
@@ -19,7 +18,6 @@ rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 unbrowse-files = { path = "../files" }
-sha2 = "0.10"
 thiserror = "2"
 url = "2"
 dirs = "5"
