@@ -1810,3 +1810,47 @@ test "every long list shows a page at a time: Activity, the Vault's logins and N
     try std.testing.expect(t.hasText("Showing 1\u{2013}5 of 7"));
     try std.testing.expect(t.containsText("broken 0 failed") and !t.containsText("broken 5 failed"));
 }
+
+test "My routes fits the window at every width, the route's name always readable" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const name = "search Rust crates";
+    for ([_]f32{ 860, 1000, 1180, 1700 }) |w| {
+        var t: ui.Tester = undefined;
+        try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = w, .height = 900 });
+        defer t.deinit();
+        a.go(.node);
+        t.settle(1);
+        a.go(.routes);
+        t.settle(2);
+        const r = t.findText(name).?;
+        try std.testing.expect(r.w > 100);
+        // Nothing reaches past the window's right edge: no column pushed out, no button cut off.
+        for (t.ctx.nodes.items) |n| try std.testing.expect(n.rect.x + n.rect.w <= w + 0.5);
+        try std.testing.expect(t.hasText("Try it"));
+    }
+}
+
+test "no screen reaches past the narrowest window" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 860, .height = 900 });
+    defer t.deinit();
+    for (std.enums.values(@import("app.zig").Screen)) |s| {
+        a.go(s);
+        t.settle(2);
+        var worst: f32 = 0;
+        for (t.ctx.nodes.items) |n| worst = @max(worst, n.rect.x + n.rect.w);
+        var buf: [64]u8 = undefined;
+        snap(&t, std.fmt.bufPrint(&buf, "narrow-{s}", .{@tagName(s)}) catch unreachable);
+        if (worst > 860.5) std.debug.print("{s} reaches {d}\n", .{ @tagName(s), worst });
+        try std.testing.expect(worst <= 860.5);
+    }
+}

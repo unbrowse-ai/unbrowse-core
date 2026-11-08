@@ -19,6 +19,17 @@ const login_cols = [_]look.Col{
     .{ .name = "", .w = 290, .end = true },
 };
 
+/// Narrower: the login (site, account and kind) in one column, the buttons one above the other.
+const login_cols_narrow = [_]look.Col{
+    .{ .name = "Login" },
+    .{ .name = "Password", .w = 150 },
+    .{ .name = "", .w = 130, .end = true },
+};
+
+fn loginsFit(c: *ui.Context) bool {
+    return look.tableWidth(c) >= 940;
+}
+
 const session_cols = [_]look.Col{
     .{ .name = "Site" },
     .{ .name = "Cookies", .w = 72, .end = true },
@@ -35,6 +46,18 @@ const limit_cols = [_]look.Col{
     .{ .name = "", .w = 120, .end = true },
 };
 
+/// Narrower: the card on its site in one column, the two limits in another.
+const limit_cols_narrow = [_]look.Col{
+    .{ .name = "Card" },
+    .{ .name = "Limits", .w = 140, .end = true },
+    .{ .name = "Today", .w = 80, .end = true },
+    .{ .name = "", .w = 80, .end = true },
+};
+
+fn limitsFit(c: *ui.Context) bool {
+    return look.tableWidth(c) >= 780;
+}
+
 fn keyOf(c: *ui.Context, l: types.Login) []const u8 {
     return c.print("{s}|{s}", .{ l.site, l.account });
 }
@@ -50,7 +73,8 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     const logins = a.store.list(.vault_list);
     {
-        const t = look.tableHead(c, "Logins", fmt.count(fa, @floatFromInt(logins.len)), &login_cols);
+        const wide = loginsFit(c);
+        const t = look.tableHead(c, "Logins", fmt.count(fa, @floatFromInt(logins.len)), if (wide) &login_cols else &login_cols_narrow);
         defer t.end();
         if (logins.len == 0) {
             look.rule(c);
@@ -63,26 +87,35 @@ pub fn view(a: *App, c: *ui.Context) void {
             const derived = std.mem.eql(u8, l.kind, "derived");
             const tr = look.tableRow(c, k, false);
             defer tr.end();
-            {
-                const cell = look.cellBox(c, login_cols[0]);
-                defer cell.end();
-                look.label(c, l.site);
-            }
-            {
-                const cell = look.cellBox(c, login_cols[1]);
-                defer cell.end();
-                ui.text(c, l.account, .{ .size = 13, .color = x.text2 });
-            }
-            {
+            const kind = if (derived) c.print("Derived, version {d}", .{l.counter + 1}) else "Stored in Keychain";
+            if (wide) {
+                {
+                    const cell = look.cellBox(c, login_cols[0]);
+                    defer cell.end();
+                    look.label(c, l.site);
+                }
+                {
+                    const cell = look.cellBox(c, login_cols[1]);
+                    defer cell.end();
+                    ui.text(c, l.account, .{ .size = 13, .color = x.text2 });
+                }
                 const cell = look.cellBox(c, login_cols[2]);
                 defer cell.end();
                 const col = ui.div(c).column().gap(2);
                 defer col.end();
-                ui.text(c, if (derived) c.print("Derived, version {d}", .{l.counter + 1}) else "Stored in Keychain", .{ .size = 12.5, .color = x.text2 });
+                ui.text(c, kind, .{ .size = 12.5, .color = x.text2 });
+                if (l.code) ui.text(c, "Two-step code: kept", .{ .size = 12, .color = x.text3 });
+            } else {
+                // The login in one column: whose, on which site, and how its password is kept.
+                const cell = look.cellBox(c, login_cols_narrow[0]);
+                defer cell.end();
+                look.label(c, l.site);
+                ui.text(c, l.account, .{ .size = 13, .color = x.text2, .wrap = true });
+                ui.text(c, kind, .{ .size = 12, .color = x.text3, .wrap = true });
                 if (l.code) ui.text(c, "Two-step code: kept", .{ .size = 12, .color = x.text3 });
             }
             {
-                const cell = look.cellBox(c, login_cols[3]);
+                const cell = look.cellBox(c, if (wide) login_cols[3] else login_cols_narrow[1]);
                 defer cell.end();
                 if (shown) {
                     const sel = ui.div(c).column();
@@ -91,9 +124,9 @@ pub fn view(a: *App, c: *ui.Context) void {
                     ui.text(c, a.revealed.?, .{ .size = 12, .mono = true });
                 } else ui.text(c, "Hidden", .{ .size = 12.5, .color = x.text3 });
             }
-            const cell = look.cellBox(c, login_cols[4]);
+            const cell = look.cellBox(c, if (wide) login_cols[4] else login_cols_narrow[2]);
             defer cell.end();
-            const btns = ui.div(c).row().gap(4);
+            const btns = if (wide) ui.div(c).row().gap(4) else ui.div(c).column().gap(4).itemsEnd();
             defer btns.end();
             if (look.secondary(c, if (shown) "Hide" else "Show", .{ .size = .xs, .loading = a.store.isBusy(k) })) {
                 if (shown) a.hideReveal() else {
@@ -167,7 +200,8 @@ fn cardLimits(a: *App, c: *ui.Context) void {
     const limits = a.store.list(.card_limits);
     var add = false;
     defer look.pager(c, "cards-pages", a.page(.cards), limits.len, look.per_page);
-    const t = look.tableHeadAction(c, "Card limits", fmt.count(fa, @floatFromInt(limits.len)), &limit_cols, "Add card limit", &add);
+    const wide = limitsFit(c);
+    const t = look.tableHeadAction(c, "Card limits", fmt.count(fa, @floatFromInt(limits.len)), if (wide) &limit_cols else &limit_cols_narrow, "Add card limit", &add);
     defer t.end();
     if (add) a.open(.card_limit);
     if (limits.len == 0) {
@@ -178,17 +212,35 @@ fn cardLimits(a: *App, c: *ui.Context) void {
     for (limits[page[0]..page[1]]) |l| {
         const tr = look.tableRow(c, c.print("{s}|{s}", .{ l.card, l.site }), false);
         defer tr.end();
-        inline for (.{ .{ 0, l.card }, .{ 1, l.site } }) |cell_of| {
-            const cell = look.cellBox(c, limit_cols[cell_of[0]]);
+        if (wide) {
+            inline for (.{ .{ 0, l.card }, .{ 1, l.site } }) |cell_of| {
+                const cell = look.cellBox(c, limit_cols[cell_of[0]]);
+                defer cell.end();
+                look.label(c, cell_of[1]);
+            }
+            inline for (.{ .{ 2, l.per_payment }, .{ 3, l.per_day }, .{ 4, l.spent } }) |cell_of| {
+                const cell = look.cellBox(c, limit_cols[cell_of[0]]);
+                defer cell.end();
+                look.label(c, c.print("{d}", .{cell_of[1]}));
+            }
+        } else {
+            {
+                const cell = look.cellBox(c, limit_cols_narrow[0]);
+                defer cell.end();
+                look.label(c, l.card);
+                look.small(c, c.print("on {s}", .{l.site}));
+            }
+            {
+                const cell = look.cellBox(c, limit_cols_narrow[1]);
+                defer cell.end();
+                look.label(c, c.print("{d} a payment", .{l.per_payment}));
+                look.small(c, c.print("{d} a day", .{l.per_day}));
+            }
+            const cell = look.cellBox(c, limit_cols_narrow[2]);
             defer cell.end();
-            look.label(c, cell_of[1]);
+            look.label(c, c.print("{d}", .{l.spent}));
         }
-        inline for (.{ .{ 2, l.per_payment }, .{ 3, l.per_day }, .{ 4, l.spent } }) |cell_of| {
-            const cell = look.cellBox(c, limit_cols[cell_of[0]]);
-            defer cell.end();
-            look.label(c, c.print("{d}", .{cell_of[1]}));
-        }
-        const cell = look.cellBox(c, limit_cols[5]);
+        const cell = look.cellBox(c, if (wide) limit_cols[5] else limit_cols_narrow[3]);
         defer cell.end();
         if (look.ghost(c, "Remove", .{})) a.store.actWith(.card_limit, "limit", "card_limit", .{ .card = l.card, .site = l.site, .per_payment = @as(f64, 0), .per_day = @as(f64, 0) });
     }

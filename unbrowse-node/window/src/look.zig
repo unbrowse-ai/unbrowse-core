@@ -404,6 +404,12 @@ pub const Table = struct {
     }
 };
 
+/// The width a table on the sheet has: the window's, less the sidebar and the sheet's padding. A table with more
+/// columns than fit picks a narrower set by it, so nothing is pushed past the window's edge.
+pub fn tableWidth(c: *ui.Context) f32 {
+    return c.size.w - 216 - 92;
+}
+
 /// A table's frame and header row; rows go in with `cell`.
 pub fn tableHead(c: *ui.Context, t: []const u8, n: []const u8, cols: []const Col) Table {
     return tableHeadAction(c, t, n, cols, "", null);
