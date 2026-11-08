@@ -15,7 +15,7 @@ on the call path, and the order to remove it, with a measurable exit for each ph
 | browser launches per call, across the test bank | not measured; some sites open one per call (Trip.com's signing bridge) | **≤ 0.02**, and 0 for a warm route whose credential is alive |
 | warm call latency, median | 0.1–4 s on routes with no browser step; 22 s on Trip.com (page bridge) | **< 3 s** median, no browser on the path |
 | calls one browser visit buys on a walled site | 1 credential until its `Max-Age` | **hundreds**, bounded only by the credential's life |
-| sites that never answer without a browser | eBay, OpenTable (headless) | unchanged: the wall is the wall; they cost one headed visit, or nothing |
+| sites that never answer without a browser | none measured so far: eBay's and OpenTable's refusals were address shapes (`/` vs `/sch/…`, `/s?` vs `/s/?`), not clients. A site that refuses every shape is still the wall | the wall costs one headed visit, or nothing |
 
 "Browserless" never means "spoof the client". It means the node is the client: a Chrome-shaped transport, the
 session a real browser earned, and the page's own producers re-run with the page's own state.
@@ -38,8 +38,8 @@ The fourth row is the gap that keeps the page bridge on the call path.
 | Site | What happens | Why |
 |---|---|---|
 | Trip.com | route learned (`POST …/FlightListSearchSSE`), warm call returns 79–85 itineraries in **22 s** | the signing sandbox misses the first signed call, turns itself off, and the **page bridge opens a browser page per call** |
-| eBay | learn refused headless (Radware 403); headed leaves a browser "for verification" | the door is met before a route exists |
-| OpenTable | learn refused headless (Akamai) | as above |
+| eBay | **the wall was a URL shape, not the client**: `https://ebay.com/` and the homepage redirect answer Radware's 403 to anyone, while the search path (`/sch/i.html?_nkw=…`) serves a fresh headless browser. Learned and called browserless: the second query (`rtx 5090`) came back `how: called` with real listings. Repeated walks in quick succession get the site's profile flagged; a warm profile is the credential, as for any door | `Trace::door` would have called this a door and it isn't one: a URL the site refuses is not the same as a client it refuses |
+| OpenTable | **the wall was `/s` vs `/s/`**: Akamai denies `/s?covers=…` at the edge (a bare `Access Denied`, no challenge) and serves `/s/?covers=…`. The page's walk makes `POST /dapi/fe/gql?opname=RestaurantsAvailability`; the learner now picks that call over `Autocomplete`'s 50-place suggestion list (the pick rule, below). The learned two-step route (page → availability with the page's `restaurantIds`) answered 400 on replay, and the edge then refused the host after repeated testing: the replay shape of that call is the next item, not the wall | the suggestions echo the term and hold more records; counting them picked the wrong call |
 | Carousell | 49 listings, cold 1.9 s / warm 2.2 s, no browser | values are derived from the page; no script producer |
 | Lazada | warm 0.6 s; before `refresh_session` a stale cookie opened a browser (12.6 s) | fixed: stale sessions are re-minted over HTTP from the root page |
 | HN (control) | 131 ms | plain route |
@@ -303,3 +303,14 @@ makes that once per TTL, not once per call.
 - **A stream's completeness beats its latency.** The event-stream read stops on `[DONE]`, the stream's end, 120 s, or
   60 s of silence — not on a short quiet mark. Trip.com computes the flight list for tens of seconds after its first
   event; a 2 s quiet cut the answer to the policy list alone.
+- **The call that names its own ask beats the one that echoes the words.** A GraphQL call names what it answers in its
+  address (`opname=RestaurantsAvailability`) and in its answer's keys (`data.availability`), not in its path
+  (`/dapi/fe/gql`); a search box's `Autocomplete` echoes the term and holds fifty suggestions against the answer's
+  three records. Counting records picked the suggestions. The rule now reads the answer's key names at any depth (a
+  stream's events too), and ranks a data call whose own address names the goal's subject ahead of one that only says
+  the words back. The subject excludes the words every goal and half the addresses carry (`search`, `find`, `list`),
+  so `/api/certified-search` names nothing. Gates:
+  `learn.rs::a_calls_own_answer_beats_a_suggestion_list_that_echoes_the_term`,
+  `learn.rs::a_list_that_says_no_word_of_the_search_is_not_its_answer` (kept: a widget that sends the term and answers a
+  list that names none of it is still no route),
+  `learn.rs::the_call_whose_records_say_back_the_search_wins`.
