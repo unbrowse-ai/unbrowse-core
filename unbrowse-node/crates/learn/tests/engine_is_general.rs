@@ -356,6 +356,7 @@ fn every_class_the_report_names_has_its_gate() {
         ("crates/learn/src/client.rs", "a_shared_route_mints_only_on_its_own_site_and_only_when_allowed"),
         ("crates/learn/src/proxy.rs", "a_pinned_site_leaves_through_its_upstream"),
         ("crates/learn/src/proxy.rs", "a_pinned_calls_transport_leaves_through_the_same_upstream"),
+        ("crates/learn/src/paging.rs", "a_token_an_earlier_answer_gave_is_not_paging"),
         ("crates/learn/src/http.rs", "an_event_streams_answer_is_what_it_said_so_far"),
         ("crates/learn/src/http.rs", "a_blocking_event_streams_answer_is_what_it_said_so_far"),
         ("crates/learn/src/replay.rs", "a_known_door_is_said_as_a_door"),
