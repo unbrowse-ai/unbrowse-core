@@ -13,6 +13,10 @@ const burst_mod = @import("burst.zig");
 const picture_mod = @import("picture.zig");
 const hands_mod = @import("hands.zig");
 const text = @import("text.zig");
+const activity_screen = @import("screens/activity.zig");
+const money_screen = @import("screens/money.zig");
+const settings_screen = @import("screens/settings.zig");
+const first_run_screen = @import("screens/first_run.zig");
 const link_scheme = @import("link_scheme.zig");
 const Res = types.Res;
 const unread_text = @import("api.zig").unread_text;
@@ -94,31 +98,11 @@ pub const App = struct {
     /// What the link being shown names, as the node answered.
     link: ?[]u8 = null,
 
-    activity_tab: usize = 0,
-    exclude: ui.TextBuffer = .{},
-    port_field: ui.TextBuffer = .{},
-    port_seen: Text = .{},
-    /// The per-fetch maximum as the owner types it, seeded from the node's settings (`seed`).
-    max_fetch_field: ui.TextBuffer = .{},
-    max_fetch_seen: Text = .{},
-    /// The earn-from-use stake budget as the owner types it, seeded from the node's settings (`seed`).
-    auto_stake_field: ui.TextBuffer = .{},
-    auto_stake_seen: Text = .{},
-    /// The Money screen's Advanced fold, and Settings' Security fold: closed until the owner opens them.
-    money_advanced: bool = false,
-    security_open: bool = false,
-    settings_advanced: bool = false,
-    /// "Already have USDC?" opened on the Money screen: the node's address to send it to.
-    money_own: bool = false,
-    /// The balance last read, and a rise in it ("Funds arrived"): how much and when, shown for a minute.
-    money_seen: f64 = -1,
-    money_arrived: f64 = 0,
-    money_arrived_at: f64 = 0,
-    /// The first-run screen: which document it shows, whether it has asked the node for them, and the owner's choice
-    /// on the network, none until they make one.
-    terms_tab: usize = 0,
-    terms_asked: bool = false,
-    keep_off: ?bool = null,
+    /// What each screen keeps of its own between frames: its folds, tabs and the fields the owner is typing in.
+    activity: activity_screen.State = .{},
+    money: money_screen.State = .{},
+    settings: settings_screen.State = .{},
+    first_run: first_run_screen.State = .{},
 
     pub fn init(a: *App, gpa: std.mem.Allocator, io: ?std.Io, net: ?*@import("api.zig").Net) void {
         a.* = .{
@@ -378,7 +362,7 @@ pub const App = struct {
         a.refresh();
         // Asks made while the window was away.
         a.store.fetch(.hands);
-        a.terms_asked = false;
+        a.first_run.asked = false;
     }
 
     fn onEvent(ctx: *anyopaque, name: []const u8, data: []const u8, scratch: std.mem.Allocator) void {
@@ -581,7 +565,7 @@ pub const App = struct {
     /// The choice the first-run screen shows: the owner's, else what they chose before, so an owner already off the
     /// network is never put back on it by a new version of the terms.
     pub fn keepOff(a: *App) bool {
-        if (a.keep_off) |k| return k;
+        if (a.first_run.keep_off) |k| return k;
         return if (a.store.get(.settings)) |s| !s.peer_network else false;
     }
 

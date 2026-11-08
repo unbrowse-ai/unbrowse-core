@@ -5,8 +5,26 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const look = @import("../look.zig");
+const Text = @import("../text.zig").Text;
 const App = @import("../app.zig").App;
 const money = @import("money.zig");
+
+/// What the Settings screen keeps between frames: its folds, and the fields the owner types in, each seeded from the
+/// node's settings (`App.seed`) with the value it last showed.
+pub const State = struct {
+    /// The Security fold and the Advanced fold: closed until the owner opens them.
+    security_open: bool = false,
+    advanced: bool = false,
+    exclude: ui.TextBuffer = .{},
+    port_field: ui.TextBuffer = .{},
+    port_seen: Text = .{},
+    /// The per-fetch maximum.
+    max_fetch_field: ui.TextBuffer = .{},
+    max_fetch_seen: Text = .{},
+    /// The earn-from-use stake budget.
+    auto_stake_field: ui.TextBuffer = .{},
+    auto_stake_seen: Text = .{},
+};
 
 pub fn view(a: *App, c: *ui.Context) void {
     const s = a.store.get(.settings) orelse {
@@ -28,11 +46,11 @@ pub fn view(a: *App, c: *ui.Context) void {
         toggle(a, c, "Reach private networks", "Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused.", s.private_network, "private_network");
         toggle(a, c, "Keep up to date", updates(a, c, s.auto_update), s.auto_update, "auto_update");
         toggle(a, c, "Answer bounties for me", "Your agent judges each bounty; the node reports your routes for them, releases yours when your agent uses a reported route, says it works and you allow it, and declines unanswered reports before a stake can burn.", s.bounty_auto, "bounty_auto");
-        App.seed(&a.port_field, &a.port_seen, c.print("{d}", .{s.api_port}));
+        App.seed(&a.settings.port_field, &a.settings.port_seen, c.print("{d}", .{s.api_port}));
         const f = kit.field(c, "Agent API port", .{ .hint = "Takes effect the next time the node starts." });
         const r = ui.div(c).row().gap(8).itemsCenter();
-        const res = ui.textField(c, &a.port_field, .{ .width = .{ .px = 120 } });
-        const p = std.fmt.parseInt(u16, std.mem.trim(u8, a.port_field.text(), " "), 10) catch 0;
+        const res = ui.textField(c, &a.settings.port_field, .{ .width = .{ .px = 120 } });
+        const p = std.fmt.parseInt(u16, std.mem.trim(u8, a.settings.port_field.text(), " "), 10) catch 0;
         const ok = p > 1023 and p != s.api_port;
         if ((look.secondary(c, "Save port", .{ .disabled = !ok }) or (res.submitted and ok))) a.store.patchSettings("api_port", .{ .integer = p });
         r.end();
@@ -55,10 +73,10 @@ pub fn view(a: *App, c: *ui.Context) void {
     {
         const r = ui.div(c).row().wFull().gap(8).itemsCenter();
         defer r.end();
-        if (look.ghost(c, if (a.settings_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.settings_advanced = !a.settings_advanced;
+        if (look.ghost(c, if (a.settings.advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.settings.advanced = !a.settings.advanced;
         look.small(c, "Staking on the routes your agents use");
     }
-    if (a.settings_advanced) earning(a, c, s.auto_stake_unb, s.check_budget_usdc);
+    if (a.settings.advanced) earning(a, c, s.auto_stake_unb, s.check_budget_usdc);
 }
 
 /// A linked wallet, which is optional: signed in with email or Google in the browser, linked to this node by one
@@ -81,8 +99,8 @@ fn account(a: *App, c: *ui.Context) void {
 fn security(a: *App, c: *ui.Context) void {
     const sec = section(c, "Security", "Your node's backup key brings it back on a new computer with everything on it: its balance, earnings and agents. Keep it off this computer.");
     defer sec.end();
-    if (look.ghost(c, if (a.security_open) "Backup key  ▾" else "Backup key  ›", .{})) a.security_open = !a.security_open;
-    if (a.security_open) recovery(a, c);
+    if (look.ghost(c, if (a.settings.security_open) "Backup key  ▾" else "Backup key  ›", .{})) a.settings.security_open = !a.settings.security_open;
+    if (a.settings.security_open) recovery(a, c);
 }
 
 /// The node's recovery phrase: 12 seed words for a node made from them, which open its wallet in any wallet app, or 24
@@ -189,11 +207,11 @@ fn mapping(a: *App, c: *ui.Context, s: anytype) void {
     defer f.end();
     const r = ui.div(c).row().wFull().gap(8).itemsCenter();
     defer r.end();
-    const res = ui.textField(c, &a.exclude, .{ .width = .fill, .placeholder = "www.ocbc.com" });
-    const host = excludedHost(c, a.exclude.text());
+    const res = ui.textField(c, &a.settings.exclude, .{ .width = .fill, .placeholder = "www.ocbc.com" });
+    const host = excludedHost(c, a.settings.exclude.text());
     if ((look.secondary(c, "Exclude", .{ .disabled = host.len == 0, .size = .md }) or res.submitted) and host.len > 0) {
         setExcluded(a, s.excluded, host, null);
-        a.exclude.clear();
+        a.settings.exclude.clear();
     }
 }
 
@@ -233,13 +251,13 @@ fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
 fn paying(a: *App, c: *ui.Context, max: f64) void {
     const sec = section(c, "Paying for routes", "Agents never wait for you. When another contributor's route does what an agent asks, the node fetches it and pays its fee itself, once; a route that costs more than this is passed over as if it weren't offered.");
     defer sec.end();
-    App.seed(&a.max_fetch_field, &a.max_fetch_seen, c.print("{d}", .{max}));
+    App.seed(&a.settings.max_fetch_field, &a.settings.max_fetch_seen, c.print("{d}", .{max}));
     const f = kit.field(c, "Most the node pays to fetch one route, $", .{ .hint = "The most your node pays to fetch one route; 0 uses only free and your own routes" });
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
-    const res = ui.textField(c, &a.max_fetch_field, .{ .width = .{ .px = 120 } });
-    const n = amount(a.max_fetch_field.text());
+    const res = ui.textField(c, &a.settings.max_fetch_field, .{ .width = .{ .px = 120 } });
+    const n = amount(a.settings.max_fetch_field.text());
     const ok = if (n) |v| v != max else false;
     if ((look.secondary(c, "Save maximum", .{ .disabled = !ok }) or (res.submitted and ok))) a.store.patchSettings("max_fetch_usdc", .{ .float = n.? });
 }
@@ -250,7 +268,7 @@ fn paying(a: *App, c: *ui.Context, max: f64) void {
 fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
     const sec = section(c, "Earn from routes I use", "Stake on the routes your agents use and earn a share of their fees. Routes you list pay you nothing by themselves: their fees go to the stake on them.");
     defer sec.end();
-    App.seed(&a.auto_stake_field, &a.auto_stake_seen, c.print("{d}", .{budget}));
+    App.seed(&a.settings.auto_stake_field, &a.settings.auto_stake_seen, c.print("{d}", .{budget}));
     {
         const col = ui.div(c).column().wFull().gap(4);
         defer col.end();
@@ -262,8 +280,8 @@ fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
-    const res = ui.textField(c, &a.auto_stake_field, .{ .width = .{ .px = 120 } });
-    const n = amount(a.auto_stake_field.text());
+    const res = ui.textField(c, &a.settings.auto_stake_field, .{ .width = .{ .px = 120 } });
+    const n = amount(a.settings.auto_stake_field.text());
     const ok = if (n) |v| v != budget else false;
     const label = if (budget > 0 and n != null and n.? == 0) "Turn off" else if (budget > 0) "Save budget" else "Turn on";
     if ((look.secondary(c, label, .{ .disabled = !ok }) or (res.submitted and ok))) {

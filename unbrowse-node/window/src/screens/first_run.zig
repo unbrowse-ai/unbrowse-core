@@ -9,9 +9,17 @@ const look = @import("../look.zig");
 const art = @import("../art.zig");
 const App = @import("../app.zig").App;
 
+/// What the first-run screen keeps between frames: which document it shows, whether it has asked the node for them,
+/// and the owner's choice on the network, none until they make one.
+pub const State = struct {
+    tab: usize = 0,
+    asked: bool = false,
+    keep_off: ?bool = null,
+};
+
 pub fn view(a: *App, c: *ui.Context) void {
-    if (!a.terms_asked) {
-        a.terms_asked = true;
+    if (!a.first_run.asked) {
+        a.first_run.asked = true;
         a.store.fetch(.terms_text);
     }
     const page = ui.div(c).column().sizeFull().bg(c.theme.surface).px(48).pt(46).pb(24).gap(14);
@@ -30,18 +38,18 @@ pub fn view(a: *App, c: *ui.Context) void {
         defer tabs.end();
         for ([_][]const u8{ "Terms of Service", "Privacy Policy" }, 0..) |label, i| {
             ui.key(c, label);
-            const pressed = if (a.terms_tab == i) look.primary(c, label, .{}) else look.secondary(c, label, .{});
-            if (pressed) a.terms_tab = i;
+            const pressed = if (a.first_run.tab == i) look.primary(c, label, .{}) else look.secondary(c, label, .{});
+            if (pressed) a.first_run.tab = i;
         }
         if (text) |t| ui.text(c, c.print("Version {s}", .{t.version}), .{ .size = 12, .color = look.x(c).text3 });
     }
     {
         const box = ui.div(c).column().grow().wFull().minW(0).scrollY().p(16).gap(10).rounded(10).bg(look.x(c).well);
         defer box.end();
-        if (text) |t| document(c, if (a.terms_tab == 0) t.terms else t.privacy) else look.body(c, a.store.err(.terms_text) orelse "Reading the terms…");
+        if (text) |t| document(c, if (a.first_run.tab == 0) t.terms else t.privacy) else look.body(c, a.store.err(.terms_text) orelse "Reading the terms…");
     }
     var off = a.keepOff();
-    if (ui.checkbox(c, "Keep my node off the network", &off)) a.keep_off = off;
+    if (ui.checkbox(c, "Keep my node off the network", &off)) a.first_run.keep_off = off;
     look.small(c, if (off) "Routes stay on this computer and your agents keep working. You can join later in Settings." else "Your node joins the network when you open it. You can leave later in Settings.");
     if (a.err.len > 0) look.failText(c, a.err.get());
     {

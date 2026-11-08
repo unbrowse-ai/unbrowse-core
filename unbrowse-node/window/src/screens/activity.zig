@@ -63,11 +63,14 @@ const cols = [_]look.Col{
 
 const row_h: f32 = 58;
 
+/// What the Activity screen keeps between frames: which of its views is open.
+pub const State = struct { tab: usize = 0 };
+
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const x = look.x(c);
     const all = a.store.list(.activity);
-    const v: View = @enumFromInt(a.activity_tab);
+    const v: View = @enumFromInt(a.activity.tab);
     var rows: std.ArrayList(types.Activity) = .empty;
     var counts = [_]usize{ 0, 0, 0, 0 };
     for (all) |r| {
@@ -83,7 +86,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         c.print("All  {d}", .{counts[0]}),   c.print("Calls  {d}", .{counts[1]}),
         c.print("Money  {d}", .{counts[2]}), c.print("Node  {d}", .{counts[3]}),
     };
-    _ = kit.tabs(c, &names, &a.activity_tab, .{ .variant = .underline, .size = .sm });
+    _ = kit.tabs(c, &names, &a.activity.tab, .{ .variant = .underline, .size = .sm });
     const t = ui.div(c).column().wFull().grow().minW(0).bg(c.theme.surface).border(x.frame).rounded(12).clip();
     defer t.end();
     {

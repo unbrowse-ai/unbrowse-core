@@ -165,7 +165,7 @@ test "asking to withdraw offers what isn't leaving already, and says the two day
     defer a.deinit();
     load(a);
     a.store.put(.wallet, wallet_leaving);
-    a.money_advanced = true;
+    a.money.advanced = true;
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3000 });
     defer t.deinit();
@@ -184,7 +184,7 @@ test "a withdrawal ready to complete is said before asking again would move it" 
     defer a.deinit();
     load(a);
     a.store.put(.wallet, "{\"epoch\":12,\"held\":0,\"deposit\":30,\"pending_withdrawal\":20,\"withdraw_epoch\":12}");
-    a.money_advanced = true;
+    a.money.advanced = true;
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3000 });
     defer t.deinit();
@@ -202,7 +202,7 @@ test "a withdrawal says what is really left to go" {
     defer a.deinit();
     load(a);
     a.store.put(.wallet, "{\"epoch\":12,\"held\":0,\"deposit\":5,\"pending_withdrawal\":20,\"withdraw_epoch\":12}");
-    a.money_advanced = true;
+    a.money.advanced = true;
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3000 });
     defer t.deinit();
@@ -287,7 +287,7 @@ test "a grant running out is said on Money without opening Advanced" {
     defer t.deinit();
     a.go(.money);
     t.settle(1);
-    try std.testing.expect(!a.money_advanced);
+    try std.testing.expect(!a.money.advanced);
     try std.testing.expect(t.containsText("After that they pay from this node's own balance."));
     try t.clickText("Renew");
     try std.testing.expectEqualStrings("wallet_renew {}", a.store.lastLog());
@@ -502,12 +502,12 @@ test "Earn from routes I use is off by default, says its risk, and turns on thro
     defer t.deinit();
     a.go(.settings);
     // Verifying sits under Settings' Advanced fold.
-    a.settings_advanced = true;
+    a.settings.advanced = true;
     t.settle(1);
     try std.testing.expectEqual(@as(f64, 0), a.store.get(.settings).?.auto_stake_unb);
     try std.testing.expect(t.hasText("Earn from routes I use"));
     try std.testing.expect(t.hasText(@import("screens/settings.zig").auto_stake_risk));
-    a.auto_stake_field.set("5000");
+    a.settings.auto_stake_field.set("5000");
     t.settle(1);
     try t.clickText("Turn on");
     try std.testing.expectEqualStrings("earn_from_use {\"on\":true,\"budget_unb\":5000}", a.store.lastLog());
@@ -527,9 +527,9 @@ test "the per-fetch maximum shows in Settings and saves into the node's own sett
     // An older node's settings leave it out: the window reads the node's default.
     try std.testing.expectEqual(@as(f64, 0.05), a.store.get(.settings).?.max_fetch_usdc);
     try std.testing.expect(t.hasText("The most your node pays to fetch one route; 0 uses only free and your own routes"));
-    try std.testing.expectEqualStrings("0.05", a.max_fetch_field.text());
+    try std.testing.expectEqualStrings("0.05", a.settings.max_fetch_field.text());
     snap(&t, "test-max-fetch");
-    a.max_fetch_field.set("0.2");
+    a.settings.max_fetch_field.set("0.2");
     t.settle(1);
     try t.clickText("Save maximum");
     const log = a.store.lastLog();
@@ -622,7 +622,7 @@ test "the backup key is shown on ask in Settings, Security, and wiped on hide; a
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 2800 });
     defer t.deinit();
     a.go(.settings);
-    a.security_open = true;
+    a.settings.security_open = true;
     t.settle(1);
     try std.testing.expect(t.containsText("These words are your node's backup key."));
     try t.clickText("Show the words");
@@ -1109,7 +1109,7 @@ test "the node's address shows and copies with no Settlement deployed, from Mone
     t.settle(0.5);
     try std.testing.expectEqualStrings(me, t.clipboard.items);
     a.go(.money);
-    a.money_advanced = true;
+    a.money.advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("This node's wallet"));
     try std.testing.expect(t.hasText(me));
@@ -1133,7 +1133,7 @@ test "the price dialog quotes the split the node states, fees in USDC" {
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
     defer t.deinit();
     a.go(.money);
-    a.money_advanced = true;
+    a.money.advanced = true;
     t.settle(1);
     try std.testing.expect(t.containsText("0.500 USDC a fetch"));
     a.open(.pricing);
@@ -1274,7 +1274,7 @@ test "a node with no linked wallet says it is on the network with its own, and o
     try std.testing.expect(!t.hasText("Link a wallet"));
     // Money's Advanced names the node's own wallet, says no link is needed, and offers one.
     a.go(.money);
-    a.money_advanced = true;
+    a.money.advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("This node's wallet"));
     try std.testing.expect(t.hasText("None, and none is needed: your node uses its own wallet"));
@@ -1310,21 +1310,21 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
     defer t.deinit();
     a.go(.settings);
     // Verifying sits under Settings' Advanced fold.
-    a.settings_advanced = true;
+    a.settings.advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("Off until you give a budget above 0. It starts at 0, and the node never picks one."));
     const before = a.store.log.items.len;
     // At 0, nothing to turn on: the button waits for a budget.
     _ = t.clickText("Turn off") catch {};
     try std.testing.expectEqual(before, a.store.log.items.len);
-    a.auto_stake_field.set("2500");
+    a.settings.auto_stake_field.set("2500");
     t.settle(1);
     try t.clickText("Turn on");
     try std.testing.expectEqualStrings("earn_from_use {\"on\":true,\"budget_unb\":2500}", a.store.lastLog());
     // On, 0 turns it off, with no budget sent.
     a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":2500}");
     t.settle(1);
-    a.auto_stake_field.set("0");
+    a.settings.auto_stake_field.set("0");
     a.store.running_n = 0;
     t.settle(1);
     try t.clickText("Turn off");
@@ -1347,7 +1347,7 @@ test "earnings show staking, serving and positions apart, and one tap collects w
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
     defer t.deinit();
     a.go(.money);
-    a.money_advanced = true;
+    a.money.advanced = true;
     a.store.put(.earnings, earnings_some);
     t.settle(1);
     try std.testing.expect(t.hasText("From staking"));
@@ -1396,7 +1396,7 @@ test "stake and earning from use are explained where their controls are, under A
     a.go(.money);
     t.settle(1);
     try std.testing.expect(!t.hasText("Staked on routes"));
-    a.money_advanced = true;
+    a.money.advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("Stake"));
     try std.testing.expect(t.hasText("Staked on routes"));
@@ -1410,7 +1410,7 @@ test "stake and earning from use are explained where their controls are, under A
     try std.testing.expect(!t.containsText("Delegate"));
     a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0,\"check_budget_usdc\":0.25}");
     a.go(.settings);
-    a.settings_advanced = true;
+    a.settings.advanced = true;
     t.settle(1);
     try std.testing.expect(t.containsText("A route's stakers share its contributor fees, by stake"));
     try std.testing.expect(t.containsText("its stake cools for one epoch"));
@@ -1432,7 +1432,7 @@ test "before the account's permission runs out, Money's Advanced asks to renew i
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
     defer t.deinit();
     a.go(.money);
-    a.money_advanced = true;
+    a.money.advanced = true;
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
     a.store.put(.owner_nodes, "{\"wallet\":\"0xfeed\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":1796090401}");
     t.settle(1);
@@ -1481,7 +1481,7 @@ test "the wallet's earnings and the earn-from-use explanation, as a node answers
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3200 });
     defer t.deinit();
     a.go(.money);
-    a.money_advanced = true;
+    a.money.advanced = true;
     a.store.put(.earnings, real_earnings);
     loadReal(a);
     t.settle(1);
@@ -1489,7 +1489,7 @@ test "the wallet's earnings and the earn-from-use explanation, as a node answers
     try std.testing.expect(t.hasText("From staking"));
     snap(&t, "wallet-earnings");
     a.go(.settings);
-    a.settings_advanced = true;
+    a.settings.advanced = true;
     loadReal(a);
     t.settle(1);
     try std.testing.expect(t.hasText("Earn from routes I use"));
