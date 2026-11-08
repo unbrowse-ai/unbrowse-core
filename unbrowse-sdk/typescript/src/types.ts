@@ -432,6 +432,10 @@ export type Card = {
   year: string;
   /** YY */
   yy: string;
-  cvv: string;
+  /**
+   * The security code's reference, only for a card the vault keeps with its code, which it does only when the owner
+   * chose to. Without it, when a checkout asks for the code, `ask_owner` and the owner types it on the page.
+   */
+  cvv?: string;
   name: string;
 };

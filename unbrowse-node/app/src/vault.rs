@@ -454,6 +454,9 @@ pub struct CardInfo {
     pub label: String,
     pub last4: String,
     pub created: u64,
+    /// Whether the card is kept with its security code: only one added while the owner keeps card security codes.
+    #[serde(default)]
+    pub code: bool,
 }
 
 /// The `site` a card's secret is kept under in [`Keep`]: a card belongs to no site.
@@ -478,16 +481,21 @@ fn clean_label(label: &str) -> Result<String, String> {
 }
 
 /// Keeps a card the owner entered, under `label`. Only the owner adds a card: the window, or `unbrowse-node vault
-/// card add`, which reads it from stdin, never from a command line.
-pub fn add_card(keep: &Keep, label: &str, card: &unbrowse_core::Card, who: &str) -> Result<CardInfo, String> {
+/// card add`, which reads it from stdin, never from a command line. Its security code is kept only when `codes`, the
+/// owner's choice to keep card security codes (`Settings::keep_card_codes`); otherwise none is, whatever was given.
+pub fn add_card(keep: &Keep, label: &str, card: &unbrowse_core::Card, codes: bool, who: &str) -> Result<CardInfo, String> {
     let label = clean_label(label)?;
     let mut all = cards();
     if all.iter().any(|c| c.label == label) {
         return Err(format!("a card named {label} is already in the vault"));
     }
-    let json = zeroize::Zeroizing::new(serde_json::to_string(card).map_err(|e| e.to_string())?);
+    let mut card = zeroize::Zeroizing::new(card.clone());
+    if !codes {
+        zeroize::Zeroize::zeroize(&mut card.cvv);
+    }
+    let json = zeroize::Zeroizing::new(serde_json::to_string(&*card).map_err(|e| e.to_string())?);
     keep.put(Slot::Card, CARDS, &label, &json)?;
-    let info = CardInfo { label: label.clone(), last4: card.last4(), created: store::now() };
+    let info = CardInfo { label: label.clone(), last4: card.last4(), created: store::now(), code: card.has_code() };
     all.push(info.clone());
     store::write_json(&cards_path(), &unbrowse_files::CARDS, &all)?;
     store::log_activity(&Activity {
@@ -527,6 +535,114 @@ pub fn remove_card(keep: &Keep, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What a card's security code costs to keep, said wherever the owner can turn keeping them on.
+pub const KEEPING_CODES_COSTS: &str = "Card rules (PCI DSS) forbid keeping a card's security code after a payment is authorised, even encrypted. On, the vault keeps it beside the card so agents can pay where a checkout asks for it without you; off, you type it at each checkout.";
+
+/// Takes the security code out of every card kept with one, and answers the labels of the cards it took one from.
+/// Run when the owner turns keeping codes off, and as the node starts while it is off, so a code kept by an older node
+/// or before the owner turned it off goes too. A card that doesn't read or rewrite is left, and said in the log.
+pub fn forget_security_codes(keep: &Keep) -> Vec<String> {
+    let mut all = cards();
+    let (mut forgot, mut changed) = (Vec::new(), false);
+    for c in all.iter_mut() {
+        let Ok(json) = keep.get(Slot::Card, CARDS, &c.label).map(zeroize::Zeroizing::new) else { continue };
+        let Ok(mut card) = serde_json::from_str::<unbrowse_core::Card>(&json).map(zeroize::Zeroizing::new) else { continue };
+        if card.has_code() {
+            zeroize::Zeroize::zeroize(&mut card.cvv);
+            let rewritten = serde_json::to_string(&*card).map(zeroize::Zeroizing::new).map_err(|e| e.to_string()).and_then(|plain| keep.put(Slot::Card, CARDS, &c.label, &plain));
+            if let Err(e) = rewritten {
+                eprintln!("vault: the card {} still holds its security code: {e}", c.label);
+                continue;
+            }
+            forgot.push(c.label.clone());
+        }
+        changed |= std::mem::take(&mut c.code);
+    }
+    if changed || !forgot.is_empty() {
+        if let Err(e) = store::write_json(&cards_path(), &unbrowse_files::CARDS, &all) {
+            eprintln!("vault: the card index still says a card holds its code, though none does: {e}");
+        }
+    }
+    forgot
+}
+
+/// What `keep_card_codes` answers: whether the vault keeps card security codes now, and the cards whose code it just
+/// forgot.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct CardCodes {
+    pub on: bool,
+    pub forgotten: Vec<String>,
+}
+
+/// Whether the vault keeps card security codes (`Settings::keep_card_codes`): `on` sets it, none only reads it. Turning
+/// it off forgets every kept code at once, not at the next start. Only the owner reaches this: the `keep_card_codes`
+/// owner command, which asks them first to turn it on, and `vault card codes` in a shell, which asks the same.
+pub fn set_keep_codes(keep: &Keep, on: Option<bool>, who: &str) -> Result<CardCodes, String> {
+    let now = {
+        let _held = store::settings_held();
+        let mut s = store::load_settings();
+        if let Some(on) = on {
+            s.keep_card_codes = on;
+            store::save_settings(&s)?;
+        }
+        s.keep_card_codes
+    };
+    let forgotten = if on == Some(false) { forget_security_codes(keep) } else { Vec::new() };
+    if let Some(on) = on {
+        store::log_activity(&Activity {
+            at: store::now(),
+            who: who.into(),
+            site: String::new(),
+            what: if on { "Turned on keeping card security codes".into() } else { "Turned off keeping card security codes".into() },
+            kind: "vault".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some(if on { KEEPING_CODES_COSTS.into() } else { forgot_note(&forgotten) }),
+        });
+    }
+    Ok(CardCodes { on: now, forgotten })
+}
+
+fn forgot_note(labels: &[String]) -> String {
+    if labels.is_empty() {
+        "No card held a security code.".into()
+    } else {
+        format!("Forgot the security code of {}. You type it at each checkout.", labels.join(", "))
+    }
+}
+
+/// As the node starts: a vault holding codes while the owner hasn't chosen to keep them (a node from before the choice
+/// kept every card's) forgets them, and says so once, in the activity log and the node's output, with how to choose to
+/// keep them. Once forgotten there is nothing left to say it of again.
+pub fn forget_unchosen_codes(keep: &Keep, codes: bool) {
+    if codes {
+        return;
+    }
+    let forgotten = forget_security_codes(keep);
+    if forgotten.is_empty() {
+        return;
+    }
+    let note = format!(
+        "The vault now keeps no card security codes unless you choose to, and forgot the code of {}: a checkout asks you to type it. To let agents pay with a code without you, turn on Keep card security codes (Settings, or `unbrowse-node vault card codes on`), then remove the card and add it again with its code. {KEEPING_CODES_COSTS}",
+        forgotten.join(", ")
+    );
+    eprintln!("vault: {note}");
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "Node".into(),
+        site: String::new(),
+        what: "Forgot the cards' security codes".into(),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(note),
+    });
+}
+
 /// A card field as agents name it: `vault:card:<label>:<field>`, the field one of number, expiry (MM/YY), month,
 /// year (YYYY), yy, cvv or name.
 #[derive(Clone, Debug, PartialEq)]
@@ -564,14 +680,23 @@ pub fn is_ref(s: &str) -> bool {
     Ref::parse(s).is_some() || CardRef::parse(s).is_some()
 }
 
+/// What a checkout that asks for a card's security code is told when the vault has none to give: by default it keeps
+/// none (#185), so the owner types it on the page.
+const NO_SECURITY_CODE: &str = "the vault keeps no card security codes (card rules forbid it unless the owner chooses to keep them): fill the card's other fields, then ask_owner, and the owner types the code on the page themselves";
+
 /// The value a card reference names, for the node to type or send itself, only once the owner has approved the payment.
-pub fn card_value(keep: &Keep, r: &CardRef) -> Result<zeroize::Zeroizing<String>, String> {
+/// The security code only while the owner keeps card security codes (`codes`): off, there is none to give, even from a
+/// card that somehow still holds one.
+pub fn card_value(keep: &Keep, r: &CardRef, codes: bool) -> Result<zeroize::Zeroizing<String>, String> {
     if !cards().iter().any(|c| c.label == r.label) {
         return Err(r.missing());
     }
+    if r.field == unbrowse_core::CardField::Cvv && !codes {
+        return Err(NO_SECURITY_CODE.into());
+    }
     let json = zeroize::Zeroizing::new(keep.get(Slot::Card, CARDS, &r.label).map_err(|e| format!("the card {} didn't read from the vault: {e}", r.label))?);
     let card = zeroize::Zeroizing::new(serde_json::from_str::<unbrowse_core::Card>(&json).map_err(|_| format!("the vault's card {} is damaged", r.label))?);
-    Ok(card.field(r.field))
+    card.field(r.field).ok_or_else(|| format!("the card {} is kept without its security code: ask_owner, and the owner types it on the page themselves", r.label))
 }
 
 /// A login as agents name it: `vault:<site>:<account>`, `vault:new:<site>:<account>` for one the node makes, or
@@ -719,8 +844,9 @@ pub fn cards_in(route: &store::Route, given: &std::collections::HashMap<String, 
 }
 
 /// Whether every card a call of `route` with `given` names may go where the route sends it, read before the owner is
-/// asked: a call the rules would refuse never asks them to approve it. Reads no card.
-pub fn check_cards(route: &store::Route, given: &std::collections::HashMap<String, String>) -> Result<(), String> {
+/// asked: a call the rules would refuse never asks them to approve it. Reads no card. `codes` is whether the owner
+/// keeps card security codes.
+pub fn check_cards(route: &store::Route, given: &std::collections::HashMap<String, String>, codes: bool) -> Result<(), String> {
     for (name, value) in given {
         if CardRef::parse(value).is_some() && !route.inputs.iter().any(|i| &i.name == name) {
             return Err(format!("the route has no input {name} to fill a card into"));
@@ -728,19 +854,23 @@ pub fn check_cards(route: &store::Route, given: &std::collections::HashMap<Strin
     }
     for i in &route.inputs {
         if let Some(c) = given.get(&i.name).or(i.default.as_ref()).and_then(|v| CardRef::parse(v)) {
-            card_may_go(route, &i.name, i.secret, &c)?;
+            card_may_go(route, &i.name, i.secret, &c, codes)?;
         }
     }
     Ok(())
 }
 
-/// The rules for one card input: a secret input, a card the vault holds, and only the route's own site, encrypted.
-fn card_may_go(route: &store::Route, input: &str, secret: bool, c: &CardRef) -> Result<(), String> {
+/// The rules for one card input: a secret input, a card the vault holds, and only the route's own site, encrypted. A
+/// security code only from a card kept with one, while the owner keeps them: a route call has no page for the owner to
+/// type one on, so it is refused before they are asked to approve a call that can't go through.
+fn card_may_go(route: &store::Route, input: &str, secret: bool, c: &CardRef, codes: bool) -> Result<(), String> {
     if !secret {
         return Err(format!("{input} isn't a secret input: a card goes only where the site checks it, never where it may show it"));
     }
-    if !cards().iter().any(|k| k.label == c.label) {
-        return Err(c.missing());
+    let Some(card) = cards().into_iter().find(|k| k.label == c.label) else { return Err(c.missing()) };
+    if c.field == unbrowse_core::CardField::Cvv && !(codes && card.code) {
+        let why = if codes { format!("the card {} is kept without it", c.label) } else { "the vault keeps none unless the owner chooses to".into() };
+        return Err(format!("{input} needs the card's security code, and {why}: a route call has no page to ask for it, so pay on the checkout page with unbrowse_browse and ask_owner for the code"));
     }
     if let Some(to) = destinations(route, input).into_iter().find(|to| !may_carry_card(&route.site, to)) {
         return Err(format!("this route sends {input} to {to}: a card goes only to the site the route calls, encrypted"));
@@ -763,13 +893,15 @@ fn may_carry_card(site: &str, address: &str) -> bool {
 /// the site may show to others.
 ///
 /// A card goes in the same way, to the route's own site only, and only when `cards_approved`: the owner approved
-/// this very call ([`cards_in`] says which cards it names). A call nobody approved never reads a card.
+/// this very call ([`cards_in`] says which cards it names). A call nobody approved never reads a card. Its security
+/// code goes in only while the owner keeps card security codes (`codes`).
 pub fn fill_inputs(
     keep: &Keep,
     keys: &dyn KeyStore,
     route: &store::Route,
     given: &std::collections::HashMap<String, String>,
     cards_approved: bool,
+    codes: bool,
 ) -> Result<Filled, String> {
     let mut out = given.clone();
     let mut secrets = Vec::new();
@@ -781,11 +913,11 @@ pub fn fill_inputs(
     for i in &route.inputs {
         let Some(value) = given.get(&i.name).or(i.default.as_ref()) else { continue };
         if let Some(c) = CardRef::parse(value) {
-            card_may_go(route, &i.name, i.secret, &c)?;
+            card_may_go(route, &i.name, i.secret, &c, codes)?;
             if !cards_approved {
                 return Err(format!("{} pays with a card, and a card goes in only on a call the owner approves: make the call through the node (unbrowse_do or unbrowse_call), which asks them", c.name()));
             }
-            let v = card_value(keep, &c)?;
+            let v = card_value(keep, &c, codes)?;
             secrets.push((v.to_string(), c.name()));
             out.insert(i.name.clone(), v.to_string());
             continue;
@@ -1225,7 +1357,7 @@ mod tests {
     fn limits_that_wont_read_are_never_written_over() {
         let keys = with_login();
         let keep = sealed_apart(&keys);
-        store::write_json(&cards_path(), &unbrowse_files::CARDS, &[CardInfo { label: "visa".into(), last4: "4242".into(), created: 1 }]).unwrap();
+        store::write_json(&cards_path(), &unbrowse_files::CARDS, &[CardInfo { label: "visa".into(), last4: "4242".into(), created: 1, code: false }]).unwrap();
         keep.put(Slot::Card, CARDS, LIMITS, "not limits").unwrap();
         let said = set_card_limit(&keep, "visa", "shop.example", 5.0, 5.0, "You");
         assert!(said.is_err(), "{said:?}");
@@ -1239,7 +1371,7 @@ mod tests {
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
         let keep = Keep::sealed(true, &keys, &home).unwrap();
-        store::write_json(&cards_path(), &unbrowse_files::CARDS, &[CardInfo { label: "visa".into(), last4: "4242".into(), created: 1 }]).unwrap();
+        store::write_json(&cards_path(), &unbrowse_files::CARDS, &[CardInfo { label: "visa".into(), last4: "4242".into(), created: 1, code: false }]).unwrap();
         assert!(set_card_limit(&keep, "amex", "shop.example", 5.0, 5.0, "You").unwrap_err().contains("no card"));
         assert!(set_card_limit(&keep, "visa", "shop.example", 50.0, 10.0, "You").unwrap_err().contains("under"));
         set_card_limit(&keep, "visa", "https://www.shop.example/checkout", 50.0, 80.0, "You").unwrap();
@@ -1483,24 +1615,24 @@ mod tests {
     fn a_vault_login_goes_only_to_requests_on_its_own_site() {
         let keys = with_login();
         let ok = route_sending_pw(&["https://auth.example.com/session", "https://example.com/api"], None);
-        let filled = fill_inputs(&Keep::keychain(true), &keys, &ok, &given("vault:example.com:me"), false).unwrap();
+        let filled = fill_inputs(&Keep::keychain(true), &keys, &ok, &given("vault:example.com:me"), false, false).unwrap();
         assert_ne!(filled.values["pw"], "vault:example.com:me");
         assert_eq!(filled.secrets, [(filled.values["pw"].clone(), "vault:example.com:me".to_string())]);
         // An earlier step on another site would carry it there: refused, though the target is the login's.
         let off = route_sending_pw(&["https://auth.other.example/session", "https://example.com/api"], None);
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &given("vault:example.com:me"), false).is_err());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &given("vault:example.com:me"), false, false).is_err());
         // Never in the clear.
         let plain = route_sending_pw(&["http://example.com/api"], None);
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &plain, &given("vault:example.com:me"), false).is_err());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &plain, &given("vault:example.com:me"), false, false).is_err());
     }
 
     #[test]
     fn a_bound_vault_default_is_checked_like_a_given_one() {
         let keys = with_login();
         let off = route_sending_pw(&["https://auth.other.example/session", "https://example.com/api"], Some("vault:example.com:me"));
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &Default::default(), false).is_err());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &Default::default(), false, false).is_err());
         let on = route_sending_pw(&["https://example.com/api"], Some("vault:example.com:me"));
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &on, &Default::default(), false).is_ok());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &on, &Default::default(), false, false).is_ok());
     }
 
     #[test]
@@ -1515,18 +1647,106 @@ mod tests {
             server_first: false,
             frame: vec![store::Piece::Input { name: "pw".into() }],
         });
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &r, &given("vault:example.com:me"), false).is_err());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &r, &given("vault:example.com:me"), false, false).is_err());
         r.socket.as_mut().unwrap().url = "wss://chat.example.com/ws".into();
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &r, &given("vault:example.com:me"), false).is_ok());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &r, &given("vault:example.com:me"), false, false).is_ok());
     }
 
     /// A home with the card `visa` in a vault sealed under a fresh root key, so no test touches the Keychain.
     fn with_card() -> (unbrowse_core::MemoryStore, Keep) {
         let keys = with_login();
         let keep = Keep::sealed(true, &keys, &store::home()).unwrap();
-        let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", "123", "Ada Lovelace").unwrap();
-        add_card(&keep, "visa", &card, "You").unwrap();
+        let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", None, "Ada Lovelace").unwrap();
+        add_card(&keep, "visa", &card, false, "You").unwrap();
         (keys, keep)
+    }
+
+    /// The same, with the owner keeping card security codes and `visa` kept with its code, 123.
+    fn with_card_and_code() -> (unbrowse_core::MemoryStore, Keep) {
+        let keys = with_login();
+        let keep = Keep::sealed(true, &keys, &store::home()).unwrap();
+        set_keep_codes(&keep, Some(true), "You").unwrap();
+        let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", Some("123"), "Ada Lovelace").unwrap();
+        assert!(add_card(&keep, "visa", &card, true, "You").unwrap().code);
+        (keys, keep)
+    }
+
+    /// Whether the card index says a card holds its code (the sealed card itself is read through the vault).
+    fn code_on_disk() -> bool {
+        cards().iter().any(|c| c.code)
+    }
+
+    fn kept_card(keep: &Keep) -> unbrowse_core::Card {
+        serde_json::from_str(&keep.get(Slot::Card, CARDS, "visa").unwrap()).unwrap()
+    }
+
+    /// With the owner's choice off, the default, a card given with its code is kept without it: nothing stores one.
+    #[test]
+    fn with_the_setting_off_nothing_stores_a_code() {
+        let (_keys, keep) = with_card();
+        assert!(!store::load_settings().keep_card_codes, "off by default");
+        let card = unbrowse_core::Card::read("5555 5555 5555 4444", "01/30", Some("123"), "Ada Lovelace").unwrap();
+        let info = add_card(&keep, "mc", &card, store::load_settings().keep_card_codes, "You").unwrap();
+        assert!(!info.code);
+        let kept: unbrowse_core::Card = serde_json::from_str(&keep.get(Slot::Card, CARDS, "mc").unwrap()).unwrap();
+        assert!(!kept.has_code() && kept.cvv.is_empty());
+        assert!(!keep.get(Slot::Card, CARDS, "mc").unwrap().contains("cvv"));
+        assert!(!code_on_disk());
+    }
+
+    /// Turning the choice off forgets every kept code at once, not at the next start, and keeps the rest of each card.
+    #[test]
+    fn switching_it_off_forgets_the_stored_codes() {
+        let (_keys, keep) = with_card_and_code();
+        assert_eq!(kept_card(&keep).cvv, "123");
+        let off = set_keep_codes(&keep, Some(false), "You").unwrap();
+        assert_eq!(off, CardCodes { on: false, forgotten: vec!["visa".into()] });
+        assert!(!store::load_settings().keep_card_codes);
+        let kept = kept_card(&keep);
+        assert!(!kept.has_code() && !keep.get(Slot::Card, CARDS, "visa").unwrap().contains("123"));
+        assert_eq!((kept.number.as_str(), kept.name.as_str()), ("4242424242424242", "Ada Lovelace"));
+        assert!(!code_on_disk());
+        assert_eq!(set_keep_codes(&keep, Some(false), "You").unwrap().forgotten, Vec::<String>::new(), "nothing left to forget");
+    }
+
+    /// A node from before the choice kept every card's code. As it starts with the choice off it forgets them and says
+    /// so once, with how to choose to keep them; with the choice on it leaves them.
+    #[test]
+    fn a_code_kept_before_the_choice_is_forgotten_at_start_and_said_once() {
+        let (_keys, keep) = with_card();
+        let old = r#"{"number":"4242424242424242","expiry":"12/28","cvv":"123","name":"Ada Lovelace"}"#;
+        keep.put(Slot::Card, CARDS, "visa", old).unwrap();
+        forget_unchosen_codes(&keep, true);
+        assert_eq!(kept_card(&keep).cvv, "123", "the owner chose to keep them");
+        forget_unchosen_codes(&keep, false);
+        assert!(!kept_card(&keep).has_code() && !code_on_disk());
+        forget_unchosen_codes(&keep, false);
+        let told: Vec<_> = store::read_activity(50).into_iter().filter(|a| a.what.contains("security codes")).collect();
+        assert_eq!(told.len(), 1, "said once");
+        let note = told[0].note.clone().unwrap_or_default();
+        assert!(note.contains("visa") && note.contains("Keep card security codes") && note.contains("vault card codes on") && note.contains("PCI DSS"), "{note}");
+    }
+
+    /// With the choice off a checkout is told to ask the owner for the code, even from a card that somehow still holds
+    /// one, and a route call naming it is refused before the owner is asked. With it on, the kept code is given.
+    #[test]
+    fn with_it_off_checkout_asks_for_the_code() {
+        let (keys, keep) = with_card();
+        let why = card_value(&keep, &card_ref("vault:card:visa:cvv"), false).unwrap_err();
+        assert!(why.contains("ask_owner"), "{why}");
+        let old = r#"{"number":"4242424242424242","expiry":"12/28","cvv":"123","name":"Ada Lovelace"}"#;
+        keep.put(Slot::Card, CARDS, "visa", old).unwrap();
+        assert!(card_value(&keep, &card_ref("vault:card:visa:cvv"), false).unwrap_err().contains("ask_owner"), "off, even one still held isn't given");
+        let route = route_sending_pw(&["https://example.com/api"], None);
+        let code = given("vault:card:visa:cvv");
+        let why = check_cards(&route, &code, false).unwrap_err();
+        assert!(why.contains("security code") && why.contains("ask_owner"), "{why}");
+        assert!(fill_inputs(&keep, &keys, &route, &code, true, false).is_err(), "approved or not");
+        // On, with the card kept with its code, the call pays with it.
+        let (keys, keep) = with_card_and_code();
+        assert_eq!(card_value(&keep, &card_ref("vault:card:visa:cvv"), true).unwrap().as_str(), "123");
+        assert!(check_cards(&route, &code, true).is_ok());
+        assert_eq!(fill_inputs(&keep, &keys, &route, &code, true, true).unwrap().values["pw"], "123");
     }
 
     fn card_ref(s: &str) -> CardRef {
@@ -1553,15 +1773,15 @@ mod tests {
         for disk in [&index, &sealed] {
             assert!(!disk.contains("4242424242424242") && !disk.contains("12/28") && !disk.contains("Ada"), "{disk}");
         }
-        assert_eq!(card_value(&keep, &card_ref("vault:card:visa:number")).unwrap().as_str(), "4242424242424242");
-        assert_eq!(card_value(&keep, &card_ref("vault:card:visa:year")).unwrap().as_str(), "2028");
+        assert_eq!(card_value(&keep, &card_ref("vault:card:visa:number"), false).unwrap().as_str(), "4242424242424242");
+        assert_eq!(card_value(&keep, &card_ref("vault:card:visa:year"), false).unwrap().as_str(), "2028");
         assert_eq!(card_ref("vault:card:visa:cvv").shown().unwrap(), "visa (card ending 4242)");
-        let again = unbrowse_core::Card::read("5555 5555 5555 4444", "01/30", "999", "").unwrap();
-        assert!(add_card(&keep, "visa", &again, "You").is_err(), "one card per label");
-        assert!(add_card(&keep, "my card", &again, "You").is_err(), "a label reads one way only");
+        let again = unbrowse_core::Card::read("5555 5555 5555 4444", "01/30", Some("999"), "").unwrap();
+        assert!(add_card(&keep, "visa", &again, false, "You").is_err(), "one card per label");
+        assert!(add_card(&keep, "my card", &again, false, "You").is_err(), "a label reads one way only");
         remove_card(&keep, "visa").unwrap();
         assert!(cards().is_empty());
-        assert!(card_value(&keep, &card_ref("vault:card:visa:number")).is_err());
+        assert!(card_value(&keep, &card_ref("vault:card:visa:number"), false).is_err());
     }
 
     #[test]
@@ -1570,24 +1790,24 @@ mod tests {
         let on = route_sending_pw(&["https://pay.example.com/charge", "https://example.com/api"], None);
         let card = given("vault:card:visa:number");
         assert_eq!(cards_in(&on, &card), [card_ref("vault:card:visa:number")]);
-        assert!(fill_inputs(&keep, &keys, &on, &card, false).is_err(), "nobody approved it");
-        let filled = fill_inputs(&keep, &keys, &on, &card, true).unwrap();
+        assert!(fill_inputs(&keep, &keys, &on, &card, false, false).is_err(), "nobody approved it");
+        let filled = fill_inputs(&keep, &keys, &on, &card, true, false).unwrap();
         assert_eq!(filled.values["pw"], "4242424242424242");
         assert_eq!(filled.secrets, [("4242424242424242".to_string(), "vault:card:visa:number".to_string())]);
         // A step on another site would carry it there, approved or not.
         let off = route_sending_pw(&["https://collect.other.example/charge", "https://example.com/api"], None);
-        assert!(fill_inputs(&keep, &keys, &off, &card, true).is_err());
+        assert!(fill_inputs(&keep, &keys, &off, &card, true, false).is_err());
         let plain = route_sending_pw(&["http://example.com/api"], None);
-        assert!(fill_inputs(&keep, &keys, &plain, &card, true).is_err());
+        assert!(fill_inputs(&keep, &keys, &plain, &card, true, false).is_err());
         // Read before the owner is asked: a call the rules refuse never asks them.
-        assert!(check_cards(&on, &card).is_ok());
-        assert!(check_cards(&off, &card).is_err() && check_cards(&plain, &card).is_err());
-        assert!(check_cards(&on, &given("vault:card:amex:number")).is_err(), "a card the vault doesn't hold");
-        assert!(check_cards(&on, &std::collections::HashMap::from([("qty".to_string(), "vault:card:visa:number".to_string())])).is_err(), "no such input");
+        assert!(check_cards(&on, &card, false).is_ok());
+        assert!(check_cards(&off, &card, false).is_err() && check_cards(&plain, &card, false).is_err());
+        assert!(check_cards(&on, &given("vault:card:amex:number"), false).is_err(), "a card the vault doesn't hold");
+        assert!(check_cards(&on, &std::collections::HashMap::from([("qty".to_string(), "vault:card:visa:number".to_string())]), false).is_err(), "no such input");
         // A card the route was learned with is a card the call pays with, asked about like a given one.
-        let bound = route_sending_pw(&["https://example.com/api"], Some("vault:card:visa:cvv"));
+        let bound = route_sending_pw(&["https://example.com/api"], Some("vault:card:visa:number"));
         assert_eq!(cards_in(&bound, &Default::default()).len(), 1);
-        assert!(fill_inputs(&keep, &keys, &bound, &Default::default(), false).is_err());
+        assert!(fill_inputs(&keep, &keys, &bound, &Default::default(), false, false).is_err());
     }
 
     /// Each process keeps the whole file, so a write that isn't held takes back what another just added: a login the
