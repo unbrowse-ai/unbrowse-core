@@ -119,6 +119,12 @@ contract RouteStakes {
     ///         builder's part of a released bounty, on the bounty's route (R8.10). It weighs the route's early weight
     ///         now, checked or not (rule 4: a builder may never have paid for the route).
     function stakeFor(address who, bytes32 route, uint256 amount) external onlySettlement {
+        _stakeWeighedNow(who, route, amount);
+    }
+
+    /// @dev Stakes `amount` of `who`'s UNB, which Settlement already holds, on `route` at the route's early weight now,
+    ///      checked or not: bounty stake, whose owner may never have paid for the route (rule 4).
+    function _stakeWeighedNow(address who, bytes32 route, uint256 amount) private {
         _book.stake(route, who, amount, _early(route, amount), true, type(uint256).max, epoch());
         _staked(who, route, int256(amount));
     }
@@ -155,9 +161,8 @@ contract RouteStakes {
             _staked(who, from, -int256(amount));
             return amount;
         }
-        _book.stake(to, who, amount, _early(to, amount), true, type(uint256).max, now_);
         bountyOn[to][who] += amount;
-        _staked(who, to, int256(amount));
+        _stakeWeighedNow(who, to, amount);
         return amount;
     }
 
@@ -218,7 +223,7 @@ contract RouteStakes {
     mapping(address => mapping(bytes32 => bool)) public holding;
 
     event HoldStarted(address indexed holder, bytes32 indexed routeId);
-    event HoldReleased(address indexed holder, bytes32 indexed routeId, uint64 releaseAt);
+    event HoldReleased(address indexed holder, bytes32 indexed routeId);
 
     error AlreadyHolding();
     error NotHolding();
@@ -234,7 +239,7 @@ contract RouteStakes {
     function releaseHold(bytes32 routeId) external {
         if (!holding[msg.sender][routeId]) revert NotHolding();
         holding[msg.sender][routeId] = false;
-        emit HoldReleased(msg.sender, routeId, 0);
+        emit HoldReleased(msg.sender, routeId);
     }
 
     // ─────────────────────────────────────────────────────────────── reading

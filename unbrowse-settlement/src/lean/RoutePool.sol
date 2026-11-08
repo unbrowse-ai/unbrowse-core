@@ -36,7 +36,7 @@ import {Bond} from "./Bond.sol";
 ///         is added; and bounty stake, staked for a builder or poster who may never have paid for the route, is weighed
 ///         when it is staked (`weighed`). Taking stake off removes weight in proportion, so what stays keeps its weight per
 ///         UNB, and stake taken off entirely waits for a new check and its weight then. Everything else that reads stake
-///         (the bond, cooling, a witness's pledge) reads UNB, never weight.
+///         (cooling, a witness's pledge) reads UNB, never weight.
 library RoutePool {
     /// @notice One times, in basis points (R6.38).
     uint256 internal constant EARLY_B = 10_000;

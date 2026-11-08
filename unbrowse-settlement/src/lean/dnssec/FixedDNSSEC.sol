@@ -6,12 +6,12 @@ import {RSASHA256Algorithm} from "@ensdomains/dnssec-oracle/algorithms/RSASHA256
 import {P256SHA256Algorithm} from "@ensdomains/dnssec-oracle/algorithms/P256SHA256Algorithm.sol";
 import {SHA256Digest} from "@ensdomains/dnssec-oracle/digests/SHA256Digest.sol";
 
-/// @title The DNSSEC verifier Settlement's domain proofs go to (R4.14)
+/// @title The DNSSEC verifier the domain proofs go to (R4.14)
 /// @notice ENS's DNSSEC oracle, `DNSSECImpl`, vendored unchanged in `lib/ens-contracts` (see `UPSTREAM` there), with
 ///         what it accepts fixed when it is made. Its constructor deploys ENS's RSA/SHA-256 (DNSSEC algorithm 8) and
 ///         ECDSA P-256/SHA-256 (algorithm 13) verifiers and its SHA-256 DS digest (digest 2), registers them, and then
-///         gives up the oracle's owner, so no one can add, swap or remove an algorithm afterwards (R10.3). Settlement
-///         makes it in its own constructor, so this code is part of Settlement's own.
+///         gives up the oracle's owner, so no one can add, swap or remove an algorithm afterwards (R10.3). `Domains`
+///         makes it in its own constructor, so this code is part of every deployment's own.
 /// @dev SHA-1 (algorithms 5 and 7, digest 1) is left out: RFC 8624 retires it, and a chosen-prefix collision could
 ///      forge a proof through it. A zone signed only with SHA-1 cannot prove a domain here. Algorithm 13 checks
 ///      signatures with the P-256 precompile at 0x100 (EIP-7951), as ENS's does; on a chain without it every such
@@ -25,7 +25,7 @@ contract FixedDNSSEC is DNSSECImpl {
     bytes9 private constant WALLET_KEY = "wallet=0x";
     uint256 private constant TXT_IN = 0x00100001; // a record's type, TXT (16), and class, IN (1)
 
-    /// @dev Settlement's own reasons for a record it can't read (the same selectors as `LeanSettlement`'s).
+    /// @dev Why a proven record names no wallet a domain proof can take.
     error BadDomain();
     error NotTheDomainsRecord();
     error NoWalletInRecord();
@@ -40,7 +40,7 @@ contract FixedDNSSEC is DNSSECImpl {
 
     /// @notice Checks a DNSSEC proof, `abi.encode` of the `RRSetWithSignature[]` `verifyRRSet` takes, and reads the
     ///         wallet the proven record names for `name` (canonical, without the trailing dot), with the inception of
-    ///         the record's signature: Settlement's domain proofs (R4.14), here only for room under EIP-170 there. The
+    ///         the record's signature, for the domain proofs (`Domains.claimEscrow`, R4.14), here for room under EIP-170 there. The
     ///         verifier's own reason is passed on when it refuses.
     function walletOf(bytes memory name, bytes calldata proof) external view returns (address wallet, uint32 inception) {
         bytes memory rrs;

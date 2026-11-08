@@ -8,10 +8,9 @@ pragma solidity 0.8.28;
 ///         failed lines over the window, summed over all its agent keys, from the counts its vouchers carry (R3.13,
 ///         R4.21). No record is needed: with none, `n` is taken as N, so a fresh payer fails free at most ρ·N = 5 times.
 /// @dev Settlement makes this contract in its own constructor, naming itself (`LeanSettlement.failures`). It is apart
-///      only so Settlement stays within EIP-170's 24,576 bytes. It has no owner
-///      and nothing here can be changed. Its one write, `count`, is Settlement's alone, made in each claim after the
-///      voucher's signature, the key and the line's proof have been checked, as `poolBuy` is callable only by
-///      Settlement itself. Everything else is a view.
+///      only so Settlement stays within EIP-170's 24,576 bytes. It has no owner and nothing here can be changed. Its one
+///      write, `count`, is Settlement's alone, made in each claim after the voucher's signature, the key and the line's
+///      proof have been checked. Everything else is a view.
 ///
 ///      The counts are what the agent key signed: the contract can't check them against the lines behind the voucher's
 ///      root. A stream's counts only rise, so an older voucher never lowers them, and a count is added once however many
