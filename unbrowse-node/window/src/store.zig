@@ -59,7 +59,7 @@ pub const Done = struct {
 pub const Hooks = struct {
     ctx: *anyopaque,
     redraw: *const fn (ctx: *anyopaque) void,
-    /// A live event from the node (not open or closed); `data` valid for the call.
+    /// A live event from the node, "closed" among them ("open" goes to `opened`); `data` valid for the call.
     event: *const fn (ctx: *anyopaque, name: []const u8, data: []const u8, a: std.mem.Allocator) void,
     done: *const fn (ctx: *anyopaque, d: Done) void,
     /// The event line opened: everything may be stale.
@@ -155,11 +155,13 @@ pub const Store = struct {
     }
 
     /// Parses `body` as `r`'s answer and keeps it (tests, and answers that
-    /// carry a resource, as save_settings does).
+    /// carry a resource, as save_settings does). One that doesn't parse keeps the
+    /// last answer and says so, as a fetch does.
     pub fn put(s: *Store, r: Res, body: []const u8) void {
         var arena: std.heap.ArenaAllocator = .init(s.gpa);
         const value = parse(r, arena.allocator(), body) catch {
             arena.deinit();
+            setErr(s.slot(r), api.unread_text);
             return;
         };
         s.swap(r, arena, value, body);
@@ -334,7 +336,7 @@ pub const Store = struct {
                     s.swap(r, job.arena, v, job.reply.body);
                     job.arena = .init(s.gpa);
                     if (r == .identity) s.keychain = false;
-                } else setErr(sl, api.errorText(job.arena.allocator(), job.reply));
+                } else setErr(sl, if (job.reply.status == 200) api.unread_text else api.errorText(job.arena.allocator(), job.reply));
                 if (sl.dirty) s.fetch(r);
             },
             .patch => {

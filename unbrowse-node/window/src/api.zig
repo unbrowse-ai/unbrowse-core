@@ -4,6 +4,9 @@
 //! threads; nothing is printed of the owner's token or of any answer.
 const std = @import("std");
 
+/// What the window says of an answer it couldn't read, wherever it meets one.
+pub const unread_text = "The node's answer couldn't be read.";
+
 pub const Reply = struct {
     /// 0 when the node could not be reached, or its answer couldn't be read.
     status: u16,
@@ -106,7 +109,7 @@ pub const Net = struct {
                     continue;
                 },
                 error.Failed => {
-                    var r: Reply = .said(a, 0, "The node's answer couldn't be read.");
+                    var r: Reply = .said(a, 0, unread_text);
                     r.unread = true;
                     return r;
                 },

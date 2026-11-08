@@ -13,6 +13,7 @@ const burst_mod = @import("burst.zig");
 const picture_mod = @import("picture.zig");
 const hands_mod = @import("hands.zig");
 const Res = types.Res;
+const unread_text = @import("api.zig").unread_text;
 
 pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
 pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
@@ -443,7 +444,7 @@ pub const App = struct {
             .call_route => {
                 if (!mine) return;
                 const r = std.json.parseFromSliceLeaky(types.CallResult, d.arena, d.text, types.parse_options) catch {
-                    a.fail("The node's answer couldn't be read.");
+                    a.fail(unread_text);
                     return;
                 };
                 a.clearRun();
@@ -457,7 +458,8 @@ pub const App = struct {
                 };
             },
             .agent_create => {
-                const r = std.json.parseFromSliceLeaky(types.NewAgent, d.arena, d.text, types.parse_options) catch return;
+                // The key exists on the node whatever this says: its setup is shown once, so a lost one is said out loud.
+                const r = std.json.parseFromSliceLeaky(types.NewAgent, d.arena, d.text, types.parse_options) catch return a.fail(unread_text);
                 a.wipe(&a.setup);
                 a.setup = a.gpa.dupe(u8, r.setup) catch null;
                 std.crypto.secureZero(u8, @constCast(r.setup));
@@ -468,7 +470,7 @@ pub const App = struct {
                 a.showWaitingSetup();
             },
             .vault_reveal => {
-                const v = std.json.parseFromSliceLeaky([]const u8, d.arena, d.text, types.parse_options) catch return;
+                const v = std.json.parseFromSliceLeaky([]const u8, d.arena, d.text, types.parse_options) catch return a.fail(unread_text);
                 a.wipe(&a.revealed);
                 a.revealed = a.gpa.dupe(u8, v) catch null;
                 std.crypto.secureZero(u8, @constCast(v));
@@ -484,14 +486,14 @@ pub const App = struct {
                 a.store.fetch(.vault_list);
             },
             .wallet_phrase => {
-                const v = std.json.parseFromSliceLeaky([]const u8, d.arena, d.text, types.parse_options) catch return;
+                const v = std.json.parseFromSliceLeaky([]const u8, d.arena, d.text, types.parse_options) catch return a.fail(unread_text);
                 a.wipe(&a.phrase);
                 a.phrase = a.gpa.dupe(u8, v) catch null;
                 std.crypto.secureZero(u8, @constCast(v));
             },
             .wallet_restore => {
                 const r = std.json.parseFromSliceLeaky(types.Restored, d.arena, d.text, types.parse_options) catch {
-                    a.fail("The node's answer couldn't be read.");
+                    a.fail(unread_text);
                     return;
                 };
                 if (mine) a.close();
@@ -605,6 +607,7 @@ pub const App = struct {
         return std.mem.trim(u8, a.fields[i].text(), " \t\n");
     }
 
+    /// Field `i` as a number, commas allowed: none when it is empty or isn't a finite number.
     pub fn number(a: *App, i: usize) ?f64 {
         const s = a.field(i);
         if (s.len == 0) return null;
@@ -614,6 +617,7 @@ pub const App = struct {
             buf[n] = ch;
             n += 1;
         };
-        return std.fmt.parseFloat(f64, buf[0..n]) catch null;
+        const v = std.fmt.parseFloat(f64, buf[0..n]) catch return null;
+        return if (std.math.isFinite(v)) v else null;
     }
 };

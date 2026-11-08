@@ -717,7 +717,8 @@ fn newKey(a: *App, c: *ui.Context) void {
             a.store.actWith(.agent_create, "agent_create", .{
                 .name = name,
                 .cap_usdc = a.number(1) orelse 0,
-                .days = @as(u64, @intFromFloat(@max(0, a.number(2) orelse 0))),
+                // What the owner typed, saturated: a number past u64 is not a crash.
+                .days = std.math.lossyCast(u64, a.number(2) orelse 0),
             });
         }
     }
