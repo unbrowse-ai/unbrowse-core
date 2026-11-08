@@ -327,9 +327,10 @@ pub async fn own_identity(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), na
     }
 }
 
-/// Who a node lists as, and the key it signs with (R2.14, spec §76.2 item 1): the owner's wallet's identity, signed by an
-/// agent key of this node's that the wallet granted and that is live, when the node holds one, so every node under one
-/// wallet lists, serves and earns under the wallet's one identity; else the node's own identity, signed by its own key.
+/// Who a node lists as, and the key it signs with (R2.14): the node's own wallet's identity, signed by that wallet's own
+/// key. A key the owner's wallet granted only spends within its cap (R1.20): a stolen one must not be able to sign two
+/// listings of one version and forfeit the wallet's bond, so it signs no listing and a node under a wallet lists as
+/// itself. The owner decided this on issue #184, reversing spec §76.2 item 1.
 pub struct Lister {
     pub agent_id: String,
     /// The wallet the identity's entries are credited to.
@@ -338,35 +339,8 @@ pub struct Lister {
 }
 
 pub async fn lister(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str) -> Result<Lister, String> {
-    if let Some((w, index)) = granted(chain, keys).await? {
-        let agent_id = match erc8004::registry_of(chain) {
-            Some(_) => erc8004::identity_of(chain, w).await?,
-            None => Some(format!("{w:#x}")),
-        };
-        // A wallet that holds no identity yet: the node lists under its own.
-        if let Some(agent_id) = agent_id {
-            return Ok(Lister { agent_id, wallet: w, key: chain::agent_signer(keys, index)? });
-        }
-    }
     let key = chain::owner_signer(keys)?;
     Ok(Lister { agent_id: own_identity(chain, keys, name).await?, wallet: key.address(), key })
-}
-
-/// The owner's wallet and the index of this node's agent key it granted, live, when there is one (`owner_nodes`). Only
-/// the wallet the owner confirmed (`link::confirmed`): what is listed under a wallet earns for it, and neither the link
-/// file nor `agents.json` is more than this user's other programs can write.
-async fn granted(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<(Address, u32)>, String> {
-    let Some(w) = crate::link::confirmed(keys) else { return Ok(None) };
-    for a in crate::agents::list().into_iter().filter(|a| !a.revoked) {
-        let Ok(k) = a.address.parse::<Address>() else { continue };
-        if a.pays_from() != Some(w) {
-            continue;
-        }
-        if chain::grant_of(chain, w, k).await?.is_some_and(|(_, e)| e == 0 || e > store::now()) {
-            return Ok(Some((w, a.index)));
-        }
-    }
-    Ok(None)
 }
 
 /// Who can write a route's entry on the chain, read from the entry as the chain has it: `(contributor, live)`.
@@ -417,14 +391,9 @@ pub fn mend(local_live: bool, on_chain: Option<(Address, bool)>, me: Address, wa
     }
 }
 
-/// The wallet this node's listings are credited to (`lister`): the owner's wallet when the node lists under it, else
-/// its own. Registers nothing.
-pub async fn lister_wallet(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Address, String> {
-    if let Some((w, _)) = granted(chain, keys).await? {
-        if erc8004::registry_of(chain).is_none() || erc8004::identity_of(chain, w).await?.is_some() {
-            return Ok(w);
-        }
-    }
+/// The wallet this node's listings are credited to (`lister`): its own, since no key a wallet granted signs a listing
+/// (issue #184). Registers nothing.
+pub async fn lister_wallet(_chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Address, String> {
     chain::owner_address(keys)
 }
 
@@ -440,16 +409,10 @@ pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String
     let signer = p.listing.signer(&domain)?;
     let contributor = key;
     let entry = chain::entry_by_hash(chain, p.listing.entry()).await?;
-    // The identity's wallet signed it, or a key the wallet granted (R2.14). The grant must be authorised, unexpired
-    // and unrevoked when the listing's first claim shows it (spec §76.2 item 1): the chain judged that when it credited
-    // the entry, so a listing already credited to this contributor stands on any key the wallet ever granted, and only
-    // a listing no claim has shown yet needs a grant live now, which its first claim will need.
+    // The identity's wallet signed it itself, as the chain requires when a claim shows it (R2.14,
+    // `FraudCourt.signedFor`): a key the wallet granted signs no listing (issue #184).
     if signer != key {
-        let credited = entry.as_ref().is_some_and(|(by, _)| *by == contributor);
-        let grant = chain::agent_terms(chain, key, signer).await?.map(|(_, expiry, revoked, _)| (expiry, revoked));
-        if !signer_grant_stands(credited, grant, store::now()) {
-            return Err("the listing isn't signed by its contributor's key or a key its wallet granted".into());
-        }
+        return Err("the listing isn't signed by its contributor's own key: a key its wallet granted signs no listing".into());
     }
     p.check(&domain, signer)?;
     let root_block = chain::root_block(chain, p.root).await?;
@@ -477,19 +440,6 @@ pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String
     }
     let (fee, fee_units) = price(chain, contributor, &p.listing).await?;
     Ok(Verified { proven: p.clone(), contributor, fee, fee_units, root_block, credited })
-}
-
-/// Whether an agent key's grant lets a listing it signed stand (R2.14, spec §76.2 item 1), given whether the chain
-/// already credits the listing's entry to the granting wallet and the grant as the chain holds it (expiry in unix
-/// seconds, 0 for none, and whether revoked; `None` for a key the wallet never granted). The grant must be live when
-/// the listing's first claim shows it: once credited, the chain judged that, so a later expiry or revocation never
-/// takes the listing away; before then, only a grant live at `now` stands, since only it will pass that first claim.
-fn signer_grant_stands(credited: bool, grant: Option<(u64, bool)>, now: u64) -> bool {
-    match grant {
-        None => false,
-        Some(_) if credited => true,
-        Some((expiry, revoked)) => !revoked && (expiry == 0 || expiry > now),
-    }
 }
 
 /// What a use of `listing` by `contributor` pays: the contributor's fee on the chain (`feeOf`), never under the price
@@ -877,20 +827,6 @@ mod tests {
         assert_eq!(mend(false, Some((other, true)), me, wallet), Mend::Nothing, "already reads as not listed");
         assert_eq!(mend(true, Some((me, true)), me, wallet), Mend::Nothing);
         assert_eq!(mend(true, None, me, wallet), Mend::Nothing, "no claim credited it yet");
-    }
-
-    /// An agent key's grant is judged live at the listing's first claim (R2.14): a credited listing keeps standing when
-    /// its signer's grant later expires or is revoked; an unclaimed one needs the grant live now; a key the wallet never
-    /// granted never stands.
-    #[test]
-    fn a_grant_is_judged_live_at_the_first_claim_not_at_every_read() {
-        let now = 1_000;
-        assert!(signer_grant_stands(true, Some((500, false)), now), "credited, since expired");
-        assert!(signer_grant_stands(true, Some((0, true)), now), "credited, since revoked");
-        assert!(!signer_grant_stands(false, Some((500, false)), now), "unclaimed, expired");
-        assert!(!signer_grant_stands(false, Some((0, true)), now), "unclaimed, revoked");
-        assert!(signer_grant_stands(false, Some((2_000, false)), now) && signer_grant_stands(false, Some((0, false)), now), "unclaimed, live");
-        assert!(!signer_grant_stands(true, None, now) && !signer_grant_stands(false, None, now), "never granted");
     }
 
     /// A body listed again after its withdrawal takes a new version: a node that heard the withdrawal reads a later
