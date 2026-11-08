@@ -96,6 +96,7 @@ abstract contract QuintReplay is Test {
         json = vm.readFile(path);
         lister = vm.parseJsonString(json, ".lister");
         vm.warp(1_790_000_000);
+        vm.roll(1_790_000_000); // epochs count blocks (R1.28); block and clock start level
         unb = new UNB();
         usdc = new USDC(6);
         (RouteStakes books, Domains dm) = booksFor(address(this), EPOCH, TestZone.anchors(), 14);
@@ -169,7 +170,8 @@ abstract contract QuintReplay is Test {
             vm.prank(_a(who));
             s.withdraw();
         } else if (_is(kind, "tick")) {
-            vm.warp(block.timestamp + n * EPOCH);
+            vm.roll(vm.getBlockNumber() + n * EPOCH);
+            vm.warp(vm.getBlockTimestamp() + n * EPOCH);
         } else if (_is(kind, "claim")) {
             _claim(st, who, n);
         } else if (_is(kind, "cashOut")) {
