@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
@@ -116,38 +116,53 @@ test('macOS ARM64 launcher keeps selecting the ARM64 executable', async (t) => {
   assert.deepEqual(result.stdout.trim().split('\n'), ['arm64-binary-ran', ...args]);
 });
 
-// The install, run for real against a fake network: `https.get` answers as `plan` says and `npm prefix -g` names `prefix`.
+// The install, run for real against a fake network and a fake `npm`: `https.get` answers as `plan` says and counts
+// each fetch, and `npm prefix -g` names `prefix`.
 const BINARY = 'agent-browser-darwin-arm64';
 const WORKS = '#!/bin/sh\necho agent-browser\n';
 
-async function packageAt(t, root) {
+async function packageAt(t, root, name = 'agent-browser') {
   const top = await mkdtemp(join(tmpdir(), 'agent-browser-install-'));
   t.after(() => rm(top, { recursive: true, force: true }));
   const packageRoot = join(top, root);
   await mkdir(join(packageRoot, 'scripts'), { recursive: true });
   await mkdir(join(packageRoot, 'bin'), { recursive: true });
-  await writeFile(join(packageRoot, 'package.json'), '{"type":"module","version":"0.0.1"}\n');
+  await writeFile(join(packageRoot, 'package.json'), JSON.stringify({ name, type: 'module', version: '0.0.1' }) + '\n');
   await writeFile(join(packageRoot, 'bin', 'agent-browser.js'), '// the wrapper\n');
   await copyFile(postinstallPath, join(packageRoot, 'scripts', 'postinstall.js'));
   return { top, packageRoot, binary: join(packageRoot, 'bin', BINARY) };
 }
 
+/** Runs the install; `fetches` is how many downloads it started. */
 async function install({ packageRoot }, plan, prefix = join(packageRoot, 'no-global')) {
   const bootstrapPath = join(packageRoot, 'bootstrap.mjs');
+  const fetchLog = join(packageRoot, 'fetches');
+  const fakeBin = join(packageRoot, 'fake-bin');
+  await rm(fetchLog, { force: true });
+  await mkdir(fakeBin, { recursive: true });
+  await writeFile(
+    join(fakeBin, 'npm'),
+    `#!/bin/sh
+[ "$*" = "prefix -g" ] && printf '%s\\n' ${JSON.stringify(prefix)} && exit 0
+exit 1
+`,
+  );
+  await chmod(join(fakeBin, 'npm'), 0o755);
   await writeFile(
     bootstrapPath,
     `import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
+import { appendFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 
 const require = createRequire(import.meta.url);
 const os = require('node:os');
 const https = require('node:https');
-const childProcess = require('node:child_process');
 const plan = ${JSON.stringify(plan)};
 os.platform = () => 'darwin';
 os.arch = () => 'arm64';
 https.get = (url, answer) => {
+  appendFileSync(${JSON.stringify(fetchLog)}, url + '\\n');
   const request = new EventEmitter();
   setImmediate(() => {
     if (plan.refuse) return request.emit('error', new Error(plan.refuse));
@@ -164,14 +179,18 @@ https.get = (url, answer) => {
   });
   return request;
 };
-const execSync = childProcess.execSync;
-childProcess.execSync = (command, options) => (command === 'npm prefix -g' ? ${JSON.stringify(prefix)} + '\\n' : execSync(command, options));
 syncBuiltinESMExports();
 
 await import('./scripts/postinstall.js');
 `,
   );
-  return spawnSync(process.execPath, [bootstrapPath], { cwd: packageRoot, encoding: 'utf8' });
+  const result = spawnSync(process.execPath, [bootstrapPath], {
+    cwd: packageRoot,
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH}` },
+  });
+  const fetches = existsSync(fetchLog) ? readFileSync(fetchLog, 'utf8').split('\n').filter(Boolean).length : 0;
+  return { ...result, fetches };
 }
 
 /** A global `agent-browser` link in `prefix`, pointing where npm points it. */
@@ -191,12 +210,11 @@ for (const [what, plan] of [
   test(`${what} keeps no file, so the next install fetches it and never calls it ready`, async (t) => {
     const p = await packageAt(t, 'pkg');
     const failed = await install(p, plan);
+    assert.equal(failed.fetches, 1);
     assert.equal(existsSync(p.binary), false, failed.stdout + failed.stderr);
-    assert.doesNotMatch(failed.stdout, /Downloaded native binary/);
 
     const next = await install(p, { body: WORKS });
-    assert.doesNotMatch(next.stdout, /Native binary ready/);
-    assert.match(next.stdout, /Downloaded native binary/);
+    assert.equal(next.fetches, 1, 'the next install fetches again');
     assert.equal(readFileSync(p.binary, 'utf8'), WORKS);
   });
 }
@@ -205,7 +223,7 @@ test('a binary an old install left empty is fetched again, not called ready', as
   const p = await packageAt(t, 'pkg');
   await writeFile(p.binary, '');
   const result = await install(p, { body: WORKS });
-  assert.doesNotMatch(result.stdout, /Native binary ready/);
+  assert.equal(result.fetches, 1);
   assert.equal(readFileSync(p.binary, 'utf8'), WORKS);
 });
 
@@ -213,7 +231,8 @@ test('a binary that runs is ready, and nothing is fetched', async (t) => {
   const p = await packageAt(t, 'pkg');
   await writeFile(p.binary, WORKS);
   const result = await install(p, { refuse: 'no network here' });
-  assert.match(result.stdout, /Native binary ready/);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.fetches, 0);
 });
 
 test('a failed download leaves the global link on the wrapper, which says what went wrong', async (t) => {
@@ -235,10 +254,12 @@ test('a project install leaves the global link alone', async (t) => {
   assert.equal(readlinkSync(link), wrapper, "the global command doesn't move into one project's node_modules");
 });
 
-test('a global install that worked points the global link at the native binary', async (t) => {
-  const p = await packageAt(t, join('prefix', 'lib', 'node_modules', 'agent-browser'));
-  const prefix = join(p.top, 'prefix');
-  const link = await globalLink(prefix, join('..', 'lib', 'node_modules', 'agent-browser', 'bin', 'agent-browser.js'));
-  await install(p, { body: WORKS }, prefix);
-  assert.equal(readlinkSync(link), realpathSync(p.binary));
-});
+for (const name of ['agent-browser', 'unbrowse-browser']) {
+  test(`a global install of ${name} that worked points the global link at the native binary`, async (t) => {
+    const p = await packageAt(t, join('prefix', 'lib', 'node_modules', name), name);
+    const prefix = join(p.top, 'prefix');
+    const link = await globalLink(prefix, join('..', 'lib', 'node_modules', name, 'bin', 'agent-browser.js'));
+    await install(p, { body: WORKS }, prefix);
+    assert.equal(readlinkSync(link), realpathSync(p.binary));
+  });
+}
