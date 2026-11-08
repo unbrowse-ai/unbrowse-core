@@ -179,7 +179,7 @@ contract DomainsHandler is Test {
         bool held = dm.payee(h) == address(0);
         uint64 e = s.epoch();
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(_index++, entries[which], amount, true, new address[](0), 0);
+        ls[0] = LeanSettlement.Line(_index++, entries[which], amount, true, new address[](0));
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
         vs[0] = LeanSettlement.Voucher(payer, agent, e, s.claimedOf(payer, agent, e) + amount, 0, 0, s.lineLeaf(ls[0]));
         bytes[] memory sigs = new bytes[](1);

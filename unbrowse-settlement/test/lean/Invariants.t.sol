@@ -354,7 +354,7 @@ contract SettlementHandler is Test {
         for (uint256 i; i < n; ++i) {
             uint256 r = uint256(keccak256(abi.encode(seed, i, "burst")));
             uint256 amount = bound(r >> 128, 1, 10 * ONE);
-            ls[i] = LeanSettlement.Line(_nextIndex[e]++, ids[r % 3], amount, false, new address[](0), 0);
+            ls[i] = LeanSettlement.Line(_nextIndex[e]++, ids[r % 3], amount, false, new address[](0));
             total += amount;
         }
         Signed memory x;
@@ -393,7 +393,7 @@ contract SettlementHandler is Test {
                 if (pick == 2) seeded += 1;
             }
             // About a third fail: free within the payer's cap, charged in full past it (R4.20, R4.22).
-            ls[k++] = LeanSettlement.Line(_nextIndex[e]++, ids[r % 3], amount, (r >> 64) % 3 != 0, hs, 0);
+            ls[k++] = LeanSettlement.Line(_nextIndex[e]++, ids[r % 3], amount, (r >> 64) % 3 != 0, hs);
             total += amount;
         }
         if (k == 0) return;
@@ -546,7 +546,7 @@ contract SettlementHandler is Test {
     function _payLine(uint256 amount) private {
         uint64 e = s.epoch();
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(_nextIndex[e]++, ids[0], amount, true, new address[](0), 0);
+        ls[0] = LeanSettlement.Line(_nextIndex[e]++, ids[0], amount, true, new address[](0));
         _claimAs(payer, AGENT_PK, e, ls, amount);
         claims += 1;
     }
@@ -559,7 +559,7 @@ contract SettlementHandler is Test {
         (uint256 balance,,) = s.account(verifier);
         if (balance < amount) return;
         uint256 i = route % 3;
-        _courtCheck(e, i, LeanSettlement.Line(1_000_000 + _nextIndex[e]++, ids[i], amount, true, new address[](0), 0));
+        _courtCheck(e, i, LeanSettlement.Line(1_000_000 + _nextIndex[e]++, ids[i], amount, true, new address[](0)));
         checks += 1;
     }
 
@@ -702,7 +702,7 @@ contract SettlementHandler is Test {
         sum += pooled();
     }
 
-    /// The USDC the route pools hold, for their stakers and for each route's bounty, rounding dust included.
+    /// The USDC the route pools hold, for their stakers, what waits for a first counted stake and rounding dust included.
     function pooled() public view returns (uint256 sum) {
         RouteStakes st = s.stakes();
         for (uint256 i; i < 3; ++i) {

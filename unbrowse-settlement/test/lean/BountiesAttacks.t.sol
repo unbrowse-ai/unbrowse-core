@@ -3,236 +3,86 @@ pragma solidity 0.8.28;
 
 import {BountiesBase} from "./Bounties.t.sol";
 import {Bounties} from "../../src/lean/Bounties.sol";
-import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 
-/// The attacks the 2026-11-02 audit found on the bounties (B-1, B-2, B-3, S-1), each built from its PoC's walk and
-/// named for the property that now stops it under spec §84: the release is the poster's own named call.
+/// Attacks on the plain pledge, released by each pledger's own use, each named for the property that stops it.
 contract BountiesAttacksTest is BountiesBase {
-    // ─────────────────────────────────────────── B-1: a release is the poster's named call, bound to one report
-
-    /// A builder reports an entry that never answered the intent and the poster declines it. The poster later pays
-    /// that entry for a job of its own, even naming the declined report: the line is claimed and paid as an ordinary
-    /// call, and nothing is released. A declined report can never be named (R8.31).
-    function test_aDeclinedReportIsNeverReleased() public {
-        uint256 id = _post(poster, 100 * K);
-        uint256 rid = _report(builder2, id, ENTRY_B);
-        vm.prank(poster);
-        b.decline(rid);
-        _warp(3);
-        _pay(poster, POSTER_AGENT, ENTRY_B);
-        (,,, uint256 pooled) = st.routePool(ROUTE_B);
-        _namedCall(poster, POSTER_AGENT, ENTRY_B, id, rid);
-        (,,, uint256 pooledAfter) = st.routePool(ROUTE_B);
-        assertGt(pooledAfter, pooled, "the line is still paid: its route's pool");
-        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
-        assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Declined), "a decline is final");
-        assertEq(b.openOn(intent), 100 * K, "nothing paid to the builder");
-        // The same holds for a report declined in a batch.
-        uint256 rid2 = _report(builder2, id, ENTRY_B);
-        vm.prank(poster);
-        b.declineThrough(id, rid2);
-        _namedCall(poster, POSTER_AGENT, ENTRY_B, id, rid2);
-        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
-    }
-
-    /// One routine call to an entry its builder reported against many stakes releases none of them: a release names
-    /// one stake and one report, and the call names none. Naming one releases that one only.
-    function test_aPaidCallAloneReleasesNothing() public {
-        string[3] memory texts = ["index a.example", "index b.example", "index c.example"];
-        uint256[3] memory ids;
-        uint256[3] memory rids;
-        _unb(poster, 30 * K);
-        for (uint256 i; i < 3; ++i) {
-            vm.prank(poster);
-            ids[i] = b.post(texts[i], 10 * K);
-            rids[i] = _report(builder2, ids[i], ENTRY_B);
-        }
-        _pay(poster, POSTER_AGENT, ENTRY_B);
-        for (uint256 i; i < 3; ++i) {
-            assertEq(uint8(b.bountyOf(ids[i]).state), uint8(Bounties.State.Open));
-        }
-        _namedCall(poster, POSTER_AGENT, ENTRY_B, ids[1], rids[1]);
-        assertEq(uint8(b.bountyOf(ids[0]).state), uint8(Bounties.State.Open));
-        assertEq(uint8(b.bountyOf(ids[1]).state), uint8(Bounties.State.Released));
-        assertEq(uint8(b.bountyOf(ids[2]).state), uint8(Bounties.State.Open));
-    }
-
-    /// Nobody but the poster's own key can put a naming on the poster's line: a claimer can't add, change or strip it
-    /// (the voucher's signature covers the line), and a line signed by another wallet's key, naming the poster's stake,
-    /// releases nothing.
-    function test_onlyThePostersSignedLineNamesItsStake() public {
-        uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, id, ENTRY_A);
-        Paid memory plain = _sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, 0);
-        LeanSettlement.Line memory added = plain.line;
-        added.bounty = b.naming(id, rid);
+    /// The attack that retired the 25-payer release: a builder prices its route at a millionth of a dollar and pays it
+    /// from 25 fresh wallets, so a count of payers would release every pledge on the site for 25 USDC-millionths. Under
+    /// the release by each pledger's own use, none of it releases anything.
+    function test_fakePayersAtADustPriceReleaseNothing() public {
+        _pledge(poster, DOMAIN, 100 * K);
+        _pledge(stranger, DOMAIN, 50 * K);
         vm.prank(builder);
-        vm.expectRevert(LeanSettlement.BadProof.selector);
-        _claimLine(plain, added);
-        // The builder signs the poster's voucher with its own key: refused.
-        Paid memory forged = _sign(poster, uint256(keccak256("builder-agent")), ENTRY_A, _price(), true, b.naming(id, rid));
-        vm.expectRevert(LeanSettlement.NotAuthorized.selector);
-        _claim(forged);
-        // Its own line naming the poster's stake is paid and releases nothing.
-        _namedCall(builder, _agentOf[builder], ENTRY_A, id, rid);
-        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
-    }
-
-    // ─────────────────────────────────────────── B-2: a failed builder and route are never paid again on the stake
-
-    /// The builder delists its released entry, anyone reopens, the builder relists, and the poster names the entry
-    /// again: the old report is void, and a fresh report from the same builder on the same route is refused.
-    function test_aBuilderWhoseRouteFailedIsNeverPaidAgainOnThatStake() public {
-        uint256 id = _post(poster, 80 * K);
-        uint256 rid = _report(builder, id, ENTRY_A);
-        _warp(1);
-        _release(id, rid, ENTRY_A);
-        vm.prank(builder);
-        s.delistEntry(ENTRY_A);
-        b.reopen(id);
-        vm.prank(builder);
-        s.relistEntry(ENTRY_A);
-        _warp(1);
-        assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Released), "its record stands");
-        _release(id, rid, ENTRY_A);
-        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open), "the old report releases nothing");
-        vm.prank(builder);
-        vm.expectRevert(Bounties.Failed.selector);
-        b.report(id, ENTRY_A);
-        assertEq(b.bountyOf(id).amount, 40 * K, "the poster keeps what came back");
-        // Another builder's route is paid as any re-release.
-        uint256 other = _report(builder2, id, ENTRY_B);
-        _release(id, other, ENTRY_B);
-        assertEq(b.bountyOf(id).builder, builder2);
-    }
-
-    // ─────────────────────────────────────────── B-3: report spam
-
-    /// Twenty-five reports cost the poster one batch decline, not twenty-five, and a missed one can't be left behind.
-    function test_oneDeclineAnswersEveryReportBeforeIt() public {
-        uint256 id = _post(poster, 50 * K);
-        uint256 first;
-        uint256 last;
+        s.setFee(1); // 0.000001 USDC at six decimals; one unit here
         for (uint256 i; i < 25; ++i) {
-            last = _report(_spammer(i), id, _spamEntry(i));
-            if (i == 0) first = last;
+            address w = _named(string.concat("sybil-", vm.toString(i)));
+            _payer(w, uint256(keccak256(abi.encode("sybil-agent", i))));
+            _payAmount(w, _agentOf[w], ENTRY_A, 1);
         }
-        vm.prank(poster);
-        b.declineThrough(id, last);
-        _warp(b.RESPOND_WINDOW() + 1);
-        vm.expectRevert(Bounties.Answered.selector);
-        b.burnSilent(last);
-        vm.expectRevert(Bounties.Answered.selector);
-        b.burnSilent(last - 10);
-        vm.expectRevert(Bounties.Answered.selector);
-        b.burnSilent(first);
-        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
+        assertEq(b.openOn(SITE), 150 * K, "every pledge still open");
+        assertEq(_staked(ROUTE_A, builder), 0, "the builder took nothing");
     }
 
-    /// A batch decline on one stake declines that stake's reports only: the same builders' reports on another stake on
-    /// the same intent still owe that stake's poster an answer.
-    function test_aBatchDeclineOnOneStakeLeavesOtherStakesAlone() public {
-        uint256 a = _post(poster, 50 * K);
-        uint256 c = _post(stranger, 20 * K);
-        uint256 lastOnA;
-        uint256[] memory onC = new uint256[](10);
-        for (uint256 i; i < 10; ++i) {
-            lastOnA = _report(_spammer(i), a, _spamEntry(i));
-            onC[i] = _report(_spammer(i), c, _spamEntry(i));
-        }
-        vm.prank(poster);
-        b.declineThrough(a, lastOnA);
-        for (uint256 i; i < 10; ++i) {
-            assertEq(uint8(b.statusOf(onC[i])), uint8(Bounties.Status.Live), "the other stake's reports are live");
-        }
-        // Naming another stake's report in the batch is refused.
-        vm.prank(poster);
-        vm.expectRevert(Bounties.NotPoster.selector);
-        b.declineThrough(c, onC[9]);
-        _warp(b.RESPOND_WINDOW() + 1);
-        vm.expectRevert(Bounties.Answered.selector);
-        b.burnSilent(lastOnA);
-        b.burnSilent(onC[3]);
-        assertEq(uint8(b.bountyOf(a).state), uint8(Bounties.State.Open), "the answered stake stands");
-        assertEq(uint8(b.bountyOf(c).state), uint8(Bounties.State.Burned), "the silent one burns");
+    /// Nobody can tie a pledge to a wallet that didn't sign the link: a griefer that pledges dust on a busy payer's
+    /// sites, so each of its claims would carry a release, is refused.
+    function test_aPledgeCantNameAPayerThatDidntSignTheLink() public {
+        _unb(stranger, 1 ether);
+        vm.prank(stranger);
+        vm.expectRevert(Bounties.BadLink.selector);
+        b.pledge(DOMAIN, 1, poster, "");
+        (uint8 v, bytes32 r, bytes32 ss) = vm.sign(_ownerKeys[stranger], b.linkDigest(stranger, poster));
+        vm.prank(stranger);
+        vm.expectRevert(Bounties.BadLink.selector);
+        b.pledge(DOMAIN, 1, poster, abi.encodePacked(r, ss, v)); // its own signature, not the payer's
     }
 
-    /// A builder can't stack reports on one stake: a second is refused while its first is live, however long.
-    function test_aBuilderHasOneLiveReportPerStake() public {
-        uint256 id = _post(poster, 10 * K);
-        uint256 other = _post(stranger, 10 * K);
-        uint256 rid = _report(builder2, id, ENTRY_B);
-        _warp(b.RESPOND_WINDOW() + 1);
-        vm.prank(builder2);
-        vm.expectRevert(Bounties.LiveReport.selector);
-        b.report(id, ENTRY_B);
-        // Another stake on the intent is another report.
-        _report(builder2, other, ENTRY_B);
-        vm.prank(poster);
-        b.decline(rid);
-        _report(builder2, id, ENTRY_B);
+    /// A link a payer signed for one pledger can't be replayed by another: the digest names the pledger.
+    function test_aLinkNamesItsPledger() public {
+        (uint8 v, bytes32 r, bytes32 ss) = vm.sign(_ownerKeys[poster], b.linkDigest(builder, poster));
+        _unb(stranger, 1 ether);
+        vm.prank(stranger);
+        vm.expectRevert(Bounties.BadLink.selector);
+        b.pledge(DOMAIN, 1, poster, abi.encodePacked(r, ss, v));
     }
 
-    /// A report filed after the withdrawal was asked doesn't hold it up: front-running `withdraw` with a fresh report
-    /// fails. One filed before it still has to be answered.
-    function test_aReportAfterTheAskDoesntHoldTheWithdrawal() public {
-        uint256 id = _post(poster, 10 * K);
-        uint256 before = _report(builder, id, ENTRY_A);
+    /// A pledger can't take a route and then pull its pledge: while the route's entry is live the pledge can't be
+    /// withdrawn, and its first counting use releases it.
+    function test_aPledgerCantUseTheRouteAndPullItsPledge() public {
+        _pledge(poster, DOMAIN, 10 * K);
         vm.prank(poster);
-        b.requestWithdraw(id);
-        _warp(UNBOND);
-        uint256 late = _report(builder2, id, ENTRY_B); // the front-run
+        vm.expectRevert(Bounties.SiteLive.selector);
+        b.withdraw(SITE, poster);
+        _use(poster, ENTRY_A);
+        assertEq(_staked(ROUTE_A, builder), 4 * K);
         vm.prank(poster);
-        vm.expectRevert(Bounties.Unanswered.selector);
-        b.withdraw(id);
-        vm.prank(poster);
-        b.declineThrough(id, before);
-        assertEq(uint8(b.statusOf(late)), uint8(Bounties.Status.Live), "the late report is still live");
-        vm.prank(poster);
-        assertEq(b.withdraw(id), 10 * K);
+        vm.expectRevert(Bounties.NotOpen.selector);
+        b.withdraw(SITE, poster);
     }
 
-    /// A report filed after the ask never burns the stake, however long it is left: the poster that wants out can't be
-    /// held in by new reports (R8.6, §84 item C.4).
-    function test_aLateReportNeverBurns() public {
-        uint256 id = _post(poster, 10 * K);
-        vm.prank(poster);
-        b.requestWithdraw(id);
-        uint256 late = _report(builder, id, ENTRY_A);
-        _warp(b.RESPOND_WINDOW() + 1);
-        vm.expectRevert(Bounties.NotReported.selector);
-        b.burnSilent(late);
-        vm.prank(poster);
-        assertEq(b.withdraw(id), 10 * K);
-    }
-
-    // ─────────────────────────────────────────── S-1: only a line that counts releases
-
-    /// A named line for nothing, or for less than the entry's fee, counts for nothing (R4.33): it is claimed and paid
-    /// as it says, and releases nothing. One at the fee releases.
+    /// A line for nothing, or for less than the entry's fee, counts for nothing (R4.33): it is claimed and paid as it
+    /// says, and releases nothing. One at the fee releases.
     function test_aLineForLessThanTheFeeNeverReleases() public {
-        uint256 id = _post(poster, 100 * K);
-        uint256 rid = _report(builder, id, ENTRY_A);
-        uint256 n = b.naming(id, rid);
-        _claim(_sign(poster, POSTER_AGENT, ENTRY_A, 0, true, n));
-        _claim(_sign(poster, POSTER_AGENT, ENTRY_A, _price() - 1, true, n));
-        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
-        assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Live), "and answers nothing");
-        _claim(_sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, n));
-        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
+        _pledge(poster, DOMAIN, 10 * K);
+        _payAmount(poster, POSTER_AGENT, ENTRY_A, 0);
+        _payAmount(poster, POSTER_AGENT, ENTRY_A, _price() / 2);
+        assertEq(_p(SITE, poster).open, 10 * K);
+        _use(poster, ENTRY_A);
+        assertEq(_p(SITE, poster).open, 0);
     }
 
-    // ─────────────────────────────────────────── helpers
-
-    function _spammer(uint256 i) internal returns (address w) {
-        w = makeAddr(string.concat("spam-", vm.toString(i)));
-        if (_ownerKeys[w] == 0) {
-            _ownerKeys[w] = uint256(keccak256(bytes(string.concat("spam-", vm.toString(i)))));
-            _list(w, _spamEntry(i), string.concat("spam", vm.toString(i), ".example"));
+    /// A route's income from before any stake counted there can't be drained by a dust pledge: it stays in the route's
+    /// pool, and a dust pledge's release moves dust alone.
+    function test_aDustPledgeReleasesOnlyItself() public {
+        for (uint256 i; i < 5; ++i) {
+            _use(stranger, ENTRY_A);
         }
-    }
-
-    function _spamEntry(uint256 i) internal returns (bytes32) {
-        return _id(string.concat("spam-entry-", vm.toString(i)));
+        uint256 idle = st.idleOf(ROUTE_A);
+        address second = _named("builder-second-wallet");
+        _payer(second, 0x5EC0);
+        _pledge(second, DOMAIN, 1);
+        _use(second, ENTRY_A);
+        assertEq(_staked(ROUTE_A, second), 1, "its own dust, staked");
+        assertEq(_staked(ROUTE_A, builder), 0, "40% of one is nothing");
+        assertGe(st.idleOf(ROUTE_A), idle, "the pool's earlier income still in the pool");
     }
 }

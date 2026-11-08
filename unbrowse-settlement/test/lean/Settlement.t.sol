@@ -324,7 +324,7 @@ contract LeanSettlementTest is Test {
         address[] memory hs = new address[](1);
         hs[0] = lister;
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(index, entryId, c * 20, true, hs, 0);
+        ls[0] = LeanSettlement.Line(index, entryId, c * 20, true, hs);
         bytes32[] memory leaves = _tree(ls);
         uint64 e = s.epoch();
         v = _voucher(e, s.claimedOf(payer, agent, e) + c * 20, Merkle.root(leaves));
@@ -344,7 +344,7 @@ contract LeanSettlementTest is Test {
     /// Claims one passed line of `amount` on `entryId` under a voucher of `cumulative`, from the test payer/agent.
     function _claimOneLine(bytes32 entryId, uint256 index, uint256 amount, uint256 cumulative) internal {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(index, entryId, amount, true, _noHolders(), 0);
+        ls[0] = LeanSettlement.Line(index, entryId, amount, true, _noHolders());
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(s.epoch(), cumulative, Merkle.root(leaves));
         _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
@@ -354,9 +354,9 @@ contract LeanSettlementTest is Test {
     /// line on A, and a passed line on B with no holders.
     function _lines() internal view returns (LeanSettlement.Line[] memory ls) {
         ls = new LeanSettlement.Line[](3);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _holders(holder1, holder2), 0);
-        ls[1] = LeanSettlement.Line(1, ENTRY_A, usd(5 ether), false, _holders(holder1, holder2), 0);
-        ls[2] = LeanSettlement.Line(2, ENTRY_B, usd(7 ether), true, _noHolders(), 0);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _holders(holder1, holder2));
+        ls[1] = LeanSettlement.Line(1, ENTRY_A, usd(5 ether), false, _holders(holder1, holder2));
+        ls[2] = LeanSettlement.Line(2, ENTRY_B, usd(7 ether), true, _noHolders());
     }
 
     /// The leaf, computed here independently of the contract.
@@ -364,7 +364,7 @@ contract LeanSettlementTest is Test {
         return keccak256(
             bytes.concat(
                 keccak256(
-                    abi.encode(l.index, l.entryId, l.amount, l.passed, keccak256(abi.encodePacked(l.holders)), l.bounty)
+                    abi.encode(l.index, l.entryId, l.amount, l.passed, keccak256(abi.encodePacked(l.holders)))
                 )
             )
         );
@@ -458,8 +458,8 @@ contract LeanSettlementTest is Test {
         return s.earnedOf(a);
     }
 
-    /// USDC `route`'s pool holds: every line's whole contributor share there, until its stakers take it, and held for
-    /// the route's bounty while none counts (docs/STAKE-ROUTES.md rules 1 and 6).
+    /// USDC `route`'s pool holds: every line's whole contributor share there, until its stakers take it, held while none
+    /// counts.
     function _pooled(bytes32 route) internal view returns (uint256 held) {
         (,,, held) = s.stakes().routePool(route);
     }
@@ -490,7 +490,7 @@ contract LeanSettlementTest is Test {
     {
         out.lines = new LeanSettlement.Line[](n);
         for (uint256 i; i < n; ++i) {
-            out.lines[i] = LeanSettlement.Line(i, entry, each, i < failedFrom, _holders(holder1, holder2), 0);
+            out.lines[i] = LeanSettlement.Line(i, entry, each, i < failedFrom, _holders(holder1, holder2));
         }
         out.leaves = _tree(out.lines);
         uint64 passed = uint64(failedFrom < n ? failedFrom : n);
@@ -644,7 +644,7 @@ contract LeanSettlementTest is Test {
         // The same six failures, then four more passed lines: 6 of 24, and 2500·24/10000 = 6 free.
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](24);
         for (uint256 i; i < 24; ++i) {
-            ls[i] = i < 20 ? x.lines[i] : LeanSettlement.Line(i, ENTRY_A, usd(10 ether), true, _holders(holder1, holder2), 0);
+            ls[i] = i < 20 ? x.lines[i] : LeanSettlement.Line(i, ENTRY_A, usd(10 ether), true, _holders(holder1, holder2));
         }
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _counted(e0, usd(240 ether), 24, 18, Merkle.root(leaves));
@@ -677,7 +677,7 @@ contract LeanSettlementTest is Test {
     function test_freeFailure_noCountsBlockAPassedLine() public {
         _authorize(payer, other, usd(100 ether), 0);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(1 ether), true, _noHolders(), 0);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(1 ether), true, _noHolders());
         bytes32[] memory leaves = _tree(ls);
         uint64 max = type(uint64).max;
         LeanSettlement.Voucher memory v = _counted(e0, usd(1 ether), 0, 7, Merkle.root(leaves)); // more passed than lines
@@ -865,7 +865,7 @@ contract LeanSettlementTest is Test {
         // The next epoch's stream has its own cap.
         _warpEpochs(1);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _noHolders(), 0);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _noHolders());
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0 + 1, usd(10 ether), Merkle.root(leaves));
         _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
@@ -921,7 +921,7 @@ contract LeanSettlementTest is Test {
         _authorize(payer, agent, usd(5 ether), 0);
         _warpEpochs(1);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _noHolders(), 0);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _noHolders());
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0 + 1, usd(10 ether), Merkle.root(leaves));
         bytes memory sig = _sign(agentPk, v);
@@ -1089,7 +1089,7 @@ contract LeanSettlementTest is Test {
         address[] memory server = new address[](1);
         server[0] = holder3;
         for (uint256 i; i < n; ++i) {
-            ls[i] = LeanSettlement.Line(i, ENTRY_A, usd(1 ether), true, server, 0);
+            ls[i] = LeanSettlement.Line(i, ENTRY_A, usd(1 ether), true, server);
         }
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(s.epoch(), n * usd(1 ether), Merkle.root(leaves));
@@ -1126,7 +1126,7 @@ contract LeanSettlementTest is Test {
     /// One line naming `servers`, of 10 USDC on ENTRY_A, claimed by the test agent.
     function _claimServedBy(address[] memory servers) internal {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, servers, 0);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, servers);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, usd(10 ether), Merkle.root(leaves));
         _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
@@ -1206,7 +1206,7 @@ contract LeanSettlementTest is Test {
         mixed[0] = payer;
         mixed[1] = holder3;
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(1, ENTRY_A, usd(10 ether), true, mixed, 0);
+        ls[0] = LeanSettlement.Line(1, ENTRY_A, usd(10 ether), true, mixed);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, usd(20 ether), Merkle.root(leaves));
         _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
@@ -1221,7 +1221,7 @@ contract LeanSettlementTest is Test {
         hs[2] = holder3;
         uint256 amount = 1001; // site 300, platform 50, holders' pool 50 -> 16 each (48), contributor 550, burn 53
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, amount, true, hs, 0);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, amount, true, hs);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, amount, Merkle.root(leaves));
         _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
@@ -1252,7 +1252,7 @@ contract LeanSettlementTest is Test {
         ls[0] = x.lines[0];
         ls[1] = x.lines[1];
         ls[2] = x.lines[2];
-        ls[3] = LeanSettlement.Line(3, ENTRY_B, usd(3 ether), true, _noHolders(), 0);
+        ls[3] = LeanSettlement.Line(3, ENTRY_B, usd(3 ether), true, _noHolders());
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, usd(25 ether), Merkle.root(leaves));
         bytes memory sig = _sign(agentPk, v);
@@ -1345,7 +1345,7 @@ contract LeanSettlementTest is Test {
 
     function test_claim_unknownEntry_rejected() public {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, keccak256("nobody"), usd(1 ether), true, _noHolders(), 0);
+        ls[0] = LeanSettlement.Line(0, keccak256("nobody"), usd(1 ether), true, _noHolders());
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, usd(1 ether), Merkle.root(leaves));
         bytes memory sig = _sign(agentPk, v);
@@ -2198,7 +2198,7 @@ contract LeanSettlementTest is Test {
         _authorize(payer, agent, usd(1_000_000 ether), 0);
         b.ls = new LeanSettlement.Line[](n);
         for (uint256 i; i < n; ++i) {
-            b.ls[i] = LeanSettlement.Line(i, entryId, amount, true, holders, 0);
+            b.ls[i] = LeanSettlement.Line(i, entryId, amount, true, holders);
         }
         bytes32[] memory leaves = _tree(b.ls);
         LeanSettlement.Voucher memory v = _voucher(s.epoch(), n * amount, Merkle.root(leaves));
@@ -2269,7 +2269,7 @@ contract LeanSettlementTest is Test {
         _authorize(payer, agent, usd(1_000_000 ether), 0);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](n);
         for (uint256 i; i < n; ++i) {
-            ls[i] = LeanSettlement.Line(_poolIx++, entryId, amount, true, holders, 0);
+            ls[i] = LeanSettlement.Line(_poolIx++, entryId, amount, true, holders);
         }
         bytes32[] memory leaves = _tree(ls);
         uint64 e = s.epoch();
@@ -2368,7 +2368,7 @@ contract LeanSettlementTest is Test {
         internal
     {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(_checkIx++, entryId, amount, true, _noHolders(), 0);
+        ls[0] = LeanSettlement.Line(_checkIx++, entryId, amount, true, _noHolders());
         bytes32[] memory leaves = _tree(ls);
         uint64 e = s.epoch();
         address a = vm.addr(pk);
@@ -2388,10 +2388,10 @@ contract LeanSettlementTest is Test {
         assertEq(s.entryRoute(ENTRY_A), ROUTE_A, "an entry serves the route its listing names, keyed as the node keys it");
     }
 
-    /// With no counted stake on the route, the pool holds the whole contributor share for the route's bounty
-    /// (docs/STAKE-ROUTES.md rules 1 and 6), even with stake recorded there that no check has made count (R6.27), and
-    /// none of it goes to the entry, nor to the stake that counts later.
-    function test_pool_noCountedStakeHoldsItForTheRoutesBounty() public {
+    /// With no counted stake on the route, the pool holds the whole contributor share, even with stake recorded there
+    /// that no check has made count (R6.27), and none of it goes to the entry: it waits for the first stake that counts,
+    /// which is paid all of it when its weight folds in.
+    function test_pool_noCountedStakeHoldsItForTheFirstStakeThatCounts() public {
         (address v, uint256 vpk) = _verifier("idle-staker", 5 ether);
         _stakeOn(v, ROUTE_A, 5 ether);
         _warpEpochs(1);
@@ -2405,17 +2405,16 @@ contract LeanSettlementTest is Test {
         assertEq(staked, 5 ether, "recorded");
         assertFalse(counts);
         assertEq(owed, 0);
-        // The staker checks the route; its check's own line is held too. From the epoch's close its stake counts, and is
-        // paid none of what was held: that is the route's bounty's (`LeanSettlement.fundBounty`).
+        // The staker checks the route; its check's own line is held too. From the epoch's close its stake counts, and the
+        // route's next touch folds it in with everything that waited.
         _check(v, vpk, ENTRY_A, usd(1 ether));
         assertEq(s.stakes().idleOf(ROUTE_A), 20 * usd(0.55 ether));
         _warpEpochs(1);
-        assertEq(s.stakes().idleOf(ROUTE_A), 20 * usd(0.55 ether), "still held for the bounty");
-        (,, owed) = s.stakes().stakeOf(ROUTE_A, v);
-        assertEq(owed, 0, "the stake that counts later is paid none of it");
+        assertEq(s.stakes().idleOf(ROUTE_A), 20 * usd(0.55 ether), "waiting for the route's next touch");
         _lines(ENTRY_A, 1, usd(1 ether));
+        assertEq(s.stakes().idleOf(ROUTE_A), 0, "paid out at the fold");
         (,, owed) = s.stakes().stakeOf(ROUTE_A, v);
-        assertApproxEqAbs(owed, usd(0.55 ether), 1, "only the lines after it counts");
+        assertApproxEqAbs(owed, 21 * usd(0.55 ether), 2, "the one counted stake is paid what waited and the line after");
     }
 
     /// Past a check and the warm-up, a line's whole contributor share c goes to the route's pool (docs/STAKE-ROUTES.md
@@ -2445,7 +2444,7 @@ contract LeanSettlementTest is Test {
         assertEq(s.burnBuffer() - burnBefore, amount - amount * 30 / 100 - amount * 5 / 100 - c, "the other shares are as before");
         (,, uint256 owed) = s.stakes().stakeOf(ROUTE_A, contributor);
         assertLe(owed, held, "the staker is never owed more than the pool");
-        // The check's line is the route bounty's: the one staker takes the rest of the pool, short of rounding.
+        // The one staker takes the whole pool, what waited before it counted included, short of rounding.
         assertGe(owed + 1, held - s.stakes().idleOf(ROUTE_A), "the one staker takes the whole pool, short of rounding");
     }
 
@@ -2460,7 +2459,7 @@ contract LeanSettlementTest is Test {
             hs[i] = all[i];
         }
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, amount, true, hs, 0);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, amount, true, hs);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, amount, Merkle.root(leaves));
         _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
@@ -2487,8 +2486,8 @@ contract LeanSettlementTest is Test {
         (,, uint256 vOwed) = s.stakes().stakeOf(ROUTE_A, v);
         assertEq(vOwed, 0, "the late stake takes none of this epoch's claims");
         (,, uint256 cOwed) = s.stakes().stakeOf(ROUTE_A, contributor);
-        // The batch and the late stake's check line; the contributor's own check's line stays the route bounty's.
-        assertApproxEqAbs(cOwed, 5 * usd(5.5 ether) + usd(0.55 ether), 3, "the counted stake takes all of it");
+        // The batch, the late stake's check line, and the contributor's own check's line, which waited for it.
+        assertApproxEqAbs(cOwed, 5 * usd(5.5 ether) + 2 * usd(0.55 ether), 3, "the counted stake takes all of it");
         (, uint256 warming,,) = s.stakes().routePool(ROUTE_A);
         assertGt(warming, 0, "the late stake warms");
         _warpEpochs(1);
@@ -2535,7 +2534,7 @@ contract LeanSettlementTest is Test {
         assertEq(s.collectPool(ROUTE_A), owed);
         assertEq(s.earnedOf(contributor) - vesting, owed, "paid in full");
         (,,, uint256 held) = s.stakes().routePool(ROUTE_A);
-        assertLe(held, s.stakes().idleOf(ROUTE_A) + 1, "only the bounty's part and rounding dust stay in the pool");
+        assertLe(held, s.stakes().idleOf(ROUTE_A) + 1, "only what still waits and rounding dust stay in the pool");
         vm.prank(contributor);
         vm.expectRevert(RouteStakes.ZeroAmount.selector);
         s.collectPool(ROUTE_A);
@@ -2588,8 +2587,6 @@ contract LeanSettlementTest is Test {
         st.line(ROUTE_A, 1, contributor, payer, 1);
         vm.expectRevert(RouteStakes.NotSettlement.selector);
         st.collect(ROUTE_A, contributor);
-        vm.expectRevert(RouteStakes.NotSettlement.selector);
-        st.takeIdle(ROUTE_A, 0);
         vm.expectRevert(RouteStakes.NotChecks.selector);
         st.checkFor(ROUTE_A, contributor, ENTRY_A, payer);
     }
@@ -2639,12 +2636,13 @@ contract LeanSettlementTest is Test {
         uint256 vw = 6 ether * RoutePool.earlyMult(usd(2 ether), 120_000, h) / 10_000;
         assertEq(counted, cw + vw, "both weighed at their first checks (R6.38)");
         uint256 cBefore = earned(contributor);
-        _lines(ENTRY_A, 1, usd(100 ether)); // c = 55, all to the pool; the checks' 1.1 stays the route bounty's
+        _lines(ENTRY_A, 1, usd(100 ether)); // c = 55, all to the pool, with the checks' 1.1 that waited for them
         assertEq(earned(contributor) - cBefore, 0, "the builder is paid as a staker, never as the entry");
         (,, uint256 vOwed) = s.stakes().stakeOf(ROUTE_A, v);
         (,, uint256 cOwed) = s.stakes().stakeOf(ROUTE_A, contributor);
-        assertApproxEqAbs(vOwed, usd(55 ether) * vw / (cw + vw), 2, "pro rata to weight");
-        assertApproxEqAbs(cOwed, usd(55 ether) * cw / (cw + vw), 2);
+        uint256 pooled = usd(55 ether) + usd(1.1 ether);
+        assertApproxEqAbs(vOwed, pooled * vw / (cw + vw), 2, "pro rata to weight");
+        assertApproxEqAbs(cOwed, pooled * cw / (cw + vw), 2);
         vm.prank(v);
         assertEq(s.collectPool(ROUTE_A), vOwed);
         assertEq(s.earnedOf(v), vOwed, "paid in full");
@@ -2660,7 +2658,8 @@ contract LeanSettlementTest is Test {
         _warpEpochs(3);
         _lines(ENTRY_A, 1, usd(10 ether));
         (,, uint256 owed) = s.stakes().stakeOf(ROUTE_A, v);
-        assertApproxEqAbs(owed, usd(5.5 ether), 1, "counted in the third epoch after its check");
+        // The line, and its check's own line, which waited for the first stake to count.
+        assertApproxEqAbs(owed, usd(5.5 ether) + usd(0.55 ether), 1, "counted in the third epoch after its check");
         _warpEpochs(1);
         (uint256 counted,,,) = s.stakes().routePool(ROUTE_A);
         (uint256 vw,,) = s.stakes().weightOf(ROUTE_A, v);
@@ -3341,7 +3340,7 @@ contract LeanSettlementTest is Test {
         _deposit(p, usd(1 ether));
         _authorize(p, w, usd(1 ether), expiry);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(1 ether), true, _noHolders(), 0);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(1 ether), true, _noHolders());
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = LeanSettlement.Voucher(p, w, s.epoch(), usd(1 ether), 0, 0, Merkle.root(leaves));
         _claimLine(v, _sign(_ownerPk(w), v), ls[0], Merkle.proof(leaves, 0));

@@ -32,10 +32,10 @@ import {RouteStakes} from "./RouteStakes.sol";
 ///           after a sale").
 ///         - **Paid in USDC.** Settlement pays every earner in full in USDC, and `collect` sends a position's fees to
 ///           the holder at once. Its wallet signs nothing but the checks' payer link, so it can't list,
-///           post a bounty, or be a bounty's builder.
+///           pledge, or be a pledge's builder.
 ///         - **Only new UNB.** `mint` and `increase` take UNB from the holder. Nothing moves stake a wallet already has
-///           into a position, so bounty stake (a builder's part, a poster's rest) and a lister's default stake stay
-///           in that wallet.
+///           into a position, so a released pledge's stake (a builder's part, a pledger's rest) and a lister's default
+///           stake stay in that wallet.
 ///
 /// @dev   There is no owner and no admin, no fee and no market (R10.3). Deployed after Settlement, naming it.
 contract RoutePositions is ERC721 {

@@ -99,7 +99,7 @@ contract RoutePoolTest is Test {
     uint256[N] taken;
     uint256 pooledIn;
     uint256 claims;
-    /// What the pool holds because no stake counted when it was paid, for the route's bounty (rule 6): no staker's.
+    /// What the pool holds because no stake counted when it was paid: the first stake that counts is paid it.
     uint256 mIdle;
 
     function setUp() public {
@@ -150,7 +150,19 @@ contract RoutePoolTest is Test {
         mTouches[i]++;
     }
 
-    /// The pool takes all of `p`: paid to the stake counted now, or held for the route's bounty (rule 6).
+    /// What the route's books do at any touch: once stake counts, what was held while none did is paid to it, pro rata.
+    function _mFold(uint64 e) internal {
+        if (mIdle == 0) return;
+        uint256 total = _mTotal(e);
+        if (total == 0) return;
+        for (uint256 i; i < N; ++i) {
+            mOwedK[i] += _counted(i, e) * mIdle * K / total;
+        }
+        mIdle = 0;
+        claims++;
+    }
+
+    /// The pool takes all of `p`: paid to the stake counted now, or held for the first stake that counts.
     function _mPool(uint256 p, uint64 e) internal {
         if (p == 0) return;
         pooledIn += p;
@@ -167,6 +179,7 @@ contract RoutePoolTest is Test {
 
     /// A claim on R paid by `payer` through an entry of `contributor`'s: the pool, then a check for both.
     function _claim(uint256 p, uint256 contributor, uint256 payer, uint64 e) internal {
+        _mFold(e);
         _mPool(p, e);
         uint256 took = b.line(R, p, w[contributor], w[payer], VIA, e);
         assertEq(took, p, "the pool takes the whole share, counted or held");
@@ -180,7 +193,7 @@ contract RoutePoolTest is Test {
     function _assertMatches(uint64 e) internal view {
         uint256 total = _mTotal(e);
         uint256 paid;
-        assertEq(b.idleOf(R, e), mIdle, "held for the bounty, never a staker's");
+        assertEq(b.idleOf(R, e), mIdle, "held until a stake counts, then paid to it");
         for (uint256 i; i < N; ++i) {
             (uint256 staked, bool counts, uint256 earned) = b.stakeOf(R, w[i], e);
             assertEq(staked, mAmt[i], "staked");
@@ -213,16 +226,19 @@ contract RoutePoolTest is Test {
             uint256 j = (seed >> 16) % N;
             uint256 x = ((seed >> 24) % 1000 + 1) * 1e15;
             if (op == 0) {
+                _mFold(e);
                 b.stake(R, w[i], x, BIG, e);
                 _mStake(i, x, e);
             } else if (op == 1 && mAmt[i] != 0) {
+                _mFold(e);
                 uint256 y = x % mAmt[i] + 1;
                 b.unstake(R, w[i], y, e, e + UNBOND);
                 _mUnstake(i, y, e);
             } else if (op == 2 || op == 3 || op == 4) {
                 _claim(((seed >> 40) % 1e6 + 1) * 1e12, i, j, e);
             } else if (op == 5) {
-                        uint256 got = b.take(R, w[i], e);
+                _mFold(e);
+                uint256 got = b.take(R, w[i], e);
                 taken[i] += got;
                 mTouches[i]++;
             } else if (op == 6) {
@@ -247,7 +263,7 @@ contract RoutePoolTest is Test {
         (uint256 counted0,,,) = b.routeOf(R, 101);
         assertEq(counted0, 0, "never checked: recorded, earning nothing");
         assertEq(acc0, 0);
-        assertEq(b.idleOf(R, 100), 1 ether, "the pool holds the line for the route's bounty");
+        assertEq(b.idleOf(R, 100), 1 ether, "the pool holds the line for the first stake that counts");
 
         b.line(R, 0, BUILDER, w[0], VIA, 101); // w[0] pays for a passed line on the route: its check
         assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 101), 1 ether);
@@ -255,11 +271,11 @@ contract RoutePoolTest is Test {
         for (uint64 e = 102; e <= 104; ++e) {
             assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, e), 1 ether, "counted from 101's close");
         }
-        assertEq(b.idleOf(R, 104), 2 ether, "and no stake that counts later is paid what was held");
+        assertEq(b.idleOf(R, 104), 0, "what was held went to the stake that counted first, at its fold");
         assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 1000), 1 ether, "and still counting 900 epochs later");
         (, bool counts, uint256 earned) = b.stakeOf(R, w[0], 2000);
         assertTrue(counts, "checked: it never lapses");
-        assertEq(earned, 4 ether, "the four claims while it counted, nothing else");
+        assertEq(earned, 6 ether, "the four claims while it counted and the two held for it");
         assertEq(b.seen(R, w[0]), 101, "the epoch of its check");
 
         b.unstake(R, w[0], 10 ether, 2000, 2000 + UNBOND);

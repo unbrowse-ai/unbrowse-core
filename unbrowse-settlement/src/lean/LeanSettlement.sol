@@ -27,13 +27,11 @@ interface IBurnable {
     function burn(uint256 amount) external;
 }
 
-/// @dev What Settlement asks of the bounties it names: that they name it back, that they hear each claimed line that
-///      names a bounty stake (`Bounties.named`, R8.26), and that they take UNB bought for a route's bounty
-///      (`Bounties.fund`, docs/STAKE-ROUTES.md rule 6).
+/// @dev What Settlement asks of the bounties it names: that they name it back, and that they hear each claimed counting
+///      line (`Bounties.paid`: a pledge on the entry's site by the line's payer is released on its own use).
 interface INamesSettlement {
     function settlement() external view returns (address);
-    function named(address payer, uint64 epoch, bytes32 entryId, uint256 amount, bool passed, uint256 bounty) external;
-    function fund(bytes32 route, uint256 amount) external;
+    function paid(address payer, bytes32 entryId, address contributor, bytes32 site, bytes32 route) external;
 }
 
 /// @title Unbrowse Settlement, the lean design (spec §27; docs/STAKE-ROUTES.md)
@@ -43,16 +41,16 @@ interface INamesSettlement {
 /// @dev There is no bond, no withholding, no vesting and no fraud proof (Lewis, 8 November 2026). Listing needs nothing
 ///      staked. A wallet's UNB held here (`unbOf`) is its stake on routes in `stakes`, stake still cooling included, and
 ///      UNB that has cooled off a route and not yet been withdrawn. It comes in only as stake: top-ups a wallet stakes on
-///      routes it names (`RouteStakes.stakeOn`, R6.23) and bounty stake (R8.10, R8.27). There is no delegation (spec
+///      routes it names (`RouteStakes.stakeOn`, R6.23) and released pledges (R8.10, R8.27). There is no delegation (spec
 ///      §89). Each route's pool, the whole contributor share of every claimed line on it, is paid to the stake counted
-///      there, pro rata (docs/STAKE-ROUTES.md rule 1; R6.26, R6.27, `RoutePool`); what it is paid while none counts
-///      buys UNB for the route's bounty (rule 6, `fundBounty`). No lister is paid for its entry's lines: it earns on its
+///      there, pro rata (R6.26, R6.27, `RoutePool`); what it is paid while none counts waits in the pool for the first
+///      stake that counts there. No lister is paid for its entry's lines: it earns on its
 ///      routes as their stakers do. Stake taken off a route stops earning at once and cools for `unbondEpochs` (one),
 ///      then its UNB is free here to withdraw (`withdrawUnb`) or stake again (R6.24). The epoch is only a clock.
 ///
 ///      Nothing here has an owner or an admin (R10.3, R1.10): every address is fixed at construction and no function
 ///      is callable only by one party. The two currencies meet only in the pool named at construction (R9.27): the burn
-///      buffer buys UNB there to burn (R4.6), and a route's held income buys UNB there for its bounty. A claim never
+///      buffer buys UNB there to burn (R4.6). A claim never
 ///      swaps: the burn share joins the burn buffer, which anyone may have `burnBatch` swap once an epoch, a capped
 ///      share of the pool's USDC at a time; a batch that can't swap reverts, so nothing moves and the buffer waits. USDC
 ///      is never sent to the burn address.
@@ -80,17 +78,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bytes32 receiptsRoot;
     }
 
-    /// @notice One receipt line. `holders` are the nodes that served the use (R3.14 `server`, §27.8 servedBy).
-    ///         `bounty` is zero, or names one bounty stake and one report on it (`Bounties.naming`: the stake's id in the
-    ///         high 128 bits, the report's in the low) when the payer's call is its named call (R3.14, R8.26). The leaf
-    ///         covers it, so the voucher's signature does: whoever claims the line can't add, change or strip it.
+    /// @notice One receipt line. `holders` are the nodes that served the use (R3.14 `server`, §27.8 servedBy). A line
+    ///         names no bounty: a pledge is released by its payer's own counting line on its site (`Bounties.paid`).
     struct Line {
         uint256 index;
         bytes32 entryId;
         uint256 amount;
         bool passed;
         address[] holders;
-        uint256 bounty;
     }
 
     struct Account {
@@ -118,13 +113,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint64 expiry;
     }
 
-    /// @notice A listed entry, live while `live` holds. `route` is the route it serves, whose pool its lines feed (rule
-    ///         1); zero means the entry's own id. Every entry names a site (`domainHash`): there are no skills (Lewis, 8
-    ///         November 2026).
+    /// @notice A listed entry, live while `live` holds. `route` is the route it serves, whose pool its lines feed; zero
+    ///         means the entry's own id. Every entry names a site (`domainHash`): there are no skills (Lewis, 8 November
+    ///         2026).
     struct Entry {
         address contributor;
         bool live;
-        bool used; // a claim has paid a use of it: its credit's window is open (`Listings.creditPaid`)
         bytes32 domainHash;
         bytes32 route;
     }
@@ -177,7 +171,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice The sliver is the swap divided by this.
     uint256 private constant IMPACT_PROBE = 100;
     /// @notice The most of the pool's USDC reserve one swap takes, in basis points (R4.6, `fees.burn_batch_max_share`,
-    ///         0.5%): a burn batch, and a route's held income bought for its bounty. What the cap leaves waits.
+    ///         0.5%): a burn batch. What the cap leaves waits.
     uint256 private constant BURN_BATCH_BPS = 50;
     /// @notice The margin m over the gas a `burnBatch` caller is repaid (R4.6, `fees.batch_margin`, 10%): W = g·(1 + m).
     ///         It is the one repayment of gas left; there is no relayer (spec §79).
@@ -187,10 +181,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         priced at the base fee, which a caller can't set either (R1.7).
     uint256 private constant BATCH_GAS = 250_000;
 
-    /// @notice The gas a claimed line that names a bounty stake gives the bounties to judge it and release the stake
-    ///         (`Bounties.named`): about twice what a release takes on cold storage. A claim sent with too little left
-    ///         to give it all of this reverts whole, so whoever submits a named line can't starve the release and still
-    ///         have the line paid.
+    /// @notice The gas a claimed counting line gives the bounties to judge it and release the payer's pledge on the
+    ///         entry's site (`Bounties.paid`): about twice what a release takes on cold storage. A claim sent with too
+    ///         little left to give it all of this reverts whole, so whoever submits a line, its own payer included, can't
+    ///         starve the release and still have the line paid.
     uint256 private constant BOUNTY_GAS = 1_000_000;
 
     // ─────────────────────────────────────────────────────────────── state
@@ -229,10 +223,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice The free-failure cap claims are judged by (R4.20 to R4.25): made by this contract's constructor, which
     ///         alone writes to it, in claims.
     FailureCap public immutable failures;
-    /// @notice The bounties (`Bounties`, spec §80, §84), deployed just before this contract and naming it; zero for
-    ///         none. Their powers here are `bounty`, staking UNB they pay in on a route in a wallet's name (R8.10,
-    ///         R8.27); each claimed line whose `bounty` field is set is told to them (`named`); and they take the UNB a
-    ///         route's held income buys (`fund`, rule 6).
+    /// @notice The bounties (`Bounties`, spec §80), deployed just before this contract and naming it; zero for none.
+    ///         Their one power here is `bounty`, staking UNB they pay in on a route in a wallet's name (R8.10, R8.27);
+    ///         each claimed counting line is told to them (`paid`), which releases its payer's pledge on the entry's site.
     address public immutable bounties;
     /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
     ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
@@ -260,6 +253,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice USDC each earner's claims and pool earnings have paid it, in full, withdrawable now (`withdrawEarned`).
     mapping(address => uint256) public earnedOf;
 
+    /// @notice How many entries naming each site (`domainHash`) are live: a pledge on a site can't be withdrawn while
+    ///         any is (`Bounties.withdraw`).
+    mapping(bytes32 => uint256) public liveOn;
+
     mapping(bytes32 => Entry) private _entries;
     /// @notice Each node's detail fee in USDC: one price for every entry it contributes.
     mapping(address => uint256) public feeOf;
@@ -285,8 +282,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event BurnBatched(
         uint256 indexed epoch, address indexed caller, uint256 usdcIn, uint256 unbBurned, uint256 reimbursed, uint256 left
     );
-    /// @notice `usdcIn` of what `route`'s pool held while no stake counted bought `unbOut` UNB for its bounty (rule 6).
-    event BountyFunded(bytes32 indexed route, uint256 usdcIn, uint256 unbOut);
     /// @notice `amount` of the wallet's own UNB, cooled off its routes, was withdrawn (R6.24).
     event UnbWithdrawn(address indexed wallet, uint256 amount);
     event FeeSet(address indexed contributor, uint256 fee);
@@ -597,28 +592,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         _fill(who, who, amount);
     }
 
-    /// @notice Only `bounties`: stakes `amount` UNB drawn from them on route `to` in `who`'s name. A builder's part
-    ///         (`builder`) is its stake there (R8.10); a poster's rest is bounty stake, which the bounty takes back from a
-    ///         failed route (R8.27, R8.5). With `from` set instead, `from` failed: `who`'s bounty stake still on it comes
-    ///         off, back to the bounties as a bounty stake again (R8.5). Returns the stake put on `to`, or the UNB sent
-    ///         back.
-    function bounty(address who, uint256 amount, bytes32 from, bytes32 to, bool builder) external returns (uint256) {
+    /// @notice Only `bounties`: stakes `amount` UNB drawn from them on route `to` in `who`'s name, a released pledge's
+    ///         builder's part or its pledger's (R8.10, R8.27): ordinary route stake.
+    function bounty(address who, uint256 amount, bytes32 to) external {
         if (msg.sender != bounties) revert NotAuthorized();
-        if (from != 0) {
-            uint256 off = stakes.bounty(who, from, 0, 0);
-            uint256 held = unbOf[who];
-            if (off > held) off = held;
-            unbOf[who] = held - off;
-            if (off != 0) unb.safeTransfer(msg.sender, off);
-            return off;
-        }
-        if (amount == 0 || to == 0) return 0;
         _fill(who, msg.sender, amount);
-        if (builder) {
-            stakes.stakeFor(who, to, amount);
-            return amount;
-        }
-        return stakes.bounty(who, 0, to, amount);
+        stakes.stakeFor(who, to, amount);
     }
 
     /// @notice Withdraws `amount` of the caller's own UNB that is off its routes: stake that has finished cooling and been
@@ -635,30 +614,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 held = unbOf[who];
         uint256 on = stakes.assigned(who);
         return held > on ? held - on : 0;
-    }
-
-    // ─────────────────────────────────────────────────────────────── a route's bounty (docs/STAKE-ROUTES.md rule 6)
-
-    /// @notice Buys UNB with what `route`'s pool holds because no stake counted there when it was paid
-    ///         (`RouteStakes.idleOf`), at most BURN_BATCH_BPS of the pool's USDC at a time, and adds it to the route's
-    ///         bounty fund (`Bounties.fund`). Anyone may; the node does, batching a route's lines into one swap. A swap
-    ///         that can't be made reverts with `Refused(why)` and the USDC waits.
-    function fundBounty(bytes32 route) external nonReentrant returns (uint256 usdcIn, uint256 unbOut) {
-        uint256 idle = stakes.idleOf(route);
-        if (idle == 0) revert ZeroAmount();
-        (usdcIn, unbOut) = _toBounty(route, idle);
-        stakes.takeIdle(route, usdcIn);
-    }
-
-    /// @dev Buys UNB with at most `usdcMax` of this contract's USDC (`_buy`) and adds it to `route`'s bounty fund. The
-    ///      one path USDC takes to a route's bounty: the repair slice will use it too (rule 7, not built).
-    function _toBounty(bytes32 route, uint256 usdcMax) private returns (uint256 usdcIn, uint256 unbOut) {
-        address b = bounties;
-        if (b == address(0)) revert NotAuthorized();
-        (usdcIn, unbOut) = _buy(usdcMax);
-        unb.safeTransfer(b, unbOut);
-        INamesSettlement(b).fund(route, unbOut);
-        emit BountyFunded(route, usdcIn, unbOut);
     }
 
     // ─────────────────────────────────────────────────────────────── the burn (R4.6)
@@ -696,22 +651,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── listing
 
-    /// @notice Credits an entry to the contributor of the earliest listing of its content shown to `listings` (R2.18),
-    ///         for the site that listing names, in place of whoever held it: `listings` judges which listing is
-    ///         earliest. Moving an entry to another contributor makes it live under that contributor; the contributor
-    ///         already holding it keeps its entry as it was, live or delisted, so showing one of its listings never undoes
-    ///         its own delisting. Credit pays nothing (rule 1): it names who built the entry, which a bounty pays.
-    ///         `route` is the key of the route the listing names (`Listings.routeKeyOf`), whose pool the entry's lines feed;
-    ///         it is set when the entry moves to a new contributor, with `domainHash`.
+    /// @notice Credits a new entry to the contributor of the first listing of its content shown to `listings` (R2.18),
+    ///         for the site that listing names, live. `route` is the key of the route the listing names
+    ///         (`Listings.routeKeyOf`), whose pool the entry's lines feed. Credit pays nothing: it names the builder a
+    ///         pledger's own use of the entry pays.
     function creditEntry(bytes32 entryId, address contributor, bytes32 domainHash, bytes32 route) external {
         if (msg.sender != address(listings)) revert NotAuthorized();
-        Entry storage e = _entries[entryId];
-        if (e.contributor != contributor) {
-            e.contributor = contributor;
-            e.live = true;
-            e.route = route;
-            e.domainHash = domainHash;
-        }
+        _entries[entryId] = Entry(contributor, true, domainHash, route);
+        ++liveOn[domainHash];
     }
 
     /// @notice Sets the caller's detail fee in USDC, for every entry it contributes at once.
@@ -728,6 +675,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (e.contributor != msg.sender) revert NotContributor();
         if (e.live) revert EntryNotLive();
         e.live = true;
+        ++liveOn[e.domainHash];
         emit EntryRelisted(entryId, msg.sender);
     }
 
@@ -737,6 +685,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (e.contributor != msg.sender) revert NotContributor();
         if (!e.live) revert EntryNotLive();
         e.live = false;
+        --liveOn[e.domainHash];
         emit EntryDelisted(entryId, msg.sender, 0);
     }
 
@@ -843,8 +792,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
                         line.entryId,
                         line.amount,
                         line.passed,
-                        keccak256(abi.encodePacked(line.holders)),
-                        line.bounty
+                        keccak256(abi.encodePacked(line.holders))
                     )
                 )
             )
@@ -944,25 +892,20 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         // route's paid use (R6.38). Any other line, a failed one past the cap included, checks nothing.
         uint256 pool = amount * CONTRIB_PCT / 100;
         bool counts = line.passed && amount != 0 && amount >= feeOf[contributor];
-        // Its first use by another identity, however it is claimed, opens its credit's window (R2.18). Credit pays nothing
-        // now; it names who built the entry, which a bounty pays (docs/STAKE-ROUTES.md §8).
-        if (counts && !e.used && v.payer != contributor) {
-            e.used = true;
-            listings.creditPaid(line.entryId);
-        }
         stakes.line(route, pool, contributor, counts ? v.payer : contributor, counts ? amount : 0);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves, call_split_conserves).
         burn = amount - paid - platformCut - pool;
 
         emit Claimed(v.payer, v.agent, line.entryId, amount, line.index, line.passed);
-        // A line naming a bounty stake releases it when it is the poster's named call (R8.26); the bounties judge, and
-        // nothing they do can stop the line being paid as it says. The gas is checked first, so a release can't be
-        // starved away by the claim's sender.
-        if (line.bounty != 0 && bounties != address(0)) {
+        // A counting line releases its payer's pledge on the entry's site, if it has one, to the entry's contributor:
+        // the bounties judge in one lookup, and nothing they do can stop the line being paid as it says. The gas is
+        // checked first, so a release can't be starved away by the claim's sender.
+        address b = bounties;
+        if (counts && b != address(0)) {
             if (gasleft() < BOUNTY_GAS + BOUNTY_GAS / 32) revert LowGas();
-            try INamesSettlement(bounties).named{gas: BOUNTY_GAS}(
-                v.payer, v.epoch, line.entryId, amount, line.passed, line.bounty
+            try INamesSettlement(b).paid{gas: BOUNTY_GAS}(
+                v.payer, line.entryId, contributor, e.domainHash, route
             ) {} catch {}
         }
     }

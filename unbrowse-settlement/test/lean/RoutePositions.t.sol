@@ -53,7 +53,7 @@ contract RoutePositionsTest is BountiesBase {
         address w = positions.walletOf(id);
         Checks court = st.checks();
         Paid memory x;
-        x.line = LeanSettlement.Line(_ix++, ENTRY_A, _price(), true, new address[](0), 0);
+        x.line = LeanSettlement.Line(_ix++, ENTRY_A, _price(), true, new address[](0));
         x.agent = vm.addr(pk);
         x.epoch = s.epoch();
         LeanSettlement.Voucher memory v = LeanSettlement.Voucher(
@@ -81,8 +81,8 @@ contract RoutePositionsTest is BountiesBase {
     // ─────────────────────────────────────────── mint, check, count, collect
 
     /// A position is stake in its wallet's name: it counts once the holder checks the route for it from its own payer
-    /// wallet, and from the next epoch's close takes the route's pool. What the pool held before any stake counted is
-    /// the route's bounty's, not the position's (rule 6). Its pay is in full, in USDC, at once.
+    /// wallet, and from the next epoch's close takes the route's pool, with what the pool held before any stake counted.
+    /// Its pay is in full, in USDC, at once.
     function test_aPositionMintedThenCheckedCountsAndCollects() public {
         (uint256 id, address w) = _mint(holder, STAKE);
         assertEq(positions.ownerOf(id), holder);
@@ -97,9 +97,9 @@ contract RoutePositionsTest is BountiesBase {
         assertEq(unb.balanceOf(address(positions)), 0, "the positions hold no UNB");
         assertEq(unb.balanceOf(w), 0, "nor the wallet: Settlement does");
 
-        // A line before the check pays the pool, which holds it for the route's bounty: no stake counts.
+        // A line before the check pays the pool, which holds it for the first stake that counts: none counts yet.
         _pay(stranger, STRANGER_AGENT, ENTRY_A);
-        assertEq(st.idleOf(ROUTE_A), _poolPart(), "held for the route's bounty");
+        assertEq(st.idleOf(ROUTE_A), _poolPart(), "held for the first stake that counts");
 
         _checkPosition(holder, HOLDER_AGENT, id, _ownerKeys[holder]);
         (, counted,) = st.stakeOf(ROUTE_A, w);
@@ -112,8 +112,8 @@ contract RoutePositionsTest is BountiesBase {
             _pay(stranger, STRANGER_AGENT, ENTRY_A);
         }
         uint256 e = _earned(w);
-        assertApproxEqAbs(e, 3 * _poolPart(), 3, "the three lines since it counted, short of rounding");
-        assertEq(st.idleOf(ROUTE_A), 2 * _poolPart(), "the two lines before it counted stay the bounty's");
+        assertApproxEqAbs(e, 5 * _poolPart(), 3, "the three lines since it counted and the two that waited for it");
+        assertEq(st.idleOf(ROUTE_A), 0, "nothing waits once a stake counts");
 
         uint256 before = usdc.balanceOf(holder);
         vm.prank(holder);
@@ -278,15 +278,14 @@ contract RoutePositionsTest is BountiesBase {
         assertEq(staked, 3 * STAKE);
     }
 
-    // ─────────────────────────────────────────── bounty stake stays out
+    // ─────────────────────────────────────────── a released pledge's stake stays out
 
-    /// A bounty's builder part is stake in the builder's own wallet (R8.10), not UNB it holds, and a position takes only
-    /// UNB its holder sends: the builder can't make its bounty stake a position. Nor can a position's wallet become a
-    /// builder: it signs nothing but the checks' payer link, so it can't sign a listing.
+    /// A released pledge's builder part is stake in the builder's own wallet (R8.10), not UNB it holds, and a position
+    /// takes only UNB its holder sends: the builder can't make that stake a position. Nor can a position's wallet become
+    /// a builder: it signs nothing but the checks' payer link, so it can't sign a listing.
     function test_aBountysBuilderStakeCannotBePutIntoAPosition() public {
-        uint256 id = _post(poster, 100 * K);
-        uint256 rid = _report(builder, id, ENTRY_A);
-        _release(id, rid, ENTRY_A);
+        _pledge(poster, DOMAIN, 100 * K);
+        _use(poster, ENTRY_A);
         uint256 earned = _staked(ROUTE_A, builder);
         assertEq(earned, 40 * K, "the builder's part, staked in its name");
         assertEq(unb.balanceOf(builder), 0, "nothing liquid");

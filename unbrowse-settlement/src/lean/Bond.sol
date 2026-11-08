@@ -20,7 +20,7 @@ library Bond {
     }
 
     /// @notice What pooling `p` adds to a route's running sum over counted weight `total`: `⌊p·K / total⌋` (R6.26); zero
-    ///         when nothing counts, and then the route holds `p` for its bounty (`RoutePool.Route.idle`, rule 6).
+    ///         when nothing counts, and then the route holds `p` for the first weight that counts (`RoutePool.Route.idle`).
     function accStep(uint256 p, uint256 total) internal pure returns (uint256) {
         if (total == 0) return 0;
         return p * ACC_SCALE / total;

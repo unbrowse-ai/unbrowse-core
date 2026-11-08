@@ -12,28 +12,23 @@ interface IIdentityRegistry {
 
 /// @title Listings learned at first claim (protocol R2.14 to R2.18, spec §70.1 item 4)
 /// @notice A listing is a record its contributor signs and spreads between nodes; it is never written to the chain to
-///         be listed. The chain holds only listing roots (`LeanSettlement.postRoot`, anyone, no bond). This contract
-///         learns a listing when someone shows it: the listing, its contributor's signature and its place in a posted
-///         root. It credits the listing's content to the contributor of the earliest listing shown for it (R2.18) and
-///         tells Settlement, which names that contributor as the entry's from then on.
+///         be listed. The chain holds only listing roots (`LeanSettlement.postRoot`, anyone, no bond), which nodes check
+///         a shared listing against before they spread it. This contract learns a listing when someone shows it: the
+///         listing, its contributor's signature and its place in a posted root. The first listing shown for a content
+///         credits it to its contributor (R2.18), and Settlement names that contributor as the entry's for good: the
+///         builder a pledger's own paid use of the entry pays. A later listing of the same content changes nothing.
 /// @dev   Settlement deploys this contract in its own constructor and is the only contract it credits. Whom an entry is
-///         credited to, and for which site, is Settlement's entry, so a claim reads what it always did; where the
-///         credited listing sits is kept here (`placeOf`). Settlement had no room left under the 24 KiB code limit
-///         (EIP-170) for these checks.
+///         credited to, and for which site, is Settlement's entry, so a claim reads what it always did. Settlement had
+///         no room left under the 24 KiB code limit (EIP-170) for these checks.
 ///
-///         The credited listing of a content id is the one in the root posted at the lowest block, ties broken by the
-///         leaf's index in its root (R2.18). Roots are positional Merkle trees: a leaf's index is the path its proof
-///         takes, so a proof shows where in its root a leaf sits, not only that it is there. A level with an odd node
-///         pairs it with zero. Two roots posted in one block are ordered by leaf index alone: the spec orders leaves
-///         within a root and says nothing of two roots in one block, which a copier can't arrange (it learns a listing
-///         only after its root is posted, R2.19).
+///         Roots are positional Merkle trees: a leaf's index is the path its proof takes. A level with an odd node pairs
+///         it with zero.
 ///
 ///         A listing names its contributor by ERC-8004 `agentId`, in decimal; its signer must be that identity's owner
 ///         in the registry now. On a chain with no registry (a plain devnet) the `agentId` is the wallet itself, as
 ///         `0x` and forty hex digits. The signature is checked as an EOA's or, for an owner with code, as ERC-1271.
 ///
 ///         Every listing names a site (Lewis, 8 November 2026: there are no skills): one that names none is refused.
-///         Credit pays nothing (docs/STAKE-ROUTES.md rule 1): it names who built an entry, which a bounty pays.
 contract Listings {
     /// @notice A listing as the node signs it (`unbrowse-node/app/src/listing.rs`, `SignedListing`): EIP-712 typed data
     ///         under Settlement's own domain, so a listing's signature holds for one deployment on one chain, and is
@@ -64,51 +59,20 @@ contract Listings {
     );
     bytes32 private constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
-    /// @notice The deepest root a proof may climb: sixteen million leaves, so a leaf index fits Settlement's entry slot.
+    /// @notice The deepest root a proof may climb: sixteen million leaves.
     uint256 public constant MAX_DEPTH = 24;
 
     LeanSettlement public immutable settlement;
     /// @notice The ERC-8004 IdentityRegistry whose owners sign listings; zero on a chain with none.
     IIdentityRegistry public immutable identity;
 
-    /// @notice Where the listing an entry is credited to sits: the block its root was first posted in, and its leaf's
-    ///         index in that root. A `rootBlock` of zero is none: the entry is unknown, or only `listEntry` made it.
-    struct Place {
-        uint64 rootBlock;
-        uint24 leaf;
-        // The epoch, plus one, the content's window opened: at the first claim paying a use of its entry, or at the first
-        // move of its credit to an earlier listing. Zero while neither has happened.
-        uint64 since;
-    }
-
-    /// @notice Epochs after a content's window opens during which an earlier listing of it may still take the credit
-    ///         (R2.18). After them the credit is final, so nobody holding a guessed root can take an entry once its
-    ///         builder is established and earning on it. The window opens at the first claim that pays a use of the entry,
-    ///         whichever way it is claimed (`creditPaid`), or when a contest first moves its credit. A `show` opens
-    ///         nothing, because it costs nothing: a copier that shows a later copy before the original's first claim
-    ///         never makes its credit final by waiting (2026-11-04 review, finding 7). A use somebody paid for does,
-    ///         since the node shows a listing bare and claims the entry's lines plainly from then on, and a window only a
-    ///         `showAndClaim` opened would stand open for good (audit 2026-11-06).
-    uint64 public constant CREDIT_FINAL_EPOCHS = 7;
-
-    mapping(bytes32 => Place) private _place;
-
-    /// @notice A content's credit was recorded, or moved to an earlier listing from `previous`.
-    event Credited(
-        bytes32 indexed entryId,
-        address indexed contributor,
-        bytes32 indexed root,
-        uint64 rootBlock,
-        uint24 leaf,
-        address previous
-    );
+    /// @notice A content's credit was recorded: the first listing shown for it, at `leaf` in `root`.
+    event Credited(bytes32 indexed entryId, address indexed contributor, bytes32 indexed root, uint24 leaf);
 
     error BadSignature();
     error BadProof();
     error NotPosted();
     error BadIdentity();
-    error NotEarlier();
-    error NotCredited();
     error LengthMismatch();
     error NoSite();
 
@@ -119,31 +83,13 @@ contract Listings {
 
     // ─────────────────────────────────────────────────────────────── crediting
 
-    /// @notice Shows listings to the chain, and credits each listing's content to it when it is the earliest shown so
-    ///         far (R2.18). A listing no earlier than the credited one changes nothing and is not checked, so a claim
-    ///         that carries a listing someone already showed costs little and never fails for it.
+    /// @notice Shows listings to the chain, and credits each listing's content to it when none is credited yet (R2.18).
+    ///         A listing of a content already credited changes nothing and is not checked, so a claim that carries a
+    ///         listing someone already showed costs little and never fails for it.
     function show(Shown[] calldata shown) external {
         for (uint256 i; i < shown.length; ++i) {
-            _offer(shown[i], false);
+            _offer(shown[i]);
         }
-    }
-
-    /// @notice Moves a content's credit to an earlier listing of it (R2.18): one in a root posted at a lower block, or
-    ///         at a lower index in the same block, within `CREDIT_FINAL_EPOCHS` of the content's window opening. Later
-    ///         claims pay its contributor; claims already made stay paid. Anyone may call it. Reverts unless the content
-    ///         is credited, the listing shown is earlier and the credit isn't final yet.
-    function correctCredit(Shown calldata shown) external {
-        _offer(shown, true);
-    }
-
-    /// @notice Only Settlement, at the first claim of a line that uses entry `id`: passed, paying at least its
-    ///         contributor's fee and more than nothing, and paid by another payer than the contributor, the rule a line
-    ///         checks a route by (R6.27). A line of nothing, or one a copier pays itself, costs it nothing and starts no
-    ///         clock (external security review round 3, 2026-11-04). Opens the content's window, if nothing has.
-    function creditPaid(bytes32 id) external {
-        if (msg.sender != address(settlement)) revert NotCredited();
-        Place storage p = _place[id];
-        if (p.since == 0) p.since = settlement.epoch() + 1;
     }
 
     /// @notice A first claim: credits the listings shown, then claims the lines (`LeanSettlement.claimBatch`), in one
@@ -162,7 +108,7 @@ contract Listings {
     ) external {
         if (terms.length != shown.length) revert LengthMismatch();
         for (uint256 i; i < shown.length; ++i) {
-            _offer(shown[i], false);
+            _offer(shown[i]);
         }
         settlement.claimBatch(vs, agentSigs, lines, proofs);
         // The checks read the listed prices and record the checks (`Checks.showChecks`), from this call's own
@@ -176,49 +122,24 @@ contract Listings {
         }
     }
 
-    /// @dev Credits `x`'s content to it if it is the earliest shown and the credit isn't final.
-    function _offer(Shown calldata x, bool correcting) private {
+    /// @dev Credits `x`'s content to it if none is credited yet.
+    function _offer(Shown calldata x) private {
         Listing calldata l = x.listing;
         bytes32 id = entryIdOf(l.contentId);
-        uint64 at = settlement.rootBlock(x.root);
-        if (at == 0) revert NotPosted();
+        (address credited,,,) = settlement.entry(id);
+        if (credited != address(0)) return;
+        if (settlement.rootBlock(x.root) == 0) revert NotPosted();
         if (x.proof.length > MAX_DEPTH || x.index >> x.proof.length != 0) revert BadProof();
-        uint24 leaf = uint24(x.index);
-        // Where the credited listing sits; a block of zero is none, or an entry listEntry made, which any listing
-        // shown outranks.
-        Place memory now_ = _place[id];
-        uint64 e = settlement.epoch();
-        bool earlier = now_.rootBlock == 0
-            || ((at < now_.rootBlock || (at == now_.rootBlock && leaf < now_.leaf))
-                && (now_.since == 0 || e < now_.since + CREDIT_FINAL_EPOCHS));
-        if (!earlier) {
-            if (correcting) revert NotEarlier();
-            return;
-        }
-        (address previous,,,) = settlement.entry(id);
-        if (correcting && previous == address(0)) revert NotCredited();
         bytes32 d = digest(l);
         if (rootOf(leafOf(d), x.index, x.proof) != x.root) revert BadProof();
         address wallet = walletOf(l.agentId);
         // The wallet's own signature, or a key it granted, live now (R2.14, `Checks.signedFor`).
         if (!settlement.stakes().checks().signedFor(wallet, d, x.sig, true)) revert BadSignature();
-        // The window opens once, at a paying claim or the first move; a chain of corrections never renews it.
-        uint64 since = now_.since;
-        if (since == 0 && now_.rootBlock != 0) since = e + 1;
-        _place[id] = Place(at, leaf, since);
         // Every listing names the site its route calls, whose escrow takes the site share: there are no skills.
         if (bytes(l.site).length == 0) revert NoSite();
         bytes32 domainHash = keccak256(FixedDNSSEC(settlement.dnssec()).canonicalDomain(l.site));
         settlement.creditEntry(id, wallet, domainHash, routeKeyOf(l.routeId));
-        emit Credited(id, wallet, x.root, at, leaf, previous);
-    }
-
-    /// @notice Where the listing an entry is credited to sits, and whose it is (Settlement's entry). A `rootBlock` of
-    ///         zero is none.
-    function placeOf(bytes32 entryId) external view returns (address contributor, uint64 rootBlock, uint24 leaf) {
-        (contributor,,,) = settlement.entry(entryId);
-        Place memory p = _place[entryId];
-        return (contributor, p.rootBlock, p.leaf);
+        emit Credited(id, wallet, x.root, uint24(x.index));
     }
 
     // ─────────────────────────────────────────────────────────────── what a listing is, on chain

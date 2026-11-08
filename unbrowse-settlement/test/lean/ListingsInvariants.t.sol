@@ -26,7 +26,7 @@ contract ListingsHandler is Test {
     string[2] public contents = ["sha256:inv-content-a", "sha256:inv-content-b"];
 
     Listings.Shown[] internal _posted;
-    /// The earliest place shown so far for each content, and the signer of the first listing shown there.
+    /// The place of the first listing shown for each content, and its signer.
     uint64[2] public bestBlock;
     uint256[2] public bestIndex;
     address[2] public bestSigner;
@@ -37,9 +37,8 @@ contract ListingsHandler is Test {
     /// lists, so each must land: a run of random calls may hold none at all, and that says nothing about the contract.
     uint256 public carriedChances;
     uint256 public carriedClaims;
-    uint256 public corrections;
-    /// Set when the contract did what it must not: a correction or a listEntry it should have refused went through, or
-    /// one it should have taken was refused. A handler's own revert is dropped by the fuzzer, so breaches are recorded.
+    /// Set when the contract did what it must not. A handler's own revert is dropped by the fuzzer, so breaches are
+    /// recorded.
     string public breach;
     uint256 nextIndex;
     uint256 nonce;
@@ -110,21 +109,6 @@ contract ListingsHandler is Test {
         _saw(x);
     }
 
-    function correct(uint256 i) external {
-        if (_posted.length == 0) return;
-        Listings.Shown memory x = _posted[i % _posted.length];
-        uint256 c = _contentOf(x);
-        (address holder,,,) = s.entry(_id(c));
-        bool earlier = _earlier(x, c);
-        try ls.correctCredit(x) {
-            if (holder == address(0) || !earlier) breach = "a correction that should have been refused";
-            _saw(x);
-            corrections += 1;
-        } catch {
-            if (holder != address(0) && earlier) breach = "a correction that should have moved the credit";
-        }
-    }
-
     /// Claims a line of `amount` on content `c`, carrying listing `i` or none.
     function claim(uint256 c, uint256 i, bool carry, uint256 amount) external {
         c %= 2;
@@ -137,7 +121,7 @@ contract ListingsHandler is Test {
         }
 
         LeanSettlement.Line[] memory lines = new LeanSettlement.Line[](1);
-        lines[0] = LeanSettlement.Line(nextIndex, _id(c), amount, true, new address[](0), 0);
+        lines[0] = LeanSettlement.Line(nextIndex, _id(c), amount, true, new address[](0));
         bytes32[] memory leaves = new bytes32[](1);
         leaves[0] = s.lineLeaf(lines[0]);
         uint64 e = s.epoch();
@@ -163,14 +147,9 @@ contract ListingsHandler is Test {
         return keccak256(bytes(x.listing.contentId)) == keccak256(bytes(contents[0])) ? 0 : 1;
     }
 
-    function _earlier(Listings.Shown memory x, uint256 c) internal view returns (bool) {
-        uint64 at = s.rootBlock(x.root);
-        return bestSigner[c] == address(0) || at < bestBlock[c] || (at == bestBlock[c] && x.index < bestIndex[c]);
-    }
-
     function _saw(Listings.Shown memory x) internal {
         uint256 c = _contentOf(x);
-        if (!_earlier(x, c)) return;
+        if (bestSigner[c] != address(0)) return;
         bestBlock[c] = s.rootBlock(x.root);
         bestIndex[c] = x.index;
         bestSigner[c] = vm.addr(_pkOf(x));
@@ -194,39 +173,29 @@ contract ListingsInvariants is ListingsBase {
         uint256[3] memory keys = [ALICE_PK, COPIER_PK, MALLORY_PK];
         h = new ListingsHandler(s, payer, makeAddr("inv-copier"), keys);
         targetContract(address(h));
-        bytes4[] memory acts = new bytes4[](8);
+        bytes4[] memory acts = new bytes4[](7);
         acts[0] = h.post.selector;
         acts[1] = h.post.selector;
         acts[2] = h.roll.selector;
         acts[3] = h.show.selector;
-        acts[4] = h.correct.selector;
+        acts[4] = h.claim.selector;
         acts[5] = h.claim.selector;
         acts[6] = h.claim.selector;
-        acts[7] = h.claim.selector;
         targetSelector(FuzzSelector(address(h), acts));
     }
 
-    /// earliest-shown-is-credited: each content is credited to the first listing shown at the earliest place shown, and
-    /// Settlement pays that listing's signer.
+    /// first-shown-is-credited: each content is credited to the signer of the first listing of it shown, for good.
     /// forge-config: default.invariant.runs = 64
     /// forge-config: default.invariant.depth = 40
-    function invariant_theEarliestListingShownIsCredited() public view {
+    function invariant_theFirstListingShownIsCredited() public view {
         for (uint256 c; c < 2; ++c) {
             bytes32 id = keccak256(abi.encodePacked("unbrowse/content/", h.contents(c)));
-            (address who, uint64 at, uint24 leaf) = ls.placeOf(id);
-            if (h.bestSigner(c) == address(0)) {
-                assertEq(at, 0, "no place without a listing shown");
-                continue;
-            }
-            assertEq(at, h.bestBlock(c));
-            assertEq(leaf, h.bestIndex(c));
-            assertEq(who, h.bestSigner(c));
             (address e,,,) = s.entry(id);
-            assertEq(e, who, "Settlement pays whom Listings credits");
+            assertEq(e, h.bestSigner(c), "the first listing shown's signer, or none");
         }
     }
 
-    /// credit-pays-nothing (docs/STAKE-ROUTES.md rule 1): a wallet holding an entry's credit, earliest or copied, is
+    /// credit-pays-nothing: a wallet holding an entry's credit, original or copied, is
     /// never paid for the entry's lines: their contributor share is the route's pool's.
     /// forge-config: default.invariant.runs = 64
     /// forge-config: default.invariant.depth = 40

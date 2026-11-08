@@ -215,7 +215,7 @@ abstract contract ListingsBase is Test {
     /// `_batch`, its line naming `holders` as its servers.
     function _batchBy(bytes32 entryId, uint256 amount, address[] memory holders) internal returns (Batch memory b) {
         b.lines = new LeanSettlement.Line[](1);
-        b.lines[0] = LeanSettlement.Line(nextIndex++, entryId, amount, true, holders, 0);
+        b.lines[0] = LeanSettlement.Line(nextIndex++, entryId, amount, true, holders);
         bytes32[] memory leaves = new bytes32[](1);
         leaves[0] = s.lineLeaf(b.lines[0]);
         uint64 e = s.epoch();
@@ -287,7 +287,7 @@ contract ListingsTest is ListingsBase {
 
     /// A listing nobody wrote to the chain is learned at its first claim: the claim carries it, its signature and its
     /// place in a posted root, the entry is credited to its contributor, and the line pays its route's pool, the escrow
-    /// of the site it names and the rest. Credit pays nothing (docs/STAKE-ROUTES.md rule 1).
+    /// of the site it names and the rest. Credit pays nothing.
     function test_firstClaim_creditsTheSignedListing_andPaysItsRoutesPool() public {
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
         bytes32 id = _id(CONTENT);
@@ -301,10 +301,6 @@ contract ListingsTest is ListingsBase {
         assertEq(c, alice);
         assertEq(dh, keccak256("shop.example"), "the site, in its canonical form");
         assertTrue(live);
-        (address cc, uint64 at, uint24 leaf) = ls.placeOf(id);
-        assertEq(cc, alice);
-        assertEq(at, s.rootBlock(a.root));
-        assertEq(leaf, 1);
         assertEq(earned(alice), 0, "the credit pays nothing");
         assertEq(_pooledOf(id), 5.5 ether, "the contributor share is the route's pool's");
         assertEq(s.escrow(keccak256("shop.example")), 3 ether);
@@ -330,52 +326,26 @@ contract ListingsTest is ListingsBase {
         ls.showAndClaim(_none(), new bytes[](0), b.vs, b.sigs, b.lines, b.proofs);
     }
 
-    // ─────────────────────────────────────────── earliest root wins
+    // ─────────────────────────────────────────── the first listing shown is credited, for good
 
-    /// A copy posted later and claimed first takes the credit only until anyone shows the original's earlier root;
-    /// the entry is then the original's. Neither is paid for the lines: their contributor share is the route's pool's.
-    function test_correctCredit_movesLaterClaimsToTheEarliestRoot() public {
+    /// The first listing of a content shown is credited, and the credit never moves: an original shown after a copy
+    /// changes nothing, whenever its root was posted. Neither lister is paid for the lines: their contributor share is
+    /// the route's pool's.
+    function test_theFirstListingShownKeepsTheCredit() public {
         Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
+        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
         Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
         bytes32 id = _id(CONTENT);
-
-        _claimWith(_one(copy), id, 10 ether);
-        (address held,,,) = s.entry(id);
-        assertEq(held, copier, "the copy holds the credit first");
 
         vm.expectEmit(address(ls));
-        emit Listings.Credited(id, alice, original.root, s.rootBlock(original.root), 1, copier);
-        vm.prank(makeAddr("anyone"));
-        ls.correctCredit(original);
-
-        (address c,,,) = s.entry(id);
-        assertEq(c, alice);
-        _claimWith(_none(), id, 10 ether);
-        assertEq(_pooledOf(id), 11 ether, "both lines paid the route's pool");
-        assertEq(earned(alice) + earned(copier), 0, "and neither lister");
-
-        // The copy can't take it back: its root is later.
-        vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(copy);
-        // Nor does the original's own listing move it again.
-        vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(original);
-    }
-
-    /// A first claim that carries the original while a copy holds the credit corrects it in the same call; one that
-    /// carries a later copy while the original holds it changes nothing and still claims.
-    function test_aClaimCarryingAnEarlierListing_correctsTheCredit_aLaterOneIsIgnored() public {
-        Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
-        Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
-        bytes32 id = _id(CONTENT);
+        emit Listings.Credited(id, copier, copy.root, uint24(copy.index));
         _claimWith(_one(copy), id, 10 ether);
         _claimWith(_one(original), id, 10 ether);
+        ls.show(_one(original));
         (address c,,,) = s.entry(id);
-        assertEq(c, alice, "the original's listing corrected the credit");
-        _claimWith(_one(copy), id, 10 ether);
-        (c,,,) = s.entry(id);
-        assertEq(c, alice, "the later copy changed nothing");
-        assertEq(_pooledOf(id), 16.5 ether, "and every line claimed");
+        assertEq(c, copier, "the first shown holds the credit");
+        assertEq(_pooledOf(id), 11 ether, "both lines paid the route's pool");
+        assertEq(earned(alice) + earned(copier), 0, "and neither lister");
     }
 
     /// A later listing isn't checked at all: a claim that carries one with a bad signature still claims.
@@ -390,25 +360,6 @@ contract ListingsTest is ListingsBase {
         assertEq(c, alice);
     }
 
-    /// In one root, the lower leaf index is the earlier listing (R2.18's tie-break).
-    function test_inOneRoot_theLowerLeafIsEarlier() public {
-        Listings.Listing[] memory l = new Listings.Listing[](3);
-        uint256[] memory pks = new uint256[](3);
-        l[0] = _listing(alice, CONTENT);
-        l[1] = _listing(alice, "sha256:other");
-        l[2] = _listing(copier, CONTENT);
-        (pks[0], pks[1], pks[2]) = (ALICE_PK, ALICE_PK, COPIER_PK);
-        Listings.Shown[] memory shown = _post(l, pks);
-        ls.show(_one(shown[2]));
-        (address c,,) = ls.placeOf(_id(CONTENT));
-        assertEq(c, copier);
-        ls.correctCredit(shown[0]);
-        (c,,) = ls.placeOf(_id(CONTENT));
-        assertEq(c, alice);
-        vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(shown[2]);
-    }
-
     /// A root posted again keeps its first block, so re-posting can't make a copy earlier.
     function test_repostingARoot_neverMovesItsBlock() public {
         Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
@@ -416,12 +367,6 @@ contract ListingsTest is ListingsBase {
         vm.roll(block.number + 50);
         s.postRoot(copy.root);
         assertEq(s.rootBlock(copy.root), first);
-    }
-
-    function test_correctCredit_needsACredit() public {
-        Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
-        vm.expectRevert(Listings.NotCredited.selector);
-        ls.correctCredit(a);
     }
 
     // ─────────────────────────────────────────── forgeries and bad proofs
@@ -560,51 +505,17 @@ contract ListingsTest is ListingsBase {
         (uint256 copierStake,,) = s.stakes().weightOf(route, copier);
         uint256 aliceBefore = earned(alice);
         uint256 copierBefore = earned(copier);
-        // c = 55, all to the pool; the 2.2 of the four lines before any stake counted stays the route bounty's.
+        // c = 55, all to the pool, with the 2.2 of the four lines before any stake counted, which waited for them.
         _claimN(_id(CONTENT), 1, 100 ether);
         assertEq(earned(alice), aliceBefore, "alice's entry is paid nothing: she earns as a staker");
         assertEq(earned(copier), copierBefore);
         (,, uint256 aliceOwed) = s.stakes().stakeOf(route, alice);
         (,, uint256 copierOwed) = s.stakes().stakeOf(route, copier);
-        assertApproxEqAbs(aliceOwed, 55 ether * aliceStake / (aliceStake + copierStake), 3, "pro rata to alice's weight");
-        assertApproxEqAbs(copierOwed, 55 ether * copierStake / (aliceStake + copierStake), 3, "and the copier's");
+        uint256 pooled = 55 ether + 2.2 ether;
+        assertApproxEqAbs(aliceOwed, pooled * aliceStake / (aliceStake + copierStake), 3, "pro rata to alice's weight");
+        assertApproxEqAbs(copierOwed, pooled * copierStake / (aliceStake + copierStake), 3, "and the copier's");
         (,,, uint256 held) = s.stakes().routePool(route);
         assertLe(aliceOwed + copierOwed, held);
-    }
-
-    /// A credit moved to an earlier listing moves the entry's lines, and so the checks they make, to the original's
-    /// wallet. The copier's stake is its own and stays; it counts until its last check lapses (R6.27).
-    function test_aCreditMovedAwayEndsTheCopiersChecks() public {
-        bytes32 route = ls.routeKeyOf("a1b2c3");
-        Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
-        Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
-        bytes32 id = _id(CONTENT);
-        _claimWith(_one(copy), id, 1 ether);
-        RouteStakes stc2 = s.stakes();
-        unb.faucet(copier, 2 ether);
-        vm.prank(copier);
-        stc2.stakeOn(route, 2 ether);
-        _claimN(id, 1, 1 ether); // the copier's check
-        vm.warp(block.timestamp + EPOCH);
-        // Its weight there: the 2 it staked, weighing early (R6.38).
-        (uint256 copierStake,,) = stc2.weightOf(route, copier);
-        (uint256 counted,,,) = s.stakes().routePool(route);
-        assertEq(counted, copierStake);
-
-        ls.correctCredit(original);
-        (counted,,,) = s.stakes().routePool(route);
-        assertEq(counted, copierStake, "the stake is the copier's, and its check still holds");
-        // Alice's entry serves from now on; the copier no longer checks the route, and its stake keeps counting: a
-        // check is not a timer (spec §91).
-        vm.warp(block.timestamp + 3 * EPOCH);
-        (counted,,,) = s.stakes().routePool(route);
-        assertEq(counted, copierStake, "checked once, its stake still counts");
-        uint256 before = earned(alice);
-        (,, uint256 owedBefore) = s.stakes().stakeOf(route, copier);
-        _claimN(id, 1, 10 ether);
-        assertEq(earned(alice), before, "the entry is paid nothing");
-        (,, uint256 owed) = s.stakes().stakeOf(route, copier);
-        assertApproxEqAbs(owed - owedBefore, 5.5 ether, 1, "the copier's stake, the only one counting, takes c");
     }
 
     /// Only Listings credits entries on Settlement.
@@ -660,11 +571,11 @@ contract ListingsTest is ListingsBase {
         emit log_named_uint("calldata bytes of one listing shown", abi.encode(_one(a)).length);
     }
 
-    // ─────────────────────────────────────────── the earliest wins, whatever the order shown
+    // ─────────────────────────────────────────── the first shown wins, whatever the order
 
-    /// However many listings of one content are posted, in whatever roots and order, and shown in whatever order, the
-    /// credit ends on the earliest shown: lowest root block, then lowest leaf.
-    function testFuzz_theCreditEndsOnTheEarliestShown(uint256 seed) public {
+    /// However many listings of one content are posted, in whatever roots and order, the credit is the first shown's and
+    /// stays there however many more are shown.
+    function testFuzz_theCreditIsTheFirstShowns(uint256 seed) public {
         uint256 n = 2 + seed % 5;
         Listings.Shown[] memory shown = new Listings.Shown[](n);
         address[] memory by = new address[](n);
@@ -672,7 +583,6 @@ contract ListingsTest is ListingsBase {
         for (uint256 i; i < n; ++i) {
             uint256 r = uint256(keccak256(abi.encode(seed, i)));
             uint256 pk = keys[r % 3];
-            // Each listing sits at a random place among a few others in its own root.
             uint256 width = 1 + (r >> 8) % 6;
             uint256 at = (r >> 16) % width;
             Listings.Listing[] memory l = new Listings.Listing[](width);
@@ -681,135 +591,16 @@ contract ListingsTest is ListingsBase {
                 l[j] = _listing(vm.addr(pk), j == at ? CONTENT : string.concat("sha256:filler-", vm.toString(i * 8 + j)));
                 pks[j] = pk;
             }
-            // Some roots share a block.
-            if ((r >> 24) % 3 == 0 && i > 0) vm.roll(block.number - 1);
             shown[i] = _post(l, pks)[at];
             by[i] = vm.addr(pk);
         }
-        uint256 best;
-        for (uint256 i = 1; i < n; ++i) {
-            if (_before(shown[i], shown[best])) best = i;
-        }
-        // Show them in a shuffled order, each by show (which never fails for a later one).
+        uint256 first = seed % n;
+        ls.show(_one(shown[first]));
         for (uint256 k; k < n; ++k) {
-            uint256 i = (k * 7 + seed % n) % n;
-            ls.show(_one(shown[i]));
-            for (uint256 j; j < n; ++j) {
-                ls.show(_one(shown[(i + j) % n]));
-            }
+            ls.show(_one(shown[(k * 7 + seed % n) % n]));
         }
-        (address c, uint64 blk, uint24 leaf) = ls.placeOf(_id(CONTENT));
-        assertEq(blk, s.rootBlock(shown[best].root));
-        assertEq(leaf, shown[best].index);
-        // Two roots posted in one block can hold the content at the same index: a tie the spec doesn't break, kept by
-        // whichever was shown first. The credit is one of the tied.
-        bool tied;
-        for (uint256 i; i < n; ++i) {
-            if (!_before(shown[i], shown[best]) && !_before(shown[best], shown[i]) && by[i] == c) tied = true;
-        }
-        assertTrue(tied, "credited to a listing at the earliest place");
         (address e,,,) = s.entry(_id(CONTENT));
-        assertEq(e, c, "Settlement pays whom Listings credits");
-    }
-
-    function _before(Listings.Shown memory a, Listings.Shown memory b) internal view returns (bool) {
-        uint64 x = s.rootBlock(a.root);
-        uint64 y = s.rootBlock(b.root);
-        return x < y || (x == y && a.index < b.index);
-    }
-
-    /// D-3 (2026-11-02 audit): a squatter that pre-posted a root over a guessed body can't take the entry from its
-    /// credited builder once the credit is final, through `correctCredit` or `show`.
-    function test_aFinalCreditCantBeTakenByAnEarlierRoot() public {
-        Listings.Shown memory squat = _postOne(COPIER_PK, CONTENT); // a guessed body, never served
-        vm.roll(block.number + 1);
-        Listings.Shown memory real = _postOne(ALICE_PK, CONTENT);
-        bytes32 id = _id(CONTENT);
-        _claimWith(_one(real), id, 10 ether);
-        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
-        vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(squat);
-        ls.show(_one(squat));
-        (address c,,,) = s.entry(id);
-        assertEq(c, alice, "the builder keeps its entry");
-    }
-
-    /// External security review round 3, 2026-11-04: the credit window opens only at a claim that pays the entry's
-    /// use, as Settlement counts one (R6.27). A copier whose claim carries its copy with a line that pays nothing, or a
-    /// line it pays itself, starts no clock: long after the window would have closed, the original's earlier listing
-    /// still takes the credit back.
-    function test_aZeroOrSelfPaidLineNeverMakesACopysCreditFinal() public {
-        Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
-        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
-        Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
-        bytes32 id = _id(CONTENT);
-        _claimWith(_one(copy), id, 0); // a line of nothing, which costs the copier nothing
-        // A line the copier pays its own entry, from its own deposit and agent key.
-        uint256 copierAgentPk = 0xC0C1;
-        usdc.faucet(copier, 100 ether);
-        vm.startPrank(copier);
-        usdc.approve(address(s), type(uint256).max);
-        s.deposit(100 ether);
-        s.authorizeAgent(vm.addr(copierAgentPk), 100 ether, 0);
-        vm.stopPrank();
-        Batch memory b;
-        b.lines = new LeanSettlement.Line[](1);
-        b.lines[0] = LeanSettlement.Line(nextIndex++, id, 10 ether, true, new address[](0), 0);
-        bytes32[] memory leaves = new bytes32[](1);
-        leaves[0] = s.lineLeaf(b.lines[0]);
-        uint64 e = s.epoch();
-        b.vs = new LeanSettlement.Voucher[](1);
-        b.vs[0] = LeanSettlement.Voucher(copier, vm.addr(copierAgentPk), e, 10 ether, 0, 0, Merkle.root(leaves));
-        b.sigs = new bytes[](1);
-        b.sigs[0] = _sig(copierAgentPk, s.voucherDigest(b.vs[0]));
-        b.proofs = new bytes32[][](1);
-        b.proofs[0] = Merkle.proof(leaves, 0);
-        bytes[] memory terms = new bytes[](1);
-        terms[0] = TERMS;
-        ls.showAndClaim(_one(copy), terms, b.vs, b.sigs, b.lines, b.proofs);
-        (address c,,,) = s.entry(id);
-        assertEq(c, copier, "the copy is credited for now");
-        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
-        ls.correctCredit(original);
-        (c,,,) = s.entry(id);
-        assertEq(c, alice, "no clock started: the original takes its content back");
-    }
-
-    /// R2.18: a credit goes final once its entry has been used and paid for, however the claim reached the chain. The node
-    /// shows a listing bare and claims plainly from then on, so a window only `showAndClaim` opened would never open, and
-    /// a root posted earlier could take the entry from its established builder for good (audit D-3 again).
-    function test_aCreditGoesFinalAfterAPaidPlainClaim() public {
-        Listings.Shown memory squat = _postOne(MALLORY_PK, CONTENT); // a guessed body, never served
-        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
-        Listings.Shown memory real = _postOne(ALICE_PK, CONTENT);
-        bytes32 id = _id(CONTENT);
-        ls.show(_one(real));
-        _claimWith(_none(), id, 10 ether); // a plain claim: no listing carried
-        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
-        vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(squat);
-        (address c,,,) = s.entry(id);
-        assertEq(c, alice, "the builder keeps its entry");
-    }
-
-    /// The rule is the use, not the way it was claimed: a plain claim of a line of nothing starts no clock.
-    function test_aPlainLineOfNothingOpensNoWindow() public {
-        Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
-        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
-        Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
-        bytes32 id = _id(CONTENT);
-        ls.show(_one(copy));
-        _claimWith(_none(), id, 0);
-        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
-        ls.correctCredit(original);
-        (address c,,,) = s.entry(id);
-        assertEq(c, alice, "no clock started: the original takes its content back");
-    }
-
-    /// `creditPaid` is Settlement's: nobody else starts a content's clock.
-    function test_onlySettlementOpensACreditsWindow() public {
-        vm.expectRevert(Listings.NotCredited.selector);
-        ls.creditPaid(_id(CONTENT));
+        assertEq(e, by[first], "the first shown's signer");
     }
 
     /// Every listing names a site (Lewis, 8 November 2026: there are no skills): one that names none is refused, so no
@@ -825,36 +616,6 @@ contract ListingsTest is ListingsBase {
         ls.show(_one(none));
     }
 
-    /// Finding 7b (2026-11-04 review): a copier that shows its later copy before the original's first claim, with no
-    /// line paid on it, starts no clock: waiting makes nothing final, and the original's earlier root still takes the
-    /// credit however long it is left. The first paid use opens the window, and a squatter can't take the entry once
-    /// that is final.
-    function test_aCopyShownBeforeTheFirstClaimNeverBecomesFinal() public {
-        Listings.Shown memory squat = _postOne(MALLORY_PK, CONTENT); // a guessed body, earlier still
-        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
-        Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
-        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
-        Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT); // learned from the original's gossip
-        bytes32 id = _id(CONTENT);
-        ls.show(_one(copy)); // free, and nothing paid
-        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
-        _claimWith(_none(), id, 10 ether); // the first paid use, for the copier, with no listing carried: the clock starts
-        (address c,,,) = s.entry(id);
-        assertEq(c, copier, "the copy holds the credit");
-
-        ls.correctCredit(original);
-        (c,,,) = s.entry(id);
-        assertEq(c, alice, "the original takes its content back");
-        _claimWith(_none(), id, 10 ether);
-        (c,,,) = s.entry(id);
-        assertEq(c, alice, "and keeps it");
-
-        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
-        vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(squat);
-        (c,,,) = s.entry(id);
-        assertEq(c, alice, "a contested credit is final after the window");
-    }
 }
 
 /// The same, on a chain with an ERC-8004 registry: a listing names its contributor by `agentId`, and its signer must be
@@ -1079,7 +840,7 @@ contract ListingsCheckTest is ListingsBase {
         s.authorizeAgent(vm.addr(freshAgentPk), 10 ether, 0);
         vm.stopPrank();
         _stake(copier, route, 5 ether);
-        LeanSettlement.Line memory l = LeanSettlement.Line(0, _id(CONTENT), 1 ether, true, new address[](0), 0);
+        LeanSettlement.Line memory l = LeanSettlement.Line(0, _id(CONTENT), 1 ether, true, new address[](0));
         uint64 e = s.epoch();
         LeanSettlement.Voucher memory v = LeanSettlement.Voucher(fresh, vm.addr(freshAgentPk), e, 1 ether, 0, 0, s.lineLeaf(l));
         bytes memory agentSig = _sig(freshAgentPk, s.voucherDigest(v));

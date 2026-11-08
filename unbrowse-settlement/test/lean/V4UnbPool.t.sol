@@ -402,12 +402,12 @@ contract SettlementOnV4ForkTest is V4Fork {
 
     function _claim(uint256 index, uint256 amount, uint256 cumulative) internal {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(index, entry, amount, true, new address[](0), 0);
+        ls[0] = LeanSettlement.Line(index, entry, amount, true, new address[](0));
         bytes32[] memory leaves = new bytes32[](1);
         leaves[0] = keccak256(
             bytes.concat(
                 keccak256(
-                    abi.encode(ls[0].index, ls[0].entryId, ls[0].amount, ls[0].passed, keccak256(abi.encodePacked(ls[0].holders)), ls[0].bounty)
+                    abi.encode(ls[0].index, ls[0].entryId, ls[0].amount, ls[0].passed, keccak256(abi.encodePacked(ls[0].holders)))
                 )
             )
         );

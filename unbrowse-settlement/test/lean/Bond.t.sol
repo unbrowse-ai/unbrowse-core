@@ -34,7 +34,7 @@ contract BondTest is Test {
     // left to conserve here: `LeanSettlement`'s split test does (`testFuzz_pool_theSplitConservesTheFee`).
 
     function testFuzz_accStepIsZeroWithNoStake(uint128 p) public pure {
-        // Nothing counts, nothing accrues: the route holds the pool part as `idle` for its bounty (rule 6).
+        // Nothing counts, nothing accrues: the route holds the pool part as `idle` for the first stake that counts.
         assertEq(Bond.accStep(p, 0), 0);
     }
 

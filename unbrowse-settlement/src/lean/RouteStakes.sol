@@ -10,8 +10,8 @@ import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IER
 /// @notice Every rule here moves money, so every rule here is in the contract.
 ///
 ///         - **Stake.** A wallet stakes UNB on any route, entry or not (`stakeOn`): its own UNB Settlement holds first,
-///           then UNB it sends (a top-up, R6.23). Settlement stakes a builder's part of a released bounty on the
-///           bounty's route (`stakeFor`, R8.10) and a poster's rest there (`bounty`, R8.27). There is no bond to fill:
+///           then UNB it sends (a top-up, R6.23). Settlement stakes a released pledge's builder's part and its
+///           pledger's rest on the route it was released to (`stakeFor`, R8.10, R8.27). There is no bond to fill:
 ///           stake is what wallets buy and what bounties pay (Lewis, 8 November 2026). A wallet takes stake off
 ///           (`unstakeFrom`): it stops earning at once and cools for `claims.unbond` epochs (one), then leaves at its
 ///           `release`. There is no delegation (spec §89).
@@ -21,16 +21,17 @@ import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IER
 ///           counting until taken off: no timer, no refresh.
 ///         - **The early weight (R6.38, docs/STAKE-ROUTES.md rule 4).** Stake weighs more the less the route had been
 ///           paid for when its weight is fixed: at the wallet's first check for stake staked before it, when added for
-///           stake added after it, and when staked for bounty stake (`RoutePool`).
-///         - **The pool (rule 1, rule 6).** A route's pool is the whole contributor share of its lines, paid to the weight
-///           counted there; while none counts, it is held for the route's bounty (`idleOf`, `takeIdle`).
+///           stake added after it, and when staked for a released pledge (`RoutePool`).
+///         - **The pool (rule 1).** A route's pool is the whole contributor share of its lines, paid to the weight
+///           counted there; what it is paid while none counts waits (`idleOf`) and is paid to the first weight that
+///           counts there.
 ///
 ///         There is no fraud proof, no forfeit, no mark and no takedown (Lewis, 8 November 2026): a staker's only risk
 ///         is the route's demand.
 ///
 /// @dev   Deployed just before Settlement, with the address Settlement will have and its epoch length; Settlement's
 ///         constructor refuses one that names another. Settlement holds the wallets' UNB and the USDC; this contract
-///         holds the books. Settlement is the only caller of `line`, `collect`, `stakeFor`, `bounty` and `takeIdle`, and
+///         holds the books. Settlement is the only caller of `line`, `collect` and `stakeFor`, and
 ///         the `Checks` this contract makes the only caller of `checkFor`. There is no owner and no admin (R10.3).
 contract RouteStakes {
     using RoutePool for RoutePool.Book;
@@ -56,7 +57,7 @@ contract RouteStakes {
     uint256 private _halflife;
 
     event Staked(address indexed wallet, bytes32 indexed route, int256 delta, uint256 staked, uint256 assigned);
-    /// @notice A route's counted weight and weight still warming after every stake, unstake, release or bounty move on
+    /// @notice A route's counted weight and weight still warming after every stake, unstake or release on
     ///         it: clients read a fall in a route's stake from this one event, never by summing wallets.
     event RouteStake(bytes32 indexed route, uint256 counted, uint256 warming);
     /// @notice A claimed line's pool part `amount`, its whole contributor share, went to `route`'s pool (rule 1).
@@ -67,10 +68,6 @@ contract RouteStakes {
     error NotSettlement();
     error ZeroAmount();
     error NotChecks();
-
-    /// @notice Bounty stake on a route (R8.27), per route and wallet, as Settlement's bounties assigned it, less what the
-    ///         wallet took off the route since: what a failed route's bounty takes back (R8.5).
-    mapping(bytes32 => mapping(address => uint256)) internal bountyOn;
 
     constructor(LeanSettlement settlement_, uint64 epochLength_) {
         settlement = settlement_;
@@ -116,7 +113,7 @@ contract RouteStakes {
     }
 
     /// @notice Only Settlement: stakes `amount` UNB of `who`'s own, which Settlement has just taken in, on `route`: a
-    ///         builder's part of a released bounty, on the bounty's route (R8.10). It weighs the route's early weight
+    ///         released pledge's builder's part or its pledger's rest (R8.10, R8.27). It weighs the route's early weight
     ///         now, checked or not (rule 4: a builder may never have paid for the route).
     function stakeFor(address who, bytes32 route, uint256 amount) external onlySettlement {
         _book.stake(route, who, amount, _early(route, amount), true, type(uint256).max, epoch());
@@ -127,38 +124,9 @@ contract RouteStakes {
     ///         cools for `claims.unbond` epochs before it is free (R6.24). What it earned until now stays to collect.
     function unstakeFrom(bytes32 route, uint256 amount) external {
         if (amount == 0) revert ZeroAmount();
-        // Stake taken off a route leaves its bounty part first, so stake staked later can't shelter under it.
-        uint256 d = bountyOn[route][msg.sender];
-        bountyOn[route][msg.sender] = d > amount ? d - amount : 0;
         uint64 now_ = epoch();
         _book.unstake(route, msg.sender, amount, now_, now_ + settlement.unbondEpochs());
         _staked(msg.sender, route, -int256(amount));
-    }
-
-    /// @notice A poster's bounty stake (R8.27, R8.5), only through Settlement for its bounties. With `from` zero: stakes
-    ///         `amount` of `who`'s own UNB, which the bounty has just paid in, on `to`, at the route's early weight now
-    ///         (rule 4). Otherwise `from` failed: `who`'s bounty stake still on it comes off at once, uncooled, back to
-    ///         the bounty (`amount` and `to` are ignored). Returns the stake put on `to`, or taken off `from`.
-    function bounty(address who, bytes32 from, bytes32 to, uint256 amount)
-        external
-        onlySettlement
-        returns (uint256)
-    {
-        uint64 now_ = epoch();
-        if (from != 0) {
-            (uint256 staked,,) = _book.stakeOf(from, who, now_);
-            uint256 d = bountyOn[from][who];
-            amount = d < staked ? d : staked;
-            if (amount == 0) return 0;
-            bountyOn[from][who] = d - amount;
-            _book.unstake(from, who, amount, now_, 0);
-            _staked(who, from, -int256(amount));
-            return amount;
-        }
-        _book.stake(to, who, amount, _early(to, amount), true, type(uint256).max, now_);
-        bountyOn[to][who] += amount;
-        _staked(who, to, int256(amount));
-        return amount;
     }
 
     /// @notice Frees the caller's stake taken off `route` that has finished cooling: its UNB free in Settlement to
@@ -179,8 +147,8 @@ contract RouteStakes {
     // ─────────────────────────────────────────────────────────────── Settlement's and the checks' calls
 
     /// @notice A claimed line on `route`, served by an entry of `contributor`'s and paid for by `payer`: its pool part
-    ///         `p`, the line's whole contributor share, goes to the route's pool, held for the route's bounty while no
-    ///         stake counts there (rule 1, rule 6). It checks the route for the contributor when another identity paid.
+    ///         `p`, the line's whole contributor share, goes to the route's pool, waiting there while no stake counts
+    ///         (rule 1). It checks the route for the contributor when another identity paid.
     ///         It is the payer's check only through `checkFor` (R6.29). `used` is the line's price when it counts
     ///         (R4.33), else zero: the route's paid use, which fades the early weight (R6.38).
     function line(bytes32 route, uint256 p, address contributor, address payer, uint256 used)
@@ -204,11 +172,6 @@ contract RouteStakes {
     function collect(bytes32 route, address who) external onlySettlement returns (uint256 pay) {
         pay = _book.take(route, who, epoch());
         if (pay == 0) revert ZeroAmount();
-    }
-
-    /// @notice Only Settlement: `amount` of what `route`'s pool held for its bounty was bought as UNB for it (rule 6).
-    function takeIdle(bytes32 route, uint256 amount) external onlySettlement {
-        _book.takeIdle(route, amount);
     }
 
     // ─────────────────────────────────────────────────────────────── holding
@@ -277,11 +240,6 @@ contract RouteStakes {
         return _book.stakeOf(route, wallet, epoch());
     }
 
-    /// @notice `wallet`'s bounty stake on `route` (R8.27) not yet taken off it or back to its bounty.
-    function bountyStakeOf(bytes32 route, address wallet) external view returns (uint256) {
-        return bountyOn[route][wallet];
-    }
-
     /// @notice `wallet`'s latest check on `route` (zero: never), and stake taken off and cooling until `coolUntil`.
     function checkOf(bytes32 route, address wallet)
         external
@@ -294,7 +252,7 @@ contract RouteStakes {
     }
 
     /// @notice A route's pool: its counted weight, weight still warming, the running sum per unit of weight (scaled by
-    ///         1e36), and the USDC it holds, what it holds for the route's bounty included.
+    ///         1e36), and the USDC it holds, what waits for the first counted weight included.
     function routePool(bytes32 route)
         external
         view
@@ -303,8 +261,8 @@ contract RouteStakes {
         return _book.routeOf(route, epoch());
     }
 
-    /// @notice USDC `route`'s pool holds because no stake counted there when it was paid: it goes to the route's bounty
-    ///         (`LeanSettlement.fundBounty`, docs/STAKE-ROUTES.md rule 6). It is part of `routePool`'s `held`.
+    /// @notice USDC `route`'s pool holds because no stake counted there when it was paid: it is paid to the first weight
+    ///         that counts there, when it folds in. It is part of `routePool`'s `held`.
     function idleOf(bytes32 route) external view returns (uint256) {
         return _book.idleOf(route);
     }

@@ -25,7 +25,6 @@ CONTRACTS = {
     "Domains": ("Domains.sol", "Domains"),
     "FixedDNSSEC": ("FixedDNSSEC.sol", "FixedDNSSEC"),
     "Bounties": ("Bounties.sol", "Bounties"),
-    "Breaks": ("Breaks.sol", "Breaks"),
     # Not reached from Settlement: the network's file names it, and the node holds it to Settlement (`conform.rs`).
     "RoutePositions": ("RoutePositions.sol", "RoutePositions"),
     "PositionWallet": ("RoutePositions.sol", "PositionWallet"),
