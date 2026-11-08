@@ -405,6 +405,11 @@ pub const LinkPreview = struct {
 
 pub const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
 
+/// One of the node's payloads, read into `a`.
+pub fn parse(comptime T: type, a: std.mem.Allocator, data: []const u8) !T {
+    return std.json.parseFromSliceLeaky(T, a, data, parse_options);
+}
+
 test "parse a route and an eye event" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

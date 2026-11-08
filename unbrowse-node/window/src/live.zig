@@ -139,8 +139,7 @@ pub const Eye = struct {
     }
 
     /// Takes one eye event (its JSON), as AgentsEye.tsx's reducer does.
-    pub fn apply(e: *Eye, scratch: std.mem.Allocator, data: []const u8) void {
-        const ev = std.json.parseFromSliceLeaky(types.Eye, scratch, data, types.parse_options) catch return;
+    pub fn apply(e: *Eye, ev: types.Eye) void {
         if (std.mem.eql(u8, ev.kind, "started")) {
             e.deinit();
             const w = e.gpa.create(Walk) catch return;
@@ -226,8 +225,7 @@ pub const Calls = struct {
     len: usize = 0,
     seq: u64 = 0,
 
-    pub fn apply(cs: *Calls, scratch: std.mem.Allocator, data: []const u8) void {
-        const ev = std.json.parseFromSliceLeaky(types.CallEvent, scratch, data, types.parse_options) catch return;
+    pub fn apply(cs: *Calls, ev: types.CallEvent) void {
         if (std.mem.eql(u8, ev.phase, "end")) {
             // The newest started call to this route takes the answer.
             for (cs.items[0..cs.len]) |*c| {
@@ -266,16 +264,16 @@ test "a walk and its calls" {
     const a = arena.allocator();
     var e: Eye = .{ .gpa = std.testing.allocator };
     defer e.deinit();
-    e.apply(a, "{\"kind\":\"started\",\"walk\":\"w1\",\"url\":\"https://hn.algolia.com/?q=rust\",\"goal\":\"Search stories\",\"agent\":\"Claude\"}");
-    for (0..10) |i| e.apply(a, if (i % 2 == 0) "{\"kind\":\"seen\",\"walk\":\"w1\",\"n\":1,\"method\":\"GET\",\"host\":\"h\",\"path\":\"/a\",\"status\":200,\"bytes\":2048,\"sort\":\"data\"}" else "{\"kind\":\"seen\",\"walk\":\"w1\",\"n\":2,\"method\":\"GET\",\"host\":\"h\",\"path\":\"/b\",\"status\":200,\"bytes\":0,\"sort\":\"asset\"}");
+    e.apply(try types.parse(types.Eye, a, "{\"kind\":\"started\",\"walk\":\"w1\",\"url\":\"https://hn.algolia.com/?q=rust\",\"goal\":\"Search stories\",\"agent\":\"Claude\"}"));
+    for (0..10) |i| e.apply(try types.parse(types.Eye, a, if (i % 2 == 0) "{\"kind\":\"seen\",\"walk\":\"w1\",\"n\":1,\"method\":\"GET\",\"host\":\"h\",\"path\":\"/a\",\"status\":200,\"bytes\":2048,\"sort\":\"data\"}" else "{\"kind\":\"seen\",\"walk\":\"w1\",\"n\":2,\"method\":\"GET\",\"host\":\"h\",\"path\":\"/b\",\"status\":200,\"bytes\":0,\"sort\":\"asset\"}"));
     try std.testing.expectEqual(@as(usize, shown), e.walk.?.seen_len);
     try std.testing.expectEqual(@as(f64, 5), e.walk.?.count(.data));
-    e.apply(a, "{\"kind\":\"picked\",\"walk\":\"w1\",\"index\":0,\"method\":\"GET\",\"host\":\"h\",\"path\":\"/a\",\"by\":\"score\",\"reasons\":[\"has the query\"]}");
+    e.apply(try types.parse(types.Eye, a, "{\"kind\":\"picked\",\"walk\":\"w1\",\"index\":0,\"method\":\"GET\",\"host\":\"h\",\"path\":\"/a\",\"by\":\"score\",\"reasons\":[\"has the query\"]}"));
     try std.testing.expectEqualStrings("score", e.walk.?.picked.?.by);
 
     var cs: Calls = .{};
-    cs.apply(a, "{\"phase\":\"start\",\"route\":\"r\",\"site\":\"s\",\"what\":\"w\",\"agent\":\"A\",\"at\":1}");
-    cs.apply(a, "{\"phase\":\"end\",\"route\":\"r\",\"site\":\"s\",\"what\":\"w\",\"agent\":\"A\",\"ok\":true,\"ms\":40,\"at\":2}");
+    cs.apply(try types.parse(types.CallEvent, a, "{\"phase\":\"start\",\"route\":\"r\",\"site\":\"s\",\"what\":\"w\",\"agent\":\"A\",\"at\":1}"));
+    cs.apply(try types.parse(types.CallEvent, a, "{\"phase\":\"end\",\"route\":\"r\",\"site\":\"s\",\"what\":\"w\",\"agent\":\"A\",\"ok\":true,\"ms\":40,\"at\":2}"));
     try std.testing.expectEqual(@as(usize, 1), cs.len);
     try std.testing.expect(cs.items[0].ok);
 }
@@ -290,11 +288,11 @@ test "lanes by host, the site's own told apart" {
     defer arena.deinit();
     var e: Eye = .{ .gpa = std.testing.allocator };
     defer e.deinit();
-    e.apply(arena.allocator(), "{\"kind\":\"started\",\"walk\":\"w\",\"url\":\"https://hn.algolia.com/?q=rust\",\"goal\":\"g\",\"agent\":\"A\"}");
+    e.apply(try types.parse(types.Eye, arena.allocator(), "{\"kind\":\"started\",\"walk\":\"w\",\"url\":\"https://hn.algolia.com/?q=rust\",\"goal\":\"g\",\"agent\":\"A\"}"));
     for (0..40) |i| {
         var buf: [200]u8 = undefined;
         const ev = try std.fmt.bufPrint(&buf, "{{\"kind\":\"seen\",\"walk\":\"w\",\"n\":{d},\"method\":\"GET\",\"host\":\"h{d}.example\",\"path\":\"/\",\"status\":200,\"bytes\":10,\"sort\":\"asset\"}}", .{ i + 1, i % 20 });
-        e.apply(arena.allocator(), ev);
+        e.apply(try types.parse(types.Eye, arena.allocator(), ev));
     }
     const w = e.walk.?;
     try std.testing.expectEqual(@as(usize, max_hosts), w.hosts_len);
@@ -307,9 +305,9 @@ test "calls running at once pair by id" {
     defer arena.deinit();
     const a = arena.allocator();
     var cs: Calls = .{};
-    cs.apply(a, "{\"id\":1,\"phase\":\"start\",\"route\":\"r\",\"agent\":\"A\"}");
-    cs.apply(a, "{\"id\":2,\"phase\":\"start\",\"route\":\"r\",\"agent\":\"A\"}");
-    cs.apply(a, "{\"id\":1,\"phase\":\"end\",\"route\":\"r\",\"agent\":\"A\",\"ok\":true,\"ms\":300}");
+    cs.apply(try types.parse(types.CallEvent, a, "{\"id\":1,\"phase\":\"start\",\"route\":\"r\",\"agent\":\"A\"}"));
+    cs.apply(try types.parse(types.CallEvent, a, "{\"id\":2,\"phase\":\"start\",\"route\":\"r\",\"agent\":\"A\"}"));
+    cs.apply(try types.parse(types.CallEvent, a, "{\"id\":1,\"phase\":\"end\",\"route\":\"r\",\"agent\":\"A\",\"ok\":true,\"ms\":300}"));
     try std.testing.expect(cs.items[1].done and !cs.items[0].done);
 }
 
