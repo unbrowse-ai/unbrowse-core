@@ -346,9 +346,9 @@ Every command the node answers has its method, generated from the node's `agent-
 them (`wire.KeptRoute`, re-exported under the names below). `createAgent`, `vaultAdd`, `setPricing` and
 `passkeyEnrol` also take the object forms shown.
 
-Fees, deposits, caps and earnings are USDC; the bond is UNB. An agent key's cap is `cap_usdc` (`cap_unb` is the same
+Fees, deposits, caps and earnings are USDC; stake is UNB. An agent key's cap is `cap_usdc` (`cap_unb` is the same
 amount under its deprecated old name), and an activity line's `unb` is still named from before fees were USDC (USDC on
-every line but a `bond` one, which is UNB).
+every line but a `stake` one, or an older `bond` one, which is UNB).
 
 | Area | Methods |
 |---|---|
@@ -359,7 +359,7 @@ every line but a `bond` one, which is UNB).
 | Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)`, `vaultImport(csv)`: a browser's or password manager's CSV export |
 | Passkeys | `passkeys()`, `passkeyNever(site, never?)`, `passkeyRemove(id)`, `passkeyEnrol(site, { cdp?, minutes? })`, `passkeyUse(site, cdp)` |
 | Money | `money()`: one balance in dollars (`balance`, `available_to_spend`, `needed_to_start`, each agent's `daily_limit` and `spent_today`, earnings, `add_funds_url`), every sum a decimal string of USDC; `addFunds()` opens the page that adds funds |
-| Chain and wallet | `chainStatus()`, `wallet()`; the agents' deposit, in USDC: `deposit(n)`, `requestWithdraw(n)`, `withdraw()`; earnings: `claimNow()`, `withdrawVested()`; the entry bond, in UNB, which is stake on routes (spec §85): `stakeRoute(id, n)`, `unstakeRoute(id, n)`, `unbond()`; `board()`, `entries({ site })` (every route on the chain with its live entries, the default first), `funding()` |
+| Chain and wallet | `chainStatus()`, `wallet()`; the agents' deposit, in USDC: `deposit(n)`, `requestWithdraw(n)`, `withdraw()`; earnings, paid in full with nothing vesting: `claimNow()`, `withdrawEarned()`; stake on routes, in UNB, which earns their fees and cools one epoch when taken off: `stakeRoute(id, n)`, `unstakeRoute(id, n)`, `withdrawUnb()`; stake positions held as NFTs: `positions()`, `collectPosition(id)`; `board()`, `entries({ site })` (every route on the chain with its live entries, the default first), `funding()` |
 | The network | `listRoute(id)`, `delistRoute(id)`, `shareStatus()`, `shareRoute(id, on)`, `delistAll()`, `holdRoute(id, on)`, `setPricing({ fee, auto, floor, ceiling })`: the node's one fee in USDC, `routesOnChain()` |
 | The owner's hands | `hands()`, `handsWatch(site)`, `handsInput(site, input)`, `handsGiveBack(site, done?)`, `handsStop()` |
 | Bounties (spec §80, §84) | `bountyPost(intent, amount)`: stakes UNB, a whole number of 1,000 (`BOUNTY_UNIT`; anything else throws `BadRequestError` before it is sent, `checkBountyAmount`), on a route that doesn't exist yet; `bountyReport(id, route)`: a route this node lists, reported against that stake; `bountyVerify(id, report)`: your word to release the stake on that report, so your next passed paid call to its route names it and the stake is released when that call is claimed; `bountyDecline(id, report?)`: declines the report named, or every live report in one batch; `bountyWithdraw(id)`: asks, then takes it back 30 epochs on; `bountyList(mine?)`, `bountyShow(id)`: amount, reports, `silence_deadline`, `withdraw`; `bountyAuto(on?)`: whether the node reports, releases and declines for you as its agent judges (spec §88), on by default |

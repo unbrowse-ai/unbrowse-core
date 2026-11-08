@@ -23,9 +23,9 @@ let settings = { map_while_browsing: true, hold_routes: false, signed_in_calls: 
 const COMMANDS = {
   earn_from_use: (a) => {
     // As the node does: on needs a budget above 0, which it never picks.
-    if (a.on && !(typeof a.budget_unb === "number" && a.budget_unb > 0)) throw [400, "Earn from routes I use needs a budget: the most UNB of your bond the node may stake (budget_unb, above 0)."];
+    if (a.on && !(typeof a.budget_unb === "number" && a.budget_unb > 0)) throw [400, "Earn from routes I use needs a budget: the most UNB the node may stake (budget_unb, above 0)."];
     settings = { ...settings, auto_stake_unb: a.on ? a.budget_unb : 0 };
-    return { budget_unb: settings.auto_stake_unb, risk: "a fraud proof can take it" };
+    return { budget_unb: settings.auto_stake_unb, risk: "nothing can take it" };
   },
   node_info: () => ({ name: "lewis-mac", version: "0.1.0", api_port: 7788, dev: true }),
   settings: () => settings,
@@ -50,14 +50,16 @@ const COMMANDS = {
   deposit: () => "0xdeposit",
   request_withdraw: () => "0xask",
   withdraw: () => "0xwithdraw",
-  withdraw_vested: () => "",
+  withdraw_earned: () => "",
   stake_route: () => "0xstake",
-  unbond: () => "0xunbond",
+  withdraw_unb: () => "0xunb",
+  positions: () => [{ id: 1, route: "0xroute", wallet: "0xwallet", staked: 100, counts: true, uncollected: 0.25, earned: 0, cooling: 0, cool_until: 0 }],
+  collect_position: () => "0xcollect",
   set_pricing: (a) => ({ auto: a.auto, floor: a.floor, ceiling: a.ceiling, epoch: 3, block: 120, lines: 0 }),
   passkeys: () => ({ on: true, never: [], passkeys: [{ id: "pk-1", site: "github.com", account: "me", created: 1, used: null, how: "auto" }] }),
   passkey_never: (a) => a.site,
   passkey_enrol: (a) => ({ site: a.site, until: 600_000, how: "add a passkey on the site's security page" }),
-  money: () => ({ balance: "12.50", available_to_spend: "11.75", needed_to_start: "0.00", add_funds_url: "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", payments: "open", parts: { at_address: "0.75", kept_for_fees: "0.25", deposit: "11.75", account_deposit: null, signed: "0.00" }, agents: [{ index: 0, name: "Your agents", daily_limit: "5.00", spent_today: "0.03", pays_from: "node" }], earnings: { available: "0.00", on_hold: "1.10", security_hold: "0.00" } }),
+  money: () => ({ balance: "12.50", available_to_spend: "11.75", needed_to_start: "0.00", add_funds_url: "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", payments: "open", parts: { at_address: "0.75", kept_for_fees: "0.25", deposit: "11.75", account_deposit: null, signed: "0.00" }, agents: [{ index: 0, name: "Your agents", daily_limit: "5.00", spent_today: "0.03", pays_from: "node" }], earnings: { available: "1.10", staked: "0.00" } }),
   update_status: () => ({ running: "13.1.0", enabled: true, latest: "13.2.0", min_version: null, outdated: false, checking: false, ready: null, error: null }),
   identity: () => {
     if (keyLocked) throw [503, "Waiting for Keychain access: allow Unbrowse in the macOS dialog."];
@@ -194,30 +196,39 @@ test("named methods send the node's own argument names", async () => {
   assert.deepEqual(last().body, { limit: 50 });
 });
 
-test("money moves by the node's current commands: the deposit in USDC, the bond as stake on routes in UNB, vested earnings out", async () => {
+test("money moves by the node's current commands: the deposit in USDC, stake on routes in UNB, earnings out at once", async () => {
   const o = owner();
   const sent = [];
   const note = () => sent.push([last().url, last().body]);
   await o.deposit(2.5), note();
   await o.requestWithdraw(1), note();
   await o.withdraw(), note();
-  assert.equal(await o.withdrawVested(), "", "nothing had vested");
+  assert.equal(await o.withdrawEarned(), "", "nothing earned yet");
   note();
   await o.stakeRoute("route-a", 50_000), note();
-  await o.unbond(), note();
+  await o.withdrawUnb(), note();
+  const [pos] = await o.positions();
+  assert.equal(pos.uncollected, 0.25, "a position's fees to collect");
+  note();
+  await o.collectPosition(1), note();
   assert.deepEqual(sent, [
     ["/owner/deposit", { amount: 2.5 }],
     ["/owner/request_withdraw", { amount: 1 }],
     ["/owner/withdraw", {}],
-    ["/owner/withdraw_vested", {}],
+    ["/owner/withdraw_earned", {}],
     ["/owner/stake_route", { id: "route-a", amount: 50_000 }],
-    ["/owner/unbond", {}],
+    ["/owner/withdraw_unb", {}],
+    ["/owner/positions", {}],
+    ["/owner/collect_position", { id: 1 }],
   ]);
   const p = await o.setPricing({ fee: 0.02, auto: true, floor: 0.001, ceiling: 0.5 });
   assert.deepEqual(last().body, { fee: 0.02, auto: true, floor: 0.001, ceiling: 0.5 });
   assert.equal(p.auto, true);
   assert.equal(typeof o.pledge, "undefined", "the pledge commands are gone, as they are from the node");
-  assert.equal(typeof o.postBond, "undefined", "so is posting a bond: the bond is stake on routes (spec §85)");
+  assert.equal(typeof o.postBond, "undefined", "so is posting a bond: there is no bond");
+  assert.equal(typeof o.withdrawVested, "undefined", "nor vesting: earnings are paid at once");
+  assert.equal(typeof o.unbond, "undefined", "unbond is withdrawUnb");
+  assert.equal(typeof o.fraudCommit, "undefined", "nor the fraud court");
 });
 
 test("money reads one balance in dollars, as decimal strings, with each agent's daily limit", async () => {
