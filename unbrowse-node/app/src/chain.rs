@@ -806,61 +806,60 @@ mod reputation;
 mod bounty;
 pub(crate) use network::{Missing, NetworkFile, home_network_file, network_file};
 use network::{Existing, usable};
-#[cfg(test)]
-use network::{V4Pool, existing_var, named_by_env, read_network_file, v4_pool};
 pub(crate) use amounts::{gas_f, usdc_f, usdc_fee_units, usdc_units};
 use amounts::Round;
-#[cfg(test)]
-use amounts::{unb_f, unb_units};
 pub(crate) use deploy::{PoolSeed, Progress, deploy_shared};
 use deploy::deploy_as;
-#[cfg(test)]
-use deploy::{asked_of, books_kept, deploying_path, key_is_quiet, mainnet_guard, platform_of, settlement_lands, v4_guard};
 pub(crate) use gas::{GasShort, WRITE_GAS, as_signer, gas_price, gas_short, log, logs, needs_gas, short_of, stopped_for_gas, unstick};
-use gas::{DEPLOY_GAS};
-#[cfg(test)]
-use gas::{LOG_WINDOW, log_windows, paying};
+use gas::DEPLOY_GAS;
 pub(crate) use wallet::{SPLIT, WalletView, approve, deposit, faucet, money_parts, request_withdraw, signed_unclaimed, to_fund, top_up, wallet, withdraw_to};
-#[cfg(test)]
-use wallet::DEPOSIT_AUTH_SECS;
 pub(crate) use stake::{CHECK_EVERY, RouteStake, check_due, collect_pool, entry_route, free_unb, pool_inflow, release_route, route_key, route_pool, route_stake, stake_route, staked_routes, stakes_of, unstake_route, withdraw_unb, withdraw_unb_due};
 pub(crate) use positions::{Position, collect_position, collect_positions, positions, positions_of};
 pub(crate) use claims::{CLAIM_BATCH, CLAIM_GAS, CLAIM_GAS_SHARE, ClaimWhen, Receipt, Reserved, burn_batch, check_lines, claim, earners, fail_free, fund_bounties, line_leaf, proves, receipts, reserve, running_voucher, spent_key, voucher_digest};
-#[cfg(test)]
-pub(crate) use claims::{add_network_receipt, add_receipt};
-#[cfg(test)]
-use claims::{Running, batch_pays, burn_offset, chargeable, claim_fits, covered_by, line_of, receipts_path, unclaimed, voucher_over};
 pub(crate) use listing::{content_entry_id, correct_credit, delist_entry, domain_hash, fee_of, fee_of_wallet, hold_entry, holds_of, is_holding, latest_block, paid_since, place_of, post_root, relist_entry, root_block, set_fee, show_listing};
-#[cfg(test)]
-pub(crate) use listing::{entry, list_entry, test_entry};
-#[cfg(test)]
-use listing::{entry_id, hold};
 pub(crate) use grants::{advance_day, agent_grant, agent_spend, agent_terms, authorize, authorize_call, current_epoch, grant_of, granted_by, payer_of, revoke};
 pub(crate) use served::{BoardRow, PaidLine, backstop_overdue, board, chain_time, check_stream, claim_for_others, claim_owed, owe, owed_key, owed_of, spendable, spendable_usdc, stream, withdraw_earned_to};
-#[cfg(test)]
-use served::{BACKSTOP_WAIT};
 pub(crate) use discovery::{agent_room, check_agent, check_voucher_key, credit_history, domain, entry_by_hash, listed_entries, owner_address};
-#[cfg(test)]
-use discovery::{voucher_refused};
 pub(crate) use reputation::standings;
 pub(crate) use bounty::{ANSWER_LEAD, BOUNTY_UNIT, Board, Bounties, BountyDone, BountyView, REPORT_LIVE, REPORT_RELEASED, Rep, SKIP_DECLINE_SHARE, SKIP_MIN_DECLINES, Stake, bounty_board, bounty_decline, bounty_decline_through, bounty_list, bounty_nameable, bounty_post, bounty_report, bounty_show, bounty_state, bounty_units, bounty_withdraw, naming};
-
-
-/// What only the tests reach through `chain::`, beside the facade above.
+#[cfg(test)]
+use network::{V4Pool, existing_var, named_by_env, read_network_file, v4_pool};
 #[cfg(test)]
 pub(crate) use amounts::gas_units;
 #[cfg(test)]
 use amounts::whole;
 #[cfg(test)]
-pub(crate) use bounty::{bounties_of, REPORT_DECLINED};
+use amounts::{unb_f, unb_units};
+#[cfg(test)]
+use deploy::{asked_of, books_kept, deploying_path, key_is_quiet, mainnet_guard, platform_of, settlement_lands, v4_guard};
+#[cfg(test)]
+use gas::{LOG_WINDOW, log_windows, paying};
+#[cfg(test)]
+pub(crate) use wallet::gas_is_usdc;
+#[cfg(test)]
+use wallet::DEPOSIT_AUTH_SECS;
+#[cfg(test)]
+pub(crate) use claims::{add_network_receipt, add_receipt};
 #[cfg(test)]
 pub(crate) use claims::{claim_due, claim_reserve, merkle};
 #[cfg(test)]
-pub(crate) use reputation::reputation_history;
+use claims::{Running, batch_pays, burn_offset, chargeable, claim_fits, covered_by, line_of, receipts_path, unclaimed, voucher_over};
+#[cfg(test)]
+pub(crate) use listing::{entry, list_entry, test_entry};
+#[cfg(test)]
+use listing::{entry_id, hold};
 #[cfg(test)]
 pub(crate) use served::backstop_due;
 #[cfg(test)]
-pub(crate) use wallet::gas_is_usdc;
+use served::BACKSTOP_WAIT;
+#[cfg(test)]
+use discovery::voucher_refused;
+#[cfg(test)]
+pub(crate) use reputation::reputation_history;
+#[cfg(test)]
+pub(crate) use bounty::{bounties_of, REPORT_DECLINED};
+
+/// What only the tests reach through `chain::`, beside the facade above.
 #[cfg(test)]
 use alloy::primitives::Bytes;
 

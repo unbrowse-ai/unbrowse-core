@@ -1,6 +1,15 @@
 //! Browsing by hand: the node's browser driven a step at a time, and asking the owner when a page needs them.
 
-use super::*;
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use serde_json::{json, Value};
+
+use crate::agents::Agent;
+use crate::node::Node;
+use crate::{learn, store, vault};
+use super::goal::route_matches_site;
+use super::{Fail, browser_missing};
 
 /// One command in the node's browser, for an agent that has to act on a page by hand. The node learns from it
 /// mechanically, off the agent's path (`learn::learn_auto`): a call that sent what was typed as soon as it lands,

@@ -1,3 +1,4 @@
+use crate::sync::Locked;
 use super::*;
 
 /// The owner's window is told what a picture is by what it is: a PNG (what a window off a Mac draws) as a PNG.

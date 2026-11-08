@@ -1,6 +1,15 @@
 //! MCP over Streamable HTTP, answered as plain JSON: the same primitives as tools.
 
-use super::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use serde_json::{json, Value};
+
+use crate::node::Node;
+use super::{PRIMITIVES, agent, answer_of, decoded, missing_arg, run_primitive, text_arg};
 
 // ---- MCP (Streamable HTTP, answered as plain JSON) ----
 
