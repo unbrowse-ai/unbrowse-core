@@ -7,8 +7,8 @@ what is written here can't drift from what the node runs:
 - `unbrowse-sdk/typescript/src/generated.ts`: the wire types, the agent primitives' requests, and `OwnerCommands`,
   the owner client's base with one method per command;
 - `unbrowse-sdk/python/src/unbrowse/_generated.py`: the same for Python;
-- `unbrowse-node/window/src/door_commands.zig`: the commands the web window's page may send, and those it asks the
-  owner about first;
+- `unbrowse-node/window/src/door_commands.zig`: the commands the web window's page may send (the node asks the owner
+  itself before those marked `asked`);
 - `unbrowse-sdk/typescript/src/adapters/tools.ts` and `unbrowse-sdk/python/src/unbrowse/adapters/_tools.py`: each agent
   primitive as a framework tool (LangChain, the Vercel AI SDK, Mastra, OpenAI Agents), with the MCP server's name,
   description and input schema, so the framework adapters offer exactly the tools the MCP server lists;
@@ -24,7 +24,9 @@ each file, when one is stale (CI runs it). Python 3.9+, the standard library onl
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import os
 import keyword
 import re
 import sys
@@ -41,6 +43,8 @@ TS_TOOLS_OUT = ROOT / "unbrowse-sdk" / "typescript" / "src" / "adapters" / "tool
 PY_TOOLS_OUT = ROOT / "unbrowse-sdk" / "python" / "src" / "unbrowse" / "adapters" / "_tools.py"
 
 REGENERATE = "python3 unbrowse-sdk/codegen/generate.py"
+# A primitive's route as both SDKs carry it (`PRIMITIVES`): the fields of its manifest entry they keep.
+PRIMITIVE_FIELDS = ("tool", "method", "path", "renamed", "args", "required", "sdk", "cli")
 OPENCLAW = ROOT / "integrations" / "openclaw" / "openclaw.plugin.json"
 HERMES_YAML = ROOT / "integrations" / "hermes" / "plugin.yaml"
 HERMES_TOOLS = ROOT / "integrations" / "hermes" / "tools.py"
@@ -225,7 +229,8 @@ def ts_params(command: Schema) -> Tuple[List[str], str]:
                 # A record of many fields reads better by the name of where it is spelled out.
                 t = f'OwnerArgs<"{command["command"]}">["{name}"]'
             params.append(f"{p}{opt}: {t}")
-            sent.append(name if p == name else f"{name}: {p}")
+            key = name if TS_IDENT.match(name) else json.dumps(name)
+            sent.append(name if p == name else f"{key}: {p}")
     if rest is not None:
         params.append(f"input: {ts_type(rest, 2)}")
         sent.append("...input")
@@ -254,35 +259,31 @@ def ts_contract(api: Schema) -> List[str]:
     return out + ["] as const;", ""]
 
 
-def ts_file(api: Schema) -> str:
-    out: List[str] = header(
-        "//",
-        f"`{REGENERATE}` (`npm run gen`)",
-        "The node's records as they cross the wire, in its own snake case, exactly as its schemas say; the agent "
-        "primitives' requests; and the owner client's base, with one method per owner command. The hand-written "
-        "client (client.ts, owner.ts) sits on top of it.",
-    ) + [""] + ts_contract(api) + [
-        "// ---- the node's records ----",
-        "",
-    ]
+def ts_io(name: str, doc: str, entries: List[Schema], key: str) -> List[str]:
+    """An interface of what each entry takes (`input`) and answers (`returns`), by its `key`."""
+    out = [f"/** {doc} */", f"export interface {name} {{"]
+    for e in entries:
+        out.append(f"  {e[key]}: {{")
+        out.append(f"    args: {ts_type(e['input'], 4)};")
+        out.append(f"    result: {ts_type(e['returns'], 4)};")
+        out.append("  };")
+    return out + ["}"]
+
+
+def ts_records(api: Schema) -> List[str]:
+    """Every named record in the manifest, as a TypeScript type."""
+    out = ["// ---- the node's records ----", ""]
     for name in sorted(api["types"]):
         t = ts_type(api["types"][name])
         out.append(f"export type {name} ={'' if t.startswith(chr(10)) else ' '}{t};")
-    out.append("")
+    return out + [""]
 
+
+def ts_agent_api(api: Schema) -> List[str]:
+    """The agent primitives: what each takes and answers, its route, and `primitiveRequest`, which builds a request."""
+    out = ["// ---- the agent API ----", ""]
+    out += ts_io("AgentPrimitives", "What each agent primitive takes and answers, by its tool's name.", api["primitives"], "tool")
     out += [
-        "// ---- the agent API ----",
-        "",
-        "/** What each agent primitive takes and answers, by its tool's name. */",
-        "export interface AgentPrimitives {",
-    ]
-    for p in api["primitives"]:
-        out.append(f"  {p['tool']}: {{")
-        out.append(f"    args: {ts_type(p['input'], 4)};")
-        out.append(f"    result: {ts_type(p['returns'], 4)};")
-        out.append("  };")
-    out += [
-        "}",
         'export type PrimitiveArgs<P extends keyof AgentPrimitives> = AgentPrimitives[P]["args"];',
         'export type PrimitiveResult<P extends keyof AgentPrimitives> = AgentPrimitives[P]["result"];',
         "",
@@ -301,9 +302,8 @@ def ts_file(api: Schema) -> str:
         "",
         "export const PRIMITIVES = {",
     ]
-    keys = ("tool", "method", "path", "renamed", "args", "required", "sdk", "cli")
     for p in api["primitives"]:
-        fields = ", ".join(f"{k}: {ts_json(p[k])}" for k in keys)
+        fields = ", ".join(f"{k}: {ts_json(p[k])}" for k in PRIMITIVE_FIELDS)
         out.append(f"  {p['tool']}: {{ {fields} }},")
     out += [
         "} as const satisfies Record<keyof AgentPrimitives, PrimitiveSpec>;",
@@ -331,18 +331,15 @@ def ts_file(api: Schema) -> str:
         '  return { method: "GET", path: query ? `${path}?${query}` : path };',
         "}",
         "",
-        "// ---- the owner's commands ----",
-        "",
-        "/** What each owner command takes and answers, by the node's name for it. */",
-        "export interface OwnerCommandTypes {",
     ]
-    for c in api["owner"]:
-        out.append(f"  {c['command']}: {{")
-        out.append(f"    args: {ts_type(c['input'], 4)};")
-        out.append(f"    result: {ts_type(c['returns'], 4)};")
-        out.append("  };")
+    return out
+
+
+def ts_owner_commands(api: Schema) -> List[str]:
+    """The owner's commands: what each takes and answers, which the web window may send, and `OwnerCommands`."""
+    out = ["// ---- the owner's commands ----", ""]
+    out += ts_io("OwnerCommandTypes", "What each owner command takes and answers, by the node's name for it.", api["owner"], "command")
     out += [
-        "}",
         'export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["args"];',
         'export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];',
         "",
@@ -367,7 +364,18 @@ def ts_file(api: Schema) -> str:
         call = f'this.command<OwnerResult<"{c["command"]}">>("{c["command"]}"' + (f", {sent})" if sent else ")")
         out.append(f"    return {call};")
         out.append("  }")
-    out += ["}", ""]
+    return out + ["}", ""]
+
+
+def ts_file(api: Schema) -> str:
+    out = header(
+        "//",
+        f"`{REGENERATE}` (`npm run gen`)",
+        "The node's records as they cross the wire, in its own snake case, exactly as its schemas say; the agent "
+        "primitives' requests; and the owner client's base, with one method per owner command. The hand-written "
+        "client (client.ts, owner.ts) sits on top of it.",
+    )
+    out += [""] + ts_contract(api) + ts_records(api) + ts_agent_api(api) + ts_owner_commands(api)
     return "\n".join(out)
 
 
@@ -559,6 +567,8 @@ def py_params(c: Schema, py: Py) -> Tuple[List[str], str]:
         required = part.get("required") or []
         props = part["properties"]
         for name in [n for n in props if n in required] + [n for n in props if n not in required]:
+            if not name.isidentifier():
+                raise SystemExit(f"owner command {c['command']} takes {name!r}, which no Python parameter can be named")
             p = name + "_" if keyword.iskeyword(name) else name
             hint = pascal(c["command"]) + pascal(name)
             t = py.type(props[name], hint, set())
@@ -567,7 +577,8 @@ def py_params(c: Schema, py: Py) -> Tuple[List[str], str]:
                 must.append(f"{py_lit(name)}: {p}")
             else:
                 params.append(f"{p}: {t if t.startswith('Optional[') else f'Optional[{t}]'} = None")
-                may.append(f"{name}={p}")
+                # A keyword (`from`) can't be a keyword argument's name: it goes as a mapping.
+                may.append(f"{name}={p}" if p == name else f"**{{{py_lit(name)}: {p}}}")
     if rest is not None:
         params.append(f"input: {py.type(rest, pascal(c['command']) + 'Input', set())}")
         must.append("**input")
@@ -577,7 +588,9 @@ def py_params(c: Schema, py: Py) -> Tuple[List[str], str]:
     return params, args if must else ""
 
 
-def py_file(api: Schema) -> str:
+def py_types(api: Schema) -> Py:
+    """Every type the Python module names: the manifest's records, each primitive's arguments and answer, and each
+    owner command's arguments and answer."""
     py = Py(api)
     for name in sorted(api["types"]):
         py.named(name, api["types"][name])
@@ -586,6 +599,11 @@ def py_file(api: Schema) -> str:
         py.object(p["input"], base + "Args", set())
         if not ref_name(p["returns"]):
             py.type(p["returns"], base + "Result", set())
+    return py
+
+
+def py_owner_methods(api: Schema, py: Py) -> List[str]:
+    """`OwnerCommands`' methods, one per owner command. Typing them names the commands' own types in `py`."""
     methods: List[str] = []
     for c in api["owner"]:
         params, sent = py_params(c, py)
@@ -597,25 +615,12 @@ def py_file(api: Schema) -> str:
             f'        """{c["description"]}"""',
             f"        return {call}",
         ]
+    return methods
 
-    doc = header(
-        "#",
-        f"``{REGENERATE}``",
-        "The node's records as they cross the wire, in its own snake case, as TypedDicts (plain dicts when the program "
-        "runs); the agent primitives' requests; and ``OwnerCommands``, the owner client's base, with one method per "
-        "owner command. The hand-written client (client.py, models.py, owner.py) sits on top of it.",
-    )
-    out: List[str] = [
-        '"""' + doc[0][2:],
-        *[line[2:] for line in doc[1:-1]],
-        doc[-1][2:] + '"""',
-        "",
-        "from __future__ import annotations",
-        "",
-        "import urllib.parse",
-        "from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, TypedDict, Union",
-        "",
-        "",
+
+def py_contract(api: Schema) -> List[str]:
+    """The node's local contract and its errors, as constants."""
+    return [
         "# ---- the node's contract ----",
         "",
         "#: The port a node listens on until its owner names another.",
@@ -632,11 +637,15 @@ def py_file(api: Schema) -> str:
         ")",
         "",
         "",
-        "# ---- the node's records ----",
     ]
+
+
+def py_records(py: Py) -> List[str]:
+    """The TypedDicts, then the aliases. An alias is a value when the module loads, so each comes after the aliases it
+    names (the classes are all above)."""
+    out = ["# ---- the node's records ----"]
     for name in sorted(py.classes):
         out += ["", "", py.classes[name]]
-    # An alias is a value when the module loads: each comes after the aliases it names (the classes are all above).
     done: Set[str] = set()
 
     def alias(name: str) -> None:
@@ -650,8 +659,12 @@ def py_file(api: Schema) -> str:
 
     for name in sorted(py.aliases):
         alias(name)
+    return out
 
-    out += [
+
+def py_agent_api(api: Schema) -> List[str]:
+    """Each primitive's route, and `primitive_request`, which builds a request."""
+    out = [
         "",
         "",
         "# ---- the agent API ----",
@@ -659,10 +672,9 @@ def py_file(api: Schema) -> str:
         "# Each primitive's route: its method and path, the arguments it takes, and the names `unb` and the SDKs give it.",
         "PRIMITIVES: Dict[str, Dict[str, Any]] = {",
     ]
-    keys = ("tool", "method", "path", "renamed", "args", "required", "sdk", "cli")
     for p in api["primitives"]:
-        out.append(f"    {py_lit(p['tool'])}: {py_lit({k: p[k] for k in keys})},")
-    out += [
+        out.append(f"    {py_lit(p['tool'])}: {py_lit({k: p[k] for k in PRIMITIVE_FIELDS})},")
+    return out + [
         "}",
         "",
         "",
@@ -687,6 +699,12 @@ def py_file(api: Schema) -> str:
         '    return "GET", f"{path}?{query}" if query else path, None',
         "",
         "",
+    ]
+
+
+def py_owner_commands(api: Schema, methods: List[str]) -> List[str]:
+    """Which commands the web window may send, and `OwnerCommands` with `methods`."""
+    out = [
         "# ---- the owner's commands ----",
         "",
         "# What the web window's page may do with each command: send it, send it for the node to ask the owner first (asked), or never.",
@@ -694,7 +712,7 @@ def py_file(api: Schema) -> str:
     ]
     for c in api["owner"]:
         out.append(f"    {py_lit(c['command'])}: {py_lit(c['web'])},")
-    out += [
+    return out + [
         "}",
         "",
         "",
@@ -711,9 +729,35 @@ def py_file(api: Schema) -> str:
         "    def command(self, name: str, args: Optional[Dict[str, Any]] = None) -> Any:",
         '        """Any owner command by the node\'s name for it, with its arguments as the node takes them."""',
         "        raise NotImplementedError",
+        *methods,
+        "",
     ]
-    out += methods
-    out.append("")
+
+
+def py_file(api: Schema) -> str:
+    py = py_types(api)
+    # The methods come before the records are written: typing them names the commands' own TypedDicts.
+    methods = py_owner_methods(api, py)
+    doc = header(
+        "#",
+        f"``{REGENERATE}``",
+        "The node's records as they cross the wire, in its own snake case, as TypedDicts (plain dicts when the program "
+        "runs); the agent primitives' requests; and ``OwnerCommands``, the owner client's base, with one method per "
+        "owner command. The hand-written client (client.py, models.py, owner.py) sits on top of it.",
+    )
+    out: List[str] = [
+        '"""' + doc[0][2:],
+        *[line[2:] for line in doc[1:-1]],
+        doc[-1][2:] + '"""',
+        "",
+        "from __future__ import annotations",
+        "",
+        "import urllib.parse",
+        "from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, TypedDict, Union",
+        "",
+        "",
+    ]
+    out += py_contract(api) + py_records(py) + py_agent_api(api) + py_owner_commands(api, methods)
     return "\n".join(out)
 
 
@@ -845,21 +889,17 @@ def py_tools_file(api: Schema) -> str:
 
 # ---------------------------------------------------------------- the agent plugins
 
-def served(api: Schema) -> List[Schema]:
-    return list(api["primitives"])
-
-
 def openclaw_file(api: Schema) -> str:
     """The OpenClaw manifest with its tool lists as the node serves them; everything else in it is the plugin's own."""
     plugin = json.loads(OPENCLAW.read_text(encoding="utf-8"))
-    plugin.setdefault("contracts", {})["tools"] = [p["tool"] for p in served(api)]
-    plugin["toolMetadata"] = {p["tool"]: ({"replaySafe": True} if p["method"] == "GET" else {"sideEffecting": True}) for p in served(api)}
+    plugin.setdefault("contracts", {})["tools"] = [p["tool"] for p in api["primitives"]]
+    plugin["toolMetadata"] = {p["tool"]: ({"replaySafe": True} if p["method"] == "GET" else {"sideEffecting": True}) for p in api["primitives"]}
     return json.dumps(plugin, indent=2, ensure_ascii=False) + "\n"
 
 
 def hermes_yaml_file(api: Schema) -> str:
     text = HERMES_YAML.read_text(encoding="utf-8")
-    listed = "provides_tools:\n" + "".join(f"  - {p['tool']}\n" for p in served(api))
+    listed = "provides_tools:\n" + "".join(f"  - {p['tool']}\n" for p in api["primitives"])
     out, n = re.subn(r"(?m)^provides_tools:\n(?:  - .+\n|\n(?=  - ))*", lambda _m: listed, text)
     if n != 1:
         raise SystemExit(f"{HERMES_YAML.relative_to(ROOT)} has no provides_tools list to write")
@@ -868,7 +908,7 @@ def hermes_yaml_file(api: Schema) -> str:
 
 def hermes_tools_file(api: Schema) -> str:
     text = HERMES_TOOLS.read_text(encoding="utf-8")
-    listed = "TOOL_NAMES = (\n" + "".join(f'    "{p["tool"]}",\n' for p in served(api)) + ")\n"
+    listed = "TOOL_NAMES = (\n" + "".join(f'    "{p["tool"]}",\n' for p in api["primitives"]) + ")\n"
     out, n = re.subn(r"(?m)^TOOL_NAMES = \((?:\n    \"[a-z_]+\",)*\n\)\n", lambda _m: listed, text)
     if n != 1:
         raise SystemExit(f"{HERMES_TOOLS.relative_to(ROOT)} has no TOOL_NAMES tuple to write")
@@ -877,8 +917,6 @@ def hermes_tools_file(api: Schema) -> str:
 
 def skill_copies() -> List[Tuple[Path, Callable[[Schema], str]]]:
     """The copies `integrations/sync-skills.py` makes of `skills/unbrowse`, as outputs of this generator."""
-    import importlib.util
-
     spec = importlib.util.spec_from_file_location("sync_skills", ROOT / "integrations" / "sync-skills.py")
     sync = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sync)
@@ -888,29 +926,39 @@ def skill_copies() -> List[Tuple[Path, Callable[[Schema], str]]]:
 
 # ---------------------------------------------------------------- main
 
-OUTPUTS: List[Tuple[Path, Callable[[Schema], str]]] = [
-    (TS_OUT, ts_file),
-    (PY_OUT, py_file),
-    (ZIG_OUT, zig_file),
-    (TS_TOOLS_OUT, ts_tools_file),
-    (PY_TOOLS_OUT, py_tools_file),
-    (OPENCLAW, openclaw_file),
-    (HERMES_YAML, hermes_yaml_file),
-    (HERMES_TOOLS, hermes_tools_file),
-    *skill_copies(),
-]
+def outputs() -> List[Tuple[Path, Callable[[Schema], str]]]:
+    """Every file this writes, and how each is made from the manifest."""
+    return [
+        (TS_OUT, ts_file),
+        (PY_OUT, py_file),
+        (ZIG_OUT, zig_file),
+        (TS_TOOLS_OUT, ts_tools_file),
+        (PY_TOOLS_OUT, py_tools_file),
+        (OPENCLAW, openclaw_file),
+        (HERMES_YAML, hermes_yaml_file),
+        (HERMES_TOOLS, hermes_tools_file),
+        *skill_copies(),
+    ]
 
 
-def main() -> int:
+def write(path: Path, text: str) -> None:
+    """Writes `text` whole or not at all: a run stopped part way leaves the old file, never half of the new one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", action="store_true", help="write nothing; fail, naming each file, when one is stale")
     ap.add_argument("--spec", type=Path, default=SPEC, help="the manifest to read (default: unbrowse-node/agent-api.json)")
-    opts = ap.parse_args()
+    opts = ap.parse_args(argv)
     api = json.loads(opts.spec.read_text(encoding="utf-8"))
     if api.get("version") != 2:
         raise SystemExit(f"agent-api.json is version {api.get('version')}; this generator reads version 2")
     stale = []
-    for path, make in OUTPUTS:
+    for path, make in outputs():
         text = make(api)
         old = path.read_text(encoding="utf-8") if path.exists() else None
         if old == text:
@@ -918,8 +966,7 @@ def main() -> int:
         if opts.check:
             stale.append(path.relative_to(ROOT).as_posix())
         else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
+            write(path, text)
             print(f"wrote {path.relative_to(ROOT).as_posix()}")
     if stale:
         print("stale, not as agent-api.json says:", file=sys.stderr)
