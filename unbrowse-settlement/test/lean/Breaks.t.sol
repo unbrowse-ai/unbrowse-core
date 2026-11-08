@@ -237,9 +237,11 @@ contract BreaksTest is BountiesBase {
         (uint256 balAfter,,) = s.account(stranger);
         assertEq(balAfter, balBefore, "the payer is charged nothing");
         assertEq(s.claimedOf(stranger, x.agent, x.epoch), claimedBefore, "nothing is claimed");
-        // Within the cap the line still can't be claimed (R4.20).
-        vm.expectRevert();
+        // Within the cap a claim of the line pays nobody either (R4.20).
         _claim(x);
+        (balAfter,,) = s.account(stranger);
+        assertEq(balAfter, balBefore, "a free failure claimed charges nothing");
+        assertEq(s.claimedOf(stranger, x.agent, x.epoch), claimedBefore);
     }
 
     // ─────────────────────────────────────────── R8.37: a later pass voids
@@ -292,12 +294,52 @@ contract BreaksTest is BountiesBase {
         _void(brk, early);
     }
 
-    function test_aPassAfterTheVoidWindowVoidsNothing() public {
+    /// Past the void window a passed line still lifts the report: clients stop demoting the entry and another exited
+    /// verifier may report it again. It isn't a void, so the reporter stays the first prover. It used to revert, and a
+    /// report past its window stood for good with no second report possible (CHAIN-14).
+    function test_aPassAfterTheVoidWindowLiftsTheReportWithoutVoidingIt() public {
         uint256 brk = _report();
         _warp(k.VOID_WINDOW() + 1);
-        Paid memory x = _pass(poster, ENTRY_A);
-        vm.expectRevert(Breaks.TooLate.selector);
-        _void(brk, x);
+        vm.expectEmit(true, true, false, true, address(k));
+        emit Breaks.BreakLifted(brk, ENTRY_A, poster);
+        _void(brk, _pass(poster, ENTRY_A));
+        assertFalse(k.standing(brk), "clients stop demoting");
+        assertEq(k.openOn(ENTRY_A), 0);
+        assertFalse(k.breakOf(brk).voided, "not a void");
+        Paid memory again = _pass(poster, ENTRY_A);
+        vm.expectRevert(Breaks.NotStanding.selector);
+        _void(brk, again);
+        _unb(poster, K);
+        vm.prank(poster);
+        vm.expectRevert(Bounties.NoBreak.selector);
+        b.postRepair(INTENT, K, brk);
+        address second = _named("second");
+        _payer(second, 0x5EC0);
+        _back(second, EXIT);
+        _exit(second);
+        uint256 brk2 = _reportWith(second, _fail(second, ENTRY_A));
+        assertEq(k.openOn(ENTRY_A), brk2, "a second report");
+        // Lifting the first again can't take the second down.
+        Paid memory late = _pass(poster, ENTRY_A);
+        vm.expectRevert(Breaks.NotStanding.selector);
+        _void(brk, late);
+        assertEq(k.openOn(ENTRY_A), brk2);
+    }
+
+    /// A repair its poster confirmed still releases after a late pass lifts the report, and pays the first prover: a
+    /// void would have left it unreleasable for good (CHAIN-14).
+    function test_aRepairStillReleasesAfterALatePassLiftsItsReport() public {
+        uint256 brk = _report();
+        uint256 x = 10 * K;
+        uint256 id = _postRepair(poster, x, brk);
+        _confirm(poster, brk);
+        _warp(k.VOID_WINDOW() + 1);
+        _void(brk, _pass(stranger, ENTRY_A));
+        uint256 rid = _report(builder2, id, ENTRY_B);
+        uint256 proverBefore = unb.balanceOf(stranger);
+        _release(id, rid, ENTRY_B);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
+        assertEq(unb.balanceOf(stranger) - proverBefore, x / 10, "the first prover's share");
     }
 
     // ─────────────────────────────────────────── R8.38, R8.39: the repair bounty and the prover's share

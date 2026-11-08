@@ -118,7 +118,7 @@ def answer(method, path, query, headers, body):
         return 200, {"link": "unbrowse://example.com", "site": "example.com", "routes": [{"id": "0xe", "remote": True, "contributor": "0xc", "fee": 0.5, "listed_as": {"site": "example.com", "what": "flights"}, "link": "unbrowse://example.com/0xe"}], "unavailable": "no chain", "next": "Nothing was called or paid."}
     if route == "GET /v1/logins":
         card = {f: f"vault:card:visa:{f}" for f in ("number", "expiry", "month", "year", "yy", "cvv", "name")}
-        return 200, {"logins": [{"ref": "vault:example.com:me", "site": "example.com"}], "cards": [dict(card, label="visa", last4="4242")]}
+        return 200, {"logins": [{"ref": "vault:example.com:me", "site": "example.com"}], "cards": [dict(card, label="visa", last4="4242"), {k: v.replace("visa", "mc") for k, v in card.items() if k != "cvv"} | {"label": "mc", "last4": "4444"}]}
     if route == "POST /v1/report":
         if not body.get("kind") or not body.get("summary"):
             return 400, {"error": "unbrowse_report needs kind"}
@@ -450,9 +450,11 @@ class ClientTest(unittest.TestCase):
         self.assertEqual((login.ref, login.site), ("vault:example.com:me", "example.com"))
 
     def test_cards_come_from_the_vault_as_references_never_numbers(self):
-        [card] = self.node().cards()
+        [card, without] = self.node().cards()
         self.assertEqual(last()["url"], "/v1/logins")
         self.assertEqual((card.label, card.last4, card.number, card.cvv), ("visa", "4242", "vault:card:visa:number", "vault:card:visa:cvv"))
+        # A card kept without its security code, as the vault keeps every card unless the owner chose otherwise.
+        self.assertEqual((without.label, without.cvv), ("mc", None))
 
     def test_a_judgment_goes_in_the_apis_names_and_says_what_the_route_now_holds(self):
         r = self.node().judge("hn-search", "wrong", url="https://hn.algolia.com/?q=x#top", why="no stories", what="", fields=[])

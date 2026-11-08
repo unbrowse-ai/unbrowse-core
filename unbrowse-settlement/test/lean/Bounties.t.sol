@@ -55,6 +55,7 @@ abstract contract BountiesBase is Test {
 
     function setUp() public virtual {
         vm.warp(TestZone.T);
+        vm.roll(TestZone.T);
         unb = new UNB();
         usdc = new USDC(18);
         pool = new UnbPool(usdc, unb);
@@ -280,7 +281,7 @@ abstract contract BountiesBase is Test {
     }
 
     function _warp(uint64 n) internal {
-        vm.warp(block.timestamp + uint256(n) * EPOCH);
+        vm.roll(vm.getBlockNumber() + uint256(n) * EPOCH);
     }
 }
 

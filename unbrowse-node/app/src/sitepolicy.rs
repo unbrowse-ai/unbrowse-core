@@ -48,9 +48,10 @@ fn keep(site: &str, p: Policy) {
     READ.locked().get_or_insert_with(HashMap::new).insert(k, p);
 }
 
-/// Whether `site`'s policy is due a read in `epoch`: never read, or read in an earlier epoch.
+/// Whether `site`'s policy is due a read in `epoch`: never read, or read in another epoch (a new deployment may count
+/// from a lower number, `chain::claimable`).
 pub fn due(site: &str, epoch: u64) -> bool {
-    of(site).is_none_or(|p| p.read_at < epoch)
+    of(site).is_none_or(|p| p.read_at != epoch)
 }
 
 /// Reads `site`'s policy from the chain if it is due this epoch, and keeps it. A chain that can't say leaves what was
@@ -154,6 +155,7 @@ mod tests {
         set_for_tests("read.example", Policy { read_at: 7, ..Default::default() });
         assert!(!due("read.example", 7), "read this epoch");
         assert!(due("read.example", 8), "due the next");
+        assert!(due("read.example", 6), "and on a new deployment's lower count");
         assert!(due("never-read.example", 0));
     }
 }

@@ -45,7 +45,10 @@ create() { # label artifact [ctor-sig args...] -> prints address
   row "$label" "$(gas_of $tx)"
   cast receipt --rpc-url $RPC $tx contractAddress
 }
-warp_days() { cast rpc --rpc-url $RPC evm_increaseTime $(( $1 * 86400 )) >/dev/null; cast rpc --rpc-url $RPC evm_mine >/dev/null; }
+# An epoch is a count of blocks (R1.28): a devnet's, as `chain::DEVNET_EPOCH_BLOCKS` has it. Days pass as blocks do.
+EPOCH=14400
+warp_days() { cast rpc --rpc-url $RPC anvil_mine $(printf '0x%x' $(( $1 * EPOCH ))) >/dev/null; }
+warp_days 1 # past epoch 0, as every chain Settlement runs on is
 E18=000000000000000000
 # USDC amounts are whole USDC followed by $EU, in the test USDC's decimals; UNB amounts follow $E18.
 USDC_DECIMALS=${USDC_DECIMALS:-18}
@@ -79,10 +82,10 @@ VERIFIER=$(create "deploy the mock leak verifier" SP1MockVerifier)
 # The route stakes, the domain proofs and the bounties name the Settlement deployed straight after them, the deployer's
 # next contract but three (bounties ship in every deployment: R8.11 decided, owner, 4 November 2026).
 NEXT=$(cast compute-address --nonce $(( $(cast nonce --rpc-url $RPC $A0) + 3 )) $A0 | awk '{print $NF}')
-STAKES=$(create "deploy RouteStakes (naming the contract after next)" RouteStakes "constructor(address,uint64,address,bytes32,uint256)" $NEXT 86400 $VERIFIER 0x$(printf '%064d' 0) $JUROR_STAKE)
-DOMAINS=$(create "deploy Domains (and its DNSSEC verifier)" Domains "constructor(address,bytes,uint64,uint64,uint256,uint256,uint256)" $NEXT $ANCHORS 14 86400 $DOMAIN_DEPOSIT $DOMAIN_WITNESS_FEE $DOMAIN_MINORITY_LOSS_BPS)
+STAKES=$(create "deploy RouteStakes (naming the contract after next)" RouteStakes "constructor(address,uint64,address,bytes32,uint256)" $NEXT $EPOCH $VERIFIER 0x$(printf '%064d' 0) $JUROR_STAKE)
+DOMAINS=$(create "deploy Domains (and its DNSSEC verifier)" Domains "constructor(address,bytes,uint64,uint64,uint256,uint256,uint256)" $NEXT $ANCHORS 14 $EPOCH $DOMAIN_DEPOSIT $DOMAIN_WITNESS_FEE $DOMAIN_MINORITY_LOSS_BPS)
 BOUNTIES=$(create "deploy Bounties" Bounties "constructor(address,address)" $NEXT $UNB)
-SET=$(create "deploy LeanSettlement" LeanSettlement "constructor(address,address,uint64,uint64,address,address,address,address,address,address)" $USDC $UNB 86400 30 $A0 $POOL 0x0000000000000000000000000000000000000000 $STAKES $DOMAINS $BOUNTIES)
+SET=$(create "deploy LeanSettlement" LeanSettlement "constructor(address,address,uint64,uint64,address,address,address,address,address,address)" $USDC $UNB $EPOCH 30 $A0 $POOL 0x0000000000000000000000000000000000000000 $STAKES $DOMAINS $BOUNTIES)
 [ "$(echo $SET | tr A-F a-f)" = "$(echo $NEXT | tr A-F a-f)" ] || { echo "Settlement isn't where the route stakes expect it" >&2; exit 1; }
 
 LISTINGS=$(cast call --rpc-url $RPC $SET "listings()(address)")
@@ -128,7 +131,7 @@ send "(devnet) mint USDC to the payer" $K0 $USDC "faucet(address,uint256)" $PAYE
 send "approve Settlement for USDC (first deposit only)" $K4 $USDC "approve(address,uint256)" $SET $(cast max-uint)
 send "deposit 1 USDC (first)" $K4 $SET "deposit(uint256)" 1$EU
 send "deposit (a top-up)" $K4 $SET "deposit(uint256)" 1$EU
-EXP=$(( $(cast block --rpc-url $RPC latest --field timestamp) + 30*86400 ))
+EXP=$(( $(cast block-number --rpc-url $RPC) + 30*EPOCH ))
 send "authorizeAgent (new key, cap 100, 30 days)" $K4 $SET "authorizeAgent(address,uint256,uint64)" $PAGENT 100$EU $EXP
 
 LINE_T="(uint256,bytes32,uint256,bool,address[],uint256)"

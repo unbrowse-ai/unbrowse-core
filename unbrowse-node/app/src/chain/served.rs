@@ -119,18 +119,22 @@ pub async fn check_stream(chain: &Chain, lines: &[PaidLine]) -> Result<(), Strin
 }
 
 /// How long into the last epoch of a line's window its payer waits for the payees to claim before claiming what they
-/// left itself: half of it, which leaves the other half before the window closes.
-pub(super) const BACKSTOP_WAIT: u64 = EPOCH / 2;
+/// left itself, in blocks of an epoch of `length`: half of it, which leaves the other half before the window closes.
+pub(super) fn backstop_wait(length: u64) -> u64 {
+    length / 2
+}
 
-/// Whether a payer's line of `epoch` is the payer's to claim at chain time `at`: once its window's last epoch is
-/// `BACKSTOP_WAIT` old. Before then the line is its payees' to claim (R3.22).
-pub(crate) fn backstop_due(epoch: u64, at: u64) -> bool {
-    at >= epoch.saturating_add(1).saturating_mul(EPOCH).saturating_add(BACKSTOP_WAIT)
+/// Whether a payer's line of `epoch` is the payer's to claim at block `at`, on epochs of `length` blocks: once its
+/// window's last epoch is `backstop_wait` old. Before then the line is its payees' to claim (R3.22).
+pub(crate) fn backstop_due(epoch: u64, at: u64, length: u64) -> bool {
+    at >= epoch.saturating_add(1).saturating_mul(length).saturating_add(backstop_wait(length))
 }
 
 /// How long past a line's backstop its server waits before it takes the payer's claim as overdue (R3.22): an eighth of
 /// an epoch, room for a claim pass and its block.
-pub const BACKSTOP_GRACE: u64 = EPOCH / 8;
+pub fn backstop_grace(length: u64) -> u64 {
+    length / 8
+}
 
 /// The lines this node served that `payer` signed and that are still owed (unclaimed, as far as this node has seen).
 pub fn owed_of(payer: Address) -> Vec<PaidLine> {
@@ -146,12 +150,12 @@ pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<(S
     if owed.is_empty() {
         return Ok(None);
     }
-    let at = chain_time(chain).await?;
     let d = chain.deployed()?;
+    let (at, length) = (chain_block(chain).await?, d.blocks_per_epoch());
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
     // Passed lines only: a failed one within the cap is never claimable, and one past it is the payee's to charge.
-    for o in owed.iter().filter(|o| o.passed && backstop_due(o.epoch, at.saturating_sub(BACKSTOP_GRACE))) {
+    for o in owed.iter().filter(|o| o.passed && backstop_due(o.epoch, at.saturating_sub(backstop_grace(length)), length)) {
         let key = spent_key(&o.voucher(), line_leaf(&o.line()));
         if !s.spentLine(key).call().await.map_err(|e| e.to_string())? {
             return Ok(Some((format!("its line {} of epoch {} is unclaimed past its backstop", o.index, o.epoch), key)));
@@ -165,6 +169,81 @@ pub async fn line_spent(chain: &Chain, key: FixedBytes<32>) -> Result<bool, Stri
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     LeanSettlement::new(d.settlement, &p).spentLine(key).call().await.map_err(|e| e.to_string())
+}
+
+/// One stream of a payer's (its agent and voucher epoch) that this server holds lines of, as far as the payer's
+/// deposit must cover it: the highest total any voucher of it this server holds signed, what the chain has paid of the
+/// stream, and what this server is owed in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Exposure {
+    pub cumulative: U256,
+    pub claimed: U256,
+    pub owed: U256,
+}
+
+/// What a payer's deposit has to spare past one stream's signed lines and what its other streams owe this server, or
+/// None when it can't cover them (issue #181). A deposit pays lines in the order they are claimed, so a payer can claim
+/// lines to an entry of its own first: the stream's whole `cumulative`, less what is `claimed` of it already, and the
+/// `others` it owes this server elsewhere, must all fit in what it can still spend (`spendable`).
+pub fn headroom(spendable: U256, s: &Exposure, others: U256) -> Option<U256> {
+    spendable.saturating_add(s.claimed).checked_sub(s.cumulative.saturating_add(others))
+}
+
+/// Whether a server releases a body of `amount` for `stream` to a payer with `spendable` and `room` left under the
+/// key's cap that epoch: the stream's total with the body's line in it, and what the payer's other streams owe this
+/// server, must fit in the deposit, and the stream must fit under the cap (issue #181). A stream this server holds no
+/// line of is taken at what is claimed of it.
+pub fn covers(spendable: U256, room: U256, streams: &[((Address, u64), Exposure)], stream: (Address, u64), amount: U256) -> Result<(), String> {
+    let owed = streams.iter().fold(U256::ZERO, |a, (_, s)| a.saturating_add(s.owed));
+    let mut s = streams.iter().find(|(k, _)| *k == stream).map(|(_, s)| *s).unwrap_or_default();
+    let others = owed.saturating_sub(s.owed);
+    s.cumulative = s.cumulative.max(s.claimed).saturating_add(amount);
+    if headroom(spendable, &s, others).is_none() {
+        return Err("the payer's deposit doesn't cover the lines it has signed and what it owes this server".into());
+    }
+    if s.cumulative.saturating_sub(s.claimed) > room {
+        return Err("the lines the payer's key has signed this epoch come to more than its cap still pays".into());
+    }
+    Ok(())
+}
+
+/// Whether a server claims a payer's lines now rather than once they are worth their gas: for some stream, the
+/// deposit's headroom has fallen below what the payer owes this server in all, so a few lines of the payer's own
+/// claimed first would leave nothing for this server's (issue #181).
+pub fn claim_early(spendable: U256, streams: &[Exposure]) -> bool {
+    let owed = streams.iter().fold(U256::ZERO, |a, s| a.saturating_add(s.owed));
+    !owed.is_zero() && streams.iter().any(|s| headroom(spendable, s, owed.saturating_sub(s.owed)).is_none_or(|h| h < owed))
+}
+
+/// `payer`'s streams still claimable in epoch `now` among the lines this server holds (`held`), and `also` though it
+/// holds none of it: the highest total each one's vouchers signed, and what it is owed in each. A failed line isn't
+/// counted as owed: within its payer's free-failure cap it pays nobody.
+pub fn streams_of(payer: Address, held: &[PaidLine], also: Option<(Address, u64)>, now: u64) -> Vec<((Address, u64), Exposure)> {
+    let mut by: std::collections::BTreeMap<(Address, u64), Exposure> = std::collections::BTreeMap::new();
+    if let Some(k) = also {
+        by.entry(k).or_default();
+    }
+    for o in held.iter().filter(|o| o.payer == payer && o.epoch.saturating_add(1) >= now) {
+        let s = by.entry((o.agent, o.epoch)).or_default();
+        s.cumulative = s.cumulative.max(o.cumulative);
+        if o.passed {
+            s.owed = s.owed.saturating_add(o.amount);
+        }
+    }
+    by.into_iter().collect()
+}
+
+/// `payer`'s spendable deposit, and its streams among `held` (`streams_of`) with what the chain has paid of each.
+pub async fn exposure(chain: &Chain, payer: Address, held: &[PaidLine], also: Option<(Address, u64)>) -> Result<(U256, Vec<((Address, u64), Exposure)>), String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
+    let mut streams = streams_of(payer, held, also, now);
+    for ((agent, epoch), x) in streams.iter_mut() {
+        x.claimed = s.claimedOf(payer, *agent, *epoch).call().await.map_err(|e| e.to_string())?;
+    }
+    Ok((s.spendable(payer).call().await.map_err(|e| e.to_string())?, streams))
 }
 
 pub(super) fn owed_path() -> PathBuf {
@@ -207,10 +286,11 @@ pub(super) fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), 
 /// Each payee claims its own lines (R3.22): this is the serving node's claim of what it served, sent as soon as the
 /// lines are worth its gas (`claim_due`). A line on an entry no claim has credited yet carries the signed listing this
 /// node holds for it (`Claim::showing`, `Listings.showAndClaim`). The payer's own claim is the backstop, once the
-/// window is half over (`backstop_due`). Batches are sized to the node's gas as the payer's are.
+/// window is half over (`backstop_due`). Batches are sized to the node's gas as the payer's are. A payer whose deposit
+/// has less to spare than it owes this server is claimed at once, whatever the gas (`claim_early`, issue #181).
 pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: ClaimWhen) -> Result<Option<String>, String> {
     let _claiming = CLAIMING.lock().await;
-    let all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     if all.is_empty() {
         return Ok(None);
     }
@@ -224,7 +304,20 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
         let lines: Vec<_> = all.iter().map(PaidLine::line).collect();
         let pays: f64 = all.iter().map(|o| d.usdc_f(o.amount)).sum();
         if !claim_due(all.len(), earners(&lines), pays, price, share, all.iter().any(|o| o.epoch < now)) {
-            return Ok(None);
+            // Not worth its gas yet, except the lines of a payer whose deposit has little to spare past what it owes
+            // this server: those go now, before lines of its own can be claimed first (issue #181).
+            let payers: std::collections::BTreeSet<Address> = all.iter().map(|o| o.payer).collect();
+            let mut early = std::collections::BTreeSet::new();
+            for payer in payers {
+                let (spendable, streams) = exposure(chain, payer, &all, None).await?;
+                if claim_early(spendable, &streams.iter().map(|(_, s)| *s).collect::<Vec<_>>()) {
+                    early.insert(payer);
+                }
+            }
+            all.retain(|o| early.contains(&o.payer));
+            if all.is_empty() {
+                return Ok(None);
+            }
         }
     }
     let paid = claim_paid(chain, keys, all, "claiming served calls", true).await?;
@@ -251,10 +344,9 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
 }
 
 /// The chain's time now: the latest block's timestamp, which the contract's epochs are counted in.
-pub async fn chain_time(chain: &Chain) -> Result<u64, String> {
+pub async fn chain_block(chain: &Chain) -> Result<u64, String> {
     chain.deployed()?;
-    let p = ProviderBuilder::new().connect_http(url());
-    Ok(p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0))
+    ProviderBuilder::new().connect_http(url()).get_block_number().await.map_err(|e| e.to_string())
 }
 
 /// Claims lines this node holds as a watchtower for other nodes' payers (`watchtower`), one claim pass at a time with
@@ -291,11 +383,13 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     let (mut todo, mut gone) = (Vec::new(), Vec::new());
     // Failed lines each voucher may still charge, read the first time one of its failed lines comes up: a failed line
-    // within the payer's free-failure cap is never sent (R4.20). The chain answers for a voucher's own stream and counts
+    // within the payer's free-failure cap pays nobody (R4.20), so it is sent only to show a failure the payer's counts
+    // left out (`network::shows`). The chain answers for a voucher's own stream and counts
     // (`chargeableFailures`), so the answer is kept by those, not by payer: another key's stream, or a later voucher of
     // this one, can owe a charge where the first read owed none. Vouchers that between them read more than the payer's
     // cap leaves are sorted out by the claim, which is tried before it is sent.
     let mut charge: std::collections::BTreeMap<(Address, Address, u64, u64, u64), U256> = std::collections::BTreeMap::new();
+    let held = all.clone();
     for o in all {
         let (v, l) = (o.voucher(), o.line());
         let key = spent_key(&v, line_leaf(&l));
@@ -316,9 +410,13 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
             };
             if left.is_zero() {
                 charge.insert(stream, left);
-                continue;
+                // Within the cap it pays nobody; it goes only to show a failure the payer's counts left out.
+                if !crate::network::shows(&o, &held) {
+                    continue;
+                }
+            } else {
+                charge.insert(stream, left - U256::from(1u64));
             }
-            charge.insert(stream, left - U256::from(1u64));
         }
         if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
             // Let go of once the claim that spent it is final; until then it is kept, and not sent again.

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { settingsPatcher } from "./settings";
+import { readFileSync } from "node:fs";
+import { KEEPING_CODES_COSTS, cardCodesCommand, settingsPatcher } from "./settings";
 
 type S = { paused: boolean; share_routes: string; api_port: number };
 
@@ -51,4 +52,13 @@ test("a failed save doesn't stop the next", async () => {
   await expect(patch({ paused: true })).rejects.toThrow("no");
   await patch({ api_port: 7799 });
   expect(held.api_port).toBe(7799);
+});
+
+test("keeping card security codes goes through its own command and says what it costs", () => {
+  expect(cardCodesCommand(true)).toEqual({ cmd: "keep_card_codes", args: { on: true } });
+  expect(cardCodesCommand(false)).toEqual({ cmd: "keep_card_codes", args: { on: false } });
+  expect(KEEPING_CODES_COSTS).toContain("PCI DSS");
+  // The node's own words, so the window, the web window and the CLI say the same.
+  const node = readFileSync(new URL("../../../src/vault.rs", import.meta.url), "utf8");
+  expect(node).toContain(KEEPING_CODES_COSTS);
 });

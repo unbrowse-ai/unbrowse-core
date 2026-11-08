@@ -19,7 +19,10 @@ import {RouteStakes} from "./RouteStakes.sol";
 ///           claimed, spent, paid or charged, and the payer's line counts are untouched.
 ///         - **Void (R8.37).** Within `VOID_WINDOW` epochs of the report, anyone may void it with a passed counting line
 ///           on the entry of a voucher epoch no earlier than the report's, paid by an identity other than the entry's
-///           contributor. A void is final: no prover's share, and clients stop demoting the entry (R5.23).
+///           contributor. A void is final: no prover's share, and clients stop demoting the entry (R5.23). Past the
+///           window the same line lifts the report instead: clients stop demoting the entry and it may be reported
+///           again, but the reporter stays its first prover and a confirmation stands. The window bounds only what a
+///           pass costs the reporter, so a report no one can void any more never stands for good (CHAIN-14).
 ///         - **Confirm (R8.38).** A wallet confirms a report that is not void with its own failed counting line on the
 ///           entry of a voucher epoch no earlier than the report's. A repair bounty releases only once its poster has
 ///           confirmed (`Bounties.postRepair`); a later void does not undo a confirmation made before it.
@@ -55,6 +58,9 @@ contract Breaks {
     event BreakReported(uint256 indexed id, bytes32 indexed entry, bytes32 indexed route, address reporter, uint256 exited);
     /// @notice Report `id` was voided by a passed line paid by `payer` (R8.37).
     event BreakVoided(uint256 indexed id, bytes32 indexed entry, address payer);
+    /// @notice Report `id` was lifted, past its void window, by a passed line paid by `payer`: it no longer stands, and
+    ///         is not void.
+    event BreakLifted(uint256 indexed id, bytes32 indexed entry, address payer);
     /// @notice `wallet` saw `entry` fail too, confirming report `id` (R8.38).
     event BreakConfirmed(uint256 indexed id, bytes32 indexed entry, address indexed wallet);
 
@@ -75,7 +81,7 @@ contract Breaks {
     error NoReport();
     error Voided();
     error WrongEntry();
-    error TooLate();
+    error NotStanding();
 
     /// @param settlement_ The Settlement whose vouchers and entries the lines are read against.
     constructor(LeanSettlement settlement_) {
@@ -98,7 +104,7 @@ contract Breaks {
         (uint256 cap, uint64 expiry) = settlement.termsFor(v.payer, v.agent, v.epoch);
         uint64 revoked = settlement.revokedAt(v.payer, v.agent);
         if (cap == 0 || (revoked != 0 && v.epoch >= revoked)) revert NotAuthorized();
-        if (expiry != 0 && expiry <= uint256(v.epoch) * settlement.epochLength()) revert NotAuthorized();
+        if (expiry != 0 && expiry <= uint256(v.epoch) * settlement.epochBlocks()) revert NotAuthorized();
         uint64 now_ = settlement.epoch();
         if (now_ < v.epoch || now_ > v.epoch + settlement.CLAIM_WINDOW()) revert OutsideWindow();
         if (!MerkleProof.verifyCalldata(proof, v.receiptsRoot, settlement.lineLeaf(line))) revert BadProof();
@@ -138,8 +144,8 @@ contract Breaks {
     // ─────────────────────────────────────────────────────────────── void (R8.37)
 
     /// @notice Voids report `id` with a passed counting line on its entry, paid by an identity other than the entry's
-    ///         contributor, of a voucher epoch no earlier than the report's, within `VOID_WINDOW` epochs of it. Anyone
-    ///         may submit it.
+    ///         contributor, of a voucher epoch no earlier than the report's, within `VOID_WINDOW` epochs of it; past
+    ///         them the same line lifts it (no longer standing, not void). Anyone may submit it.
     function voidBreak(
         uint256 id,
         LeanSettlement.Voucher calldata v,
@@ -148,13 +154,18 @@ contract Breaks {
         bytes32[] calldata proof
     ) external {
         Break storage b = _open(id);
+        // A report already lifted no longer stands, and its entry may carry a newer one.
+        if (openOn[b.entry] != id) revert NotStanding();
         if (!line.passed) revert NotPassed();
         if (line.entryId != b.entry) revert WrongEntry();
         if (v.epoch < b.at) revert OutsideWindow();
-        if (settlement.epoch() > b.at + VOID_WINDOW) revert TooLate();
         _shown(v, sig, line, proof);
-        b.voided = true;
         openOn[b.entry] = 0;
+        if (settlement.epoch() > b.at + VOID_WINDOW) {
+            emit BreakLifted(id, b.entry, v.payer);
+            return;
+        }
+        b.voided = true;
         emit BreakVoided(id, b.entry, v.payer);
     }
 
@@ -187,10 +198,9 @@ contract Breaks {
 
     // ─────────────────────────────────────────────────────────────── reading
 
-    /// @notice Whether report `id` exists and is not void.
+    /// @notice Whether report `id` stands: the one open on its entry, neither void nor lifted.
     function standing(uint256 id) external view returns (bool) {
-        Break storage b = _breaks[id];
-        return b.reporter != address(0) && !b.voided;
+        return id != 0 && openOn[_breaks[id].entry] == id;
     }
 
     function breakOf(uint256 id) external view returns (Break memory) {

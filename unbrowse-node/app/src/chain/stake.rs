@@ -296,19 +296,10 @@ pub async fn pool_inflow(chain: &Chain, route: FixedBytes<32>, since: u64) -> Re
     let st = stakes_of(&p, &d).await?;
     let f = alloy::rpc::types::Filter::new().address(st).event_signature(RouteStakes::Pooled::SIGNATURE_HASH).topic1(route);
     let mut total = U256::ZERO;
-    let mut at: std::collections::HashMap<u64, u64> = Default::default();
     for l in logs(&p, f, d.block, None).await? {
         let Ok(ev) = RouteStakes::Pooled::decode_log(&l.inner) else { continue };
         let Some(n) = l.block_number else { continue };
-        let ts = match at.get(&n) {
-            Some(t) => *t,
-            None => {
-                let t = p.get_block_by_number(n.into()).await.ok().flatten().map(|b| b.header.timestamp).unwrap_or(0);
-                at.insert(n, t);
-                t
-            }
-        };
-        if ts / EPOCH >= since {
+        if n / d.blocks_per_epoch() >= since {
             total += ev.amount;
         }
     }

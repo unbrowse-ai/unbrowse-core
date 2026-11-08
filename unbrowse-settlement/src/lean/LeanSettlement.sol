@@ -77,7 +77,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         `receiptsRoot` covers every receipt line so far, so the latest voucher proves every line before it.
     ///         `cumulative` totals every line's amount, failed lines included, since a failed line past the free-failure
     ///         cap is charged like a passed one (R4.22). `lines` counts every line so far and `passedLines` the passed
-    ///         ones: the counts the cap is judged by (R4.21).
+    ///         ones: the failed lines they say count toward the cap, as do the failed lines claimed (R4.21).
     struct Voucher {
         address payer;
         address agent;
@@ -109,7 +109,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     struct AgentKey {
         uint256 capPerEpoch; // zero means never authorised
-        uint64 expiry; // unix seconds; zero means it does not expire
+        uint64 expiry; // a block number, on the epoch's clock (R1.28); zero means it does not expire
         bool revoked;
         // First voucher epoch the contract refuses, stored as revocation epoch + 1, so zero
         // stays "never revoked". Vouchers for earlier epochs remain claimable (PRD US-004).
@@ -265,7 +265,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     IERC20 public immutable usdc;
     /// @notice The bond currency: UNB (spec §41). One bond per wallet stands behind all it lists; no per-route pledge.
     IERC20 public immutable unb;
-    uint64 public immutable epochLength;
+    /// @notice One epoch, in this chain's blocks: 24 hours of them, set at deploy (R1.28). Blocks, never timestamps: a
+    ///         proposer can skew a block's timestamp, and with it every delay an epoch times, without blocks passing.
+    uint64 public immutable epochBlocks;
     /// @notice Stake taken off a route cools this many epochs before it leaves the bond (`claims.unbond`, R6.24); it must
     ///         exceed VEST_EPOCHS so a late fraud still finds it (R6.14).
     uint64 public immutable unbondEpochs;
@@ -423,7 +425,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error AgentExpired();
     error OutsideClaimWindow();
     error BadProof();
-    error LineFailed();
     error LineSpent();
     error OverCumulative();
     error OverCap();
@@ -446,7 +447,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     constructor(
         IERC20 usdc_,
         IERC20 unb_,
-        uint64 epochLength_,
+        uint64 epochBlocks_,
         uint64 unbondEpochs_,
         address platform_,
         IUnbPool pool_,
@@ -456,7 +457,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         address bounties_
     ) EIP712("Unbrowse Settlement", "1") {
         if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
-        if (epochLength_ == 0) revert ZeroAmount();
+        if (epochBlocks_ == 0) revert ZeroAmount();
         uint8 usdcDecimals = IERC20Metadata(address(usdc_)).decimals();
         if (usdcDecimals > 18) revert BadParam();
         // Gas counts in 18 decimals (on Arc it is USDC); `burnBatch` repays it in the token's own units.
@@ -465,16 +466,16 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (unbondEpochs_ <= VEST_EPOCHS) revert BadParam();
         usdc = usdc_;
         unb = unb_;
-        epochLength = epochLength_;
+        epochBlocks = epochBlocks_;
         unbondEpochs = unbondEpochs_;
         platform = platform_;
         _checkPool(pool_);
         pool = pool_;
-        if (address(domains_.settlement()) != address(this) || domains_.epochLength() != epochLength_) revert WrongStakes();
+        if (address(domains_.settlement()) != address(this) || domains_.epochBlocks() != epochBlocks_) revert WrongStakes();
         domains = domains_;
         dnssec = domains_.dnssec();
         listings = new Listings(this, identity_);
-        if (address(stakes_.settlement()) != address(this) || stakes_.epochLength() != epochLength_) revert WrongStakes();
+        if (address(stakes_.settlement()) != address(this) || stakes_.epochBlocks() != epochBlocks_) revert WrongStakes();
         stakes = stakes_;
         failures = new FailureCap(address(this));
         if (bounties_ != address(0) && INamesSettlement(bounties_).settlement() != address(this)) revert WrongStakes();
@@ -560,9 +561,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return this.poolBuy(usdcMax, true);
     }
 
-    /// @notice The current epoch. A clock only: nothing is posted per epoch.
+    /// @notice The current epoch, counted in blocks (R1.28). A clock only: nothing is posted per epoch.
     function epoch() public view returns (uint64) {
-        return uint64(block.timestamp / epochLength);
+        return uint64(block.number / epochBlocks);
     }
 
     // ─────────────────────────────────────────────────────────────── deposits
@@ -625,7 +626,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     // ─────────────────────────────────────────────────────────────── agent keys
 
     /// @notice Authorises (or re-authorises) an agent key to sign vouchers against the caller's
-    ///         deposit, up to `capPerEpoch` a voucher epoch. `expiry` is unix seconds, 0 for none.
+    ///         deposit, up to `capPerEpoch` a voucher epoch. `expiry` is a block number, 0 for none.
     ///         Re-authorising clears a revocation: the payer has chosen to trust the key again.
     ///         A higher cap or later expiry applies at once; a lower cap or earlier expiry only to
     ///         vouchers for later epochs, so, as with revokeAgent, a payer cannot re-authorise its
@@ -706,7 +707,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         nobody; and a revoked or expired key is linked no more.
     function linked(address payer, address agent) external view returns (bool) {
         AgentKey storage k = _agents[payer][agent];
-        return k.used && !k.revoked && (k.expiry == 0 || k.expiry > block.timestamp);
+        return k.used && !k.revoked && (k.expiry == 0 || k.expiry > block.number);
     }
 
     /// @notice The first voucher epoch refused after revocation, stored as the revoking epoch + 1;
@@ -1297,7 +1298,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (k.revokedAt != 0 && v.epoch >= k.revokedAt) revert AgentRevokedKey();
         // Expired at v.epoch: the key's expiry falls at or before that epoch's start.
         (, uint64 expiry) = termsFor(v.payer, v.agent, v.epoch);
-        if (expiry != 0 && expiry <= uint256(v.epoch) * epochLength) revert AgentExpired();
+        if (expiry != 0 && expiry <= uint256(v.epoch) * epochBlocks) revert AgentExpired();
 
         uint64 now_ = epoch();
         if (now_ < v.epoch || now_ > v.epoch + CLAIM_WINDOW) revert OutsideClaimWindow();
@@ -1312,20 +1313,24 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bytes32 key = keccak256(abi.encode(v.payer, v.agent, v.epoch, leaf));
         if (spentLine[key]) revert LineSpent();
         spentLine[key] = true;
-        // Counts the voucher's lines, and lets a failed line through only past its payer's cap (R4.20, R4.22): within
-        // it this reverts LineFailed, so a free failure takes nothing from the deposit or the key's cap.
-        failures.count(v.payer, v.agent, v.epoch, v.lines, v.passedLines, line.passed);
 
         uint256 amount = line.amount;
+        Entry storage e = _entries[line.entryId];
+        address contributor = e.contributor;
+        if (contributor == address(0)) revert UnknownEntry();
+        // A line that pays nothing, or less than the contributor's fee, is no use of the entry: it checks nothing, renews
+        // no stake, counts no payer (`stakes.line`) and is none of the payer's paid lines (R4.20).
+        bool counts = line.passed && amount != 0 && amount >= feeOf[contributor];
+        // Counts the line, and lets a failed one be paid only past its payer's cap (R4.20, R4.22). Within it the line is
+        // recorded as shown and pays nobody, so a free failure takes nothing from the deposit or the key's cap.
+        if (!failures.count(v.payer, v.agent, v.epoch, v.lines, v.passedLines, line.passed, counts)) return;
+
         uint256 claimed = _claimed[v.payer][v.agent][v.epoch] + amount;
         if (claimed > v.cumulative) revert OverCumulative();
         (uint256 cap,) = termsFor(v.payer, v.agent, v.epoch);
         if (claimed > cap) revert OverCap();
         _claimed[v.payer][v.agent][v.epoch] = claimed;
 
-        Entry storage e = _entries[line.entryId];
-        address contributor = e.contributor;
-        if (contributor == address(0)) revert UnknownEntry();
         bytes32 route = _routeOf(e, line.entryId);
 
         // The whole deposit backs signed vouchers, pending withdrawals included: that is what the withdrawal delay is
@@ -1342,9 +1347,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 pool; // the contributor share's pool part
         address checker = contributor; // whom the line checks the route for: nobody, unless another identity paid
         uint256 used; // the line's price when it counts (R4.33), for the route's paid use (R6.38)
-        // A line that pays nothing, or less than the contributor's fee, is no use of the entry: it checks nothing, renews
-        // no stake and counts no payer (`stakes.line`).
-        bool counts = line.passed && amount != 0 && amount >= feeOf[contributor];
         if (e.domainHash == 0) {
             // A skill: its listing names no site (`Listings`). Its author takes 90%, the platform 5%, and the burn the
             // rest (R4.9); nothing to a site's escrow (R4.13), a server or a route's pool (R4.10). The route stakes still

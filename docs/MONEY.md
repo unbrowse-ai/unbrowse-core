@@ -267,7 +267,7 @@ the fee (`api/call.rs` `run_route`; R3.12, R3.34). Listing a route lets *other* 
 that pays is a fetch of another contributor's body on a cache miss; a body already kept runs again for free.
 
 **Deposit and vouchers.** The node's key deposits Settlement USDC (`deposit`) and authorises each agent key with a
-cap per epoch and an expiry (`authorizeAgent`). An epoch is 24 hours (`EPOCH`, `epochLength`). Each paid fetch adds a
+cap per epoch and an expiry (`authorizeAgent`). An epoch is 24 hours of the chain's blocks (`epochBlocks`, R1.28). Each paid fetch adds a
 receipt line to the agent's running voucher: the entry, the fee, and the node that served the body, written with the
 line and never changed (`chain::Reserved::network_line`). Before the site is
 called, the node checks the line fits under the key's cap and the deposit (`chain::reserve`). A voucher for epoch `e`
@@ -507,20 +507,36 @@ Found while measuring.
   goes a little later than the share says; the write's own estimate still guards the gas (§2).
 - **A claim's batch is one agent's lines for one epoch.** Lines of several agents, or of two epochs, are claimed in
   separate transactions, each paying the call's part. `claimBatch` takes different vouchers, so they could share one.
-- **A payer's line counts are its own word, and a server can't bound them from above.** The free-failure cap reads
-  `lines` and `passedLines` from the vouchers (R4.21). One voucher of nothing saying a billion lines makes a quarter of
-  a billion failures free for 30 epochs, and a voucher with `passedLines` equal to `lines` says nothing failed. Either
-  way a failed line reverts `LineFailed`, so the servers and contributors behind it are paid nothing for a body they
-  served. A server holds only its own lines, so `network::contradicts` catches a count that is too low for them and
-  never one that is too high. What a server can lose this way is what it served on failed lines, within its payers'
-  windows; a passed line is untouched. Open: issue #180.
+- **The free-failure cap counts what the chain saw, so a payer's signed counts buy nothing** (issue #180,
+  `FailureCap`). `n` is the payer's paid lines: passed lines claimed that paid at least their contributor's fee. A
+  voucher of nothing saying a billion lines adds no paid line. `f` is, stream by stream, the higher of the failed
+  lines the vouchers signed and the failed lines claimed, and a free failed line is recorded, paying nobody, rather
+  than refused. So a voucher with `passedLines` equal to `lines` hides no failure from a server that claims the line.
+  - *When failed lines may be claimed:* whenever their window is open, as any line. `n` counts only the window's
+    epochs whose claims have closed, all but the voucher's own epoch and the one before, so a failed line costs the
+    same whenever it is claimed, before or after the passed lines beside it. The cost: an honest payer's free failures
+    lag its paid lines by two epochs, and a fresh payer has only the floor's 5 until then.
+  - *What showing costs a server:* a free failed line claimed pays nobody and costs its gas, less than a passed
+    line's: four in one batch took 470,398 gas against 750,880 for four passed lines, in the forge harness. A server
+    sends one only when the voucher's counts are below the failed lines it holds of the stream (`network::shows`), so
+    a payer whose counts are honest costs it nothing more. A server also keeps a line whose voucher's counts
+    contradict it (`network::accept_receipt`), and stops serving that payer.
+  - *Left open:* a failure whose line the payer never sends its server can't be claimed, so it can't be shown.
 - **A deposit pays the first claims made on it.** Lines are paid in the order they are claimed, so a payer holding a
   server's unclaimed line can sign lines to an entry of its own and claim those first, leaving nothing in the deposit
   or under the key's cap for the server's line. The contributor share of those lines comes back to the payer's own
-  wallet, about 55 to 60% of what they drew, and the rest goes to the platform, the site and the burn. A server's
-  exposure is its unclaimed lines: it claims them only late in the window (`chain::claim_owed`), and
-  `verify_body_voucher` checks the deposit against one fee, not against what the payer has outstanding. Open: issue
-  #181.
+  wallet, about 55 to 60% of what they drew, and the rest goes to the platform, the site and the burn. The contract
+  stays as it is (issue #181), and a server guards itself.
+  - *Covered:* before it releases a body, a server checks the deposit against the payer's whole outstanding. That is
+    the body's stream, at the highest `cumulative` of the vouchers it holds plus this fee, less what is claimed of
+    it, plus what the payer's other streams owe this server. The stream must also fit under the key's cap
+    (`chain::covers`, in `verify_body_voucher`). It used to check one fee.
+  - *Covered:* a server claims a payer's lines at once, whatever the gas, when that payer's headroom falls below what
+    it owes this server (`chain::claim_early`, in `chain::claim_owed`). Headroom is the deposit left past a stream's
+    signed total and the payer's other lines to it. Otherwise it waits until the lines are worth their gas.
+  - *Left open:* a server sees a stream only as far as the latest voucher it holds. Lines the payer signs after it,
+    on that key or on another, can still be claimed first, so a server can lose the lines it holds, bounded by what it
+    served since the vouchers it checked. Issue #181 stays open for that.
 
 ---
 

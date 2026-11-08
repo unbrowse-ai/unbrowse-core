@@ -168,7 +168,7 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
     let st = RouteStakes::new(stakes, &p);
     let e = |x: alloy::contract::Error| x.to_string();
     let vest_epochs: u64 = s.VEST_EPOCHS().call().await.map_err(e)?;
-    let length: u64 = s.epochLength().call().await.map_err(e)?;
+    let length = d.blocks_per_epoch();
     let now: u64 = s.epoch().call().await.map_err(e)?;
     let from = d.block;
     let sf = |sig: FixedBytes<32>| alloy::rpc::types::Filter::new().address(d.settlement).event_signature(sig);
@@ -202,9 +202,7 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
     let mut outs = Vec::new();
     for l in chain::logs(&p, mine(LeanSettlement::VestedWithdrawn::SIGNATURE_HASH), from, None).await? {
         if let Some(n) = l.block_number {
-            if let Ok(Some(b)) = p.get_block_by_number(n.into()).await {
-                outs.push(b.header.timestamp / length);
-            }
+            outs.push(n / length);
         }
     }
     outs.sort();
@@ -213,9 +211,7 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
     for l in chain::logs(&p, mine(LeanSettlement::Forfeited::SIGNATURE_HASH), from, None).await? {
         let Ok(ev) = LeanSettlement::Forfeited::decode_log(&l.inner) else { continue };
         if let (false, Some(n)) = (ev.reporter.is_zero(), l.block_number) {
-            if let Ok(Some(b)) = p.get_block_by_number(n.into()).await {
-                forfeits.push(b.header.timestamp / length);
-            }
+            forfeits.push(n / length);
         }
     }
 

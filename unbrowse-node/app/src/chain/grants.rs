@@ -6,6 +6,7 @@ pub async fn authorize(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32, 
     let d = chain.deployed()?;
     let agent = agent_signer(keys, index)?.address();
     let p = as_signer(owner_signer(keys)?).await?;
+    let expiry = expiry_block(chain, expiry).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).authorizeAgent(agent, d.usdc_units(cap), expiry), "authorising the agent key");
     Ok(tx)
 }
@@ -18,10 +19,66 @@ pub async fn revoke(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) -> 
     Ok(tx)
 }
 
+/// The block a chain at block `head` reaches at unix time `at`, read at time `now`, at the pace of `blocks` to the epoch.
+/// The chain keeps a key's expiry in blocks, on the epoch's clock (R1.28), and the node and its owner think of it as a
+/// date; `EPOCH` is the pace that makes one the other, so it is near, not exact, and only as near as the chain's block
+/// time is to it.
+pub fn block_at(head: u64, blocks: u64, now: u64, at: u64) -> u64 {
+    let ahead = u128::from(at.saturating_sub(now)) * u128::from(blocks) / u128::from(EPOCH);
+    head.saturating_add(u64::try_from(ahead).unwrap_or(u64::MAX))
+}
+
+/// The unix time a chain at block `head` at time `now` reaches block `block`, as `block_at` counts it.
+pub fn time_at(head: u64, blocks: u64, now: u64, block: u64) -> u64 {
+    let secs = |n: u64| u64::try_from(u128::from(n) * u128::from(EPOCH) / u128::from(blocks.max(1))).unwrap_or(u64::MAX);
+    if block >= head {
+        now.saturating_add(secs(block - head))
+    } else {
+        now.saturating_sub(secs(head - block)).max(1)
+    }
+}
+
+/// The block a key's expiry at unix time `expiry` is granted as, 0 (none) staying 0.
+pub async fn expiry_block(chain: &Chain, expiry: u64) -> Result<u64, String> {
+    if expiry == 0 {
+        return Ok(0);
+    }
+    let d = chain.deployed()?;
+    let head = ProviderBuilder::new().connect_http(url()).get_block_number().await.map_err(|e| e.to_string())?;
+    Ok(block_at(head, d.blocks_per_epoch(), store::now(), expiry))
+}
+
+/// A grant's expiry as the chain keeps it, a block, in unix seconds, 0 (none) staying 0.
+async fn expiry_time(p: &impl Provider, d: &Deployment, block: u64) -> Result<u64, String> {
+    if block == 0 {
+        return Ok(0);
+    }
+    let head = p.get_block_number().await.map_err(|e| e.to_string())?;
+    Ok(time_at(head, d.blocks_per_epoch(), store::now(), block))
+}
+
 /// An agent key's grant as the chain has it: its cap a voucher epoch in USDC and its expiry in unix seconds (0 for
-/// none); `None` for a key the wallet never granted, or revoked.
+/// none, read from the block the chain keeps by `expiry_time`); `None` for a key the wallet never granted, or revoked.
+/// The node reads `own_grant`, which tells those two apart; tests read this.
+#[cfg(test)]
 pub async fn agent_grant(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) -> Result<Option<(f64, u64)>, String> {
-    grant_of(chain, owner_signer(keys)?.address(), agent_signer(keys, index)?.address()).await
+    own_grant(chain, keys, index).await.map(|(grant, _)| grant)
+}
+
+/// The node's own grant to agent key `index`, as `agent_grant` reads it, and whether the chain holds that grant revoked.
+/// Only this node's root key can revoke its own grant, so a revoke the chain holds is the owner's word from before,
+/// which no file kept here can take back (`agents::revoked_by_chain`).
+pub async fn own_grant(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) -> Result<(Option<(f64, u64)>, bool), String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let a = LeanSettlement::new(d.settlement, &p).agentOf(owner_signer(keys)?.address(), agent_signer(keys, index)?.address()).call().await.map_err(|e| e.to_string())?;
+    if a.capPerEpoch.is_zero() {
+        return Ok((None, false));
+    }
+    if a.revoked {
+        return Ok((None, true));
+    }
+    Ok((Some((d.usdc_f(a.capPerEpoch), expiry_time(&p, &d, a.expiry).await?)), false))
 }
 
 /// `payer`'s grant to `agent`, as `agent_grant` reads it: the owner's wallet's grant to one of this node's keys.
@@ -29,7 +86,10 @@ pub async fn grant_of(chain: &Chain, payer: Address, agent: Address) -> Result<O
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let a = LeanSettlement::new(d.settlement, &p).agentOf(payer, agent).call().await.map_err(|e| e.to_string())?;
-    Ok((!a.capPerEpoch.is_zero() && !a.revoked).then(|| (d.usdc_f(a.capPerEpoch), a.expiry)))
+    if a.capPerEpoch.is_zero() || a.revoked {
+        return Ok(None);
+    }
+    Ok(Some((d.usdc_f(a.capPerEpoch), expiry_time(&p, &d, a.expiry).await?)))
 }
 
 /// The wallet agent `index`'s vouchers for `epoch` name as payer: the owner's wallet once it granted the key
@@ -43,14 +103,14 @@ pub fn payer_of(keys: &(dyn KeyStore + Sync), index: u32, epoch: u64) -> Result<
 
 /// The call the owner's wallet sends to grant agent key `agent` against its own deposit: `authorizeAgent`, to
 /// Settlement. The node can't send it, since a grant is the payer's own (`msg.sender`).
-pub fn authorize_call(chain: &Chain, agent: Address, cap: f64, expiry: u64) -> Result<(Address, alloy::primitives::Bytes), String> {
+pub async fn authorize_call(chain: &Chain, agent: Address, cap: f64, expiry: u64) -> Result<(Address, alloy::primitives::Bytes), String> {
     use alloy::sol_types::SolCall;
     // A wallet's grant always runs out (§76.2 item 3): the owner renews it, never grants a key for good.
     if expiry == 0 {
         return Err("a wallet's grant needs an expiry".into());
     }
     let d = chain.deployed()?;
-    let call = LeanSettlement::authorizeAgentCall { agent, capPerEpoch: d.usdc_units(cap), expiry };
+    let call = LeanSettlement::authorizeAgentCall { agent, capPerEpoch: d.usdc_units(cap), expiry: expiry_block(chain, expiry).await? };
     Ok((d.settlement, call.abi_encode().into()))
 }
 
@@ -60,7 +120,10 @@ pub async fn agent_terms(chain: &Chain, payer: Address, agent: Address) -> Resul
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let a = LeanSettlement::new(d.settlement, &p).agentOf(payer, agent).call().await.map_err(|e| e.to_string())?;
-    Ok((!a.capPerEpoch.is_zero()).then(|| (d.usdc_f(a.capPerEpoch), a.expiry, a.revoked, d.usdc_f(a.spentThisEpoch))))
+    if a.capPerEpoch.is_zero() {
+        return Ok(None);
+    }
+    Ok(Some((d.usdc_f(a.capPerEpoch), expiry_time(&p, &d, a.expiry).await?, a.revoked, d.usdc_f(a.spentThisEpoch))))
 }
 
 /// The keys `payer` ever granted, from its `AgentAuthorized` events: the owner's wallet's keys on all its nodes.
@@ -97,10 +160,18 @@ pub async fn advance_day(chain: &Chain) -> Result<(), String> {
     if let Some(net) = chain.network() {
         return Err(format!("advancing a day moves a devnet's clock; {} keeps real time", net.name));
     }
-    chain.deployed()?;
-    let p = ProviderBuilder::new().connect_http(url());
-    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH,)).await.map_err(|e| e.to_string())?;
-    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.map_err(|e| e.to_string())?;
+    let d = chain.deployed()?;
+    mine_epochs(&ProviderBuilder::new().connect_http(url()), d.blocks_per_epoch(), 1).await
+}
+
+/// Mines `epochs` of `blocks` each on a devnet: a day passes as blocks do (R1.28). The clock moves with them, at
+/// `EPOCH` an epoch, for what is wall time on any chain (a USDC authorisation, a DNSSEC signature). One epoch a request:
+/// ninety in one (a binding's seasoning) outlasts the RPC's timeout.
+pub(crate) async fn mine_epochs(p: &impl Provider, blocks: u64, epochs: u64) -> Result<(), String> {
+    let (count, gap) = (U256::from(blocks), U256::from((EPOCH / blocks.max(1)).max(1)));
+    for _ in 0..epochs {
+        let _: serde_json::Value = p.raw_request("anvil_mine".into(), (count, gap)).await.map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -115,17 +186,16 @@ pub async fn current_epoch(chain: &Chain) -> Result<u64, String> {
     let s = LeanSettlement::new(d.settlement, &p);
     let epoch = s.epoch().call().await.map_err(|e| e.to_string())?;
     if live().is_some() {
-        let length = s.epochLength().call().await.map_err(|e| e.to_string())?;
-        if let Ok(Some(b)) = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await {
-            let hold = epoch_hold(epoch, length, b.header.timestamp);
+        if let Ok(head) = p.get_block_number().await {
+            let hold = epoch_hold(epoch, d.blocks_per_epoch(), head);
             *EPOCH_SEEN.locked() = Some(EpochSeen { settlement: d.settlement, epoch, until: std::time::Instant::now() + hold });
         }
     }
     Ok(epoch)
 }
 
-/// The epoch last read from a live chain's Settlement, and until when it holds. `epoch()` is the block time over the
-/// epoch's length, the same until the next boundary, and the node asked for it on nearly every pass of every loop:
+/// The epoch last read from a live chain's Settlement, and until when it holds. `epoch()` is the block number over the
+/// epoch's blocks, the same until the next boundary, and the node asked for it on nearly every pass of every loop:
 /// about a quarter of an idle node's RPC requests, which a public RPC's rate limit spends on nothing. A devnet's time
 /// is moved by hand, so its epoch is always read.
 struct EpochSeen {
@@ -136,13 +206,14 @@ struct EpochSeen {
 
 static EPOCH_SEEN: std::sync::Mutex<Option<EpochSeen>> = std::sync::Mutex::new(None);
 
-/// How long an epoch read at chain time `now` holds: until `EPOCH_MARGIN` before the next boundary, and never more than
-/// `EPOCH_HOLD_MAX`, so a chain whose clock jumps is read again soon.
-fn epoch_hold(epoch: u64, length: u64, now: u64) -> std::time::Duration {
+/// How long an epoch read at block `head` holds: half the time the blocks left should take at `EPOCH`'s pace, so a chain
+/// making blocks at twice that pace still turns over after it is read again; less `EPOCH_MARGIN`, and never more than
+/// `EPOCH_HOLD_MAX`, so a chain whose pace changes is read again soon.
+fn epoch_hold(epoch: u64, length: u64, head: u64) -> std::time::Duration {
     const EPOCH_MARGIN: u64 = 5;
     const EPOCH_HOLD_MAX: u64 = 300;
-    let next = epoch.saturating_add(1).saturating_mul(length);
-    std::time::Duration::from_secs(next.saturating_sub(now).saturating_sub(EPOCH_MARGIN).min(EPOCH_HOLD_MAX))
+    let left = epoch.saturating_add(1).saturating_mul(length).saturating_sub(head);
+    std::time::Duration::from_secs((left.saturating_mul(EPOCH) / length.max(1) / 2).saturating_sub(EPOCH_MARGIN).min(EPOCH_HOLD_MAX))
 }
 
 #[cfg(test)]
@@ -150,12 +221,25 @@ mod epoch_tests {
     use super::*;
 
     /// An epoch read holds until a little before the next boundary, five minutes at most, and not at all at a boundary.
+    /// A block here should take two seconds; the hold is half what the blocks left should take.
     #[test]
     fn an_epoch_read_holds_until_just_before_its_boundary() {
-        let length = 3600;
+        let length = EPOCH / 2;
         assert_eq!(epoch_hold(10, length, 10 * length + 100), std::time::Duration::from_secs(300), "far from the boundary: the cap");
-        assert_eq!(epoch_hold(10, length, 11 * length - 65), std::time::Duration::from_secs(60), "a minute and five seconds left");
+        assert_eq!(epoch_hold(10, length, 11 * length - 65), std::time::Duration::from_secs(60), "sixty-five blocks left");
         assert_eq!(epoch_hold(10, length, 11 * length - 3), std::time::Duration::ZERO, "inside the margin: read every time");
         assert_eq!(epoch_hold(10, length, 11 * length + 10), std::time::Duration::ZERO, "past it");
+    }
+
+    /// A key's expiry goes to the chain as a block and comes back as a date, at the pace of an epoch a day.
+    #[test]
+    fn a_keys_expiry_reads_back_as_the_date_it_was_granted_for() {
+        let (head, blocks, now) = (1_000_000, 172_800, 1_800_000_000);
+        let thirty_days = now + 30 * EPOCH;
+        let block = block_at(head, blocks, now, thirty_days);
+        assert_eq!(block, head + 30 * blocks, "thirty epochs of blocks on");
+        assert_eq!(time_at(head, blocks, now, block), thirty_days, "and thirty days back");
+        assert_eq!(block_at(head, blocks, now, now - 5), head, "a date gone by is the block now: expired");
+        assert!(time_at(head, blocks, now, head - blocks) < now, "a block gone by reads as a past date");
     }
 }

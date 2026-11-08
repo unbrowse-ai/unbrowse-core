@@ -11,10 +11,10 @@
 //! - **The deposit.** A voucher names its payer, and Settlement and every server check the agent against that payer's
 //!   grant and deposit. So a key the wallet granted pays from the wallet's deposit, which the owner funds and withdraws
 //!   from the wallet itself.
-//! - **The identity** (spec §76.2 item 1). A key the wallet granted signs listings for the wallet's one ERC-8004
-//!   identity while its grant is live (`Listings` checks it at the listing's first claim), so every node under the
-//!   wallet lists, serves and earns under that identity, and its entries and earnings are the wallet's
-//!   (`listing::lister`). A fraud one of its keys signs is the wallet's too (R6.15).
+//! - **The identity** (issue #184, which the owner decided against spec §76.2 item 1). A key the wallet granted pays,
+//!   and signs nothing else: a listing and fraud evidence are the wallet's own key's (`FraudCourt.signedFor`), so a
+//!   stolen node key costs at most its cap and never the wallet's bond. Each node lists, serves and earns under its own
+//!   wallet's identity (`listing::lister`).
 //! - **Checks** (spec §76.2 item 2). The wallet stakes, and a line paid from its deposit is its check, whichever of its
 //!   keys signed the voucher: the node sends the check (`chain::check_lines`) naming the wallet as staker, with no
 //!   signature of the wallet's, since nothing links the line to another staker.
@@ -49,8 +49,8 @@ pub struct Grant {
     pub calls: Vec<Call>,
 }
 
-/// The owner's wallet linked to this node, once they confirmed it (`link::confirmed`): keys pay from it and listings
-/// earn for it, so a link this user's other programs could have written never counts.
+/// The owner's wallet linked to this node, once they confirmed it (`link::confirmed`): keys pay from it, so a link this
+/// user's other programs could have written never counts.
 fn wallet(node: St) -> Result<Address, String> {
     let l = link::signed_in(node).ok_or(NO_LINK)?;
     link::confirmed(node.key()?).ok_or_else(|| format!("the linked wallet {} isn't one you confirmed: `unbrowse-node nodes grant` shows it to you and asks", l.owner))
@@ -92,9 +92,11 @@ fn move_payer(a: &agents::Agent, want: Option<Address>, now: u64, note: impl FnO
 /// What `nodes` says on a node with no linked wallet: it isn't missing anything, since it pays from its own (§86).
 pub const NO_LINK: &str = "no linked wallet: this node pays from its own wallet, and needs none. To have several of your nodes pay from one deposit, link your wallet to each (`unbrowse-node sign-in`)";
 
-/// Whether `want` (cap, expiry) is granted by `have`: the same cap, and an expiry at least as late (0 is none).
+/// Whether `want` (cap, expiry) is granted by `have`: the same cap, and an expiry as late (0 is none), to within an
+/// epoch: the chain keeps a grant's expiry in blocks (R1.28), and as a date it moves with the chain's pace, which must
+/// not read as a grant running short and ask the owner to sign it again.
 fn covers(have: Option<(f64, u64)>, cap: f64, expires: u64) -> bool {
-    have.is_some_and(|(c, e)| (c - cap).abs() < 1e-9 && (e == 0 || e >= expires))
+    have.is_some_and(|(c, e)| (c - cap).abs() < 1e-9 && (e == 0 || e.saturating_add(chain::EPOCH) >= expires))
 }
 
 /// The calls the owner's wallet sends to grant this node's live keys against its own deposit, at the cap and expiry
@@ -112,8 +114,8 @@ pub async fn grant(node: St<'_>) -> Result<Grant, String> {
         if covers(chain::grant_of(&node.chain, w, agent).await?, a.cap_usdc, a.expires) {
             continue;
         }
-        let (to, data) = chain::authorize_call(&node.chain, agent, a.cap_usdc, a.expires)?;
-        calls.push(Call { to: format!("{to:#x}"), data: format!("{data}"), what: format!("Lets {} on this node pay up to {} USDC an epoch from your wallet's deposit", a.name, a.cap_usdc) });
+        let (to, data) = chain::authorize_call(&node.chain, agent, a.cap_usdc, a.expires).await?;
+        calls.push(Call { to: format!("{to:#x}"), data: format!("{data}"), what: format!("Lets {} on this node pay up to {} USDC an epoch from your wallet's deposit, and nothing else: it signs no listing", a.name, a.cap_usdc) });
     }
     let deposit_usdc = chain::spendable_usdc(&node.chain, w).await?;
     Ok(Grant { wallet: w.to_checksum(None), settlement: format!("{:#x}", d.settlement), deposit_usdc, calls })
@@ -136,7 +138,9 @@ pub async fn page_grants(node: St<'_>, wallet: Option<Address>) -> Vec<link::Pag
                 continue;
             }
         }
-        out.push(link::PageGrant { chain_id: d.chain_id, settlement: format!("{:#x}", d.settlement), agent: agent.to_checksum(None), cap_units: d.usdc_units(a.cap_usdc).to_string(), expiry: a.expires });
+        // The page sends the grant as it stands here: the expiry goes as the chain keeps it, a block.
+        let Ok(expiry) = chain::expiry_block(&node.chain, a.expires).await else { continue };
+        out.push(link::PageGrant { chain_id: d.chain_id, settlement: format!("{:#x}", d.settlement), agent: agent.to_checksum(None), cap_units: d.usdc_units(a.cap_usdc).to_string(), expiry });
     }
     out
 }
@@ -308,13 +312,15 @@ mod tests {
         assert_eq!(named(Some(w)), [3], "the confirmed wallet keeps its keys");
     }
 
-    /// A grant covers what the node asks only at the same cap and an expiry as late or later.
+    /// A grant covers what the node asks only at the same cap and an expiry as late or later, to within an epoch.
     #[test]
     fn a_grant_covers_the_cap_and_expiry_the_node_asks() {
         assert!(!covers(None, 5.0, 100));
         assert!(covers(Some((5.0, 100)), 5.0, 100));
         assert!(covers(Some((5.0, 0)), 5.0, 100), "no expiry");
-        assert!(!covers(Some((5.0, 99)), 5.0, 100), "an earlier expiry");
+        let (want, day) = (100 * chain::EPOCH, chain::EPOCH);
+        assert!(covers(Some((5.0, want - 60)), 5.0, want), "a date a minute out: the chain's pace, not a shorter grant");
+        assert!(!covers(Some((5.0, want - day - 1)), 5.0, want), "an earlier expiry");
         assert!(!covers(Some((20.0, 100)), 5.0, 100), "another cap");
     }
 
@@ -372,7 +378,7 @@ mod tests {
         chain::faucet(&n.chain, &attacker_keys, 20.0).await.unwrap();
         chain::deposit(&n.chain, &attacker_keys, 10.0).await.unwrap();
         let key = agents::ensure_first(n.keys.as_ref(), 0).unwrap().unwrap();
-        let (to, data) = chain::authorize_call(&n.chain, key.address.parse().unwrap(), key.cap_usdc, key.expires).unwrap();
+        let (to, data) = chain::authorize_call(&n.chain, key.address.parse().unwrap(), key.cap_usdc, key.expires).await.unwrap();
         let p = chain::as_signer(attacker.clone()).await.unwrap();
         let tx = alloy::rpc::types::TransactionRequest::default().to(to).input(data.into());
         assert!(p.send_transaction(tx).await.unwrap().get_receipt().await.unwrap().status(), "the wallet's grant");
@@ -397,6 +403,42 @@ mod tests {
         link::forget().unwrap();
         follow(&n).await;
         assert_eq!(chain::payer_of(n.keys.as_ref(), key.index, now).unwrap(), own, "unlinking brings it back");
+    }
+
+    /// A node whose agent key the owner's wallet granted pays from the wallet's deposit, and still lists as itself,
+    /// signed by its own key: the grant is a spending cap and signs no listing, so a stolen node key can't put the
+    /// wallet's bond at stake (issue #184, as the owner decided it).
+    /// `cargo test -p unbrowse-node-app owner_nodes -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn a_node_paying_from_a_wallet_still_lists_with_its_own_key() {
+        use alloy::providers::Provider;
+        use crate::testchain;
+        let _one = testchain::one_at_a_time().await;
+        let _home = testchain::home("owner-nodes-lists-as-itself");
+        let _env = testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let owner = alloy::signers::local::PrivateKeySigner::random();
+        let wallet_keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::KeyStore::set(&wallet_keys, &owner.credential().to_bytes()).unwrap();
+        let n = testchain::node("a");
+        link::set_node(&crate::identity(&n).unwrap().address);
+        n.chain.start().await.expect("the devnet");
+        chain::faucet(&n.chain, &wallet_keys, 20.0).await.unwrap();
+        chain::deposit(&n.chain, &wallet_keys, 10.0).await.unwrap();
+        let key = agents::ensure_first(n.keys.as_ref(), 0).unwrap().unwrap();
+        testchain::sign_in_as(&n, &owner);
+        let p = chain::as_signer(owner.clone()).await.unwrap();
+        for c in grant(&n).await.unwrap().calls {
+            let tx = alloy::rpc::types::TransactionRequest::default().to(c.to.parse().unwrap()).input(c.data.parse::<alloy::primitives::Bytes>().unwrap().into());
+            assert!(p.send_transaction(tx).await.unwrap().get_receipt().await.unwrap().status(), "the wallet's grant");
+        }
+        agents::keep_granted(&n).await;
+        let now = chain::current_epoch(&n.chain).await.unwrap();
+        assert_eq!(chain::payer_of(n.keys.as_ref(), key.index, now).unwrap(), owner.address(), "the key pays from the wallet's deposit");
+        let own = chain::owner_address(n.keys.as_ref()).unwrap();
+        let who = crate::listing::lister(&n.chain, n.keys.as_ref(), "a").await.unwrap();
+        assert_eq!((who.wallet, who.key.address()), (own, own), "the node lists under its own wallet, with its own key");
+        assert_eq!(crate::listing::lister_wallet(&n.chain, n.keys.as_ref()).await.unwrap(), own);
     }
 
     /// Two nodes signed in with one wallet share its deposit, each with its own agent key and cap, once the wallet sends
@@ -484,14 +526,18 @@ mod tests {
         let p = chain::as_signer(owner.clone()).await.unwrap();
         let d = b.chain.deployed().unwrap();
         let soon = store::now() + 2 * 86_400;
-        let short = chain::LeanSettlement::new(d.settlement, &p).authorizeAgent(kb.address.parse().unwrap(), d.usdc_units(agents::AUTO_CAP_USDC), soon).send().await.unwrap().get_receipt().await.unwrap();
+        let block = chain::expiry_block(&b.chain, soon).await.unwrap();
+        let short = chain::LeanSettlement::new(d.settlement, &p).authorizeAgent(kb.address.parse().unwrap(), d.usdc_units(agents::AUTO_CAP_USDC), block).send().await.unwrap().get_receipt().await.unwrap();
         assert!(short.status());
-        assert_eq!(list(&b).await.unwrap().renew_by, Some(soon), "asked to renew before it runs out");
+        let by = list(&b).await.unwrap().renew_by;
+        assert!(by.is_some_and(|e| e.abs_diff(soon) < 600), "asked to renew before it runs out: {by:?}, {soon}");
         let again = page_grants(&b, Some(owner.address())).await;
-        assert_eq!(again.iter().map(|g| (g.agent.to_lowercase(), g.expiry)).collect::<Vec<_>>(), [(kb.address.to_lowercase(), kb.expires)], "the renewal runs to the key's expiry");
+        let want = chain::expiry_block(&b.chain, kb.expires).await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert!(again[0].agent.eq_ignore_ascii_case(&kb.address) && again[0].expiry.abs_diff(want) < 100, "the renewal runs to the key's expiry: {}, {want}", again[0].expiry);
         send_from_wallet(grant(&b).await.unwrap()).await;
         assert_eq!(list(&b).await.unwrap().renew_by, None, "renewed in one step");
-        assert!(chain::authorize_call(&b.chain, kb.address.parse().unwrap(), 5.0, 0).is_err(), "never a grant that doesn't expire");
+        assert!(chain::authorize_call(&b.chain, kb.address.parse().unwrap(), 5.0, 0).await.is_err(), "never a grant that doesn't expire");
 
         // The wallet revokes a's key: a's stream begun this epoch keeps the wallet; the next is a's own again.
         let d = a.chain.deployed().unwrap();

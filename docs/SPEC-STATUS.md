@@ -18,9 +18,11 @@ so. The counts below are counted from the rows of the two parts.
 
 | | built | partly | differs | not built | n/a | unknown |
 |---|---|---|---|---|---|---|
-| §0–§5 (163 rules) | 68 | 40 | 14 | 21 | 20 | 0 |
+| §0–§5 (163 rules) | 71 | 40 | 11 | 21 | 20 | 0 |
 | §6–§11 (163 rules) | 73 | 11 | 1 | 10 | 66 | 2 |
-| **All 326** | **141** | **51** | **15** | **31** | **86** | **2** |
+| **All 326** | **144** | **51** | **12** | **31** | **86** | **2** |
+
+Counting epochs in blocks (issue #199) moved R0.7, R1.20 and R1.28 from differs to built.
 
 Roadmap item 8 (branch `domain-proof`, 1 November 2026) moved five rows: R4.14 to built, R4.15 from n/a to built,
 and R3.32, R4.11 and R4.17 to partly (the chain stores a site's policy). Its follow-up, the node honouring that policy
@@ -60,7 +62,7 @@ The 2026-11-02 contract audit's fixes (4 Highs, 11 Mediums) changed no status bu
 poster's explicit verify of one report releases), R8.5 (a failed builder is never repaid on that stake), R8.28 (decline
 cursor, one live report per builder, withdrawal held only by reports from before it), the line rules behind R6.27 and
 R8.26 (a line for less than the entry's fee checks, spends and counts nothing, S-1), R6.30 (delegation splits first; delegation itself was retired by spec §89 on 4 November 2026),
-R6.16 (commitments bind the evidence; granted keys judged at the commitment), R2.18 (credit final after 7 epochs) and
+R6.16 (commitments bind the evidence; since issue #184, no granted key is evidence at all), R2.18 (credit final after 7 epochs) and
 R4.14 (an HTTP binding's inception is its bind time). R8.26, R8.5, R8.28 and the S-1 floor are also being written into
 the papers by a separate run; R2.18's finality is a spec change still to be written.
 

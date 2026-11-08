@@ -16,9 +16,9 @@
       "sites": [
         {
           "file": "unbrowse-settlement/script/DeployLean.s.sol",
-          "pattern": "uint64 constant EPOCH_LENGTH = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "pattern": "uint64 constant EPOCH_BLOCKS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 3600,
-          "note": "seconds; passed to every contract's constructor"
+          "note": "a devnet's blocks at one a second; passed to every contract's constructor"
         },
         {
           "file": "unbrowse-node/app/src/chain.rs",
@@ -917,9 +917,9 @@
       "sites": [
         {
           "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "r\\.commitEnd = uint64\\(block\\.timestamp\\) \\+ epochLength;",
+          "pattern": "r\\.commitEnd = uint64\\(block\\.number\\) \\+ epochBlocks;",
           "scale": 1,
-          "note": "no literal: the window is one epochLength",
+          "note": "no literal: the window is one epochBlocks",
           "implied": 1
         }
       ]
@@ -929,9 +929,9 @@
       "sites": [
         {
           "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "r\\.revealEnd = r\\.commitEnd \\+ epochLength;",
+          "pattern": "r\\.revealEnd = r\\.commitEnd \\+ epochBlocks;",
           "scale": 1,
-          "note": "no literal: the window is one epochLength",
+          "note": "no literal: the window is one epochBlocks",
           "implied": 1
         }
       ]

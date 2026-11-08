@@ -74,16 +74,17 @@ contract SettlementHandler is Test {
     /// Leavings made while stake taken off was still cooling.
     uint256 public leftCooling;
     /// The free-failure cap, modelled here apart from the contract: by payer and voucher epoch, the lines and failed
-    /// lines its agent signed so far, and for the main payer, by voucher epoch, those a successful claim put on chain
-    /// and the failed lines charged. A batch the model says may charge its failed lines that the contract refuses, or a
-    /// failed line past the model's excess that the contract charges, is a breach.
+    /// lines its agent signed so far, and for the main payer, by voucher epoch, the failed lines a successful claim put
+    /// on chain, its paid lines (passed lines claimed paying at least the fee) and the failed lines charged. A batch the
+    /// model says may charge its failed lines that the contract doesn't charge, or a failed line past the model's excess
+    /// that the contract charges, is a breach.
     mapping(address => mapping(uint64 => uint256)) private _signedLines;
     mapping(address => mapping(uint64 => uint256)) private _signedFailed;
-    mapping(uint64 => uint256) private _recordedLines;
     mapping(uint64 => uint256) private _recordedFailed;
+    mapping(uint64 => uint256) private _paidLines;
     mapping(uint64 => uint256) private _charged;
     uint256 public failedCharged;
-    uint256 public freeRefused;
+    uint256 public freeUnpaid;
     bool public capMismatch;
     bool public freeFailureCharged;
     /// A claim that drew on the deposit other than the lines' total is a breach.
@@ -266,16 +267,27 @@ contract SettlementHandler is Test {
             take[i] = true;
         }
         _batch(v, sig, ls, leaves, take, ls.length);
-        if (p == payer) (_recordedLines[e], _recordedFailed[e]) = (_signedLines[p][e], _signedFailed[p][e]);
+        if (p == payer) _recorded(e, ls, take);
+    }
+
+    /// Records in the model what a successful claim of the main payer's lines `take` marks put on chain.
+    function _recorded(uint64 e, LeanSettlement.Line[] memory ls, bool[] memory take) private {
+        _recordedFailed[e] = _signedFailed[payer][e];
+        for (uint256 i; i < ls.length; ++i) {
+            // Every entry's contributor charges a fee of one USDC (`open`).
+            if (take[i] && ls[i].passed && ls[i].amount >= ONE) _paidLines[e] += 1;
+        }
     }
 
     /// The model's count of the main payer's failed lines that may be charged under a voucher for `e` carrying the
-    /// signed counts: over the 30 epochs ending with `e`, what claims recorded, `e`'s own raised to what was signed,
-    /// less those charged.
+    /// signed counts: over the 30 epochs ending with `e`, the failed lines claims recorded, `e`'s own raised to what was
+    /// signed, past a quarter of the paid lines of those epochs whose claims have closed (all but `e` and the one
+    /// before), less those charged.
     function _modelExcess(uint64 e) private view returns (uint256) {
-        (uint256 lines, uint256 failed, uint256 charged) = (_signedLines[payer][e], _signedFailed[payer][e], 0);
+        (uint256 lines, uint256 failed, uint256 charged) = (0, _signedFailed[payer][e], 0);
         for (uint64 ep = e - 29; ep <= e; ++ep) {
-            if (ep != e) (lines, failed) = (lines + _recordedLines[ep], failed + _recordedFailed[ep]);
+            if (ep != e) failed += _recordedFailed[ep];
+            if (ep + 2 <= e) lines += _paidLines[ep];
             charged += _charged[ep];
         }
         uint256 free = 2500 * (lines > 20 ? lines : 20) / 10_000;
@@ -289,8 +301,8 @@ contract SettlementHandler is Test {
         bytes32[] leaves;
     }
 
-    /// Claims every passed line of `x` and the first failed ones the model says are past the cap, then tries one more
-    /// failed line, which must be refused. Says whether a batch was claimed, and what it paid.
+    /// Claims every passed line of `x` and the first failed ones the model says are past the cap, then claims one more
+    /// failed line, which must pay nothing. Says whether a batch was claimed, and what it paid.
     function _claimPastTheCap(uint64 e, Signed memory x) private returns (bool claimed, uint256 paid) {
         uint256 k = x.ls.length;
         uint256 m = _modelExcess(e);
@@ -308,13 +320,14 @@ contract SettlementHandler is Test {
             (take[i], c, paid) = (true, c + 1, paid + x.ls[i].amount);
         }
         if (c != 0) {
-            try this.claimFor(x.v, x.sig, x.ls, x.leaves, take, c) {}
-            catch (bytes memory why) {
-                if (bytes4(why) != LeanSettlement.LineFailed.selector) _bubble(why);
+            uint256 before = s.claimedOf(payer, x.v.agent, e);
+            this.claimFor(x.v, x.sig, x.ls, x.leaves, take, c);
+            // A failed line the model charges that the contract lets go free pays nothing, so the claim pays less.
+            if (s.claimedOf(payer, x.v.agent, e) - before != paid) {
                 capMismatch = true;
                 return (false, 0);
             }
-            (_recordedLines[e], _recordedFailed[e]) = (_signedLines[payer][e], _signedFailed[payer][e]);
+            _recorded(e, x.ls, take);
             _charged[e] += taken;
             failedCharged += taken;
             claimed = true;
@@ -322,12 +335,12 @@ contract SettlementHandler is Test {
         if (spare == type(uint256).max) return (claimed, paid);
         bool[] memory one = new bool[](k);
         one[spare] = true;
-        try this.claimFor(x.v, x.sig, x.ls, x.leaves, one, 1) {
-            freeFailureCharged = true;
-        } catch (bytes memory why) {
-            if (bytes4(why) != LeanSettlement.LineFailed.selector) capMismatch = true;
-            freeRefused += 1;
-        }
+        uint256 was = s.claimedOf(payer, x.v.agent, e);
+        this.claimFor(x.v, x.sig, x.ls, x.leaves, one, 1);
+        if (s.claimedOf(payer, x.v.agent, e) != was) freeFailureCharged = true;
+        else freeUnpaid += 1;
+        // A free failure is recorded, so its claim puts the voucher's counts on chain too.
+        _recordedFailed[e] = _signedFailed[payer][e];
     }
 
     /// `_batch` as an external call of the handler's own, so a refusal can be caught.
@@ -343,17 +356,11 @@ contract SettlementHandler is Test {
         _batch(v, sig, ls, leaves, take, c);
     }
 
-    function _bubble(bytes memory why) private pure {
-        assembly ("memory-safe") {
-            revert(add(why, 32), mload(why))
-        }
-    }
-
     /// Claims `n` lines in one batch under a fresh running voucher: each on a random entry, of a random amount, served
     /// by a random set of servers: the holders, the seeder that holds nothing, and the payer or its agent naming
     /// themselves. Lines the deposit can't cover are left out.
     /// A run of failed lines under one voucher, more than a fresh window lets go free: the batch charges those the
-    /// model says are past the cap (R4.22), and one more is refused (R4.20).
+    /// model says are past the cap (R4.22), and one more pays nothing (R4.20).
     function failBurst(uint256 seed) external {
         uint64 e = s.epoch();
         (uint256 balance,,) = s.account(payer);
@@ -599,7 +606,7 @@ contract SettlementHandler is Test {
         amount = bound(amount, ONE / 10, 20 * ONE);
         if (balance < 2 * amount) return;
         _payLine(amount);
-        vm.warp(block.timestamp + EPOCH);
+        vm.roll(vm.getBlockNumber() + EPOCH);
         _payLine(amount);
         (,, uint256 earned) = st.stakeOf(entries[0], w);
         if (earned == 0) return;
@@ -744,7 +751,7 @@ contract SettlementHandler is Test {
     /// Epochs pass with nobody claiming: prices fall, stake warms up, vesting and unbonding mature. At most five at a
     /// time. Checked stake never lapses (spec §91), so a run's stake keeps earning across the gaps.
     function quiet(uint256 epochs) external {
-        vm.warp(block.timestamp + bound(epochs, 1, 5) * EPOCH);
+        vm.roll(vm.getBlockNumber() + bound(epochs, 1, 5) * EPOCH);
     }
 
     /// A third party trades the pool either way, moving the price the next withholding swaps at.
@@ -860,6 +867,7 @@ contract SettlementInvariants is Test {
 
     function setUp() public {
         vm.warp(1_790_000_000);
+        vm.roll(1_790_000_000);
         unb = new UNB();
         usdc = new USDC(_usdcDecimals());
         pool = new UnbPool(usdc, unb);
@@ -1014,9 +1022,9 @@ contract SettlementInvariants is Test {
         assertGt(h.collections(), 0, "collections");
         // And the verifier checked routes.
         assertGt(h.checks(), 0, "checks");
-        // And failed lines were charged past the cap, and refused within it; and skill lines were claimed.
+        // And failed lines were charged past the cap, and paid nothing within it; and skill lines were claimed.
         assertGt(h.failedCharged(), 0, "failures charged past the cap");
-        assertGt(h.freeRefused(), 0, "free failures refused");
+        assertGt(h.freeUnpaid(), 0, "free failures paid nothing");
         assertGt(h.skillLines(), 0, "skill lines");
     }
 }

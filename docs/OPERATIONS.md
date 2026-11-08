@@ -248,6 +248,20 @@ The four values are the ones the papers leave OPEN (owner): `fraud.juror_stake` 
 `domain.witness_fee` in whole USDC, and `domain.minority_loss` as a share (0.25 is a quarter of an answer deposit).
 Each is required and fixed for the deployment's life; none has a default, and zero is refused.
 
+One more value is fixed by the deploy and read from the network's file: `epoch_blocks`, one epoch in the chain's blocks
+(R1.28). It is the chain's own pace, so it has no default either: measure it and set it in the network's file first,
+or the deploy refuses. Measure it over a week of the chain's blocks, as a day's share of them
+(`arc::tests::a_networks_epoch_blocks_are_a_day_of_its_blocks`, which reads the last week), and round it: a small drift
+from a day is accepted, since nothing on chain corrects for it. The owner's numbers:
+
+| Network | `epoch_blocks` | From |
+|---|---|---|
+| arc-testnet | 170,000 | about 0.507 s a block, measured 1 to 6 November 2026 (issue #199) |
+| arc-mainnet | not set | measured for a week before its deploy, then set in `arc-mainnet.json` |
+
+Nothing can change it afterwards, and a node refuses a deployment whose `epochBlocks()` isn't the file's. If the chain's block time later moves, every epoch moves with it:
+blocks made faster shorten vesting, unbonding, withdrawal and claim windows in proportion, until a new deployment.
+
 It runs on the live chain the node is set to (`UNBROWSE_CHAIN`, else the `chain` setting; the RPC from `arc.rs` unless
 `UNBROWSE_RPC` names another), signed by the node's own root key. Settlement's `platform` (the 5% share's recipient, with
 no other power: the pool, the DNSSEC trust anchors and the escrow wait are fixed by the deploy) is the address
@@ -596,7 +610,7 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 1. Fix npm publishing first (§10), so a mainnet node can be updated.
 2. Fund the deployer with real USDC for the gas.
 3. Set `UNBROWSE_ARC_MAINNET_UNB` and the `UNBROWSE_ARC_MAINNET_V4_*` variables to UNB's v4 pool on the deploying
-   machine (§3), and `UNBROWSE_ARC_MAINNET_PLATFORM` to the multisig that takes the platform share, check them with the fork tests, then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
+   machine (§3), and `UNBROWSE_ARC_MAINNET_PLATFORM` to the multisig that takes the platform share, set `epoch_blocks` in the network's file to a day of mainnet's blocks, measured over the week before (§3; a small drift is accepted), check them with the fork tests, then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
    pool or USDC, to seed a pool, or to go without a named platform (`chain::mainnet_guard`, §3).
 4. Put the printed file in `unbrowse-node/app/networks/arc-mainnet.json`.
 5. Landing: nothing to change for the deploy.

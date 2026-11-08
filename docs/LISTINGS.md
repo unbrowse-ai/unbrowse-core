@@ -221,7 +221,8 @@ to it together: a node refuses a deployment made from other code (`chain::usable
 and the old deployment keeps running for peers that don't move.
 
 1. **Contract.** The new Settlement credits every entry from the signed listing its first claim shows (§3), and a key
-   the wallet granted may sign for the wallet's identity (spec §76.2 item 1).
+   the wallet granted signs no listing: only the wallet's own key does. The owner decided this on issue #184, reversing
+   spec §76.2 item 1.
 2. **Node, reading and claiming.** Built (§4 steps 1 to 5): unclaimed listings read, first claims through
    `showAndClaim`.
 3. **Node, listing without gas.** Built (§4 steps 7 and 8): no `listEntry` or `setFee`; roots from the reserve's poster

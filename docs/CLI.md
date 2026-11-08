@@ -25,7 +25,7 @@ those two (`unbrowse-sdk/typescript/src/cli.ts`).
 
 `unbrowse-node` with no command starts the node: it runs a newer release unpacked under `~/.unbrowse/versions` instead
 if there is one, says on stderr whether passkeys, sharing, telemetry and bug reports are on, starts the chain, joins the peer
-network once its key is unlocked, runs the background pass once a minute, and serves the agent and owner APIs on
+network once its key is unlocked and its owner has acknowledged the terms (`terms::standing`), runs the background pass once a minute, and serves the agent and owner APIs on
 `127.0.0.1:<api_port>` (7788 by default, Settings). It keeps everything under `~/.unbrowse` (`UNBROWSE_HOME` moves
 it). It prints, among its log lines:
 
@@ -248,7 +248,8 @@ password is the window's alone.
 | `vault rotate <site> <account>` | A new derived password; the old one is gone, and the site isn't told |
 | `vault code <site> <account>` | The one-time code key from stdin (`otpauth://` or the secret) |
 | `vault import <export \| ->` | A browser's or password manager's export: passwords from a CSV or JSON, passkeys from a JSON that holds them. A login saved in an Android app comes in under the website whose `assetlinks.json` names the app, once the owner allows the app-to-site list the node shows (a site claims an app on its own). Prints counts and what it left out; says to delete the export |
-| `vault card add <label>` | A card from stdin, one line each: number, expiry (MM/YY), security code, name. Never from the command line |
+| `vault card add <label>` | A card from stdin, one line each: number, expiry (MM/YY), name, and the security code before the name only while the vault keeps codes. Never from the command line |
+| `vault card codes [on \| off]` | Whether the vault keeps cards' security codes, off by default. Card rules (PCI DSS) forbid keeping a code after a payment is authorised, even encrypted. Off, you type the code at each checkout; on (asks you first), a card added from then on keeps it and agents pay with it without you. Off forgets every kept code at once |
 | `vault card limit <card> <site> <per payment> [per day]` | What agents may pay with a card on a site without asking; asks you first. A `<per payment>` of 0 takes the limit away |
 | `vault card limits` | Each limit, and what went out today |
 | `vault card remove <label>` | Removes the card |
@@ -262,7 +263,7 @@ password is the window's alone.
 | `wallet restore` | The root key from its words on stdin: 12 seed words, or an older node's 24 words. For a machine where no one opens the window. Run it with the node stopped. Prints `restored <address>` and where the old key was kept |
 | `wallet export <file>` | An encrypted backup of this node's key (spec §76.1 item 1.4), under the passphrase read from the first line of stdin (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens. Never writes over a file; only its owner can read it |
 | `wallet import <file>` | The key in that backup, on this machine or a new one, the passphrase on stdin. Run it with the node stopped. The key it replaces is kept beside the root key; sign in again after, since a sign-in names the key it was made for |
-| `nodes` | One wallet owning several nodes (spec §76.1 item 1.7): the owner's wallet, its deposit, and every agent key it granted, this node's marked (`owner_nodes`) |
+| `nodes` | One wallet owning several nodes (spec §76.1 item 1.7): the owner's wallet, its deposit, and every agent key it granted, this node's marked (`owner_nodes`). A granted key only pays: each node signs its listings with its own wallet's key (issue #184) |
 | `nodes renew` | Renews the owner's wallet's grants to this node's keys in one step before they run out (`wallet_renew`, spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and prints the same calls as `cast send` lines. Each runs to its key's expiry, 30 days on; the node never asks for a grant without one. `nodes` says when one is due |
 | `money` | The balance in dollars, what agents can spend, what starts the node ("Add $X to start"), each agent's daily limit and what it spent today, earnings, and the page that adds funds (`money`) |
 | `earnings` | What the wallet earned, by where it came from (`earnings`): from your routes, serving and verifying, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake |
@@ -378,7 +379,7 @@ its own.
 | `link_message` | `{owner}` | The message the owner's own wallet signs to sign in, and the nonce the node drew |
 | `link_wallet` | `{owner, nonce, signature}` | Signs the owner in with what their wallet signed |
 | `link_start` | | Opens the `/link` page in the owner's browser, to link a wallet (optional) ([ONBOARDING.md §2](ONBOARDING.md#2-linking-a-wallet-optional)) |
-| `unlink` | | Forgets the owner's signature |
+| `unlink` | | Forgets the owner's signature. The wallet's grants to this node's keys stay on the chain until they run out or the wallet revokes them: only the wallet can |
 | `money` | | The Money screen: `balance`, `available_to_spend`, `needed_to_start` (the smallest top-up that starts the node: registration, deposit floor and network fees, less what it holds), `add_funds_url` (`{site}/fund/#node=…&chain=…&min=…&nonce=…`), `payments` (`test`, `open`, `not_open`, `offline`, `starting`), `parts`, each agent's `daily_limit`, `spent_today` and `pays_from`, and `earnings` (`available`, `on_hold` in USDC, `security_hold` in UNB points). Every sum a decimal string |
 | `add_funds` | | Opens the page that adds funds in the owner's browser; answers `url` and `opened` |
 | `funding` | | On a live chain: what the key lacks for gas, what its identity needs once (`identity_usdc`), its deposit and what to send (`fund_usdc`), and Arc's CCTP and Gateway contracts for USDC from another chain (`other_chains`) |
@@ -452,7 +453,7 @@ stay for doing a step by hand, and `fraud_close` can be called again to take up 
 | `unbond` | | Frees route stake that has cooled and withdraws the wallet's own UNB out of the bond, with no second wait |
 | `domain_prove_http` | `{domain, send}` | The file to serve for an HTTP domain proof, whether the site serves it, the deposit; with `send`, the request is sent and tracked (R4.15) |
 | `domain_status` | `{domain}` | Who a domain's wallet is and how it was proven, its escrow and backlog, any re-check, whether it is seasoned, and its round |
-| `advance_day` | | Devnet only: moves its clock an epoch |
+| `advance_day` | | Devnet only: mines an epoch of blocks, its clock moving with them |
 | `list_route` | `{id}` | Lists a route ([SHARING.md §2](SHARING.md#2-signed-listings-under-posted-roots)) |
 | `set_pricing` | `{fee, auto, floor, ceiling}` | The node's fee, and auto pricing |
 | `delist_route` | `{id}` | Delists one, and keeps it off |

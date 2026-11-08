@@ -26,7 +26,7 @@ import {IIdentityRegistry} from "../src/lean/Listings.sol";
 ///   forge script script/DeployLean.s.sol --rpc-url http://127.0.0.1:8545 --broadcast \
 ///     --private-key <anvil key>
 contract DeployLean is Script {
-    uint64 constant EPOCH_LENGTH = 86400; // 24 hours (§26.1)
+    uint64 constant EPOCH_BLOCKS = 86400; // 24 hours (§26.1) of a devnet's blocks, one a second; a live chain's are its own
     // The bond is stake on routes only, from zero, with no price (spec §85). Stake taken off a route cools 30 epochs
     // (`claims.unbond`), which must outlast the 14-epoch vesting so a late fraud still finds it.
     uint64 constant UNBOND_EPOCHS = 30;
@@ -59,21 +59,21 @@ contract DeployLean is Script {
         LeanSettlement next = LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + 3));
         // The open values (R10.11) have no default: the deployer names each, and the constructors refuse zero.
         // `fraud.juror_stake` (R6.34): JUROR_STAKE, in UNB's smallest unit.
-        RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program, vm.envUint("JUROR_STAKE"));
+        RouteStakes stakes = new RouteStakes(next, EPOCH_BLOCKS, ISP1Verifier(verifier), program, vm.envUint("JUROR_STAKE"));
         // `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6): DOMAIN_DEPOSIT and DOMAIN_WITNESS_FEE, in
         // USDC's smallest unit; `domain.minority_loss` (spec §87): DOMAIN_MINORITY_LOSS_BPS, in basis points.
         Domains domains = new Domains(
             next,
             ROOT_ANCHORS,
             ESCROW_WAIT,
-            EPOCH_LENGTH,
+            EPOCH_BLOCKS,
             vm.envUint("DOMAIN_DEPOSIT"),
             vm.envUint("DOMAIN_WITNESS_FEE"),
             vm.envUint("DOMAIN_MINORITY_LOSS_BPS")
         );
         address bounties = address(new Bounties(next, unb));
         settlement = new LeanSettlement(
-            usdc, unb, EPOCH_LENGTH, UNBOND_EPOCHS, msg.sender, pool,
+            usdc, unb, EPOCH_BLOCKS, UNBOND_EPOCHS, msg.sender, pool,
             IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes, domains, bounties
         );
         vm.stopBroadcast();

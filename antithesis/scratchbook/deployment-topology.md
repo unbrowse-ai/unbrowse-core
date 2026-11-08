@@ -99,7 +99,7 @@ A node runs the cross-machine code path only when `peers::live()` is true, that 
 |---|---|---|
 | `parallel_driver_call` | parallel | An agent on node-2 or node-3: `GET /v1/routes?q=search items on example.com`, then `POST /v1/do` or a network entry call with `pays: true`. Records which entry, which server and whether it was paid. |
 | `parallel_driver_owner` | parallel | Random owner actions: `set_pricing`, `delist_route` and `list_route`, toggle `hold_routes` and `light`, `agent_revoke` and `agent_create`, `deposit`, `request_withdraw`, `claim_now`, `save_settings` with `peer_network` off/on. |
-| `singleton_driver_epoch` | singleton | `evm_increaseTime 86400` + `evm_mine` on `chain`, crossing epochs while claims are in flight. `advance_day` is refused on live (`chain.rs:1103-1105`), so this is a custom fault. |
+| `singleton_driver_epoch` | singleton | `evm_increaseTime` + `evm_mine` (a clock jump, which must move no epoch), then `anvil_mine` on `chain`, crossing epochs while claims are in flight. `advance_day` is refused on live (`chain.rs:1103-1105`), so this is a custom fault. |
 | `anytime_contract_invariants` | anytime | eth_call reads: USDC held ≥ Σ balances + escrow + vesting. UNB held ≥ Σ(filled + unbonding) over known wallets (D1). `spentLine` never reverts to false. `_claimed ≤ cap` per (payer, agent, epoch). |
 | `anytime_local_vs_chain` | anytime | Each node's `routes_on_chain` and holdings against the chain (the holding-drift suspect, after a quiet period). |
 | `eventually_network_formed` | eventually | After a quiet period, every node finds node-1's listing for the site, and the tables are connected. |

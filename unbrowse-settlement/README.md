@@ -37,7 +37,7 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, agent keys, entries credited from listings, roots, claims, the split (a detail line's five ways, a skill line's three), bonds and leaving, vesting, each domain's escrow, collecting from route pools | always |
 | `Domains` | [`src/lean/Domains.sol`](src/lean/Domains.sol) | who a domain's escrow and site powers belong to: DNSSEC proofs (R4.14), HTTP witnesses (R4.15), the one escrow release, and site policy (R4.17) | always, just before Settlement, naming it |
 | `RouteStakes` | [`src/lean/RouteStakes.sol`](src/lean/RouteStakes.sol) | stake on routes, checks, each route's pool, convictions, frozen backers and marks (R6.24 to R6.34): the books, over `RoutePool` | always, just before Settlement, naming it |
-| `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25): each payer's lines and failed lines over 30 voucher epochs, from its vouchers' counts; a failed line within ρ·max(n, N) is refused (`LineFailed`) and so free, one past it pays as a passed line | by RouteStakes's own constructor, for the Settlement it names (`LeanSettlement.failures`) |
+| `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25): each payer's paid lines and failed lines over 30 voucher epochs, from its claims and its vouchers' counts; a failed line within ρ·max(n, N) is recorded and pays nobody, one past it pays as a passed line | by RouteStakes's own constructor, for the Settlement it names (`LeanSettlement.failures`) |
 | `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | bounties (spec §80, §84): UNB stakes on an intent, released only by the poster's named call, a paid call to a reported entry whose line names the stake and the report, as Settlement claims it; split to the builder's bond and the poster's route stake (§2b) | always, just before Settlement, naming it (R8.11, decided 4 November 2026) |
 | `FraudCourt` | [`src/lean/FraudCourt.sol`](src/lean/FraudCourt.sol) | committed fraud proofs, `markBroken`, the jurors' accident vote, and checks from a fresh payer wallet (§73.5) | by RouteStakes's own constructor |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed. A listing that names no site is a skill's. | by Settlement's own constructor |
@@ -84,7 +84,7 @@ epoch (24 hours on every deployment the node makes) is only a clock.
 
 ### Construction
 
-`constructor(usdc, unb, epochLength, unbondEpochs, platform, pool, identity, stakes, domains, bounties)`. Every
+`constructor(usdc, unb, epochBlocks, unbondEpochs, platform, pool, identity, stakes, domains, bounties)`. Every
 address and value is fixed for the deployment's life: there is no owner, no admin and no function only one party may
 call (R10.3, R1.10). The deployer is nobody to the contract. It refuses a zero token or platform address, a zero epoch,
 and an unbonding period that doesn't outlast vesting (`unbondEpochs <= VEST_EPOCHS`).
@@ -97,8 +97,8 @@ epoch length: the deployer makes `RouteStakes` and then `Domains`, both naming t
 have, then Settlement (§3a). `bounties` is zero for none, or the bounties deployed just before Settlement and
 naming it (refused with `WrongStakes` otherwise); their one power is `bounty` (§2b).
 
-The node deploys it with the values in `chain.rs` (`EPOCH`, `UNBOND`, `ROOT_ANCHORS`, `ESCROW_WAIT`), and
-[`script/DeployLean.s.sol`](script/DeployLean.s.sol) uses the same ones. The values the papers leave OPEN (owner)
+The node deploys it with the values in `chain.rs` (`UNBOND`, `ROOT_ANCHORS`, `ESCROW_WAIT`) and the network file's
+`epoch_blocks`, and [`script/DeployLean.s.sol`](script/DeployLean.s.sol) uses the same ones, on a devnet's epoch. The values the papers leave OPEN (owner)
 have no default anywhere: `chain deploy` takes them as flags (`--juror-stake <unb> --domain-deposit <usdc>
 --witness-fee <usdc> --minority-loss <share>`, `chain::OpenValues`, checked before anything is sent) and the script as
 required variables (`JUROR_STAKE`, `DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE`, in smallest units, and
@@ -108,7 +108,7 @@ required variables (`JUROR_STAKE`, `DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE`, in sm
 
 | Parameter | Value |
 |---|---|
-| `epochLength` | 86,400 s |
+| `epochBlocks` | 24 hours of the chain's blocks, measured and set in the network's file (R1.28): no default; 14,400 on a devnet |
 | `unbondEpochs` | 30 |
 | `platform` | the deployer: it receives the 5% platform share, and nothing else |
 | `pool` | the network's pool, or the stand-in deployed just before |
@@ -142,7 +142,7 @@ The bond has no price, floor or base (spec §85): the price constants and their 
 | State | What it holds |
 |---|---|
 | `usdc`, `unb` (immutable) | the fee token and the bond token, fixed for the deployment's life |
-| `epochLength`, `unbondEpochs`, `platform`, `pool` (immutable) | the constructor's values; `pool` zero means none |
+| `epochBlocks`, `unbondEpochs`, `platform`, `pool` (immutable) | the constructor's values; `pool` zero means none |
 | `dnssec`, `domains` (immutable) | the domain proofs, checked by the constructor, and the verifier they made |
 | `listings` (immutable) | the `Listings` contract the constructor made |
 | `stakes` (immutable) | the `RouteStakes` books, checked by the constructor |
@@ -179,7 +179,7 @@ The bond has no price, floor or base (spec §85): the price constants and their 
 
 | Function | Who may call | What it does |
 |---|---|---|
-| `authorizeAgent(agent, capPerEpoch, expiry)` | the payer | authorises or re-authorises a key, clearing a revocation. A higher cap or later expiry applies at once; a lower one only to later epochs' vouchers, because each still-claimable epoch keeps its more generous terms (`_keep`) |
+| `authorizeAgent(agent, capPerEpoch, expiry)` | the payer | authorises or re-authorises a key, clearing a revocation. `expiry` is a block number (R1.20), 0 for none. A higher cap or later expiry applies at once; a lower one only to later epochs' vouchers, because each still-claimable epoch keeps its more generous terms (`_keep`) |
 | `revokeAgent(agent)` | the payer | refuses the key's vouchers from the next epoch on; this epoch's stay claimable |
 | `termsFor(payer, agent, epoch)` | view | the cap and expiry a voucher for that epoch is judged by |
 | `agentOf(payer, agent)` | view | cap, expiry, revoked, and what was claimed under this epoch's vouchers |
@@ -229,19 +229,23 @@ submitter chose (one line), never by an array the payer wrote.
 
 A claim is checked in this order (`_verify`, `_claim`). The signature must recover to `voucher.agent`. The key must be
 authorised, not revoked for that epoch, and not expired at the epoch's start. The current epoch must be inside the
-voucher's window. The line must prove into `voucher.receiptsRoot` and not have been claimed. `FailureCap.count` then
-records the voucher's counts and, for a failed line, refuses it (`LineFailed`) while its payer is within ρ·max(n, N)
-over the window (ρ = 25%, N = 20, 30 voucher epochs, `refund.*`): a free failure never touches the deposit or the
-key's cap. One past it is charged like a passed line. The stream's total must stay within `voucher.cumulative` and
-within the cap. The entry must exist. Then the line is paid from the payer's deposit.
+voucher's window. The line must prove into `voucher.receiptsRoot` and not have been claimed. The entry must exist. `FailureCap.count`
+then counts the line and, for a failed one, says it pays nobody while its payer is within ρ·max(n, N) over the window
+(ρ = 25%, N = 20, 30 voucher epochs, `refund.*`): such a line is recorded as spent and shown, and never touches the
+deposit or the key's cap. One past it is charged like a passed line. The stream's total must stay within `voucher.cumulative` and
+within the cap. Then the line is paid from the payer's deposit.
 
 **Free failures** (R4.20 to R4.25). `failures()` is the `FailureCap` the route stakes made for this Settlement. Its
 views: `failFree(payer, epoch)` (whether one more failure would be free, what a server reads, R4.21),
 `chargeableFailures(payer, agent, epoch, lines, passedLines)` (how many failed lines a claim under those counts may
 charge now, what the node reads before it sends one) and `countsOf(payer, epoch)`. Its one write, `count`, is
-Settlement's. The counts are what the payer's agent signed: the contract can't check them against the lines behind the
-root, so an agent that signs a high `passedLines` makes its failures free (open, below). Counts only rise within a
-stream and saturate rather than revert, so no count makes a passed line unclaimable. A charged failure pays as a passed
+Settlement's. Neither count is the payer's word alone (issue #180). `n` is the payer's paid lines: the passed lines
+claimed that paid at least their contributor's fee, so a voucher's signed `lines` buys nothing. It counts only the
+window's epochs whose claims have closed, all but the voucher's own and the one before (`FAIL_OPEN`, `CLAIM_WINDOW` +
+1), so a failed line costs the same whenever in its window it is claimed. `f` is, stream by stream, the higher of the
+failed lines its vouchers signed and the failed lines claimed under it, so a failure the counts left out counts once
+a server claims it. Counts only rise within a stream and saturate rather than revert, so no count makes a passed line
+unclaimable. A charged failure pays as a passed
 one but is never a check (R6.27): it goes to the route stakes as the contributor's own line.
 
 An entry is live while it is listed and its contributor hasn't left since (`_isLive`), and `entry` reads it live only
@@ -270,9 +274,9 @@ only that contributor may list it again.
 | `stakeHeld(route)` | the wallet | swaps its withheld USDC waiting for `route` for UNB, at most 0.5% of the pool's USDC reserve at a time, and stakes it there; `Refused(why)` when the pool can't swap it yet, `ZeroAmount` when nothing waits |
 | `heldOf(wallet)`, `heldOn(wallet, route)`, `heldBuffer()` | view | withheld USDC waiting to be swapped: a wallet's, its part for a route, and everyone's |
 | `burnBatch()` | anyone, once an epoch | swaps at most 0.5% of the pool's USDC reserve from the burn buffer for UNB and burns it, repaying the caller its gas plus 10% from the buffer (below) |
-| `epoch()` | view | `block.timestamp / epochLength` |
+| `epoch()` | view | `block.number / epochBlocks`, never a timestamp (R1.28) |
 
-The other public getters are `usdc`, `unb`, `epochLength`, `unbondEpochs`, `platform`,
+The other public getters are `usdc`, `unb`, `epochBlocks`, `unbondEpochs`, `platform`,
 `pool`, `burnBuffer`, `nextBurnEpoch`, `dnssec`, `domains`, `listings`, `stakes`, `spentLine`, `feeOf`, `holding`, `escrow`, and the
 constants `VOUCHER_TYPEHASH`, `WITHDRAW_DELAY`, `CLAIM_WINDOW`, `VEST_EPOCHS` and `MAX_SERVERS`.
 
@@ -450,7 +454,7 @@ test on both a 6-decimal and an 18-decimal USDC (§9).
 
 ## 2a. Domains: DNSSEC proofs, HTTP witnesses, the release and site policy
 
-`constructor(settlement, anchors, escrowWait, epochLength)`, deployed just before Settlement and naming it; it makes
+`constructor(settlement, anchors, escrowWait, epochBlocks)`, deployed just before Settlement and naming it; it makes
 `FixedDNSSEC` on `anchors`. It moved out of Settlement, DNSSEC proof and release included, when Settlement had 117 bytes
 left under EIP-170 and HTTP witnesses needed room. Like Settlement it has no owner and no admin.
 
@@ -743,10 +747,10 @@ Settlement's part is one call per claimed line (`line`), `collect` and the `forf
 | `close(pair)` | anyone, after the vote | decides the proof and pays or burns the reporter's share |
 | `check(...)` | anyone when the staker is the payer (a line paid from a wallet's deposit is that wallet's check, whichever key it granted signed it, spec §76.2 item 2); the payer wallet otherwise | a check for a staker, carrying the entry's signed listing and terms |
 | `listedPrice(entry, listing, sig, terms)`, `priceOf(terms)` | view | the price an entry's signed listing lists |
-| `signedFor(wallet, digest, sig, live)` | view | whether a signature speaks for a wallet: its own, or an agent key it granted in Settlement (spec §76.2 item 1); live, as a listing's first claim needs, or ever granted, as the listed price takes it |
-| `pin(wallet, digest, sig)`, `pinned(pinKey(...))` | anyone | records a signature valid for its wallet now; Listings pins each listing it credits to a wallet with code. Fraud evidence is a pinned signature, one valid now, one by the wallet's own key (EIP-7702 included), or one by a key the wallet granted that was unrevoked and unexpired at the proof's commitment epoch, so a rotated smart-account key can't void a fraud (audit R-3) and a key revoked before anyone committed can't frame the wallet (R-7) |
+| `signedFor(wallet, digest, sig)` | view | whether a signature is the wallet's own, an EOA's or by ERC-1271. A key it granted doesn't speak for it: a grant is a spending cap (R1.20), as the owner decided on issue #184, reversing spec §76.2 item 1 |
+| `pin(wallet, digest, sig)`, `pinned(pinKey(...))` | anyone | records a signature valid for its wallet now; Listings pins each listing it credits to a wallet with code. Fraud evidence is a pinned signature, one valid now, or one by the wallet's own key (EIP-7702 included), so a rotated smart-account key can't void a fraud (audit R-3) and no key the wallet granted can frame it (R-7, issue #184) |
 | `commitment(key, submitter, evidence)`, `evidenceOf(sigA, sigB)`, `leakEvidenceOf(publicValues, proof)`, `skillEvidenceOf(at)`, `payerDigest(staker, payer)` | view | what a reporter commits to; what a staker signs for a fresh payer's checks |
-| `leakOf(digest)`, `revealLeak(listing, sig, publicValues, proof)`; `skillOf(digest)`, `revealSkill(listing, sig, body, at)` | anyone, at least an epoch after `commit(commitment(case, submitter, evidence))` to be paid | R6.15 (b) and (c), one path: a leak proof, or a skill's body (its SHA-256 is the content id of `listing`, a listing naming no site) holding `"endpoint":"http` or `"url":"http` at byte `at`. The listing must be signed by its identity's wallet or a key the wallet ever granted (`signedFor`). Either forfeits the contributor's own bond and claims still vesting and takes its entries on the route down (`RouteStakes.forfeitLeak`), so no later line of them, a skill's included, is paid; 25% of the bond goes to the first committed reporter at `close`; no backer is reached and nobody is marked |
+| `leakOf(digest)`, `revealLeak(listing, sig, publicValues, proof)`; `skillOf(digest)`, `revealSkill(listing, sig, body, at)` | anyone, at least an epoch after `commit(commitment(case, submitter, evidence))` to be paid | R6.15 (b) and (c), one path: a leak proof, or a skill's body (its SHA-256 is the content id of `listing`, a listing naming no site) holding `"endpoint":"http` or `"url":"http` at byte `at`. The listing must be signed by its identity's wallet itself (`signedFor`, issue #184). Either forfeits the contributor's own bond and claims still vesting and takes its entries on the route down (`RouteStakes.forfeitLeak`), so no later line of them, a skill's included, is paid; 25% of the bond goes to the first committed reporter at `close`; no backer is reached and nobody is marked |
 
 ---
 
@@ -1002,9 +1006,8 @@ skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and not
 - The real UNB/USDC pool. `UnbPool` stands in; a deployment's pool is fixed, so the real one comes with a new deployment.
 - Capacity limits per wallet (`Bond.capacity` is proved and not enforced). When they are, clean fees count the full
   contributor share of a wallet's lines, whatever the route pool took (R6.12, R6.26).
-- Checking the free-failure counts (R4.21): `lines` and `passedLines` are the payer's own signed word. A payer that
-  signs a high `passedLines` hides its failures; only clients' estimates (R5.11) and servers declining such payers
-  (the τ gate) bound it.
+- Showing a failure whose line its server never got (R4.21): a failed line counts toward its payer's cap once claimed,
+  whatever the counts say, but a server can claim only the lines its payer sends it.
 - Leaving in one write with stake counting on routes (R6.27): `leave` refuses while stake counts or is frozen, so a
   wallet takes its stake off each route first (the node does, then leaves). Stopping every route stake inside `leave`
   would need a loop over the wallet's routes.
@@ -1045,7 +1048,7 @@ regression test built from its PoC's walk, named for the property that stops it.
 | S-2 | a join presses on the price only once its bond is posted | `SettlementAttacks.t.sol` |
 | R-2 | `delegate(wallet, amount, routes)` splits first | delegation retired by spec §89; the test is removed |
 | R-5 | spared bounty goes back on the route as bounty | `StakesAttacks.t.sol` |
-| R-7 | a granted key is evidence only if live at the commitment | `CourtAttacks.t.sol` |
+| R-7 | no granted key is evidence (issue #184), so a revoked one frames nobody | `CourtAttacks.t.sol`, `Granted.t.sol` |
 | R-8 | a check pays at least `MIN_CHECK_CENTS` | `test_aCheckPricedAtDustChecksNothing` |
 | D-1 | an HTTP binding's inception is its bind time | `test_aDnssecProofSignedBeforeTheBindingIsStale` |
 | D-2 | a returning witness takes its old slot | `test_enlistCyclingReusesTheSlot` |
