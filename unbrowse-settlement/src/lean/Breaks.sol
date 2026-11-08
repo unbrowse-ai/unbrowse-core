@@ -5,9 +5,10 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
 import {RouteStakes} from "./RouteStakes.sol";
+import {Vouchers} from "./Vouchers.sol";
 
 /// @title Breaks: the staker who leaves a broken route proves the break (spec §96, PROPOSED)
-/// @notice A verifier that sees an entry fail leaves the route anyway: its stake cools for `claims.unbond` (R6.24). Here
+/// @notice A staker that sees an entry fail leaves the route anyway: its stake cools for `claims.unbond` (R6.24). Here
 ///         that exit carries its evidence, so what the leaver knew reaches the chain and the clients.
 ///
 ///         - **Report (R8.36).** A wallet that checked the route through the entry, has none of its stake on the route
@@ -26,8 +27,7 @@ import {RouteStakes} from "./RouteStakes.sol";
 /// @dev UNAUDITED. No owner, no admin, no funds: this contract holds no token and moves none. `Bounties` reads it.
 ///      Every value below is OPEN in spec §96.4; the constants are the proposed ones.
 contract Breaks {
-    /// @notice Epochs after a report within which a later pass voids it (`break.void_window`, OPEN; proposed 30, the
-    ///         same as `claims.unbond`).
+    /// @notice Epochs after a report within which a later pass voids it (`break.void_window`, OPEN; proposed 30).
     uint64 public constant VOID_WINDOW = 30;
     /// @notice The least stake cooling from the route a reporter must have taken off it (`break.min_exit`, OPEN;
     ///         proposed one bounty unit, 1,000 UNB).
@@ -84,9 +84,9 @@ contract Breaks {
 
     // ─────────────────────────────────────────────────────────────── a line, shown (R4.34)
 
-    /// @dev Checks that `line` is a line of voucher `v`, signed by a key `v.payer` had granted for `v.epoch`, unrevoked and
-    ///      unexpired at it as a claim requires, fresh as a claim must be (Settlement's `CLAIM_WINDOW`), on a known entry, carrying a counting amount, and paid by an
-    ///      identity other than the entry's contributor. Returns the entry's route. Nothing is claimed or spent.
+    /// @dev Checks that `line` is a line of voucher `v`, signed by a key `v.payer` had granted, honoured as a claim
+    ///      honours it (`Vouchers`), on a known entry, carrying a counting amount, and paid by an identity other than the
+    ///      entry's contributor. Returns the entry's route. Nothing is claimed or spent.
     function _shown(
         LeanSettlement.Voucher calldata v,
         bytes calldata sig,
@@ -96,11 +96,11 @@ contract Breaks {
         (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecover(settlement.voucherDigest(v), sig);
         if (err != ECDSA.RecoverError.NoError || signer != v.agent) revert BadSignature();
         (uint256 cap, uint64 expiry) = settlement.termsFor(v.payer, v.agent, v.epoch);
-        uint64 revoked = settlement.revokedAt(v.payer, v.agent);
-        if (cap == 0 || (revoked != 0 && v.epoch >= revoked)) revert NotAuthorized();
-        if (expiry != 0 && expiry <= uint256(v.epoch) * settlement.epochLength()) revert NotAuthorized();
-        uint64 now_ = settlement.epoch();
-        if (now_ < v.epoch || now_ > v.epoch + settlement.CLAIM_WINDOW()) revert OutsideWindow();
+        Vouchers.Refusal why = Vouchers.refusal(
+            cap, settlement.revokedAt(v.payer, v.agent), expiry, v.epoch, settlement.epochLength(), settlement.epoch()
+        );
+        if (why == Vouchers.Refusal.OutsideWindow) revert OutsideWindow();
+        if (why != Vouchers.Refusal.None) revert NotAuthorized();
         if (!MerkleProof.verifyCalldata(proof, v.receiptsRoot, settlement.lineLeaf(line))) revert BadProof();
         (address contributor,, uint256 fee,) = settlement.entry(line.entryId);
         if (contributor == address(0)) revert UnknownEntry();

@@ -8,7 +8,8 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import {Bond} from "./Bond.sol";
+import {Burn} from "./Burn.sol";
+import {Vouchers} from "./Vouchers.sol";
 import {RouteStakes} from "./RouteStakes.sol";
 import {IUnbPool} from "./IUnbPool.sol";
 import {Domains} from "./Domains.sol";
@@ -21,16 +22,10 @@ interface IERC3009 {
     function receiveWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, bytes calldata signature) external;
 }
 
-/// @dev A token that can burn its holder's own balance. UNB is burned this way when it can be; one without `burn` is
-///      sent to the burn address instead.
-interface IBurnable {
-    function burn(uint256 amount) external;
-}
-
 /// @dev What Settlement asks of the bounties it names: that they name it back, that they hear each claimed line that
 ///      names a bounty stake (`Bounties.named`, R8.26), and that they take UNB bought for a route's bounty
 ///      (`Bounties.fund`, docs/STAKE-ROUTES.md rule 6).
-interface INamesSettlement {
+interface IBounties {
     function settlement() external view returns (address);
     function named(address payer, uint64 epoch, bytes32 entryId, uint256 amount, bool passed, uint256 bounty) external;
     function fund(bytes32 route, uint256 amount) external;
@@ -154,10 +149,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         `MAX_SERVERS` entries are considered, and the serving share they don't take burns, as it does when a line
     ///         names nobody.
     uint256 public constant MAX_SERVERS = 16;
-    /// @notice A voucher for epoch e can be claimed through epoch e + CLAIM_WINDOW. Kept below
+    /// @notice A voucher for epoch e can be claimed through epoch e + CLAIM_WINDOW (`Vouchers`). Kept below
     ///         WITHDRAW_DELAY so every voucher's window closes before a withdrawal requested in
     ///         its epoch can complete: claims never race the payer's exit.
-    uint64 public constant CLAIM_WINDOW = 1;
+    uint64 public constant CLAIM_WINDOW = Vouchers.CLAIM_WINDOW;
 
     // The detail-fee split (spec §47.2, 27 Oct 2026): 55 contributor / 30 website escrow / 5 platform / 5 the
     // holders that served / 5 bought-and-burned (the remainder). The contributor share is all its route's pool's
@@ -167,8 +162,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint256 private constant SITE_PCT = 30;
     uint256 private constant PLATFORM_PCT = 5;
     uint256 private constant HOLDERS_PCT = 5;
-    /// @notice Where burned value goes when it can't be destroyed: out of circulation, no key.
-    address private constant BURN = 0x000000000000000000000000000000000000dEaD;
+    uint256 private constant BPS = 10_000;
     /// @notice The most a swap's own size may cost it against the pool's price, in basis points. The guard reads no
     ///         price feed (R10.17): it compares the swap's quote with a sliver of it quoted on the same reserves, so it
     ///         bounds how far the swap moves the pool. With the 4% fee charged on each leg of a sandwich, a trade that
@@ -290,7 +284,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice `amount` of the wallet's own UNB, cooled off its routes, was withdrawn (R6.24).
     event UnbWithdrawn(address indexed wallet, uint256 amount);
     event FeeSet(address indexed contributor, uint256 fee);
-    event EntryDelisted(bytes32 indexed entryId, address indexed contributor, uint64 releaseAt);
+    event EntryDelisted(bytes32 indexed entryId, address indexed contributor);
     /// @notice `entryId` came back into the live set (`relistEntry`): the event that undoes an `EntryDelisted`.
     event EntryRelisted(bytes32 indexed entryId, address indexed contributor);
     /// @notice A receipt line was claimed: `passed` says whether the use passed or is a failed line past the payer's
@@ -379,7 +373,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (address(stakes_.settlement()) != address(this) || stakes_.epochLength() != epochLength_) revert WrongStakes();
         stakes = stakes_;
         failures = new FailureCap(address(this));
-        if (bounties_ != address(0) && INamesSettlement(bounties_).settlement() != address(this)) revert WrongStakes();
+        if (bounties_ != address(0) && IBounties(bounties_).settlement() != address(this)) revert WrongStakes();
         bounties = bounties_;
     }
 
@@ -393,7 +387,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (address(p) == address(0)) revert Refused(NoSwap.NoPool);
         usdcIn = usdcMax;
         // At most BURN_BATCH_BPS of the pool's USDC (R4.6), well inside MAX_IMPACT_BPS on a constant-product pool.
-        uint256 most = p.reserveUsdc() * BURN_BATCH_BPS / Bond.BPS;
+        uint256 most = p.reserveUsdc() * BURN_BATCH_BPS / BPS;
         if (most < usdcIn) usdcIn = most;
         unbOut = usdcIn == 0 ? 0 : p.quoteUnbOut(usdcIn);
         if (unbOut == 0) revert Refused(NoSwap.NoLiquidity);
@@ -401,7 +395,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         // two quotes are compared at their own sizes: rounding the sliver down never makes the probe more lenient.
         uint256 sliver = usdcIn / IMPACT_PROBE;
         if (sliver == 0) sliver = 1;
-        if (unbOut * sliver * Bond.BPS < p.quoteUnbOut(sliver) * usdcIn * (Bond.BPS - MAX_IMPACT_BPS)) {
+        if (unbOut * sliver * BPS < p.quoteUnbOut(sliver) * usdcIn * (BPS - MAX_IMPACT_BPS)) {
             revert Refused(NoSwap.PriceImpact);
         }
         uint256 usdcBefore = _balance(usdc);
@@ -657,7 +651,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (b == address(0)) revert NotAuthorized();
         (usdcIn, unbOut) = _buy(usdcMax);
         unb.safeTransfer(b, unbOut);
-        INamesSettlement(b).fund(route, unbOut);
+        IBounties(b).fund(route, unbOut);
         emit BountyFunded(route, usdcIn, unbOut);
     }
 
@@ -677,7 +671,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 e = epoch();
         if (e < nextBurnEpoch) revert TooEarly();
         nextBurnEpoch = e + 1;
-        reimbursed = block.basefee * (BATCH_GAS * (Bond.BPS + BATCH_MARGIN_BPS) / Bond.BPS) / _gasPerUsdcUnit;
+        reimbursed = block.basefee * (BATCH_GAS * (BPS + BATCH_MARGIN_BPS) / BPS) / _gasPerUsdcUnit;
         uint256 buffer = burnBuffer;
         if (reimbursed >= buffer) revert ZeroAmount();
         (usdcIn, unbBurned) = _buy(buffer - reimbursed);
@@ -686,10 +680,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             buffer -= usdcIn + reimbursed;
         }
         burnBuffer = buffer;
-        try IBurnable(address(unb)).burn(unbBurned) {}
-        catch {
-            unb.safeTransfer(BURN, unbBurned);
-        }
+        Burn.burn(unb, unbBurned);
         if (reimbursed != 0) usdc.safeTransfer(msg.sender, reimbursed);
         emit BurnBatched(e, msg.sender, usdcIn, unbBurned, reimbursed, buffer);
     }
@@ -737,7 +728,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (e.contributor != msg.sender) revert NotContributor();
         if (!e.live) revert EntryNotLive();
         e.live = false;
-        emit EntryDelisted(entryId, msg.sender, 0);
+        emit EntryDelisted(entryId, msg.sender);
     }
 
     /// @notice An entry as a client reads it. A client pays no new line on one that isn't live; lines already signed for
@@ -752,7 +743,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return (contributor, e.domainHash, feeOf[contributor], e.live);
     }
 
-    /// @notice The route an entry serves, whose pool its lines feed and whose verifiers they check (rule 1, R6.27).
+    /// @notice The route an entry serves, whose pool its lines feed and whose stake its lines check (rule 1, R6.27).
     function entryRoute(bytes32 entryId) external view returns (bytes32) {
         return _routeOf(_entries[entryId], entryId);
     }
@@ -885,15 +876,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (err != ECDSA.RecoverError.NoError || signer != v.agent) revert BadSignature();
 
         AgentKey storage k = _agents[v.payer][v.agent];
-        if (k.capPerEpoch == 0) revert NotAuthorized();
-        // Revoked from k.revokedAt on; vouchers for earlier epochs were signed before it.
-        if (k.revokedAt != 0 && v.epoch >= k.revokedAt) revert AgentRevokedKey();
-        // Expired at v.epoch: the key's expiry falls at or before that epoch's start.
         (, uint64 expiry) = termsFor(v.payer, v.agent, v.epoch);
-        if (expiry != 0 && expiry <= uint256(v.epoch) * epochLength) revert AgentExpired();
-
-        uint64 now_ = epoch();
-        if (now_ < v.epoch || now_ > v.epoch + CLAIM_WINDOW) revert OutsideClaimWindow();
+        Vouchers.Refusal why = Vouchers.refusal(k.capPerEpoch, k.revokedAt, expiry, v.epoch, epochLength, epoch());
+        if (why == Vouchers.Refusal.NotAuthorized) revert NotAuthorized();
+        if (why == Vouchers.Refusal.Revoked) revert AgentRevokedKey();
+        if (why == Vouchers.Refusal.Expired) revert AgentExpired();
+        if (why == Vouchers.Refusal.OutsideWindow) revert OutsideClaimWindow();
         // The key has now acted for the payer: its signature, checked above, is its consent to be the payer's.
         if (!k.used) k.used = true;
     }
@@ -961,7 +949,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         // starved away by the claim's sender.
         if (line.bounty != 0 && bounties != address(0)) {
             if (gasleft() < BOUNTY_GAS + BOUNTY_GAS / 32) revert LowGas();
-            try INamesSettlement(bounties).named{gas: BOUNTY_GAS}(
+            try IBounties(bounties).named{gas: BOUNTY_GAS}(
                 v.payer, v.epoch, line.entryId, amount, line.passed, line.bounty
             ) {} catch {}
         }
