@@ -92,6 +92,10 @@ pub const App = struct {
     routes_page: usize = 0,
     /// Command-F was pressed: the search takes the keys when it is next drawn.
     routes_find: bool = false,
+    /// When something was copied (ms): Uni hops and is happy for a moment, as the landing's Uni cheers a copy.
+    cheer_ms: f64 = -1e9,
+    /// When Agent access was opened (ms): its example requests type themselves from then.
+    typed_from_ms: f64 = 0,
     exclude: ui.TextBuffer = .{},
     port_field: ui.TextBuffer = .{},
     port_seen: Text = .{},
@@ -178,6 +182,7 @@ pub const App = struct {
         if (a.screen == .hands) a.hands.send("hands_stop", struct {}{});
         a.screen = s;
         a.err.len = 0;
+        if (s == .access) a.typed_from_ms = a.now_ms;
         for (wants(s)) |r| a.store.fetch(r);
         if (s == .live) {
             a.live_news = false;
@@ -562,6 +567,18 @@ pub const App = struct {
     }
 
     /// The node's state in a word, as the sidebar's card says it.
+    /// Whether the node is doing something now: a walk under way, or a call not yet answered. Uni moves only then.
+    pub fn busy(a: *App) bool {
+        if (a.eye.walk) |w| if (w.saved == null and w.failed == null and !w.lost) return true;
+        for (a.calls.items[0..a.calls.len]) |call| if (!call.done) return true;
+        return false;
+    }
+
+    /// Something was copied: Uni cheers.
+    pub fn cheer(a: *App) void {
+        a.cheer_ms = a.now_ms;
+    }
+
     pub fn stateWord(a: *App) []const u8 {
         if (a.store.conn == .down) return "Not reachable";
         if (a.paused()) return "Paused";

@@ -7,6 +7,36 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const Color = ui.Color;
+const motion = ui.motion;
+
+// ---- motion ----
+// The painted landing's motion identity (landing-painted's motion.tsx): one curve, three durations, one entrance.
+// Everything here moves only when it arrives or changes; nothing loops at rest. With reduced motion, ui.motion jumps.
+
+/// The one curve: cubic-bezier(.16, 1, .3, 1), quick out of the gate and landing softly.
+pub const ease: motion.Easing = .{ .bezier = .{ 0.16, 1, 0.3, 1 } };
+/// 160 ms: a control answering.
+pub const quick: motion.Transition = .{ .tween = .{ .duration = 0.16, .ease = ease } };
+/// 320 ms: a value changing, so the change reads as a change.
+pub const change: motion.Transition = .{ .tween = .{ .duration = 0.32, .ease = ease } };
+/// 700 ms: the entrance.
+pub const arrive: motion.Transition = .{ .tween = .{ .duration = 0.7, .ease = ease } };
+
+/// How many boxes have risen this frame: each waits 40 ms more than the one before, up to 200 ms, as the landing's
+/// lists cascade. The shell resets it at the top of every frame.
+var risen: usize = 0;
+
+pub fn newFrame() void {
+    risen = 0;
+}
+
+/// The entrance, for the next box: 14 points up and faded the first time it is drawn, rising into place. A box seen
+/// before stays where it is, so only what arrives moves: a screen opened, a row new to the list.
+pub fn rise(c: *ui.Context) motion.Frame {
+    const i = @min(risen, 5);
+    risen += 1;
+    return motion.frame(c, .{ .initial = .{ .y = 14, .opacity = 0 }, .delay = motion.stagger(i, 0.04), .transition = arrive });
+}
 
 /// Colors the theme has no field for.
 pub const Extra = struct {
@@ -159,7 +189,8 @@ pub const Header = struct {
 };
 
 pub fn header(c: *ui.Context, t: []const u8, description: []const u8) Header {
-    const r = ui.div(c).row().wFull().gap(16).itemsStart();
+    const f = rise(c);
+    const r = ui.div(c).row().wFull().gap(16).itemsStart().motion(f);
     {
         const words = ui.div(c).column().grow().gap(6).maxW(720);
         defer words.end();
@@ -211,7 +242,8 @@ pub fn panelBodyFill(c: *ui.Context) void {
 
 /// The grey frame of a panel or a table; 4px of it shows around the white body.
 fn frame(c: *ui.Context) ui.Div {
-    return ui.div(c).column().wFull().bg(x(c).panel).border(x(c).frame).rounded(10).px(4).pb(4).clip();
+    const f = rise(c);
+    return ui.div(c).column().wFull().bg(x(c).panel).border(x(c).frame).rounded(10).px(4).pb(4).clip().motion(f);
 }
 
 /// A frame's 40px header on the grey, with no rule under it: the title, then its meta, quieter. Left open for an
@@ -248,7 +280,8 @@ pub const Item = struct {
 
 pub fn item(c: *ui.Context, key: []const u8, t: []const u8, description: []const u8) Item {
     ui.key(c, key);
-    const r = ui.div(c).row().wFull().px(16).py(10).gap(12).itemsCenter();
+    const f = rise(c);
+    const r = ui.div(c).row().wFull().px(16).py(10).gap(12).itemsCenter().motion(f);
     const w = ui.div(c).column().grow().gap(2);
     ui.text(c, clip(c, t), .{ .size = 13.5, .weight = .medium, .wrap = true });
     if (description.len > 0) ui.text(c, clip(c, description), .{ .size = 12.5, .color = x(c).text2, .wrap = true });
@@ -377,9 +410,11 @@ pub fn cellBox(c: *ui.Context, col: Col) ui.Div {
 
 /// A table's row, keyed; then its cells with `cellBox`.
 pub fn tableRow(c: *ui.Context, key: []const u8, failing: bool) ui.Div {
-    ui.key(c, key);
     rule(c);
-    var r = ui.div(c).row().wFull().px(12).py(10).gap(12).itemsStart();
+    // Keyed by what it shows, so a row new to the table (the next page, a search) rises in, and one seen stays put.
+    ui.key(c, key);
+    const f = rise(c);
+    var r = ui.div(c).row().wFull().px(12).py(10).gap(12).itemsStart().motion(f);
     if (failing) r = r.bg(c.theme.danger.alpha(0.05));
     return r;
 }

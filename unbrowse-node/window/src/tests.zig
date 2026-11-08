@@ -1723,3 +1723,32 @@ test "a failed route says why in a line and offers Try it, from the Node screen 
     try std.testing.expect(t.hasText("Call the route"));
     try std.testing.expect(t.hasText("the target answered, but not in the recorded shape"));
 }
+
+test "a screen arrives as the landing's do: rising into place, then still; with reduced motion, at once" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
+    defer t.deinit();
+    t.settle(1);
+    a.go(.routes);
+    t.frame();
+    // The first frame: the table is still below its place, rising.
+    const early = t.findText("Routes").?.y;
+    try std.testing.expect(t.ctx.animating);
+    t.settle(2);
+    const rest = t.findText("Routes").?.y;
+    try std.testing.expect(early > rest + 4);
+    // Settled, nothing asks for another frame: an open window at rest draws nothing.
+    try std.testing.expect(!t.ctx.animating);
+    // Reduced motion: the next screen is in place on its first frame.
+    t.ctx.reduced_motion = true;
+    a.go(.access);
+    t.frame();
+    const first = t.findText("How an agent connects").?.y;
+    t.settle(2);
+    try std.testing.expectEqual(first, t.findText("How an agent connects").?.y);
+}

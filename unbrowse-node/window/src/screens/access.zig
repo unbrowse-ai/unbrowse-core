@@ -35,9 +35,22 @@ pub fn view(a: *App, c: *ui.Context) void {
     const b = look.pad(c);
     defer b.end();
     look.body(c, "The node listens on this machine only. An agent searches for a route, has the node learn one when none fits, and calls it; a listed route's fee goes on the agent's voucher only if the call passes.");
-    look.well(c, example);
+    look.well(c, typed(a, c, example));
     if (look.secondary(c, "Copy example requests", .{})) {
         c.clipboard.write(c.clipboard.ctx, example);
         a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
+        a.cheer();
     }
+}
+
+/// The example requests typing themselves out once the screen opens, 120 characters a second with a block caret, as
+/// the landing's code does; whole at once with reduced motion. What is copied is always the whole of it.
+fn typed(a: *App, c: *ui.Context, text: []const u8) []const u8 {
+    if (c.reduced_motion or a.io == null) return text;
+    const n: usize = @intFromFloat(@max(0, (a.now_ms - a.typed_from_ms) / 1000 * 120));
+    if (n >= text.len) return text;
+    c.frameIn(1.0 / 30.0);
+    var end = n;
+    while (end > 0 and text[end] & 0xC0 == 0x80) end -= 1;
+    return c.print("{s}\u{2588}", .{text[0..end]});
 }

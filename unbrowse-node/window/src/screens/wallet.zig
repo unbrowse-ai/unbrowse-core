@@ -60,7 +60,9 @@ pub fn view(a: *App, c: *ui.Context) void {
         const r = ui.div(c).row().wFull().gap(16).itemsStart();
         defer r.end();
         card(c);
-        look.stat(c, if (test_mode) "Balance (test mode)" else "Balance", dollars(c, m.balance), "", c.print("{s} available to spend now", .{dollars(c, m.available_to_spend)}), true);
+        // The balance counts to its new figure when funds arrive or go.
+        const balance = ui.motion.number(c, "balance", @floatCast(num(m.balance)), look.change);
+        look.stat(c, if (test_mode) "Balance (test mode)" else "Balance", dollars(c, c.print("{d:.2}", .{balance})), "", c.print("{s} available to spend now", .{dollars(c, m.available_to_spend)}), true);
         c.end();
     }
     if (a.money_arrived > 0 and a.now - a.money_arrived_at < 60) look.status(c, .ok, c.print("Your balance rose by ${s}.", .{fmt.usdcd(fa, a.money_arrived, 2)}));
@@ -371,6 +373,7 @@ pub fn copyButton(a: *App, c: *ui.Context, label: []const u8, value: []const u8,
     if (value.len > 0 and look.ghost(c, label, .{})) {
         c.clipboard.write(c.clipboard.ctx, value);
         a.toaster.push(.{ .status = .success, .title = said, .duration = 2 });
+        a.cheer();
     }
 }
 

@@ -80,7 +80,9 @@ fn earned(a: *App, c: *ui.Context) void {
     {
         const r = ui.div(c).row().wFull().gap(16).itemsEnd();
         defer r.end();
-        look.stat(c, "", c.print("${s}", .{fmt.usdcd(fa, e.entries + e.holding, 2)}), "", c.print("{s} paid uses, all time", .{fmt.count(fa, e.lines)}), true);
+        // A new earning counts up to its figure, so the change reads as a change.
+        const total = ui.motion.number(c, "earned-total", @floatCast(e.entries + e.holding), look.change);
+        look.stat(c, "", c.print("${s}", .{fmt.usdcd(fa, total, 2)}), "", c.print("{s} paid uses, all time", .{fmt.count(fa, e.lines)}), true);
         look.stat(c, "As contributor", c.print("${s}", .{fmt.usdcd(fa, e.entries, 2)}), "", "", false);
         look.stat(c, "As the serving node", c.print("${s}", .{fmt.usdcd(fa, e.holding, 2)}), "", "", false);
     }
