@@ -1735,6 +1735,7 @@ OWNER_WEB: Dict[str, str] = {
     "wallet_phrase": "asked",
     "wallet_renew": "sent",
     "wallet_restore": "asked",
+    "wallet_send": "asked",
     "withdraw": "sent",
     "withdraw_vested": "sent",
 }
@@ -2189,6 +2190,10 @@ class OwnerCommands:
     def wallet_restore(self, words: str) -> Restored:
         """Brings back the root key its words make, keeping the key it replaces: 12 seed words, or an older node's 24 words."""
         return self.command("wallet_restore", {"words": words})
+
+    def wallet_send(self, to: str, amount: float) -> str:
+        """Sends USDC from the node's own address to an address the owner names, answering the transaction: the way on for a withdrawal or earnings paid to the node with no linked wallet, which the node otherwise keeps out of the deposit. Where USDC is the chain's gas it keeps what a full claim batch needs."""
+        return self.command("wallet_send", {"to": to, "amount": amount})
 
     def withdraw(self) -> str:
         """Completes a withdrawal whose two epochs have passed, answering the transaction."""

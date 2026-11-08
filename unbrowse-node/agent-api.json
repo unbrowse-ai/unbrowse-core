@@ -8449,6 +8449,33 @@
       }
     },
     {
+      "command": "wallet_send",
+      "description": "Sends USDC from the node's own address to an address the owner names, answering the transaction: the way on for a withdrawal or earnings paid to the node with no linked wallet, which the node otherwise keeps out of the deposit. Where USDC is the chain's gas it keeps what a full claim batch needs.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "to": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "to",
+          "amount"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "asked",
+      "sdk": {
+        "ts": "walletSend",
+        "py": "wallet_send"
+      }
+    },
+    {
       "command": "withdraw",
       "description": "Completes a withdrawal whose two epochs have passed, answering the transaction.",
       "input": {
