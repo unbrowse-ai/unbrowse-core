@@ -1422,7 +1422,7 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
     load(a);
     a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0}");
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2400 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2800 });
     defer t.deinit();
     a.go(.settings);
     // Verifying sits under Settings' Advanced fold.
