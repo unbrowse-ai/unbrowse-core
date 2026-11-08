@@ -1,6 +1,6 @@
-//! My routes (Routes.tsx): what agents learned, how each call went, and
-//! listing on the chain; a route can be tried with its inputs, priced,
-//! held, delisted or deleted.
+//! My routes: what agents learned, how each call went, and listing on the
+//! chain; a route can be tried with its inputs, priced, held, delisted or
+//! deleted. A search narrows them, and they show a page at a time.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
@@ -20,6 +20,31 @@ const cols = [_]look.Col{
     .{ .name = "Sharing", .w = 168 },
     .{ .name = "", .w = 176, .end = true },
 };
+
+/// The routes a page shows.
+pub const per_page = 25;
+
+/// Whether the owner's search `query` finds `r`: every word of it, in any case, somewhere in what the route does, its
+/// site, its method and path, an input's name or its id. A search of no words finds every route.
+pub fn matches(r: types.Route, query: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, query, " \t\r\n");
+    while (words.next()) |w| {
+        const has = struct {
+            fn f(s: []const u8, word: []const u8) bool {
+                return std.ascii.findIgnoreCase(s, word) != null;
+            }
+        }.f;
+        var found = has(r.what, w) or has(r.site, w) or has(r.method, w) or has(r.path, w) or has(r.id, w);
+        for (r.inputs) |in| found = found or has(in.name, w);
+        if (!found) return false;
+    }
+    return true;
+}
+
+/// How many pages `n` routes take: none for none.
+pub fn pages(n: usize) usize {
+    return (n + per_page - 1) / per_page;
+}
 
 fn find(a: *App, id: []const u8) ?types.Route {
     for (a.store.list(.routes)) |r| if (std.mem.eql(u8, r.id, id)) return r;
@@ -42,19 +67,58 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     howRoutesArrive(a, c);
     waitingToShare(a, c);
-    const t = look.tableHead(c, "Routes", fmt.count(fa, @floatFromInt(list.len)), &cols);
-    defer t.end();
-    if (a.store.err(.routes)) |e| if (!a.store.loaded(.routes)) {
-        look.rule(c);
-        const d = ui.div(c).wFull().p(16);
-        defer d.end();
-        return look.failText(c, e);
-    };
-    if (list.len == 0) {
-        look.rule(c);
-        return look.empty(c, "Nothing learned yet.");
+    if (list.len > 0) search(a, c);
+    const query = std.mem.trim(u8, a.routes_query.text(), " \t\r\n");
+    var found: std.ArrayList(types.Route) = .empty;
+    for (list) |r| if (matches(r, query)) found.append(fa, r) catch {};
+    const shown = found.items;
+    // A page past the end (a delete, a narrower search) is the last one there is.
+    a.routes_page = @min(a.routes_page, pages(shown.len) -| 1);
+    const from = a.routes_page * per_page;
+    const to = @min(from + per_page, shown.len);
+    {
+        const t = look.tableHead(c, "Routes", if (query.len > 0) c.print("{s} of {s}", .{ fmt.count(fa, @floatFromInt(shown.len)), fmt.count(fa, @floatFromInt(list.len)) }) else fmt.count(fa, @floatFromInt(list.len)), &cols);
+        defer t.end();
+        if (a.store.err(.routes)) |e| if (!a.store.loaded(.routes)) {
+            look.rule(c);
+            const d = ui.div(c).wFull().p(16);
+            defer d.end();
+            return look.failText(c, e);
+        };
+        if (list.len == 0) {
+            look.rule(c);
+            return look.empty(c, "Nothing learned yet.");
+        }
+        if (shown.len == 0) {
+            look.rule(c);
+            return look.empty(c, c.print("No route matches \u{201C}{s}\u{201D}.", .{query}));
+        }
+        for (shown[from..to]) |r| row(a, c, r);
     }
-    for (list) |r| row(a, c, r);
+    if (pages(shown.len) > 1) pager(a, c, from, to, shown.len);
+}
+
+/// The search over the routes: typing narrows them and goes back to the first page.
+fn search(a: *App, c: *ui.Context) void {
+    const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+    defer r.end();
+    ui.key(c, "routes-search");
+    if (ui.textField(c, &a.routes_query, .{ .width = .{ .px = 420 }, .placeholder = "Search by what a route does, its site, path or inputs" }).changed) a.routes_page = 0;
+    if (a.routes_query.len > 0 and look.ghost(c, "Clear", .{ .size = .sm })) {
+        a.routes_query.clear();
+        a.routes_page = 0;
+    }
+}
+
+/// Which routes this page shows, of how many, and the pages to move to.
+fn pager(a: *App, c: *ui.Context, from: usize, to: usize, n: usize) void {
+    const fa = c.alloc();
+    const r = ui.div(c).row().wFull().gap(12).itemsCenter();
+    defer r.end();
+    look.small(c, c.print("Showing {s}\u{2013}{s} of {s}", .{ fmt.count(fa, @floatFromInt(from + 1)), fmt.count(fa, @floatFromInt(to)), fmt.count(fa, @floatFromInt(n)) }));
+    ui.spacer(c);
+    ui.key(c, "routes-pages");
+    _ = kit.pagination(c, &a.routes_page, pages(n));
 }
 
 fn row(a: *App, c: *ui.Context, r: types.Route) void {

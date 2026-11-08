@@ -87,6 +87,9 @@ pub const App = struct {
     link: ?[]u8 = null,
 
     activity_tab: usize = 0,
+    /// My routes: what the owner searches them for, and the page of what it finds shown, from 0.
+    routes_query: ui.TextBuffer = .{},
+    routes_page: usize = 0,
     exclude: ui.TextBuffer = .{},
     port_field: ui.TextBuffer = .{},
     port_seen: Text = .{},

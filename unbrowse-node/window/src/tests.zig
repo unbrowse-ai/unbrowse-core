@@ -1054,6 +1054,119 @@ test "routes waiting to be shared say so, and only pressing lets them go" {
     try std.testing.expectEqualStrings("share_approve {}", a.store.lastLog());
 }
 
+/// `n` routes as the node lists them, "route 00" on: the even ones on crates.io, the odd ones on www.npmjs.com, and
+/// route 07 the one whose input is named `keyword`.
+fn manyRoutes(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '[');
+    for (0..n) |i| {
+        if (i > 0) try out.append(gpa, ',');
+        try out.print(gpa, "{{\"id\":\"r{d}\",\"site\":\"{s}\",\"what\":\"route {d:0>2}\",\"method\":\"GET\",\"path\":\"/p{d}\",\"root\":\"x\"," ++
+            "\"inputs\":[{{\"name\":\"{s}\",\"secret\":false,\"default\":null}}],\"steps\":1,\"browser_assisted\":false,\"write\":false," ++
+            "\"provisional\":false,\"learned_at\":1,\"stats\":{{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null}},\"listing\":null}}", .{
+            i, if (i % 2 == 0) "crates.io" else "www.npmjs.com", i, i, if (i == 7) "keyword" else "q",
+        });
+    }
+    try out.append(gpa, ']');
+    return out.toOwnedSlice(gpa);
+}
+
+const search_hint = "Search by what a route does, its site, path or inputs";
+
+test "My routes shows 25 to a page, and the pager moves through the rest" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const thirty = try manyRoutes(std.testing.allocator, 30);
+    defer std.testing.allocator.free(thirty);
+    a.store.put(.routes, thirty);
+    var t: ui.Tester = undefined;
+    // Tall enough that the pager under the 25 rows is on screen to click.
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 2600 });
+    defer t.deinit();
+    a.go(.routes);
+    t.settle(1);
+    try std.testing.expect(t.containsText("30 routes learned"));
+    try std.testing.expect(t.hasText("route 00") and t.hasText("route 24"));
+    try std.testing.expect(!t.hasText("route 25"));
+    try std.testing.expect(t.hasText("Showing 1\u{2013}25 of 30"));
+    snap(&t, "test-routes-page-1");
+    try t.clickText("2");
+    t.settle(1);
+    try std.testing.expect(!t.hasText("route 00") and !t.hasText("route 24"));
+    try std.testing.expect(t.hasText("route 25") and t.hasText("route 29"));
+    try std.testing.expect(t.hasText("Showing 26\u{2013}30 of 30"));
+    // Routes deleted from under the second page: the last page there is shows, and one page needs no pager.
+    const twenty = try manyRoutes(std.testing.allocator, 20);
+    defer std.testing.allocator.free(twenty);
+    a.store.put(.routes, twenty);
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 0), a.routes_page);
+    try std.testing.expect(t.hasText("route 00") and t.hasText("route 19"));
+    try std.testing.expect(!t.containsText("Showing"));
+}
+
+test "a search on My routes finds every word, starts again on the first page, and says when nothing matches" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const thirty = try manyRoutes(std.testing.allocator, 30);
+    defer std.testing.allocator.free(thirty);
+    a.store.put(.routes, thirty);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 2600 });
+    defer t.deinit();
+    a.go(.routes);
+    t.settle(1);
+    try t.clickText("2");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 1), a.routes_page);
+    // The site, in another case: the 15 on npm, on one page, from the first.
+    try t.clickText(search_hint);
+    t.typeText("NPMJS");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 0), a.routes_page);
+    try std.testing.expect(t.hasText("route 01") and t.hasText("route 29"));
+    try std.testing.expect(!t.hasText("route 00"));
+    try std.testing.expect(t.hasText("15 of 30"));
+    try std.testing.expect(!t.containsText("Showing"));
+    snap(&t, "test-routes-search");
+    // Every word must be found: the site and what the route does.
+    t.typeText(" route 13");
+    t.settle(1);
+    try std.testing.expect(t.hasText("route 13") and !t.hasText("route 01"));
+    try std.testing.expect(t.hasText("1 of 30"));
+    // An input's name finds its route; Clear shows them all again.
+    try t.clickText("Clear");
+    t.settle(1);
+    try std.testing.expect(t.hasText("route 00") and t.hasText("Showing 1\u{2013}25 of 30"));
+    try t.clickText(search_hint);
+    t.typeText("keyword");
+    t.settle(1);
+    try std.testing.expect(t.hasText("route 07") and !t.hasText("route 00"));
+    t.typeText("s");
+    t.settle(1);
+    try std.testing.expect(t.hasText("No route matches \u{201C}keywords\u{201D}."));
+    try std.testing.expect(t.hasText("0 of 30"));
+}
+
+test "a route's search reads what it does, its site, method, path, inputs and id, in any case" {
+    const matches = @import("screens/routes.zig").matches;
+    const r: @import("types.zig").Route = .{ .id = "ab12", .site = "crates.io", .what = "search Rust crates", .method = "GET", .path = "/api/v1/crates?q={q}", .inputs = &.{.{ .name = "query" }} };
+    try std.testing.expect(matches(r, ""));
+    try std.testing.expect(matches(r, "  "));
+    try std.testing.expect(matches(r, "RUST crates.io"));
+    try std.testing.expect(matches(r, "get /api/v1"));
+    try std.testing.expect(matches(r, "query"));
+    try std.testing.expect(matches(r, "AB12"));
+    try std.testing.expect(!matches(r, "rust npm"));
+}
+
 test "a node that can't start yet says the one amount that starts it; sharing is announced once" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
