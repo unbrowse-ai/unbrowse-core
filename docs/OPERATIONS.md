@@ -573,6 +573,29 @@ systemctl --user status unbrowse-node
 - **The port.** The node listens on 127.0.0.1:7788. If it is taken, the unit restarts in a loop; see
   [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
+### Building the source on a Steam Deck
+
+SteamOS ships no C headers and no clang, and `cc` there is a wrapper around `zig cc`. The BoringSSL build
+(`btls-sys`, pulled by wreq for the Chrome-shaped transport) runs bindgen, which needs both a libclang and the C
+headers. With zig at `~/.local/opt/zig-0.16.0`:
+
+```sh
+Z=$HOME/.local/opt/zig-0.16.0/lib
+export LIBCLANG_PATH=$HOME/work/libclang/libclang-18.1.1.data/platlib/clang/native   # `libclang` wheel, unpacked
+export BINDGEN_EXTRA_CLANG_ARGS="-isystem $Z/include \
+  -isystem $Z/libc/include/x86-linux-gnu -isystem $Z/libc/include/generic-glibc \
+  -isystem $Z/libc/include/x86-linux-any -isystem $Z/libc/include/any-linux-any"
+```
+
+- The `libclang` Python wheel (`pip download libclang`, or the wheel from PyPI unpacked with `unzip`) is enough: it
+  carries `libclang.so`, and no root is needed. SteamOS's read-only rootfs has no `clang` to install into.
+- Zig names the x86_64 glibc include dir `x86-linux-gnu` (not `x86_64-...`). `zig cc -target x86_64-linux-gnu -E
+  -v -x c /dev/null` prints the exact list to pass; using only `generic-glibc` fails on `bits/wordsize.h`.
+- `unbrowse-learn`'s integration tests (`learn_shop`) need the browser program built beside the node
+  (`unbrowse-browser/cli`, `target/debug/agent-browser`) or `UNBROWSE_BROWSER` pointing at one. The unit tests
+  (`--lib`) and the app's tests do not.
+- A source build's `target/` is the disk eater (26 GB on the Deck); the node's own data is tens of MB.
+
 ---
 
 ## 8. The wallets to fund
