@@ -3,6 +3,11 @@
 How this project turns a site someone browses into calls an agent can make
 without a browser. Written for agents working in this repository.
 
+**Design source of truth: `unbrowse-ai/unbrowse-graph`** (private, `~/work/unbrowse-graph`). Read its `INDEX.md`
+before changing the contracts, the node or the money docs. Code comments, PRs and docs cite node ids
+(`pledge.release`, `stake.on-route`). A behaviour with no node is added there first, or deleted. Where this repo
+and the graph disagree, the graph wins.
+
 ## The shape of the thing
 
 One engine, three consumers:
