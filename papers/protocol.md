@@ -1,6 +1,6 @@
 # Unbrowse Protocol Specification
 
-**Status:** draft, built from whitepaper Draft 63 and spec §1–§55, §57–§68, §70 to §89 (3 November 2026; §56 and §69 are proposed). Every number in this document is filled in from `protocol/params.toml` when it is built; the source never states one.
+**Status:** draft, built from whitepaper Draft 63 and spec §1–§55, §57–§68, §70 to §91 and §93 (5 November 2026; §56 and §69 are proposed). Every number in this document is filled in from `protocol/params.toml` when it is built; the source never states one.
 
 ## 0. Conventions
 
@@ -108,7 +108,7 @@
 
 ### 1.5 Confirmations
 
-**R1.31** The node asks its owner for no confirmation. Approvals are the agent's to handle: the agent decides what to ask its user before it calls. The node pays route fees, skill calls and execute prices from the deposit within the key's caps (R1.22), each at most the owner's per-fetch maximum ($0.05 by default, set in the CLI, SDK or app). *(client)* (spec §72 item 2, §72.2)
+**R1.31** The node asks its owner for no confirmation to pay in USDC. Approvals of those are the agent's to handle: the agent decides what to ask its user before it calls. The node pays route fees, skill calls and execute prices from the deposit within the key's caps (R1.22), each at most the owner's per-fetch maximum ($0.05 by default, set in the CLI, SDK or app). *(client)* (spec §72 item 2, §72.2)
 
 **R1.32** Removed (owner, 31 October 2026; spec §72.2). It set a timeout for the node's confirmations; the node asks for none.
 
@@ -129,6 +129,13 @@
 *(client)* (spec §75.1 items 1 and 2, §75.3, §86)
 
 *Informative.* The public record shows that some wallet paid for a route, never which person stands behind an agent key. Grants and deposits come from one wallet, so payments by its agents can be linked to it (whitepaper §13).
+
+**R1.36** A card is the one payment the node asks its owner about, and it asks only for what is more than expected. With no limit set on a card and a site, every payment with it asks. *(client)* (spec §103)
+
+*Informative.* The node can't see what a checkout charges, so the limit proposed in spec §103 goes by the amount the agent states.
+
+**R1.37** A node that walks a page for its owner's agent starts the walk's browser with the session it keeps for that site, unless the owner keeps signed-in calls off. A try of a page's own controls runs with no session. What the walk learns names the session and never carries it (R2.2). *(client)* (spec §104)
+
 
 
 ## 2. Routes, entries and listing
@@ -190,7 +197,7 @@ Kinds (a) and (b) bind a host for both public and signed-in calls. A host's own 
 
 ### 2.3 Listings
 
-**R2.14** A listing is a record signed by its contributor's key, or by an agent key the contributor's wallet granted (R1.20) that is authorised, unexpired and unrevoked when the listing's first claim shows it (spec §76.2 item 1), carrying the route identifier, the content identifier of the body, the contributor's `agentId`, the version, the version it supersedes if any, and a commitment to its terms: description, response shape and price schedule (`Listing { routeId, contentId, agentId, version, terms, sig }`). A skill is listed the same way, and names no site. *(contract)* (whitepaper §6, §17; spec §76.2 items 1 and 7)
+**R2.14** A listing is a record signed by its contributor's wallet with the wallet's own key, carrying the route identifier, the content identifier of the body, the contributor's `agentId`, the version, the version it supersedes if any, and a commitment to its terms: description, response shape and price schedule (`Listing { routeId, contentId, agentId, version, terms, sig }`). A key the wallet granted (R1.20) only pays: it signs no listing, and nothing it signs is evidence of fraud against the wallet (R6.15), so a stolen key costs at most its cap. A skill is listed the same way, and names no site. *(contract)* (whitepaper §6, §17; spec §76.2 item 7, §105)
 
 **R2.14a** A node shares by default once it is on the network (R2.8): it lists a route it learned once the route has proved itself, unless its owner opted out. In `used` mode, the default, a route is listed once it has passed on 3 different days or 5 times, at most 5 listings a day. In `all` mode, which the owner opts in to, a route is listed after its first passed run, at most 20 a day. The owner MAY opt out for every route, for a site, or for one route. Turning sharing off delists nothing; delisting is a separate signed withdrawal (R2.16). The node tells its owner once, on first run, that it shares and how to stop. Nothing of the owner's session goes with a listing (R2.10). *(client)* (spec §70.1 item 3)
 
@@ -393,9 +400,9 @@ Kinds (a) and (b) bind a host for both public and signed-in calls. A host's own 
 
 ### 4.5 Failed lines are free, within a cap
 
-**R4.20** A failed line pays nobody and costs its payer nothing while the payer is within the free-failure cap: `f_j ≤ ρ·max(n_j, N)`, where, over the last 30 epochs, `n_j` is the payer's paid lines and `f_j` how many of them it marked failed, this one included; `ρ` = 25% and `N` = 20. No record is needed: a fresh payer fails for free at most `ρ·N` times before it has `N` lines. `N` is proposed; `ρ` is constant. *(contract)* (spec §70.1 item 2; `UnbLaunch.free_failure_costs_nothing`, `UnbLaunch.fresh_payer_free_failures`)
+**R4.20** A failed line pays nobody and costs its payer nothing while the payer is within the free-failure cap: `f_j ≤ ρ·max(n_j, N)`, where, over the last 30 epochs, `n_j` is the payer's paid lines claimed, passed lines that paid at least their contributor's fee, and `f_j` its failed lines, this one included (R4.21 says how each is counted); `ρ` = 25% and `N` = 20. No record is needed: a fresh payer fails for free at most `ρ·N` times before it has `N` lines. `N` is proposed; `ρ` is constant. *(contract)* (spec §70.1 item 2; `UnbLaunch.free_failure_costs_nothing`, `UnbLaunch.fresh_payer_free_failures`)
 
-**R4.21** The contract keeps each payer's lines and failed lines over the window from the counts its vouchers carry (R3.13), and evaluates the cap at the start of the voucher's epoch, through `failFree(agentId, epoch)`, which servers also read before releasing a body. The counts are the payer's own, signed, and the chain can't check them, so a server refuses vouchers from a payer whose signed counts contradict the server's own receipts for that payer. A server is paid nothing for a free failure, so it gains by refusing. *(contract, client)* (spec §70.1 item 2, §76.2 item 5)
+**R4.21** The contract counts `n_j` from the lines claimed, never from the `lines` a voucher signs (R3.13), so a payer can't buy free failures by signing a count. It counts only the window's epochs whose claims have closed, which is every epoch but the voucher's own and the one before, so a failed line costs the same whenever it is claimed. `f_j` is the higher of the failed count the payer's vouchers sign and the failed lines claimed. A failed line within the cap may still be claimed: it is recorded and pays nobody. So a server can show a failure the payer's counts left out, and it counts once shown. The contract evaluates the cap at the start of the voucher's epoch, through `failFree(agentId, epoch)`, which servers also read before releasing a body. A server refuses vouchers from a payer whose signed counts contradict the server's own receipts for that payer, or whose deposit can't cover what it has signed and owes that server, and claims a payer's lines at once when the deposit left falls below what it owes (R3.11). A server is paid nothing for a free failure, so it gains by refusing, and claims one only to show it. A failure whose line the payer never sends to a server can't be claimed, so it can't be shown. *(contract, client)* (spec §70.1 item 2, §76.2 item 5, §105)
 
 **R4.22** A failed detail line beyond the cap pays as a passed line, under this chapter's split. Within the cap the server, the contributor, the website, the platform and the burn are paid nothing. This replaces the earned refund right (spec §38, A23) and the burned serving share on a failed line (spec §51.1 item 2). *(contract)* (spec §70.1 item 2; `UnbLaunch.over_cap_failure_pays_in_full`)
 
@@ -405,7 +412,7 @@ Kinds (a) and (b) bind a host for both public and signed-in calls. A host's own 
 
 **R4.25** Paying for more lines never takes free failures away, and what a payer avoids by marking lines failed is bounded: `f_j·p ≤ ρ·max(n_j, N)·p`. At `ρ` = 25% and `N` = 20, nobody fails for free more than a share `ρ` of its lines once it has `N`, and a fresh payer at most `ρ·N` times. *(contract)* (`UnbLaunch.passed_lines_keep_free`, `UnbLaunch.free_failures_bounded`)
 
-*Informative.* The Lean model takes lines and failures as given. It proves the cap's arithmetic, not the counts the contract reads from vouchers.
+*Informative.* The Lean model takes lines and failures as given. It proves the cap's arithmetic, not the counts the contract keeps (R4.21).
 
 ### 4.6 The false-fail gate
 
@@ -617,11 +624,23 @@ Clients check the owner before ranking an entry. Changing the identity's agent w
 
 **R6.25** For each claimed detail line that pays, a passed line or a failed one beyond the free-failure cap (R4.22), the contributor share `c` (R4.1) is split. `e = ⌊φ_e·c⌋`, with `φ_e` = 70%, is paid to the contributor credited for the entry that served the line (R2.18), and `c − e` is added to the pool of the line's route. If no counted stake is on the route when the line is claimed, the entry's wallet is paid all of `c`. A failed line within the free-failure cap pays neither (R4.22). The other shares of R4.1 are unchanged. *(contract)* (spec §71.1 item 3; `UnbPool.pool_split_conserves`, `UnbPool.entry_share_at_least`, `UnbPool.no_stake_all_to_entry`)
 
-**R6.26** A route's pool is paid to the counted stake on it, pro rata, through one running sum per route:
-- at each claim, `acc_r ← acc_r + ⌊(c − e)·K / Σ_r⌋`, with `K` the contract's fixed-point scale;
-- a wallet's pending pool earnings are `⌊σ_{a,r}·(acc_r − d_{a,r}) / K⌋`, with `d_{a,r}` checkpointed whenever its counted stake on the route changes.
+**R6.26** A route's pool is paid to the counted weight on it, pro rata, through one running sum per route. Each stake carries a weight `ω_{a,r}` fixed when it is staked (R6.38); counted weight `Ω_r` is the weight of the counted stake (R6.27).
+- at each claim, `acc_r ← acc_r + ⌊(c − e)·K / Ω_r⌋`, with `K` the contract's fixed-point scale;
+- a wallet's pending pool earnings are `⌊ω_{a,r}·(acc_r − d_{a,r}) / K⌋`, with `d_{a,r}` checkpointed whenever its counted weight on the route changes.
 
 Rounding dust stays in the pool, and the stakers together are never paid more than was pooled. Pool earnings are USDC claims of the wallet: they vest over 14 epochs (R6.14), and a fraud proof forfeits them while they vest (R6.16). They become claims when the wallet collects them (`collectPool(route)`), and vest from then; uncollected earnings are forfeited with the bond too. While the wallet is marked, all of it is burned instead (R6.33). They are not detail fees, so they count neither toward capacity (R6.12) nor in any payer's record. *(contract)* (spec §71.1 item 4, §73.1 items 5 and 8; `UnbPool.pool_payouts_within_pool`, `UnbPool.acc_payouts_within_pool`, `UnbVerify.collect_conserves`)
+
+
+**R6.38** Early earned stake weighs more. Each route keeps `U_r`, the sum of the prices of the claimed counting lines (R4.33) on it, in USDC's smallest unit.
+- **Earned stake.** UNB the contract stakes for a wallet from its own work, the withheld part of its claim (R6.9) or the builder's part of a released bounty (R8.10), gets weight `ω = a · m(U_r) / B`, read when it is staked. Here `B = 10000`, `m(U) = B + (M − B) · h(U) / B` and `M` is 12 × `B`.
+- **The fade.** `h` halves every `H` = $693.00 of the route's paid use, interpolated between halvings: `h(U) = (B >> k) · (2H − ρ) / (2H)`, with `k = ⌊U / H⌋` and `ρ = U mod H`, and `h = 0` once `k ≥ 64`.
+- **Everything else weighs its UNB.** Top-ups (R6.23) and the poster's stake left by a release (R8.27) weigh exactly their UNB.
+- **Unstaking.** Unstaking `x` of a stake `σ` removes `⌊ω · x / σ⌋` of its weight. A fraud proof sets both to zero.
+- **Only the pool reads weight.** The bond, backing caps, the reporter's share, the juror test, the warm-up and picks read UNB.
+
+*(contract)* (spec §93; `UnbPool.early_mult_bounds`, `UnbPool.early_mult_antitone`, `UnbPool.early_flat_is_pro_rata`, `UnbPool.early_weight_split`, `UnbPool.topup_weight_is_stake`)
+
+*Informative.* The weight pays the indexer that builds a route on the flat start of its S-curve, and keeps paying it through the growth that follows. Only earned stake gets it, so a sniper staking at listing, or a wallet that lists the same route only to collect, weighs its UNB until its entry serves paid lines. The model behind the values ran across many S-curve shapes and route sizes and kept verifiers and snipers where pro rata leaves them (spec §93; papers `calc/` question V18).
 
 **R6.27** A wallet's stake on a route counts in `Σ_r`, and earns, once the wallet has verified the route: either its live entry on the route has served a claimed counting line (R4.33) paid by another identity, or it has paid for a passed detail line of another identity's entry on the route, at the price in that entry's signed listing (a *check*), and the line has been claimed (R6.29). A line an identity pays its own entry is neither a serve nor a check. A live entry is one that neither a fraud proof, a moved identity nor the wallet's leaving has ended (R6.16, R6.21, R6.14). Failed lines are never checks. Stake added to a route counts from the epoch close after both the stake and the check are on record; stake taken off stops counting at once. Once checked, stake does not lapse on a timer (`route_pool.check_every` retired by spec §91); ongoing checks on a working route come from frequent and recent users whose agents call the route and stake on it as a side effect of use (R6.35). *(contract)* (spec §71.1 item 5, §73.1 items 1 to 3, §73.5 items 2 and 7, §91; `UnbVerify.unchecked_earns_nothing`, `UnbVerify.checked_counts_after_warmup`, `UnbVerify.warmup_earns_nothing`, `UnbVerify.self_paid_never_counts`, `UnbVerify.other_paid_serve_counts`, `UnbVerify.serving_counts_as_check`, `UnbVerify.verifiers_within_pool`)
 
@@ -753,7 +772,7 @@ Serving is a market, like listing, and the map is stored peer to peer, the way B
 
 ### 7.9 Finding peers and sites
 
-**R7.21** Listings are found by site. A node that holds listings for a site, its own or listings it fetched and keeps, MAY publish a provider record under the site's key, `/unbrowse/site/<registrable domain>`, with the registrable domain taken from the public suffix list. Site records follow R7.18's validity, refresh, lookup limit and rate limit. A seeker looks up the site's providers and fetches the site's signed listings from at least 2 of them that belong to distinct identities; several nodes of one identity count as one source. It checks every listing against its contributor's identity and a posted root (R2.15), merges them, and ranks the result itself (R3.2). *(client)* (spec §53.1 items 2 and 3)
+**R7.21** Listings are found by site. A node that holds listings for a site, its own or listings it fetched and keeps, publishes a provider record under the site's key, `/unbrowse/site/<registrable domain>`, with the registrable domain taken from the public suffix list. Site records follow R7.18's validity, refresh, lookup limit and rate limit. A seeker looks up the site's providers and fetches the site's signed listings from at least 2 of them that belong to distinct identities; several nodes of one identity count as one source. It checks every listing against its contributor's identity and a posted root (R2.15), merges them, and ranks the result itself (R3.2). *(client)* (spec §53.1 items 2 and 3)
 
 **R7.22** A peer is a node, not a wallet. One identity MAY run up to 16 nodes, each with its own peer ID, position, routing table and connections, all listed in the identity's metadata (R1.15). They share the identity's reputation, bond and payouts, and any of them MAY serve the identity's entries (R7.1). *(client)* (spec §53.1 item 1)
 
@@ -778,6 +797,29 @@ Serving is a market, like listing, and the map is stored peer to peer, the way B
 **R7.29** What a node does for its peers is bounded per peer. Each peer has a token bucket for the listings it asks for (burst 32, then 1 a second, `serving.listings_rate`), the bodies it asks for (burst 20, then 1 a second, `serving.body_rate`) and the hash-table streams it opens (burst 512, then 32 a second, `dht.query_rate`). Peers that failed admission share one more bucket per protocol on top of their own (listings and bodies: burst 64, then 4 a second; hash table: burst 1,024, then 64 a second, `serving.strangers_rate`). A peer past its budget is refused at once with a reason, never left to time out. Listings and bodies are each answered in a fixed number of slots (16, one kept for a newcomer; 4 per peer, `serving.slots`); an ask waits at most 2 seconds (`serving.slot_wait`) for one and is then refused. A free slot goes to the waiting peer that paid this node for the most bodies within the hour, and the newcomer's slot to a waiting peer that hasn't paid, in turn. *(client)* (spec §82)
 
 *Informative.* Why a peer follows R7.29. The budgets protect the node that applies them: without them one peer, or many keys made for free, could take every answer it can make. A refusal at once lets the asker try another provider. Ranking slots by payment, as BitTorrent unchokes peers that reciprocate, serves first the peers that pay, and the newcomer's slot lets a new payer start. A node that sets other budgets changes what it serves and binds no other node.
+
+### 7.11 Reading the contracts
+
+**R7.30** A node MUST read the deployment it uses from the chain. From the Settlement its network file names, it walks every contract the deployment is made of, as the chain names them, and refuses the deployment unless each holds the code of the node's own build, leaving out immutables and compiler metadata. A node MUST NOT take a network file's record of the code as proof of it. A node that refuses keeps running, and only what needs Settlement says why it can't.
+
+**R7.31** Each contract the node walks MUST name the others back, the leak verifier MUST be the proof system's own (`fraud.proof_system`) on the pinned leak program, and unbonding MUST be the deployment's fixed value. Code that matches behind the wrong address is refused.
+
+*Informative.* Why a peer follows R7.30 and R7.31. They protect the deposits of the node that applies them. They add no message and change no contract, so a client without them keeps comparing its file's hash, and a conforming deployment passes both. They can't see storage a modified constructor wrote, or the values a deploy chooses.
+
+### 7.12 Links
+
+**R7.32** `unbrowse://<site>` names a site's routes and `unbrowse://<site>/<entry>` names one route, where `<site>` is a plain ASCII domain and `<entry>` is an entry id (R2.18). A node MUST refuse any other link, including one with a port, a login, a query or a fragment.
+
+**R7.33** Opening a link MUST show what it names and do nothing else. A node MUST NOT call a route, pay or use a login because a link was opened. It shows other nodes' routes only as they check under R2.15, and says when it can't check them.
+
+*Informative.* Why a peer follows R7.32 and R7.33. Any page can fire a link at the owner's machine, so a node that acted on one would spend its owner's money for that page. A client that doesn't know the scheme doesn't open the link, and no peer has to agree to anything.
+
+### 7.13 Keeping serves
+
+**R7.34** A node that fetched and keeps a route SHOULD serve the route's signed listing and publish a provider record for its site, by default, so a route stays findable while its contributor is offline. It serves a listing only with the body on disk and the listing standing, and stops when the route is delisted or the body is let go. A light node serves none (R1.11).
+
+*Informative.* Why a peer follows R7.34. The serving share pays it for the bodies it serves (R7.6), and the listing is one it already holds. A seeker checks every listing itself (R2.15), so a keeper can neither change one nor make one up. A client without this reads kept listings as it reads any other. A route nobody has fetched still depends on its contributor.
+
 
 
 ## 8. Bounties
@@ -978,9 +1020,9 @@ This chapter fixes how much UNB exists, who holds it at genesis, and the only wa
 
 **R9.27** The pool is UNB's existing public UNB–USDC pool on Arc, named in the Settlement contract at deployment. A deploy names that pool and seeds none of its own. Every swap the protocol makes goes through it: stake top-ups bought by a node, the withheld share of claims and the burn share. Bounties are held and paid in UNB and swap nothing (R8.8). Payments for calls never touch it. *(contract)* (spec §41.1, §70.1 item 7; whitepaper §12)
 
-**R9.28** The public pool charges 4% on every swap, paid to its liquidity providers. That is the pool's own term, not a protocol rule: the protocol names the pool (R9.27) and sets none of its fees. Whether the company instead takes a flat share of UNB volume (D-fee3) is OPEN (owner) (Annex C). (spec §33.1, §35.1, §40.3, §72.2)
+**R9.28** The public pool charges 4% on every swap. That is the pool's own term, not a protocol rule: the protocol names the pool (R9.27) and sets none of its fees. The fee is the trade tax of R9.28a; the company takes no flat share of UNB volume beside it (D-fee3, settled by spec §97) (Annex C). (spec §33.1, §35.1, §40.3, §72.2, §97)
 
-**R9.28a** A trade tax of 4% on UNB trades is PROPOSED. It goes to Unbrowse, to fund the company. Whether it is the fee of R9.28 or on top of it is OPEN (owner). (spec §68.2 item 6)
+**R9.28a** A trade tax of 4% on UNB trades goes to Unbrowse, to fund the company. It is the pool's own fee of R9.28, not a charge on top of it, so a swap pays it once. How the fee reaches Unbrowse is part of the pool's terms (`pool.own_lp`, `pool.seed_lock`, both open). (spec §68.2 item 6, §97)
 
 *Informative.* Buying `k` lots of `N` UNB at once from a pool holding `x` UNB and `y` USDC costs more than `y·kN/(x − kN)`, however the purchase is split, while nobody else trades in between (`UnbLaunch.accepted_ge_bound`, `UnbLaunch.sybil_bonds_cost`, `UnbLaunch.split_buys_cost`). Under the retired bond price (R6.4) this priced many bonds bought at once. Since spec §85 no rule requires a bond of any size, so it bounds only what stake bought in bulk costs; a fake identity is answered by R6.37.
 
@@ -1019,7 +1061,7 @@ This chapter is the constitution: a permanent list, which no deployment of Unbro
 
 ### 10.2 Redeploy-only parameters
 
-**R10.11** These are constants of the immutable contracts and change only with a new deployment that users choose to move to: the fee splits (`fees.*`); the withdrawal delay (`time.withdrawal_delay`); the bond, in UNB, one per wallet and exactly its stake on routes from zero, with no price (`bond.per_wallet`, spec §85); the withheld share (`bond.withheld_share`); the route pool's entry share and check window (`route_pool.*`); the reporter's share, the reveal delay, the backing cap, the mark's length and the accident vote's terms (`fraud.*`); the bounty minimum (`bounty.minimum`) and the respond window (`bounty.respond_window`); the escrow wait (`escrow.wait`); the HTTP domain proof's witnesses, majority, windows, deposits, fee, re-check, seasoning and draw (`domain.*`); the vesting and unbonding periods (`claims.*`); the free-failure cap `ρ` and its floor `N` (`refund.max_fail_rate`, `refund.min_lines`) and its window (`refund.window`); the `burnBatch` caller's margin (`fees.batch_margin`); and the bounty release split (`bounty.builder_share`, `bounty.burn`, `bounty.platform`). *(contract)* (whitepaper §7, §17; spec §70.1 items 2 and 6, §73.1, §73.5)
+**R10.11** These are constants of the immutable contracts and change only with a new deployment that users choose to move to: the fee splits (`fees.*`); the withdrawal delay (`time.withdrawal_delay`); the bond, in UNB, one per wallet and exactly its stake on routes from zero, with no price (`bond.per_wallet`, spec §85); the withheld share (`bond.withheld_share`); the route pool's entry share (`route_pool.entry_share`; its check window `route_pool.check_every` was retired by spec §91); the reporter's share, the reveal delay, the backing cap, the mark's length and the accident vote's terms (`fraud.*`); the bounty minimum (`bounty.minimum`) and the respond window (`bounty.respond_window`); the escrow wait (`escrow.wait`); the HTTP domain proof's witnesses, majority, windows, deposits, fee, re-check, seasoning and draw (`domain.*`); the vesting and unbonding periods (`claims.*`); the free-failure cap `ρ` and its floor `N` (`refund.max_fail_rate`, `refund.min_lines`) and its window (`refund.window`); the `burnBatch` caller's margin (`fees.batch_margin`); and the bounty release split (`bounty.builder_share`, `bounty.burn`, `bounty.platform`). *(contract)* (whitepaper §7, §17; spec §70.1 items 2 and 6, §73.1, §73.5, §91)
 
 **R10.12** A redeploy-only parameter whose status is *launch* or *proposed* MAY be tuned in the pilot and is fixed when the mainnet contracts deploy. One whose status is *open* MUST be set before then. (R0.3; whitepaper Annex B)
 
@@ -1169,6 +1211,8 @@ Every protocol parameter, with its value, status, the date it was decided and th
 | `bond.withheld_share` | 50% | constant | 2026-10-26 | spec §38.3, §85 | share of each USDC claim of a listing wallet withheld, swapped for UNB and staked on the claim's routes (R6.8, R6.9). Since §85 (owner, 2 Nov 2026) the bond is stake only, from zero, with no price or target, so withholding applies to every claim. The priced bond's bond.open, bond.floor, bond.alpha, bond.max_daily_fall, bond.join_window, bond.min_mean_joins, bond.fraud_weight and bond.resize are retired |
 | `bond.per_wallet` | 1 | constant | 2026-10-24 | spec §33, §85 | bonds per wallet, covering all its keys and nodes; the bond is the UNB the wallet has staked on routes, starting at 0 (§85) |
 | `route_pool.entry_share` | 70% | proposed | 2026-10-31 | spec §71.1 item 3 | share of a claimed passed line's contributor share paid to the serving entry's wallet; the rest goes to the route's pool (R6.25) |
+| `route_pool.early_multiplier` | 12 | launch | 2026-11-05 | spec §93 item 2 | pool weight per UNB of earned stake (withheld claims, a builder's bounty part) staked on a route with no paid use yet, fading with the route's paid use (R6.38) |
+| `route_pool.early_halflife` | $693.00 | launch | 2026-11-05 | spec §93 item 2 | route paid use over which the early weight's excess halves (R6.38); 693 USDC halves like e^(-U/1,000 USDC) |
 | `claims.vest` | 14 epochs | proposed | 2026-10-24 | spec §33.2 | claims vest after this many epochs; vested earnings are never clawed back |
 | `claims.unbond` | 30 epochs | proposed | 2026-10-24 | spec §33.2 | unbonding delay after a wallet leaves |
 | `capacity.base` | $2.00 | proposed | 2026-10-24 | spec §33.2 | fees a day any listing wallet may earn |
@@ -1210,15 +1254,15 @@ Every protocol parameter, with its value, status, the date it was decided and th
 | `fraud.quorum` | 20 | proposed | 2026-10-31 | spec §73.5 item 6 | revealed votes, one per identity owner, needed for a majority to find an equivocation accidental and release backers' stake; otherwise the burn stands (R6.34) |
 | `fraud.detector` | not set | open | 2026-10-31 | spec §73.7 item 3 | the pinned credential detector version: open patterns for known key formats plus a randomness threshold, each with a measured false-positive rate; a new version applies to listings after it (R6.15(b), R6.36) |
 | `fraud.proof_system` | not set | open | 2026-10-31 | spec §73.7 item 4 | the zero-knowledge proof system whose verifier contract checks a leak proof without the credential being revealed (R6.15(b)) |
-| `pool.fee` | 4% | launch | 2026-10-24 | spec §33 | the public UNB–USDC pool's own fee per trade, not set by the protocol (R9.28, §72.2) |
+| `pool.fee` | 4% | launch | 2026-10-24 | spec §33 | the public UNB–USDC pool's own fee per trade, not set by the protocol; it is the trade tax (trade_tax), so a swap pays it once (R9.28, §72.2, §97) |
 | `pool.seed_lock` | not set | open | 2026-10-28 | spec §49.1a, §65.5, §68.4 | how long the public launch pool's LP position stays locked; the launchpad's term, not yet written down |
 | `pool.seeding` | existing public pool | launch | 2026-10-31 | spec §68.2 item 5, §70.1 items 1 and 7 | where the public launch pool (allocation.public_pool) trades: UNB's existing public UNB–USDC pool on Arc, named in Settlement by setPool; a deploy seeds none of its own |
 | `pool.own_lp` | not set | open | 2026-10-29 | spec §68.2 item 5, §68.4 | Unbrowse adds its own liquidity pool after launch; when, and how large |
-| `pool.trade_tax` | 4% | proposed | 2026-10-29 | spec §68.2 item 6 | trade tax on every UNB trade (a launch term); goes to Unbrowse (trade_tax_to); whether it is the pool fee above or on top of it is OPEN (§68.4) |
+| `pool.trade_tax` | 4% | launch | 2026-11-05 | spec §68.2 item 6, §97 | trade tax on every UNB trade; goes to Unbrowse (trade_tax_to); it is the pool's own fee (pool.fee above), not a charge on top (§97) |
 | `pool.trade_tax_to` | Unbrowse | launch | 2026-10-29 | spec §68.2 item 6 | where the trade tax goes: to Unbrowse, to fund the company (owner, 29 Oct 2026 21:33 SGT) |
 | `agent.max_fetch` | $0.05 | client | 2026-10-30 | spec §72 item 2 | the owner's maximum for one route fee, skill call or execute price, paid without asking |
 | `agent.auto_stake` | 0 UNB | client | 2026-10-31 | spec §74.1 item 1 | bond the node assigns across the routes its agent paid for, weighted by paid passed uses (R6.35); 0 turns it off, the default until the owner decides (§74.2) |
-| `agent.check_budget` | $0.10 | client | 2026-10-31 | spec §74.1 item 5 | most the node spends an epoch on check fetches for routes its agent picked to verify but doesn't use (R6.35) |
+| `agent.check_budget` | $0.10 | client | 2026-10-31 | spec §74.1 item 5, §91 | most the node spends an epoch on one-time initial checks of routes its agent picks to stake on (R6.35); never on scheduled refresh fetches, which spec §91 retired |
 | `agent.key_cap` | $5.00 | client | 2026-11-01 | spec §76.1 item 2 | cap per epoch on the agent key the app creates for its node as it joins (R1.20): 100 fetches at agent.max_fetch; the owner can raise it |
 | `launch.pilot_agents` | 1,000 | proposed | 2026-10-19 | spec Annex E | agents in the closed pilot, most in light mode (about) |
 | `launch.pilot_length` | not set | open | 2026-10-26 | spec Annex E | length of the closed pilot (whitepaper Annex E sketches eight weeks and lists the length as open) |
@@ -1263,6 +1307,8 @@ Parameters and the Lean definitions and theorems in `formal/` that use them.
 | `vesting.lock_long` | `UnbLaunch.treasury2_release_bounds`, `UnbLaunch.locked_releases_nothing` |
 | `fees.contributor` | `Unb.split_conserves` |
 | `fees.server` | `UnbLaunch.free_failure_costs_nothing` |
+| `fees.skill_author` | `Unb.call_split_conserves` |
+| `fees.skill_burn` | `Unb.call_burn_at_least_twentieth` |
 | `fees.smallest_unit` | `Unb.bounty_dust_line_never_counts` |
 | `refund.min_lines` | `UnbLaunch.fresh_payer_free_failures` |
 | `refund.max_fail_rate` | `UnbLaunch.fail_backstop_whatever_estimate`, `UnbLaunch.free_failures_bounded`, `UnbLaunch.over_cap_failure_pays_in_full` |
@@ -1271,6 +1317,8 @@ Parameters and the Lean definitions and theorems in `formal/` that use them.
 | `bond.withheld_share` | `Unb.withhold_pays_at_least_half`, `UnbPool.stake_withhold_pays_half`, `UnbPool.stake_fill_is_halves` |
 | `bond.per_wallet` | `UnbPool.fresh_bond_zero`, `UnbPool.stake_bond_forfeit` |
 | `route_pool.entry_share` | `UnbPool.pool_split_conserves`, `UnbPool.entry_share_at_least` |
+| `route_pool.early_multiplier` | `UnbPool.early_mult_bounds`, `UnbPool.early_flat_is_pro_rata` |
+| `route_pool.early_halflife` | `UnbPool.early_mult_antitone`, `UnbPool.early_weight_split` |
 | `liveness.penalty_cap` | `UnbLaunch.penalty`, `UnbLaunch.penalty_le`, `UnbLaunch.downEpochs`, `UnbLaunch.down_month` |
 | `liveness.detection_lag` | `UnbLaunch.downEpochs`, `UnbLaunch.down_month` |
 | `bounty.builder_share` | `Unb.bounty_shares_cover`, `Unb.bounty_self_dealing_loses`, `Unb.bounty_rerelease_conserves`, `Unb.bounty_needs_named_call`, `Unb.bounty_unnamed_call_releases_nothing`, `Unb.bounty_one_line_one_stake`, `Unb.bounty_declined_never_released`, `Unb.bounty_reopened_pair_never_repaid`, `Unb.bounty_prereopen_void` |
@@ -1324,7 +1372,7 @@ Settled by spec §68: the team line is 8%, locked 3 months, and the treasury 5% 
 
 ### C.3 D-fee3: the company's share of UNB volume
 
-On 24 October 2026 the owner decided the company takes a flat share of all UNB trading volume as revenue. The pool rule (R9.28) pays its fee to liquidity providers in proportion to the liquidity they supply. The two are not reconciled. Since payments moved to USDC (spec §41), UNB volume comes only from bond buys, burn swaps, cash-outs and trading (bounties swap nothing since spec §80), and the company's main income is the platform share of fees. Recorded conflict of interest: a fee on UNB volume must never be a reason to route payments through UNB. Under spec §68.2 item 6 the proposed 4% trade tax goes to Unbrowse, which is such a share; whether it replaces R9.28's fee to liquidity providers is OPEN (owner). (spec §35.1, §40.3, §41.4; CONSOLIDATION.md)
+On 24 October 2026 the owner decided the company takes a flat share of all UNB trading volume as revenue. The pool rule (R9.28) pays its fee to liquidity providers in proportion to the liquidity they supply. The two are not reconciled. Since payments moved to USDC (spec §41), UNB volume comes only from bond buys, burn swaps, cash-outs and trading (bounties swap nothing since spec §80), and the company's main income is the platform share of fees. Recorded conflict of interest: a fee on UNB volume must never be a reason to route payments through UNB. Under spec §68.2 item 6 the 4% trade tax goes to Unbrowse, which is such a share. Settled by spec §97 (5 November 2026): the trade tax is the pool's own fee (R9.28), not a charge on top, and it replaces the flat share. (spec §35.1, §40.3, §41.4, §97; CONSOLIDATION.md)
 
 ### C.4 Onboarding at the alternative budget (retired 31 October 2026)
 
@@ -1334,7 +1382,7 @@ Retired by spec §70.1 item 6: the reserve no longer pays onboarding, so it has 
 
 - How UNB's genesis supply is held today against the lines of R9.3, and in which wallets; disclosed before the opening (R11.6).
 - The pilot's length (`launch.pilot_length`), and whether it runs on testnet before mainnet (R11.3).
-- The trade tax's relation to the pool fee; Unbrowse's own liquidity (`pool.own_lp`); the reserve-derived caps (spec §68.3, §68.4).
+- Unbrowse's own liquidity (`pool.own_lp`); the reserve-derived caps (spec §68.3, §68.4). (The trade tax's relation to the pool fee was settled by spec §97: it is the pool fee.)
 
 ### C.6 Retired: capability bounties
 
