@@ -104,7 +104,7 @@ contract Breaks {
         if (!MerkleProof.verifyCalldata(proof, v.receiptsRoot, settlement.lineLeaf(line))) revert BadProof();
         (address contributor,, uint256 fee,) = settlement.entry(line.entryId);
         if (contributor == address(0)) revert UnknownEntry();
-        if (line.amount == 0 || line.amount < fee) revert NotCounting();
+        if (!Vouchers.counts(line.amount, fee)) revert NotCounting();
         if (contributor == v.payer) revert OwnEntry();
         route = settlement.entryRoute(line.entryId);
     }

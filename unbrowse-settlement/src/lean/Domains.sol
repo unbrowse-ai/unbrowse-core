@@ -557,8 +557,8 @@ contract Domains is ReentrancyGuard {
     ///      seat it can't answer from. The draw has no list of the wallet's routes, and walking one for every probe would
     ///      let a witness price a draw out of its block; stake staked since and not yet checked reads here and is refused
     ///      at `commit`, the exact test.
-    function _onRoutes(LeanSettlement s, address w) private view returns (uint256) {
-        RouteStakes st = s.stakes();
+    function _onRoutes(address w) private view returns (uint256) {
+        RouteStakes st = settlement.stakes();
         return st.assigned(w) - st.cooling(w);
     }
 
@@ -709,7 +709,7 @@ contract Domains is ReentrancyGuard {
             if (!W.on || W.changed > asked || at >= pledge) continue;
             if (_drawn(ws, n, w) || _drawn(first, WITNESSES, w)) continue;
             if (w == r.by || w == r.wallet || w == firstBy || _linked(w, r.by) || _linked(w, r.wallet)) continue;
-            if (_onRoutes(settlement, w) < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
+            if (_onRoutes(w) < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
             r.pledges[n] = uint128(pledge);
             ws[n++] = w;
         }

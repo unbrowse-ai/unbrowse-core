@@ -97,7 +97,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     struct AgentKey {
         uint256 capPerEpoch; // zero means never authorised
         uint64 expiry; // unix seconds; zero means it does not expire
-        bool revoked;
         // First voucher epoch the contract refuses, stored as revocation epoch + 1, so zero
         // stays "never revoked". Vouchers for earlier epochs remain claimable (PRD US-004).
         uint64 revokedAt;
@@ -114,7 +113,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice A listed entry, live while `live` holds. `route` is the route it serves, whose pool its lines feed (rule
-    ///         1); zero means the entry's own id. Every entry names a site (`domainHash`): there are no skills (Lewis, 8
+    ///         1); it is zero only for an entry never credited, whose route reads as its own id (`entryRoute`). Every entry names a site (`domainHash`): there are no skills (Lewis, 8
     ///         November 2026).
     struct Entry {
         address contributor;
@@ -495,7 +494,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             }
         }
         // A key that signed under a grant still standing stays the payer's party; one revoked must sign again.
-        _agents[msg.sender][agent] = AgentKey(capPerEpoch, expiry, false, 0, k.used && !k.revoked);
+        _agents[msg.sender][agent] = AgentKey(capPerEpoch, expiry, 0, k.used && k.revokedAt == 0);
         emit AgentAuthorized(msg.sender, agent, capPerEpoch, expiry);
     }
 
@@ -531,8 +530,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     function revokeAgent(address agent) external {
         AgentKey storage k = _agents[msg.sender][agent];
         if (k.capPerEpoch == 0) revert NotAuthorized();
-        if (k.revoked) revert AgentRevokedKey();
-        k.revoked = true;
+        if (k.revokedAt != 0) revert AgentRevokedKey();
         k.revokedAt = epoch() + 1;
         emit AgentRevoked(msg.sender, agent);
     }
@@ -551,7 +549,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         returns (uint256 capPerEpoch, uint64 expiry, bool revoked, uint256 spentThisEpoch)
     {
         AgentKey storage k = _agents[payer][agent];
-        return (k.capPerEpoch, k.expiry, k.revoked, _claimed[payer][agent][epoch()]);
+        return (k.capPerEpoch, k.expiry, k.revokedAt != 0, _claimed[payer][agent][epoch()]);
     }
 
     /// @notice Whether `agent` is `payer`'s party now (R1.3): a key the payer granted, not revoked or expired, that has
@@ -559,7 +557,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         nobody; and a revoked or expired key is linked no more.
     function linked(address payer, address agent) external view returns (bool) {
         AgentKey storage k = _agents[payer][agent];
-        return k.used && !k.revoked && (k.expiry == 0 || k.expiry > block.timestamp);
+        return k.used && k.revokedAt == 0 && (k.expiry == 0 || k.expiry > block.timestamp);
     }
 
     /// @notice The first voucher epoch refused after revocation, stored as the revoking epoch + 1;
@@ -640,19 +638,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     function fundBounty(bytes32 route) external nonReentrant returns (uint256 usdcIn, uint256 unbOut) {
         uint256 idle = stakes.idleOf(route);
         if (idle == 0) revert ZeroAmount();
-        (usdcIn, unbOut) = _toBounty(route, idle);
-        stakes.takeIdle(route, usdcIn);
-    }
-
-    /// @dev Buys UNB with at most `usdcMax` of this contract's USDC (`_buy`) and adds it to `route`'s bounty fund. The
-    ///      one path USDC takes to a route's bounty: the repair slice will use it too (rule 7, not built).
-    function _toBounty(bytes32 route, uint256 usdcMax) private returns (uint256 usdcIn, uint256 unbOut) {
         address b = bounties;
         if (b == address(0)) revert NotAuthorized();
-        (usdcIn, unbOut) = _buy(usdcMax);
+        (usdcIn, unbOut) = _buy(idle);
         unb.safeTransfer(b, unbOut);
         IBounties(b).fund(route, unbOut);
         emit BountyFunded(route, usdcIn, unbOut);
+        stakes.takeIdle(route, usdcIn);
     }
 
     // ─────────────────────────────────────────────────────────────── the burn (R4.6)
@@ -876,8 +868,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (err != ECDSA.RecoverError.NoError || signer != v.agent) revert BadSignature();
 
         AgentKey storage k = _agents[v.payer][v.agent];
-        (, uint64 expiry) = termsFor(v.payer, v.agent, v.epoch);
-        Vouchers.Refusal why = Vouchers.refusal(k.capPerEpoch, k.revokedAt, expiry, v.epoch, epochLength, epoch());
+        (uint256 cap, uint64 expiry) = termsFor(v.payer, v.agent, v.epoch);
+        Vouchers.Refusal why = Vouchers.refusal(cap, k.revokedAt, expiry, v.epoch, epochLength, epoch());
         if (why == Vouchers.Refusal.NotAuthorized) revert NotAuthorized();
         if (why == Vouchers.Refusal.Revoked) revert AgentRevokedKey();
         if (why == Vouchers.Refusal.Expired) revert AgentExpired();
@@ -931,7 +923,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         // (R4.33): it may check the route for the entry's contributor and for the payer (R6.27, R6.29), and grows the
         // route's paid use (R6.38). Any other line, a failed one past the cap included, checks nothing.
         uint256 pool = amount * CONTRIB_PCT / 100;
-        bool counts = line.passed && amount != 0 && amount >= feeOf[contributor];
+        bool counts = line.passed && Vouchers.counts(amount, feeOf[contributor]);
         // Its first use by another identity, however it is claimed, opens its credit's window (R2.18). Credit pays nothing
         // now; it names who built the entry, which a bounty pays (docs/STAKE-ROUTES.md §8).
         if (counts && !e.used && v.payer != contributor) {

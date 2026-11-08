@@ -6,6 +6,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
 import {Burn} from "./Burn.sol";
+import {Vouchers} from "./Vouchers.sol";
 import {Breaks} from "./Breaks.sol";
 
 /// @title Bounties: UNB staked on a route that doesn't exist yet, released by the poster's own named call (spec §80, §84)
@@ -425,9 +426,9 @@ contract Bounties is ReentrancyGuard {
         Report storage r = _reports[rid];
         Bounty storage d = _bounty[id];
         if (r.id != id || d.state != State.Open || d.poster != payer || r.entry != entryId || epoch_ < r.at) return;
-        if (!passed || amount == 0 || _status(d, r) != Status.Live) return;
+        if (!passed || _status(d, r) != Status.Live) return;
         (address builder,, uint256 fee, bool live) = settlement.entry(entryId);
-        if (amount < fee) return;
+        if (!Vouchers.counts(amount, fee)) return;
         // A repair bounty releases only once its poster saw the break itself, and never on the broken entry (R8.38).
         // Until then its named calls answer nothing: the report stays live.
         if (d.brk != 0 && (!breaks.confirmedBy(d.brk, payer) || breaks.breakOf(d.brk).entry == entryId)) return;

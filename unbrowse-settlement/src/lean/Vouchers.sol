@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-/// @title When a voucher's key is honoured (R3.13, §27.1)
-/// @notice The one rule a voucher's key is judged by, both when a line is claimed (`LeanSettlement.claimBatch`) and when
-///         a line is shown without being claimed (`Breaks`), so a shown line is held to exactly what a claim is.
+/// @title When a voucher's key is honoured, and when its line counts (R3.13, R4.33, §27.1)
+/// @notice The rules a voucher's key and a line's amount are judged by, both when a line is claimed
+///         (`LeanSettlement.claimBatch`) and when it is shown or named without being claimed (`Breaks`, `Bounties`), so
+///         each is held to exactly what a claim is.
 library Vouchers {
     /// @notice A voucher for epoch e can be claimed, or its line shown, through epoch e + CLAIM_WINDOW.
     uint64 internal constant CLAIM_WINDOW = 1;
@@ -31,5 +32,12 @@ library Vouchers {
         if (expiry != 0 && expiry <= uint256(epoch_) * epochLength) return Refusal.Expired;
         if (now_ < epoch_ || now_ > epoch_ + CLAIM_WINDOW) return Refusal.OutsideWindow;
         return Refusal.None;
+    }
+
+    /// @dev Whether a line of `amount` on an entry whose contributor's fee is `fee` counts (R4.33): it pays more than
+    ///      nothing and at least the fee. A passed line that counts checks a route and grows its paid use; a failed one
+    ///      that counts is evidence of a break (R8.36).
+    function counts(uint256 amount, uint256 fee) internal pure returns (bool) {
+        return amount != 0 && amount >= fee;
     }
 }

@@ -18,8 +18,8 @@ import {Listings} from "./Listings.sol";
 ///           which links a fresh payer wallet to the staker only at the claim (§73.5 item 5);
 ///         - `showChecks`: the checks of a `Listings.showAndClaim`, for its payers.
 ///
-///         It also says whose signature speaks for a wallet (`signedFor`), for Listings. These rules sat in the fraud
-///         court until fraud went (Lewis, 8 November 2026); the digests keep the shape they had there.
+///         It also says whose signature speaks for a wallet (`signedFor`), for Listings. The digests keep the shape
+///         they had when the fraud court held these rules (gone, Lewis, 8 November 2026).
 /// @dev   Made by RouteStakes in its constructor, and the only caller of its `checkFor`. No owner, no admin, no funds.
 contract Checks {
     RouteStakes public immutable stakes;

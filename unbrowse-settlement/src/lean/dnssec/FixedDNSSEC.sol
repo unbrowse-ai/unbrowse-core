@@ -40,7 +40,7 @@ contract FixedDNSSEC is DNSSECImpl {
 
     /// @notice Checks a DNSSEC proof, `abi.encode` of the `RRSetWithSignature[]` `verifyRRSet` takes, and reads the
     ///         wallet the proven record names for `name` (canonical, without the trailing dot), with the inception of
-    ///         the record's signature, for the domain proofs (`Domains.claimEscrow`, R4.14), here for room under EIP-170 there. The
+    ///         the record's signature, for the domain proofs (`Domains.claimEscrow`, R4.14), here for room under EIP-170 in Domains. The
     ///         verifier's own reason is passed on when it refuses.
     function walletOf(bytes memory name, bytes calldata proof) external view returns (address wallet, uint32 inception) {
         bytes memory rrs;
