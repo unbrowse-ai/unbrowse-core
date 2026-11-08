@@ -108,7 +108,7 @@ links again.
 
 - **Not the network.** The node joins with its own wallet whether or not a wallet is linked; linking changes nothing
   about what it shares (`link::on_network_since`).
-- **Cash out** sends available earnings to the linked wallet (`chain::withdraw_vested_to`); with none linked they stay
+- **Cash out** sends available earnings to the linked wallet (`chain::withdraw_earned_to`); with none linked they stay
   in the node's own wallet.
 - **Your telemetry account.** While telemetry is on, a linked node tells the site `node_started`, `owner_linked` and
   `owner_unlinked`, each signed by the node's key and carrying the owner's link, so the site counts only events a
