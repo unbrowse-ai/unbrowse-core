@@ -274,7 +274,7 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
       open
       onOpenChange={(o) => !o && onClose()}
       title={live ? route.what : `List ${route.what}`}
-      description={live ? undefined : "Nothing up front: your security hold fills from your earnings."}
+      description={live ? undefined : "Nothing up front. Its fees go to the stake on it: stake on it to earn from it."}
       footer={
         <>
           {live && (
@@ -299,7 +299,7 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
       <div className="flex items-center justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-0.5">
           <span className="type-label font-medium text-text-1 data">{fee > 0 ? `${usd3(fee)} a fetch${auto ? ", following demand" : ""}` : "$0.010 a fetch to start"}</span>
-          {fee > 0 && <span className="type-body-sm text-text-2 data">You earn {usd3(fee * 0.55)} a passed fetch</span>}
+          {fee > 0 && <span className="type-body-sm text-text-2 data">{usd3(fee * 0.55)} a passed fetch to the route's stakers</span>}
         </div>
         <Button size="sm" variant="secondary" onClick={() => { onClose(); window.location.hash = "money"; }}>Change on Money</Button>
       </div>

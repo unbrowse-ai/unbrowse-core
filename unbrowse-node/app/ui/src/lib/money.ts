@@ -1,5 +1,5 @@
 // Figures as the screens show them. On the main path money is dollars ($): USDC is one dollar each, and works underneath.
-// The security hold is UNB points, never given a dollar value made up (PRD FR-5b asks for the pool's time-weighted
+// Stake is UNB points, never given a dollar value made up (PRD FR-5b asks for the pool's time-weighted
 // price). Under Advanced, amounts may be shown in their own currency, named beside them.
 
 const fixed = (n: number, d: number) => n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -59,7 +59,7 @@ export function short(addr: string) {
   return addr.length > 12 ? `${addr.slice(0, 6)}…${addr.slice(-4)}` : addr;
 }
 
-/** What a cash-out did. The node answers an empty transaction when nothing had vested yet: nothing was sent. */
+/** What a cash-out did. The node answers an empty transaction when nothing was earned yet: nothing was sent. */
 export function cashedOut(tx: string): string {
   return tx ? "Sent." : "Nothing was ready to cash out yet.";
 }

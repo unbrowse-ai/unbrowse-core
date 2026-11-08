@@ -29,7 +29,7 @@ const canned = .{
     .{ .routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/api/v1/crates?q={q}\",\"root\":\"crates.io\",\"inputs\":[{\"name\":\"q\",\"secret\":false,\"default\":null}],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}," ++
         "{\"id\":\"r2\",\"site\":\"www.npmjs.com\",\"what\":\"search npm packages\",\"method\":\"GET\",\"path\":\"/search?q={q}\",\"root\":\"www.npmjs.com\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":3,\"passed\":1,\"last_ms\":311,\"last_at\":1,\"last_error\":\"the target answered, but not in the recorded shape\"},\"listing\":null}]" },
     .{ .sites, "[{\"host\":\"crates.io\",\"walked\":1},{\"host\":\"unbrowse.ai\",\"walked\":null}]" },
-    .{ .wallet, "{\"address\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"earned\":{\"entries\":1.5,\"holding\":0.25,\"lines\":12,\"by_day\":[[20745,0.5],[20746,1.25]]}}" },
+    .{ .wallet, "{\"address\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"earned\":{\"pool\":1.5,\"holding\":0.25,\"lines\":12,\"pooled\":6.6,\"by_day\":[[20745,0.5],[20746,1.25]]}}" },
 };
 
 fn load(a: *App) void {
@@ -267,7 +267,7 @@ test "an expired agent key says so on Money" {
     try std.testing.expect(t.containsText("Expired: this key is refused"));
 }
 
-test "a cash-out with nothing vested doesn't read as sent" {
+test "a cash-out with nothing earned doesn't read as sent" {
     const cashedOut = @import("app.zig").cashedOut;
     try std.testing.expectEqualStrings("Nothing was ready to cash out yet.", cashedOut("\"\""));
     try std.testing.expectEqualStrings("Sent.", cashedOut("\"0xabc\""));
@@ -1079,7 +1079,7 @@ test "a node that can't start yet says the one amount that starts it; sharing is
 }
 
 const money_empty = "{\"balance\":\"0.00\",\"available_to_spend\":\"0.00\",\"needed_to_start\":\"0.80\",\"add_funds_url\":\"https://unbrowse.ai/fund/#node=0x1234567890abcdef1234567890abcdef12345678&chain=5042002&min=0.80&nonce=n1\",\"payments\":\"open\"," ++
-    "\"parts\":{\"at_address\":\"0.00\",\"kept_for_fees\":\"0.00\",\"deposit\":\"0.00\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\",\"on_hold\":\"0.00\",\"security_hold\":\"0.00\"}}";
+    "\"parts\":{\"at_address\":\"0.00\",\"kept_for_fees\":\"0.00\",\"deposit\":\"0.00\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\",\"staked\":\"0\"}}";
 
 test "the node's address shows and copies with no Settlement deployed, from Money's Advanced, the sidebar and Already have USDC?" {
     const a = try std.testing.allocator.create(App);
@@ -1138,8 +1138,9 @@ test "the price dialog quotes the split the node states, fees in USDC" {
     a.open(.pricing);
     a.fields[0].set("0.5");
     t.settle(1);
-    try std.testing.expect(t.containsText("60% comes to you, 20% to the site, 5% to the nodes that serve it, 10% to the platform and 5% is a network fee"));
-    try std.testing.expect(t.containsText("You earn 0.3000 USDC"));
+    try std.testing.expect(t.containsText("60% goes to the stake on the route, 20% to the site, 5% to the nodes that serve it, 10% to the platform and 5% is a network fee"));
+    try std.testing.expect(t.containsText("Each passed fetch puts 0.3000 USDC into the route's stake pool"));
+    try std.testing.expect(!t.containsText("comes to you"));
     try std.testing.expect(!t.containsText("UNB a fetch"));
 }
 
@@ -1329,12 +1330,12 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
     try std.testing.expectEqualStrings("earn_from_use {\"on\":false,\"budget_unb\":null}", a.store.lastLog());
 }
 
-const earnings_some = "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
-    "\"serving\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
-    "\"verifying\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0.0033,\"held\":0}," ++
-    "\"vesting\":0.0165,\"withdrawable\":0}";
+const earnings_some = "{\"serving\":{\"earned\":0.00055,\"uncollected\":0}," ++
+    "\"staking\":{\"earned\":0.0165,\"uncollected\":0.0033}," ++
+    "\"positions\":{\"earned\":0,\"uncollected\":0}," ++
+    "\"withdrawable\":0.01705,\"withdrawn\":0}";
 
-test "earnings show your routes, verifying and serving apart, and one tap collects what waits in the pools" {
+test "earnings show staking, serving and positions apart, and one tap collects what waits in the pools" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -1348,24 +1349,41 @@ test "earnings show your routes, verifying and serving apart, and one tap collec
     a.money_advanced = true;
     a.store.put(.earnings, earnings_some);
     t.settle(1);
-    try std.testing.expect(t.hasText("From your routes"));
-    try std.testing.expect(t.hasText("From verifying"));
-    try std.testing.expect(!t.hasText("From serving"));
+    try std.testing.expect(t.hasText("From staking"));
+    try std.testing.expect(t.hasText("From serving"));
+    try std.testing.expect(!t.hasText("From positions"));
+    try std.testing.expect(!t.hasText("From your routes"));
     try std.testing.expect(t.hasText("0.0165"));
-    try std.testing.expect(t.containsText("Every payout is on hold for 14 days"));
+    try std.testing.expect(t.containsText("paid in full with nothing on hold"));
+    try std.testing.expect(!t.containsText("on hold for 14 days"));
     try t.clickText("Collect 0.0033 USDC");
     try std.testing.expectEqualStrings("collect_earnings {}", a.store.lastLog());
-    // Collected, and serving that paid: its row shows; nothing to collect now.
-    a.store.put(.earnings, "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165},\"verifying\":{\"earned\":0.0033,\"vesting\":0.0033},\"serving\":{\"earned\":0.00055,\"vesting\":0.00055},\"vesting\":0.02035,\"withdrawable\":0}");
+    // Both Cash out buttons (the summary's and this panel's) withdraw what is earned, in full.
+    a.store.put(.money, "{\"earnings\":{\"available\":\"0.02\",\"staked\":\"1200\"}}");
     t.settle(1);
-    try std.testing.expect(t.hasText("From serving"));
-    try std.testing.expect(t.hasText("0.0006") or t.hasText("0.0005"));
+    try std.testing.expect(t.hasText("1200"));
+    try t.clickText("Cash out");
+    try std.testing.expectEqualStrings("withdraw_earned {}", a.store.lastLog());
+    // Collected, and a position that paid: its row shows, and its fees still to collect join the button.
+    a.store.put(.earnings, "{\"serving\":{\"earned\":0.00055,\"uncollected\":0},\"staking\":{\"earned\":0.0198,\"uncollected\":0},\"positions\":{\"earned\":0.001,\"uncollected\":0.0002},\"withdrawable\":0,\"withdrawn\":0.0204}");
+    t.settle(1);
+    try std.testing.expect(t.hasText("From positions"));
+    try std.testing.expect(t.containsText("0.0000 USDC available, 0.0204 cashed out"));
+    a.store.running_n = 0;
+    try t.clickText("Collect 0.0002 USDC");
+    try std.testing.expectEqualStrings("collect_earnings {}", a.store.lastLog());
+    // Nothing to collect and nothing to cash out: neither button sends.
+    a.store.put(.money, "{\"earnings\":{\"available\":\"0.00\",\"staked\":\"1200\"}}");
+    a.store.put(.earnings, "{\"serving\":{\"earned\":0.00055,\"uncollected\":0},\"staking\":{\"earned\":0.0198,\"uncollected\":0},\"positions\":{\"earned\":0.0012,\"uncollected\":0},\"withdrawable\":0,\"withdrawn\":0.0204}");
+    a.store.running_n = 0;
+    t.settle(1);
     const before = a.store.log.items.len;
     _ = t.clickText("Collect") catch {};
+    _ = t.clickText("Cash out") catch {};
     try std.testing.expectEqual(before, a.store.log.items.len);
 }
 
-test "the security hold and verifying are explained where their controls are, under Advanced" {
+test "stake and earning from use are explained where their controls are, under Advanced" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -1379,10 +1397,13 @@ test "the security hold and verifying are explained where their controls are, un
     try std.testing.expect(!t.hasText("Staked on routes"));
     a.money_advanced = true;
     t.settle(1);
-    try std.testing.expect(t.hasText("Security hold"));
+    try std.testing.expect(t.hasText("Stake"));
     try std.testing.expect(t.hasText("Staked on routes"));
-    try std.testing.expect(t.containsText("Your security hold is the UNB points you stake on routes, behind your identity."));
-    try std.testing.expect(t.containsText("Stake you take off a route cools for 30 days, still in the hold, then comes back to you."));
+    try std.testing.expect(!t.hasText("Security hold"));
+    try std.testing.expect(t.containsText("Your stake is the UNB points you put on routes."));
+    try std.testing.expect(t.containsText("Nothing can take your stake."));
+    try std.testing.expect(t.containsText("Stake you take off a route cools for one epoch, then comes back to you."));
+    try std.testing.expect(!t.containsText("fraud"));
     try std.testing.expect(!t.hasText("Add to the hold"));
     try std.testing.expect(!t.containsText("Join price"));
     try std.testing.expect(!t.containsText("Delegate"));
@@ -1390,10 +1411,12 @@ test "the security hold and verifying are explained where their controls are, un
     a.go(.settings);
     a.settings_advanced = true;
     t.settle(1);
-    try std.testing.expect(t.containsText("Stake is hold put on a route."));
-    try std.testing.expect(t.containsText("share 30% of what its learner earns"));
+    try std.testing.expect(t.containsText("A route's stakers share its contributor fees, by stake"));
+    try std.testing.expect(t.containsText("its stake cools for one epoch"));
     try std.testing.expect(t.containsText("spending at most $0.25 a day on checks"));
-    try std.testing.expect(t.containsText("all its backers together lose at most 10 times the fraudster's own bond"));
+    try std.testing.expect(t.containsText("its only risk is a route losing its demand"));
+    try std.testing.expect(!t.containsText("fraud"));
+    try std.testing.expect(!t.containsText("security hold"));
 }
 
 test "before the account's permission runs out, Money's Advanced asks to renew it in one step" {
@@ -1438,12 +1461,12 @@ fn loadReal(a: *App) void {
     }
 }
 
-const real_earnings = "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
-    "\"serving\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
-    "\"verifying\":{\"earned\":0.0033,\"vesting\":0.0033,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
-    "\"vesting\":0.0198,\"withdrawable\":0}";
+const real_earnings = "{\"serving\":{\"earned\":0,\"uncollected\":0}," ++
+    "\"staking\":{\"earned\":0.0165,\"uncollected\":0.0033}," ++
+    "\"positions\":{\"earned\":0,\"uncollected\":0}," ++
+    "\"withdrawable\":0.0165,\"withdrawn\":0}";
 
-test "the wallet's earnings and the verifying explanation, as a node answers them (snapped with UNB_SNAP_DIR)" {
+test "the wallet's earnings and the earn-from-use explanation, as a node answers them (snapped with UNB_SNAP_DIR)" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -1462,7 +1485,7 @@ test "the wallet's earnings and the verifying explanation, as a node answers the
     loadReal(a);
     t.settle(1);
     try std.testing.expect(t.hasText("Earnings"));
-    try std.testing.expect(t.hasText("From your routes"));
+    try std.testing.expect(t.hasText("From staking"));
     snap(&t, "wallet-earnings");
     a.go(.settings);
     a.settings_advanced = true;

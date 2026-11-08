@@ -112,7 +112,7 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
         defer cell.end();
         if (r.broken()) look.status(c, .fail, "Last call failed") //
         else if (ch != null and ch.?.live) look.status(c, .ok, if (ch.?.held) "Listed, held here" else "Listed") //
-        else if (ch != null and ch.?.listed) look.status(c, .idle, "Delisted, unbonding") //
+        else if (ch != null and ch.?.listed) look.status(c, .idle, "Delisted") //
         else if (r.yours) look.status(c, .idle, "Acts as you") //
         else look.status(c, .idle, "Yours only");
     }
@@ -279,7 +279,7 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
     const split = wallet.split;
     const d = kit.dialog(c, "list", &a.dialog_open, .{
         .title = if (live) r.what else c.print("List {s}", .{r.what}),
-        .description = if (live) c.print("Agents pay your node's fee per detail fetch that passes. {d}% comes to you, {d}% to the site, {d}% to the nodes that serve it.", .{ split.contributor, split.site, split.serving }) else "Listing lets other agents find this route, fetch its recipe and pay your node's fee for it. You put nothing in up front: your one security hold fills from your earnings. It never buys ranking.",
+        .description = if (live) c.print("Agents pay your node's fee per detail fetch that passes. {d}% goes to the stake on the route, {d}% to the site, {d}% to the nodes that serve it.", .{ split.contributor, split.site, split.serving }) else "Listing lets other agents find this route, fetch its recipe and pay your node's fee for it. Nothing up front. Its fees go to the stake on it: stake on it to earn from it.",
         .ok = "",
         .cancel = "",
         .width = 500,
@@ -290,7 +290,7 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
         defer row_.end();
         const col = ui.div(c).column().grow().gap(2);
         look.label(c, if (n > 0) c.print("${s} a fetch, your node's fee", .{fmt.usdcd(fa, n, 3)}) else "Your node has no fee yet");
-        look.small(c, if (n > 0) c.print("Every route you list is priced the same{s}. You earn ${s} each time an agent's fetch passes; a failed call is never charged.", .{ if (wallet.pricing.auto) ", following demand" else "", fmt.usdcd(fa, n * split.contributor / 100, 4) }) else "Set one on Money, under Advanced; it prices every route you list.");
+        look.small(c, if (n > 0) c.print("Every route you list is priced the same{s}. Each passed fetch puts ${s} into the route's stake pool; a failed call is never charged.", .{ if (wallet.pricing.auto) ", following demand" else "", fmt.usdcd(fa, n * split.contributor / 100, 4) }) else "Set one on Money, under Advanced; it prices every route you list.");
         col.end();
         if (look.secondary(c, "Change on Money", .{})) {
             a.close();
@@ -302,7 +302,7 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
         defer row_.end();
         const w = ui.div(c).column().grow().gap(2);
         look.label(c, "Hold this route for the network");
-        look.small(c, c.print("Your node keeps the body and serves it, earning the {d}% serving share; your one security hold backs it, and holding locks nothing.", .{split.serving}));
+        look.small(c, c.print("Your node keeps the body and serves it, earning the {d}% serving share. Holding locks nothing.", .{split.serving}));
         w.end();
         if (look.secondary(c, if (ch.?.held) "Stop holding" else "Hold it", .{ .loading = a.store.isBusy("hold") })) a.store.actWith(.close, "hold", "hold_route", .{ .id = r.id, .on = !ch.?.held });
     }

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { cashedOut } from "./money";
 
-test("a cash-out with nothing vested doesn't read as sent", () => {
+test("a cash-out with nothing earned doesn't read as sent", () => {
   expect(cashedOut("")).toBe("Nothing was ready to cash out yet.");
   expect(cashedOut("0xabc")).toBe("Sent.");
 });

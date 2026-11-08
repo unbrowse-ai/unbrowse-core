@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 
 /** What the owner never needs to touch, folded away (spec §75.1): the node's key and address, its identity, agent keys,
- *  the recovery phrase and the bond's controls. Closed until the owner opens it. */
+ *  the recovery phrase and the stake's controls. Closed until the owner opens it. */
 export function Advanced({ children }: { children: ReactNode }) {
   return (
     <details className="group flex flex-col gap-4 border-t border-hair pt-4">

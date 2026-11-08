@@ -66,7 +66,7 @@ pub fn view(a: *App, c: *ui.Context) void {
 fn earned(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const w = a.store.get(.wallet);
-    const p = look.panel(c, "Earned", if (a.chainUp()) "From your routes other agents use" else "Waiting for payments");
+    const p = look.panel(c, "Earned", if (a.chainUp()) "From serving and from stake on routes" else "Waiting for payments");
     defer p.end();
     look.panelBody(c);
     const b = look.pad(c).gap(16);
@@ -75,8 +75,9 @@ fn earned(a: *App, c: *ui.Context) void {
     {
         const r = ui.div(c).row().wFull().gap(16).itemsEnd();
         defer r.end();
-        look.stat(c, "", c.print("${s}", .{fmt.usdcd(fa, e.entries + e.holding, 2)}), "", c.print("{s} paid uses, all time", .{fmt.count(fa, e.lines)}), true);
-        look.stat(c, "As contributor", c.print("${s}", .{fmt.usdcd(fa, e.entries, 2)}), "", "", false);
+        // A lister's entries are paid nothing themselves: their lines' contributor share goes to their routes' pools.
+        look.stat(c, "", c.print("${s}", .{fmt.usdcd(fa, e.holding + e.pool, 2)}), "", "All time", true);
+        look.stat(c, "From staking", c.print("${s}", .{fmt.usdcd(fa, e.pool, 2)}), "", "", false);
         look.stat(c, "As the serving node", c.print("${s}", .{fmt.usdcd(fa, e.holding, 2)}), "", "", false);
     }
     if (a.store.err(.wallet)) |msg| if (w == null and !a.store.keychain) look.small(c, msg);
@@ -90,7 +91,7 @@ fn earned(a: *App, c: *ui.Context) void {
             labels[i] = fmt.day(fa, d[0] * 86400);
         }
         look.bars(c, vals, labels, 110);
-    } else look.body(c, c.print("Nothing earned yet. Routes your agents learn can be listed on My routes; each passed fetch another agent pays for earns you {d}% of the fee.", .{(if (w) |x| x.split else @import("../types.zig").Split{}).contributor}));
+    } else look.body(c, "Nothing earned yet. You earn by serving routes, and from stake on the routes your agents use (Settings).");
 }
 
 fn learned(a: *App, c: *ui.Context) void {
@@ -181,9 +182,9 @@ fn notice(a: *App, c: *ui.Context) void {
     const b = look.pad(c);
     defer b.end();
     ui.text(c, if (std.mem.eql(u8, s.share_routes, "all"))
-        "Each route your node learns is listed on the network once it has run, so other agents can fetch it and you earn its fee. Nothing of your session goes with it."
+        "Each route your node learns is listed on the network once it has run, so other agents can fetch it and pay its fee. Nothing of your session goes with it."
     else
-        "Once your agents keep using a route, your node lists it on the network, so other agents can fetch it and you earn its fee. Nothing of your session goes with it.", .{ .size = 13.5, .wrap = true });
+        "Once your agents keep using a route, your node lists it on the network, so other agents can fetch it and pay its fee. Nothing of your session goes with it.", .{ .size = 13.5, .wrap = true });
     look.small(c, "Turn it off, or keep one route off, in Settings and Routes.");
     const r = ui.div(c).row().gap(8);
     defer r.end();

@@ -29,7 +29,7 @@ export function Leaderboard() {
             <TableHead className="text-end">Entries listed</TableHead>
             <TableHead className="text-end">Paid fetches</TableHead>
             <TableHead className="text-end">Sites</TableHead>
-            <TableHead className="text-end">Earned</TableHead>
+            <TableHead className="text-end">Into pools</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -52,7 +52,7 @@ export function Leaderboard() {
                   <TableCell className="text-end data">{count(r.entries)}</TableCell>
                   <TableCell className="text-end data">{count(r.lines)}</TableCell>
                   <TableCell className="text-end data">{count(r.sites)}</TableCell>
-                  <TableCell className="text-end data">{usd3(r.earned)}</TableCell>
+                  <TableCell className="text-end data">{usd3(r.pooled)}</TableCell>
                 </TableRow>
               );
             })

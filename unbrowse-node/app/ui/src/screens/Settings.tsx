@@ -167,9 +167,9 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
   );
 }
 
-/** The one earning switch (spec §74, §75.3, §76.1 item 3): "Earn from routes I use" turns on verifying by use. Sharing
- *  your own routes earns with no switch; this is the step that puts part of the bond at risk, so the risk is said
- *  before it is turned on. The budget starts at 0 and the node never picks one: turning the switch on asks for it, and
+/** The one earning switch (spec §74, §75.3, §76.1 item 3): "Earn from routes I use" stakes on the routes the agents
+ *  use. A route's contributor fees go to the stake on it, so this is how the owner earns from routes, its own listed
+ *  ones included; what the stake risks is said before it is turned on. The budget starts at 0 and the node never picks one: turning the switch on asks for it, and
  *  nothing is saved until the owner gives a budget above 0 (`earn_from_use`). The node stakes only UNB it holds
  *  unstaked. */
 function EarnSection({ settings: s }: { settings: SettingsData }) {
@@ -180,7 +180,7 @@ function EarnSection({ settings: s }: { settings: SettingsData }) {
   const on = budget > 0;
   const [asking, setAsking] = useState(false);
   const [typed, setTyped] = useState("");
-  const bond = w.data?.bond ?? 0;
+  const staked = w.data?.staked ?? 0;
   const n = Number(typed.trim());
   const ok = typed.trim() !== "" && Number.isFinite(n) && n > 0;
   const turnOn = async () => {
@@ -192,13 +192,13 @@ function EarnSection({ settings: s }: { settings: SettingsData }) {
   return (
     <Section title="Earn from routes I use">
       <ul className="flex list-disc flex-col gap-1 ps-5 type-body-sm text-text-2">
-        <li>Your node stakes part of your security hold on the routes your agents pay for, more on the ones they use most. Stake is hold put on a route.</li>
-        <li>Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, checked as a side effect of use as frequent and recent users stake on routes that work.</li>
-        <li>A route your agents stop using drops out; its stake cools for 30 days before it is free again.</li>
+        <li>Your node stakes UNB points on the routes your agents pay for, more on the ones they use most, up to your budget.</li>
+        <li>Every paid use is a check of that exact recipe. A route's stakers share its contributor fees, by stake, from the epoch after they first check it.</li>
+        <li>A route your agents stop using drops out; its stake cools for one epoch before it is free again.</li>
         <li>Your agent may also check routes it doesn't use, spending at most {usd(s.check_budget_usdc ?? 0.1)} a day on checks.</li>
       </ul>
-      <Status status="warn">
-        You answer for recipes you checked. If one is proven fraud, your stake on that route can be taken, and all its backers together lose at most 10 times the fraudster's own bond. Your account is marked for 90 days, and its pool earnings meanwhile are burned. A broken or slow route never costs stake; only fraud does.
+      <Status status="idle">
+        Stake the node puts on routes your agents use earns a share of those routes' fees. Nothing can take it: its only risk is a route losing its demand, so it earns less. Taking it off cools it one epoch.
       </Status>
       <ToggleRow
         label="Earn from routes I use"
@@ -216,21 +216,21 @@ function EarnSection({ settings: s }: { settings: SettingsData }) {
         <div className="flex items-end gap-2">
           <Field
             className="flex-1"
-            label="Most of your security hold to stake"
+            label="Most UNB points to stake"
             suffix="UNB points"
             inputMode="numeric"
             autoFocus
             value={typed}
             onChange={(e) => setTyped(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && void turnOn()}
-            hint={bond > 0 ? `Your security hold: ${amount(bond, { decimals: 0 })} UNB points` : undefined}
+            hint={staked > 0 ? `Staked on routes now: ${amount(staked, { decimals: 0 })} UNB points` : undefined}
           />
           <Button disabled={!ok} onClick={() => void turnOn()}>Turn on</Button>
         </div>
       )}
       {on && (
         <Field
-          label="Most of your security hold to stake"
+          label="Most UNB points to stake"
           suffix="UNB points"
           inputMode="numeric"
           defaultValue={String(budget)}
