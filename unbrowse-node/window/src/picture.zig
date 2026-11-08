@@ -26,8 +26,26 @@ pub const Picture = struct {
     want_seq: f64 = 0,
     want_settled: bool = false,
     inflight: bool = false,
+    /// Moved on by `clear`: a picture fetched before it is of what was cleared, and is dropped.
+    gen: u32 = 0,
 
     pub fn deinit(p: *Picture) void {
+        p.free();
+    }
+
+    /// Nothing shown and nothing wanted: another site's page is about to be.
+    pub fn clear(p: *Picture) void {
+        p.free();
+        p.walk.len = 0;
+        p.want.len = 0;
+        p.seq = 0;
+        p.want_seq = 0;
+        p.settled = false;
+        p.want_settled = false;
+        p.gen +%= 1;
+    }
+
+    fn free(p: *Picture) void {
         if (p.bgra.len > 0) p.gpa.free(p.bgra);
         p.bgra = &.{};
     }
@@ -46,12 +64,13 @@ pub const Picture = struct {
     }
 
     /// Fetches the newest picture on a background thread, if it isn't shown
-    /// and none is on its way (a later one is fetched when it lands).
+    /// and none is on its way (a later one is fetched when it lands; after one
+    /// that failed, at the node's next word of a picture).
     pub fn fetch(p: *Picture, net: ?*api.Net, redraw: Redraw) void {
         const n = net orelse return;
         if (p.inflight or !p.stale()) return;
         const job = p.gpa.create(Job) catch return;
-        job.* = .{ .pic = p, .net = n, .redraw = redraw, .walk = p.want, .seq = p.want_seq, .settled = p.want_settled };
+        job.* = .{ .pic = p, .net = n, .redraw = redraw, .walk = p.want, .seq = p.want_seq, .settled = p.want_settled, .gen = p.gen };
         p.inflight = true;
         const t = std.Thread.spawn(.{ .stack_size = 1 << 20 }, Job.run, .{job}) catch {
             p.inflight = false;
@@ -63,7 +82,7 @@ pub const Picture = struct {
 
     /// Takes decoded pixels as the picture of `walk`.
     pub fn put(p: *Picture, walk: []const u8, seq: f64, settled: bool, bgra: []u8, w: u32, h: u32) void {
-        p.deinit();
+        p.free();
         p.walk.set(walk);
         p.seq = seq;
         p.settled = settled;
@@ -92,6 +111,7 @@ const Job = struct {
     walk: Text,
     seq: f64,
     settled: bool,
+    gen: u32,
     bgra: []u8 = &.{},
     w: u32 = 0,
     h: u32 = 0,
@@ -114,9 +134,14 @@ const Job = struct {
         const job: *Job = @ptrCast(@alignCast(ctx));
         const p = job.pic;
         p.inflight = false;
+        // The Browser screen moved to another site while this was out: its page is not this one.
+        if (job.gen != p.gen) {
+            if (job.bgra.len > 0) p.gpa.free(job.bgra);
+            job.bgra = &.{};
+        }
         if (job.bgra.len > 0) p.put(job.walk.get(), job.seq, job.settled, job.bgra, job.w, job.h);
-        // A newer picture was told of meanwhile: fetch it now.
-        if (job.bgra.len > 0) p.fetch(job.net, job.redraw);
+        // A newer picture was told of meanwhile (or another site's): fetch it now.
+        if (job.bgra.len > 0 or job.gen != p.gen) p.fetch(job.net, job.redraw);
         job.redraw.f(job.redraw.ctx);
         p.gpa.destroy(job);
     }
@@ -183,4 +208,26 @@ test "a frame decodes to its pixels" {
     try std.testing.expectEqual(@as(u32, 640), d.w);
     try std.testing.expectEqual(@as(usize, d.w * d.h * 4), d.bgra.len);
     try std.testing.expectError(error.NotImage, decode(std.testing.allocator, "not a picture"));
+}
+
+test "a picture fetched for the site the Browser screen left is dropped, not shown" {
+    const gpa = std.testing.allocator;
+    const Nop = struct {
+        fn f(_: *anyopaque) void {}
+    };
+    var ctx: u8 = 0;
+    var p: Picture = .{ .gpa = gpa };
+    defer p.deinit();
+    p.want.set("walk-old");
+    const job = try gpa.create(Job);
+    job.* = .{ .pic = &p, .net = undefined, .redraw = .{ .ctx = &ctx, .f = Nop.f }, .walk = p.want, .seq = 1, .settled = false, .gen = p.gen };
+    job.bgra = try gpa.alloc(u8, 4);
+    job.w = 1;
+    job.h = 1;
+    p.inflight = true;
+    // The owner moves to another site before the old site's picture lands.
+    p.clear();
+    Job.done(job);
+    try std.testing.expect(p.texture() == null);
+    try std.testing.expect(!p.inflight);
 }
