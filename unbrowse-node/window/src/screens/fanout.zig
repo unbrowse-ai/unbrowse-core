@@ -31,9 +31,8 @@ pub fn view(a: *App, c: *ui.Context, width: f32) void {
     const box = ui.div(c).column().wFull().bg(c.theme.surface).border(x.frame).rounded(12).clip();
     defer box.end();
     {
-        const head = ui.div(c).row().wFull().px(16).h(44).gap(10).itemsCenter();
+        const head = look.sheetHead(c, "Calls");
         defer head.end();
-        ui.text(c, "Calls", .{ .size = 14, .weight = .semibold });
         ui.text(c, "Straight to the site's own API, many at once", .{ .size = 12.5, .color = x.text3 });
         ui.spacer(c);
         if (out > 0) look.status(c, .running, c.print("{d} in flight", .{out})) else if (!b.empty()) look.status(c, if (b.failedCount() > 0) .warn else .ok, "Answered") else look.status(c, .idle, "Idle");

@@ -120,9 +120,8 @@ fn page(a: *App, c: *ui.Context, site: []const u8, b: types.HandsBrowser) void {
     const box = ui.div(c).column().wFull().bg(c.theme.surface).border(x.frame).rounded(12).clip();
     defer box.end();
     {
-        const head = ui.div(c).row().wFull().px(16).h(44).gap(10).itemsCenter();
+        const head = look.sheetHead(c, site);
         defer head.end();
-        ui.text(c, site, .{ .size = 14, .weight = .semibold });
         const words = ui.div(c).row().grow().minW(0);
         look.mono(c, b.url, x.text3);
         words.end();

@@ -234,9 +234,9 @@ fn does(a: *App, c: *ui.Context) void {
     const p = look.panel(c, "What this node does", "");
     defer p.end();
     look.panelBody(c);
-    toggleRow(c, "Serve agents", c.print("Local API on port {d}", .{a.port()}), !(a.paused()), s != null, a, "paused", true);
+    toggleRow(a, c, "Serve agents", c.print("Local API on port {d}", .{a.port()}), !(a.paused()), s != null, "paused", true);
     look.rule(c);
-    toggleRow(c, "Map while browsing", c.print("{s} sites walked so far", .{fmt.count(fa, @floatFromInt(a.store.list(.sites).len))}), if (s) |x| x.map_while_browsing else true, s != null, a, "map_while_browsing", false);
+    toggleRow(a, c, "Map while browsing", c.print("{s} sites walked so far", .{fmt.count(fa, @floatFromInt(a.store.list(.sites).len))}), if (s) |x| x.map_while_browsing else true, s != null, "map_while_browsing", false);
     look.rule(c);
     {
         const it = look.item(c, "claim", "Collect usage", "Automatically, every minute");
@@ -247,7 +247,9 @@ fn does(a: *App, c: *ui.Context) void {
 }
 
 /// An item with a switch; `inverted` saves the opposite (Serve agents is "not paused").
-pub fn toggleRow(c: *ui.Context, t: []const u8, hint: []const u8, on: bool, enabled: bool, a: *App, setting: []const u8, inverted: bool) void {
+/// A setting as a row of a panel, its switch on the right: greyed while the node's settings aren't in. `inverted` for
+/// a setting the row shows the other way round ("Serve agents" is not paused).
+fn toggleRow(a: *App, c: *ui.Context, t: []const u8, hint: []const u8, on: bool, enabled: bool, setting: []const u8, inverted: bool) void {
     const it = look.item(c, t, t, hint);
     defer it.end();
     it.right();
