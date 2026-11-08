@@ -51,7 +51,8 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     let mut failed = found.iter().find_map(|r| r.wrong_for(&url).map(|w| json!({ "route_id": r.id, "error": format!("an agent judged its answer wrong for this page: {}", w.why) })));
     // The entry whose cached body was just tried, if one was: the network isn't asked for it again.
     let mut tried = Vec::new();
-    // The routes whose calls broke (`call::broken`): what is learned below takes their place (`call::replaced`).
+    // The routes whose calls broke (`call::broken`): purged before the page is learned below, since only routes that
+    // work are kept.
     let mut broke: Vec<store::Route> = Vec::new();
     // A stored route with no inputs cannot answer a different value in the
     // requested page's query, even if its HTTP call returns 200. Older walks
@@ -139,9 +140,8 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
         return Err((StatusCode::FORBIDDEN, why));
     }
-    // The page is learned again from here. A broken route with a place on the network goes first: its listing holds the
-    // id, and what is learned under it is kept only once the listing is gone (`store::keep_learned`).
-    for route in broke.iter().filter(|r| r.listing.is_some()) {
+    // The page is learned from here, and the routes that broke go first.
+    for route in &broke {
         if let Err(e) = super::call::purge(node, route).await {
             eprintln!("   [do] route {} broke and couldn't be purged: {e}", route.id);
         }
@@ -256,10 +256,6 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             // A route that does the goal for the pages older ones were learned on too takes their place.
             for old in superseded(&routes, &goal, &url, &route) {
                 let _ = store::retire_route(&old.id);
-            }
-            // So does it for the routes that broke on the way here: only routes that work are kept.
-            for old in broke.iter().filter(|r| r.listing.is_none()) {
-                super::call::replaced(node, old, &route).await;
             }
             json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })
         }
@@ -1034,10 +1030,10 @@ pub(super) async fn learn_plain(who: &str, url: &str, goal: &str) -> learn::Plai
     tokio::task::spawn_blocking(move || learn::learn_plain(&url, &goal, &who)).await.unwrap_or(learn::Plain::Page(None))
 }
 
-/// Learns `url`'s route for `goal` from scratch, the way `do_goal` learns a page no route does: the url as a plain
-/// request when it answers with data itself, else the page walked in the node's browser. A write is never what a read
-/// is learned as, and a call that answers the same whatever the url's values are takes nothing from them: either is
-/// dropped, and why is said.
+/// Learns `url`'s route for `goal` from scratch, in place of a read route that broke, the way `do_goal` learns a page no
+/// route does: the url as a plain request when it answers with data itself, else the page walked in the node's browser.
+/// What it finds is dropped, and why is said, when it writes (checked before it is ever called), when agents judged it
+/// wrong for the page or named it for something else, or when it answers the same whatever the url's values are.
 pub(super) async fn learn_again(node: &Arc<Node>, a: &Agent, url: &str, goal: &str) -> Result<store::Route, String> {
     let route = match learn_plain(&a.name, url, goal).await {
         learn::Plain::Route(route) => route,
@@ -1047,9 +1043,11 @@ pub(super) async fn learn_again(node: &Arc<Node>, a: &Agent, url: &str, goal: &s
             learn_page(node, &a.name, url, goal).await.map_err(|e| e.to_string())?.0
         }
     };
-    if route.write && unbrowse_learn::goal::only_reads(goal) {
+    // What is learned again stands for a read: a call that writes, by its own label or any step of it, is never kept
+    // or sent for one, whatever the goal's words.
+    if route.write || store::route_writes(&route) {
         let _ = store::drop_learned(&route.id);
-        return Err("the page's read goal only matched a write call".into());
+        return Err("learning the page again only found a call that writes".into());
     }
     // What agents said of a call stands: one they judged wrong for this page, or named for something else, isn't what
     // the page is learned as again.

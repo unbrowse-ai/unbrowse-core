@@ -183,7 +183,7 @@ export type CallResult = {
   bounties?: BountyAsks;
   browser?: boolean;
   session?: "recomputed" | "signed_in" | "browser";
-  relearned?: { route_id: string; was: string; why: string; delisted: boolean };
+  relearned?: { route_id: string | null; was: string; why: string; delisted: boolean };
   network?: {
     entry_id: string;
     content_id: string;
@@ -482,6 +482,7 @@ export type OwnerCallResult = {
   error: string | null;
   possible_commit: boolean;
   retry: Retry | null;
+  session: "recomputed" | "signed_in" | "browser";
 };
 export type OwnerLink = { owner: string | null; waiting: boolean; error: string | null };
 export type OwnerNodes = {

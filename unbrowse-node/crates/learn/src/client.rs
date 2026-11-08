@@ -1251,14 +1251,18 @@ pub fn secure_context(url: &url::Url) -> bool {    if matches!(url.scheme(), "ht
 }
 
 /// Whether an answer says the route no longer reads the site, rather than that the session, the network or the site's
-/// load stood in the way: a status the site refuses the route's request with (any 4xx but a timeout's 408 and a rate
-/// limit's 429), an answer of another shape, a value an earlier answer no longer holds, or a page that isn't the answer
-/// and isn't a challenge. A transport failure, a 5xx, a wall and a step that needs a browser say nothing of the route.
+/// load stood in the way: a status the site refuses the route's request itself with (a 4xx but a timeout's 408, a rate
+/// limit's 429, and the 401 and 403 of a session that is gone), an answer of another shape, or a value an earlier answer
+/// no longer holds. Whatever says the session is gone (`session_gone`) is never this: a node signed out, or walled off
+/// where it calls from, answers so for a route that works. Nor is a transport failure, a 5xx, a wall or a step that
+/// needs a browser.
 pub fn spent_by(e: &ReplayError) -> bool {
+    if session_gone(e) {
+        return false;
+    }
     match e {
         ReplayError::Failed { status, .. } => (400..500).contains(status) && *status != 408 && *status != 429,
-        ReplayError::ShapeMismatch { .. } | ReplayError::SourceMissing { .. } | ReplayError::MissingMinted(_) => true,
-        ReplayError::NotAnAnswer { challenge, .. } => !challenge,
+        ReplayError::ShapeMismatch { .. } | ReplayError::SourceMissing { .. } => true,
         _ => false,
     }
 }
@@ -2329,12 +2333,17 @@ mod tests {
     }
 
     /// Only an answer that says the route no longer reads the site is evidence it is broken: the network, the site's load,
-    /// a rate limit and a wall say nothing of the route, however a fresh walk might mend them.
+    /// a rate limit, a wall and a session that is gone say nothing of the route, however a fresh walk might mend them.
     #[test]
     fn only_an_answer_the_route_cant_read_spends_it() {
         let failed = |status| ReplayError::Failed { step: 0, url: "https://shop.example/api".into(), status, body: String::new() };
-        assert!(spent_by(&failed(404)) && spent_by(&failed(410)) && spent_by(&failed(422)) && spent_by(&failed(403)));
+        assert!(spent_by(&failed(404)) && spent_by(&failed(410)) && spent_by(&failed(422)) && spent_by(&failed(400)));
         assert!(!spent_by(&failed(408)) && !spent_by(&failed(429)) && !spent_by(&failed(500)) && !spent_by(&failed(503)));
+        // A node signed out, or walled off where it calls from, answers so for a route that works.
+        assert!(!spent_by(&failed(401)) && !spent_by(&failed(403)));
+        assert!(!spent_by(&ReplayError::MissingMinted("sid".into())));
+        assert!(!spent_by(&ReplayError::NotAnAnswer { status: 200, why: "a sign-in page".into(), challenge: false }));
+        assert!(!spent_by(&ReplayError::NotAnAnswer { status: 200, why: "a challenge".into(), challenge: true }));
         assert!(!spent_by(&ReplayError::Transport("connection reset".into())));
         assert!(!spent_by(&ReplayError::MissingInput("q".into())));
         assert!(spent_by(&ReplayError::ShapeMismatch { expected: serde_json::json!({}), got: serde_json::json!([]) }));

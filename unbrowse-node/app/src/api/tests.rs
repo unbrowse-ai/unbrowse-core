@@ -1979,8 +1979,8 @@ fn a_route_is_broken_only_on_evidence_and_never_one_that_stands() {
     assert!(!is && said["notes"][0].as_str().is_some_and(|s| s.contains("unbrowse_browse")), "{said}");
 }
 
-/// A broken route is purged before its page is learned again: its record is gone, not set aside where its history could
-/// come back with it. One live on the network is delisted first; while the delist can't go through, the record that
+/// A broken route is purged, and only then its page learned again as a best effort: its record is gone, not set aside
+/// where its history could come back with it. One live on the network is delisted first; while the delist can't go through, the record that
 /// names the entry stays, and nothing is purged.
 #[test]
 fn a_broken_route_is_purged_and_a_listed_one_only_once_delisted() {
@@ -2020,4 +2020,58 @@ fn a_broken_route_is_purged_and_a_listed_one_only_once_delisted() {
     let why = rt.block_on(async move { super::call::purge(&n, &listed).await }).unwrap_err();
     assert!(why.contains("couldn't be delisted"), "{why}");
     assert!(store::load_route("listed").is_some(), "the record naming a live entry stays");
+}
+
+/// A route judged broken is purged, and its page learned again from scratch, which learns the page alone: what the old
+/// route took as inputs isn't known to it. Asked with nothing of the caller's, the new route answers them, and the reply
+/// names both routes. Asked with a value it doesn't take, it is kept once it answers its own page, and not called with
+/// the value, which it would answer with its page's instead.
+#[test]
+fn a_broken_route_is_purged_and_its_page_learned_again() {
+    let home = store::scratch_home("relearn-flow");
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    let port = crate::run::test_site(vec![("/api/items/lamps", 200, "application/json", r#"{"items":[{"id":1,"name":"Desk lamp"}]}"#.to_string())]);
+    let keys = unbrowse_core::MemoryStore::default();
+    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    let (agent, _) = agents::create(&keys, "agent", 1.0, 30, 7791).unwrap();
+    let node = Arc::new(Node {
+        keys: Box::new(keys),
+        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain: chain::Chain::default(),
+        chain_error: std::sync::Mutex::new(None),
+        events: Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    // The route as it was learned: its call moved since, and the page it was learned on still answers.
+    let moved = || {
+        let mut old = item_route(port, "lamps");
+        old.id = "old-items".into();
+        old.graph.steps[0].url = format!("http://127.0.0.1:{port}/api/old/{{path[2]}}");
+        store::save_route(&old).unwrap();
+        old
+    };
+    let relearn = |given: Vec<(&str, &str)>| -> Value {
+        let (n, a, broke) = (node.clone(), agent.clone(), moved());
+        let given: HashMap<String, String> = given.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let failed = json!({ "ok": false, "error": "the site answered 404" });
+        rt.block_on(async move { super::call::relearn(&n, &a, broke, failed, given, Vec::new()).await }).expect("a reply")
+    };
+
+    let r = relearn(vec![]);
+    assert!(store::load_route("old-items").is_none(), "the broken route is purged");
+    let fresh = r["relearned"]["route_id"].as_str().unwrap_or_else(|| panic!("a route learned again: {r}")).to_string();
+    assert_eq!((r["relearned"]["was"].clone(), r["relearned"]["delisted"].clone()), (json!("old-items"), json!(false)));
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert!(r["data"].to_string().contains("Desk lamp"), "{r}");
+    assert!(store::load_route(&fresh).is_some(), "the new route is kept");
+
+    let r = relearn(vec![("item", "chairs")]);
+    assert!(store::load_route("old-items").is_none(), "the broken route is purged");
+    assert_eq!(r["ok"], json!(false), "the caller's value wasn't answered with the page's: {r}");
+    assert_eq!(r["relearned"]["route_id"], json!(fresh), "{r}");
+    assert!(r["notes"][0].as_str().is_some_and(|n| n.contains("doesn't take item") && n.contains("unbrowse_do")), "{r}");
 }
