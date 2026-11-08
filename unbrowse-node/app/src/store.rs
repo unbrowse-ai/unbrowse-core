@@ -1006,7 +1006,7 @@ impl Settings {
 }
 
 /// The gas a top-up leaves in the wallet until the owner says otherwise. A top-up never leaves less than a full claim
-/// batch takes at the gas price then (`chain::claim_reserve`, about 0.15 USDC at 25 gwei), whatever this says.
+/// batch takes at the gas price then (`chain::claim_reserve`, about 0.13 USDC at 25 gwei), whatever this says.
 pub const GAS_RESERVE_USDC: f64 = 0.25;
 
 fn gas_reserve() -> f64 {

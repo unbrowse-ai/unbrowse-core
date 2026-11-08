@@ -793,15 +793,16 @@ fn a_line_too_small_to_pay_for_its_claim_waits() {
 
 #[test]
 fn lines_go_once_they_pay_for_their_gas() {
-    // Lines of 0.05 USDC: a claim of one costs more than a tenth of it; enough of them carry the call's part.
-    let wait = |n: usize| !claim_due(n, 2, 0.05 * n as f64, ARC_PRICE, CLAIM_GAS_SHARE, false);
+    // Lines of 0.04 USDC: a claim of one costs more than a tenth of it; enough of them carry the call's part.
+    let wait = |n: usize| !claim_due(n, 2, 0.04 * n as f64, ARC_PRICE, CLAIM_GAS_SHARE, false);
     assert!(wait(1));
     let first = (1..CLAIM_BATCH).find(|&n| !wait(n)).expect("some batch short of full pays for itself");
     assert!(first > 1 && (first..CLAIM_BATCH).all(|n| !wait(n)), "from {first} lines on, every claim goes");
     let gas = gas_f(U256::from(ARC_PRICE) * U256::from(CLAIM_GAS.of(first, 2)));
-    assert!(gas <= CLAIM_GAS_SHARE * 0.05 * first as f64, "and its gas is within the share: {gas}");
+    assert!(gas <= CLAIM_GAS_SHARE * 0.04 * first as f64, "and its gas is within the share: {gas}");
     assert!(claim_due(1, 2, 1.0, ARC_PRICE, CLAIM_GAS_SHARE, false), "a dear line goes alone");
-    assert!(!claim_due(10, 20, 0.5, ARC_PRICE, CLAIM_GAS_SHARE, false), "a line goes later when it pays many wallets: each costs the claim gas");
+    assert!(claim_due(10, 2, 0.3, ARC_PRICE, CLAIM_GAS_SHARE, false), "ten lines paying two wallets go");
+    assert!(!claim_due(10, 20, 0.3, ARC_PRICE, CLAIM_GAS_SHARE, false), "a line goes later when it pays many wallets: each costs the claim gas");
     assert!(!claim_due(1, 2, 1.0, ARC_PRICE * 100, CLAIM_GAS_SHARE, false), "unless gas is dear too: the price is the chain's");
 }
 
