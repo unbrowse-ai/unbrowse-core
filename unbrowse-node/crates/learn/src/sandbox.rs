@@ -65,6 +65,14 @@ class XHR {
   addEventListener() {}
 }
 const F = spec.fingerprint || {};
+// A page's code often starts its work on the page events, not at parse: keep the listeners and fire them, in the
+// order a browser does (DOMContentLoaded, then load).
+const listeners = {};
+const fire = (type) => {
+  const e = { type };
+  const l = listeners[type];
+  if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} }
+};
 // The page's own network: a fetch it makes while signing is answered by the node (its session, its transport, its
 // rule), never by this process, so the request leaves as the client the token is bound to.
 const net = spec.netPort ? require('net') : null;
@@ -73,7 +81,7 @@ const bridge = (r) => new Promise((resolve) => {
   const s = net.connect(spec.netPort, '127.0.0.1');
   let buf = ''; let done = false;
   const finish = (v) => { if (!done) { done = true; try { s.destroy(); } catch (e) {} resolve(v); } };
-  s.setTimeout(4000);
+  s.setTimeout(2000);
   s.on('connect', () => s.write(JSON.stringify(Object.assign({ token: spec.netToken }, r)) + '\n'));
   s.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) { let v = null; try { v = JSON.parse(buf.slice(0, i)); } catch (e) {} finish(v); } });
   s.on('timeout', () => finish(null));
@@ -304,7 +312,7 @@ const g = {
   OffscreenCanvas: function (w, h) { const c = canvasEl(); if (w) c.width = w; if (h) c.height = h; return c; },
   crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
-  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'complete', location: loc(spec.pageUrl), createElement: create, createTextNode: () => ({}), head: el(), body: el(), documentElement: el(), addEventListener: noop, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), writes: [] },
+  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), createElement: create, createTextNode: () => ({}), head: el(), body: el(), documentElement: el(), addEventListener: noop, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), writes: [] },
   navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 } },
   screen: { width: (F.screen && F.screen.width) || 1920, height: (F.screen && F.screen.height) || 1080, availWidth: (F.screen && F.screen.availWidth) || 1920, availHeight: (F.screen && F.screen.availHeight) || 1055, colorDepth: (F.screen && F.screen.colorDepth) || 24, pixelDepth: (F.screen && F.screen.pixelDepth) || 24 },
   innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 800, devicePixelRatio: F.dpr || 2, screenX: 0, screenY: 0,
@@ -313,7 +321,9 @@ const g = {
   localStorage: store(spec.localStorage), sessionStorage: store(spec.sessionStorage),
   fetch: doFetch,
   XMLHttpRequest: XHR,
-  addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true,
+  addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); },
+  removeEventListener: (t, f) => { const l = listeners[t]; if (l) { const i = l.indexOf(f); if (i >= 0) l.splice(i, 1); } },
+  dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; },
   requestAnimationFrame: (f) => setTimeout(() => f(Date.now()), 16), cancelAnimationFrame: noop,
   matchMedia: () => ({ matches: false, addListener: noop, removeListener: noop, addEventListener: noop, removeEventListener: noop }),
 };
@@ -323,6 +333,10 @@ g.Worker = UbWorker; g.SharedWorker = UbWorker;
 nudge(g.document);
 vm.createContext(g);
 let errors = 0;
+const errs = [];
+// The answer is written on the clock, not after the scripts finish: a chunk that never loads must not cost the call
+// its output (what the page did say so far is the answer).
+setTimeout(() => { process.stdout.write(JSON.stringify({ requests: out, errors, errs })); process.exit(0); }, spec.settleMs);
 (async () => {
   for (const s of scripts) {
     try {
@@ -334,11 +348,17 @@ let errors = 0;
       try {
         if (!/export|import|module/i.test(String(e && e.message))) throw e;
         await loadModule(s.url, String(s.body));
-      } catch (e2) { errors += 1; }
+      } catch (e2) { errors += 1; if (errs.length < 8) errs.push(String((e2 && e2.message) || e2).slice(0, 240)); }
     }
   }
+  // The document is ready, and then loaded: the events a page's own start-up listens for.
+  g.document.readyState = 'complete';
+  fire('DOMContentLoaded');
+  if (typeof g.onload === 'function') { try { g.onload({ type: 'load' }); } catch (e) { errors += 1; } }
+  fire('load');
+  if (typeof g.document.onload === 'function') { try { g.document.onload({ type: 'load' }); } catch (e) { errors += 1; } }
 })();
-setTimeout(() => { process.stdout.write(JSON.stringify({ requests: out, errors })); process.exit(0); }, spec.settleMs);
+
 "#;
 
 fn runtime() -> Option<String> {
@@ -430,11 +450,23 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
             .stdin(std::process::Stdio::null());
         let mut child = cmd.spawn().ok()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms + 5_000);
-        let said = match (listener, net, token.as_deref()) {
+        let said_out = match (listener, net, token.as_deref()) {
             (Some(l), Some(fetch), Some(tok)) => serve(&mut child, l, &out_path, fetch, tok, deadline),
             _ => wait_out(&mut child, &out_path, deadline),
-        }?;
+        };
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [sign] sandbox child output: {:?}", said_out.as_ref().map(String::len));
+        }
+        let said = said_out?;
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            let head: String = said.chars().take(240).collect();
+            eprintln!("   [sign] sandbox raw {} bytes: {head:?}", said.len());
+        }
         let said: serde_json::Value = serde_json::from_str(&said).ok()?;
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            let calls: Vec<&str> = said.get("requests").and_then(|r| r.as_array()).into_iter().flatten().filter_map(|r| r.get("url").and_then(|u| u.as_str())).take(6).collect();
+            eprintln!("   [sign] sandbox: {} errors {:?}; {} calls {:?}", said.get("errors").and_then(|e| e.as_u64()).unwrap_or(0), said.get("errs"), calls.len(), calls);
+        }
         let asked_path = asked.url.path();
         let made = said.get("requests")?.as_array()?.iter().find(|r| {
             let url = r.get("url").and_then(|u| u.as_str()).unwrap_or_default();
@@ -817,6 +849,26 @@ mod tests {
         let signed = sign_with(Some("node"), 1200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-w")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("w-hello"), "{:?}", signed.headers);
+    }
+
+
+    /// A page's code often starts on the page events: the sandbox fires DOMContentLoaded and load, so a producer that
+    /// signs then does sign.
+    #[test]
+    fn a_producer_that_starts_on_page_events_still_signs() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            window.addEventListener('DOMContentLoaded', function () {
+                fetch('/api/search', { method: 'POST', headers: { 'x-d': 'ready' }, body: '{}' });
+            });
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 400, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's signed call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-d")).map(|(_, v)| v.as_str());
+        assert_eq!(got, Some("ready"));
     }
 
     /// A page that makes no call at the path asked for answers nothing: the call then goes to the browser, as it
