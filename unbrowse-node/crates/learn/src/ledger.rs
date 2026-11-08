@@ -4,9 +4,11 @@
 //! write may have changed the site before it failed, and running it again would
 //! buy twice, book twice or send twice. Each write step is a commit mark, read
 //! from the route's own shape rather than declared by hand: the target of a
-//! write route is its commit, and a write step whose answer carried no
-//! `Set-Cookie` is another one (a write that answered with a cookie is the
-//! site's session bookkeeping, not its state).
+//! write route is its commit, and every other write step is one too, whatever
+//! it answered. A write that answered with a cookie may be a sign-in, or it may
+//! be the site's state kept in a cookie (a cart line); its traffic can't tell
+//! which, and sending a cart line twice costs more than a heal that can't sign
+//! in again (the owner's call, audit CRATE-01.3).
 //!
 //! A mark is `NotSent` until its request is about to go out, `Sent` from the
 //! moment it may have reached the site (the site answering at all, or the
@@ -146,9 +148,10 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// The ledger of a route: a read has none; a write route's target is its commit, and every other write step whose
-    /// answer set no cookie is one too — a write that answered with a cookie is the site's session bookkeeping (a
-    /// sign-in), not the route's state change. The target is always marked, whatever else the route holds.
+    /// The ledger of a route: a read has none; every write step is a commit, the route's target among them. A write
+    /// that answered with a cookie in the middle of a route is one too: it may be the site's state kept in a cookie (a
+    /// cart line), and once sent it must never go a second time. The cost, accepted: a heal can't run again a sign-in
+    /// that is such a write, so a call whose later step fails after it is left to the caller.
     pub fn of(graph: &Graph) -> Self {
         Self::of_route(graph, false)
     }
@@ -160,7 +163,7 @@ impl Ledger {
             .steps
             .iter()
             .enumerate()
-            .filter(|(_, step)| writes(step) && !step.sets_cookie)
+            .filter(|(_, step)| writes(step))
             .map(|(n, step)| CommitMark {
                 step: n + 1,
                 method: step.method.clone(),
@@ -168,16 +171,6 @@ impl Ledger {
                 state: MarkState::NotSent,
             })
             .collect();
-        if let Some((n, step)) = graph.steps.iter().enumerate().rfind(|(_, step)| writes(step)) {
-            if !marks.iter().any(|m| m.step == n + 1) {
-                marks.push(CommitMark {
-                    step: n + 1,
-                    method: step.method.clone(),
-                    url: step.url.clone(),
-                    state: MarkState::NotSent,
-                });
-            }
-        }
         if let Some(target) = graph.steps.last().filter(|_| judged) {
             let n = graph.steps.len();
             if !marks.iter().any(|m| m.step == n) {
@@ -328,7 +321,7 @@ mod tests {
         Graph { steps, provisional: false, page_origin: None, ..Graph::default() }
     }
 
-    /// A write route: a session POST that answered with a cookie (not a commit), then the target POST.
+    /// A write route: a session POST that answered with a cookie (a commit too), then the target POST.
     fn write_route() -> Ledger {
         Ledger::of(&graph(vec![
             step(0, "POST", "https://shop.example/api/session", true),
@@ -466,8 +459,8 @@ mod tests {
         assert_eq!(Ledger::of_route(&g, false).marks.len(), 0, "unjudged, nothing changes");
     }
 
-    /// The marks are read from the route's own shape: the target is a commit, a write answering with a cookie is the
-    /// session's, and a read route has none.
+    /// The marks are read from the route's own shape: every write is a commit, one answering with a cookie too, and a
+    /// read route has none.
     #[test]
     fn the_marks_are_read_from_the_route() {
         let ledger = Ledger::of(&graph(vec![
@@ -475,7 +468,7 @@ mod tests {
             step(1, "POST", "https://shop.example/api/orders", false),
             step(2, "GET", "https://shop.example/api/orders/1", false),
         ]));
-        assert_eq!(ledger.marks.iter().map(|m| m.step).collect::<Vec<_>>(), [2]);
+        assert_eq!(ledger.marks.iter().map(|m| m.step).collect::<Vec<_>>(), [1, 2]);
         // A write route whose target did set a cookie still marks the target: the target is the route's commit.
         let ledger = Ledger::of(&graph(vec![
             step(0, "GET", "https://shop.example/app", false),

@@ -101,8 +101,8 @@ pub struct Step {
     /// Some value is computed by page code, so no plain call can make it: the step fails with
     /// `ReplayError::NeedsBrowser`, and a heal's fresh walk is what supplies a value that works for that call.
     pub needs_browser: bool,
-    /// The step's recorded answer set a cookie: the site's session bookkeeping, which a write's answer doing means
-    /// the write was a sign-in rather than the route's own state change.
+    /// The step's recorded answer set a cookie: the site's session bookkeeping, or its state kept in a cookie (a cart
+    /// line). A write that did is ordered as a sign-in, and is still a commit (`ledger::Ledger::of`).
     #[serde(default)]
     pub sets_cookie: bool,
     /// The page sent this call by itself as it loaded, before anything was done on it, and it answered with data:
