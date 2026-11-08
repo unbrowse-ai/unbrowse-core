@@ -76,9 +76,9 @@ fn earned(a: *App, c: *ui.Context) void {
         const r = ui.div(c).row().wFull().gap(16).itemsEnd();
         defer r.end();
         // A lister's entries are paid nothing themselves: their lines' contributor share goes to their routes' pools.
-        look.stat(c, "", c.print("${s}", .{fmt.usdcd(fa, e.holding + e.pool, 2)}), "", "All time", true);
-        look.stat(c, "From staking", c.print("${s}", .{fmt.usdcd(fa, e.pool, 2)}), "", "", false);
-        look.stat(c, "As the serving node", c.print("${s}", .{fmt.usdcd(fa, e.holding, 2)}), "", "", false);
+        look.stat(c, "", fmt.usd(fa, e.holding + e.pool, 2), "", "All time", true);
+        look.stat(c, "From staking", fmt.usd(fa, e.pool, 2), "", "", false);
+        look.stat(c, "As the serving node", fmt.usd(fa, e.holding, 2), "", "", false);
     }
     if (a.store.err(.wallet)) |msg| if (w == null and !a.store.keychain) look.small(c, msg);
     if (e.by_day.len > 0) {

@@ -488,7 +488,7 @@ fn keys(a: *App, c: *ui.Context, m: types.Money) void {
         {
             const cell = look.cellBox(c, key_cols[2]);
             defer cell.end();
-            look.figure(c, c.print("${s}", .{fmt.usdcd(fa, ag.cap_usdc, 2)}), false);
+            look.figure(c, fmt.usd(fa, ag.cap_usdc, 2), false);
         }
         const cell = look.cellBox(c, key_cols[3]);
         defer cell.end();

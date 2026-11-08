@@ -101,7 +101,7 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
     {
         const cell = look.cellBox(c, cols[4]);
         defer cell.end();
-        if (ch != null and ch.?.live) look.figure(c, c.print("${s}", .{fmt.usdcd(fa, ch.?.fee, 3)}), false) else look.figure(c, "Not listed", true);
+        if (ch != null and ch.?.live) look.figure(c, fmt.usd(fa, ch.?.fee, 3), false) else look.figure(c, "Not listed", true);
     }
     {
         const cell = look.cellBox(c, cols[5]);
