@@ -10,6 +10,12 @@ pub const Reply = struct {
     body: []u8,
     /// Status 0 with the node reached: it took the request and something went wrong after. Says nothing of the line.
     unread: bool = false,
+
+    /// A reply the window makes up itself, its text copied into `a`: every body is wiped once read
+    /// (`store.Job.done`), so none may be a string literal, which lives in read-only memory.
+    pub fn said(a: std.mem.Allocator, status: u16, text: []const u8) Reply {
+        return .{ .status = status, .body = a.dupe(u8, text) catch &.{} };
+    }
 };
 
 /// How a try at the node's event line ended.
@@ -93,13 +99,17 @@ pub const Net = struct {
         while (true) : (tries += 1) {
             const r = n.postOnce(a, cmd, body) catch |e| switch (e) {
                 error.Unreachable => {
-                    if (tries >= 40) return .{ .status = 0, .body = @constCast("Can't reach the node on this machine.") };
+                    if (tries >= 40) return .said(a, 0, "Can't reach the node on this machine.");
                     if (tries == 0) n.readPort();
                     n.startNode();
                     n.io.sleep(.fromMilliseconds(250), .awake) catch {};
                     continue;
                 },
-                error.Failed => return .{ .status = 0, .unread = true, .body = @constCast("The node's answer couldn't be read.") },
+                error.Failed => {
+                    var r: Reply = .said(a, 0, "The node's answer couldn't be read.");
+                    r.unread = true;
+                    return r;
+                },
             };
             n.up();
             return r;
@@ -120,12 +130,7 @@ pub const Net = struct {
             .payload = body,
             .response_writer = &out.writer,
             .headers = .{ .content_type = .{ .override = "application/json" }, .authorization = .{ .override = auth } },
-        }) catch |e| return switch (e) {
-            // Only a refused connection is retried: a command that reached the
-            // node (a faucet, a payment) must never run twice.
-            error.ConnectionRefused => error.Unreachable,
-            else => error.Failed,
-        };
+        }) catch |e| return if (retryable(e)) error.Unreachable else error.Failed;
         return .{ .status = @intFromEnum(res.status), .body = out.written() };
     }
 
@@ -266,6 +271,12 @@ pub fn mayStart(found: bool, down_for_s: i64) bool {
     return !found and down_for_s >= grace_s;
 }
 
+/// Whether a failed command may be sent again. Only a refused connection is retried: a command that reached the node
+/// (a faucet, a payment) must never run twice.
+pub fn retryable(e: anyerror) bool {
+    return e == error.ConnectionRefused;
+}
+
 fn field(line: []const u8, comptime name: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, line, name ++ ":")) return null;
     const v = line[name.len + 1 ..];
@@ -311,6 +322,22 @@ test "a node the window found running is never started by it" {
     n.spawned_at = .init(100);
     n.up();
     try std.testing.expect(!n.found.load(.acquire));
+}
+
+test "only a refused connection is sent again: a command that reached the node never runs twice" {
+    try std.testing.expect(retryable(error.ConnectionRefused));
+    try std.testing.expect(!retryable(error.ConnectionResetByPeer));
+    try std.testing.expect(!retryable(error.ConnectionTimedOut));
+    try std.testing.expect(!retryable(error.EndOfStream));
+}
+
+test "a reply the window makes up is its own to wipe" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r: Reply = .said(arena.allocator(), 0, "Can't reach the node on this machine.");
+    // What Job.done does to every reply: a string literal here would fault.
+    std.crypto.secureZero(u8, r.body);
+    try std.testing.expect(std.mem.allEqual(u8, r.body, 0));
 }
 
 test "sse fields" {
