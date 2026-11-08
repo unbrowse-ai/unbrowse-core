@@ -14,13 +14,13 @@ contract GrantedKeysTest is ListingsBase {
     uint256 constant NODE_PK = 0x90DE;
     address node;
     RouteStakes st;
-    Checks court;
+    Checks checker;
 
     function setUp() public override {
         super.setUp();
         node = vm.addr(NODE_PK);
         st = s.stakes();
-        court = st.checks();
+        checker = st.checks();
         vm.prank(alice);
         s.authorizeAgent(node, 1 ether, uint64(block.timestamp + 30 days));
     }
@@ -43,7 +43,7 @@ contract GrantedKeysTest is ListingsBase {
 
     // ── item 1: granted keys sign listings
 
-    /// A listing signed by a key the wallet granted, live, is the wallet's: its entry, its earnings, its bond.
+    /// A listing signed by a key the wallet granted, live, is the wallet's: its entry and its earnings.
     function test_aGrantedKeySignsForTheWalletsIdentity() public {
         Listings.Shown memory x = _postBy(NODE_PK, "sha256:by-a-node", SITE);
         _claimWith(_one(x), _id("sha256:by-a-node"), 10 ether);
@@ -86,17 +86,13 @@ contract GrantedKeysTest is ListingsBase {
         bytes memory lsig = _sig(ALICE_PK, ls.digest(l));
         address someNode = makeAddr("a node of the payer's wallet");
         vm.prank(someNode);
-        court.check(bt.vs[0], bt.sigs[0], bt.lines[0], bt.proofs[0], payer, "", l, lsig, TERMS);
+        checker.check(bt.vs[0], bt.sigs[0], bt.lines[0], bt.proofs[0], payer, "", l, lsig, TERMS);
         (uint64 last,,) = st.checkOf(route, payer);
         assertEq(last, s.epoch(), "the wallet's check, at this epoch");
         // Naming another staker still takes the payer itself, with that staker's signature.
         Batch memory b2 = _batch(_id(CONTENT), 1 ether);
         vm.prank(someNode);
         vm.expectRevert(Checks.NotThePayer.selector);
-        court.check(b2.vs[0], b2.sigs[0], b2.lines[0], b2.proofs[0], someNode, "", l, lsig, TERMS);
+        checker.check(b2.vs[0], b2.sigs[0], b2.lines[0], b2.proofs[0], someNode, "", l, lsig, TERMS);
     }
-
-    // ── item 7: a skill that calls a website
-
-
 }

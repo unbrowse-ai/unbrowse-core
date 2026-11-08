@@ -51,7 +51,7 @@ contract RoutePositionsTest is BountiesBase {
 
     function _checkPositionExpecting(address p, uint256 pk, uint256 id, uint256 signerKey, bytes4 err) internal {
         address w = positions.walletOf(id);
-        Checks court = st.checks();
+        Checks checker = st.checks();
         Paid memory x;
         x.line = LeanSettlement.Line(_ix++, ENTRY_A, _price(), true, new address[](0), 0);
         x.agent = vm.addr(pk);
@@ -60,13 +60,13 @@ contract RoutePositionsTest is BountiesBase {
             p, x.agent, x.epoch, s.claimedOf(p, x.agent, x.epoch) + _price(), 0, 0, s.lineLeaf(x.line)
         );
         (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
-        (uint8 lv, bytes32 lr, bytes32 ls_) = vm.sign(signerKey, court.payerDigest(w, p));
+        (uint8 lv, bytes32 lr, bytes32 ls_) = vm.sign(signerKey, checker.payerDigest(w, p));
         bytes memory link = abi.encode(p, abi.encodePacked(lr, ls_, lv));
         (Listings.Listing memory l, bytes memory lsig) = _listing(builder, ENTRY_A, DOMAIN);
         bytes memory terms = _terms(_price());
         vm.prank(p);
         if (err != bytes4(0)) vm.expectRevert(err);
-        court.check(v, abi.encodePacked(r, ss, sv), x.line, new bytes32[](0), w, link, l, lsig, terms);
+        checker.check(v, abi.encodePacked(r, ss, sv), x.line, new bytes32[](0), w, link, l, lsig, terms);
     }
 
     /// The pool part of a line at the listed price: the whole contributor share (rule 1).
@@ -122,7 +122,7 @@ contract RoutePositionsTest is BountiesBase {
         assertEq(paid, e, "paid at once, in full");
         assertEq(usdc.balanceOf(holder) - before, e, "to the holder, in USDC");
         assertEq(usdc.balanceOf(w), 0);
-        assertEq(_filled(w), STAKE, "no UNB bought into anything");
+        assertEq(_unbHeld(w), STAKE, "no UNB bought into anything");
 
         vm.prank(holder);
         vm.expectRevert(RoutePositions.Nothing.selector);
@@ -243,7 +243,7 @@ contract RoutePositionsTest is BountiesBase {
         before = unb.balanceOf(holder);
         assertEq(positions.withdraw(id), 40 ether, "one epoch later");
         assertEq(unb.balanceOf(holder) - before, 40 ether);
-        assertEq(_filled(w), 60 ether);
+        assertEq(_unbHeld(w), 60 ether);
 
         vm.expectRevert(RoutePositions.NotEmpty.selector);
         positions.burn(id);
@@ -302,7 +302,7 @@ contract RoutePositionsTest is BountiesBase {
         (uint256 pid, address w) = _mint(builder, 1 ether);
         assertEq(_staked(ROUTE_A, w), 1 ether, "only the new UNB");
         assertEq(_staked(ROUTE_A, builder), earned, "the bounty stake didn't move");
-        assertEq(_filled(builder), earned);
+        assertEq(_unbHeld(builder), earned);
 
         // The position's wallet refuses to sign a listing, even one its holder signed for it.
         Listings.Listing memory l = Listings.Listing(

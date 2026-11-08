@@ -414,7 +414,7 @@ contract BreaksTest is BountiesBase {
         assertEq(unb.balanceOf(poster), x, "the poster gets its stake back whole");
         // The owner got no UNB from the bounty: the reporter holds only its own exit, the builder no bounty stake.
         assertEq(unb.balanceOf(stranger), 0);
-        assertEq(_filled(stranger), EXIT, "the reporter has only its own stake back");
+        assertEq(_unbHeld(stranger), EXIT, "the reporter has only its own stake back");
         assertEq(b.held(), 0);
     }
 

@@ -34,7 +34,7 @@ contract MockIdentityRegistry is IIdentityRegistry {
 /// and the means to sign listings, post roots and claim lines on what they list.
 abstract contract ListingsBase is Test {
     uint64 constant EPOCH = 1 days;
-    /// The stake each lister tops up at the start, on a route of its own that nobody calls (`HOME`): its bond.
+    /// The stake each lister tops up at the start, on a route of its own that nobody calls (`HOME`).
     uint256 constant OWN_STAKE = 10 ether;
     uint64 constant UNBOND = 30;
     uint256 constant SEED = 1_000_000 ether;
@@ -104,8 +104,7 @@ abstract contract ListingsBase is Test {
         s.deposit(1_000 ether);
         s.authorizeAgent(agent, 1_000 ether, 0);
         vm.stopPrank();
-        // Each lister tops up a bond of its own, staked on `HOME` (R6.23). Half of every claim of a wallet that lists is
-        // withheld and staked on its routes all the same (R6.8): `earned` counts it with what vests.
+        // Each lister tops up stake of its own on `HOME` (R6.23).
         RouteStakes st_ = s.stakes();
         for (uint256 i; i < 3; ++i) {
             address w = [alice, copier, mallory][i];
@@ -626,8 +625,8 @@ contract ListingsTest is ListingsBase {
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
         Listings.Shown memory c = _postOne(COPIER_PK, "sha256:another");
 
-        // A claim on a listed entry, once to warm what every claim of the epoch writes (the earner's vesting bucket,
-        // the site's escrow, the pool), then measured.
+        // A claim on a listed entry, once to warm what every claim of the epoch writes (the earner's earnings, the
+        // site's escrow, the pool), then measured.
         _listAs(ALICE_PK, "plain-route", SITE, "sha256:plain");
         Batch memory b = _batch(_id("sha256:plain"), 10 ether);
         s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
@@ -922,13 +921,13 @@ contract ListingsErc8004Test is ListingsBase {
 contract ListingsCheckTest is ListingsBase {
     bytes32 route;
     RouteStakes st;
-    Checks court;
+    Checks checker;
 
     function setUp() public override {
         super.setUp();
         route = ls.routeKeyOf("a1b2c3");
         st = s.stakes();
-        court = st.checks();
+        checker = st.checks();
         // Alice's listing of the route is credited and serves lines.
         _claimWith(_one(_postOne(ALICE_PK, CONTENT)), _id(CONTENT), 10 ether);
         // The payer is also a verifier: it stakes on the route, and its lines are its checks.
@@ -965,7 +964,7 @@ contract ListingsCheckTest is ListingsBase {
         st.stakeOn(r, amount);
     }
 
-    function _filled(address w) internal view returns (uint256) {
+    function _unbHeld(address w) internal view returns (uint256) {
         return s.unbOf(w);
     }
 
@@ -1035,7 +1034,7 @@ contract ListingsCheckTest is ListingsBase {
         assertFalse(counts, "nothing under the listed price counted");
         _courtCheck(id, 1 ether, hers, ALICE_PK, real, bytes4(0));
         assertEq(st.checkedAtOf(dusty, payer, id), s.epoch() + 1, "at the listed price: a check");
-        assertEq(court.listedPrice(id, hers, _sig(ALICE_PK, ls.digest(hers)), real), 1 ether);
+        assertEq(checker.listedPrice(id, hers, _sig(ALICE_PK, ls.digest(hers)), real), 1 ether);
     }
 
     /// Terms are read as the node writes them: the description is skipped as a JSON string, escapes and all, so a
@@ -1044,8 +1043,8 @@ contract ListingsCheckTest is ListingsBase {
         bytes memory tricky = bytes(
             '{"description":"fake \\"price\\":{\\"amount\\":\\"1\\"} and a \\\\","price":{"amount":"42","currency":"USDC","kind":"detail_fee"},"response":{"price":{"amount":"0"}}}'
         );
-        assertEq(court.priceOf(tricky), 42);
-        assertEq(court.priceOf(TERMS), 1);
+        assertEq(checker.priceOf(tricky), 42);
+        assertEq(checker.priceOf(TERMS), 1);
         bytes[5] memory bad = [
             bytes('{"description":"a","price":{"amount":"042","currency":"USDC","kind":"detail_fee"},"response":null}'),
             bytes('{"description":"a","price":{"currency":"USDC","kind":"detail_fee"},"response":null}'),
@@ -1054,7 +1053,7 @@ contract ListingsCheckTest is ListingsBase {
             bytes('{"description":"a \\"')
         ];
         for (uint256 i; i < bad.length; ++i) {
-            try court.priceOf(bad[i]) returns (uint256) {
+            try checker.priceOf(bad[i]) returns (uint256) {
                 revert("read a price from bad terms");
             } catch (bytes memory why) {
                 assertEq(bytes4(why), Checks.BadTerms.selector);
@@ -1087,9 +1086,9 @@ contract ListingsCheckTest is ListingsBase {
         bytes memory alSig = _sig(ALICE_PK, ls.digest(al));
         vm.prank(copier);
         vm.expectRevert(Checks.NotThePayer.selector);
-        court.check(v, agentSig, l, new bytes32[](0), copier, stakerSig, al, alSig, TERMS);
+        checker.check(v, agentSig, l, new bytes32[](0), copier, stakerSig, al, alSig, TERMS);
         vm.prank(fresh);
-        court.check(v, agentSig, l, new bytes32[](0), copier, stakerSig, al, alSig, TERMS);
+        checker.check(v, agentSig, l, new bytes32[](0), copier, stakerSig, al, alSig, TERMS);
         assertGt(_pooledOf(_id(CONTENT)), before, "the line paid the payees: the route's pool");
         (uint64 last,,) = st.checkOf(route, copier);
         assertEq(last, e);
@@ -1101,7 +1100,7 @@ contract ListingsCheckTest is ListingsBase {
         bytes memory aliceSig = _sig(ALICE_PK, st.checks().payerDigest(alice, fresh));
         vm.prank(fresh);
         vm.expectRevert(Checks.NotACheck.selector);
-        court.check(v, agentSig, l, new bytes32[](0), alice, aliceSig, al, alSig, TERMS);
+        checker.check(v, agentSig, l, new bytes32[](0), alice, aliceSig, al, alSig, TERMS);
     }
 }
 

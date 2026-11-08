@@ -208,10 +208,6 @@ contract V4UnbPoolForkTest is V4Fork {
             (uint256 got,,) = _buy(sizes[i], q);
             assertEq(got, q, "across initialized ticks");
             vm.revertToState(id);
-            uint256 u = adapter.quoteUsdcIn(q);
-            assertLe(u, sizes[i]);
-            assertGe(adapter.quoteUnbOut(u), q);
-            assertLt(adapter.quoteUnbOut(u - 1), q, "the least USDC that buys it");
         }
         (, int24 after_) = _price();
         assertEq(_liquidity(), l0, "the snapshot put the price back");
@@ -221,26 +217,6 @@ contract V4UnbPoolForkTest is V4Fork {
         (, int24 moved) = _price();
         assertGt(moved, base + 9 * s, "the largest buy ran past both positions");
         vm.revertToState(id2);
-    }
-
-    /// The least USDC that buys a given UNB: at that, the swap pays at least that much; a unit less, it doesn't.
-    function test_quoteUsdcInIsTheLeastThatBuysIt() public {
-        uint256[6] memory outs = [uint256(1), 1e15, 3.3e18, 1e21, 7.77e22, 5e24];
-        for (uint256 i; i < outs.length; ++i) {
-            uint256 u = adapter.quoteUsdcIn(outs[i]);
-            assertLt(u, type(uint256).max);
-            assertGe(adapter.quoteUnbOut(u), outs[i]);
-            if (u > 1) assertLt(adapter.quoteUnbOut(u - 1), outs[i]);
-            uint256 id = vm.snapshotState();
-            (uint256 got,,) = _buy(u, outs[i]);
-            assertGe(got, outs[i]);
-            vm.revertToState(id);
-        }
-    }
-
-    function test_quoteUsdcInIsMaxWhenThePoolCantPay() public view {
-        assertEq(adapter.quoteUsdcIn(unb.balanceOf(address(manager)) * 2), type(uint256).max);
-        assertEq(adapter.quoteUsdcIn(0), 0);
     }
 
     function test_dustBuysNothing() public view {
@@ -284,9 +260,6 @@ contract V4UnbPoolForkTest is V4Fork {
         g = gasleft();
         adapter.quoteUnbOut(10e6);
         emit log_named_uint("quoteUnbOut gas", g - gasleft());
-        g = gasleft();
-        adapter.quoteUsdcIn(1e21);
-        emit log_named_uint("quoteUsdcIn gas", g - gasleft());
     }
 
     function _price() internal view returns (uint160 sqrtP, int24 tick) {

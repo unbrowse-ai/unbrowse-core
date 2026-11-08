@@ -9,10 +9,8 @@ import {PosMerkle} from "../utils/PosMerkle.sol";
 import {ListingsBase} from "./Listings.t.sol";
 
 /// Drives listings the ways the network does: three contributors post roots holding listings of two contents (copies
-/// among them), in blocks some roots share; anyone shows them, in any order, alone or with a claim; anyone corrects a
-/// credit; and a copier writes a content's id with `listEntry` before or after it is credited. The handler keeps the
-/// earliest place shown for each content and who signed it, and what each wallet was owed by the claims it was
-/// credited for.
+/// among them), in blocks some roots share; anyone shows them, in any order, alone or with a claim; and anyone corrects
+/// a credit. The handler keeps the earliest place shown for each content and who signed it.
 contract ListingsHandler is Test {
     uint256 constant AGENT_PK = 0xA11CE;
 
@@ -30,16 +28,14 @@ contract ListingsHandler is Test {
     uint64[2] public bestBlock;
     uint256[2] public bestIndex;
     address[2] public bestSigner;
-    /// What each wallet was owed as contributor: 55% of every line claimed while it held the credit.
-    mapping(address => uint256) public owed;
     uint256 public claims;
     /// Claims that carried a posted listing, and how many of those landed. A carried claim names the content its listing
     /// lists, so each must land: a run of random calls may hold none at all, and that says nothing about the contract.
     uint256 public carriedChances;
     uint256 public carriedClaims;
     uint256 public corrections;
-    /// Set when the contract did what it must not: a correction or a listEntry it should have refused went through, or
-    /// one it should have taken was refused. A handler's own revert is dropped by the fuzzer, so breaches are recorded.
+    /// Set when the contract did what it must not: a correction it should have refused went through, or one it should
+    /// have taken was refused. A handler's own revert is dropped by the fuzzer, so breaches are recorded.
     string public breach;
     uint256 nextIndex;
     uint256 nonce;
@@ -150,8 +146,6 @@ contract ListingsHandler is Test {
         try ls.showAndClaim(shown, new bytes[](shown.length), vs, sigs, lines, proofs) {
             nextIndex += 1;
             if (shown.length == 1) _saw(shown[0]);
-            (address paid,,,) = s.entry(_id(c));
-            owed[paid] += amount * 55 / 100;
             claims += 1;
             if (shown.length == 1) carriedClaims += 1;
         } catch {}
@@ -207,7 +201,7 @@ contract ListingsInvariants is ListingsBase {
     }
 
     /// earliest-shown-is-credited: each content is credited to the first listing shown at the earliest place shown, and
-    /// Settlement pays that listing's signer.
+    /// Settlement names that listing's signer as the entry's contributor.
     /// forge-config: default.invariant.runs = 64
     /// forge-config: default.invariant.depth = 40
     function invariant_theEarliestListingShownIsCredited() public view {
@@ -222,7 +216,7 @@ contract ListingsInvariants is ListingsBase {
             assertEq(leaf, h.bestIndex(c));
             assertEq(who, h.bestSigner(c));
             (address e,,,) = s.entry(id);
-            assertEq(e, who, "Settlement pays whom Listings credits");
+            assertEq(e, who, "Settlement names whom Listings credits");
         }
     }
 
@@ -230,7 +224,7 @@ contract ListingsInvariants is ListingsBase {
     /// never paid for the entry's lines: their contributor share is the route's pool's.
     /// forge-config: default.invariant.runs = 64
     /// forge-config: default.invariant.depth = 40
-    function invariant_eachWalletEarnsOnlyWhatItWasCreditedFor() public view {
+    function invariant_creditPaysNothing() public view {
         assertEq(h.breach(), "");
         address[4] memory ws = [alice, copier, mallory, h.copier()];
         for (uint256 i; i < 4; ++i) {

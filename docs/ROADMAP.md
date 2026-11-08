@@ -307,7 +307,7 @@ Already done in the same spirit:
   `testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys`, `test_http_aWitnessThatLeftCannotAnswer`,
   `test_http_aWitnessWithoutItsAnswerDepositIsNotDrawn` and the rest of `test_http_*`, with
   `test_domains_settlementRefusesDomainsThatNameAnother`. Invariants in `DomainsInvariants.t.sol`:
-  `invariant_settlementUsdcEqualsItsLiabilities`, `invariant_witnessingNeverTouchesABond`,
+  `invariant_settlementUsdcEqualsItsLiabilities`, `invariant_witnessingNeverTouchesStake`,
   `invariant_theBacklogMovesOnlyOnDnssec`, `invariant_escrowIsWhatAccruedLessWhatWasReleased` and
   `invariant_domainsHoldsExactlyTheOpenDeposits`. Node: `witness.rs` `a_file_names_one_wallet_or_none`,
   `a_witness_fetches_only_public_hosts_over_https` and the Anvil test

@@ -31,8 +31,8 @@ contract BookHarness {
         _bk.check(r, w, via, M, H, e);
     }
 
-    function stake(bytes32 r, address w, uint256 a, uint256 bond, uint64 e) external returns (uint256 over) {
-        return _bk.stake(r, w, a, a, false, bond, e);
+    function stake(bytes32 r, address w, uint256 a, uint256 held, uint64 e) external returns (uint256 over) {
+        return _bk.stake(r, w, a, a, false, held, e);
     }
 
     function unstake(bytes32 r, address w, uint256 a, uint64 e, uint64 coolUntil) external {
@@ -204,8 +204,8 @@ contract RoutePoolTest is Test {
 
     /// Any order of stakes, unstakes, checks by serving and by paying, claims, takes and epoch closes, including long
     /// idle stretches, pays each staker what a loop over every claim pays it, and the route's counted stake is exactly
-    /// the stake whose checks still hold (R6.26, R6.27, `UnbVerify.lapsed_earns_nothing`).
-    function testFuzz_checksAndLapsesMatchTheModel(uint256 seed) public {
+    /// the checked stake still on it (R6.26, R6.27, spec §91).
+    function testFuzz_checksMatchTheModel(uint256 seed) public {
         uint64 e = 10;
         for (uint256 step; step < 60; ++step) {
             seed = uint256(keccak256(abi.encode(seed, step)));
@@ -237,7 +237,7 @@ contract RoutePoolTest is Test {
         }
     }
 
-    // ─────────────────────────────────────────── checks and lapses (R6.27)
+    // ─────────────────────────────────────────── checks (R6.27, spec §91)
 
     /// Stake counts from the close of the epoch of its first check and keeps counting until it is taken off (R6.27,
     /// spec §91): there is no timer and no refresh to pay for.
@@ -262,7 +262,7 @@ contract RoutePoolTest is Test {
         assertTrue(counts, "checked: it never lapses");
         assertEq(earned, 4 ether, "the four claims while it counted, nothing else");
         (uint64 last, uint64 first) = b.seen(R, w[0], VIA);
-        assertEq(first, 101, "the epoch of its first check through the entry (R6.31)");
+        assertEq(first, 101, "the epoch of its first check through the entry (R8.36)");
         assertEq(last, 101);
 
         b.unstake(R, w[0], 10 ether, 2000, 2000 + UNBOND);
@@ -320,7 +320,7 @@ contract RoutePoolTest is Test {
         assertEq(b.line(R, 1 ether, BUILDER, address(0xDEAD), VIA, 8), 1 ether, "the payer's stake counts");
     }
 
-    // ─────────────────────────────────────────── cooling (R6.31)
+    // ─────────────────────────────────────────── cooling (R6.24)
 
     /// Stake taken off stops counting at once and stays assigned for `claims.unbond` epochs; then it is freed.
     function test_stakeTakenOffCoolsThenIsFreed() public {
@@ -340,7 +340,6 @@ contract RoutePoolTest is Test {
         assertEq(b.stake(R2, w[0], 3 ether - 1, 4 ether, 2 + UNBOND), 0, "freed, it stakes again with no top-up");
     }
 
-    /// Assigned stake, cooling included, never exceeds the bond across routes (R6.24).
     /// Stake past what the wallet holds, across routes, cooling included, is what its stakeOn takes in as a top-up
     /// (R6.23): the books say exactly how much.
     function test_stakePastWhatIsHeldIsTheTopUpAcrossRoutes() public {
@@ -351,7 +350,7 @@ contract RoutePoolTest is Test {
         assertEq(b.stake(R, w[0], 1, 5 ether + 1, 2), 1, "cooling stake still counts against what it holds");
     }
 
-    // ─────────────────────────────────────────── the forfeits (R6.16, R6.31)
+    // ─────────────────────────────────────────── who a line checks (R6.27, §73.5 item 2)
 
     /// A line paid by its own contributor checks nothing, and an unpriced line checks only the serving contributor
     /// (§73.5 item 2).

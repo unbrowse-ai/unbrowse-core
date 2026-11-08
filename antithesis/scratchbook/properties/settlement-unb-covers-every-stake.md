@@ -17,7 +17,7 @@ than it, or a bounty in its name, put in.
   and by `bounty(..., from, ...)`, which takes a failed route's bounty stake back to the bounties and lowers `unbOf`.
 - The UNB that `burnBatch` and `fundBounty` buy is burned or sent on to the bounties in the same call, so it never
   counts here. The route stakes hold no UNB (`invariant_theRouteStakesHoldNoUnb`).
-- Forge form: `Invariants.t.sol` `invariant_settlementUnbCoversEveryBond` (`bonded()` sums `unbOf`).
+- Forge form: `Invariants.t.sol` `invariant_settlementUnbCoversEveryStake` (`unbHeld()` sums `unbOf`).
 
 ## Instrumentation
 

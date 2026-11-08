@@ -4,31 +4,9 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {Bond} from "../../src/lean/Bond.sol";
 
-/// @notice The capacity and the route pool's running sum (R6.26), fuzzed against the proof theorems in
-///         `formal/UnbEconomy.lean` §4 and `formal/UnbPool.lean`. There is no bond, withholding, vesting or forfeit
-///         (Lewis, 8 November 2026), and their math is gone with them.
+/// @notice The route pool's running sum (R6.26), fuzzed against the proof theorems in `formal/UnbPool.lean`. There is
+///         no bond, withholding, vesting or forfeit (Lewis, 8 November 2026), and their math is gone with them.
 contract BondTest is Test {
-    uint256 constant BPS = 10_000;
-
-    // ── capacity (proofs capacity_ignores_stake, capacity_monotone) ──
-    function testFuzz_capacityIgnoresStake(uint96 k0, uint16 gamma, uint96 clean, uint96 s, uint96 s2) public pure {
-        // Stake is not an argument; capacity cannot depend on it.
-        assertEq(Bond.capacity(k0, gamma, clean), Bond.capacity(k0, gamma, clean));
-        s;
-        s2;
-    }
-
-    function testFuzz_capacityMonotone(uint96 k0, uint16 gamma, uint96 c, uint96 c2) public pure {
-        vm.assume(c <= c2);
-        assertLe(Bond.capacity(k0, gamma, c), Bond.capacity(k0, gamma, c2));
-    }
-
-    function test_capacity_33_2() public pure {
-        // $2/day + 0.2 (2000 bps) of clean fees.
-        assertEq(Bond.capacity(2e18, 2000, 0), 2e18);
-        assertEq(Bond.capacity(2e18, 2000, 100e18), 2e18 + 20e18);
-    }
-
     // ── the route pool's accumulator (formal/UnbPool.lean) ──
     // The whole contributor share goes to the route's pool (docs/STAKE-ROUTES.md rule 1), so there is no entry split
     // left to conserve here: `LeanSettlement`'s split test does (`testFuzz_pool_theSplitConservesTheFee`).

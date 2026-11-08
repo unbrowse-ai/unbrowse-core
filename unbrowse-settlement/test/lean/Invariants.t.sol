@@ -37,7 +37,7 @@ contract SettlementHandler is Test {
     /// an agent key.
     address[3] public newcomers;
     uint256[3] public newcomerPks = [uint256(0xC1), 0xC2, 0xC3];
-    /// Every wallet that can hold a bond or earn: three contributors (two start empty), two holders, and a seeder that
+    /// Every wallet that can stake or earn: three contributors (two start empty), two holders, and a seeder that
     /// serves bodies but never holds a route on chain (R7.3).
     address[6] public wallets;
     bytes32[3] public entries;
@@ -86,11 +86,11 @@ contract SettlementHandler is Test {
     bool public batchTwiceInAnEpoch;
     bool public failedBatchMoved;
     /// Stake writes that went through, collections from a route pool, and whether a wallet ever had more assigned than
-    /// its filled bond.
+    /// the UNB it holds in Settlement.
     uint256 public stakes;
     uint256 public collections;
     bool public overAssigned;
-    /// A verifier with no entry (R6.27, R6.29): a bond, a deposit and a key of its own, checking routes by paying for
+    /// A verifier with no entry (R6.27, R6.29): stake, a deposit and a key of its own, checking routes by paying for
     /// lines and claiming them itself.
     address public verifier = makeAddr("inv-verifier");
     uint256 constant VERIFIER_PK = 0xBEEF;
@@ -130,7 +130,7 @@ contract SettlementHandler is Test {
         vm.stopPrank();
     }
 
-    /// Called once by the test: lists the three entries, has the holders hold them, and fills one contributor's bond.
+    /// Called once by the test: lists the three entries, has the holders hold them, and stakes for one contributor.
     function open() external {
         for (uint256 i; i < 3; ++i) {
             entries[i] = keccak256(bytes(string.concat("unbrowse/entry/", routeIds[i])));
@@ -610,9 +610,9 @@ contract SettlementHandler is Test {
         (Listings.Listing memory listing, bytes memory lsig) = _listing(i);
         RouteStakes st = s.stakes();
         bytes memory stakerSig = _signed(uint256(keccak256("inv-verifier")), st.checks().payerDigest(verifier, verifier));
-        Checks court = st.checks();
+        Checks checker = st.checks();
         vm.prank(verifier);
-        court.check(v, sig, l, new bytes32[](0), verifier, stakerSig, listing, lsig, terms);
+        checker.check(v, sig, l, new bytes32[](0), verifier, stakerSig, listing, lsig, terms);
     }
 
     /// A wallet withdraws everything it has earned, paid in full.
@@ -684,7 +684,7 @@ contract SettlementHandler is Test {
     // ─────────────────────────────────────────── what the contract owes
 
     /// Every wallet's own UNB Settlement holds: its own stake, and what cooled off its routes.
-    function bonded() external view returns (uint256 sum) {
+    function unbHeld() external view returns (uint256 sum) {
         for (uint256 i; i < 7; ++i) {
             sum += s.unbOf(_staker(i));
         }
@@ -811,9 +811,9 @@ contract SettlementInvariants is Test {
         targetSelector(FuzzSelector(address(h), acts));
     }
 
-    /// settlement-unb-covers-every-bond: the contract holds at least every wallet's own UNB, staked or cooled out.
-    function invariant_settlementUnbCoversEveryBond() public view {
-        assertGe(unb.balanceOf(address(s)), h.bonded());
+    /// settlement-unb-covers-every-stake: the contract holds at least every wallet's own UNB, staked or cooled out.
+    function invariant_settlementUnbCoversEveryStake() public view {
+        assertGe(unb.balanceOf(address(s)), h.unbHeld());
     }
 
     /// settlement-usdc-equals-its-liabilities: the contract's USDC is exactly its deposits, escrow, earnings not yet
@@ -869,7 +869,7 @@ contract SettlementInvariants is Test {
     /// stake-is-what-it-holds (R6.24): what a wallet has assigned is the sum of its route stakes and its cooling
     /// stake, its counting stake never more than the UNB it holds, and collecting pays exactly what it
     /// had earned.
-    function invariant_stakeStaysWithinTheBond() public view {
+    function invariant_stakeIsWhatItHolds() public view {
         assertFalse(h.stakeBroken());
         assertFalse(h.overAssigned());
     }

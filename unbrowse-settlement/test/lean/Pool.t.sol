@@ -104,7 +104,6 @@ contract UnbPoolTest is Test {
 
     function test_anEmptyPoolQuotesNothingAndSellsNothing() public {
         assertEq(pool.quoteUnbOut(usd(1 ether)), 0);
-        assertEq(pool.quoteUsdcIn(1 ether), type(uint256).max);
         vm.prank(trader);
         vm.expectRevert(UnbPool.NoLiquidity.selector);
         pool.swapUsdcForUnb(usd(1 ether), 0, trader);
@@ -116,20 +115,6 @@ contract UnbPoolTest is Test {
         vm.prank(trader);
         usdc.transfer(address(pool), usd(500 ether));
         assertEq(pool.quoteUnbOut(usd(10 ether)), q);
-    }
-
-    /// The exact-out quote is the least input that buys the amount, so the shortfall Settlement prices with it is
-    /// filled, and never by more USDC than it needs.
-    function testFuzz_quoteUsdcInIsTheLeastThatBuysTheAmount(uint256 u, uint256 b, uint256 want) public {
-        u = bound(u, 1e9, 1e27);
-        b = bound(b, 1e9, 1e27);
-        _seed(u, b);
-        want = bound(want, 1, b - 1);
-        uint256 need = pool.quoteUsdcIn(want);
-        vm.assume(need < 1e30);
-        assertGe(pool.quoteUnbOut(need), want);
-        // Uniswap's +1 rounding can overshoot by a unit; never by more.
-        assertLt(pool.quoteUnbOut(need > 1 ? need - 2 : 0), want);
     }
 
     /// A round trip through the pool never comes back with more than it took in. At a price that holds still it keeps

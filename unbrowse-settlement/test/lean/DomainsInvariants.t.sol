@@ -16,10 +16,10 @@ import {booksFor} from "../utils/Stakes.sol";
 /// Drives domain proofs the ways the network does (R4.14, R4.15): lines on two domains' routes are claimed, so their
 /// escrow accrues or their site share is paid; anyone asks for a domain by HTTP witnesses, who answer honestly or not,
 /// some not at all; anyone pays for re-checks; DNSSEC proofs arrive, naming one wallet or another; escrow is released;
-/// witnesses unbond, pledge again and leave; and time passes between it all.
+/// witnesses unstake, pledge again and leave; and time passes between it all.
 ///
 /// Whether a witness's stake counts (R6.27) is RouteStakes' rule, tested with it; here `heldOn` is stood in for, so a
-/// witness's own stake counts in full while it holds it (`ownCounted` still caps it at its own part of its bond), and
+/// witness's own stake counts in full while it holds it (`ownCounted` still caps it at its own stake), and
 /// the run exercises what Domains does with it: the stake-weighted draw, answer deposits off the pledge, and USDC
 /// request deposits and fees (spec §85 item 6).
 contract DomainsHandler is Test {
@@ -89,7 +89,7 @@ contract DomainsHandler is Test {
     }
 
     /// Called once by the test: the payer's deposit and key, the contributor's entry on each domain, and twelve
-    /// witnesses, each listed, bonded to its base and enlisted: enough that a re-check finds five fresh ones.
+    /// witnesses, each listed, staked on its own route and enlisted: enough that a re-check finds five fresh ones.
     function open() external {
         _counting();
         usdc.faucet(payer, 1_000_000e6);
@@ -108,7 +108,7 @@ contract DomainsHandler is Test {
             address w = vm.addr(_witnessPks[i]);
             witnesses[i] = w;
             _list(_witnessPks[i], string.concat("dom-witness-", vm.toString(i)), "w.example");
-            // Its bond: stake on its own route (spec §85), pledged in full.
+            // Its stake on its own route (spec §85), pledged in full.
             unb.faucet(w, PLEDGE);
             vm.startPrank(w);
             unb.approve(address(s), type(uint256).max);
@@ -116,7 +116,7 @@ contract DomainsHandler is Test {
             dm.enlist(PLEDGE, _routes(i));
             unb.approve(address(dm), type(uint256).max);
             vm.stopPrank();
-            // UNB of its own for its answer deposits, apart from the bond.
+            // UNB of its own for its answer deposits, apart from its stake.
             unb.faucet(w, 10 * dm.answerDeposit(PLEDGE));
         }
         _fund(requester);
@@ -148,25 +148,25 @@ contract DomainsHandler is Test {
 
     /// Frees what can be freed, as any node would: every bound request that has seasoned or lost its binding.
     function _tidy() private {
-        uint256 bonds = _bonds();
+        uint256 stakes = _stakes();
         for (uint256 id = 1; id <= dm.rounds(); ++id) {
             try dm.release(id) {} catch {}
         }
-        _sameBonds(bonds);
+        _sameStakes(stakes);
     }
 
     /// Every witness's own UNB in Settlement, staked and free: what witnessing must never move.
-    function _bonds() private view returns (uint256 sum) {
+    function _stakes() private view returns (uint256 sum) {
         for (uint256 i; i < 12; ++i) {
             sum += s.unbOf(witnesses[i]);
         }
     }
 
-    /// A Domains action that changed a bond is a breach.
-    bool public bondTouched;
+    /// A Domains action that changed a witness's UNB in Settlement is a breach.
+    bool public stakeTouched;
 
-    function _sameBonds(uint256 before) private {
-        if (_bonds() != before) bondTouched = true;
+    function _sameStakes(uint256 before) private {
+        if (_stakes() != before) stakeTouched = true;
     }
 
     // ─────────────────────────────────────────── actions
@@ -193,9 +193,9 @@ contract DomainsHandler is Test {
     /// Witness i, if `answers` has bit i, commits and reveals: the wallet asked for when `asked` has bit i, else, by
     /// the seed, another wallet or none, so minority losses (spec §87) are played too.
     function _round(uint256 id, uint8 asked, uint8 answers, bytes32 seed) private {
-        uint256 bonds = _bonds();
+        uint256 stakes = _stakes();
         _play(id, asked, answers, seed);
-        _sameBonds(bonds);
+        _sameStakes(stakes);
     }
 
     function _play(uint256 id, uint8 asked, uint8 answers, bytes32 seed) private {
@@ -309,7 +309,7 @@ contract DomainsHandler is Test {
         _tidy();
     }
 
-    function unbond(uint256 who, uint256 amount, bool) external {
+    function unstake(uint256 who, uint256 amount, bool) external {
         _tidy();
         address w = witnesses[who % 12];
         vm.startPrank(w);
@@ -389,11 +389,11 @@ contract DomainsInvariants is Test {
         acts[5] = h.dnssec.selector;
         acts[6] = h.release.selector;
         acts[7] = h.quiet.selector;
-        acts[8] = h.unbond.selector;
+        acts[8] = h.unstake.selector;
         targetSelector(FuzzSelector(address(h), acts));
     }
 
-    /// usdc-conservation: with domain proofs in play, Settlement's USDC is still exactly its deposits, escrow, vesting
+    /// usdc-conservation: with domain proofs in play, Settlement's USDC is still exactly its deposits, escrow, earnings
     /// and burn buffer: a release only moves escrow to its wallet, and a share paid to a wallet leaves at once.
     function invariant_settlementUsdcEqualsItsLiabilities() public view {
         assertEq(usdc.balanceOf(address(s)), h.owedUsdc());
@@ -404,9 +404,9 @@ contract DomainsInvariants is Test {
         assertTrue(h.escrowMatches());
     }
 
-    /// witnessing-never-touches-a-bond: no request, draw, answer, settle, re-check or release ever moved a bond.
-    function invariant_witnessingNeverTouchesABond() public view {
-        assertFalse(h.bondTouched());
+    /// witnessing-never-touches-stake: no request, draw, answer, settle, re-check or release ever moved a witness's stake.
+    function invariant_witnessingNeverTouchesStake() public view {
+        assertFalse(h.stakeTouched());
     }
 
     /// backlog-moves-only-on-dnssec: an HTTP-bound domain's escrow never falls below its backlog, and a release to an

@@ -254,9 +254,9 @@ abstract contract BountiesBase is Test {
         (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
         (uint8 pv, bytes32 pr, bytes32 ps) = vm.sign(_ownerKeys[p], st.checks().payerDigest(p, p));
         (Listings.Listing memory l, bytes memory lsig) = _listing(entryOwner, entry, domain);
-        Checks court = st.checks();
+        Checks checker = st.checks();
         vm.prank(p);
-        court.check(
+        checker.check(
             v,
             abi.encodePacked(r, ss, sv),
             x.line,
@@ -270,7 +270,7 @@ abstract contract BountiesBase is Test {
     }
 
     /// `w`'s own UNB held by Settlement: its own stake on routes and what has cooled off them.
-    function _filled(address w) internal view returns (uint256) {
+    function _unbHeld(address w) internal view returns (uint256) {
         return s.unbOf(w);
     }
 
@@ -404,28 +404,25 @@ contract BountiesTest is BountiesBase {
     // ─────────────────────────────────────────── the release: the poster's named call (R8.26)
 
     /// x = 100,000 UNB at β = 50%: 5,000 burned and 5,000 to the platform out of the builder's 50,000; the 40,000 left
-    /// is staked on the reported route in the builder's name, its bond; 50,000 is the poster's stake on the route (R8.9,
-    /// R8.10, R8.27, spec §85). It takes effect as the named line is claimed.
+    /// is staked on the reported route in the builder's name; 50,000 is the poster's stake on the route (R8.9, R8.10,
+    /// R8.27). It takes effect as the named line is claimed.
     function test_releaseStakesTheBuildersWholePartOnTheReportedRoute() public {
         uint256 x = 100 * K;
         uint256 id = _post(poster, x);
         uint256 rid = _report(builder, id, ENTRY_A);
-        _pay(poster, POSTER_AGENT, ENTRY_A); // an unnamed call first, so its withholding is in place
-        uint256 withheld = _staked(ROUTE_A, builder);
+        _pay(poster, POSTER_AGENT, ENTRY_A); // an unnamed call first: it stakes nothing for anyone
         uint256 supply = unb.totalSupply();
         Paid memory p = _sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, b.naming(id, rid));
-        uint256 withheldByIt = withheld; // measured below: the named call's own withholding
         vm.expectEmit(true, true, true, false, address(b));
         emit Bounties.Released(id, rid, builder, ROUTE_A, 0, 0, 0, 0);
         _claim(p);
-        withheldByIt = _staked(ROUTE_A, builder) - 40 * K - withheld;
 
         assertEq(supply - unb.totalSupply(), 5 * K, "5% of the stake burned");
         assertEq(unb.balanceOf(platform), 5 * K, "5% to the platform");
-        assertEq(_staked(ROUTE_A, builder), withheld + withheldByIt + 40 * K, "the builder's whole part on the route");
-        assertEq(_filled(builder), withheld + withheldByIt + 40 * K, "its bond: nothing vesting aside");
+        assertEq(_staked(ROUTE_A, builder), 40 * K, "the builder's whole part on the route");
+        assertEq(_unbHeld(builder), 40 * K, "all the UNB it holds in Settlement");
         assertEq(unb.balanceOf(builder), 0, "nothing liquid to the builder");
-        assertEq(_filled(poster), 50 * K, "the rest is the poster's own UNB");
+        assertEq(_unbHeld(poster), 50 * K, "the rest is the poster's own UNB");
         assertEq(_staked(ROUTE_A, poster), 50 * K, "and staked on the reported entry's route");
         assertEq(b.bountyOf(id).amount, 50 * K);
         assertEq(b.bountyOf(id).route, ROUTE_A);
@@ -601,12 +598,12 @@ contract BountiesTest is BountiesBase {
         uint256 rid = _report(builder, id, ENTRY_A);
         _pay(poster, POSTER_AGENT, ENTRY_A);
         (uint256 bal0,,) = s.account(poster);
-        uint256 vest0 = _pooledA();
+        uint256 pool0 = _pooledA();
         uint256 plat0 = usdc.balanceOf(platform);
         uint256 buf0 = s.burnBuffer();
         _pay(poster, POSTER_AGENT, ENTRY_A);
         (uint256 bal1,,) = s.account(poster);
-        uint256 vest1 = _pooledA();
+        uint256 pool1 = _pooledA();
         uint256 plat1 = usdc.balanceOf(platform);
         uint256 buf1 = s.burnBuffer();
         _release(id, rid, ENTRY_A);
@@ -614,7 +611,7 @@ contract BountiesTest is BountiesBase {
         assertEq(bal1 - bal2, bal0 - bal1, "the payer pays the same");
         assertEq(usdc.balanceOf(platform) - plat1, plat1 - plat0, "the platform's share the same");
         assertEq(s.burnBuffer() - buf1, buf1 - buf0, "the burn share the same");
-        assertEq(_pooledA() - vest1, vest1 - vest0, "the contributor share, to the route's pool, the same");
+        assertEq(_pooledA() - pool1, pool1 - pool0, "the contributor share, to the route's pool, the same");
     }
 
     /// A claim of a named line sent with too little gas to give the bounties their whole allowance reverts whole, so
@@ -680,15 +677,12 @@ contract BountiesTest is BountiesBase {
         uint256 id = b.post(INTENT, x);
         _posterOf[id] = builder;
         uint256 rid = _report(builder, id, ENTRY_A);
-        _pay(builder, _agentOf[builder], ENTRY_A); // its own call's withholding, in place before the count
-        uint256 before = unb.balanceOf(builder) + _filled(builder) + x;
+        _pay(builder, _agentOf[builder], ENTRY_A);
+        uint256 before = unb.balanceOf(builder) + _unbHeld(builder) + x;
         Paid memory p = _sign(builder, _agentOf[builder], ENTRY_A, _price(), true, b.naming(id, rid));
-        uint256 staked0 = _staked(ROUTE_A, builder);
         _claim(p);
-        // The named call's own withholding is the builder's USDC bought into its bond, not bounty UNB; the rest of
-        // what came onto the route is its bounty part as builder and its stake left as poster.
-        uint256 own = _staked(ROUTE_A, builder) - staked0 - (x * share / 10_000 - x / 20 - x / 20) - (x - x * share / 10_000);
-        uint256 back = unb.balanceOf(builder) + _filled(builder) - own;
+        // What came onto the route is its bounty part as builder and its stake left as poster.
+        uint256 back = unb.balanceOf(builder) + _unbHeld(builder);
         uint256 part = x * share / 10_000;
         assertEq(back, before - x + (part - x / 20 - x / 20) + (x - part), "bountySelfBack");
         assertEq(before - back, 2 * (x / 20), "it loses exactly the burn and the platform shares");
@@ -766,12 +760,12 @@ contract BountiesTest is BountiesBase {
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
         assertEq(uint8(b.failureOf(id)), uint8(Bounties.Failure.Dark));
-        uint256 posterBond = _filled(poster);
+        uint256 posterUnb = _unbHeld(poster);
         uint256 heldBefore = b.held();
         b.reopen(id);
         assertEq(_staked(ROUTE_A, poster), 0, "off the failed route");
         assertEq(st.assigned(poster), 0, "uncooled: nothing left cooling on it");
-        assertEq(_filled(poster), posterBond - 5 * K, "out of the poster's bond");
+        assertEq(_unbHeld(poster), posterUnb - 5 * K, "out of the poster's UNB in Settlement");
         assertEq(b.held(), heldBefore + 5 * K, "back on the bounty");
         assertEq(b.openOn(intent), 5 * K);
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
@@ -782,19 +776,19 @@ contract BountiesTest is BountiesBase {
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
 
         uint256 rid2 = _report(builder2, id, ENTRY_B);
-        _pay(poster, POSTER_AGENT, ENTRY_B); // its withholding in place first
-        uint256 bond2 = _filled(builder2);
+        _pay(poster, POSTER_AGENT, ENTRY_B);
+        uint256 held2 = _unbHeld(builder2);
         uint256 supply = unb.totalSupply();
         uint256 plat = unb.balanceOf(platform);
         Paid memory onB = _sign(poster, POSTER_AGENT, ENTRY_B, _price(), true, b.naming(id, rid2));
         uint256 staked2 = _staked(ROUTE_B, builder2);
         _claim(onB);
-        uint256 own = _staked(ROUTE_B, builder2) - staked2 - 2_000 ether; // the named call's own withholding
-        assertEq(_filled(builder2) - bond2 - own, 2_000 ether, "the next builder nets 40% of what remained, as stake");
+        assertEq(_staked(ROUTE_B, builder2) - staked2, 2_000 ether, "the next builder nets 40% of what remained, as stake");
+        assertEq(_unbHeld(builder2) - held2, 2_000 ether, "and nothing else");
         assertEq(supply - unb.totalSupply(), 250 ether, "5% of it burned");
         assertEq(unb.balanceOf(platform) - plat, 250 ether, "5% of it to the platform");
         assertEq(_staked(ROUTE_B, poster), 2_500 ether, "the rest staked on the new route");
-        assertEq(_filled(poster), posterBond - 5 * K + 2_500 ether);
+        assertEq(_unbHeld(poster), posterUnb - 5 * K + 2_500 ether);
         assertEq(b.held(), heldBefore, "it holds nothing of a released stake");
         Bounties.Bounty memory d = b.bountyOf(id);
         assertEq(d.route, ROUTE_B);
@@ -928,7 +922,7 @@ contract BountiesTest is BountiesBase {
         assertEq(unb.balanceOf(builder), part, "its own after the unstake delay");
     }
 
-    // ─────────────────────────────────────────── a verified builder's fraud (R8.30)
+    // ─────────────────────────────────────────── the early weight of bounty stake (R6.38, rule 4)
 
     /// The poster's rest, staked on the reported route at the release, weighs early like any stake there (R6.38,
     /// docs/STAKE-ROUTES.md rule 4), by the route's paid use at that moment: the named call's own line included.
@@ -1073,7 +1067,7 @@ contract BountiesTest is BountiesBase {
 
     // ─────────────────────────────────────────── wiring
 
-    function test_onlyTheBountiesFillBondsAsBounty() public {
+    function test_onlyTheBountiesStakeAsBounty() public {
         vm.prank(stranger);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
         s.bounty(stranger, 1, 0, ROUTE_A, true);
@@ -1233,8 +1227,8 @@ contract BountiesHandler is BountiesBase {
         uint256 k = who % 3;
         bytes32 entry = toOther ? (rep.entry == ENTRY_A ? ENTRY_B : ENTRY_A) : rep.entry;
         bool self = d.poster == builder && rep.builder == builder;
-        uint256 before = unb.balanceOf(builder) + _filled(builder);
-        Paid memory p = _namedCall(actors[k], agentKeys[k], entry, rep.id, rid);
+        uint256 before = unb.balanceOf(builder) + _unbHeld(builder);
+        _namedCall(actors[k], agentKeys[k], entry, rep.id, rid);
         Bounties.Bounty memory after_ = b.bountyOf(rep.id);
         bool should = d.state == Bounties.State.Open && live && actors[k] == d.poster && !toOther;
         if (!should) {
@@ -1246,10 +1240,9 @@ contract BountiesHandler is BountiesBase {
         ghostOpen -= d.amount;
         ++releases;
         if (self) {
-            // `before` excludes the stake it posted. The call's own withholding is UNB its USDC bought, under the
-            // line's amount at the stand-in pool's price; beyond that, gaining means more back than the stake.
-            uint256 afterwards = unb.balanceOf(builder) + _filled(builder);
-            if (afterwards > before + d.amount + p.line.amount) selfProfit += afterwards - before - d.amount;
+            // `before` excludes the stake it posted: gaining means more back than the stake.
+            uint256 afterwards = unb.balanceOf(builder) + _unbHeld(builder);
+            if (afterwards > before + d.amount) selfProfit += afterwards - before - d.amount;
         }
     }
 }
