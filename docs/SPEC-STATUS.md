@@ -18,9 +18,9 @@ so. The counts below are counted from the rows of the two parts.
 
 | | built | partly | differs | not built | n/a | unknown |
 |---|---|---|---|---|---|---|
-| §0–§5 (163 rules) | 68 | 40 | 14 | 21 | 20 | 0 |
-| §6–§11 (163 rules) | 73 | 11 | 1 | 10 | 66 | 2 |
-| **All 326** | **141** | **51** | **15** | **31** | **86** | **2** |
+| §0–§5 (163 rules) | 67 | 40 | 15 | 21 | 20 | 0 |
+| §6–§11 (164 rules) | 60 | 11 | 6 | 10 | 75 | 2 |
+| **All 327** | **127** | **51** | **21** | **31** | **95** | **2** |
 
 Roadmap item 8 (branch `domain-proof`, 1 November 2026) moved five rows: R4.14 to built, R4.15 from n/a to built,
 and R3.32, R4.11 and R4.17 to partly (the chain stores a site's policy). Its follow-up, the node honouring that policy
@@ -42,6 +42,15 @@ client rules and all built (`autobounty.rs`): the node reports, releases and dec
 off by default since the external security review round 3, 2026-11-04 (R8.35 departs: `bounty auto on` starts it), and a release or decline waits on the owner's yes. Since §84 a release is the node naming the owner's next paid call to the
 reported entry once the agent says yes; the node then claims that line itself.
 
+The stake-routes contracts' phase 3 (core PR #499, 8 November 2026, not on main) moved §8 off the named call. Lewis
+dropped repairs and the 25-payer release that day: §96's break reports, repair bounties and the prover's share (R8.36
+to R8.41) are gone, and their rows with them. The owner then made bounties the plain pledge: `Bounties.pledge` takes
+any amount from any wallet, and each pledge is released by its pledger's own counting line on any entry for its site
+(`Bounties.paid`, one lookup keyed by site and payer). There is no named call, respond window, decline or burn on
+silence (R8.26, R8.28, R8.31, R8.33, R8.34), no report and no node bounty step (R8.4, R8.32, R8.35), no reopen (R8.5),
+and a pledge withdraws at once while no entry for its site is live (R8.6). Credit is the first listing shown, for good:
+`correctCredit` and the credit finality window are gone (R2.18 differs). Departures count as differs, removals as n/a.
+
 The re-check of 3 November moved rows the code had caught up with: the free-failure cap (`FailureCap.sol`: R4.20 to
 R4.25, R4.29, R10.4, R7.5, R7.6), listings learned at first claim with credit to the earliest root (`Listings.sol`:
 R1.3, R2.4, R2.15, R2.16, R2.18, R3.13, R3.22), fraud proofs (R2.11, R6.6), a node's own routes free to its own agents
@@ -60,9 +69,9 @@ The 2026-11-02 contract audit's fixes (4 Highs, 11 Mediums) changed no status bu
 poster's explicit verify of one report releases), R8.5 (a failed builder is never repaid on that stake), R8.28 (decline
 cursor, one live report per builder, withdrawal held only by reports from before it), the line rules behind R6.27 and
 R8.26 (a line for less than the entry's fee checks, spends and counts nothing, S-1), R6.30 (delegation splits first; delegation itself was retired by spec §89 on 4 November 2026),
-R6.16 (commitments bind the evidence; granted keys judged at the commitment), R2.18 (credit final after 7 epochs) and
+R6.16 (commitments bind the evidence; granted keys judged at the commitment), R2.18 (credit final after 7 epochs, since replaced by first-shown credit) and
 R4.14 (an HTTP binding's inception is its bind time). R8.26, R8.5, R8.28 and the S-1 floor are also being written into
-the papers by a separate run; R2.18's finality is a spec change still to be written.
+the papers by a separate run.
 
 Statuses:
 - **n/a** covers launch, governance, disclosures, open questions, off-chain process and rules the spec has removed.

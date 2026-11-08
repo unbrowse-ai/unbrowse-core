@@ -3,7 +3,7 @@
 The contracts a node deploys and calls. Payers deposit USDC, their agent keys sign running vouchers off chain, and
 whoever a receipt line pays claims it on chain. Each fee splits five ways, and the contributor's share all goes to the
 stake on its route ([docs/STAKE-ROUTES.md](../docs/STAKE-ROUTES.md), not yet decided); while no stake counts there it
-buys UNB for the route's bounty. Every earner is paid in full in USDC: there is no bond, no withholding, no vesting and
+waits in the route's pool for the first stake that counts. Every earner is paid in full in USDC: there is no bond, no withholding, no vesting and
 no fraud proof. Stake bought as a position (`RoutePositions`) can be sold. This file covers each contract: what it holds, every external
 function and who may call it, its events, its invariants and its decimals. It ends with how to build, test and measure
 gas, and how the node carries the compiled contracts.
@@ -40,9 +40,9 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | `RouteStakes` | [`src/lean/RouteStakes.sol`](src/lean/RouteStakes.sol) | stake on routes, checks, the early weight, and each route's pool (R6.24 to R6.27, R6.38): the books, over `RoutePool` | always, just before Settlement, naming it |
 | `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25): each payer's lines and failed lines over 30 voucher epochs, from its vouchers' counts; a failed line within ρ·max(n, N) is refused (`LineFailed`) and so free, one past it pays as a passed line | by Settlement's own constructor (`LeanSettlement.failures`) |
 | `RoutePositions` | [`src/lean/RoutePositions.sol`](src/lean/RoutePositions.sol) | sellable stake (docs/STAKE-ROUTES.md rule 10): an ERC-721 per position of new UNB on one route, each with its own minimal-proxy `PositionWallet`, the staker of record in `RouteStakes`; mint, increase, decrease, withdraw, collect, burn; fees not collected go with the token | by `DeployLean.s.sol`, after Settlement, naming it (not yet by the node) |
-| `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | bounties (spec §80, §84): UNB stakes on an intent, released only by the poster's named call, a paid call to a reported entry whose line names the stake and the report, as Settlement claims it; split to the builder's stake and the poster's route stake; and each route's fund, bought with its held income, for its next repair bounty (§2b) | always, just before Settlement, naming it (R8.11, decided 4 November 2026) |
+| `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | bounties (spec §80; docs/STAKE-ROUTES.md rule 2): UNB pledged on a site, each pledge released by its pledger's own counting line on any entry for the site, as Settlement claims it; split to the builder's stake and the pledger's route stake (§2b) | always, just before Settlement, naming it (R8.11, decided 4 November 2026) |
 | `Checks` | [`src/lean/Checks.sol`](src/lean/Checks.sol) | a payer's check of a route at the entry's listed price, from a fresh payer wallet (`check`) or a first claim (`showChecks`), and whose signature speaks for a wallet (`signedFor`) (R6.27, R6.29, §73.5 items 2 and 5) | by RouteStakes's own constructor |
-| `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed. Every listing names a site. | by Settlement's own constructor |
+| `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the first one shown, for good ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed. Every listing names a site. | by Settlement's own constructor |
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the DNSSEC proofs, and reads the wallet a proven record names and a domain's canonical form (`walletOf`, `canonicalDomain`) | by `Domains`'s own constructor |
 | `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the route pool's running sum and the capacity (the name stays for the proofs that cite it) | inlined into `LeanSettlement` and `RouteStakes` |
 | `RoutePool` | [`src/lean/RoutePool.sol`](src/lean/RoutePool.sol) | a library: the route pools' books, checks, the early weight, the warm-up, cooling and each route's held income | inlined into `RouteStakes` |
@@ -58,15 +58,15 @@ builds only the pool, the route stakes, the domain proofs, the bounties and Sett
 
 ```mermaid
 flowchart LR
-    node["Node's key<br/>(an EOA)"] -->|"deposit, claim, show, collect, withdraw, fundBounty"| S["LeanSettlement"]
+    node["Node's key<br/>(an EOA)"] -->|"deposit, claim, show, collect, withdraw"| S["LeanSettlement"]
     node -->|"stakeOn, unstakeFrom, release"| RS["RouteStakes"]
     node -->|"check"| FC["Checks<br/>(made by RouteStakes)"]
-    S -->|"line, collect, takeIdle, stakeFor, bounty"| RS
+    S -->|"line, collect, stakeFor"| RS
     RS -->|"unbOf, topUp"| S
     FC -->|"checkFor"| RS
     FC -->|"claimBatch (a fresh payer's check)"| S
-    S -->|"fund (a route's held income, as UNB)"| B["Bounties"]
-    B -->|"bounty (stake in a builder's or poster's name)"| S
+    S -->|"paid (a counting line)"| B["Bounties"]
+    B -->|"bounty (stake in a builder's or pledger's name)"| S
     node -->|"claimEscrow, requestDomain, enlist, commit, reveal, settle, recheck, releaseEscrow"| D["Domains"]
     S -->|"payee"| D
     D -->|"payEscrow, stake reads"| S
@@ -124,7 +124,7 @@ in smallest units, and `DOMAIN_MINORITY_LOSS_BPS`) and the constructors refuse z
 | `MAX_SERVERS` | 16 | the most entries of a line's `holders` the split considers; the rest of the serving share burns |
 | split | 55 / 30 / 5 / 5, remainder | the route's pool / site escrow / platform / servers / burn |
 | `MAX_IMPACT_BPS` | 100 (1%) | the most a swap's own size may move the pool |
-| `BURN_BATCH_BPS` | 50 (0.5%) | the most of the pool's USDC reserve one swap takes: a burn batch, or a route's held income bought for its bounty (`fees.burn_batch_max_share`) |
+| `BURN_BATCH_BPS` | 50 (0.5%) | the most of the pool's USDC reserve one burn batch's swap takes (`fees.burn_batch_max_share`) |
 | `BATCH_MARGIN_BPS` | 1,000 (10%) | the margin over gas a `burnBatch` caller is repaid at (`fees.batch_margin`, R4.6; there is no relayer, spec §79) |
 | `BATCH_GAS` | 250,000 | the gas a `burnBatch` caller is repaid for, whatever it used (a batch through `UnbPool` takes about 182,000) |
 | `BURN` | `0x…dEaD` | where bought UNB goes when the token can't burn it |
@@ -188,9 +188,8 @@ in smallest units, and `DOMAIN_MINORITY_LOSS_BPS`) and the constructors refuse z
 | `delistEntry(entryId)` | the contributor | takes the entry out of the live set. Lines already signed stay claimable |
 | `setFee(fee)` | anyone | sets the sender's fee for every entry it contributes. Vouchers carry their own amounts; this is the published price |
 | `postRoot(root)` | anyone | records the block a listing root was first posted in. Posting it again keeps the first block |
-| `creditEntry(entryId, contributor, domainHash, route)` | `listings` only | credits an entry to the contributor of the earliest signed listing shown for its content, for the site it names; another contributor than the one holding it becomes its contributor, live, and the entry serves `route` (`Listings.routeKeyOf(listing.routeId)`). Credit pays nothing (docs/STAKE-ROUTES.md rule 1): it names who built the entry, which a bounty pays |
-| `Listings.showAndClaim(shown, terms, vs, sigs, lines, proofs)`, `Listings.show(shown)` | anyone | shows signed listings (each with its signature, root, leaf index and positional proof) and credits each content to the earliest shown, then claims the lines; a listing no earlier than the credited one is skipped unchecked, and one that names no site is refused (`NoSite`). A listing shown with its terms in full makes the lines on its entry paid at its listed price checks for their payers (`Checks.showChecks`, from this call's own calldata) |
-| `Listings.correctCredit(shown)` | anyone | moves a content's credit to an earlier listing, within `CREDIT_FINAL_EPOCHS` (7) of the content's window opening. After that the credit is final, through `show` too (audit D-3). The window opens at the first claim that pays a use of the entry (`creditPaid`), or when its credit first moves to an earlier listing; a `show` opens nothing |
+| `creditEntry(entryId, contributor, domainHash, route)` | `listings` only | credits a new entry to the contributor of the first signed listing shown for its content, for good, for the site it names; the entry is live, counts on its site (`liveOn`), and serves `route` (`Listings.routeKeyOf(listing.routeId)`). Credit pays nothing (docs/STAKE-ROUTES.md rule 1): it names who built the entry, which a bounty pays |
+| `Listings.showAndClaim(shown, terms, vs, sigs, lines, proofs)`, `Listings.show(shown)` | anyone | shows signed listings (each with its signature, root, leaf index and positional proof) and credits each content not yet credited to the first shown, then claims the lines; a listing of a content already credited is skipped unchecked, and one that names no site is refused (`NoSite`). A listing shown with its terms in full makes the lines on its entry paid at its listed price checks for their payers (`Checks.showChecks`, from this call's own calldata) |
 | `RouteStakes.holdRoute(routeId)`, `RouteStakes.releaseHold(routeId)`, `RouteStakes.holding(holder, id)` | anyone | a public note that the sender serves an entry. Decides no payout and locks nothing |
 | `entry(entryId)` | view | contributor, domain hash, the contributor's fee, live |
 | `entryRoute(entryId)` | view | the route the entry serves |
@@ -204,12 +203,12 @@ in smallest units, and `DOMAIN_MINORITY_LOSS_BPS`) and the constructors refuse z
 |---|---|---|
 | `claimBatch(vouchers, agentSigs, lines, proofs)` | anyone | the one claim: one line or many in one transaction, all or nothing; a voucher repeated on consecutive items is checked once; pays whom the lines name, never the sender |
 | `voucherDigest(voucher)` | view | the EIP-712 digest the agent key signs, domain `{name: "Unbrowse Settlement", version: "1"}` |
-| `lineLeaf(line)` | pure | a line's Merkle leaf, OpenZeppelin's double hash of `(index, entryId, amount, passed, keccak256(holders), bounty)` |
+| `lineLeaf(line)` | pure | a line's Merkle leaf, OpenZeppelin's double hash of `(index, entryId, amount, passed, keccak256(holders))` |
 
 A voucher is `Voucher { payer, agent, epoch, cumulative, lines, passedLines, receiptsRoot }` (R3.13): `cumulative`
 totals every line's amount, failed ones included, and `lines` and `passedLines` count every line so far and the passed
-ones, the counts the free-failure cap is judged by. A line is `Line { index, entryId, amount, passed, holders, bounty }`;
-`bounty` is zero, or names a bounty stake and a report on it when the line is the poster's named call (§2b, R3.14).
+ones, the counts the free-failure cap is judged by. A line is `Line { index, entryId, amount, passed, holders }`. It names
+no bounty: a counting line releases its payer's pledge on the entry's site whatever it says (§2b).
 
 `holders` is the payer's array and the leaf covers all of it, so naming more than `MAX_SERVERS` (16) entries is legal;
 the split considers only the first 16 and the serving share they don't take burns, as it does when a line names nobody.
@@ -232,12 +231,11 @@ Its one write, `count`, is Settlement's. A charged failure pays as a passed one 
 | Function | Who may call | What it does |
 |---|---|---|
 | `topUp(who, amount)` | the route stakes only | takes in a top-up the wallet's `RouteStakes.stakeOn` names (R6.23) |
-| `bounty(who, amount, from, to, builder)` | the bounties only | stakes bounty UNB on a route in a wallet's name (a builder's part, R8.10, or a poster's rest, R8.27), or takes a poster's bounty stake off a failed route back to the bounties (R8.5) |
+| `bounty(who, amount, to)` | the bounties only | stakes a released pledge's UNB on route `to` in a wallet's name: the builder's part (R8.10) or the pledger's rest (R8.27), ordinary route stake |
 | `withdrawUnb(amount)` | the wallet | pays out its own UNB off its routes: stake that cooled one epoch and was freed (`RouteStakes.release`), with no second wait (R6.24); `AboveFree` past that |
 | `unbOf(wallet)`, `freeUnbOf(wallet)` | view | its UNB held here, and the part of it off its routes and free to withdraw |
 | `collectPool(route)` | the staker | takes what its stake earned from the route's pool, all of it the staker's (spec §89), into `earnedOf`; `ZeroAmount` (from the route stakes) when there is nothing |
 | `withdrawEarned()` | the earner | pays out everything `earnedOf` holds for it; `NothingEarned` when nothing |
-| `fundBounty(route)` | anyone | buys UNB with what `route`'s pool holds because no stake counted there (`RouteStakes.idleOf`), at most 0.5% of the pool's USDC reserve at a time, and adds it to the route's bounty fund (`Bounties.fund`, docs/STAKE-ROUTES.md rule 6) |
 | `burnBatch()` | anyone, once an epoch | swaps at most 0.5% of the pool's USDC reserve from the burn buffer for UNB and burns it, repaying the caller its gas plus 10% from the buffer (below) |
 | `epoch()` | view | `block.timestamp / epochLength` |
 
@@ -250,7 +248,7 @@ Each claimed fee splits in `_claim`:
 
 | Share | To | How |
 |---|---|---|
-| 55% | the stake on the entry's route | all of it to the route's pool in `RouteStakes` (§3a, docs/STAKE-ROUTES.md rule 1); a pool where no stake counts holds it (`idleOf`) for the route's bounty (rule 6). The entry's lister is paid nothing for the line |
+| 55% | the stake on the entry's route | all of it to the route's pool in `RouteStakes` (§3a, docs/STAKE-ROUTES.md rule 1); a pool where no stake counts holds it (`idleOf`) for the first stake that counts there. The entry's lister is paid nothing for the line |
 | 30% | `escrow[domainHash]` | paid straight to the wallet `Domains.payee` names, once its 14-epoch wait is over and no re-check is open; else it accrues, and `Domains.releaseEscrow` pays it out |
 | 5% | `platform` | transferred at once |
 | 5% | the servers the line names | split equally among the distinct ones (`_payHolders`), each paid in full into `earnedOf` |
@@ -277,12 +275,6 @@ counted in the native unit (18 decimals) and divided into the USDC token's own; 
 (`ZeroAmount`) and waits. It reports `BurnBatched(epoch, caller, usdcIn, unbBurned, reimbursed, left)`. The node runs
 it from its claim loop (`chain::burn_batch`); send it with a limit of at least `BATCH_GAS`.
 
-**A route's held income (docs/STAKE-ROUTES.md rule 6).** `fundBounty(route)` buys UNB with the USDC a route's pool holds
-because no stake counted there when it was paid, through `_buy`, and sends it to the bounties for that route
-(`Bounties.fund`), where it waits for the next repair bounty posted on the route (§2b). It is batched: one swap for
-everything held, capped as above, and the rest waits for the next call. Anyone may call it. `_toBounty`, the one path
-USDC takes to a route's bounty, is the one the repair slice (rule 7, not built) will use.
-
 ### Stake's UNB
 
 A wallet's UNB held here (`unbOf`) is its stake on routes in `RouteStakes`, all of it its own, cooling included, and
@@ -308,8 +300,7 @@ pays out only through `payEscrow`.
 | `UnbWithdrawn(wallet, amount)` | `withdrawUnb` |
 | `BurnBuffered(usdc, buffer)` | a claim call, or Domains, added to the burn buffer |
 | `BurnBatched(epoch, caller, usdcIn, unbBurned, reimbursed, left)` | `burnBatch`; a batch that can't swap reverts |
-| `BountyFunded(route, usdcIn, unbOut)` | `fundBounty` |
-| `Listings.Credited(entryId, contributor, root, rootBlock, leaf, previous)` | a claim or `show` credited an entry to a listing: the chain's registry of entries |
+| `Listings.Credited(entryId, contributor, root, leaf)` | a claim or `show` credited a new entry to the first listing shown for it: the chain's registry of entries |
 | `FeeSet(contributor, fee)` | `setFee` |
 | `EntryDelisted(entryId, contributor, releaseAt)` | `delistEntry`; `releaseAt` is always 0 |
 | `EntryRelisted(entryId, contributor)` | `relistEntry` |
@@ -411,75 +402,44 @@ capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `ans
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
 `LeanSettlement` 17,191 / 31,321 (7,385 bytes of room under EIP-170); `Domains` 22,020 / 36,106; `Listings` 9,001 / 9,215
 (inside Settlement's creation code); `RouteStakes` 11,016 / 20,910 (its creation code carries `Checks`', 9,383 / 9,584);
-`Bounties` 10,491 / 18,693; `RoutePositions` 6,267 / 12,307 with `PositionWallet` 4,202 / 4,803 (8 November 2026).
+`Bounties` 10,491 / 18,693; `RoutePositions` 6,267 / 12,307 with `PositionWallet` 4,202 / 4,803 (8 November 2026, before the plain pledge; to measure again).
 
 ---
 
-## 2b. Bounties: bounty stakes (spec §80, §84)
+## 2b. Bounties: pledges on a site, released by each pledger's own use (spec §80; docs/STAKE-ROUTES.md rule 2)
 
-As spec §80 and §84 and chapter 8 (R8.1 to R8.31) have them in lekt9/unbrowse-papers staging. §84 replaced the
-release the first audit fix built (a separate approval by the poster) with the poster's named call. UNAUDITED. No
-owner, admin, reserve, founder path, oracle, price feed or swap.
+The plain pledge, after Lewis's word of 8 November 2026: no repairs, no 25-payer release, no report, no site fund, no
+reopen and no withdrawal wait. UNAUDITED. No owner, admin, reserve, founder path, oracle, price feed or swap.
 
 `constructor(settlement, unb)`, deployed just before the Settlement it names. The adopted parameters are constants:
 `BUILDER_SHARE_BPS` 5,000 (`bounty.builder_share` 0.5), `BURN_BPS` and `PLATFORM_BPS` 500 each (`bounty.burn`,
-`bounty.platform`, of the stake, out of the builder's part, so the builder nets 40%), `UNIT` 1,000 UNB
-(`bounty.minimum`), `RESPOND_WINDOW` 30 epochs (`bounty.respond_window`), `VEST_EPOCHS` 14 (`claims.vest`); the
-withdrawal wait is Settlement's `unbondEpochs` (`claims.unbond`, 30).
+`bounty.platform`, of the pledge, out of the builder's part, so the builder nets 40%). There is no minimum pledge.
+
+A pledge names a site, by its domain hash as Listings keys an entry's (`siteOf(name)`), and the payer wallet whose use
+releases it. Each (site, payer) is one record (`keyOf`), its first pledger's: pledges on it stack.
 
 | Function | Who | What |
 |---|---|---|
-| `post(text, amount)` | any UNB holder | locks `amount`, a multiple of `UNIT` (1,000 UNB), on intent `keccak256(text)`; no fee, no deadline; stakes stack, one id each (R8.1 to R8.3) |
-| `report(id, entryId)` | the entry's builder | files its live entry against open stake `id`; nobody checks it (R8.4). A builder holds one live report per stake (`LiveReport`) and may report several stakes on an intent, one each; a (builder, route) pair a reopen barred is refused (`Failed`) |
-| *(a named call)* | the poster, by its own paid call | a receipt line whose `bounty` field is `naming(id, rid)`, the stake in the high 128 bits and the report in the low (R3.14). The leaf covers it, so the voucher's signature does. When Settlement claims the line it calls `named(payer, epoch, entryId, amount, passed, bounty)` here, under `try` with `BOUNTY_GAS`. The stake is released only if all of these hold: it is open and `payer` is its poster; the report is filed against it and live; the line pays the reported entry; `epoch >= report.at`; and the line counts: passed, at least `max(entry fee, 1 unit)` (R8.26, R4.33). A release splits the stake (`split`): β·x to the builder less 5% of x burned (`BURN_BPS`) and 5% to the platform (`PLATFORM_BPS`), staked whole on the reported route in the builder's name as its ordinary stake (`LeanSettlement.bounty(…, builder)`, `RouteStakes.stakeFor`, R8.10, R8.11); the rest is staked on the entry's route as the poster's bounty stake (`RouteStakes.bounty`). If the entry is no longer its builder's live entry, or the pair is barred, the report is answered as `Called` and nothing is paid. Any other line releases nothing, and every line is paid as it says |
-| `requestWithdraw(id)`, `withdraw(id)` | the poster | an open stake comes back in full `unbondEpochs` (1) after the request, once every report filed before the request is answered by a batch decline; reports filed after it neither hold it nor can burn it; a release before then still pays (R8.6) |
-| `reopen(id)` | anyone | a released stake whose route failed (`failureOf`: entry dark, or moved to an earlier lister): what is still on that route comes off it uncooled, back to the bounty as an open stake; the failed (builder, route) pair is barred on it and every earlier report is void (R8.5). The next named call releases what remains, paid as any: a 20,000 stake leaves 10,000, then 5,000, 2,500, 1,250, each next builder netting 40% of it (sim table 4) |
-| `decline(rid)`, `declineThrough(id, rid)` | the poster | free, public and final (`Declined(id, rid, batch)`, R8.28, R8.31): one live report, or every live report on stake `id` filed up to `rid`, one transaction however many |
-| `burnSilent(rid)` | anyone | the whole open stake burned when live report `rid`, filed before any withdrawal request, got neither a claimed named call nor a decline within `RESPOND_WINDOW` (30) epochs (R8.28) |
-| `statusOf(rid)` | anyone | Live, Declined, Void (filed before the last reopen), Called or Released |
-| `fund(route, amount)` | Settlement only | `amount` UNB, bought with what `route`'s pool held while no stake counted there (`LeanSettlement.fundBounty`, docs/STAKE-ROUTES.md rule 6), waits on the route (`fundOn`). The next repair bounty posted naming a break report on that route takes all of it (`postRepair`, `fund` in its record); on that bounty's release the fund is staked whole for the builder on the reported route, beside the builder's part. It never goes to a poster: a withdrawn or burned repair bounty gives it back to wait on its route. `Funded`, `FundTaken` |
+| `pledge(name, amount, payer, sig)` | any UNB holder, the treasury too | locks `amount`, any amount above zero (`BadAmount`), on site `name`, released by `payer`'s use: the caller, or a wallet whose EIP-191 signature `sig` over `linkDigest(caller, payer)` links it to the caller (`BadLink`). A record another pledger holds is refused (`NotPledger`) (R8.1 to R8.3) |
+| `paid(payer, entryId, contributor, site, route)` | Settlement only | called for every claimed counting line (passed, at least the entry's fee and more than nothing), under `try` with `BOUNTY_GAS`. When `payer` has an open pledge on `site`, the pledge is released to `contributor` on `route`: `split` gives β·x to the builder less 5% of x burned and 5% to the platform, staked on the route in the builder's name (R8.10, R8.11), and the rest staked on the route in the pledger's name (R8.27). One mapping read decides a line, and no loop |
+| `withdraw(site, payer)` | the pledger | returns the open pledge in full, at once, only while no entry for the site is live (`LeanSettlement.liveOn`, else `SiteLive`) (R8.6) |
+| `pledgeOf(site, payer)`, `openOn(site)`, `held()`, `split(x)` | anyone | what clients read |
 
-Settlement's hook: `bounty(who, amount, from, to, builder)`, only `bounties`, stakes `amount` UNB drawn from them on `to`
-in `who`'s name, as its ordinary stake for a builder and as bounty stake for a poster, both at the route's early weight
-then; with `from` set it takes `who`'s bounty stake off the failed route `from` and sends that UNB back to the bounties
-(R8.5). The route stakes keep `bountyOn[route][wallet]`, the bounty part of a wallet's stake: `unstakeFrom` takes it off
-first, so stake staked later can't shelter under it.
-Self-dealing only moves the poster's own UNB less the 10% burn and platform (R8.29, `Unb.bounty_self_dealing_loses`).
+Settlement's hook: `bounty(who, amount, to)`, only `bounties`, stakes `amount` UNB drawn from them on `to` in `who`'s
+name through `RouteStakes.stakeFor`: ordinary route stake at the route's early weight then, for builder and pledger
+alike. Settlement keeps `liveOn[site]`, the live entries naming each site: `creditEntry` and `relistEntry` count one up,
+`delistEntry` one down. Self-dealing only moves the pledger's own UNB less the 10% burn and platform (R8.29,
+`testFuzz_selfDealingNeverProfits`).
 
-The claim's hook is the call in `_claim`, made for a line whose `bounty` is set. It runs `try Bounties.named{gas:
-BOUNTY_GAS}(…)` after checking `gasleft() >= BOUNTY_GAS + BOUNTY_GAS / 32`. `BOUNTY_GAS` is 1,000,000, about twice a
-release on cold storage (`test_theReleaseFitsItsGas`: 512k).
-- Nothing `named` does can stop the line being paid. It returns early on every line that doesn't release, and the `try`
-  catches anything else.
-- The claim's sender can't starve the release while the line is still paid. A claim sent with less gas reverts whole
-  (`LowGas`, `test_aNamedClaimStarvedOfGasRevertsWhole`). Without that check, a claimer could send just enough gas for
-  the inner call to run out and the claim to succeed, and `eth_estimateGas` would find that amount.
-
-## 2c. Breaks: the staker who leaves proves the break (spec §96, PROPOSED)
-
-As spec §96 proposes it (lekt9/unbrowse-papers PR #91, not adopted). UNAUDITED. `Bounties`' constructor makes it
-(`breaks`), so no deploy script changes. It holds no token and moves none. The constants are the proposed values of
-parameters that are OPEN in spec §96.4: `VOID_WINDOW` 30 epochs (`break.void_window`), `MIN_EXIT` 1,000 UNB
-(`break.min_exit`) and, in `Bounties`, `PROVER_SHARE_BPS` 1,000 (`break.prover_share`).
-
-| Function | Who | What |
-|---|---|---|
-| `reportBreak(v, sig, line, proof)` | a verifier that left the route | the caller checked the route through the entry (`RouteStakes.checkedAtOf`), has none of its stake on it (`stakeOf`) and at least `MIN_EXIT` cooling from it (`checkOf`), and shows a failed line of its own voucher on another identity's entry, at least the entry's fee, inside Settlement's claim window. One open report per entry (`openOn`). The line is checked against `voucherDigest`, the agent's grant (`termsFor`, its expiry and `revokedAt`) and `lineLeaf`; nothing is claimed, spent or charged (R4.34, R8.36) |
-| `voidBreak(id, v, sig, line, proof)` | anyone | a passed counting line on the entry, of a voucher epoch no earlier than the report's, paid by an identity other than the entry's contributor, within `VOID_WINDOW` of the report: the report is void, final (R8.37) |
-| `confirm(id, v, sig, line, proof)` | a poster | its own failed counting line on the entry, while the report is not void (`confirmedBy`, R8.38) |
-| `standing(id)`, `breakOf(id)`, `openOn(entry)` | anyone | what clients demote by (R5.23) |
-
-`Bounties.postRepair(text, amount, brk)` posts a bounty stake naming a standing report. Its poster's named call
-releases it only after `confirmedBy(brk, poster)`, and never on the broken entry; until then the call answers nothing
-and the report stays live. On release, `PROVER_SHARE_BPS` of the stake goes in UNB to the report's reporter, out of the
-poster's kept part, once per repair bounty (`proverPaid`); the builder still nets 40%. A void after a confirmation does
-not stop that poster's release.
-
-Events: `BreakReported`, `BreakVoided`, `BreakConfirmed`, `Bounties.RepairPosted` and `Bounties.ProverPaid`.
-`RouteStakes` emits `RouteStake(route, counted, warming)` after every stake, unstake, release or bounty move (R8.40).
-
-Tests: `test/lean/Breaks.t.sol`, including a false report and two washes (§96.2): against an honest poster the owner
-of the reporter and the builder recovers nothing; an owner that is also the poster gets back 90% of what it posted.
+The claim's hook is the call in `_claim`, made for every counting line. It runs `try Bounties.paid{gas: BOUNTY_GAS}(…)`
+after checking `gasleft() >= BOUNTY_GAS + BOUNTY_GAS / 32`, so a claim with a counting line needs about 1,000,000 gas
+of headroom. `BOUNTY_GAS` is 1,000,000, about twice a release on cold storage (`test_theReleaseFitsItsGas` bounds it
+under 600,000; the exact figure is to measure).
+- Nothing `paid` does can stop the line being paid. It returns early on every line with no open pledge behind it, and
+  the `try` catches anything else.
+- The claim's sender, the pledger included, can't starve the release while the line is still paid. A claim sent with
+  less gas reverts whole (`LowGas`, `test_aClaimStarvedOfGasRevertsWhole`).
+- A line's cost doesn't grow with the pledges on its site (`test_aLinesCostDoesntGrowWithThePledgesOnItsSite`).
 
 ## 3. Bond, the route pool arithmetic
 
@@ -490,7 +450,7 @@ withholding, vesting or forfeit any more, and their functions are gone. Shares a
 | Function | What it gives |
 |---|---|
 | `capacity(k0, gamma, clean)` | proved and tested, not called by `LeanSettlement` yet |
-| `accStep(p, total)`, `accPay(s, delta)` | the running sum's step `⌊p·10³⁶/total⌋` (zero with no stake: then the route holds `p` for its bounty), and a stake's earnings `⌊s·delta/10³⁶⌋` (`UnbPool.accPay`, `acc_payouts_within_pool`) |
+| `accStep(p, total)`, `accPay(s, delta)` | the running sum's step `⌊p·10³⁶/total⌋` (zero with no stake: then the route holds `p` as `idle` for the first stake that counts), and a stake's earnings `⌊s·delta/10³⁶⌋` (`UnbPool.accPay`, `acc_payouts_within_pool`) |
 
 ---
 
@@ -502,8 +462,8 @@ contract. There is no fraud proof, forfeit, freeze, mark, takedown, juror or vot
 only risk is the route's demand.
 
 **Stake (R6.24).** A wallet stakes UNB on any route, entry or not, with `RouteStakes.stakeOn(route, amount)`: its own
-UNB Settlement holds first, then a top-up it sends (R6.23). Settlement stakes a builder's part of a released bounty
-(`stakeFor`, R8.10) and a poster's rest (`bounty`, R8.27) on the bounty's route. What a wallet has assigned (`assigned`:
+UNB Settlement holds first, then a top-up it sends (R6.23). Settlement stakes a builder's part of a released pledge
+(R8.10) and a pledger's rest (R8.27) on the entry's route, both through `stakeFor`. What a wallet has assigned (`assigned`:
 staked and cooling) is all its own UNB. A route is keyed as the node keys it, `keccak256("unbrowse/entry/" ‖ routeId)`
 (`Listings.routeKeyOf(routeId)`), whatever body serves it.
 
@@ -532,19 +492,20 @@ checks the route for the staker. Only the payer may send it. A position's wallet
 the route's paid use (the prices of its claimed counting lines), `M` 12x and `H` 693 USDC (`EARLY_MULTIPLIER_BPS`,
 `EARLY_HALFLIFE_USDC`). A stake's weight is fixed once: for stake staked before the wallet's first check on the route,
 at that check, when it starts to count (`pend` until then, weighing its UNB); for stake added after it, when added; and
-for bounty stake, staked for a builder or poster who may never have paid for the route, when staked. Taking stake off
+for bounty stake, staked for a builder or pledger who may never have paid for the route, when staked. Taking stake off
 removes weight in proportion. `weightOf` reads a wallet's weight, the route's paid use and the multiplier now.
 
 **The pool and the warm-up (R6.26, rules 1 and 6).** The whole of each line's contributor share goes to the route's
 pool, paid pro rata to counted weight through one running sum per route, rounding down, the dust staying in `held`.
-While no weight counts on the route, the pool holds what it is paid (`idle`, part of `held`, `idleOf`) for the route's
-bounty: `LeanSettlement.fundBounty` buys UNB with it and takes it out (`takeIdle`). No stake that counts later is paid it.
+While no weight counts on the route, the pool holds what it is paid (`idle`, part of `held`, `idleOf`). When weight
+first folds into the route's count, the running sum takes the whole of `idle`, so the first stake that counts is paid it,
+pro rata (`test_incomeBeforeAnyStakeCountsGoesToTheFirstStakeThatCounts`).
 Stake added or warmed in epoch `t` counts from the close of `t`, so no claim made in `t` pays stake added in `t`. A
 claim on a route idle a thousand or a million epochs costs the same (`test_aRouteIdleForAThousandEpochsClaimsInBoundedGas`).
 `LeanSettlement.collectPool(route)` pays the earnings in full.
 
 **No delegation (spec §89).** UNB enters stake only as the wallet's own: what it stakes, a bounty release's builder part
-and a poster's rest. There is no vault, no commission and no delegators' part.
+and a pledger's rest. There is no vault, no commission and no delegators' part.
 
 **Why `Checks` is its own contract.** RouteStakes makes it in its constructor, as it made the court, so the deploy order
 and Settlement's address checks are unchanged; `Checks.check` calls Settlement's `claimBatch` and then the route stakes'
@@ -553,10 +514,10 @@ and Settlement's address checks are unchanged; `Checks.check` calls Settlement's
 | `RouteStakes` | Who may call | What it does |
 |---|---|---|
 | `stakeOn`, `unstakeFrom`, `release` | the wallet | stakes; takes it off to cool; frees cooled stake. `Staked(wallet, route, delta, staked, assigned)`, `RouteStake(route, counted, warming)` |
-| `line(...)`, `collect(route, who)`, `stakeFor(...)`, `bounty(...)`, `takeIdle(route, amount)` | Settlement only | a claimed line's pool part and checks; a collection; bounty stake; a route's held income bought for its bounty |
+| `line(...)`, `collect(route, who)`, `stakeFor(...)` | Settlement only | a claimed line's pool part and checks; a collection; stake in a wallet's name, a released pledge's included |
 | `checkFor(route, staker, entry, payer)` | `Checks` only | a payer's check |
 | `holdRoute`, `releaseHold`, `holding` | anyone | a public note that a node serves an entry |
-| `stakeOf`, `checkOf`, `checkedAtOf`, `weightOf`, `heldOn`, `routePool`, `idleOf`, `assigned`, `cooling`, `bountyStakeOf`, `earlyHalflife` | view | the books |
+| `stakeOf`, `checkOf`, `weightOf`, `heldOn`, `routePool`, `idleOf`, `assigned`, `cooling`, `earlyHalflife` | view | the books |
 
 | `Checks` | Who may call | What it does |
 |---|---|---|
@@ -652,7 +613,7 @@ deposit up when it runs low, so every run gets stake checked and earning. Every 
 | Invariant | What must hold |
 |---|---|
 | `invariant_settlementUnbCoversEveryBond` | Settlement's UNB is at least every wallet's own UNB, staked or cooled off |
-| `invariant_settlementUsdcEqualsItsLiabilities` | Settlement's USDC is exactly its deposits, escrow, earnings not yet withdrawn, burn buffer and what the route pools hold, for their stakers and for each route's bounty |
+| `invariant_settlementUsdcEqualsItsLiabilities` | Settlement's USDC is exactly its deposits, escrow, earnings not yet withdrawn, burn buffer and what the route pools hold, for their stakers and as each route's `idle` |
 | `invariant_aClaimDrawsExactlyItsLinesFromTheDeposit` | a claim draws on its payer's deposit exactly the lines' total |
 | `invariant_aWalletWithdrawsExactlyWhatItHeld` | a wallet withdraws exactly the own UNB that cooled off its routes, and exactly what it earned, never more |
 | `invariant_poolReservesAreItsBalances` | the pool's reserves equal its balances |
@@ -707,10 +668,9 @@ forge test --match-path 'test/lean/*' --gas-report
 |---|---|---|
 | `LeanSettlementTest`, `LeanSettlementSixDecimalTest` | `test/lean/Settlement.t.sol` | every Settlement function, the split (fuzzed: `testFuzz_split_theSharesSumToTheFee`), earnings paid in full, a delegated node writing with no gas of its own, the burn batch and the pool's failure modes (`BrokenPool`), the route pools and checks, escrow and DNSSEC proofs against a signed test zone and ENS's real 2019 chain, and HTTP witnesses (`test_http_*`, `testFuzz_http_*`) |
 | `BondTest` | `test/lean/Bond.t.sol` | the pool's running sum and the capacity, fuzzed against the proofs |
-| `RoutePoolTest`, `EarlyWeightTest` | `test/lean/RoutePool.t.sol`, `test/lean/EarlyWeight.t.sol` | the route pools' books on their own: checks fuzzed against a model that pays every claim to every counted stake by a loop (with idle stretches of 1,000 epochs) and holds the rest for the bounty, bounded gas on a route idle 1,000 or 1,000,000 epochs, self-paid and unpriced lines, cooling, the first check through each entry; and the early weight, fixed at the first check, when added after it, or when staked for bounty stake |
+| `RoutePoolTest`, `EarlyWeightTest` | `test/lean/RoutePool.t.sol`, `test/lean/EarlyWeight.t.sol` | the route pools' books on their own: checks fuzzed against a model that pays every claim to every counted stake by a loop (with idle stretches of 1,000 epochs) and holds the rest until a stake counts, then pays it to that stake, bounded gas on a route idle 1,000 or 1,000,000 epochs, self-paid and unpriced lines, cooling, the first check through each entry; and the early weight, fixed at the first check, when added after it, or when staked for bounty stake |
 | `ListingsCheckTest` | `test/lean/Listings.t.sol` | checks at the listed price: a dust-priced copy, canonical terms, fresh-payer checks |
 | `RoutePositionsTest` | `test/lean/RoutePositions.t.sol` | positions: mint, check, count, collect, transfer, cooling and withdrawing, the weight at the first check, bounty stake kept out |
-| `BreaksTest` | `test/lean/Breaks.t.sol` | break reports, repair bounties, and a route's held income bought for its next repair bounty |
 | `UnbPoolTest`, `UnbPoolSixDecimalTest` | `test/lean/Pool.t.sol` | the stand-in pool |
 | `SettlementInvariants`, `SettlementInvariantsSixDecimals` | `test/lean/Invariants.t.sol` | §8 |
 | `DomainsInvariants` | `test/lean/DomainsInvariants.t.sol` | §8, the domain proofs |
@@ -770,6 +730,8 @@ On 8 November 2026 `LeanSettlement`, `RouteStakes`, `Bounties` and `Domains` wer
 skills, no bond, a one-epoch unbond, the weight at the first check, held income to the route's bounty). The node's
 `chain::deploy_as` and `chain/conform.rs` still deploy and read the old set (a leak verifier, `FraudCourt`): they change
 with the node's phase 2 work.
+On 8 November 2026 `LeanSettlement`, `RouteStakes` and `Bounties` were copied again for phase 3 (no repairs; pledges on a
+site, each released by its pledger's own use; a line names no bounty), and `runtime.json` no longer lists `Breaks`.
 The others are unchanged since 31 October, when the artifacts were copied from a fresh `forge build` for the route
 pools (spec §71). The landing site's
 worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landing), copied from the same directory.
@@ -790,7 +752,7 @@ contracts change, a devnet deploys new ones by itself (`Devnet` start, `chain/`)
 
 On a live network that record decides nothing: the node reads what runs there (`chain/conform.rs`). From the Settlement
 the network file names, it walks every contract the deployment is made of, as the chain names them: Listings,
-FailureCap, RouteStakes, FraudCourt and its leak verifier, Domains, FixedDNSSEC, Bounties, Breaks and the pool (until the
+FailureCap, RouteStakes, FraudCourt and its leak verifier, Domains, FixedDNSSEC, Bounties and the pool (until the
 node's phase 2 work reads `Checks` in the court's place, with no verifier). Each must
 hold this build's code, and they must name each other. The verifier must be Groth16's, on the pinned leak program, and
 unbonding must be `UNBOND` epochs. A deployment that fails is refused: "… was deployed from other contracts than this
@@ -836,17 +798,14 @@ skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and not
   (the τ gate) bound it.
 - Paying execute prices (R4.11). `Domains.setSitePolicy` stores a site's price; an execute line, a site's own price,
   has no entry kind here yet. There are no skill lines (Lewis, 8 November 2026).
-- The repair slice (docs/STAKE-ROUTES.md rule 7): its 50% isn't decided. `LeanSettlement._toBounty` is the path it will
-  take.
 - Relayed writes paid in UNB (spec §24.3). There is no relayer or sponsor: every write is its writer's, in USDC (spec §76),
   and spec §79 retired the relayer and pay on fetch outright.
-- The node posts, reports, verifies, declines and withdraws bounty stakes (`unbrowse-node bounty …`), but nothing on it
-  calls `reopen`, `burnSilent` or `collect` yet: anyone may, by hand.
+- The node pledges and withdraws bounties (`unbrowse-node bounty …`), but nothing on it pledges on a miss yet
+  (docs/STAKE-ROUTES.md phase 4).
 - From the 2026-11-02 audit, still open: a listing's `site` is the contributor's word on chain (D-5). Nodes don't run
   a fetched body whose call goes to another site than its listing names (`recipe::into_route`), so no honest payer's
   line pays it, but a payer that skips the node can; closing it on chain needs a proof that binds a route's hosts to
-  its site. Inside `CREDIT_FINAL_EPOCHS` an earlier root still takes a content's credit (R2.18 as written), so a
-  squatter with a guessed body can still take an entry in its first 7 epochs (D-3), and a copier that pays a line of its own on its copy, from a second wallet of its own, in the same `showAndClaim` that first shows it opens the window itself: the original must then contest within 7 epochs (finding 7b; a node contests for its own listings, `listing::contest`). Since the external security review round 3, 2026-11-04, only a passed line paying at least the contributor's fee, from another payer than the contributor, opens it (`LeanSettlement._claim`, `Listings.creditPaid`): a line of nothing, or one the copier pays its own entry, opens nothing. The 18 Lows and 15 Infos of the
+  its site. A content's credit is the first listing shown, for good (R2.18 differs), so a squatter with a guessed body that shows it first keeps the entry (D-3); credit pays nothing but a bounty release. The 18 Lows and 15 Infos of the
   report are not addressed here.
 
 - From the external security review round 3, 2026-11-04: a round's draw goes on over as many calls of `draw` as it
@@ -863,10 +822,10 @@ regression test built from its PoC's walk, named for the property that stops it.
 
 | Finding | Fix | Test |
 |---|---|---|
-| B-1 (High) | the release is the poster's named call (spec §84): its own signed line names the stake and the report, and the claim releases; a declined report never releases. The first fix here, a separate `release` approval or `releaseFor` signature, is gone | `BountiesAttacks.t.sol` |
-| B-2 (High) | a (builder, route) that failed on a stake is never paid on it again; a reopened stake takes only reports from after the reopen | `BountiesAttacks.t.sol` |
+| B-1 (High) | only the pledger's own counting line, from its own or a linked payer wallet, releases its pledge; the named call and reports are gone | `BountiesAttacks.t.sol` |
+| B-2 (High) | about failed routes' re-releases; gone with `reopen` (8 November 2026): a released pledge is never released again | |
 | R-1 (High), R-3 (High) | about the fraud court's evidence; gone with the court (8 November 2026) | |
-| B-3 | reports per stake; `declineThrough` declines a stake's reports in one write; one live report per builder and stake; reports after `requestWithdraw` neither hold it nor burn the stake | `BountiesAttacks.t.sol` |
+| B-3 | about reports and declines; gone with them. A pledger can't use a route and then withdraw: withdrawal needs no live entry for the site | `test_aPledgerCantUseTheRouteAndPullItsPledge` |
 | S-1 | a passed line counts (spent, renewal) only if it pays at least the entry's fee and not zero | `BountiesAttacks.t.sol` |
 | S-2 | a fresh identity has no stake and earns nothing from a pool | `SettlementAttacks.t.sol` |
 | R-2 | `delegate(wallet, amount, routes)` splits first | delegation retired by spec §89; the test is removed |
@@ -874,10 +833,10 @@ regression test built from its PoC's walk, named for the property that stops it.
 | R-8 | a check pays at least `MIN_CHECK_CENTS` | `test_aCheckPricedAtDustChecksNothing` |
 | D-1 | an HTTP binding's inception is its bind time | `test_aDnssecProofSignedBeforeTheBindingIsStale` |
 | D-2 | a returning witness takes its old slot | `test_enlistCyclingReusesTheSlot` |
-| D-3 | credit final after `CREDIT_FINAL_EPOCHS` (partly: see above) | `test_aFinalCreditCantBeTakenByAnEarlierRoot` |
+| D-3 | the first listing shown keeps the credit for good; no later listing moves it (see above) | `test_theFirstListingShownKeepsTheCredit` |
 | D-5 | node-side check only (see above) | `recipe::a_body_never_runs_under_a_site_it_doesnt_call` |
 | 2026-11-04 #7a | a witness is excluded as a key of the requester's or wallet's only while that key is granted, unrevoked, unexpired and has signed for it (`linked`) | `test_http_aClaimantCannotExcludeWitnessesByGrantingThemKeys`, `test_http_aRevokedOrExpiredKeyNoLongerLinksAWitness` |
-| 2026-11-04 #7b | the credit window opens at the first paid use or the first correction, not at a `show` | `test_aCopyShownBeforeTheFirstClaimNeverBecomesFinal`, `test_aCreditGoesFinalAfterAPaidPlainClaim` |
+| 2026-11-04 #7b | about the credit window; gone with it: there is no correction to open one | |
 
 ## Licence
 

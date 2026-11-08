@@ -43,9 +43,9 @@ must write nothing to the chain per listing.
   rewards reserve posts one every `listing.reserve_root_interval` for nodes that won't front the gas (R2.20).
 - The chain learns a listing only at its **first claim**: the claim carries the listing, its signature and its proof of
   inclusion in a posted root, and Settlement records whom the content id is credited to (R2.18).
-- **Earliest root wins.** For a content id `c`, the credited listing is the one in the root posted at the lowest block
-  holding a listing of `c`, ties broken by leaf order. Anyone may show an earlier one with `correctCredit`; later
-  claims are then paid to its contributor, and claims already made stay paid.
+- **The first listing shown is credited, for good.** For a content id `c`, the credited listing is the first listing
+  of `c` shown to `Listings` under a posted root. A later listing of `c` changes nothing. Posted roots still matter
+  between nodes: a node checks a gossiped listing against them.
 - `listEntry` was the legacy path while nodes moved; the deployment of spec §76.1 has none (§4).
 
 ## 3. Settlement: what is built
@@ -70,8 +70,7 @@ Listing(string routeId,string site,string contentId,string agentId,uint64 versio
 `terms` is the keccak of the terms' canonical JSON. The leaf of a listing in a root is `keccak256(keccak256(digest))`,
 as the node already makes it.
 
-**Roots are positional trees.** The tie-break "by leaf order" needs the proof to show where a leaf sits, which
-OpenZeppelin's sorted-pair trees can't: they order each pair by value. A listing root is a plain positional Merkle tree:
+**Roots are positional trees.** A listing root is a plain positional Merkle tree:
 `Listings.rootOf(leaf, index, proof)` hashes left-then-right as the index's bits say, a level's odd last node pairs
 with zero, a proof is at most 24 levels (16.7 million leaves), and an index past the proof's depth is refused, so one
 leaf can't be shown at two places. `test/utils/PosMerkle.sol` builds such trees for the tests. Receipt-line trees are
@@ -83,27 +82,18 @@ unchanged (sorted-pair, OpenZeppelin).
 |---|---|---|
 | `Listings.showAndClaim(shown[], vouchers, sigs, lines, proofs)` | any payee | Shows each listing, then runs `claimBatch` with the lines, in one transaction. A first claim. |
 | `Listings.show(shown[])` | anyone | Shows listings without claiming. |
-| `Listings.correctCredit(shown)` | anyone | Moves a content's credit to an earlier listing. Reverts `NotCredited` if nothing holds it, `NotEarlier` if the listing isn't earlier. |
-| `Listings.placeOf(entryId)` | view | Whom the entry is credited to, the block of its listing's root and its leaf index. |
-| `LeanSettlement.creditEntry(entryId, contributor, domainHash)` | `Listings` only | Records the credit. |
+| `LeanSettlement.creditEntry(entryId, contributor, domainHash, route)` | `Listings` only | Records the credit and counts the entry live on its site (`liveOn`). |
 
 A `Shown` is `{ listing, sig, root, index, proof }`. Showing a listing:
 
 1. The root must be posted (`rootBlock(root) != 0`, else `NotPosted`).
-2. Its place, `(rootBlock, index)`, is compared with the place of the listing now credited (kept in `Listings`). If it
-   isn't earlier, `show` returns without checking anything more, so a claim carrying a listing someone already showed
-   costs little and never fails for it; `correctCredit` reverts.
+2. If its content is credited already, `show` returns without checking anything more, so a claim carrying a listing
+   someone already showed costs little and never fails for it.
 3. The proof must climb from the listing's leaf at `index` to `root` (`BadProof`).
 4. The signer must be the contributor (below, `BadSignature`, `BadIdentity`).
 5. The site is put in canonical form (`canonicalDomain`, `BadDomain`).
-6. `creditEntry` records the contributor and site on Settlement's entry. A different contributor than the one holding
-   the entry is made its contributor, the entry goes live under its tenure, and it joins the network if it hasn't
-   (R6.10). The contributor already holding it keeps its entry as it was, live or delisted: showing its own earlier
-   listing moves where its credit sits, never undoes its delisting.
-
-A listing shown outranks a `listEntry` on the same id: an entry made by `listEntry` has no place, so any listing is
-earlier. A copier who writes a gossiped content id with `listEntry` before its first claim holds it only until the
-first claim that carries a listing.
+6. `creditEntry` records the contributor, site and route on Settlement's entry; the entry goes live and joins the
+   network if its contributor hasn't (R6.10).
 
 Claims are unchanged: `_claim` reads the entry's contributor and domain hash from one slot as before. A claim on an
 entry nobody has shown a listing for, and that `listEntry` never made, is refused with `UnknownEntry`, as before.
@@ -113,24 +103,20 @@ registry):
 
 - the first claim credits the signed listing and pays its contributor, the site's escrow and the rest, and joins the
   contributor; later claims need no listing; a claim without one is refused;
-- earliest root wins: a copy claimed first is moved by `correctCredit`, later claims pay the original, earlier ones
-  stay; a claim carrying the earlier listing corrects in the same call; in one root, the lower leaf wins; re-posting
-  a root never moves its block;
+- the first listing shown keeps the credit, and a later listing of the content is not checked; re-posting a root never
+  moves its block;
 - a forged signature, a signature over another listing, a malformed one, a moved ERC-8004 identity, a listing whose
   identity field was changed after signing, a bad proof (wrong place, wrong sibling, index past the depth, root never
   posted, listing changed after proving), a malformed identity and a bad site are all refused;
 - only `Listings` can call `creditEntry`;
-- the legacy path: `listEntry` still lists, claims and delists, and a listing shown outranks a `listEntry` on its id;
 - a fuzz test: however many listings of one content, in whatever roots and blocks, shown in whatever order, the credit
-  ends on the earliest place and Settlement pays whom `Listings` credits;
+  is the first shown's (`testFuzz_theCreditIsTheFirstShowns`);
 - the gas figures below (`test_gas_listingBeforeAndAfter`).
 
 `test/lean/ListingsInvariants.t.sol` drives the same in random sequences: three contributors post roots holding
-listings of two contents and copies, some roots in one block; anyone shows, claims with or without a listing, and
-corrects; a copier writes the ids with `listEntry`. After every step, each content is credited to the first listing
-shown at the earliest place shown, Settlement's entry names the same wallet, no wallet has earned as contributor more
-than the claims made while it held the credit, and every correction or `listEntry` the contract took or refused was
-the right one.
+listings of two contents and copies, some roots in one block, and anyone shows or claims with or without a listing.
+After every step, each content is credited to the signer of the first listing of it shown, and no wallet holding a
+credit is paid for the entry's lines: their contributor share is the route's pool's.
 
 The existing Settlement and invariant suites run unchanged on the new constructor.
 
@@ -234,16 +220,10 @@ and the old deployment keeps running for peers that don't move.
 - **The site isn't in R2.14's listing.** R2.14 lists `{ routeId, contentId, agentId, version, terms, sig }`; the site
   isn't there, but escrow needs it (R4.14) and the chain has no other source once `listEntry` goes. The node already
   signs a `site` field, and the contract reads it. The spec should name it.
-- **Two roots in one block.** R2.18 orders roots by block and leaves within a root, and says nothing of two roots
-  posted in one block. Listings orders them by leaf index alone, and a tie at the same index stays with whichever was
-  shown first. A copier can't use this to precede an original whose node posted its root before spreading the
-  listing (R2.19), but two independent contributors of one body in one block are ordered by chance.
-- **A window for copies.** A copy in a later root that wins the race to the first claim is paid until someone shows
-  the original; R2.18 keeps those claims paid. The contributor's own node closes the window by claiming its lines
-  with its listing, or by `correctCredit` when it sees another credit at a later place (`listing::contest`, hourly).
-  The credit goes final `CREDIT_FINAL_EPOCHS` after the first claim paying a use of the entry, however it is claimed. The legacy path widens it a
-  little: a `listEntry` on a gossiped content id is paid by a plain `claimBatch` until a listing is shown. Both end
-  when `listEntry` is retired.
+- **A copy shown first keeps the credit.** A copy that reaches `Listings` before the original is credited for good;
+  nothing moves it. A line's contributor share goes to the route's pool either way, but a bounty release goes to the
+  credited contributor. The contributor's own node shows its listing with its first claim, and once a content is
+  credited, nodes refuse a listing of it from another contributor (`listing::verify`).
 - **Moved identities.** The signer is checked against the identity's owner when the listing is shown. A credit already
   recorded keeps paying the wallet it was recorded for when the identity moves, and a fraud proof judges what that
   wallet signed, whoever holds the identity by then (`FraudCourt.reveal`); R6.21 (leaving on a moved identity) is not

@@ -9,8 +9,8 @@ Every unit of USDC LeanSettlement holds belongs to someone: `usdc.balanceOf(S) =
 ## Now (stake-routes contracts)
 
 - A claim draws `amount` from the deposit and splits it: platform 5% (sent, or `platformOwed` when the send fails), site 30% (sent to the proven domain's wallet, or `escrow`), serving 5% (`earnedOf` of the named servers, `_payHolders`), contributor 55% whole to the route's pool (`RouteStakes.line`, `held` grows, `Pooled`), and the rest to `burnBuffer`.
-- `held` falls by what stakers collect (`RoutePool.take`, into `earnedOf`, `PoolCollected`) and by the idle part `fundBounty` buys UNB with (`takeIdle`); `held` includes `idle`.
-- USDC leaves by `withdraw`, `payEscrow`, `withdrawEarned`, `payPlatform`, `burnBatch` and `fundBounty`, each from the ledger it debits.
+- `held` falls only by what stakers collect (`RoutePool.take`, into `earnedOf`, `PoolCollected`); `held` includes `idle`, which the first stake that counts on the route is paid.
+- USDC leaves by `withdraw`, `payEscrow`, `withdrawEarned`, `payPlatform` and `burnBatch`, each from the ledger it debits.
 - Forge form: `Invariants.t.sol` `invariant_settlementUsdcEqualsItsLiabilities` (`owedUsdc()`; it leaves out `platformOwed` because the test's platform send never fails).
 - Workload: `Always("Settlement's USDC equals its deposits, escrow, earnings, burn buffer, platform share owed and route pools")` in `helper_invariants.check`. Earners come from `PoolCollected`, `EarnedWithdrawn` and the servers the receipt lines name (a serving share has no event); routes from `RouteStakes.Pooled` and `entryRoute` of each known entry.
 

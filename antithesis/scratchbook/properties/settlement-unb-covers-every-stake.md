@@ -13,10 +13,9 @@ than it, or a bounty in its name, put in.
 ## Code path
 
 - UNB comes in only through `_fill` (`LeanSettlement.sol`, emits `UnbIn`): a top-up from `RouteStakes.stakeOn`, or a
-  bounty's stake in a wallet's name (`bounty`). It leaves by `withdrawUnb` (at most `freeUnbOf`, emits `UnbWithdrawn`)
-  and by `bounty(..., from, ...)`, which takes a failed route's bounty stake back to the bounties and lowers `unbOf`.
-- The UNB that `burnBatch` and `fundBounty` buy is burned or sent on to the bounties in the same call, so it never
-  counts here. The route stakes hold no UNB (`invariant_theRouteStakesHoldNoUnb`).
+  released pledge's stake in a wallet's name (`bounty`). It leaves only by `withdrawUnb` (at most `freeUnbOf`, emits
+  `UnbWithdrawn`).
+- The UNB that `burnBatch` buys is burned in the same call, so it never counts here. The route stakes hold no UNB (`invariant_theRouteStakesHoldNoUnb`).
 - Forge form: `Invariants.t.sol` `invariant_settlementUnbCoversEveryBond` (`bonded()` sums `unbOf`).
 
 ## Instrumentation

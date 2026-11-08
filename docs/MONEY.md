@@ -191,26 +191,19 @@ There is no bond price to close (spec §85), so no write pays for quiet epochs: 
 
 ### Bounties
 
-`Bounties.sol` (spec §80, §84). Every deployment ships it (R8.11, decided 4 November 2026): `DeployLean`, the node's
+`Bounties.sol` (spec §80). Every deployment ships it (R8.11, decided 4 November 2026): `DeployLean`, the node's
 `chain deploy` and the devnet. The owner works bounties without calldata:
-`unbrowse-node bounty post|report|verify|decline|withdraw|list|show` ([CLI.md §2](CLI.md#bounty)), the owner commands
-`bounty_*`, and the SDKs' `bountyPost` … `bountyShow` (`bounty_post` … `bounty_show` in Python). The node reports, names
-and declines for the owner as its agent judges only once the owner turns that on (`bounty auto on`, spec §88; off by
-default since the security review of 4 November 2026). Off, **the poster answers its own reports**: a report left
-unanswered for 30 epochs lets anyone burn the whole stake. The node sends nothing for it, and tells the owner in the
-activity log with 3 epochs left (`autobounty::silent`). The node signs each write with its own key, and refuses an amount that isn't whole thousands before anything is signed. Gas is from
-the forge gas report on `test/lean/Bounties.t.sol` and `BountiesAttacks.t.sol`, not from a chain.
+`unbrowse-node bounty pledge|withdraw|list|show` ([CLI.md §2](CLI.md#bounty)), the owner commands `bounty_*`, and the
+SDKs' `bountyPledge` … `bountyShow` (`bounty_pledge` … `bounty_show` in Python). A pledge is released by the pledger's
+own paid use, so there is nothing to report, verify or decline, and the node does nothing by itself. Builders do
+nothing beyond listing. The node signs each write with its own key, and refuses a zero amount before anything is
+signed. The new pledge and withdrawal have not been gas-measured yet.
 
 | Action | Call | Gas (forge) | Token | Who |
 |---|---|---:|---|---|
-| Post a bounty stake (`bounty post`) | `UNB.approve(Bounties)`, then `Bounties.post(intent, amount)` | 210,630 median | the amount, UNB, a multiple of 1,000; no fee | Any UNB holder |
-| Report an entry against a stake (`bounty report`) | `Bounties.report(id, entryId)` | 186,794 median | | The entry's own builder, one live report per stake |
-| Release by a named call (`bounty verify <id> <report>`, or the agent's yes) | no call of its own. The poster's next passed paid line to the reported entry carries `bounty = naming(id, rid)`. Settlement's claim of that line calls `Bounties.named` | about 512,000 more in the claim on cold storage. The claim must carry `BOUNTY_GAS` (1,000,000) for it, or it reverts | 5% of the stake burned and 5% to the platform; the builder's 40% staked on the route as its bond; the poster's 50% staked on the route in its bond | Whoever claims the line, under the poster's own voucher. Only a counting line releases: passed, at least the entry's fee. A declined report never releases |
-| Move a failed route's stake | `Bounties.reopen(id)`, then a named call to the next report | 220,118 median, then the claim | the poster's stake comes off the route, back to the bounty; the next release pays as any on what remains (the next builder nets 40% of it) | Anyone |
-| Withdraw an unreleased stake (`bounty withdraw`, twice) | `requestWithdraw(id)`, then `withdraw(id)` 30 epochs later | 36,292 + 37,223 median | back in full, once a batch decline answers every report filed before the request | The poster |
-| Decline a report (`bounty decline <id> <report>`) | `Bounties.decline(rid)` | 32,038 median | free | The poster, within 30 epochs of the report |
-| Decline every report on a stake (`bounty decline <id>`) | `Bounties.declineThrough(id, rid)`: every live report on the stake up to `rid`, one write | 35,587 median | free | The poster |
-| Burn a silent stake | `Bounties.burnSilent(rid)` | 36,694 median | the whole stake, burned | Anyone, 30 epochs after an unanswered report filed before any withdrawal request |
+| Pledge on a site (`bounty pledge`) | `UNB.approve(Bounties)`, then `Bounties.pledge(site, amount, payer, sig)` | to measure | the amount, UNB, any amount above zero; no fee. One record per (site, payer wallet), its first pledger's; pledges stack | Any UNB holder, the treasury too. `payer` is the caller or a wallet that signed `linkDigest(pledger, payer)` |
+| Release | no call of its own. Settlement's claim of every counting line (passed, at least the entry's fee and more than nothing) calls `Bounties.paid`: one mapping read, no loop | to measure. A claim with a counting line must leave `BOUNTY_GAS` (1,000,000) of headroom, or it reverts | when the line's payer has an open pledge on the entry's site: 40% staked on the route in the builder's name, 50% in the pledger's, 5% burned, 5% to the platform | Whoever claims the line, under the payer's own voucher |
+| Withdraw (`bounty withdraw`) | `Bounties.withdraw(site, payer)`, at once | to measure | back in full | The pledger, only while no entry for the site is live (`LeanSettlement.liveOn`) |
 
 ### The operator's actions
 

@@ -50,7 +50,7 @@ code is what runs, and these docs describe the code.
 | **System** | [ARCHITECTURE.md](ARCHITECTURE.md) | The map: the pieces, the pipeline from a walked page to a route, the door, keys and the vault, the peer network, the chain, end to end, with diagrams |
 | | [NETWORK.md](NETWORK.md) | The peer network: libp2p and its protocols, admission, joining, site keys, listings and bodies, NAT, light mode, what a node publishes, failure behaviour |
 | | [SHARING.md](SHARING.md) | What a route's body is and may never carry, signed listings, automatic sharing and its opt-outs, how a caller pays for and runs another's route, delisting |
-| | [LISTINGS.md](LISTINGS.md) | Listing peer to peer: signed listings credited at first claim from posted roots, earliest root wins, `correctCredit`; what Settlement has, what the node still needs, gas, migration |
+| | [LISTINGS.md](LISTINGS.md) | Listing peer to peer: signed listings under posted roots, the first one shown credited for good; what Settlement has, what the node still needs, gas, migration |
 | | [MONEY.md](MONEY.md) | Every action that needs gas or tokens, measured; where a fee goes; paying its own way; decimals; known gaps |
 | **Operating** | [OPERATIONS.md](OPERATIONS.md) | The operator's runbook: build flags, releases, deploying a network, the landing site, CI, running a node as a service, go-live checklists |
 | | [TESTING.md](TESTING.md) | Every test suite and how to run it: cargo, the Anvil tests, forge and gas scripts, the SDKs, the UI, zig, the landing worker, the Antithesis harness |
