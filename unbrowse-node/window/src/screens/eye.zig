@@ -44,7 +44,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     {
         const head = ui.div(c).column().wFull().gap(3);
         defer head.end();
-        ui.text(c, c.print("{s} wants to {s}", .{ walk.agent, fmt.lower(fa, walk.goal) }), .{ .size = 13.5, .wrap = true });
+        ui.text(c, c.print("{s} wants to {s}", .{ walk.agent, fmt.lowerFirst(fa, walk.goal) }), .{ .size = 13.5, .wrap = true });
         look.mono(c, walk.url, x.text2);
         const summary = if (walk.failed) |f| f else c.print("{s} from {s}: {d} with data, {s}, {s}, {s}{s}", .{
             fmt.plural(fa, walk.total, "response"),

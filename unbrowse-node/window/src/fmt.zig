@@ -148,7 +148,8 @@ pub fn capital(a: std.mem.Allocator, s: []const u8) []const u8 {
     return out;
 }
 
-pub fn lower(a: std.mem.Allocator, s: []const u8) []const u8 {
+/// `s` with its first letter in lower case, to go mid-sentence ("wants to {s}").
+pub fn lowerFirst(a: std.mem.Allocator, s: []const u8) []const u8 {
     if (s.len == 0 or !std.ascii.isUpper(s[0])) return s;
     const out = a.dupe(u8, s) catch return s;
     out[0] = std.ascii.toLower(out[0]);

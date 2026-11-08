@@ -133,7 +133,7 @@ fn advancedFold(a: *App, c: *ui.Context) void {
 
 /// Earnings in plain words: available to cash out, and the stake on routes in UNB points.
 fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
-    const signed = if (a.store.get(.link_status)) |l| l.owner != null else false;
+    const linked = if (a.store.get(.link_status)) |l| l.owner != null else false;
     const p = look.panel(c, "Earnings", "From serving and from stake on routes");
     defer p.end();
     look.panelBody(c);
@@ -148,7 +148,7 @@ fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
     const r = ui.div(c).row().gap(12).itemsCenter();
     defer r.end();
     if (look.primary(c, "Cash out", .{ .disabled = num(m.earnings.available) <= 0, .loading = a.store.isBusy("withdraw_earned") })) a.store.act(.cash_out, "withdraw_earned", "{}");
-    look.small(c, if (signed) "Cash out sends it to your linked wallet." else "Cash out sends it to this node's own wallet.");
+    look.small(c, if (linked) "Cash out sends it to your linked wallet." else "Cash out sends it to this node's own wallet.");
 }
 
 /// Advanced: where the balance sits, in USDC on Arc, and the chain's day.
@@ -290,8 +290,8 @@ fn earnings(a: *App, c: *ui.Context) void {
 
 /// Asked before the wallet's grant to this node's agents runs out (§76.2 item 3): renew it in one step.
 fn renewBanner(a: *App, c: *ui.Context) void {
-    const signed = if (a.store.get(.link_status)) |l| l.owner != null else false;
-    if (!signed) return;
+    const linked = if (a.store.get(.link_status)) |l| l.owner != null else false;
+    if (!linked) return;
     const n = a.store.get(.owner_nodes) orelse return;
     const by = n.renew_by orelse return;
     const r = ui.div(c).row().wFull().gap(12).itemsCenter();
@@ -447,7 +447,7 @@ fn restoreKey(a: *App, c: *ui.Context) void {
     }
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const words = a.field(0);
@@ -517,7 +517,7 @@ fn pricingDialog(a: *App, c: *ui.Context) void {
     if (bad_bounds) look.failText(c, "Set a floor above zero and a ceiling at or above it.");
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         if (look.primary(c, "Save price", .{ .size = .md, .disabled = !(fee > 0) or bad_bounds, .loading = a.store.isBusy("set_pricing") }))
@@ -636,9 +636,6 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
     }
 }
 
-fn footer(c: *ui.Context) ui.Div {
-    return ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
-}
 
 fn moveDialog(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
@@ -663,7 +660,7 @@ fn moveDialog(a: *App, c: *ui.Context) void {
     }
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         if (look.primary(c, m.button, .{ .size = .md, .disabled = !(n > 0) or too_much, .loading = a.store.isBusy(m.cmd) })) a.store.actWith(.close, m.cmd, .{ .amount = n });
@@ -683,7 +680,7 @@ fn newKey(a: *App, c: *ui.Context) void {
         }
         look.small(c, "The agent then says what it wants and the node does it, learning routes as it goes: tools unbrowse_do, unbrowse_browse, unbrowse_search and unbrowse_call.");
         {
-            const f = footer(c);
+            const f = look.footer(c);
             defer f.end();
             if (look.primary(c, "Done", .{ .size = .md })) a.close();
         }
@@ -708,7 +705,7 @@ fn newKey(a: *App, c: *ui.Context) void {
     }
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const name = a.field(0);
@@ -730,7 +727,7 @@ fn revoke(a: *App, c: *ui.Context) void {
     const d = kit.dialog(c, "revoke", &a.dialog_open, .{ .title = c.print("Remove {s}?", .{name}), .description = "It stops working at once. What it already used is still paid; nothing it asks for after is.", .ok = "", .cancel = "" }) orelse return;
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Keep the key", .{ .size = .md })) a.close();
         if (look.danger(c, c.print("Remove {s}", .{name}), .{ .loading = a.store.isBusy("agent_revoke") })) a.store.actWith(.close, "agent_revoke", .{ .index = a.index });

@@ -205,7 +205,7 @@ fn cardLimit(a: *App, c: *ui.Context) void {
     if (a.err.len > 0) look.failText(c, a.err.get());
     look.small(c, "You'll be asked to confirm this. Past either amount, or when an agent doesn't say what it costs, the node asks you again.");
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const ready = a.field(0).len > 0 and a.field(1).len > 0 and one > 0 and day >= one;
@@ -229,9 +229,6 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
     }
 }
 
-fn footer(c: *ui.Context) ui.Div {
-    return ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
-}
 
 fn addLogin(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
@@ -261,7 +258,7 @@ fn addLogin(a: *App, c: *ui.Context) void {
     if (a.err.len > 0) look.failText(c, a.err.get());
     look.small(c, c.print("Added {s}. Agents see only a reference to it.", .{fmt.date(fa, a.now)}));
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const site = a.field(0);
@@ -293,7 +290,7 @@ fn codeKey(a: *App, c: *ui.Context) void {
     if (a.err.len > 0) look.failText(c, a.err.get());
     look.small(c, c.print("Agents fill it as vault:code:{s}:{s}.", .{ site, account }));
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const key = a.field(0);
@@ -312,7 +309,7 @@ fn rotateLogin(a: *App, c: *ui.Context) void {
     const d = kit.dialog(c, "rotatelogin", &a.dialog_open, .{ .title = c.print("Rotate the password for {s} on {s}?", .{ account, site }), .description = rotate_said, .ok = "", .cancel = "" }) orelse return;
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Keep this password", .{ .size = .md })) a.close();
         if (look.danger(c, "Rotate password", .{ .loading = a.store.isBusy("vault_rotate") })) {
@@ -334,7 +331,7 @@ fn removeLogin(a: *App, c: *ui.Context) void {
     }) orelse return;
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Keep it", .{ .size = .md })) a.close();
         if (look.danger(c, "Remove login", .{ .loading = a.store.isBusy("vault_remove") })) a.store.actWith(.close, "vault_remove", .{ .site = site, .account = account });
@@ -352,7 +349,7 @@ fn forget(a: *App, c: *ui.Context) void {
     }) orelse return;
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Keep session", .{ .size = .md })) a.close();
         if (look.danger(c, c.print("Sign out of {s}", .{host}), .{ .loading = a.store.isBusy("forget_session") })) a.store.actWith(.close, "forget_session", .{ .host = host });
@@ -395,7 +392,7 @@ fn importLogins(a: *App, c: *ui.Context) void {
     if (done == null) look.body(c, "If you export a file and stop here, delete it: it holds every password in plain text.");
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (done != null) {
             if (look.primary(c, "Done", .{ .size = .md })) a.close();
@@ -423,7 +420,7 @@ fn importSession(a: *App, c: *ui.Context) void {
     }
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = footer(c);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
         const host = a.field(0);

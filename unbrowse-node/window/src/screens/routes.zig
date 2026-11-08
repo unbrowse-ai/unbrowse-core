@@ -21,10 +21,10 @@ const cols = [_]look.Col{
     .{ .name = "", .w = 176, .end = true },
 };
 
-fn find(a: *App, id: []const u8) ?types.Route {
-    for (a.store.list(.routes)) |r| if (std.mem.eql(u8, r.id, id)) return r;
-    return null;
+fn is(x: []const u8, y: []const u8) bool {
+    return std.mem.eql(u8, x, y);
 }
+
 
 fn chainOf(a: *App, id: []const u8) ?types.RouteChain {
     for (a.store.list(.routes_on_chain)) |r| if (std.mem.eql(u8, r.id, id)) return r;
@@ -153,11 +153,6 @@ fn sharing(a: *App, c: *ui.Context, id: []const u8) void {
         word: []const u8,
         note: []const u8 = "",
     };
-    const is = struct {
-        fn f(x: []const u8, y: []const u8) bool {
-            return std.mem.eql(u8, x, y);
-        }
-    }.f;
     const s: w = if (is(r.why, "listed")) .{ .status = .ok, .word = "Shared", .note = "On the network until you delist it, under Manage" } //
         else if (is(r.why, "preview")) .{ .status = .idle, .word = "Will be shared", .note = "Within a day, unless you keep it off" } //
         else if (is(r.why, "local")) .{ .status = .idle, .word = "On this computer", .note = "Learned before this node joined the network, so it stays here" } //
@@ -224,7 +219,7 @@ fn howRoutesArrive(a: *App, c: *ui.Context) void {
 }
 
 pub fn dialogs(a: *App, c: *ui.Context) void {
-    const r = find(a, a.target.get()) orelse return;
+    const r = a.route(a.target.get()) orelse return;
     switch (a.dialog) {
         .run_route => runDialog(a, c, r),
         .list_route => listDialog(a, c, r),
@@ -258,7 +253,7 @@ fn runDialog(a: *App, c: *ui.Context, r: types.Route) void {
         }
     }
     {
-        const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Close", .{ .size = .md })) a.close();
         if (look.primary(c, if (a.store.isBusy("call_route")) "Calling" else "Call the route", .{ .size = .md, .loading = a.store.isBusy("call_route") })) {
@@ -309,7 +304,7 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
     if (a.err.len > 0) look.failText(c, a.err.get());
     if (a.devnet()) look.chip(c, "Test mode", false);
     {
-        const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
+        const f = look.footer(c);
         defer f.end();
         if (live and look.danger(c, "Delist", .{ .loading = a.store.isBusy("delist_route") })) a.store.actWith(.close, "delist_route", .{ .id = r.id });
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
@@ -335,7 +330,7 @@ fn deleteDialog(a: *App, c: *ui.Context, r: types.Route) void {
     if (!may) look.status(c, .warn, "Listed, or its listing can't be read right now: delist it first, or try again once payments are up.");
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
-        const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
+        const f = look.footer(c);
         defer f.end();
         if (look.secondary(c, "Keep it", .{ .size = .md })) a.close();
         if (look.danger(c, c.print("Delete {s}", .{r.what}), .{ .disabled = !may, .loading = a.store.isBusy("delete_route") })) a.store.actWith(.close, "delete_route", .{ .id = r.id });

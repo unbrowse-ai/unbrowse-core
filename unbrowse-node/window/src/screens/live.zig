@@ -107,7 +107,7 @@ fn walk(a: *App, c: *ui.Context, width: f32) void {
     {
         const head = ui.div(c).column().wFull().gap(3);
         defer head.end();
-        ui.text(c, c.print("{s} wants to {s}", .{ k.agent, fmt.lower(fa, k.goal) }), .{ .size = 13.5, .weight = .medium, .wrap = true });
+        ui.text(c, c.print("{s} wants to {s}", .{ k.agent, fmt.lowerFirst(fa, k.goal) }), .{ .size = 13.5, .weight = .medium, .wrap = true });
         if (k.failed) |f| ui.text(c, fmt.capital(fa, f), .{ .size = 12.5, .color = x.fail_text, .wrap = true });
     }
     lanes.view(c, k, width - 32);

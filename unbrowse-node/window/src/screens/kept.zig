@@ -61,18 +61,13 @@ fn reasons(c: *ui.Context, by: []const u8, rs: []const []const u8) void {
     }
 }
 
-/// The route the walk saved, from the routes list (its path has the slots).
-fn routeOf(a: *App, id: []const u8) ?types.Route {
-    for (a.store.list(.routes)) |r| if (std.mem.eql(u8, r.id, id)) return r;
-    return null;
-}
 
 fn card(a: *App, c: *ui.Context, w: *live.Walk, width: f32) void {
     _ = width;
     const x = look.x(c);
     const fa = c.alloc();
     const sv = w.saved.?;
-    const route = routeOf(a, w.saved_route);
+    const route = a.route(w.saved_route);
     const pk = w.picked;
     ui.key(c, c.print("card-{s}", .{w.id}));
     const f = motion.frame(c, .{ .initial = .{ .y = 10, .opacity = 0, .scale = 0.98 }, .transition = .{ .spring = motion.Spring.snappy } });

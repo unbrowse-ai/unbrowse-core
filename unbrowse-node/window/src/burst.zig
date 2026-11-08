@@ -24,6 +24,11 @@ pub const Lane = struct {
     ok: bool = false,
     ms: f64 = 0,
     seq: u64,
+
+    /// Out and not yet answered, nor given up on (`lost_ms`).
+    pub fn running(l: Lane, now: f64) bool {
+        return l.end == 0 and now - l.start < lost_ms;
+    }
 };
 
 pub const Group = struct { route: Text = .{}, what: Text = .{}, site: Text = .{}, calls: u32 = 0 };
@@ -104,19 +109,16 @@ pub const Burst = struct {
         return @intCast(b.groups_len - 1);
     }
 
-    pub fn running(l: Lane, now: f64) bool {
-        return l.end == 0 and now - l.start < lost_ms;
-    }
-
     pub fn inFlight(b: *const Burst, now: f64) usize {
         var n: usize = 0;
-        for (b.lanes[0..b.len]) |l| if (running(l, now)) {
+        for (b.lanes[0..b.len]) |l| if (l.running(now)) {
             n += 1;
         };
         return n + if (now - b.more_at < lost_ms) b.more - b.more_done else 0;
     }
 
-    pub fn done(b: *const Burst) usize {
+    /// How many calls have answered, either way.
+    pub fn answered(b: *const Burst) usize {
         var n: usize = 0;
         for (b.lanes[0..b.len]) |l| if (l.end != 0) {
             n += 1;
@@ -124,7 +126,8 @@ pub const Burst = struct {
         return n + b.more_done;
     }
 
-    pub fn failed(b: *const Burst) usize {
+    /// How many of those failed.
+    pub fn failedCount(b: *const Burst) usize {
         var n: usize = 0;
         for (b.lanes[0..b.len]) |l| if (l.end != 0 and !l.ok) {
             n += 1;
@@ -189,8 +192,8 @@ test "a burst of calls at once: in flight, done, wall time against the sum" {
     try std.testing.expectEqual(@as(usize, 2), b.groups_len);
     for (0..4) |i| b.apply(a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"end\",\"route\":\"r{d}\",\"ok\":{s},\"ms\":500,\"at_ms\":{d}}}", .{ i + 1, i % 2, if (i == 3) "false" else "true", 1500 + i * 10 }));
     try std.testing.expectEqual(@as(usize, 0), b.inFlight(2000));
-    try std.testing.expectEqual(@as(usize, 4), b.done());
-    try std.testing.expectEqual(@as(usize, 1), b.failed());
+    try std.testing.expectEqual(@as(usize, 4), b.answered());
+    try std.testing.expectEqual(@as(usize, 1), b.failedCount());
     try std.testing.expectEqual(@as(f64, 2000), b.sum());
     try std.testing.expectEqual(@as(f64, 530), b.wall(5000));
     // After a quiet spell, the next call starts a new burst.

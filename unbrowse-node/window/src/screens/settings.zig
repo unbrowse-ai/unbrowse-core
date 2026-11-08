@@ -161,7 +161,7 @@ fn paying(a: *App, c: *ui.Context, max: f64) void {
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
     const res = ui.textField(c, &a.max_fetch_field, .{ .width = .{ .px = 120 } });
-    const n = maxFetch(a.max_fetch_field.text());
+    const n = amount(a.max_fetch_field.text());
     const ok = if (n) |v| v != max else false;
     if ((look.secondary(c, "Save maximum", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("max_fetch_usdc", .{ .float = n.? });
 }
@@ -179,13 +179,13 @@ fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
         for (staking_said) |l| look.small(c, c.print("•  {s}", .{l}));
         look.small(c, c.print("•  Your agent may also check routes it doesn't use, spending at most ${d:.2} a day on checks.", .{check_budget}));
     }
-    look.status(c, .idle, autoStakeRisk);
+    look.status(c, .idle, auto_stake_risk);
     const f = kit.field(c, "Your budget: most UNB points to stake", .{ .hint = if (budget > 0) "On. 0 turns it off." else "Off until you give a budget above 0. It starts at 0, and the node never picks one." });
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
     const res = ui.textField(c, &a.auto_stake_field, .{ .width = .{ .px = 120 } });
-    const n = maxFetch(a.auto_stake_field.text());
+    const n = amount(a.auto_stake_field.text());
     const ok = if (n) |v| v != budget else false;
     const label = if (budget > 0 and n != null and n.? == 0) "Turn off" else if (budget > 0) "Save budget" else "Turn on";
     if ((look.secondary(c, label, .{ .disabled = !ok }) or (res.submitted and ok))) {
@@ -202,10 +202,11 @@ pub const staking_said = [_][]const u8{
 };
 
 /// What the stake risks, said before it is turned on (the node's `autostake::RISK`, word for word).
-pub const autoStakeRisk = "Stake the node puts on routes your agents use earns a share of those routes' fees. Nothing can take it: its only risk is a route losing its demand, so it earns less. Taking it off cools it one epoch.";
+pub const auto_stake_risk = "Stake the node puts on routes your agents use earns a share of those routes' fees. Nothing can take it: its only risk is a route losing its demand, so it earns less. Taking it off cools it one epoch.";
 
-/// A per-fetch maximum the owner typed: a sum of USDC, zero or more; anything else is none.
-pub fn maxFetch(text: []const u8) ?f64 {
+/// An amount the owner typed (the per-fetch maximum in USDC, the stake budget in UNB): finite and zero or more;
+/// anything else is none.
+pub fn amount(text: []const u8) ?f64 {
     const v = std.fmt.parseFloat(f64, std.mem.trim(u8, text, " \t")) catch return null;
     return if (std.math.isFinite(v) and v >= 0) v else null;
 }

@@ -505,7 +505,7 @@ test "Earn from routes I use is off by default, says its risk, and turns on thro
     t.settle(1);
     try std.testing.expectEqual(@as(f64, 0), a.store.get(.settings).?.auto_stake_unb);
     try std.testing.expect(t.hasText("Earn from routes I use"));
-    try std.testing.expect(t.hasText(@import("screens/settings.zig").autoStakeRisk));
+    try std.testing.expect(t.hasText(@import("screens/settings.zig").auto_stake_risk));
     a.auto_stake_field.set("5000");
     t.settle(1);
     try t.clickText("Turn on");
@@ -536,9 +536,9 @@ test "the per-fetch maximum shows in Settings and saves into the node's own sett
     try std.testing.expect(std.mem.indexOf(u8, log, "\"max_fetch_usdc\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, log, "\"api_port\":7788") != null);
     // A value that isn't a sum of USDC, zero or more, is never sent.
-    try std.testing.expectEqual(@as(?f64, 0), @import("screens/settings.zig").maxFetch("0"));
-    try std.testing.expectEqual(@as(?f64, null), @import("screens/settings.zig").maxFetch("-1"));
-    try std.testing.expectEqual(@as(?f64, null), @import("screens/settings.zig").maxFetch("lots"));
+    try std.testing.expectEqual(@as(?f64, 0), @import("screens/settings.zig").amount("0"));
+    try std.testing.expectEqual(@as(?f64, null), @import("screens/settings.zig").amount("-1"));
+    try std.testing.expectEqual(@as(?f64, null), @import("screens/settings.zig").amount("lots"));
 }
 
 test "a new agent key's setup is shown once and wiped on close" {
