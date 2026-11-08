@@ -139,8 +139,14 @@ A wall is often the transport and headers, not a token.
 Already built: `Door` on the route (class, statuses, credential, TTL, earner), the `Door` replay error, the
 browserless `refresh_session` before any browser, and `shared_mint` (opt-in, same-site, logged).
 
-- Persist the door with the route across restarts (`doors.json` exists; make the route record the one it met).
-- Credential reuse: skip a call's browser when the jar holds the credential and its `Max-Age` has not passed.
+- Persist the door with the route across restarts. *Built*: a learned route records the door it met on its graph
+  (`Graph::door`, written with the route), and `doors.json` caches the last one per site for a walk that meets it again.
+- Credential reuse. *Built*: a call that meets a door whose credential the jar holds, still inside the `Max-Age` its
+  line gave (a session cookie is alive while the jar is), opens no browser — the refusal is not the credential's
+  absence, and a visit would earn the same cookie again. A lapsed or absent one is the visit's. Gate:
+  `client.rs::a_live_credential_costs_no_browser`.
+- *Still open*: the measurement itself — N calls per browser visit on a walled site (target ≥ 100), which needs a warm
+  walled route and its credential to live long enough to count.
 - **Exit:** on a walled site that a warm profile passes, N calls per browser visit (measure N; target ≥ 100).
 
 ### Phase 5 — Sharing without a client (done, kept honest)

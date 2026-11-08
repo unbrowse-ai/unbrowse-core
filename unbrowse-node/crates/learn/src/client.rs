@@ -575,6 +575,13 @@ impl RouteClient {
                 eprintln!("   [door] {:?}: the site's own page re-issues it; no browser opened", door.kind);
                 return (first, first_ledger);
             }
+            // The jar's own credential, still inside the life its line gave, is not what the refusal is about: a
+            // browser would earn the same cookie again for the same call. The call fails as it stands, and the next
+            // one, after the credential lapses, is the visit's.
+            if holds_the_credential(&self.jar, &self.cookie_meta, door) {
+                eprintln!("   [door] {:?}: the jar holds {}, still inside its life; no browser opened", door.kind, door.credential.as_deref().unwrap_or_default());
+                return (first, first_ledger);
+            }
         }
         if self.browser.is_none() {
             return (first, first_ledger);
@@ -1166,6 +1173,20 @@ fn jar_after(on_disk: Option<HashMap<String, String>>, loaded: Option<&HashMap<S
         jar.retain(|k, _| now.contains_key(k) || !l.contains_key(k));
     }
     Some(jar)
+}
+
+/// Whether the cookie a door issues is in the jar and still inside the life its line gave (`Max-Age`): a refusal then
+/// is not the credential's absence, and a browser would earn the same cookie again for the same call. A cookie with no
+/// expiry is a session cookie: alive while the jar is.
+fn holds_the_credential(jar: &HashMap<String, String>, meta: &HashMap<String, CookieMeta>, door: &crate::graph::Door) -> bool {
+    let Some(name) = door.credential.as_deref() else { return false };
+    if !jar.contains_key(name) {
+        return false;
+    }
+    match meta.get(name).and_then(|m| m.expires) {
+        Some(at) => at > now_secs(),
+        None => true,
+    }
 }
 
 /// The route's own tokens: the jar entries its steps send anywhere but a cookie.
@@ -2338,6 +2359,30 @@ mod tests {
     /// A stand-in for a site that walls every plain request, and a browser, as a script, whose page's fetch answers 200
     /// or fails: it logs each request the browser was told to make.
     #[cfg(unix)]
+    /// A credential the jar holds, still inside the life its line gave, is not what a refusal is about: the call does
+    /// not open a browser to earn the same cookie again. One that lapsed (or is absent) is the visit's.
+    #[test]
+    fn a_live_credential_costs_no_browser() {
+        let door = crate::graph::Door {
+            kind: crate::graph::DoorKind::Akamai,
+            statuses: crate::trace::REFUSED.to_vec(),
+            credential: Some("_abck".into()),
+            ttl: Some(3600),
+            earn: crate::graph::Earn::Browser,
+        };
+        let mut jar = HashMap::from([("_abck".to_string(), "v".to_string())]);
+        let mut meta = HashMap::from([("_abck".to_string(), CookieMeta { path: "/".into(), expires: Some(now_secs() + 600.0), order: 0 })]);
+        assert!(holds_the_credential(&jar, &meta, &door), "alive");
+        meta.get_mut("_abck").unwrap().expires = Some(now_secs() - 1.0);
+        assert!(!holds_the_credential(&jar, &meta, &door), "lapsed");
+        jar.clear();
+        assert!(!holds_the_credential(&jar, &meta, &door), "absent");
+        // A session cookie (no expiry) is alive while the jar is.
+        jar.insert("_abck".into(), "v".into());
+        meta.get_mut("_abck").unwrap().expires = None;
+        assert!(holds_the_credential(&jar, &meta, &door), "a session cookie");
+    }
+
     fn a_walled_site(answer: &str, name: &str) -> (Runner, std::path::PathBuf, std::sync::Arc<std::sync::Mutex<usize>>) {
         use std::os::unix::fs::PermissionsExt;
         struct Walls(std::sync::Arc<std::sync::Mutex<usize>>);
