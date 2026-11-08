@@ -3744,9 +3744,12 @@ an executable command, optional args, and capabilities. Plugins run as
 external processes over the agent-browser.plugin.v1 stdio JSON protocol.
 
 Add sources:
-  <name>                   npm package, e.g. agent-browser-plugin-captcha
+  <name>[@<version>]       npm package, e.g. agent-browser-plugin-captcha
   @<scope>/<name>          scoped npm package
-  <owner>/<repo>           GitHub repository
+  <owner>/<repo>#<commit>  GitHub repository at one commit (all 40 characters)
+
+An npm plugin is added at the version npm names now (the newest a range
+meets), and the config runs that version until it is added again.
 
 Add options:
   --name <name>            Override the configured plugin name
@@ -3780,7 +3783,7 @@ Example config:
 
 Examples:
   agent-browser plugin add agent-browser-plugin-captcha
-  agent-browser plugin add org/agent-browser-plugin-cloud-browser
+  agent-browser plugin add org/agent-browser-plugin-cloud-browser#<commit>
   agent-browser plugin add @company/agent-browser-plugin-vault --name vault
   agent-browser plugin list
   agent-browser plugin show vault
