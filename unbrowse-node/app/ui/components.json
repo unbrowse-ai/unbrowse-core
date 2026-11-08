@@ -3,7 +3,6 @@
   "style": "new-york",
   "rsc": false,
   "tsx": true,
-  "tailwind": { "config": "", "css": "src/index.css", "baseColor": "neutral", "cssVariables": true },
-  "aliases": { "components": "@/components", "utils": "@/lib/utils", "ui": "@/components/ui", "lib": "@/lib", "hooks": "@/hooks" },
-  "iconLibrary": "lucide"
+  "tailwind": { "config": "", "css": "src/app.css", "baseColor": "neutral", "cssVariables": true },
+  "aliases": { "components": "@/components/quartz", "utils": "@/lib/quartz/utils", "ui": "@/components/quartz/ui", "lib": "@/lib/quartz", "hooks": "@/lib/quartz" }
 }

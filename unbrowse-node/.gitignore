@@ -2,4 +2,5 @@ target/
 app/gen/
 app/ui/node_modules/
 app/ui/dist/
+app/ui/tsconfig.tsbuildinfo
 vendor/

@@ -119,7 +119,8 @@ jobs:
         with:
           bun-version: 1.4.3
       - run: bun install --frozen-lockfile
-      - run: bun test src
+      # src's rules and the browser door beside vite.config.ts.
+      - run: bun run test
       # Type-checks the window and the SDK source it imports, then bundles.
       - run: bun run build
 
