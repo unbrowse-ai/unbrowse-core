@@ -1059,10 +1059,13 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         if in_body > 0 && in_path.is_empty() && in_keys.is_empty() {
             reasons.push(format!("its answer mentions {in_body} of the goal's words"));
         }
-        // The value the owner asked the page for shows up in the call that answers it.
-        for v in query_values {
+        // The value the owner asked the page for shows up in the call that answers it. The page's own address is the
+        // ask itself: it carries every value it was asked with by being asked, so counting them would make the page the
+        // answer to every question, ahead of the call whose path and answer name it (Trip.com's `FlightListSearchSSE`
+        // against the `showfarefirst` page it fills).
+        for v in query_values.iter().filter(|_| !c.page) {
             let v = v.to_lowercase();
-            if sends_value(e, &v) {
+            if sends_its_own_ask(e, &v, page.as_deref()) {
                 score += 6.0;
                 reasons.push(format!("it sends the page's \"{v}\""));
             }
@@ -1206,7 +1209,11 @@ fn sends_as_its_own(e: &Exchange, value: &str) -> bool {
         strings.iter().any(|s| same(s))
     };
     let body = e.request_body.as_deref().unwrap_or_default();
-    e.url.query_pairs().any(|(_, q)| same(&q) || holds(&q)) || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| same(&b) || holds(&b)) || holds(body)
+    // Only a form body is form fields. A JSON body that carries a page along (`{"url":"…?dcity=sin&acity=tyo"}`) reads
+    // as form pairs too, and `dcity=sin` inside the page's address would pass for a value of the call's own.
+    let pairs = |b: &str| url::form_urlencoded::parse(b.as_bytes()).any(|(_, p)| same(&p) || holds(&p));
+    let form = matches!(unbrowse_learn::slots::body_kind(e), unbrowse_learn::slots::BodyKind::Form);
+    e.url.query_pairs().any(|(_, q)| same(&q) || holds(&q)) || (form && pairs(body)) || holds(body)
 }
 
 /// Whether a call carries the page's own path (`/search/cats/videos`) in its query or its body, as sent or form-encoded.
@@ -1233,6 +1240,17 @@ fn sends_value(e: &Exchange, value: &str) -> bool {
         || e.url.query_pairs().any(|(_, q)| has(&q))
         || has(body)
         || url::form_urlencoded::parse(body.as_bytes()).any(|(k, b)| has(&k) || has(&b))
+}
+
+/// Whether a call sends `value` as an ask of its own, never counting what the page's own address brings with it. A
+/// call that carries the page along (`"url":"https://…/showfarefirst?dcity=sin&acity=tyo"`, what a site's header asks
+/// its settings by) contains every value the page was asked with without asking for any of them: the address is where
+/// it fired, not its ask. A call that sends the value itself (`"departCode":"SIN"` in a search's criteria) asks it.
+fn sends_its_own_ask(e: &Exchange, value: &str, page: Option<&str>) -> bool {
+    match page {
+        Some(p) if reports_the_page(&e.url, e.request_body.as_deref(), p) => sends_as_its_own(e, value),
+        _ => sends_value(e, value),
+    }
 }
 
 /// Whether a call asks for `value`: in its query, in its body, or as the last piece of its address.
@@ -1386,7 +1404,20 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     // A list's call asks by a value of its own: a word in the middle of its address (`search` in `/api/product/search/`,
     // a locale) is the site's route, even where the page's address holds the same word.
     let list = !wants_one(goal);
-    let sends = |v: &String| if list { asks_by_value(e, v) } else { sends_value(e, v) };
+    let address = page_address(page);
+    // A call that carries the page's own address along contains every value the page was asked with, without asking
+    // for any of them: the address is where it fired, not its ask. It counts only where it sends the value itself.
+    let carries_page = address.as_deref().is_some_and(|p| reports_the_page(&e.url, e.request_body.as_deref(), p));
+    let sends = |v: &String| {
+        if carries_page && !sends_as_its_own(e, v) {
+            return false;
+        }
+        if list {
+            asks_by_value(e, v)
+        } else {
+            sends_value(e, v)
+        }
+    };
     if !asked.is_empty() && !e.is_main_document() && !asked.iter().any(sends) {
         // A goal for one thing may be answered by a list that holds it (every coin, for one coin's page): such a call
         // never sends what the page names, and says it back all the same.
@@ -1601,9 +1632,12 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     let one = wants_one(goal) && !subject.is_empty();
     // What the call itself calls its ask: a call whose own address names what the goal names (`opname=RestaurantsAvailability`,
     // `/availability`) is the goal's answer, ahead of a call that only echoes the words it was asked back.
+    // A page's address naming the goal's word is the ask, not the page naming what it answers: `/flights/showfarefirst`
+    // for a goal about flights names the page's own route, and ranking it ahead of the call whose own path says
+    // `FlightListSearch` (and whose answer lists the flights) made the page the answer to every search.
     let named: std::collections::HashMap<usize, bool> = held
         .iter()
-        .map(|(_, _, i, _)| (*i, names_the_goal(&trace.exchanges[*i], goal)))
+        .map(|(_, _, i, _)| (*i, !trace.exchanges[*i].is_main_document() && names_the_goal(&trace.exchanges[*i], goal)))
         .collect();
     let names_goal = |i: usize| named.get(&i).copied().unwrap_or(false);
     // Of the calls that ask for it by itself, the site's data call over the page that renders it.
@@ -1627,19 +1661,27 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let e = &trace.exchanges[i];
         if e.is_main_document() || markup(e) { 0 } else { query_values.iter().filter(|v| sends_value(e, v)).count() }
     };
-    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, bool, usize, bool, bool, usize, usize) {
+    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, bool, bool, bool, bool, usize, usize, usize) {
         let e = &trace.exchanges[i];
         let names = asks_for_itself(e, &subject);
         let itself = one && (names == Some(true) || says_its_name(e, &subject));
+        // A page or a call that answers with data, over a fragment of markup: the page's "more results" is a piece of
+        // the page that renders it, and earns nothing over it (it once outranked its page on the score alone, once the
+        // page's own query values stopped counting for it).
+        let page_or_data = e.is_main_document() || !markup(e);
         if one {
             // Then, of the rest, a data call over the page: it holds the thing's figures, the page its words about it.
-            (itself, itself && !e.is_main_document(), names != Some(false), 0, h.shaped > 0, false, h.shaped, h.echoes as usize)
+            (itself, itself && !e.is_main_document(), names != Some(false), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), 0)
         } else {
             // The site's data call before the page that renders it: HTML is the fallback, and a call that answers the
             // same question with records is the route. A call whose own address names the goal (`opname=…Availability`)
             // comes before one that only echoes the words it was asked: a search box's suggestions echo the term and
             // hold many more records than the answer, and counting them picked the wrong call.
-            (answers(i) || (names_goal(i) && !e.is_main_document() && !markup(e)), !e.is_main_document() && !markup(e), names_goal(i), carried(i), h.shaped > 0, h.echoes, h.shaped, h.covered.len())
+            // Of the calls whose answer holds the goal: the one whose records say back what the page was asked
+            // (`h.echoes`), then the one holding most of it, and only then how many of its values the call repeats.
+            // Trip.com's flight list says back the route and the day; the neighbouring-days calendar repeats the query
+            // but answers other days, and holding none of the goal's fields.
+            (answers(i) || (names_goal(i) && !e.is_main_document() && !markup(e)), !e.is_main_document() && !markup(e), names_goal(i), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), carried(i))
         }
     };
     held.sort_by(|a, b| rank(&b.0, b.2).cmp(&rank(&a.0, a.2)).then(b.1.total_cmp(&a.1)));
@@ -1653,7 +1695,20 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
 pub(crate) fn wants_one(goal: &str) -> bool {
     let words: Vec<String> = goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
     let lists = ["search", "list", "find", "browse", "compare", "show", "all", "every", "each"];
-    !words.iter().any(|w| lists.contains(&w.as_str()))
+    // A goal that asks for several of something names it up front (`flights from Singapore to Tokyo`), even where the
+    // caller left out a list's verb. It was read as a goal for one thing, so the page's own last piece
+    // (`showfarefirst` at `/flights/showfarefirst`) was taken for the thing it names and the streamed answer rejected
+    // for never saying it. The head word is the first that isn't an article or a verb of asking; the endings that look
+    // plural and are not (`status`, `analysis`, `gas`, `chaos`) and a number's pieces are left out.
+    let lead = ["the", "a", "an", "me", "please", "get", "read", "give", "fetch", "retrieve", "check", "look", "for"];
+    let plural = |w: &str| {
+        w.chars().count() >= 4
+            && w.ends_with('s')
+            && !["ss", "us", "is", "as", "os"].iter().any(|e| w.ends_with(e))
+            && w.chars().any(|c| c.is_alphabetic())
+    };
+    let head = words.iter().find(|w| !lead.contains(&w.as_str()));
+    !words.iter().any(|w| lists.contains(&w.as_str())) && !head.is_some_and(|w| plural(w))
 }
 
 /// Whether a call asks for the thing a page names by itself: a value the page was asked for is the last piece of the
@@ -3549,6 +3604,84 @@ mod tests {
         let scores = rule_scores(&trace, &view, "find listings for kettle", &values, &[]);
         let (i, _) = rule_pick(&trace, &view, "find listings for kettle", &values, scores).expect("a pick");
         assert_eq!(trace.exchanges[i].url.path(), "/api/search", "the call, not the page that renders it");
+    }
+
+    /// A goal for one thing names one thing (`price of bitcoin`); a plural names a list of them (`flights from
+    /// Singapore to Tokyo`), even where the caller left out a list's verb. The endings that look plural and are not
+    /// (`status`, `analysis`) and a number's pieces are not plurals.
+    #[test]
+    fn a_plural_goal_wants_a_list() {
+        assert!(wants_one("price of bitcoin"));
+        assert!(wants_one("who is the ceo of openai"));
+        assert!(wants_one("status of the order"));
+        assert!(wants_one("analysis of the market"));
+        assert!(!wants_one("flights from Singapore to Tokyo on 2026-12-01"));
+        assert!(!wants_one("hotels in Tokyo"));
+        assert!(!wants_one("find listings for kettle"));
+    }
+
+    /// The page's own address is the ask: a page asked `?dcity=sin&acity=tyo` carries both values by being asked, so
+    /// counting them as evidence made it the answer to every question ahead of the call whose path names the goal and
+    /// whose answer lists the flights (Trip.com's `FlightListSearchSSE` against the `showfarefirst` page it fills).
+    #[test]
+    fn the_pages_own_query_is_the_ask_not_evidence_it_answers() {
+        let url = "https://sg.trip.com/flights/showfarefirst?dcity=sin&acity=tyo&ddate=2026-12-01";
+        let html = format!("<html><head><title>Flights</title></head><body>{}</body></html>", "<p>sin tyo 2026-12-01 flights</p>".repeat(60));
+        let page = main_page(200, url, &html);
+        let flights = serde_json::json!({"flightList": (0..40).map(|i| serde_json::json!({"price": 300 + i, "depart": "SIN", "arrive": "TYO", "departDateTime": "2026-12-01 09:30:00"})).collect::<Vec<_>>()});
+        let sse = Exchange {
+            method: "POST".into(),
+            url: "https://sg.trip.com/restapi/soa2/27015/FlightListSearchSSE".parse().unwrap(),
+            request_headers: vec![],
+            request_body: Some(serde_json::json!({"departCityCode": "SIN", "arriveCityCode": "TYO", "departDate": "2026-12-01"}).to_string()),
+            status: 200,
+            response_headers: vec![("content-type".into(), "text/event-stream".into())],
+            response_body: Some(format!("data:{flights}")),
+            response_mime: "text/event-stream".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        // The site's header asks its own settings by carrying the page's address along (`"url": "…?dcity=sin&acity=tyo"`):
+        // it "contains" every value the page was asked with without asking for any of them, and it answered before the
+        // search did. It is not the answer to the search.
+        let header = Exchange {
+            method: "POST".into(),
+            url: "https://sg.trip.com/m/home/getHeaderInfo?locale=en-SG".parse().unwrap(),
+            request_headers: vec![],
+            request_body: Some(serde_json::json!({"channel": "flights", "locale": "en-SG", "currency": "SGD", "url": url}).to_string()),
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(serde_json::json!({"localeName": "English (Singapore)", "flag": [0, 5], "plugins": [{"id": "a"}, {"id": "b"}]}).to_string()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        let inputs = vec![Input::new("dcity", "sin"), Input::new("acity", "tyo"), Input::new("ddate", "2026-12-01")];
+        let trace = Trace { exchanges: vec![page, header, sse], inputs };
+        let site = site_of("sg.trip.com");
+        let view = view_of("t", url, &site, &trace, 0);
+        let values = vec!["sin".to_string(), "tyo".to_string(), "2026-12-01".to_string()];
+        let goal = "flights from Singapore to Tokyo on 2026-12-01";
+        let scores = rule_scores(&trace, &view, goal, &values, &[]);
+        let (i, reasons) = rule_pick(&trace, &view, goal, &values, scores).expect("a pick");
+        assert_eq!(trace.exchanges[i].url.path(), "/restapi/soa2/27015/FlightListSearchSSE", "the streamed call, not the page that renders it: {reasons:?}");
+    }
+
+    /// A call that carries the page's address along holds every value the page was asked with, and each one reads as a
+    /// form field of the address (`dcity=sin`) although the call's body is JSON. It sends none of them: its own values
+    /// are the two locale settings. A call that sends the value itself does.
+    #[test]
+    fn a_page_carried_along_sends_none_of_its_values() {
+        let body = serde_json::json!({"locale": "en-SG", "url": "https://sg.example/flights?dcity=sin&acity=tyo&ddate=2026-12-01"});
+        let mut e = walked("POST", "https://sg.example/m/home/getHeaderInfo?locale=en-SG", &body.to_string(), false);
+        e.request_headers = vec![("content-type".into(), "application/json".into())];
+        e.request_body = Some(body.to_string());
+        let address = page_address("https://sg.example/flights?dcity=sin&acity=tyo&ddate=2026-12-01");
+        assert!(!sends_its_own_ask(&e, "sin", address.as_deref()), "the page's value is in the address it carries");
+        assert!(!sends_its_own_ask(&e, "2026-12-01", address.as_deref()));
+        assert!(sends_its_own_ask(&e, "en-sg", address.as_deref()), "its own value");
+        // A JSON body's words are not form fields: `dcity=sin` inside the carried address is not a pair the call sent.
+        assert!(!sends_as_its_own(&e, "sin"));
     }
 
     /// A search box's suggestions echo the term and hold many more records than the answer. The call whose own answer

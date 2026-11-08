@@ -37,7 +37,7 @@ The fourth row is the gap that keeps the page bridge on the call path.
 
 | Site | What happens | Why |
 |---|---|---|
-| Trip.com | route learned (`POST …/FlightListSearchSSE`), warm call returns 79–85 itineraries in **22 s** | the signing sandbox misses the first signed call, turns itself off, and the **page bridge opens a browser page per call** |
+| Trip.com | **the results page's URL was retired, the search form was not.** The old deep link (`dcity=sg`) redirects to `/flights/`; the site's own form submits `dcity=sin&acity=tyo&dcityid=73&acityid=228&ddate=…`. Vanilla `agent-browser` typed the cities, clicked the suggestion, submitted, and landed on the results page — the control that settled fork-vs-site. With that URL the walk learns `POST …/FlightListSearchSSE` and a warm call answers `how: called` with **66 KB of itineraries** (policies, prices, segments) in **24 s** | the signing sandbox misses the first signed call (`x-ctx-wclient-req`), turns itself off, and the **page bridge opens one browser page per run** (299 calls the page made, including the SSE's own signature). The owner's Chrome profile gets the page through; a fresh one is challenged |
 | eBay | **the wall was a URL shape, not the client**: `https://ebay.com/` and the homepage redirect answer Radware's 403 to anyone, while the search path (`/sch/i.html?_nkw=…`) served a fresh headless browser. Learned and called browserless: the second query (`rtx 5090`) came back `how: called` with real listings. After a dozen walks in a row the address itself was flagged — every client, including the owner's profile, now gets the 403 from this IP — so the route is right and the refusal is the site's rate limit, lifted by time or a pinned egress | `Trace::door` would have called this a door and it isn't one: a URL the site refuses is not the same as a client it refuses |
 | OpenTable | **the wall was `/s` vs `/s/`**: Akamai denies `/s?covers=…` at the edge (a bare `Access Denied`, no challenge) and serves `/s/?covers=…`. With the owner's own Chrome profile attached (`UNBROWSE_CDP`, a real visit) the walk learned the page route `/s/?covers={covers}&term={term}&dateTime={dateTime}` — the results are the page's `__INITIAL_STATE__` — and the next call (`term=Manchester`) answered `how: called` with **50 restaurants** and their names. The GraphQL `RestaurantsAvailability` call is picked over `Autocomplete` when the walk makes it; its replay answered 400 because a value the walk had at an array index could not be produced and the body went out with a `null` in the list — the engine now refuses that request (`SourceMissing`) instead of sending it (the hole-in-a-list rule, below). The page is the answer the site actually gives for this goal | the suggestions echo the term and hold more records; counting them picked the wrong call |
 | Carousell | 49 listings, cold 1.9 s / warm 2.2 s, no browser | values are derived from the page; no script producer |
@@ -139,8 +139,14 @@ A wall is often the transport and headers, not a token.
 Already built: `Door` on the route (class, statuses, credential, TTL, earner), the `Door` replay error, the
 browserless `refresh_session` before any browser, and `shared_mint` (opt-in, same-site, logged).
 
-- Persist the door with the route across restarts (`doors.json` exists; make the route record the one it met).
-- Credential reuse: skip a call's browser when the jar holds the credential and its `Max-Age` has not passed.
+- Persist the door with the route across restarts. *Built*: a learned route records the door it met on its graph
+  (`Graph::door`, written with the route), and `doors.json` caches the last one per site for a walk that meets it again.
+- Credential reuse. *Built*: a call that meets a door whose credential the jar holds, still inside the `Max-Age` its
+  line gave (a session cookie is alive while the jar is), opens no browser — the refusal is not the credential's
+  absence, and a visit would earn the same cookie again. A lapsed or absent one is the visit's. Gate:
+  `client.rs::a_live_credential_costs_no_browser`.
+- *Still open*: the measurement itself — N calls per browser visit on a walled site (target ≥ 100), which needs a warm
+  walled route and its credential to live long enough to count.
 - **Exit:** on a walled site that a warm profile passes, N calls per browser visit (measure N; target ≥ 100).
 
 ### Phase 5 — Sharing without a client (done, kept honest)
@@ -207,25 +213,43 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
 6. **Request-shape details the walk's own headers already carry** (client hints, `priority`): keep them as constants,
    never invent them — a hint that disagrees with the transport's TLS/UA is worse than none.
 
+**The boot set is the document's own scripts, all of them.** Trip.com's results page names 22 scripts (7.8 MB): under
+a 4 MB cap the route kept 15 and dropped `vendor`, `biz-common`, `list-ssr-gateway` and `list-main` — its entry
+bundles. The sandbox then booted the page's start-up only (three calls, no errors) and never reached the flight list.
+The cap is now 8 MB, the measured size of that page's own code; a smaller page carries less.
+
 **Script selection is built, and it changed what the sandbox does.** The lever above was taken: `discover` now keeps
 the scripts the page's own **document** names, in the order the page loaded them, up to the 4 MB cap — a content host's
 bundle is the site's own code, so a CDN is not a third party, and the document is what says so. Gates:
 `signing.rs::the_pages_own_boot_scripts_ride_in_load_order_and_a_third_partys_do_not`,
 `a_document_that_names_no_script_carries_only_the_producer`, `the_boot_scripts_stop_at_the_routes_cap`.
 
-Measured, on one lean walk of the Trip.com flight page: the route carried **15 scripts, 3.9 MB** (foundation, list-main,
-ssr-gateway, searchBox, common, locale…), and the sandbox **ran the page's boot code**:
+Measured, on the Trip.com flight page: its document names **22 scripts, 7.8 MB**. A 4 MB cap kept 15 of them and dropped
+`vendor`, `biz-common`, `list-ssr-gateway` and `list-main` — the entry bundles — so the sandbox booted the start-up only.
+With the cap at 8 MB the route carries the page's own code, and the sandbox **runs it**:
 
-| Before selection | After selection |
+| 4 MB cap | 8 MB cap |
 |---|---|
-| 0 errors, **0 calls** (fragments only) | the app boots; it makes `getAppConfig.json` and `uploadDeviceData` **through the bridge**, with the call's session and the pinned address |
+| 0 errors, **3 calls** (`getAppConfig`, `uploadDeviceData`, `userRecognize`), no flight list | the app's bundles run (`list-main` included); the remaining error is inside the app, not the harness |
+
+The boot set is downloaded **once**, at learn time (the walk fetched it anyway) and carried on the route; a call runs
+it from there. A chunk the page loads later that the route already carries runs from the route too — only a chunk it
+doesn't carry goes over the loopback bridge. The page's own data calls are answered from `graph.api` first and go to
+the site only when the route has no answer. A shared `Recipe` carries no scripts (`browser_assisted: true`), so a
+listing never ships a page's code.
+
+Two platform pieces the bundles needed are now there: `Storage` (the web storage interface a bundle feature-detects;
+its stores were already the page's) and `UNBROWSE_SIGN_SETTLE_MS` (a page whose boot is slow to reach its call gets
+longer than the 2 s constant — Trip.com's route needs ≥ 10 s). The debug line (`[sign] sandbox: N errors [...]`) names
+each stop.
 
 So the sandbox is now executing the page's own application, not a fragment of it. Two facts still keep the Trip.com
 call on the page bridge, and they are the next work rather than a mystery:
 
-- **The boot stops at the config call.** One error remains, thrown inside the app's own generator (`undefined.auto`);
-  the app never reaches the flight-search call the route asks for. Each site's stop is a missing platform piece (here a
-  config/DOM field the app reads), found from the harness's error list — `UNBROWSE_SIGN_DEBUG=1` prints it.
+- **The boot stops inside the app.** The error now is the app's own (`Cannot read properties of undefined (reading
+  'data')`, in `list-main`), and the app never reaches the flight-search call the route asks for. Each site's stop is a
+  missing platform piece (here a DOM/state field the bundle reads, probably a `data-` attribute or an inline state
+  block), found from the harness's error list — `UNBROWSE_SIGN_DEBUG=1` prints it.
 - **A page error must not cost the answer.** The sandbox now survives `uncaughtException` and `unhandledRejection`,
   counting the error and sliding the settle window: a page's own throw no longer ends the run with no output. The
   settle window also slides with each call the page makes, so a slow chunk is not a page that said nothing.
@@ -264,6 +288,16 @@ contributor's session data, and a shared route generalizes the route, never the 
 **The page's state survives the cap.** `page_html` is cut at 128 KB, and the cut now backs off to the last complete
 element (half a script is not a script), then carries the page's `<script type="application/json">` blocks even when
 they sit past the cut — the state a bundle boots from. Markup past the cut stays in the walk.
+
+**The ask is not evidence.** Four rules keep a page and its settings from beating the call that answers:
+the goal page's own query values earn nothing for being sent (it carries them by being asked), and its path naming a
+goal word is not it naming the answer; a call that carries the page's address along (`"url":"…?dcity=sin&acity=tyo"`,
+what a site's header asks its settings by) sends none of those values, only its own; a plural head word (`flights from
+Singapore to Tokyo`) makes the goal a list, not one thing; and a call answering markup (a "more results" fragment)
+earns nothing over the page it belongs to. With them the Trip.com walk picks `FlightListSearchSSE` (153 records, the
+route and the day said back) over the `showfarefirst` page, the site header, and the neighbouring-days calendar.
+Gates: `learn.rs::the_pages_own_query_is_the_ask_not_evidence_it_answers`,
+`learn.rs::a_page_carried_along_sends_none_of_its_values`, `learn.rs::a_plural_goal_wants_a_list`.
 
 **HTML is the fallback, in the pick too.** When a walk holds both the page and the call that fills it, the call is the
 route: `rule_pick` ranks a data call above the page that renders it, and the page answers only when no call does
