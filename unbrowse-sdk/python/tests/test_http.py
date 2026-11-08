@@ -52,5 +52,17 @@ class AddressTest(unittest.TestCase):
                 send(base, None, "GET", "/v1/whoami", None, 1.0)
 
 
+class EmptyAnswerTest(unittest.TestCase):
+    def test_a_primitive_answered_with_nothing_is_refused_not_read_as_empty(self):
+        from unbrowse import UnbrowseNode
+
+        node = UnbrowseNode(token="t", base_url="http://127.0.0.1:9")
+        node._request = lambda *a, **k: None  # the node answered 200 with an empty body
+        for call in (node.search, node.whoami, node.logins):
+            with self.assertRaises(UnbrowseError, msg=call.__name__) as e:
+                call()
+            self.assertEqual(e.exception.code, "unsupported")
+
+
 if __name__ == "__main__":
     unittest.main()
