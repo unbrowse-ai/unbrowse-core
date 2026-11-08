@@ -36,7 +36,7 @@ pub const Sender = struct {
         const body = std.json.Stringify.valueAlloc(s.gpa, args, .{}) catch return;
         // No node behind the store (tests): the store's log has it.
         if (s.store.net == null) {
-            s.store.act(.generic, "", cmd, body);
+            s.store.actAs(.generic, "", cmd, body);
             s.wipe(body);
             return;
         }

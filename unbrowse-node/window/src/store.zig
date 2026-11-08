@@ -26,13 +26,14 @@ const Slot = struct {
 /// What an action's answer is for, so the app can take it.
 pub const Tag = enum { generic, settings, cash_out, call_route, agent_create, vault_reveal, vault_import, wallet_phrase, wallet_restore, open_link, card_limit, close };
 
-/// An action's name while it runs. Long enough for the labels made of a site and an account.
+/// An action's name while it runs. Long enough for the labels made of a site and an account ("site|account").
 const Label = struct {
-    buf: [96]u8 = undefined,
+    const cap = 320;
+    buf: [cap]u8 = undefined,
     len: usize = 0,
 
     fn of(s: []const u8) Label {
-        var l: Label = .{ .len = @min(s.len, 96) };
+        var l: Label = .{ .len = @min(s.len, cap) };
         @memcpy(l.buf[0..l.len], s[0..l.len]);
         return l;
     }
@@ -194,10 +195,26 @@ pub const Store = struct {
         };
     }
 
-    /// Runs a command for an action; its answer goes to `Hooks.done`. An action already running sends nothing: pressing
-    /// it again, after its dialog closed or by a double press, is not a second deposit.
-    pub fn act(s: *Store, tag: Tag, label: []const u8, cmd: []const u8, body: []const u8) void {
-        if (!s.begin(label)) return;
+    /// Runs a command for an action; its answer goes to `Hooks.done`. The command's name is its busy key (`isBusy`), so
+    /// two buttons for one command are busy together and two commands never block each other. An action already running
+    /// sends nothing: pressing it again, after its dialog closed or by a double press, is not a second deposit.
+    pub fn act(s: *Store, tag: Tag, cmd: []const u8, body: []const u8) void {
+        s.actAs(tag, cmd, cmd, body);
+    }
+
+    /// Runs the action with its arguments as JSON (`.{ .id = id, .approve = true }`).
+    pub fn actWith(s: *Store, tag: Tag, cmd: []const u8, args: anytype) void {
+        s.actWithAs(tag, cmd, cmd, args);
+    }
+
+    /// `act` under a busy key of its own: one per row where each row's action runs on its own (a route's share, a login's
+    /// reveal), or none for one of a stream (a click on the page the owner holds), where each is its own.
+    pub fn actAs(s: *Store, tag: Tag, label: []const u8, cmd: []const u8, body: []const u8) void {
+        if (!s.begin(label)) {
+            // Already running is the press it meant. A full table is not: say so rather than drop it.
+            if (!s.isBusy(label)) if (s.hooks) |h| h.done(h.ctx, .{ .tag = tag, .label = label, .stamp = s.stamp, .ok = false, .text = "Too many things are running at once. Try again when one finishes.", .arena = s.gpa });
+            return;
+        }
         const net = s.net orelse {
             const line = std.fmt.allocPrint(s.gpa, "{s} {s}", .{ cmd, body }) catch return;
             s.log.append(s.gpa, line) catch s.gpa.free(line);
@@ -206,14 +223,13 @@ pub const Store = struct {
         s.spawn(net, .{ .action = .{ .tag = tag, .label = Label.of(label), .stamp = s.stamp } }, cmd, body) catch s.end(label);
     }
 
-    /// Runs the action with its arguments as JSON (`.{ .id = id, .approve = true }`).
-    pub fn actWith(s: *Store, tag: Tag, label: []const u8, cmd: []const u8, args: anytype) void {
+    pub fn actWithAs(s: *Store, tag: Tag, label: []const u8, cmd: []const u8, args: anytype) void {
         const body = std.json.Stringify.valueAlloc(s.gpa, args, .{}) catch return;
         defer {
             std.crypto.secureZero(u8, body);
             s.gpa.free(body);
         }
-        s.act(tag, label, cmd, body);
+        s.actAs(tag, label, cmd, body);
     }
 
     /// Changes one setting. Changes made while one is on its way go together after it.
@@ -456,18 +472,52 @@ test "two quick settings changes both land" {
 test "a second press of a running action sends nothing, whatever ran since" {
     var s: Store = .{ .gpa = std.testing.allocator, .net = null };
     defer s.deinit();
-    s.act(.close, "move", "deposit", "{\"amount\":5}");
-    s.act(.generic, "claim", "claim_now", "{}");
-    try std.testing.expect(s.isBusy("move"));
-    try std.testing.expect(s.isBusy("claim"));
-    s.act(.close, "move", "deposit", "{\"amount\":5}");
+    s.act(.close, "deposit", "{\"amount\":5}");
+    s.act(.generic, "claim_now", "{}");
+    try std.testing.expect(s.isBusy("deposit"));
+    try std.testing.expect(s.isBusy("claim_now"));
+    s.act(.close, "deposit", "{\"amount\":5}");
     try std.testing.expectEqual(@as(usize, 2), s.log.items.len);
     // Its answer frees it, and only it.
-    s.end("move");
-    try std.testing.expect(!s.isBusy("move"));
-    try std.testing.expect(s.isBusy("claim"));
-    s.act(.close, "move", "deposit", "{\"amount\":5}");
+    s.end("deposit");
+    try std.testing.expect(!s.isBusy("deposit"));
+    try std.testing.expect(s.isBusy("claim_now"));
+    s.act(.close, "deposit", "{\"amount\":5}");
     try std.testing.expectEqual(@as(usize, 3), s.log.items.len);
+}
+
+test "two commands never block each other: Add funds and Add login are busy apart" {
+    var s: Store = .{ .gpa = std.testing.allocator, .net = null };
+    defer s.deinit();
+    s.act(.generic, "add_funds", "{}");
+    try std.testing.expect(!s.isBusy("vault_add"));
+    s.actWith(.close, "vault_add", .{ .site = "shop.example", .account = "me" });
+    try std.testing.expectEqual(@as(usize, 2), s.log.items.len);
+}
+
+test "an action with no room to run says so rather than vanish" {
+    const Seen = struct {
+        failed: ?[]const u8 = null,
+        fn redraw(_: *anyopaque) void {}
+        fn event(_: *anyopaque, _: []const u8, _: []const u8, _: std.mem.Allocator) void {}
+        fn opened(_: *anyopaque) void {}
+        fn done(ctx: *anyopaque, d: Done) void {
+            const me: *@This() = @ptrCast(@alignCast(ctx));
+            if (!d.ok) me.failed = d.text;
+        }
+    };
+    var seen: Seen = .{};
+    var s: Store = .{ .gpa = std.testing.allocator, .net = null };
+    defer s.deinit();
+    s.hooks = .{ .ctx = &seen, .redraw = Seen.redraw, .event = Seen.event, .done = Seen.done, .opened = Seen.opened };
+    var buf: [16]u8 = undefined;
+    for (0..s.running.len) |i| s.actAs(.generic, std.fmt.bufPrint(&buf, "row-{d}", .{i}) catch unreachable, "share_route", "{}");
+    try std.testing.expect(seen.failed == null);
+    // A press of one already running is the press it meant: nothing to say.
+    s.actAs(.generic, "row-0", "share_route", "{}");
+    try std.testing.expect(seen.failed == null);
+    s.actAs(.generic, "row-99", "share_route", "{}");
+    try std.testing.expect(seen.failed != null);
 }
 
 test "an action the node never answered says it may have gone through" {
@@ -490,6 +540,6 @@ test "put and get" {
     s.put(.agents_list, "[{\"index\":1,\"name\":\"Claude\",\"address\":\"0xa1c7\",\"cap_usdc\":10,\"expires\":300,\"created\":1,\"revoked\":false}]");
     try std.testing.expectEqual(@as(usize, 1), s.list(.agents_list).len);
     try std.testing.expectEqualStrings("Claude", s.list(.agents_list)[0].name);
-    s.actWith(.generic, "revoke", "agent_revoke", .{ .index = 1 });
+    s.actWith(.generic, "agent_revoke", .{ .index = 1 });
     try std.testing.expectEqualStrings("agent_revoke {\"index\":1}", s.lastLog());
 }

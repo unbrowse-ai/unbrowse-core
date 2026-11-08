@@ -73,7 +73,7 @@ fn account(a: *App, c: *ui.Context) void {
         look.label(c, "Linked");
         look.mono(c, c.print("Wallet {s}", .{@import("../fmt.zig").short(c.alloc(), owner)}), null);
         ui.spacer(c);
-        if (look.secondary(c, "Unlink", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+        if (look.secondary(c, "Unlink", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "{}");
     } else wallet.signIn(a, c);
 }
 
@@ -146,7 +146,7 @@ fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
     look.small(c, if (std.mem.eql(u8, mode, "off")) shareHint(mode) else c.print("{s} At most {d} a day.", .{ shareHint(mode), @as(u64, @intFromFloat(day)) }));
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
-    if (look.secondary(c, "Delist every route", .{ .loading = a.store.isBusy("delist_all") })) a.store.act(.generic, "delist_all", "delist_all", "{}");
+    if (look.secondary(c, "Delist every route", .{ .loading = a.store.isBusy("delist_all") })) a.store.act(.generic, "delist_all", "{}");
     look.small(c, "Turning sharing off delists nothing; this does, and keeps each off until you share it again.");
 }
 
@@ -190,7 +190,7 @@ fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
     const label = if (budget > 0 and n != null and n.? == 0) "Turn off" else if (budget > 0) "Save budget" else "Turn on";
     if ((look.secondary(c, label, .{ .disabled = !ok }) or (res.submitted and ok))) {
         const v = n.?;
-        a.store.actWith(.generic, "earn", "earn_from_use", .{ .on = v > 0, .budget_unb = if (v > 0) @as(?f64, v) else null });
+        a.store.actWith(.generic, "earn_from_use", .{ .on = v > 0, .budget_unb = if (v > 0) @as(?f64, v) else null });
     }
 }
 
@@ -236,7 +236,7 @@ fn browser(a: *App, c: *ui.Context) void {
             if (same(v.using, f.path)) {
                 look.status(c, .ok, if (same(v.chosen, f.path)) "In use, your choice" else "In use");
             } else if (look.secondary(c, c.print("Use {s}", .{f.name}), .{ .size = .xs, .disabled = busy })) {
-                a.store.actWith(.generic, "choose", "choose_browser", .{ .path = f.path });
+                a.store.actWith(.generic, "choose_browser", .{ .path = f.path });
             }
         }
     }
@@ -244,11 +244,11 @@ fn browser(a: *App, c: *ui.Context) void {
         const r = ui.div(c).row().gap(8).itemsCenter();
         defer r.end();
         if (v.chosen != null and look.ghost(c, "Let the node pick", .{ .size = .sm, .disabled = busy }))
-            a.store.actWith(.generic, "choose", "choose_browser", .{ .path = @as(?[]const u8, null) });
+            a.store.actWith(.generic, "choose_browser", .{ .path = @as(?[]const u8, null) });
         if (v.downloading) {
             look.status(c, .running, "Downloading Chrome for Testing");
         } else if (!has_download and look.secondary(c, "Download Chrome for Testing", .{ .disabled = busy })) {
-            a.store.act(.generic, "download", "download_browser", "{}");
+            a.store.act(.generic, "download_browser", "{}");
         }
     }
     if (v.download_error) |e| look.status(c, .fail, c.print("The download failed: {s}", .{e}));

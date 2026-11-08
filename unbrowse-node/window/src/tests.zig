@@ -412,8 +412,8 @@ test "pressing Rotate twice before the node answers moves the password once" {
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.store.actWith(.generic, "rotate", "vault_rotate", .{ .site = "shop.example", .account = "me" });
-    a.store.actWith(.generic, "rotate", "vault_rotate", .{ .site = "shop.example", .account = "me" });
+    a.store.actWith(.generic, "vault_rotate", .{ .site = "shop.example", .account = "me" });
+    a.store.actWith(.generic, "vault_rotate", .{ .site = "shop.example", .account = "me" });
     try std.testing.expectEqual(@as(usize, 1), a.store.log.items.len);
 }
 
