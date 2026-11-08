@@ -216,6 +216,20 @@ Also fixed and gated: **a heal carries the page it boots the scripts on** (`a_he
 A rebuilt chain used to lose `page`/`page_origin`, so a route that drifted fell to the browser even with the producer in
 its scripts — the runner printed "no page on the route".
 
+**The data layer runs first, the markup is the fallback.** A route with scripts now also carries the answers the
+walk's page read — its own calls, JSON, on its own site, bounded to 40 answers and 512 KB (`graph.api`, filled by
+`signing::record`). The sandbox answers its `fetch`/`XMLHttpRequest` from those first, over the bridge second, and the
+page's markup only for a script that paints. Measured on Trip.com: a route carries **28 answers, 245 KB** (its
+`getAppConfig.json`, `getConfiguration`, header and locale data) — so the bundle's start-up boots from what the site
+said, with no network and no page.
+
+Gate: `sandbox.rs::a_recorded_answer_boots_the_bundle_without_a_line` (a bundle reads `getAppConfig.json`, signs with
+what it said, and the runner's line refuses every request), `signing.rs::the_pages_own_data_answers_ride_on_the_route`
+(the page's own data is kept; markup and a third party's answers are not).
+
+The shared-route body is a fresh graph, so a route fetched from the network carries no answers: it is the
+contributor's session data, and a shared route generalizes the route, never the session.
+
 **The runtime is the node's environment.** A node whose `PATH` has no `node` has no signing bridge at all; every "sandbox
 made no matching call" in a harness run without node on `PATH` was "no runtime", not a bad bundle. Set `SIGNING_PROGRAM`
 (or put node on the node's `PATH`) to judge the sandbox at all.

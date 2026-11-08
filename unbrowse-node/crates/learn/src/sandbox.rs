@@ -40,6 +40,9 @@ const HARNESS: &str = r#"
 const fs = require('fs');
 const vm = require('vm');
 const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+// A runtime takes its own time to start (a loaded machine, a cold module cache): the parent waits for this mark before
+// it starts the clock, so a slow start is not read as a page that said nothing.
+try { fs.writeFileSync('ready', '1'); } catch (e) {}
 const scripts = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 const out = [];
 let errors = 0;
@@ -82,7 +85,26 @@ class XHR {
   constructor() { this._h = {}; this._u = ''; this._m = 'GET'; this._b = null; this.readyState = 0; this.status = 200; this.responseText = '{}'; }
   open(m, u) { this._m = m; this._u = u; }
   setRequestHeader(k, v) { this._h[k] = v; }
-  send(b) { this._b = b == null ? null : b; record(this._u, { method: this._m, headers: this._h, body: this._b }); this.readyState = 4; if (this.onreadystatechange) this.onreadystatechange(); if (this.onload) this.onload(); }
+  send(b) {
+    this._b = b == null ? null : b;
+    record(this._u, { method: this._m, headers: this._h, body: this._b });
+    // The same data layer a fetch sees: an answer the walk recorded is the answer this call already has.
+    let abs = String(this._u);
+    try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
+    const said = answered(abs);
+    if (said) { this.status = said.status; this.responseText = said.body; }
+    else if (net) {
+      const self = this;
+      if (settleTimer) clearTimeout(settleTimer);
+      bridge({ method: text(this._m || 'GET').toUpperCase(), url: abs, headers: this._h, body: this._b })
+        .then((r) => { if (r && r.status) { self.status = r.status; self.responseText = r.body || ''; } })
+        .finally(() => { arm(); self.readyState = 4; if (self.onreadystatechange) self.onreadystatechange(); if (self.onload) self.onload(); });
+      return;
+    }
+    this.readyState = 4;
+    if (this.onreadystatechange) this.onreadystatechange();
+    if (this.onload) this.onload();
+  }
   getAllResponseHeaders() { return ''; }
   addEventListener() {}
 }
@@ -221,14 +243,31 @@ class UbWorker {
   terminate() { this._dead = true; this._ctx = null; }
 }
 
+// The answers the walk's page read: its own config, a locale table, a bootstrap. A bundle's start-up asks for them
+// again, and the route already holds what the site said — so the data layer answers first, with no network and no page,
+// and a host the walk never answered goes on to the line (or nowhere, when this run has no line).
+const answers = spec.answers || [];
+const answered = (abs) => {
+  const exact = answers.find((a) => a.url === abs);
+  if (exact) return exact;
+  let p = abs, q = abs;
+  try { const u = new URL(abs); p = u.pathname; q = u.pathname + u.search; } catch (e) {}
+  return answers.find((a) => { try { const u = new URL(a.url); return u.pathname + u.search === q; } catch (e) { return false; } })
+    || answers.find((a) => { try { return new URL(a.url).pathname === p; } catch (e) { return false; } });
+};
 const doFetch = async (input, init) => {
   const url = typeof input === 'object' && input && input.url ? input.url : input;
   const i = init || (typeof input === 'object' ? { method: input.method, headers: input.headers, body: input.body } : {});
   record(url, i);
+  let abs = String(url);
+  try { abs = new URL(String(url), spec.pageUrl).href; } catch (e) {}
+  const said = answered(abs);
+  if (said) return responseOf({ status: said.status, body: said.body, headers: [['content-type', said.mime || 'application/json']] });
   if (net) {
-    let abs = String(url);
-    try { abs = new URL(String(url), spec.pageUrl).href; } catch (e) {}
+    // A call in flight is a page still working: the answer stays open until the node has answered it.
+    if (settleTimer) clearTimeout(settleTimer);
     const r = await bridge({ method: text(i.method || 'GET').toUpperCase(), url: abs, headers: headersOf(i.headers), body: i.body == null ? null : text(i.body) });
+    arm();
     if (r && r.status) return responseOf(r);
   }
   return response();
@@ -450,14 +489,21 @@ pub type Net<'a> = dyn FnMut(&Request) -> Result<crate::trace::Exchange, String>
 /// `storage` is what the page had in front of it when it signed (its `localStorage` and `sessionStorage`, carried on
 /// the session): a bundle that keeps its key or a nonce there reads it back here.
 #[allow(clippy::too_many_arguments)]
-pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<Signed> {
-    sign_with(runtime().as_deref(), SETTLE_MS, bundle, page_url, asked, cookies, storage, html, fingerprint, net)
+pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<Signed> {
+    run(runtime().as_deref(), SETTLE_MS, bundle, page_url, asked, cookies, storage, html, fingerprint, answers, net)
 }
 
 /// The same, in a named runtime with the page's scripts given `settle_ms` to boot: the seam tests use it directly so
 /// no test has to change the process's environment under another.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<Signed> {
+    run(program, settle_ms, bundle, page_url, asked, cookies, storage, html, fingerprint, &[], net)
+}
+
+/// The run itself: the page's scripts (and nothing else) see the state the walk left them, plus the answers the page
+/// read, so its data path boots without a network or a rendered page.
+#[allow(clippy::too_many_arguments)]
+fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<Signed> {
     let program = program?;
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -477,6 +523,7 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
             "fingerprint": fingerprint,
             "netPort": port,
             "netToken": token,
+            "answers": answers,
             "settleMs": settle_ms,
             "scriptMs": settle_ms,
         });
@@ -499,6 +546,11 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
             .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { std::process::Stdio::inherit() } else { std::process::Stdio::null() })
             .stdin(std::process::Stdio::null());
         let mut child = cmd.spawn().ok()?;
+        // The clock starts when the harness says it is running: a cold or loaded runtime is not the page's silence.
+        let spawned = std::time::Instant::now();
+        while !dir.join("ready").exists() && spawned.elapsed() < std::time::Duration::from_secs(20) && child.try_wait().ok().flatten().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms + 5_000);
         let said_out = match (listener, net, token.as_deref()) {
             (Some(l), Some(fetch), Some(tok)) => serve(&mut child, l, &out_path, fetch, tok, deadline),
@@ -919,6 +971,36 @@ mod tests {
         let signed = sign_with(Some("node"), 400, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-d")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("ready"));
+    }
+
+
+    /// The data layer over the markup: the bundle's start-up asks its own config, the walk's answer is on the route, and
+    /// the call is signed with what that answer said — with no line at all (a net that refuses everything).
+    #[test]
+    fn a_recorded_answer_boots_the_bundle_without_a_line() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (async function () {
+                var r = await fetch('/restapi/getAppConfig.json', { method: 'POST', body: '{}' });
+                var cfg = await r.json();
+                fetch('/api/search', { method: 'POST', headers: { 'x-sig': cfg.sig, 'x-cid': cfg.head.ClientID }, body: '{}' });
+            })();
+        "#.into())];
+        let answers = vec![crate::signing::Answer {
+            url: "https://shop.example/restapi/getAppConfig.json".into(),
+            status: 200,
+            mime: "application/json".into(),
+            body: r#"{"sig":"cfg-1","head":{"ClientID":"cid-9"}}"#.into(),
+        }];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let mut net = |_r: &Request| -> Result<crate::trace::Exchange, String> { Err("the line is not used".into()) };
+        let signed = run(Some("node"), 600, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, &answers, Some(&mut net)).expect("the page's signed call");
+        let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
+        assert_eq!(got("x-sig"), Some("cfg-1"));
+        assert_eq!(got("x-cid"), Some("cid-9"));
     }
 
     /// A page that makes no call at the path asked for answers nothing: the call then goes to the browser, as it
