@@ -678,7 +678,7 @@ impl Net {
                 by_identity.push((id, p));
             }
         }
-        let fetched = futures::future::join_all(by_identity.into_iter().take(MAX_SOURCES).map(|(id, p)| async move { (id, self.fetch(p, site).await) })).await;
+        let fetched = futures::future::join_all(by_identity.into_iter().take(MAX_SOURCES).map(|(id, p)| async move { (id, self.listings_from(p, site).await) })).await;
         let mut found = Found::default();
         let mut seen = HashSet::new();
         for (id, answer) in fetched {
@@ -896,10 +896,6 @@ impl Net {
 
     /// Asks one provider for a site's listings, as a lookup does each provider it found. They come back unchecked.
     pub async fn listings_from(&self, peer: PeerId, site: &str) -> Result<Vec<Listing>, String> {
-        self.fetch(peer, site).await
-    }
-
-    async fn fetch(&self, peer: PeerId, site: &str) -> Result<Vec<Listing>, String> {
         let site = site.to_string();
         tokio::time::timeout(Duration::from_secs(15), self.ask(|r| Cmd::Fetch(peer, site, r)))
             .await
