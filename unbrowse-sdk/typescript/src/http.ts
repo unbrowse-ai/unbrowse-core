@@ -21,7 +21,7 @@ export class UnbrowseError extends Error {
 
 /*
  * One class per way a request fails, all `UnbrowseError`s, so a caller catches what it can handle and lets the rest
- * through: `catch (e) { if (e instanceof AuthenticationError) ... }`. `code` and `status` are the same as before.
+ * through: `catch (e) { if (e instanceof AuthenticationError) ... }`. Each keeps the node's `code` and `status`.
  */
 
 /** 400: a call the node couldn't run with these inputs; an owner command that failed. */
@@ -108,8 +108,9 @@ export function noAgentToken(): UnbrowseError {
 const CODES: Record<number, string> = {};
 for (const e of ERRORS) if (e.status > 0 && !(e.status in CODES)) CODES[e.status] = e.code;
 
+/** An environment variable, where there is an environment (Node.js); an empty one counts as unset. */
 export function env(name: string): string | undefined {
-  return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
+  return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name] || undefined;
 }
 
 /** Where a client sends, and with what. */
@@ -129,21 +130,27 @@ export function trimBase(url: string): string {
   return url.replace(/\/+$/, "");
 }
 
+/** The error for a request that got no answer: in time (`timeout`), or at all (`unreachable`). */
+export function unanswered(conn: Connection, limit: number, timeout: AbortSignal | undefined, e: unknown): UnbrowseError {
+  if (timeout?.aborted) return errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
+  return errorFor(`couldn't reach the node at ${conn.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
+}
+
 /**
  * One request to the node. Answers are JSON unless `raw`, which hands back the response itself. `timeoutMs` 0 waits
  * as long as the caller's signal lets it (a stream of events). `T` is what the caller knows the node answers (its
  * wire record, generated from agent-api.json): nothing here checks it.
  */
-export async function send<T = unknown>(line: Connection, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number } = {}): Promise<T> {
-  const limit = opts.timeoutMs ?? line.timeoutMs;
+export async function send<T = unknown>(conn: Connection, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number } = {}): Promise<T> {
+  const limit = opts.timeoutMs ?? conn.timeoutMs;
   const timeout = limit > 0 ? AbortSignal.timeout(limit) : undefined;
   const signals = [opts.signal, timeout].filter((s): s is AbortSignal => !!s);
   let res: Response;
   try {
-    res = await line.fetch(`${line.baseUrl}${path}`, {
+    res = await conn.fetch(`${conn.baseUrl}${path}`, {
       method,
       headers: {
-        ...(line.token && { authorization: `Bearer ${line.token}` }),
+        ...(conn.token && { authorization: `Bearer ${conn.token}` }),
         ...(opts.body !== undefined && { "content-type": "application/json" }),
         ...(opts.accept && { accept: opts.accept }),
       },
@@ -152,11 +159,17 @@ export async function send<T = unknown>(line: Connection, method: "GET" | "POST"
     });
   } catch (e) {
     if (opts.signal?.aborted) throw e;
-    if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
-    throw errorFor(`couldn't reach the node at ${line.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
+    throw unanswered(conn, limit, timeout, e);
   }
   if (res.ok && opts.raw) return res as T;
-  const text = await res.text();
+  let text: string;
+  try {
+    text = await res.text();
+  } catch (e) {
+    // The answer stopped part way: said as a request that got none is.
+    if (opts.signal?.aborted) throw e;
+    throw unanswered(conn, limit, timeout, e);
+  }
   let parsed: { error?: unknown; code?: unknown } | undefined = undefined;
   let json = true;
   try {
@@ -167,7 +180,7 @@ export async function send<T = unknown>(line: Connection, method: "GET" | "POST"
   }
   // The node answers JSON, or nothing. Anything else came from something else on its address (a proxy's page), and
   // reading it as nothing would fail later, as a TypeError far from here.
-  if (res.ok && !json) throw errorFor(`the node at ${line.baseUrl || "this page's origin"} answered ${path} with something that isn't JSON`, res.status, "unsupported", text);
+  if (res.ok && !json) throw errorFor(`the node at ${conn.baseUrl || "this page's origin"} answered ${path} with something that isn't JSON`, res.status, "unsupported", text);
   if (!res.ok) {
     const why = typeof parsed?.error === "string" ? parsed.error : text || res.statusText;
     // A code the node names (`browser_missing`) says more than the status; a node from before codes names none.

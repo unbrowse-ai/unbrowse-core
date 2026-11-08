@@ -8,6 +8,9 @@ import { join } from "node:path";
 import { Unbrowse, NodeConnectionError } from "../dist/index.js";
 import { STUB, TOKEN, answers, freePort } from "./stub-node.mjs";
 
+// The suite sets what it needs: a developer's own UNBROWSE_* settings would change what it checks.
+for (const k of Object.keys(process.env)) if (k.startsWith("UNBROWSE_")) delete process.env[k];
+
 let dir;
 let program;
 

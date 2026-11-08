@@ -9,6 +9,9 @@ import { join } from "node:path";
 import { Unbrowse, NodeConnectionError } from "../dist/index.js";
 import { STUB, TOKEN, answers, freePort } from "./stub-node.mjs";
 
+// The suite sets what it needs: a developer's own UNBROWSE_* settings would change what it checks.
+for (const k of Object.keys(process.env)) if (k.startsWith("UNBROWSE_")) delete process.env[k];
+
 let dir;
 let program;
 
@@ -64,6 +67,19 @@ test("autoStart starts the node on the first request", async () => {
   assert.ok(existsSync(join(h, "stub.log")));
   await node.close();
   assert.equal(await answers(port), false);
+});
+
+test("autoStart with a home and port uses that port, whatever UNBROWSE_NODE says, as start does", async () => {
+  const port = await freePort();
+  process.env.UNBROWSE_NODE = "http://127.0.0.1:9";
+  const node = new Unbrowse({ autoStart: { program, home: home("env-port"), port, env: { STUB_TOKEN: TOKEN } } });
+  try {
+    assert.equal((await node.whoami()).agent, "agent");
+    assert.equal(node.baseUrl, `http://127.0.0.1:${port}`);
+  } finally {
+    delete process.env.UNBROWSE_NODE;
+    await node.close();
+  }
 });
 
 test("with no node running and no node program, start says how to get one", async () => {

@@ -12,6 +12,9 @@ import * as langchain from "../dist/adapters/langchain.js";
 import * as mastra from "../dist/adapters/mastra.js";
 import * as openaiAgents from "../dist/adapters/openai-agents.js";
 
+// The suite sets what it needs: a developer's own UNBROWSE_* settings would change what it checks.
+for (const k of Object.keys(process.env)) if (k.startsWith("UNBROWSE_")) delete process.env[k];
+
 const TOKEN = "agent-token";
 const seen = [];
 let server;

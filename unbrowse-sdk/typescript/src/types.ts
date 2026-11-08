@@ -10,6 +10,15 @@ export type RouteInput = {
   default?: string | null;
   /** A password, one-time code or card number: typed by hand, never shown back. */
   secret?: boolean;
+  /**
+   * `text`, or `file` for a file the route uploads: pass the file's path, inside the node's file root
+   * (`~/.agent-browser/files` unless `AGENT_BROWSER_FILE_ROOT` says otherwise). Absent from a node from before file inputs.
+   */
+  kind?: "text" | "file";
+  /** The route works without it (a filter, a sort, the next page). */
+  optional?: boolean;
+  /** The values the page offers for it, each with the label the page shows. */
+  options?: { value: string; label?: string }[];
 };
 
 /**
@@ -191,6 +200,8 @@ export type PageAnswer<T = Json> = {
   /** For `browse`: why the page needs clicks or typing. Ask `do` for it alone to open it. */
   why: string | null;
   routeFailed: RouteFailure | null;
+  /** Set when the page's answer was too big for the reply and was cut down; null when `data` is the whole of it. */
+  truncated: Truncated | null;
 };
 
 /** What `doPages` did: each page's answer in the order asked, how many went each way, and the whole run's time. */
@@ -208,7 +219,7 @@ export type PagesResult<T = Json> = {
 export type BrowserUse = "auto" | "if_present" | "never";
 
 /** The node's browser, as it reports it: `installing` while it fetches it. */
-export type BrowserState = "present" | "missing" | "installing";
+export type BrowserState = W.BrowserState;
 
 /** A route that was tried for the goal and failed, before the node learned from the page afresh. */
 export type RouteFailure = { routeId: string; error: string | null };
@@ -272,6 +283,8 @@ export type DoResult<T = Json> =
       page: string;
       /** Why the node couldn't learn it from loading the page. */
       why: string;
+      /** What to do next, in the node's words. */
+      next: string;
       routeFailed: RouteFailure | null;
       networkSkipped: NetworkSkipped | null;
       networkOffers: NetworkOffers | null;
