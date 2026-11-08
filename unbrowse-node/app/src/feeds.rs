@@ -465,14 +465,14 @@ fn offer(route: &Route, f: &Feed, read: &Read, base: Option<&url::Url>, asked: &
 }
 
 /// The address a call of `route` goes to, its last step's: each input's place named in braces by the input's name, and
-/// each value the call sends as learned written out, so a caller sees what stays the same whichever record it reads.
-/// A place filled at call time from elsewhere (an earlier answer, the session) keeps the template's own mark.
+/// each constant the call sends as learned written out, so a caller sees what stays the same whichever record it reads.
+/// A value the walk saw once, with no source (a nonce, a token), is never written out: it keeps the template's own
+/// mark, as does a place filled at call time from elsewhere (an earlier answer, the session).
 fn address(route: &Route) -> String {
     let Some(step) = route.graph.steps.last() else { return String::new() };
     let said = |at: &Loc| {
         step.fields.iter().find(|f| f.loc == *at).and_then(|f| match &f.class {
             Class::Input { name, .. } => Some(format!("{{{name}}}")),
-            Class::Unconfirmed { value } => Some(value.clone()),
             _ => None,
         })
     };
@@ -1112,7 +1112,8 @@ mod tests {
 
     /// A value a call sends as learned is one record's wherever it sits, in the address or a read's body, whether the
     /// walk confirmed it or saw it once: held at a field that changes from record to record, it means no edge. Left
-    /// unmentioned, the edge is offered, and its address says the value stays.
+    /// unmentioned, the edge is offered; its address keeps a value seen once as a mark, never written out (a nonce or
+    /// a token is seen once too).
     #[test]
     fn a_value_sent_as_learned_in_a_body_or_seen_once_is_held_like_a_constant() {
         let by_item = json!({ "loc": { "in": "query", "key": "item" }, "class": "input", "name": "item", "secret": false, "default": "lamp-0042" });
@@ -1142,7 +1143,7 @@ mod tests {
             let next = follow(&search, &unmentioned, &none());
             assert_eq!(next.len(), 1, "case {n}: {next:?}");
             if n >= 2 {
-                assert!(next[0].address.contains("1468878166") && next[0].address.ends_with("item={item}"), "case {n}: {}", next[0].address);
+                assert!(!next[0].address.contains("1468878166") && next[0].address.ends_with("item={item}"), "case {n}: {}", next[0].address);
             }
         }
     }
