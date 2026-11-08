@@ -60,10 +60,6 @@ Each request is stamped with the daemon's own clock when first seen (`HarEntry::
 
 `check` and `uncheck` give a control up to 500 ms to show a click took before the script fallback clicks it again: upstream read it at once, so a control that follows its click by a moment was toggled twice and ended wrong. A control that can't be read after the click took it, so a tick that takes the page elsewhere is a success.
 
-## A checkbox is clicked once (`native/interaction.rs` `click_took`)
-
-`check` and `uncheck` give a control up to 500 ms to show a click took before the script fallback clicks it again: upstream read it at once, so a control that follows its click by a moment was toggled twice and ended wrong. A control that can't be read after the click took it, so a tick that takes the page elsewhere is a success.
-
 ## A page a page opens has the session's identity (`native/actions.rs` `ready_target_for_its_first_document`, `publish_session_setup`)
 
 The background task that resumes an auto-attached target is the one that readies it, so a popup or a frame has the session's user agent, time zone, locale, geolocation, headers and init scripts for its first document; upstream resumed it first and left that to a later tick. With any setup to carry, browser-level auto-attach goes on, since only that pauses a popup at birth. A tab this daemon opens has no opener and is set up by the command that opened it, so nothing runs twice. `window new` and pages found by event get the setup too, and `removeinitscript` reaches every copy. `prepare_domains` states the browser's own identity, so it says the session's user agent after it: every tab switch comes through there. A target that closes during setup is no longer a failure of the network controls, which closed the whole browser.
@@ -110,7 +106,9 @@ have windows, where it hands its arguments to the first (a new window) and exits
 launch deleted `DevToolsActivePort` first, which is the only way back to the live browser. So a launch checks the
 profile's singleton socket and, if something listens there, starts nothing, touches nothing and says the profile is
 open. The runtime pid file is written before the port file.
+
 ## A daemon writes down what it was started with (`cli/src/connection.rs` `DAEMON_CONFIG_ENV`, `native/daemon.rs`)
+
 The CLI hands the fingerprint in `AGENT_BROWSER_DAEMON_CONFIG` and the daemon writes `<session>.config` before it listens,
 so a CLI dying right after a start can't make the next one stop a healthy daemon.
 
@@ -125,31 +123,29 @@ processes lock two files of one name. A daemon's stderr stays on its CLI's pipe 
 it starting is said; after that it goes to `~/.agent-browser/logs/daemon-<day>.log`, so a panic in a session can be read. A
 daemon whose socket or pid file has gone can't be reached or listed, so the default idle timeout closes it even with a
 window open (`idle_daemon_waits`). On Windows a session is ready only at the port its daemon wrote.
+
 ## Walks that start together share one identity (`core/src/fingerprint.rs` `asked_elsewhere`, `Asking`)
+
 What a build says about itself is asked once per process, and the mark that it is being asked is process-wide. A page
 that finds the mark waits up to 3 s for the answer instead of going out as `HeadlessChrome`. A dropped asking takes its
 mark back.
+
 ## Stopping a session from the dashboard (`native/stream/dashboard.rs` `kill_session`, `stop_daemon`)
+
 A daemon gets 10 s on SIGTERM to save the session and close its browser; upstream forced it after 500 ms, which lost the autosave and left Chrome running. Only a daemon answering on the session's socket is signalled: a stale pidfile can name any process by now. The session list uses the same test, and cleanup removes everything a daemon writes.
-## An MCP timeout says the outcome is unknown (`cli/src/mcp.rs` `append_timeout_message`)
-The CLI dies at the timeout, the daemon doesn't, so the message says the command may have taken effect.
-`close --all` and `dashboard stop` go by the same proof (`kill_stale_daemon`, `is_dashboard`): a pid file on its own is
-never signalled. The dashboard holds a claim named `dashboard`, so no session may have that name.
 
 `close --all` and `dashboard stop` go by the same proof (`kill_stale_daemon`, `is_dashboard`): a pid file on its own is
 never signalled. The dashboard holds a claim named `dashboard`, so no session may have that name.
+
+## An MCP timeout says the outcome is unknown (`cli/src/mcp.rs` `append_timeout_message`)
+
+The CLI dies at the timeout, the daemon doesn't, so the message says the command may have taken effect.
 
 ## A capture log counts as settled only once it is (`core/src/capture.rs`)
 
 `<session>.named` says a log needs no second reading, so it is written only after the rewrite that took its passwords
 out worked; a failed one is tried again at the next open. The rewrite's copy is this user's alone from its first byte. A
 value `forget` is told is secret is replaced however short it is, where it stands on its own. Another handle on the log follows a rewrite to the new file before its next line.
-
-## Walks that start together share one identity (`core/src/fingerprint.rs` `asked_elsewhere`, `Asking`)
-
-What a build says about itself is asked once per process, and the mark that it is being asked is process-wide. A page
-that finds the mark waits up to 3 s for the answer instead of going out as `HeadlessChrome`. A dropped asking takes its
-mark back.
 
 ## `auth login` says logged in only when the page has stopped asking (`native/actions.rs` `wait_for_login_outcome`, `login_outcome`)
 
@@ -172,8 +168,6 @@ A browser that dies comes back from the `launch` command it came from, with its 
 ## A saved login's key is never replaced (`native/auth.rs` `find_key`, `place_key_file`)
 
 The key file is made only when no key exists anywhere. A mistyped `AGENT_BROWSER_ENCRYPTION_KEY`, or a damaged or unreadable key file, is an error, where upstream wrote a new key over the good one and left every saved login sealed with a key that was gone. A new key is written owner-only beside the file and linked into place, so it is whole from its first byte and never replaces one another process placed first.
-## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
-A plain refusal or a page that never answered closes the walk's tab: it shows a person nothing to do.
 
 ## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
 
@@ -196,8 +190,6 @@ A ref carries the loader of the document a snapshot numbered it in, and is refus
 ## A Chrome install takes its name when whole (`cli/src/install.rs` `install_tree`)
 
 The tree is built at `.chrome-<version>.partial` and renamed into place, so a killed install doesn't read as installed.
-## A HAR recording and the capture log don't take from each other (`native/actions.rs` `har_body_mode`, `handle_har_start`, `handle_har_stop`)
-`network har start` and `stop` run beside capture on the same entries. `--content none` is about the recording's file: the capture log still gets every answer's text, and the mode ends with the recording. Starting or stopping a recording leaves the walk the requests still waiting for an answer, and stopping writes what the log hadn't had, each once. With capture on, a `har stop` nobody started is refused rather than emptying the walk's entries. A recording that went over its body budget says how many it left out (`bodiesLeftOut`).
 
 ## A HAR recording and the capture log don't take from each other (`native/actions.rs` `har_body_mode`, `handle_har_start`, `handle_har_stop`)
 
@@ -241,14 +233,18 @@ process has exited.
 ## `diff snapshot` compares with something (`cli/src/native/actions.rs`)
 
 Upstream's help promises the last snapshot, but it kept none: with no `--baseline` it compared with nothing and every line read as added, and a mistyped `--baseline` was taken as the text to compare. The daemon now keeps each page session's last snapshot (`last_snapshots`, bounded at 32, a diff counting as one) and what it was taken with. A diff naming no options is taken the same way; one that can't be compared, or has nothing to compare with, is refused. A named baseline is a file that must exist, read through `file_root`, as `diff screenshot --baseline` is.
+
 ## An install is done when the binary runs (`scripts/postinstall.js`)
+
 Upstream's postinstall read a file being there as done. A refused download left an empty file, a cut one left part of
 one, and the next install called either ready. It also repointed the global command at the binary after a failed
 download, and into a project's `node_modules` on any project install. Now a binary is ready when `--version` runs. A
 download is written beside it and moved into place only once all of it arrived and it runs, and the global command is
 touched only by the global package, after a download that worked. The download itself is still unverified: upstream's
 releases publish no checksums, and this script fetches from upstream, not from this fork's releases.
+
 ## The chat's right to a session ends with that session's daemon (`native/stream/chat.rs` `chat_grant`)
+
 A session the chat started stays the chat's only while it is that same daemon: a grant holds the daemon's pid, so the owner's later daemon under the same name is out of reach. A call the chat's timeout gives up on is killed, and an answer the gateway cut off is said to be, with any half-written tool call dropped.
 
 ## A command's files stay inside one root (`cli/src/native/file_root.rs`)
