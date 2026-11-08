@@ -29,7 +29,8 @@ import { Stat, StatDescription, StatValue } from "@/components/quartz/ui/stat";
 import { Switch } from "@/components/quartz/ui/switch";
 import type { AreaId } from "../App";
 import type { Activity, Agent, AgentSpend, Route, Site, Wallet } from "../core";
-import { useLive, useNode } from "../node";
+import { useLive, useNode, useSaveSettings } from "../node";
+import { Fail } from "../parts/Fail";
 import { AgentsEye } from "../parts/AgentsEye";
 import { City } from "../parts/City";
 import { Mark } from "../parts/Uni";
@@ -38,6 +39,7 @@ import { isDevnet, payments } from "../lib/payments";
 
 export function Overview({ go }: { go: (a: AreaId) => void }) {
   const node = useNode();
+  const saving = useSaveSettings();
   const routes = useLive("routes");
   const sites = useLive("sites");
   const activity = useLive("activity", { limit: 300 });
@@ -186,16 +188,15 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                 label="Serve agents"
                 hint={`127.0.0.1:${node.info.api_port}`}
                 checked={!(s?.paused ?? false)}
-                onChange={(v) => s && node.saveSettings({ paused: !v })}
+                onChange={(v) => s && saving.save({ paused: !v })}
               />
               <Toggle
                 label="Map while browsing"
                 checked={s?.map_while_browsing ?? true}
-                onChange={(v) =>
-                  s && node.saveSettings({ map_while_browsing: v })
-                }
+                onChange={(v) => s && saving.save({ map_while_browsing: v })}
               />
             </ItemGroup>
+            <div className="px-4 empty:hidden"><Fail error={saving.error} /></div>
           </PanelBody>
         </Panel>
 

@@ -107,6 +107,24 @@ export function NodeProvider({ children }: { children: ReactNode }) {
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 
+/** Saves settings changes from a screen, keeping why the last one failed for the screen to show by its controls. */
+export function useSaveSettings() {
+  const { saveSettings } = useNode();
+  const [error, setError] = useState<string | null>(null);
+  const save = useCallback(
+    async (patch: Partial<Settings>) => {
+      setError(null);
+      try {
+        await saveSettings(patch);
+      } catch (e) {
+        setError(said(e));
+      }
+    },
+    [saveSettings],
+  );
+  return { save, error };
+}
+
 export function useNode() {
   const v = useContext(Ctx);
   if (!v) throw new Error("useNode outside NodeProvider");
