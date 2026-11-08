@@ -4,7 +4,8 @@ pragma solidity 0.8.28;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import {LeanSettlement, IBurnable} from "./LeanSettlement.sol";
+import {LeanSettlement} from "./LeanSettlement.sol";
+import {Burn} from "./Burn.sol";
 import {RouteStakes} from "./RouteStakes.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 
@@ -76,8 +77,8 @@ contract Domains is ReentrancyGuard {
     /// @notice A re-check's deposit, in UNB, as a multiple of the largest answer deposit the first witnesses still hold
     ///         (`domain.recheck`, R4.15 item 5): a challenger risks what it can win.
     uint256 public constant RECHECK = 1;
-    /// @notice The challenger's share of the stake an overturned binding's witnesses lose (R4.15 item 5; the number was
-    ///         `fraud.reporter_share`'s, and stays this rule's own).
+    /// @notice The challenger's share of the answer deposits an overturned binding's witnesses lose (R4.15 item 5,
+    ///         `fraud.reporter_share`).
     uint256 public constant REPORTER_BPS = 2_500;
     /// @notice Blocks between a request and the block whose hash seeds its draw (`domain.seed_delay`).
     uint64 public constant SEED_DELAY = 8;
@@ -97,7 +98,6 @@ contract Domains is ReentrancyGuard {
     ///      `blockhash` keeps 256, so a draw can be made for about an hour on Arc rather than two minutes.
     address private constant HISTORY = 0x0000F90827F1C53a10cb7A02335B175320002935;
     uint256 private constant HISTORY_BLOCKS = 8191;
-    address private constant BURN = 0x000000000000000000000000000000000000dEaD;
 
     // ─────────────────────────────────────────────────────────────── types
 
@@ -141,14 +141,12 @@ contract Domains is ReentrancyGuard {
 
     /// @notice A wallet on the witness list. `pledge` is the own counted stake it put up (R4.15 item 2), at most what
     ///         counted when it enlisted; `capacity` its largest pledge so far, which its tickets cover; `changed` the
-    ///         block it last enlisted in, so a request made before it never draws it; `until` the epoch the first of the
-    ///         stakes it enlisted with lapses at (R6.27), from which it is no longer drawn until it enlists again with
-    ///         stake it has checked since; `on` whether it is enlisted now.
+    ///         block it last enlisted in, so a request made before it never draws it; `on` whether it is enlisted now.
+    ///         Checked stake counts until it is taken off (spec §91), so an enlistment has no epoch it ends at.
     struct Witness {
         uint128 pledge;
         uint128 capacity;
         uint64 changed;
-        uint64 until;
         bool on;
     }
 
@@ -505,8 +503,7 @@ contract Domains is ReentrancyGuard {
     ///         before this block never draws it. One wallet is one witness, however many identities or nodes it runs.
     function enlist(uint256 pledge, bytes32[] calldata routes) external {
         if (answerDeposit(pledge) == 0 || pledge > type(uint128).max) revert ZeroAmount();
-        (uint256 held, uint64 until) = _counted(msg.sender, routes);
-        if (held < pledge) revert NotEligible();
+        if (ownCounted(msg.sender, routes) < pledge) revert NotEligible();
         Witness storage W = _witnesses[msg.sender];
         uint256 cap = W.capacity;
         if (pledge > cap) {
@@ -517,7 +514,6 @@ contract Domains is ReentrancyGuard {
         }
         W.pledge = uint128(pledge);
         W.changed = uint64(block.number);
-        W.until = until;
         W.on = true;
         emit Enlisted(msg.sender, pledge, W.capacity);
     }
@@ -532,14 +528,10 @@ contract Domains is ReentrancyGuard {
     }
 
     /// @notice A wallet's place on the list: its pledge, its largest pledge (which its tickets cover), the block it
-    ///         last enlisted in, the epoch its enlisted stake lapses at, and whether it is on the list now.
-    function witnessOf(address w)
-        external
-        view
-        returns (uint256 pledge, uint256 capacity, uint64 changed, uint64 until, bool on)
-    {
+    ///         last enlisted in, and whether it is on the list now.
+    function witnessOf(address w) external view returns (uint256 pledge, uint256 capacity, uint64 changed, bool on) {
         Witness storage W = _witnesses[w];
-        return (W.pledge, W.capacity, W.changed, W.until, W.on);
+        return (W.pledge, W.capacity, W.changed, W.on);
     }
 
     function ticketCount() external view returns (uint256) {
@@ -549,24 +541,13 @@ contract Domains is ReentrancyGuard {
     /// @notice `w`'s own stake that counts now (R6.27) on `routes`, which must be strictly ascending so none counts
     ///         twice, summed: never more than its own stake on routes (R6.24). What `enlist` and `commit` read.
     function ownCounted(address w, bytes32[] calldata routes) public view returns (uint256 held) {
-        (held,) = _counted(w, routes);
-    }
-
-    /// @dev `ownCounted`, and the epoch the first of the stakes counted lapses at (R6.27): zero when none counts.
-    function _counted(address w, bytes32[] calldata routes) private view returns (uint256 held, uint64 until) {
-        LeanSettlement s = settlement;
-        RouteStakes st = s.stakes();
+        RouteStakes st = settlement.stakes();
         bytes32 last;
         for (uint256 i; i < routes.length; ++i) {
             bytes32 r = routes[i];
             if (i != 0 && r <= last) revert BadRoutes();
             last = r;
-            uint256 h = st.heldOn(r, w);
-            if (h == 0) continue;
-            held += h;
-            // Checked stake counts until it is taken off (spec §91), so an enlistment has no epoch it ends at; a witness
-            // that unstakes has `heldOn` zero and is skipped by the draw.
-            until = type(uint64).max;
+            held += st.heldOn(r, w);
         }
     }
 
@@ -698,12 +679,10 @@ contract Domains is ReentrancyGuard {
     ///         witnesses. Each probe picks a point of the list's weight as it stood at the request, so a wallet is drawn
     ///         with a chance in proportion to its pledge then. The point's wallet is drawn if it is still enlisted with
     ///         the pledge it had at the request (one that enlisted again since is passed over, so changing a pledge after
-    ///         seeing the seed only takes a wallet out), its pledge reaches the point, none of the stake it enlisted with
-    ///         has lapsed for want of a check (R6.27), it still has that much own stake on routes and not cooling off them
-    ///         (`_onRoutes`), it holds and has let this contract take its answer deposit, and
-    ///         it is not the requester, the wallet claimed, a live agent key of either that has signed for it
-    ///         (`LeanSettlement.linked`), or, for a re-check, one of the first
-    ///         witnesses or their requester. Each call makes up to `MAX_PROBES` probes, going on from the last call's;
+    ///         seeing the seed only takes a wallet out), its pledge reaches the point, it still has that much own stake on
+    ///         routes and not cooling off them (`_onRoutes`), it holds and has let this contract take its answer deposit,
+    ///         and it is not the requester, the wallet claimed, a live agent key of either that has signed for it
+    ///         (`LeanSettlement.linked`), or, for a re-check, one of the first witnesses or their requester. Each call makes up to `MAX_PROBES` probes, going on from the last call's;
     ///         the round stays to be drawn until it has its witnesses, and too few found in `MAX_DRAW_PROBES` ends it
     ///         with its deposit returned. A seed block whose hash is gone ends it with the deposit burned, so drawing
     ///         late never re-rolls the seed.
@@ -727,7 +706,7 @@ contract Domains is ReentrancyGuard {
             (address w, uint256 at) = _ticketAt(uint256(keccak256(abi.encode(seed, i))) % r.weight, r.tickets);
             Witness storage W = _witnesses[w];
             uint256 pledge = W.pledge;
-            if (!W.on || W.changed > asked || at >= pledge || W.until <= epoch()) continue;
+            if (!W.on || W.changed > asked || at >= pledge) continue;
             if (_drawn(ws, n, w) || _drawn(first, WITNESSES, w)) continue;
             if (w == r.by || w == r.wallet || w == firstBy || _linked(w, r.by) || _linked(w, r.wallet)) continue;
             if (_onRoutes(settlement, w) < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
@@ -869,7 +848,7 @@ contract Domains is ReentrancyGuard {
             emit Slashed(id, w, loss);
             if (amount != loss) unb.safeTransfer(w, amount - loss);
         }
-        _burn(unb, lost);
+        Burn.burn(unb, lost);
     }
 
     /// @dev The wallet witness `i` of `r` revealed: zero for none found, or no reveal.
@@ -928,7 +907,7 @@ contract Domains is ReentrancyGuard {
             if (o == Outcome.NoWitnesses) {
                 if (d != 0) unb.safeTransfer(r.by, d);
             } else if (o == Outcome.Expired) {
-                _burn(unb, d);
+                Burn.burn(unb, d);
             } else if (o == Outcome.Stands) {
                 // The challenger's deposit goes to the first witnesses who named the wallet and are still at stake.
                 _share(unb, first, d);
@@ -955,16 +934,16 @@ contract Domains is ReentrancyGuard {
     function _share(IERC20 unb, Round storage first, uint256 d) private {
         uint8 held = first.held & first.named;
         uint256 n = _count(held);
-        if (n == 0) return _burn(unb, d);
+        if (n == 0) return Burn.burn(unb, d);
         uint256 each = d / n;
         for (uint256 i; i < WITNESSES; ++i) {
             if (held & (1 << i) != 0 && each != 0) unb.safeTransfer(first.witnesses[i], each);
         }
-        _burn(unb, d - each * n);
+        Burn.burn(unb, d - each * n);
     }
 
     /// @dev A re-check's majority didn't name the bound wallet: the binding ends, if it is still this request's, and
-    ///      the first witnesses who named it lose their answer deposits (R4.15 step 5); their bonds are untouched. A
+    ///      the first witnesses who named it lose their answer deposits (R4.15 step 5); their stake is untouched. A
     ///      quarter of what they lose goes to the challenger and the rest burns.
     function _overturn(uint256 id, IERC20 unb, Round storage r, Round storage first) private {
         Site storage st = _sites[r.domain];
@@ -976,7 +955,7 @@ contract Domains is ReentrancyGuard {
         uint256 taken = _free(first, first.held & first.named, id);
         uint256 toChallenger = taken * REPORTER_BPS / BPS;
         if (toChallenger != 0) unb.safeTransfer(r.by, toChallenger);
-        _burn(unb, taken - toChallenger);
+        Burn.burn(unb, taken - toChallenger);
     }
 
     /// @dev Burns `amount` USDC: it joins Settlement's burn buffer, which buys UNB and burns it (R4.6).
@@ -985,14 +964,6 @@ contract Domains is ReentrancyGuard {
         LeanSettlement s = settlement;
         usdc.safeTransfer(address(s), amount);
         s.burnFromDomains(amount);
-    }
-
-    function _burn(IERC20 unb, uint256 amount) private {
-        if (amount == 0) return;
-        try IBurnable(address(unb)).burn(amount) {}
-        catch {
-            unb.safeTransfer(BURN, amount);
-        }
     }
 
     /// @notice Returns the answer deposits of a request's witnesses who named its wallet, once nothing can overturn it:
