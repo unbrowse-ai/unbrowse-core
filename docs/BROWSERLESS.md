@@ -27,7 +27,7 @@ Everything a site checks about "is this the same client" is one of three things,
 | Kind | Examples | How it is kept |
 |---|---|---|
 | **State** | cookies, clearance, csrf/meta tokens, `localStorage`/`sessionStorage` | stored in the jar (`.json`, `.scope`, `.meta`, `.storage`) and re-derived on staleness (`refresh_session`) |
-| **Profile** | UA, client hints, header order, TLS/JA4, H2 settings | reproduced deterministically by `ChromeFetch`, measured against the minting browser |
+| **Profile** | UA, client hints, header order, TLS/JA4, H2 settings | reproduced deterministically by `ChromeFetch`, measured against the minting browser; the hints are the ones the mint recorded (`navigator.userAgentData`) |
 | **Address** | source IP | per-site egress pin: the browser and the calls leave through one SOCKS5 upstream |
 | **Sample** | canvas, WebGL, audio, screen, navigator, timezone | *missing*: capture at mint into `jars/<host>.json.fp`, feed the signing sandbox |
 
@@ -114,6 +114,15 @@ A wall is often the transport and headers, not a token.
 
 - Client hints (`sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform`), `priority`, and the `Accept`/`sec-fetch-*`
   shape for script calls — read from the minting browser, not guessed.
+  *Built for the low-entropy hints*: the mint's probe records `navigator.userAgentData` (brand list in the browser's
+  own order, mobile flag, platform) in the fingerprint sample, the sandbox presents it to the page's own code
+  (including `getHighEntropyValues`), and `ChromeFetch` sends the three headers on every request it makes — a
+  Chrome-shaped ClientHello with no `sec-ch-ua` was a Chrome that never existed. A route's own headers win; a sample
+  from a mint that recorded none sends nothing. Gates `http.rs::the_client_hints_are_the_browsers_own`,
+  `http.rs::a_routes_own_hint_shape_wins_over_the_browsers_default`,
+  `sandbox.rs::the_client_hints_a_browser_reports_are_the_walks`.
+  *Still open*: high-entropy hints a site asks for with `Accept-CH` (a per-site shape the walk's own headers should
+  carry), `priority`, and the measured header order/casing.
 - Verify header order and casing against the browser with a TLS/HTTP echo page (`UNBROWSE_TLS_DEBUG`), the same way
   the JA4 is measured.
 - Cookies already go out longest-path-first, oldest-first, with expiry; keep the metadata in the jar.
