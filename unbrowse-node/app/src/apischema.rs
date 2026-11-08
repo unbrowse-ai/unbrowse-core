@@ -104,10 +104,17 @@ pub fn types() -> Map<String, Value> {
                     "paid_unb": { "type": ["number", "null"], "description": "@deprecated The same as paid_usdc, under its name from before fees were USDC." },
                     "possible_commit": yes(), "retry": or_null(r("Retry")), "truncated": or_null(r("Truncated")), "fields": or_null(r("Fields")),
                     "ignored_inputs": list(s()), "inputs": list(s()), "also_sends": list(r("RouteStep")), "notes": list(s()), "more": { "type": "object", "additionalProperties": s() }, "bounties": r("BountyAsks"),
-                    "browser": yes(), "session": one_of(&["recomputed", "signed_in", "browser"]), "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
+                    "browser": yes(), "session": one_of(&["recomputed", "signed_in", "browser"]), "next": list(r("Next")), "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
                         "listed_as": s(), "ran_on": s() })) }),
                 &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry", "truncated"],
             ),
+        ),
+        // A route this answer feeds (`feeds::Next`): each of its inputs is read from a field of one of the answer's records.
+        (
+            "Next",
+            all(json!({ "route": s(), "what": s(), "reads": s(), "records": s(),
+                "inputs": { "type": "object", "additionalProperties": { "type": "object" } },
+                "example": { "type": "object", "additionalProperties": s() } })),
         ),
         ("RouteFailure", json!({ "anyOf": [all(json!({ "route_id": s(), "error": s_null() })), all(json!({ "entry_id": s(), "error": s_null() }))] })),
         ("PaymentRefused", all(json!({ "entry_id": s(), "error": s(), "why": s() }))),

@@ -156,6 +156,9 @@ impl Check {
 pub struct Next {
     pub route: String,
     pub what: String,
+    /// What a call of the route reads, said from the edge itself rather than the record it was learned on: one record
+    /// of `records`, by the inputs it takes.
+    pub reads: String,
     pub records: String,
     pub inputs: BTreeMap<String, Value>,
     pub example: BTreeMap<String, String>,
@@ -449,7 +452,9 @@ fn offer(route: &Route, f: &Feed, read: &Read, base: Option<&url::Url>, asked: &
             }
         }
     }
-    (!inputs.is_empty()).then(|| Next { route: route.id.clone(), what: route.what.clone(), records: f.records.clone(), inputs, example })
+    let names: Vec<&str> = inputs.keys().map(String::as_str).collect();
+    let reads = format!("one record of {}, by {}", f.records, names.join(", "));
+    (!inputs.is_empty()).then(|| Next { route: route.id.clone(), what: route.what.clone(), reads, records: f.records.clone(), inputs, example })
 }
 
 /// Whether keeping `f` would change `feeds`: a new edge, other binds, or values shown publicly for the first time.
@@ -510,9 +515,10 @@ pub fn check(p: Pending) -> Check {
     if store::excluded_host(&p.route, &store::load_settings().excluded).is_some() {
         return Check::Failed;
     }
-    let Some((graph, added)) = promoted(&p.route, &p.feed) else { return Check::Failed };
+    let Some((graph, added, renamed)) = promoted(&p.route, &p.feed) else { return Check::Failed };
+    let now_named = |old: &str| renamed.iter().find(|(o, _)| o == old).map(|(_, n)| n.clone()).unwrap_or_else(|| old.to_string());
     let named = |values: &Values| -> HashMap<String, String> {
-        let mut out: HashMap<String, String> = p.route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
+        let mut out: HashMap<String, String> = p.route.inputs.iter().filter_map(|i| Some((now_named(&i.name), i.default.clone()?))).collect();
         out.extend(values.iter().filter_map(|((s, at), v)| Some((input_at(&graph, *s, at)?, v.clone()))));
         out
     };
@@ -534,6 +540,9 @@ pub fn check(p: Pending) -> Check {
         if passed && same {
             now.graph = graph.clone();
             now.path = path_of(&now.graph).unwrap_or_else(|| now.path.clone());
+            for i in now.inputs.iter_mut() {
+                i.name = now_named(&i.name);
+            }
             now.inputs.extend(added.iter().cloned());
         }
         if let Some(f) = now.feeds.iter_mut().find(|f| f.route == p.feed.route && f.records == p.feed.records) {
@@ -553,10 +562,38 @@ fn alike(a: &Value, b: &Value) -> bool {
 
 /// `route`'s graph with each constant `feed` binds made an input, named for where its value comes from, and the
 /// inputs that adds. None when a constant can't be taken out of its step's address.
-fn promoted(route: &Route, feed: &Feed) -> Option<(Graph, Vec<store::RouteInput>)> {
+fn promoted(route: &Route, feed: &Feed) -> Option<(Graph, Vec<store::RouteInput>, Vec<(String, String)>)> {
     let mut graph = route.graph.clone();
     let mut names: Vec<String> = route.inputs.iter().map(|i| i.name.clone()).collect();
     let mut added = Vec::new();
+    // An input the walk named for a value beside it (`/{accession}/{000147733326000061}`) is named for the field the
+    // list fills it from, once the list feeds it: a name with no letter in it says nothing of what it takes.
+    let mut renamed = Vec::new();
+    for b in feed.binds.iter().filter(|b| matches!(b.from, Source::Record { .. } | Source::Answer { .. })) {
+        let Some(old) = input_at(&graph, b.step, &b.at) else { continue };
+        if old.chars().any(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let stem = name_for(b, &graph.steps.get(b.step)?.url);
+        if stem == "id" || stem.chars().all(|c| !c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let mut name = stem.clone();
+        let mut n = 2;
+        while names.contains(&name) {
+            name = format!("{stem}_{n}");
+            n += 1;
+        }
+        let field = graph.steps.get_mut(b.step)?.fields.iter_mut().find(|f| f.loc == b.at)?;
+        if let Class::Input { name: n, .. } = &mut field.class {
+            *n = name.clone();
+        }
+        if let Some(page) = graph.page.as_mut() {
+            *page = page.replace(&format!("{{{old}}}"), &format!("{{{name}}}"));
+        }
+        names.push(name.clone());
+        renamed.push((old, name));
+    }
     for b in constants_bound(route, feed) {
         let step = graph.steps.get_mut(b.step)?;
         let mut name = name_for(b, &step.url);
@@ -578,7 +615,7 @@ fn promoted(route: &Route, feed: &Feed) -> Option<(Graph, Vec<store::RouteInput>
         names.push(name.clone());
         added.push(store::RouteInput { name, secret: false, default: Some(value), file: false, optional: false, options: Vec::new() });
     }
-    Some((graph, added))
+    Some((graph, added, renamed))
 }
 
 /// A name for the input a bound constant becomes: the field it comes from (`accessionNumber`), the query key it sits
@@ -1034,6 +1071,31 @@ mod tests {
         assert_eq!(next.len(), 1, "{next:?}");
         assert_eq!(next[0].example, BTreeMap::from([("cik".into(), "1477333".into()), ("accessionNumber".into(), "000147733326000099".into()), ("doc".into(), "net-8k.htm".into())]));
         assert_eq!(next[0].inputs["accessionNumber"]["fit"], json!({ "fit": "joined" }));
+    }
+
+    /// The walk named the document's input for the filing number before it in the address, a name that says nothing.
+    /// Once the list feeds it, it takes the name of the field it is filled from, and `next` says what a call reads.
+    #[test]
+    fn an_input_named_for_a_value_takes_its_fields_name() {
+        store::scratch_home("feeds-rename");
+        let port = serve(vec![
+            ("/Archives/edgar/data/1477333/000147733326000061/cloud-20260930.htm", r#"{"title":"10-Q","period":"2026-09-30"}"#),
+            ("/Archives/edgar/data/1477333/000147733326000099/net-8k.htm", r#"{"title":"8-K","period":"2026-10-02"}"#),
+        ]);
+        let (mut doc, subs, answer) = filings(port);
+        let field = doc.graph.steps[0].fields.iter_mut().find(|f| f.loc == Loc::Path(5)).unwrap();
+        if let Class::Input { name, .. } = &mut field.class {
+            *name = "000147733326000061".into();
+        }
+        doc.inputs[0].name = "000147733326000061".into();
+        store::save_route(&doc).unwrap();
+        let (_, mut pending) = follow(&subs, &answer, &asked_for_cloudflare());
+        assert_eq!(check(pending.remove(0)), Check::Passed);
+        let now = store::load_route("doc").unwrap();
+        assert_eq!(now.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["primaryDocument", "cik", "accessionNumber"]);
+        let (next, _) = follow(&subs, &answer, &asked_for_cloudflare());
+        assert_eq!(next[0].example["primaryDocument"], "net-8k.htm");
+        assert_eq!(next[0].reads, "one record of filings.recent, by accessionNumber, cik, primaryDocument");
     }
 
     /// A second filing the site doesn't answer for says the numbers aren't the record's: the route stays as it is.
