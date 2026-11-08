@@ -544,3 +544,47 @@ test "put and get" {
     s.actWith(.generic, "agent_revoke", .{ .index = 1 });
     try std.testing.expectEqualStrings("agent_revoke {\"index\":1}", s.lastLog());
 }
+
+/// A finished job as the background thread hands it back, for `finish` to take on the main thread.
+fn finishedJob(s: *Store, kind: Job.Kind, status: u16, body: []const u8) !Job {
+    var job: Job = .{ .store = s, .net = undefined, .arena = .init(s.gpa), .kind = kind };
+    job.reply = .said(job.arena.allocator(), status, body);
+    return job;
+}
+
+test "an action's answer frees its busy key, and only its own" {
+    var s: Store = .{ .gpa = std.testing.allocator, .net = null };
+    defer s.deinit();
+    s.act(.generic, "claim_now", "{}");
+    s.act(.generic, "add_funds", "{}");
+    var job = try finishedJob(&s, .{ .action = .{ .tag = .generic, .label = .of("claim_now"), .stamp = 0 } }, 200, "{}");
+    defer job.arena.deinit();
+    s.finish(&job);
+    try std.testing.expect(!s.isBusy("claim_now"));
+    try std.testing.expect(s.isBusy("add_funds"));
+}
+
+test "an answer that says the Keychain is locked holds key-needing commands, and the identity's frees them" {
+    var s: Store = .{ .gpa = std.testing.allocator, .net = null };
+    defer s.deinit();
+    var locked = try finishedJob(&s, .{ .fetch = .wallet }, 503, "{\"error\":\"Waiting for Keychain access\"}");
+    defer locked.arena.deinit();
+    s.finish(&locked);
+    try std.testing.expect(s.keychain);
+    try std.testing.expect(s.err(.wallet) != null);
+    var id = try finishedJob(&s, .{ .fetch = .identity }, 200, "{\"address\":\"0xa1\",\"created\":false}");
+    defer id.arena.deinit();
+    id.value = try parse(.identity, id.arena.allocator(), id.reply.body);
+    s.finish(&id);
+    try std.testing.expect(!s.keychain);
+    try std.testing.expectEqualStrings("0xa1", s.get(.identity).?.address);
+}
+
+test "a fetch answered 200 that doesn't parse says it couldn't be read, not its body" {
+    var s: Store = .{ .gpa = std.testing.allocator, .net = null };
+    defer s.deinit();
+    var job = try finishedJob(&s, .{ .fetch = .wallet }, 200, "{\"not\":\"a wallet\"");
+    defer job.arena.deinit();
+    s.finish(&job);
+    try std.testing.expectEqualStrings(api.unread_text, s.err(.wallet).?);
+}

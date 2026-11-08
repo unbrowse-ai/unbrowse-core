@@ -74,7 +74,7 @@ pub fn ago(a: std.mem.Allocator, secs: ?f64, now: f64) []const u8 {
 
 const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
 
-/// The local offset from UTC, in seconds, read once.
+/// The local offset from UTC, in seconds: main sets it once at start (`setOffset`); until then dates are UTC.
 var offset: ?i64 = null;
 pub fn setOffset(seconds: i64) void {
     offset = seconds;
@@ -169,7 +169,9 @@ test "figures" {
     try std.testing.expectEqualStrings("$0.015", usd(a, 0.015, 3));
     try std.testing.expectEqualStrings("3 min ago", ago(a, 1000, 1000 + 180));
     try std.testing.expectEqualStrings("0xabcd…7890", short(a, "0xabcdef1234567890"));
-    offset = 0;
+    const was = offset;
+    defer offset = was;
+    setOffset(0);
     try std.testing.expectEqualStrings("21 Oct 2026", date(a, 1792540800));
     try std.testing.expectEqualStrings("2 h 5 min", duration(a, 7500));
 }
