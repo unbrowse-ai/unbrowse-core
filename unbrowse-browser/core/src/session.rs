@@ -534,8 +534,8 @@ const TRY_CONTROL: &str = r#"(() => {
     return JSON.stringify({ home: location.pathname, undone: true });
   }
   const turns = {};
-  for (const k of tried) { const g = k.split(' ')[0]; turns[g] = (turns[g] || 0) + 1; }
-  const left = all.filter((e) => !tried.has(group(e) + ' ' + key(e)));
+  for (const k of tried) { const g = k.split('\u0000')[0]; turns[g] = (turns[g] || 0) + 1; }
+  const left = all.filter((e) => !tried.has(group(e) + '\u0000' + key(e)));
   left.sort((a, b) => (opens(a) - opens(b)) || ((turns[group(a)] || 0) - (turns[group(b)] || 0)));
   const next = left[0];
   if (!next) return JSON.stringify({ done: true });
@@ -549,7 +549,7 @@ const TRY_CONTROL: &str = r#"(() => {
   } else {
     next.click();
   }
-  return JSON.stringify({ home: location.pathname, tried: group(next) + ' ' + key(next), undo: toggles(next) ? key(next) : null });
+  return JSON.stringify({ home: location.pathname, tried: group(next) + '\u0000' + key(next), undo: toggles(next) ? key(next) : null });
 })()"#;
 
 /// `TRY_CONTROL` with what earlier tries said filled in.
