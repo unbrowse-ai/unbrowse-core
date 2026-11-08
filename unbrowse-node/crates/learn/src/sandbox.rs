@@ -200,6 +200,10 @@ const g = {
   require, Buffer,
   setTimeout: (f, ms) => setTimeout(f, Math.min(Number(ms) || 0, spec.settleMs)), clearTimeout, setInterval: () => 0, clearInterval: noop, queueMicrotask,
   URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, Buffer, process: { env: {}, nextTick: (f) => setTimeout(f, 0) },
+  // The platform a bundle may reach for: a wasm module it compiles, an offscreen canvas it draws. Both are the real
+  // runtime's (the engine's), not a stub: a producer that lives in wasm runs.
+  WebAssembly,
+  OffscreenCanvas: function (w, h) { const c = canvasEl(); if (w) c.width = w; if (h) c.height = h; return c; },
   crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
   location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'complete', location: loc(spec.pageUrl), createElement: create, createTextNode: () => ({}), head: el(), body: el(), documentElement: el(), addEventListener: noop, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), writes: [] },
@@ -571,6 +575,30 @@ mod tests {
         assert!(seen.borrow().iter().any(|p| p == "/api/config"), "{:?}", seen.borrow());
         let key = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-key")).map(|(_, v)| v.as_str());
         assert_eq!(key, Some("K7"));
+    }
+
+
+    /// The platform a page's producer may stand on is the engine's, not a stub: a wasm module compiles and an
+    /// offscreen canvas is the one the page drew. A bundle that checks them signs with the truth.
+    #[test]
+    fn the_platform_a_bundle_reaches_for_is_there() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (function () {
+                var wasm = WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0]));
+                var c = new OffscreenCanvas(2, 2);
+                fetch('/api/search', { method: 'POST', headers: { 'x-wasm': String(wasm), 'x-canvas': c.toDataURL() }, body: '{}' });
+            })();
+        "#.into())];
+        let fp = serde_json::json!({ "canvas": ["data:image/png;base64,ZZZ"] });
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
+        let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
+        assert_eq!(got("x-wasm"), Some("true"));
+        assert_eq!(got("x-canvas"), Some("data:image/png;base64,ZZZ"));
     }
 
     /// A page that makes no call at the path asked for answers nothing: the call then goes to the browser, as it

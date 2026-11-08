@@ -135,6 +135,59 @@ browserless `refresh_session` before any browser, and `shared_mint` (opt-in, sam
 
 - **Exit (already):** the gates in `docs/GENERALITY.md`; no route body carries a session, storage or sample.
 
+
+## 6. Replicating a browser engine, without one
+
+A page's producer reads a fixed set of surfaces. "1:1 without a browser" means reproducing every one of them exactly;
+anything approximated shows up as a different token. The surfaces, what a browser provides, and what can stand in:
+
+| Surface | What the browser gives | Substitute without a browser | 1:1? |
+|---|---|---|---|
+| JavaScript semantics | V8 / JavaScriptCore | the same engine, embedded (Node's V8, or JSC) | **yes** |
+| DOM, events, modules | DOM + CSSOM + module loader | `jsdom`/`linkedom` + a module loader over the bridge | close; layout missing |
+| Layout (`getBoundingClientRect`, computed style) | a layout engine | nothing faithful standalone (Yoga approximates flexbox) | **no** |
+| Canvas 2D | Skia, the system's fonts, antialiasing | `node-canvas` (Skia/Cairo) with the mint's font set | close; pixels only if fonts and rasterizer match |
+| WebGL | a GPU driver (vendor/renderer strings, shader results) | `headless-gl`/ANGLE/SwiftShader | partial; software rasterisation differs from the real GPU |
+| Audio | WebAudio graph, hardware | `web-audio-engine` | approximate; a hash differs |
+| Workers, service workers | dedicated/shared/SW lifecycles | `worker_threads` for dedicated workers; SW lifecycle missing | partial |
+| Wasm | V8's engine | Node's `WebAssembly` | **yes** |
+| Network, cache, cookies, TLS/H2 | the browser's stack | the node's Chrome-shaped transport, the jar, the runner bridge | **yes** (and pinned) |
+| Timing, event loop, `performance.now` | the browser's scheduler | Node's loop | approximate; a producer that hashes timing differs |
+| Fingerprint surfaces (screen, navigator, fonts, plugins, Intl, timezone, canvas sample) | the real environment | the sample recorded at mint | **yes for the recorded probes**; new drawings need the rasterizer |
+| Behaviour (mouse, keys, navigation order) | a person or a script | synthetic events | **no**; the scoring model sees it |
+
+**What this means.** The layers that are 1:1 without an engine are exactly the ones this plan has been building: the
+transport, the request shape, the session state, the environment *sample*, and the page's own JavaScript. The layers
+that are not are the rendering pipeline (layout, GPU, audio, timing) and behaviour. So:
+
+- A producer that signs from state, headers, storage, a recorded environment sample and its own JS: **browserless,
+  1:1** — that is the sandbox, and 1.1/1.4/1.3 are what make it whole.
+- A producer that reads layout, draws new content into a canvas, needs a real GPU string, or is attested by
+  behaviour: **one real visit per credential** is the floor. Embedding an engine (Servo, WebKitGTK/JSC as a library)
+  is the 1:1 option — it is still an engine, but not a browser application; the cost is fonts, GPU and size.
+
+**What we are missing in this repo, in order:**
+
+1. **Dynamic module loading in the sandbox.** A bundle that `import()`s a chunk cannot run: there is no loader. Add
+   one over the runner bridge (`vm.SourceTextModule` or fetch + `vm.runInContext` with a module shim), and the same for
+   `importScripts` in a worker. This is the single largest cause of "the sandbox made no matching call" today.
+2. **A worker in the sandbox.** Run a captured worker script in `worker_threads` with the same globals and its own
+   bridge line, and merge the calls it makes into the signed map. We capture worker traffic (1.2) but cannot run it.
+3. **A canvas rasterizer with the mint's fonts.** `node-canvas` seeded by the recorded sample: same fonts, same size,
+   same antialiasing. Without it, a producer that draws new content gets a different hash than the browser.
+4. **WebGL strings and pixels.** `headless-gl` with the recorded `UNMASKED_VENDOR/RENDERER`, and a measurement of the
+   shader outputs against the mint; if they differ, keep the recorded sample for the probes that matter.
+5. **A per-visit marker for the page bridge (Phase 2).** A navigation nonce the page carries, so a warm page's calls
+   are known to be this call's. Without it, a page left open is not the page that walked (the reverted attempt).
+6. **Request-shape details the walk's own headers already carry** (client hints, `priority`): keep them as constants,
+   never invent them — a hint that disagrees with the transport's TLS/UA is worse than none.
+
+**The honest ceiling.** "1:1 with the engine, without an engine" is possible for everything a page computes from state,
+samples and its own code; it is not possible for what the engine *paints*, *times* and *scores*. That is why the plan's
+floor is one real visit per credential and not a browser on every call, and why the sandbox is judged by the
+`browser` counter: the goal is not to imitate the engine, it is to need it less.
+
+
 ## 5. The line
 
 The engine will not synthesise a vendor's token, extract a per-customer key from an obfuscated bundle, or replay a
