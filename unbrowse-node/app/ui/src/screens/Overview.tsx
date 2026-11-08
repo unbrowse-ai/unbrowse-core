@@ -27,17 +27,17 @@ import {
 } from "@/components/quartz/ui/panel";
 import { Stat, StatDescription, StatValue } from "@/components/quartz/ui/stat";
 import { Switch } from "@/components/quartz/ui/switch";
-import type { AreaId } from "../App";
-import type { Activity, Agent, AgentSpend, Route, Site, Wallet } from "../core";
+import type { Go } from "../areas";
 import { useLive, useNode, useSaveSettings } from "../node";
 import { Fail } from "../parts/Fail";
 import { AgentsEye } from "../parts/AgentsEye";
 import { City } from "../parts/City";
 import { Mark } from "../parts/Uni";
-import { ago, count, usd } from "../lib/money";
-import { isDevnet, payments } from "../lib/payments";
+import { ago, count, usd } from "../lib/format";
+import { isDevnet, payments, PAYMENTS_WORD } from "../lib/payments";
+import { onSite } from "../lib/routes";
 
-export function Overview({ go }: { go: (a: AreaId) => void }) {
+export function Overview({ go }: { go: Go }) {
   const node = useNode();
   const saving = useSaveSettings();
   const routes = useLive("routes");
@@ -129,7 +129,7 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                 <Item>
                   <ItemContent>
                     <ItemTitle>
-                      {isDevnet(node.chain.data) ? "The local chain didn't start" : payments(node.chain.data) === "not_open" ? "Payments aren't open on this network yet" : "Payments offline"}
+                      {isDevnet(node.chain.data) ? "The local chain didn't start" : PAYMENTS_WORD[payments(node.chain.data) === "not_open" ? "not_open" : "offline"]}
                     </ItemTitle>
                     <ItemDescription>{node.chain.data.error}</ItemDescription>
                   </ItemContent>
@@ -216,9 +216,7 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
             ) : (
               <ItemGroup>
                 {(sites.data ?? []).slice(0, 6).map((site) => {
-                  const rs = (routes.data ?? []).filter(
-                    (r) => r.site === site.host || r.root.includes(site.host),
-                  );
+                  const rs = (routes.data ?? []).filter((r) => onSite(r, site.host));
                   const listed = rs.some((r) => r.listing?.live);
                   return (
                     <Item key={site.host}>

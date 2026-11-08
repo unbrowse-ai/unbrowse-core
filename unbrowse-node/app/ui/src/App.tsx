@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
+import { areas, useArea, type Go } from "./areas";
 import { Badge } from "@/components/quartz/ui/badge";
 import { Button } from "@/components/quartz/ui/button";
 import { Close, Icon, List } from "@/components/quartz/icon";
 import { cn } from "@/lib/quartz/utils";
-import { hasKey, on, type Hands } from "./core";
+import { hasKey, on } from "./core";
 import { useLive, useNode } from "./node";
 import { Mark, Uni } from "./parts/Uni";
 import { Overview } from "./screens/Overview";
@@ -20,51 +21,21 @@ import { Leaderboard } from "./screens/Leaderboard";
 import { Settings } from "./screens/Settings";
 import { Welcome } from "./screens/Welcome";
 
-const areas = [
-  { id: "node", label: "Node" },
-  { id: "browser", label: "Browser" },
-  { id: "routes", label: "My routes" },
-  { id: "money", label: "Money" },
-  { id: "vault", label: "Vault" },
-  { id: "access", label: "Agent access" },
-  { id: "activity", label: "Activity" },
-  { id: "board", label: "Leaderboard" },
-  { id: "settings", label: "Settings" },
-] as const;
-
-export type AreaId = (typeof areas)[number]["id"];
-
-function useArea(): [AreaId | "welcome", (a: AreaId) => void] {
-  const read = () => {
-    // #wallet is the Money screen's name from before, kept for links to it.
-    const id = window.location.hash.slice(1) === "wallet" ? "money" : window.location.hash.slice(1);
-    if (id === "welcome") return "welcome" as const;
-    return (areas.some((a) => a.id === id) ? id : "node") as AreaId;
-  };
-  const [area, setArea] = useState(read);
-  useEffect(() => {
-    const onChange = () => setArea(read());
-    window.addEventListener("hashchange", onChange);
-    return () => window.removeEventListener("hashchange", onChange);
-  }, []);
-  return [area, (a) => (window.location.hash = a)];
-}
-
 export function App() {
   const node = useNode();
   const [area, go] = useArea();
   const [menu, setMenu] = useState(false);
   // `created` stays true for as long as the node that made the key runs: leaving Welcome is remembered here.
-  const [opened, setOpened] = useState(false);
+  const [leftWelcome, setLeftWelcome] = useState(false);
 
   // A new identity starts on the welcome screen; so does #welcome, to look at it again, and a node whose owner hasn't
   // answered for its current terms (the node holds off the network until they do).
   const unaccepted = node.settings.data !== null && termsDue(node.settings.data.terms_accepted, node.info.terms_version);
-  if (area === "welcome" || (node.identity.data?.created && !opened) || unaccepted) {
+  if (area === "welcome" || (node.identity.data?.created && !leftWelcome) || unaccepted) {
     return (
       <Welcome
         onDone={() => {
-          setOpened(true);
+          setLeftWelcome(true);
           go("node");
         }}
       />
@@ -96,7 +67,7 @@ export function App() {
   );
 
   // Test mode on the devnet, nothing while payments run on a live network, and why when they don't.
-  const chainBadge = pay === "open" ? null : pay === "not_open" ? "Payments not open yet" : PAYMENTS_WORD[pay];
+  const chainBadge = pay === "open" ? null : PAYMENTS_WORD[pay];
 
   return (
     <div className="app-frame flex min-h-dvh">
@@ -132,7 +103,7 @@ export function App() {
             <ShareNotice go={go} />
             {area === "node" && <Overview go={go} />}
             {area === "browser" && <Browser />}
-            {area === "routes" && <Routes />}
+            {area === "routes" && <Routes go={go} />}
             {area === "money" && <Money />}
             {area === "vault" && <Vault />}
             {area === "access" && <Access />}
@@ -161,7 +132,7 @@ export function App() {
 }
 
 /** An agent waits on the owner for a page, or the owner holds one: one press to it from any screen. */
-function HandsNotice({ go }: { go: (a: AreaId) => void }) {
+function HandsNotice({ go }: { go: Go }) {
   const hands = useLive("hands");
   useEffect(() => {
     const off = on("hands", hands.reload);
@@ -173,10 +144,10 @@ function HandsNotice({ go }: { go: (a: AreaId) => void }) {
 }
 
 /** Once, on the first run with sharing on: the node shares what it learns, and where to turn that off. */
-function ShareNotice({ go }: { go: (a: AreaId) => void }) {
+function ShareNotice({ go }: { go: Go }) {
   const node = useNode();
   const s = node.settings.data;
-  if (!s || s.share_notice_seen || (s.share_routes ?? "used") === "off") return null;
+  if (!s || s.share_notice_seen || s.share_routes === "off") return null;
   // A "seen" that didn't save shows the notice once more: nothing worse, so it isn't said.
   const seen = () => node.saveSettings({ share_notice_seen: true }).catch(() => {});
   return (

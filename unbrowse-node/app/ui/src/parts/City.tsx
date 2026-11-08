@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
-import { on, type Activity, type Agent, type CallEvent, type Route, type Site } from "../core";
+import { on, type Activity, type Agent, type Route, type Site } from "../core";
 import { uni, type Mood } from "./art";
+import { reducedMotion } from "../lib/motion";
+import { bareHost, rootHost } from "../lib/routes";
 
 // This node as the film's city: every site an agent has walked is a building, every route a door on it with the
 // chalk U beside it, lit in Uni's blue once it is listed. Nothing moves on its own. When an agent calls a route a
@@ -26,17 +28,9 @@ function hash(s: string) {
   return h >>> 0;
 }
 
-const rootHost = (r: Route) => {
-  try {
-    return new URL(r.root).host.replace(/^www\./, "");
-  } catch {
-    return r.site;
-  }
-};
-
-function layout(sites: Site[], routes: Route[]): { buildings: Building[]; more: number } {
+function layout(sites: Site[], routes: Route[]): Building[] {
   const byHost = new Map<string, Route[]>();
-  for (const s of sites) byHost.set(s.host.replace(/^www\./, ""), []);
+  for (const s of sites) byHost.set(bareHost(s.host), []);
   for (const r of routes) {
     const h = rootHost(r);
     byHost.set(h, [...(byHost.get(h) ?? []), r]);
@@ -48,13 +42,10 @@ function layout(sites: Site[], routes: Route[]): { buildings: Building[]; more: 
   const w = Math.min(150, (span - gap * (shown.length - 1)) / Math.max(shown.length, 1));
   const used = shown.length * w + (shown.length - 1) * gap;
   const start = STREET.from + (span - used) / 2;
-  return {
-    buildings: shown.map(([host, rs], i) => {
-      const seed = hash(host);
-      return { host, routes: rs, x: start + i * (w + gap), w, h: 118 + Math.min(rs.length, 4) * 34 + (seed % 46), roof: seed % 3, seed };
-    }),
-    more: Math.max(0, all.length - shown.length),
-  };
+  return shown.map(([host, rs], i) => {
+    const seed = hash(host);
+    return { host, routes: rs, x: start + i * (w + gap), w, h: 118 + Math.min(rs.length, 4) * 34 + (seed % 46), roof: seed % 3, seed };
+  });
 }
 
 function doorAt(b: Building, i: number) {
@@ -76,20 +67,17 @@ function arc(from: Figure, b: Building, i: number) {
   return `M ${ax} ${ay} C ${ax + 40} ${ay - lift}, ${dx - 30} ${dy - lift}, ${dx} ${dy}`;
 }
 
-const reduced = () => typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
 export function City({ sites, routes, agents, activity, className }: { sites: Site[]; routes: Route[]; agents: Agent[]; activity: Activity[]; className?: string }) {
-  const { buildings, more } = useMemo(() => layout(sites, routes), [sites, routes]);
-  const live = agents.filter((a) => !a.revoked && a.expires > Date.now() / 1000);
+  const buildings = useMemo(() => layout(sites, routes), [sites, routes]);
   const [flights, setFlights] = useState<Flight[]>([]);
   const [now, setNow] = useState(() => performance.now());
 
   // Figures on the left: the agents that hold keys, plus anyone else a call has come from (you, trying a route).
   const names = useMemo(() => {
-    const n = live.map((a) => a.name);
+    const n = agents.filter((a) => !a.revoked && a.expires > Date.now() / 1000).map((a) => a.name);
     for (const f of flights) if (!n.includes(f.agent)) n.push(f.agent);
     return n.slice(0, 3);
-  }, [live, flights]);
+  }, [agents, flights]);
   const figures: Figure[] = names.map((name, i) => ({ name, x: 22 + i * 68 }));
 
   useEffect(() => {
@@ -199,7 +187,7 @@ export function City({ sites, routes, agents, activity, className }: { sites: Si
                   <a key={r.id} href="#routes" aria-label={label}>
                     <title>{label}</title>
                     <g filter="url(#hand)" strokeLinecap="round" strokeLinejoin="round">
-                      <rect className="door-frame" x={d.x} y={d.y} width={d.w} height={d.h} rx="2" fill={fill} stroke="var(--ink)" strokeWidth="2.2" style={{ transition: reduced() ? undefined : "fill var(--dur-slow) ease-out" }} />
+                      <rect className="door-frame" x={d.x} y={d.y} width={d.w} height={d.h} rx="2" fill={fill} stroke="var(--ink)" strokeWidth="2.2" style={{ transition: reducedMotion() ? undefined : "fill var(--dur-slow) ease-out" }} />
                       <circle cx={d.x + d.w - 6} cy={d.y + d.h / 2 + 2} r="1.6" fill="var(--ink)" />
                       {/* the chalk U, beside the door */}
                       <path d={`M ${d.x + d.w + 6} ${d.y + 6} v 9 a 5.5 5.5 0 0 0 11 0 v -9`} fill="none" stroke={lit ? "var(--hue-3-mark)" : "var(--ink)"} strokeWidth="2.6" />
@@ -236,7 +224,7 @@ export function City({ sites, routes, agents, activity, className }: { sites: Si
               const door = doorOf(f.route);
               if (!fig || !door) return null;
               const d = arc(fig, door.b, door.i);
-              const t = reduced() ? 1 : Math.min(1, (now - f.started) / FLIGHT_MS);
+              const t = reducedMotion() ? 1 : Math.min(1, (now - f.started) / FLIGHT_MS);
               if (f.answer && now - f.answer.at > 260) return null;
               const el = paths.current.get(f.id);
               const e = 1 - Math.pow(1 - t, 3);
@@ -246,6 +234,7 @@ export function City({ sites, routes, agents, activity, className }: { sites: Si
                   <path
                     ref={(x) => {
                       if (x) paths.current.set(f.id, x);
+                      else paths.current.delete(f.id);
                     }}
                     d={d}
                     fill="none"

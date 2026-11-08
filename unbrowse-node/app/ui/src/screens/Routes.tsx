@@ -3,20 +3,21 @@ import { Button } from "@/components/quartz/ui/button";
 import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Status } from "@/components/quartz/ui/status";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { CallResult, Route, RouteChain, ShareRoute, ShareStatus, Wallet as WalletData } from "../core";
+import type { CallResult, Route, RouteChain, ShareRoute } from "../core";
+import type { Go } from "../areas";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Field";
-import { ago, count, pct, START_FEE, usd, usd3 } from "../lib/money";
-import { mayDelete } from "../lib/routes";
+import { ago, count, pct, START_FEE, usd, usd3 } from "../lib/format";
+import { canShare, isShared, mayDelete, shareWords } from "../lib/routes";
 import { Fail } from "../parts/Fail";
 
-export function Routes() {
+export function Routes({ go }: { go: Go }) {
   const routes = useLive("routes");
   const node = useNode();
   const onChain = useLive("routes_on_chain", undefined, 15000);
   const sharing = useLive("share_status", undefined, 15000);
-  const [running, setRunning] = useState<Route | null>(null);
+  const [tryRoute, setTryRoute] = useState<Route | null>(null);
   const [listing, setListing] = useState<Route | null>(null);
   const [removing, setRemoving] = useState<Route | null>(null);
   const act = useAction();
@@ -104,7 +105,7 @@ export function Routes() {
                   </TableCell>
                   <TableCell className="text-end">
                     <div className="flex justify-end gap-1.5">
-                      <Button size="xs" variant="secondary" aria-label={`Try ${r.what}`} onClick={() => setRunning(r)}>Try it</Button>
+                      <Button size="xs" variant="secondary" aria-label={`Try ${r.what}`} onClick={() => setTryRoute(r)}>Try it</Button>
                       <Button size="xs" variant="secondary" aria-label={`${c?.live ? "Listing" : "List"} ${r.what}`} onClick={() => setListing(r)} disabled={!node.chain.data?.up}>{c?.live ? "Listing" : "List"}</Button>
                       {share && canShare(share) && (
                         <ShareToggle
@@ -125,8 +126,8 @@ export function Routes() {
       </Table>
       <Fail error={act.error} />
 
-      {running && <RunDialog route={running} onClose={() => setRunning(null)} />}
-      {listing && <ListDialog route={listing} chain={chainOf(listing.id)} onClose={() => setListing(null)} />}
+      {tryRoute && <RunDialog route={tryRoute} onClose={() => setTryRoute(null)} />}
+      {listing && <ListDialog route={listing} chain={chainOf(listing.id)} go={go} onClose={() => setListing(null)} />}
       <Dialog
         open={removing != null}
         onOpenChange={(o) => !o && setRemoving(null)}
@@ -174,49 +175,12 @@ function RouteStatus({ chain: c, share, broken }: { chain: RouteChain | undefine
   );
 }
 
-// A listed route stays listed whatever is said of it here (R2.16): the only way off is its signed delist, under Listing,
-// so no button here promises one.
-const canShare = (r: ShareRoute) => r.why !== "not_shareable" && r.why !== "excluded" && r.why !== "local" && r.why !== "listed";
-const isShared = (r: ShareRoute) => r.share !== false && !["off", "opted_out", "not_shareable", "excluded"].includes(r.why);
-
 function ShareToggle({ route, shared, busy, onToggle }: { route: Route; shared: boolean; busy: boolean; onToggle: (on: boolean) => void }) {
   return (
     <Button size="xs" variant="ghost" pending={busy} aria-label={`${shared ? "Keep off the network:" : "Share"} ${route.what}`} onClick={() => onToggle(!shared)}>
       {shared ? "Keep off" : "Share"}
     </Button>
   );
-}
-
-function shareWords(r: ShareRoute): ["ok" | "idle" | "warn" | "running" | "waiting", string, string | null] {
-  switch (r.why) {
-    case "listed":
-      return ["ok", "Shared", null];
-    case "unspread":
-      return ["waiting", "Waiting to spread", r.poster ? "Waiting for the reserve's next root" : "Needs a few cents for network fees to post its root"];
-    case "local":
-      return ["idle", "On this Mac", null];
-    case "preview":
-      return ["waiting", "Will be shared", null];
-    case "queued":
-      return ["running", "Listing next", null];
-    case "below_threshold":
-    case "not_run_yet":
-      return ["idle", "Not shared yet", null];
-    case "cap_reached":
-      return ["waiting", "Shared tomorrow", null];
-    case "blocked":
-      return ["warn", "Waiting", r.reason.kind === "no_gas" ? "Add funds on Money" : r.reason.kind === "network_off" ? "Off the peer network" : r.reason.kind === "locked" ? "Key not unlocked" : "Payments not open"];
-    case "failed":
-      return ["warn", "Waiting", r.error];
-    case "off":
-      return ["idle", "Sharing off", null];
-    case "opted_out":
-      return ["idle", "Kept off", null];
-    case "excluded":
-      return ["idle", "Excluded", null];
-    case "not_shareable":
-      return ["idle", "Can't be shared", r.reason];
-  }
 }
 
 function RunDialog({ route, onClose }: { route: Route; onClose: () => void }) {
@@ -226,7 +190,7 @@ function RunDialog({ route, onClose }: { route: Route; onClose: () => void }) {
   async function run() {
     setResult(null);
     const r = await act.run("run", "call_route", { id: route.id, inputs: values });
-    if (r) setResult(r);
+    if (r !== undefined) setResult(r);
   }
   return (
     <Dialog
@@ -266,7 +230,7 @@ function RunDialog({ route, onClose }: { route: Route; onClose: () => void }) {
  * US-008, US-026: list the route for other agents at the node's fee, or delist or hold it. The fee is the node's own,
  * one for every route it lists: it is set on Money, under Advanced (`set_pricing`), not per route.
  */
-function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain | undefined; onClose: () => void }) {
+function ListDialog({ route, chain, go, onClose }: { route: Route; chain: RouteChain | undefined; go: Go; onClose: () => void }) {
   const wallet = useLive("wallet");
   const act = useAction();
   const live = !!chain?.live;
@@ -304,7 +268,7 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
           <span className="type-label font-medium text-text-1 data">{fee > 0 ? `${usd3(fee)} a fetch${auto ? ", following demand" : ""}` : `${usd3(START_FEE)} a fetch to start`}</span>
           {fee > 0 && <span className="type-body-sm text-text-2 data">{usd3((fee * (wallet.data?.split.contributor ?? 0)) / 100)} a passed fetch to the route's stakers</span>}
         </div>
-        <Button size="sm" variant="secondary" onClick={() => { onClose(); window.location.hash = "money"; }}>Change on Money</Button>
+        <Button size="sm" variant="secondary" onClick={() => { onClose(); go("money"); }}>Change on Money</Button>
       </div>
       {live && (
         <div className="flex items-center justify-between gap-4">

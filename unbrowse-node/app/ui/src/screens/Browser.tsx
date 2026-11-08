@@ -5,7 +5,7 @@ import { Empty, EmptyHeader, EmptyTitle } from "@/components/quartz/ui/empty-sta
 import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Status } from "@/components/quartz/ui/status";
-import type { FrameNote, Hands, HandsAsk, HandsInput, HandsPage } from "../core";
+import type { HandsAsk, HandsInput, HandsPage } from "../core";
 import { call, frame, on, said } from "../core";
 import { useLive, useAction } from "../node";
 import { Tabs } from "../parts/Tabs";
@@ -18,7 +18,9 @@ import { Fail } from "../parts/Fail";
 // Agents' commands on the site wait while the owner has the page, and never see what was typed.
 
 /** The keys that move about a form, by the name the node takes. Printable keys go as text. */
-const KEYS = new Set(["Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
+type HandsKey = Extract<HandsInput, { kind: "key" }>["key"];
+const KEYS = new Set<string>(["Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"] satisfies HandsKey[]);
+const isKey = (k: string): k is HandsKey => KEYS.has(k);
 
 export function Browser() {
   const hands = useLive("hands");
@@ -231,9 +233,9 @@ function Page({ site, url, held, asked }: { site: string; url: string; held: boo
             onKeyDown={(e) => {
               // Command-V and Control-V paste (onPaste); other shortcuts stay this window's.
               if (e.metaKey || e.ctrlKey || e.altKey) return;
-              if (KEYS.has(e.key)) {
+              if (isKey(e.key)) {
                 e.preventDefault();
-                send({ kind: "key", key: e.key as Extract<HandsInput, { kind: "key" }>["key"] });
+                send({ kind: "key", key: e.key });
               } else if (e.key.length === 1) {
                 e.preventDefault();
                 send({ kind: "text", text: e.key });

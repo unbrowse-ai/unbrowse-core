@@ -17,6 +17,9 @@ export function usd(n: number) {
   return `${n < 0 ? "-" : ""}$${fixed(Math.abs(n), 2)}`;
 }
 
+/** A decimal string of USDC from the node (balances, spend, earnings), as dollars; none reads as $0.00. */
+export const dollars = (s: string | null | undefined) => usd(Number(s ?? 0));
+
 /** A per-call price, which is often under a cent: dollars to three places, more where it has them (USDC has six). */
 export function usd3(n: number) {
   const d = Math.abs(n) > 0 && Math.abs(n) < 0.001 ? 6 : 3;
@@ -58,7 +61,8 @@ export function duration(secs: number) {
   return h ? `${h} h ${m} min` : `${m} min`;
 }
 
-export function short(addr: string) {
+/** An address or a hash, cut to its first six and last four characters; one that short already stays whole. */
+export function shortHex(addr: string) {
   return addr.length > 12 ? `${addr.slice(0, 6)}…${addr.slice(-4)}` : addr;
 }
 

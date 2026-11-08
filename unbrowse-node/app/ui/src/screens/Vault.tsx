@@ -3,36 +3,19 @@ import { Button } from "@/components/quartz/ui/button";
 import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { CardLimit, Login, Session, VaultImport } from "../core";
+import type { CardLimit, Login, VaultImport } from "../core";
 import { said } from "../core";
-import { useAction, useLive } from "../node";
+import { useAction, useLive, type Live } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Field";
-import { amount, ago, count } from "../lib/money";
+import { amount, ago, count } from "../lib/format";
 import { limitArgs, removeArgs, spentToday } from "../lib/cardLimits";
 import { Fail } from "../parts/Fail";
 
 export function Vault() {
-  const sessions = useLive("sessions");
   const logins = useLive("vault_list");
-  const limits = useLive("card_limits");
-  const [limiting, setLimiting] = useState<Partial<CardLimit> | null>(null);
-  const [unlimiting, setUnlimiting] = useState<CardLimit | null>(null);
-  const act = useAction();
-  const [leaving, setLeaving] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [shown, setShown] = useState<{ key: string; value: string } | null>(null);
-  const [removing, setRemoving] = useState<Login | null>(null);
-  const [rotating, setRotating] = useState<Login | null>(null);
-  const [coding, setCoding] = useState<Login | null>(null);
-
-  async function reveal(l: Login) {
-    const key = `${l.site}|${l.account}`;
-    if (shown?.key === key) return setShown(null);
-    const value = await act.run("reveal", "vault_reveal", { site: l.site, account: l.account });
-    if (value) setShown({ key, value });
-  }
 
   return (
     <>
@@ -48,6 +31,33 @@ export function Vault() {
         </PageHeaderRow>
       </PageHeader>
 
+      <LoginsTable logins={logins} />
+      <CardLimitsTable />
+      <SessionsTable />
+
+      {adding && <AddLogin onClose={() => { setAdding(false); logins.reload(); }} />}
+      {importing && <ImportLogins onClose={() => { setImporting(false); logins.reload(); }} />}
+    </>
+  );
+}
+
+/** The vault's logins, and what can be done to each: show, rotate, its code key, remove. A failure shows under it. */
+function LoginsTable({ logins }: { logins: Live<Login[]> }) {
+  const act = useAction();
+  const [shown, setShown] = useState<{ key: string; value: string } | null>(null);
+  const [removing, setRemoving] = useState<Login | null>(null);
+  const [rotating, setRotating] = useState<Login | null>(null);
+  const [coding, setCoding] = useState<Login | null>(null);
+
+  async function reveal(l: Login) {
+    const key = `${l.site}|${l.account}`;
+    if (shown?.key === key) return setShown(null);
+    const value = await act.run("reveal", "vault_reveal", { site: l.site, account: l.account });
+    if (value !== undefined) setShown({ key, value });
+  }
+
+  return (
+    <>
       <Table title="Logins" count={count(logins.data?.length ?? 0)}>
         <TableHeader>
           <TableRow>
@@ -88,6 +98,62 @@ export function Vault() {
         </TableBody>
       </Table>
 
+      <Fail error={logins.error ?? act.error} />
+
+      {coding && <CodeKey login={coding} onClose={() => { setCoding(null); logins.reload(); }} />}
+      <Dialog
+        open={rotating != null}
+        onOpenChange={(o) => !o && setRotating(null)}
+        title={`Rotate the password for ${rotating?.account} on ${rotating?.site}?`}
+        description="The vault makes a new password for this login. The site isn't told: it keeps the old one until you change it there, and agents signing in fail until you do. The old password can't be brought back, so show it and keep it until the site has the new one."
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRotating(null)}>Keep this password</Button>
+            <Button
+              variant="destructive"
+              pending={act.busy === "rotate"}
+              onClick={async () => {
+                if ((await act.run("rotate", "vault_rotate", { site: rotating!.site, account: rotating!.account })) === undefined) return;
+                setShown(null);
+                setRotating(null);
+                logins.reload();
+              }}
+            >
+              Rotate password
+            </Button>
+          </>
+        }
+      >
+        <Fail error={act.error} />
+      </Dialog>
+      <Dialog
+        open={removing != null}
+        onOpenChange={(o) => !o && setRemoving(null)}
+        title={`Remove ${removing?.account} on ${removing?.site}?`}
+        description={removing?.kind === "stored" ? "The password is deleted from your Keychain." : undefined}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRemoving(null)}>Keep it</Button>
+            <Button variant="destructive" pending={act.busy === "remove"} onClick={async () => { if ((await act.run("remove", "vault_remove", { site: removing!.site, account: removing!.account })) === undefined) return; setRemoving(null); logins.reload(); }}>
+              Remove login
+            </Button>
+          </>
+        }
+      >
+        <Fail error={act.error} />
+      </Dialog>
+    </>
+  );
+}
+
+/** Card limits: what a card may pay on a site without asking. A failure shows under it. */
+function CardLimitsTable() {
+  const limits = useLive("card_limits");
+  const act = useAction();
+  const [limiting, setLimiting] = useState<Partial<CardLimit> | null>(null);
+  const [unlimiting, setUnlimiting] = useState<CardLimit | null>(null);
+  return (
+    <>
       <Table
         title="Card limits"
         count={count(limits.data?.length ?? 0)}
@@ -127,37 +193,8 @@ export function Vault() {
         </TableBody>
       </Table>
 
-      <Table title="Live sessions on this node" count={count(sessions.data?.length ?? 0)} status={sessions.error ? "fail" : undefined}>
-        <TableHeader>
-          <TableRow>
-            <TableHead className="w-[40%]">Site</TableHead>
-            <TableHead className="text-end">Cookies</TableHead>
-            <TableHead className="text-end">Last refreshed</TableHead>
-            <TableHead className="text-end"><span className="sr-only">Action</span></TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {(sessions.data ?? []).length === 0 ? (
-            <TableRow><TableCell colSpan={4} className="type-body text-text-2">No live sessions.</TableCell></TableRow>
-          ) : (
-            (sessions.data ?? []).map((s) => (
-              <TableRow key={s.host}>
-                <TableCell className="type-label text-text-1">{s.host}</TableCell>
-                <TableCell className="text-end data">{count(s.cookies)}</TableCell>
-                <TableCell className="text-end data">{ago(s.updated)}</TableCell>
-                <TableCell className="text-end">
-                  <Button size="xs" variant="secondary" aria-label={`Sign out of ${s.host}`} onClick={() => setLeaving(s.host)}>Sign out</Button>
-                </TableCell>
-              </TableRow>
-            ))
-          )}
-        </TableBody>
-      </Table>
-      <Fail error={act.error} />
+      <Fail error={limits.error ?? act.error} />
 
-      {adding && <AddLogin onClose={() => { setAdding(false); logins.reload(); }} />}
-      {importing && <ImportLogins onClose={() => { setImporting(false); logins.reload(); }} />}
-      {coding && <CodeKey login={coding} onClose={() => { setCoding(null); logins.reload(); }} />}
       {limiting && <SetLimit from={limiting} onClose={() => { setLimiting(null); limits.reload(); }} />}
       <Dialog
         open={unlimiting != null}
@@ -184,57 +221,55 @@ export function Vault() {
       >
         <Fail error={act.error} />
       </Dialog>
+    </>
+  );
+}
+
+/** The sites this node holds a live session on, each with Sign out. A failure shows under it. */
+function SessionsTable() {
+  const sessions = useLive("sessions");
+  const act = useAction();
+  const [signOutHost, setSignOutHost] = useState<string | null>(null);
+  return (
+    <>
+      <Table title="Live sessions on this node" count={count(sessions.data?.length ?? 0)} status={sessions.error ? "fail" : undefined}>
+        <TableHeader>
+          <TableRow>
+            <TableHead className="w-[40%]">Site</TableHead>
+            <TableHead className="text-end">Cookies</TableHead>
+            <TableHead className="text-end">Last refreshed</TableHead>
+            <TableHead className="text-end"><span className="sr-only">Action</span></TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {(sessions.data ?? []).length === 0 ? (
+            <TableRow><TableCell colSpan={4} className="type-body text-text-2">No live sessions.</TableCell></TableRow>
+          ) : (
+            (sessions.data ?? []).map((s) => (
+              <TableRow key={s.host}>
+                <TableCell className="type-label text-text-1">{s.host}</TableCell>
+                <TableCell className="text-end data">{count(s.cookies)}</TableCell>
+                <TableCell className="text-end data">{ago(s.updated)}</TableCell>
+                <TableCell className="text-end">
+                  <Button size="xs" variant="secondary" aria-label={`Sign out of ${s.host}`} onClick={() => setSignOutHost(s.host)}>Sign out</Button>
+                </TableCell>
+              </TableRow>
+            ))
+          )}
+        </TableBody>
+      </Table>
+      <Fail error={sessions.error ?? act.error} />
+
       <Dialog
-        open={leaving != null}
-        onOpenChange={(o) => !o && setLeaving(null)}
-        title={`Sign out of ${leaving}?`}
+        open={signOutHost != null}
+        onOpenChange={(o) => !o && setSignOutHost(null)}
+        title={`Sign out of ${signOutHost}?`}
         description="Agents sign in again on their next call."
         footer={
           <>
-            <Button variant="secondary" onClick={() => setLeaving(null)}>Keep session</Button>
-            <Button variant="destructive" pending={act.busy === "forget"} onClick={async () => { if (leaving === null || (await act.run("forget", "forget_session", { host: leaving })) === undefined) return; setLeaving(null); sessions.reload(); }}>
-              Sign out of {leaving}
-            </Button>
-          </>
-        }
-      >
-        <Fail error={act.error} />
-      </Dialog>
-      <Dialog
-        open={rotating != null}
-        onOpenChange={(o) => !o && setRotating(null)}
-        title={`Rotate the password for ${rotating?.account} on ${rotating?.site}?`}
-        description="The vault makes a new password for this login. The site isn't told: it keeps the old one until you change it there, and agents signing in fail until you do. The old password can't be brought back, so show it and keep it until the site has the new one."
-        footer={
-          <>
-            <Button variant="secondary" onClick={() => setRotating(null)}>Keep this password</Button>
-            <Button
-              variant="destructive"
-              pending={act.busy === "rotate"}
-              onClick={async () => {
-                if ((await act.run("rotate", "vault_rotate", { site: rotating!.site, account: rotating!.account })) === undefined) return;
-                setShown(null);
-                setRotating(null);
-                logins.reload();
-              }}
-            >
-              Rotate password
-            </Button>
-          </>
-        }
-      >
-        <Fail error={act.error} />
-      </Dialog>
-      <Dialog
-        open={removing != null}
-        onOpenChange={(o) => !o && setRemoving(null)}
-        title={`Remove ${removing?.account} on ${removing?.site}?`}
-        description={removing?.kind === "stored" ? "The password is deleted from your Keychain." : undefined}
-        footer={
-          <>
-            <Button variant="secondary" onClick={() => setRemoving(null)}>Keep it</Button>
-            <Button variant="destructive" pending={act.busy === "remove"} onClick={async () => { if ((await act.run("remove", "vault_remove", { site: removing!.site, account: removing!.account })) === undefined) return; setRemoving(null); logins.reload(); }}>
-              Remove login
+            <Button variant="secondary" onClick={() => setSignOutHost(null)}>Keep session</Button>
+            <Button variant="destructive" pending={act.busy === "forget"} onClick={async () => { if (signOutHost === null || (await act.run("forget", "forget_session", { host: signOutHost })) === undefined) return; setSignOutHost(null); sessions.reload(); }}>
+              Sign out of {signOutHost}
             </Button>
           </>
         }

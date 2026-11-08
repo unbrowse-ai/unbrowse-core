@@ -4,6 +4,7 @@ import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/componen
 import { Status } from "@/components/quartz/ui/status";
 import { cn } from "@/lib/quartz/utils";
 import { on, type Eye, type Scored, type Sort } from "../core";
+import { reducedMotion } from "../lib/motion";
 
 // The agent's eye: while an agent's learn runs, the node's browser reports each response as it lands, then the calls
 // it weighed, the one it kept and why. Only what happened moves: a row arrives, the kept call lifts out of the stream.
@@ -47,6 +48,9 @@ function useEye() {
             return { ...w, saved: e };
           case "failed":
             return { ...w, failed: e.error };
+          default:
+            // An event a newer node sends that this window doesn't know: the walk stays as it was.
+            return w;
         }
       }),
     );
@@ -60,7 +64,6 @@ function useEye() {
   return walk;
 }
 
-const reduced = () => typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 const host = (url: string) => {
   try {
     return new URL(url).host;
@@ -71,6 +74,17 @@ const host = (url: string) => {
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const size = (b: number) => (b >= 1024 ? `${Math.round(b / 1024)} KB` : b ? `${b} B` : "");
 const sortWords: Record<Sort, string> = { data: "data", page: "page", asset: "asset", gate: "gate", noise: "ping" };
+
+/** Where the walk is, as the panel's status and word. */
+function standing(walk: Walk | null): ["idle" | "fail" | "ok" | "running", string] {
+  if (!walk) return ["idle", "Idle"];
+  if (walk.lost) return ["idle", "Lost sight of this walk"];
+  if (walk.failed) return ["fail", "Failed"];
+  if (walk.saved) return ["ok", "Kept a route"];
+  if (walk.picked) return ["running", "Keeping"];
+  if (walk.scored) return ["running", "Weighing"];
+  return ["running", "Walking"];
+}
 
 export function AgentsEye({ onOpenRoutes, className }: { onOpenRoutes: () => void; className?: string }) {
   const walk = useEye();
@@ -85,7 +99,7 @@ export function AgentsEye({ onOpenRoutes, className }: { onOpenRoutes: () => voi
     if (!pickedKey || !kept.current) return;
     const to = kept.current.getBoundingClientRect();
     const start = from.current;
-    if (!reduced()) {
+    if (!reducedMotion()) {
       kept.current.animate(
         start
           ? [{ transform: `translate(${start.left - to.left}px, ${start.top - to.top}px)`, opacity: 0.6 }, { transform: "none", opacity: 1 }]
@@ -98,8 +112,7 @@ export function AgentsEye({ onOpenRoutes, className }: { onOpenRoutes: () => voi
     from.current = null;
   }, [walk?.id]);
 
-  const status = !walk || walk.lost ? "idle" : walk.failed ? "fail" : walk.saved ? "ok" : "running";
-  const word = !walk ? "Idle" : walk.lost ? "Lost sight of this walk" : walk.failed ? "Failed" : walk.saved ? "Kept a route" : walk.picked ? "Keeping" : walk.scored ? "Weighing" : "Walking";
+  const [status, word] = standing(walk);
 
   return (
     <Panel className={className} aria-labelledby="eye-title">
@@ -182,6 +195,7 @@ export function AgentsEye({ onOpenRoutes, className }: { onOpenRoutes: () => voi
                     key={s.n}
                     ref={(el) => {
                       if (el) rows.current.set(key, el);
+                      else rows.current.delete(key);
                     }}
                     className={cn(
                       "grid grid-cols-[3rem_minmax(0,1fr)_auto] items-baseline gap-2 border-b border-faint py-1 type-code-sm last:border-0 motion-safe:animate-[eye-in_var(--dur-base)_ease-out]",
