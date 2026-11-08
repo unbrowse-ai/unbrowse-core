@@ -80,7 +80,8 @@ pub const App = struct {
     auto_fee: bool = false,
     /// The dialog's fields, reused by each dialog.
     fields: [6]ui.TextBuffer = @splat(.{}),
-    login_kind: usize = 0,
+    /// The add-login dialog's tab: 0 a derived password, 1 a stored one.
+    login_tab: usize = 0,
     /// The last action's error, shown where it was asked for.
     err: Text = .{},
     run: ?Run = null,
@@ -239,7 +240,7 @@ pub const App = struct {
     /// Keeps the login of a page the owner signed in on: the vault's own dialog, with the site filled in.
     pub fn offerLogin(a: *App, site: []const u8) void {
         a.open(.add_login);
-        a.login_kind = 1;
+        a.login_tab = 1;
         a.fields[0].set(site);
         a.hands_offer.len = 0;
     }
@@ -251,6 +252,13 @@ pub const App = struct {
     }
 
     // ---- dialogs ----
+
+    /// Opens `d` on what it acts on (a route's id; a site and an account), set after the fields are cleared.
+    pub fn openOn(a: *App, d: Dialog, target: []const u8, target2: []const u8) void {
+        a.open(d);
+        a.target.set(target);
+        a.target2.set(target2);
+    }
 
     pub fn open(a: *App, d: Dialog) void {
         a.dialog = d;
@@ -269,8 +277,7 @@ pub const App = struct {
     /// Shows what an `unbrowse://` link names. A link can come from any page, so this only ever asks the node what's
     /// there: nothing here calls a route or pays, and what the dialog shows offers neither.
     pub fn openLink(a: *App, link: []const u8) void {
-        a.open(.open_link);
-        a.target.set(link);
+        a.openOn(.open_link, link, "");
         a.store.actWith(.open_link, "open_link", .{ .link = link });
     }
 

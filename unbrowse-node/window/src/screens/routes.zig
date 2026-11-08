@@ -126,12 +126,10 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
     // by itself is still theirs to delist, here.
     const live = ch != null and ch.?.live;
     if ((!r.yours or live) and look.secondary(c, if (live) "Manage" else "List", .{ .size = .xs, .disabled = !a.chainUp() })) {
-        a.open(.list_route);
-        a.target.set(r.id);
+        a.openOn(.list_route, r.id, "");
     }
     if (look.ghost(c, "Delete", .{})) {
-        a.open(.delete_route);
-        a.target.set(r.id);
+        a.openOn(.delete_route, r.id, "");
     }
 }
 
@@ -197,8 +195,7 @@ fn waitingToShare(a: *App, c: *ui.Context) void {
 }
 
 pub fn openRun(a: *App, r: types.Route) void {
-    a.open(.run_route);
-    a.target.set(r.id);
+    a.openOn(.run_route, r.id, "");
     for (r.inputs[0..@min(r.inputs.len, a.fields.len)], 0..) |in, i| a.fields[i].set(in.default orelse "");
 }
 
