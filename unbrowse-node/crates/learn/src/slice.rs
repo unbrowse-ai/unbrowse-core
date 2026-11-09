@@ -11,7 +11,10 @@ use std::collections::HashSet;
 use crate::signing::Producer;
 
 /// How much code a slice may carry. A producer is a few functions; a route's evidence stays an exchange, not a walk.
-const CAP: usize = 64 * 1024;
+const CAP: usize = 192 * 1024;
+/// A script under this is carried whole when it defines a name: a module is a unit, and a slice of minified code is
+/// not a statement.
+const WHOLE: usize = 128 * 1024;
 
 /// One piece of a page's code: where it is, why it is here, and its source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,12 +75,22 @@ pub fn of(scripts: &[(&str, &str)], producer: &Producer) -> Slice {
         if !seen.insert(name.clone()) {
             continue;
         }
-        for (script, src) in scripts {
+        // The smallest script that defines the name: a module's own file is usually the smallest, and including it
+        // whole keeps a UMD wrapper and its exports together — a fragment of minified code is not a statement.
+        let mut order: Vec<usize> = (0..scripts.len()).collect();
+        order.sort_by_key(|&i| scripts[i].1.len());
+        for i in order {
+            let (script, src) = scripts[i];
             let Some(at) = defines(src, &name) else { continue };
-            let Some(piece) = around(src, at, true) else { continue };
+            let (span, text) = if src.len() <= WHOLE {
+                ((0, src.len()), src.to_string())
+            } else {
+                let Some(piece) = around(src, at, true) else { continue };
+                ((piece.0, piece.1), piece.2)
+            };
             let mut more = Vec::new();
-            names(&piece.2, &mut more);
-            slice.push(script, (piece.0, piece.1), piece.2, &name);
+            names(&text, &mut more);
+            slice.push(script, span, text, &name);
             for (n, _) in more {
                 queue.push((n, depth + 1));
             }
@@ -482,6 +495,24 @@ mod tests {
         }
         let site = r#"var i=function(t,e){t.headers["x-sig"]=window.c_sign(t.body)}"#;
         let module = r#"function cSign(s){return "E"+s}"#;
+        let scripts = vec![("https://cdn.example/app.js", site), ("https://cdn.example/csign.js", module)];
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("x-sig").unwrap() };
+        let program = assemble(&scripts, &producer, "x-sig").expect("a program");
+        let ctx = serde_json::json!({ "body": "ab" });
+        let value = crate::sandbox::run_program(&program, &ctx, &serde_json::Value::Null, &Default::default()).expect("it runs");
+        assert_eq!(value, "Eab");
+    }
+
+    /// A module is carried whole when it defines the name: a UMD wrapper and its exports stay together, and a write
+    /// site that calls `window.c_sign.toString` gets the module's own encoder.
+    #[test]
+    fn a_module_is_carried_whole_and_assembled() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the whole-module test is skipped");
+            return;
+        }
+        let site = r#"var i=function(t,e){t.headers["x-sig"]=window.c_sign.toString(t.body)}"#;
+        let module = r#"!function(){window.c_sign={toString:function(s){return "E"+s}}}()"#;
         let scripts = vec![("https://cdn.example/app.js", site), ("https://cdn.example/csign.js", module)];
         let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("x-sig").unwrap() };
         let program = assemble(&scripts, &producer, "x-sig").expect("a program");
