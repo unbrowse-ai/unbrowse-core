@@ -10,6 +10,7 @@ pub mod egress;
 pub mod fields;
 pub mod files;
 pub mod fresh;
+pub mod generated;
 pub mod goal;
 pub mod graph;
 pub mod http;

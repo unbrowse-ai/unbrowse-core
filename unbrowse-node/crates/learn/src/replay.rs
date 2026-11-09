@@ -413,6 +413,7 @@ pub fn replay_ledgered(
                     Class::Computed => "computed (browser)".to_string(),
                     Class::Script { producer } => format!("script {}", producer.script),
                     Class::Recipe { recipe } => format!("recipe {:?} over {} parts", recipe.algo, recipe.parts.len()),
+                    Class::Generated { evidence, .. } => format!("generated program ({} sightings)", evidence.sightings),
                     Class::File { name, .. } => format!("file {name}"),
                 };
                 eprintln!("   [debug]   {:?}: {what}", f.loc);
@@ -452,6 +453,21 @@ pub fn replay_ledgered(
                 let text = req.body.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
                 let cookies = sent_cookies(&req);
                 let Some(value) = crate::signing::compute(recipe, &req, text.as_deref(), &cookies) else {
+                    return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc: f.loc.clone() });
+                };
+                req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                req.headers.push((name.clone(), value));
+            }
+        }
+        // A producer carried as a program is run here too, from the request as it stands: the verifier proved it on the
+        // walk's own sightings, and a run that fails sends the step to the browser rather than a guessed header.
+        for f in &step.fields {
+            if let Class::Generated { program, .. } = &f.class {
+                let Loc::Header(name) = &f.loc else {
+                    return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc: f.loc.clone() });
+                };
+                let cookies = sent_cookies(&req);
+                let Some(value) = crate::generated::compute(program, &req, &cookies) else {
                     return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc: f.loc.clone() });
                 };
                 req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
@@ -788,6 +804,8 @@ fn realize(
             Class::Script { .. } => continue,
             // A recipe's value needs the request complete: it is computed beside the request, below (`signing::compute`).
             Class::Recipe { .. } => continue,
+            // A generated producer's value is computed beside the request too, from the same context it was fitted on.
+            Class::Generated { .. } => continue,
             Class::Unconfirmed { value } => value.clone(),
             Class::Fresh { value, id, .. } => value.replace(id.as_str(), fresh.get(id).map(String::as_str).unwrap_or(id)),
             Class::File { name, of } => {
@@ -1440,6 +1458,72 @@ mod signing_tests {
             }
         }
         let err = replay(&signed(), &HashMap::new(), &mut Plain).unwrap_err();
+        assert!(matches!(err, ReplayError::NeedsBrowser { step: 1, .. }), "{err:?}");
+    }
+
+    fn generated(program: &str) -> Graph {
+        serde_json::from_value(serde_json::json!({
+            "steps": [{
+                "exchange": 0, "method": "POST", "status": 200,
+                "url": "https://shop.example/api/search", "needs_browser": false,
+                "fields": [{
+                    "loc": { "in": "header", "key": "x-sig" },
+                    "class": "generated",
+                    "program": program,
+                    "evidence": { "header": "x-sig", "sightings": 2, "proposed_by": "agent", "evidence_hash": "0" }
+                }]
+            }],
+            "provisional": false
+        }))
+        .unwrap()
+    }
+
+    /// A generated producer is run beside the request, in the sandbox: the call is sent plain, with the value the
+    /// program computed. No page bridge is asked for it.
+    #[test]
+    fn a_generated_producer_is_run_without_a_page() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the generated producer is skipped");
+            return;
+        }
+        struct Sends(RefCell<Vec<Request>>);
+        impl Fetch for Sends {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.borrow_mut().push(req.clone());
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![], response_body: Some(r#"{"items":[]}"#.into()), response_mime: "application/json".into(),
+                    resource_type: None, main_frame: None,
+                })
+            }
+            fn sign_request(&mut self, _req: &Request, _inputs: &std::collections::HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                panic!("a generated producer is not the page's to sign")
+            }
+        }
+        let program = "function sign(ctx) { return 'g-' + ctx.path.slice(1).replace('/', '.'); }";
+        let mut fetch = Sends(RefCell::new(vec![]));
+        replay(&generated(program), &HashMap::new(), &mut fetch).expect("the call is sent");
+        let sent = fetch.0.borrow();
+        assert_eq!(sent.len(), 1);
+        let sig = sent[0].headers.iter().find(|(k, _)| k == "x-sig").map(|(_, v)| v.as_str());
+        assert_eq!(sig, Some("g-api.search"), "{:?}", sent[0].headers);
+    }
+
+    /// A program that fails at call time is never a guessed header: the step goes to the browser, as a computed value
+    /// always did.
+    #[test]
+    fn a_generated_producer_that_fails_falls_back_to_the_browser() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the generated producer is skipped");
+            return;
+        }
+        struct Plain;
+        impl Fetch for Plain {
+            fn fetch(&mut self, _req: &Request) -> Result<Exchange, ReplayError> {
+                panic!("a step whose program failed must not be sent")
+            }
+        }
+        let err = replay(&generated("function sign(ctx) { throw new Error('no'); }"), &HashMap::new(), &mut Plain).unwrap_err();
         assert!(matches!(err, ReplayError::NeedsBrowser { step: 1, .. }), "{err:?}");
     }
 }
