@@ -206,6 +206,14 @@ fn follow(path: &Path, walk: &str, site: &str, page: Option<&str>, done: &Atomic
     }
 }
 
+/// A page's walk key, stable for the page: the same url names the same walk, so an agent that listed a walk picks
+/// from the list it saw instead of a fresh walk whose indexes moved. (A walk's own id, `walk_id`, carries the clock so
+/// separate walks of one page don't overwrite each other's capture.)
+pub fn walk_key(url: &str) -> String {
+    let h = Keccak256::digest(url.trim().as_bytes());
+    format!("walk_{}", hex::encode(&h[..6]))
+}
+
 pub fn walk_id(url: &str) -> String {
     let h = Keccak256::digest(format!("{url}{}", store::now()).as_bytes());
     hex::encode(&h[..6])
