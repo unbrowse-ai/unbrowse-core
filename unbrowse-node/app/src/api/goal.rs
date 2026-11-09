@@ -844,7 +844,7 @@ pub(crate) fn call_inputs(step: &unbrowse_learn::Step, u: &url::Url) -> Option<H
             Some(Class::Input { name, .. }) => take(name, v.to_string()),
             Some(Class::Constant { value, .. } | Class::Unconfirmed { value }) => *value == v,
             // A value an answer, the session, the page, the file or each call makes fits whatever it is.
-            Some(Class::Derived { .. } | Class::Minted { .. } | Class::Computed | Class::Script { .. } | Class::Fresh { .. } | Class::File { .. } | Class::Piece { .. }) => true,
+            Some(Class::Derived { .. } | Class::Minted { .. } | Class::Computed | Class::Script { .. } | Class::Recipe { .. } | Class::Fresh { .. } | Class::File { .. } | Class::Piece { .. }) => true,
             None => at.query_pairs().any(|(ak, av)| ak == k && av == v),
         };
         if !fits {

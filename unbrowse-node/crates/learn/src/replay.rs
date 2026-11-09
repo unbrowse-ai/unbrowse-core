@@ -412,6 +412,7 @@ pub fn replay_ledgered(
                     Class::Fresh { id, .. } => format!("fresh {id}"),
                     Class::Computed => "computed (browser)".to_string(),
                     Class::Script { producer } => format!("script {}", producer.script),
+                    Class::Recipe { recipe } => format!("recipe {:?} over {} parts", recipe.algo, recipe.parts.len()),
                     Class::File { name, .. } => format!("file {name}"),
                 };
                 eprintln!("   [debug]   {:?}: {what}", f.loc);
@@ -440,6 +441,23 @@ pub fn replay_ledgered(
         }
         let body = request_body(n, step, &values)?.map(String::into_bytes);
         let mut req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
+        // A signature whose recipe the walk proved is computed here, from the request as it stands and the session it
+        // carries: no page, no scripts, no bridge. Only a header is carried — a recipe over a body or a query value
+        // would change what the request sends, and stays the page's for now.
+        for f in &step.fields {
+            if let Class::Recipe { recipe } = &f.class {
+                let Loc::Header(name) = &f.loc else {
+                    return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc: f.loc.clone() });
+                };
+                let text = req.body.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
+                let cookies = sent_cookies(&req);
+                let Some(value) = crate::signing::compute(recipe, &req, text.as_deref(), &cookies) else {
+                    return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc: f.loc.clone() });
+                };
+                req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                req.headers.push((name.clone(), value));
+            }
+        }
         // A value the page's own code makes is asked of the transport now that the request stands: a signing bridge
         // runs the page and reads the call it makes — its address, body and signatures together. That covers both a
         // value whose producer the walk named (`Class::Script`) and one it couldn't place (`Class::Computed`): the
@@ -768,6 +786,8 @@ fn realize(
             // A producer's value is not realized here: it is asked of the transport once the request is built, from
             // the URL, method, body and fields this step knows (`Fetch::sign_request`).
             Class::Script { .. } => continue,
+            // A recipe's value needs the request complete: it is computed beside the request, below (`signing::compute`).
+            Class::Recipe { .. } => continue,
             Class::Unconfirmed { value } => value.clone(),
             Class::Fresh { value, id, .. } => value.replace(id.as_str(), fresh.get(id).map(String::as_str).unwrap_or(id)),
             Class::File { name, of } => {
@@ -790,6 +810,20 @@ fn realize(
         }
     }
     Ok(out)
+}
+
+/// The cookies a request carries, by name: what a recipe's parts read, exactly as the call sends them.
+fn sent_cookies(req: &Request) -> Vec<(String, String)> {
+    req.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| {
+            v.split(';')
+                .filter_map(|p| p.split_once('='))
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The host a step's URL template names, lowercased; `None` when the template builds its host at call time.

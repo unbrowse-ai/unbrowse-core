@@ -1002,6 +1002,42 @@ const FINGERPRINT_PROBE: &str = r#"(() => {
 })();"#;
 
 /// The sample the page left: what the probe recorded, and the fields every fingerprint script reads.
+/// The page's own signing, as it happens: for each request header its code sets, the last string it built (a producer
+/// hashes a joined tuple, and the page builds it with `concat`), the header, and the call. Bounded and narrow: only a
+/// header whose value reads like a signature (a hash, a token, a request id) and only strings holding a separator.
+/// `UNBROWSE_SIGN_PROBE=1` installs it for a walk; a route's recipe is fitted from it.
+const SIGN_PROBE: &str = r#"(() => {
+  try { window.__ub_sign = []; window.__ub_last = ''; } catch (e) {}
+  const worth = (k) => /(sig|sign|token|auth|req|nonce|payload|key|ts|time)/i.test(String(k));
+  const orig = String.prototype.concat;
+  String.prototype.concat = function (...args) {
+    const out = orig.apply(this, args);
+    try { if (typeof out === 'string' && out.length < 4096 && out.indexOf(';') >= 0) window.__ub_last = out; } catch (e) {}
+    return out;
+  };
+  const open = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (m, u) { try { this.__ub_url = String(u); } catch (e) {} return open.apply(this, arguments); };
+  const set = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+    try { if (worth(k) && window.__ub_sign.length < 600) window.__ub_sign.push([String(k), String(v), this.__ub_url || '', window.__ub_last || '']); } catch (e) {}
+    return set.apply(this, arguments);
+  };
+  const f = window.fetch;
+  window.fetch = function (i, init) {
+    try {
+      const url = typeof i === 'string' ? i : (i && i.url) || '';
+      const hh = (init && init.headers) || (i && i.headers);
+      const put = (k, v) => { if (worth(k) && window.__ub_sign.length < 600) window.__ub_sign.push([String(k), String(v), String(url), window.__ub_last || '']); };
+      if (hh) {
+        if (typeof hh.forEach === 'function' && !Array.isArray(hh)) hh.forEach((v, k) => put(k, v));
+        else if (Array.isArray(hh)) hh.forEach(([k, v]) => put(k, v));
+        else Object.keys(hh).forEach((k) => put(k, hh[k]));
+      }
+    } catch (e) {}
+    return f.apply(this, arguments);
+  };
+})();"#;
+
 const FINGERPRINT_READ: &str = "JSON.stringify(Object.assign({}, window.__unbrowse_fp || {}, {screen: {width: screen.width, height: screen.height, availWidth: screen.availWidth, availHeight: screen.availHeight, colorDepth: screen.colorDepth, pixelDepth: screen.pixelDepth}, dpr: devicePixelRatio, lang: navigator.language, langs: navigator.languages, platform: navigator.platform, vendor: navigator.vendor, cores: navigator.hardwareConcurrency, touch: navigator.maxTouchPoints, tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), ua: navigator.userAgent, uaData: (navigator.userAgentData ? { brands: (navigator.userAgentData.brands || []).map((b) => ({ brand: b.brand, version: b.version })), mobile: !!navigator.userAgentData.mobile, platform: navigator.userAgentData.platform } : null)}))";
 
 /// The walk itself, in the page session the mint chose.
@@ -1053,6 +1089,20 @@ async fn walk_tab(
         .await
     {
         eprintln!("[mint] the fingerprint probe wasn't installed: {e}");
+    }
+    // What the page's own code built when it signed (`UNBROWSE_SIGN_PROBE=1`): the input of a signed header, so a
+    // route can carry the computation rather than the code.
+    if std::env::var_os("UNBROWSE_SIGN_PROBE").is_some() {
+        if let Err(e) = client
+            .send_command(
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(serde_json::json!({ "source": SIGN_PROBE })),
+                Some(&session_id),
+            )
+            .await
+        {
+            eprintln!("[mint] the signing probe wasn't installed: {e}");
+        }
     }
 
     // The browser's own identity, before the page reads it: a launch mode is
@@ -1502,6 +1552,24 @@ async fn walk_tab(
         .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .filter(|v| v.as_object().is_some_and(|o| o.len() > 0));
+
+    // What the page's own code built when it signed: kept in the walk, so a recipe can be fitted from it.
+    if std::env::var_os("UNBROWSE_SIGN_PROBE").is_some() {
+        if let Some(log) = log.as_mut() {
+            let said = client
+                .send_command(
+                    "Runtime.evaluate",
+                    Some(serde_json::json!({ "expression": "JSON.stringify(window.__ub_sign || [])", "returnByValue": true })),
+                    Some(&session_id),
+                )
+                .await
+                .ok()
+                .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .unwrap_or_else(|| serde_json::json!([]));
+            log.write(serde_json::json!({ "type": "sign_probe", "t": now_secs(), "probes": said }));
+        }
+    }
 
     // Harvest: the cookies the browser would send are the session.
     let cookies = client

@@ -60,6 +60,10 @@ pub enum Class {
     /// Made by the page's own code from a producer the walk recorded ([`crate::signing::Producer`]): replay asks the
     /// transport to run it, and only a transport with no signing bridge falls back to the browser.
     Script { producer: crate::signing::Producer },
+    /// Made by the page's own code, and expressed as what that code is: a hash over ordered parts of the call and the
+    /// session ([`crate::signing::Recipe`]), fitted from the string the page built at the walk and verified against the
+    /// value it wrote. Replay computes it from the request as it stands — no page, no scripts, no bridge.
+    Recipe { recipe: crate::signing::Recipe },
     /// A session value the node's own browsing minted before the capture started, such as
     /// a cookie the site set on an earlier visit. The caller can't re-derive it from
     /// responses; the node supplies it from its live session or vault.
@@ -1466,6 +1470,7 @@ impl Graph {
                     }
                     Class::Computed => "computed by the page".into(),
                     Class::Script { producer } => format!("made by the page's code ({} @ {})", producer.script, producer.at),
+                    Class::Recipe { recipe } => format!("made by a recipe ({:?} over {} parts, {})", recipe.algo, recipe.parts.len(), recipe.separator),
                     Class::Minted { name } => format!("browser-minted `{name}` (from the node's session)"),
                     Class::Unconfirmed { value } => format!("provisional constant {value}: needs a second sighting"),
                     Class::Fresh { id, .. } => format!("made anew each call (the walk's was {id})"),
