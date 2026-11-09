@@ -25,6 +25,7 @@ pub mod proxy;
 pub mod replay;
 pub mod robots;
 pub mod sandbox;
+pub mod slice;
 /// Pictures of a walk, from the engine: what the browser shows while it walks.
 pub use agent_browser_core::screencast;
 /// The engine's DevTools line: the owner's hands on a browsing page go over it (the node's `hands`).
