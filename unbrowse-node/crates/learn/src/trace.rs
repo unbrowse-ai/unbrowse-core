@@ -560,6 +560,9 @@ pub struct Probe {
     pub value: String,
     pub url: String,
     pub input: String,
+    /// What the header's payload was before the page encoded it, when the probe could see it (a `btoa` call). Empty
+    /// otherwise: a custom encoder is not a library call, and its input is not observable without hooking it.
+    pub pre: String,
 }
 
 impl Exchange {

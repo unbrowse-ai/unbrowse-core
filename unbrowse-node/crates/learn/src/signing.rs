@@ -91,7 +91,15 @@ fn samples_for(header: &str, call: &Exchange, trace: &Trace, probes: &[Probe]) -
             .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case(header))
             .cloned()
             .collect();
-        let sample = crate::generated::Sample { method: ex.method.clone(), url: ex.url.to_string(), body: ex.request_body.clone(), cookies: ex.cookies(), headers, expected: probe.value.clone() };
+        let sample = crate::generated::Sample {
+            method: ex.method.clone(),
+            url: ex.url.to_string(),
+            body: ex.request_body.clone(),
+            cookies: ex.cookies(),
+            headers,
+            expected: probe.value.clone(),
+            pre: (!probe.pre.is_empty()).then(|| probe.pre.clone()),
+        };
         if !out.iter().any(|s| s.url == sample.url && s.body == sample.body && s.cookies == sample.cookies && s.expected == sample.expected) {
             out.push(sample);
         }
@@ -111,6 +119,132 @@ fn excerpt(body: &str, at: usize, around: usize) -> String {
     let end = (at + around / 2).min(body.len());
     let end = (end..=body.len()).find(|&i| body.is_char_boundary(i)).unwrap_or(body.len());
     body[start..end].to_string()
+}
+
+/// The code an agent needs to see how a value is made: the write site in the script that names it, and the
+/// definitions of the names that site uses, from wherever the walk fetched them. A write site is often one call into
+/// a separately loaded module (`window.c_sign.toString(md5(body))`); the call alone says nothing, and the module is
+/// another script. Nothing here knows a site: the names are read from the write site, and a script that defines one
+/// is included whole around its definition. Bounded, so a route's evidence stays an exchange, not a walk.
+fn evidence_code(scripts: &[(&str, &str)], producer: &Producer) -> String {
+    const CAP: usize = 300_000;
+    const WHOLE: usize = 64_000;
+    let Some((_, body)) = scripts.iter().find(|(url, _)| *url == producer.script) else { return String::new() };
+    let mut out = format!("// write site: {} @ {}\n", producer.script, producer.at);
+    let site = excerpt(body, producer.at, 3_000);
+    out.push_str(&site);
+    out.push('\n');
+    let names = identifiers(&line_around(body, producer.at, 400));
+    // A module the write site calls is often the smallest script that names it: look at the small ones first, so a
+    // 28 KB encoder is not crowded out by the 800 KB bundle that also mentions its name.
+    let mut order: Vec<usize> = (0..scripts.len()).collect();
+    order.sort_by_key(|&i| scripts[i].1.len());
+    for i in order {
+        if out.len() >= CAP {
+            break;
+        }
+        let (url, src) = scripts[i];
+        if url == producer.script {
+            continue;
+        }
+        let found = names.iter().find_map(|id| defines(src, id).map(|at| (id, at)));
+        if let Some((id, at)) = found {
+            out.push_str(&format!("// {} @ {} (defines `{id}`)\n", url, at));
+            if src.len() <= WHOLE {
+                out.push_str(src);
+            } else {
+                out.push_str(&excerpt(src, at, 48_000));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The line `at` sits on, with `slack` bytes either side: the names a write site uses, where a module is called.
+fn line_around(code: &str, at: usize, slack: usize) -> String {
+    let at = at.min(code.len());
+    let start = code[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = code[at..].find('\n').map(|i| at + i).unwrap_or(code.len());
+    let lo = start.saturating_sub(slack);
+    let lo = (0..=lo).rev().find(|&i| code.is_char_boundary(i)).unwrap_or(0);
+    let hi = (end + slack).min(code.len());
+    let hi = (hi..=code.len()).find(|&i| code.is_char_boundary(i)).unwrap_or(code.len());
+    code[lo..hi].to_string()
+}
+
+/// The names a piece of code uses, longest first (a name with an underscore is more telling than `var`).
+fn identifiers(code: &str) -> Vec<String> {
+    const WORDS: &[&str] = &[
+        "function", "return", "window", "document", "this", "true", "false", "null", "undefined", "var", "let", "const",
+        "new", "typeof", "async", "await", "else", "for", "while", "catch", "try", "throw", "from", "require",
+        "toString", "prototype", "length", "string", "number", "object", "value", "type", "then", "push", "shift",
+        "charAt", "slice", "substr", "substring", "replace", "split", "join", "parse", "stringify", "encode", "decode",
+        "URL", "JSON", "Math", "Date", "Error", "Array", "Object", "String", "Number", "Boolean", "Promise",
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut found = Vec::new();
+    let mut word = String::new();
+    for ch in code.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
+            word.push(ch);
+        } else {
+            push_name(std::mem::take(&mut word), &mut seen, &mut found);
+        }
+    }
+    push_name(word, &mut seen, &mut found);
+    found.sort_by_key(|w: &String| std::cmp::Reverse(w.len()));
+    found
+}
+
+fn push_name(w: String, seen: &mut std::collections::BTreeSet<String>, found: &mut Vec<String>) {
+    const WORDS: &[&str] = &[
+        "function", "return", "window", "document", "this", "true", "false", "null", "undefined", "var", "let", "const",
+        "new", "typeof", "async", "await", "else", "for", "while", "catch", "try", "throw", "from", "require",
+        "toString", "prototype", "length", "string", "number", "object", "value", "type", "then", "push", "shift",
+        "charAt", "slice", "substr", "substring", "replace", "split", "join", "parse", "stringify", "encode", "decode",
+        "URL", "JSON", "Math", "Date", "Error", "Array", "Object", "String", "Number", "Boolean", "Promise",
+    ];
+    let name = w.to_ascii_lowercase();
+    let common = WORDS.iter().any(|k| k.eq_ignore_ascii_case(&name));
+    if w.len() >= 3 && !common && seen.insert(w.clone()) {
+        found.push(w);
+    }
+}
+
+/// Where a script defines `id`, by the forms a definition takes in a bundle: a function declaration, an assignment,
+/// a `var`/`let`/`const`, a quoted key, or a property. A reference alone is not a definition, so the excerpt carries
+/// the code that makes the value.
+fn defines(src: &str, id: &str) -> Option<usize> {
+    let groups: [Vec<String>; 4] = [
+        vec![format!("function {id}"), format!("{id}=function"), format!("{id} = function"), format!("{id}:function"), format!("{id}: function")],
+        vec![format!("var {id}"), format!("let {id}"), format!("const {id}")],
+        vec![format!("\"{id}\""), format!("'{id}'")],
+        vec![format!(".{id}="), format!(".{id} =")],
+    ];
+    for group in groups {
+        if let Some(at) = group.iter().filter_map(|p| src.find(p)).min() {
+            return Some(at);
+        }
+    }
+    // A module exports `cSign` for the write site's `c_sign`: a name is read with its underscores and case folded,
+    // so the definition is found wherever the bundle spells it differently.
+    let normalized: String = id.chars().filter(|c| *c != '_' && *c != '$').collect::<String>().to_ascii_lowercase();
+    if normalized.len() >= 3 && normalized != id.to_ascii_lowercase() {
+        if let Some(at) = find_ci(src, &normalized) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The first ASCII-case-insensitive occurrence of `needle` in `hay`.
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return None;
+    }
+    hay.as_bytes().windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
 /// The scripts a walk fetched that could hold a producer: site code, not a stylesheet or an image.
@@ -162,6 +296,9 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
     let scripts: Vec<(&str, &str)> = scripts(trace).collect();
     if scripts.is_empty() {
         return 0;
+    }
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [sign] generative agent: {}", if crate::generated::enabled() { "configured" } else { "none" });
     }
     let mut found = 0;
     let mut kept: Vec<Script> = Vec::new();
@@ -217,31 +354,47 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
             if crate::generated::enabled() {
                 if let Some(ex) = call {
                     let samples = samples_for(name, ex, trace, probes);
+                    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                        eprintln!("   [sign] {name}: {} sightings for a generated program", samples.len());
+                    }
                     if samples.len() >= 2 {
-                        let code = producer.as_ref().and_then(|p| scripts.iter().find(|(url, _)| *url == p.script).map(|(_, body)| excerpt(body, p.at, 4_000)));
-                        if let Some(program) = crate::generated::propose(name, &samples, code.as_deref()) {
+                        let code = producer.as_ref().map(|p| evidence_code(&scripts, p)).filter(|c| !c.is_empty());
+                        // A proposal the verifier rejects is repaired, not shipped: the agent is told what the
+                        // verifier saw and asked again. A few tries, then the page's own code keeps the value.
+                        let attempts: usize = std::env::var("UNBROWSE_GENERATE_ATTEMPTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3);
+                        let mut feedback: Option<String> = None;
+                        let mut shipped: Option<String> = None;
+                        for _ in 0..attempts.max(1) {
+                            let Some(program) = crate::generated::propose(name, &samples, code.as_deref(), feedback.as_deref()) else { break };
                             match crate::generated::verify(&program, &samples) {
                                 crate::generated::Verdict::Passed => {
-                                    let evidence = crate::generated::Evidence {
-                                        header: name.to_string(),
-                                        sightings: samples.len(),
-                                        producer: producer.clone(),
-                                        proposed_by: crate::generated::who(&std::env::var("UNBROWSE_GENERATE_PROGRAM").unwrap_or_default()),
-                                        evidence_hash: crate::generated::evidence_hash(name, &samples),
-                                    };
-                                    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                                        eprintln!("   [sign] generated program at {name}: {} sightings reproduced", evidence.sightings);
-                                    }
-                                    field.class = Class::Generated { program, evidence };
-                                    found += 1;
-                                    continue;
+                                    shipped = Some(program);
+                                    break;
                                 }
                                 crate::generated::Verdict::Failed(why) => {
                                     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                                         eprintln!("   [sign] no generated program at {name}: {why}");
+                                        let shown: String = program.chars().take(2_000).collect();
+                                        eprintln!("   [sign] it proposed: {shown}");
                                     }
+                                    feedback = Some(why);
                                 }
                             }
+                        }
+                        if let Some(program) = shipped {
+                            let evidence = crate::generated::Evidence {
+                                header: name.to_string(),
+                                sightings: samples.len(),
+                                producer: producer.clone(),
+                                proposed_by: crate::generated::who(&std::env::var("UNBROWSE_GENERATE_PROGRAM").unwrap_or_default()),
+                                evidence_hash: crate::generated::evidence_hash(name, &samples),
+                            };
+                            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                eprintln!("   [sign] generated program at {name}: {} sightings reproduced", evidence.sightings);
+                            }
+                            field.class = Class::Generated { program, evidence };
+                            found += 1;
+                            continue;
                         }
                     }
                 }
@@ -758,8 +911,8 @@ mod tests {
         };
         let trace = Trace { exchanges: vec![ex("s-1", "c-1", "{\"d\":1}"), ex("s-2", "c-2", "{\"d\":2}")], inputs: vec![] };
         let probes = vec![
-            Probe { header: "x-sig".into(), value: "s-2".into(), url: "/api/search".into(), input: "two".into() },
-            Probe { header: "x-sig".into(), value: "s-1".into(), url: "/api/search".into(), input: "one".into() },
+            Probe { header: "x-sig".into(), value: "s-2".into(), url: "/api/search".into(), input: "two".into(), pre: String::new() },
+            Probe { header: "x-sig".into(), value: "s-1".into(), url: "/api/search".into(), input: "one".into(), pre: String::new() },
         ];
         let samples = samples_for("x-sig", &trace.exchanges[0], &trace, &probes);
         assert_eq!(samples.len(), 2);
@@ -769,6 +922,22 @@ mod tests {
         assert_eq!(of("s-2").cookies, vec![("sid".into(), "c-2".into())]);
         assert_eq!(of("s-2").body.as_deref(), Some("{\"d\":2}"));
         assert!(of("s-1").headers.iter().all(|(k, _)| k != "x-sig"), "a header is not its own input");
+    }
+
+    /// The evidence a generator reads is the write site plus the code that makes the value: a write site that calls a
+    /// separately loaded module names it, and the module's own definition is another script in the walk. Nothing here
+    /// knows the site: the names come from the write site.
+    #[test]
+    fn the_evidence_carries_the_module_a_write_site_calls() {
+        let site = r#"(function(){var t=this;t.headers["w-payload-source"]=window.c_sign.toString(md5(t.body))})()"#;
+        let module = r#"function c_sign(t){return "1.0.9@102!"+t}"#;
+        let scripts = vec![("https://cdn.example/app.js", site), ("https://cdn.example/csign.js", module)];
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("w-payload-source").unwrap() };
+        let code = evidence_code(&scripts, &producer);
+        assert!(code.contains("write site"), "{code}");
+        assert!(code.contains("c_sign"), "the name the write site calls: {code}");
+        assert!(code.contains("https://cdn.example/csign.js"), "the module's own script: {code}");
+        assert!(code.contains("1.0.9@102!"), "the module's body: {code}");
     }
 
     /// A name only inside a longer word (`x-sig` in `x-signature`) is no producer, and neither is a computed field no

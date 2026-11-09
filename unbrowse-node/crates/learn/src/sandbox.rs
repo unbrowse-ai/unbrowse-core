@@ -684,6 +684,19 @@ const ctx = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 const crypto = require('crypto');
 const safeCrypto = { createHash: crypto.createHash, createHmac: crypto.createHmac };
 const quiet = () => {};
+const stub = () => ({ style: {}, setAttribute() {}, getAttribute() { return null; }, appendChild() {}, removeChild() {}, addEventListener() {}, removeEventListener() {}, getContext() { return null; }, innerHTML: '', textContent: '' });
+class HTMLElement {}
+class Element {}
+class HTMLCanvasElement {}
+class HTMLDivElement {}
+class HTMLCollection {}
+class NodeList {}
+class DocumentFragment {}
+class CanvasRenderingContext2D {}
+class WebGLRenderingContext {}
+class AudioContext {}
+class OfflineAudioContext {}
+class Image {}
 const out = { ok: false, value: null, error: '' };
 const g = {
   ctx,
@@ -698,6 +711,22 @@ const g = {
   module: { exports: {} },
   exports: {},
 };
+// A value's own module often reaches for the browser it ran in. The program gets a page-shaped surface, not a
+// browser: no network, no storage that outlives the run, no canvas. A module that needs more fails, and the
+// verifier discards the program; it never reaches the site.
+Object.assign(g, {
+  self: g, globalThis: g,
+  document: { cookie: '', createElement: stub, createElementNS: stub, getElementsByTagName: () => [], getElementsByClassName: () => [], querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {}, documentElement: stub(), head: stub(), body: stub(), readyState: 'complete' },
+  HTMLElement, Element,
+  HTMLCanvasElement, HTMLDivElement, HTMLCollection, NodeList, DocumentFragment,
+  CanvasRenderingContext2D, WebGLRenderingContext, AudioContext, OfflineAudioContext, Image,
+  screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1080, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary' } },
+  navigator: { userAgent: 'Mozilla/5.0', language: 'en', languages: ['en'], platform: 'MacIntel', hardwareConcurrency: 8 },
+  location: { href: ctx.url || '', protocol: 'https:', host: '', hostname: '', pathname: ctx.path || '/', search: ctx.search || '', hash: '' },
+  localStorage: { getItem: () => null, setItem: quiet, removeItem: quiet, clear: quiet },
+  sessionStorage: { getItem: () => null, setItem: quiet, removeItem: quiet, clear: quiet },
+});
+g.window = g;
 try {
   vm.createContext(g);
   vm.runInContext(program, g, { filename: 'program.js', timeout: 2000 });
