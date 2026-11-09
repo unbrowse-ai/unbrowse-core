@@ -57,19 +57,24 @@ for (const s of scripts) { try { carried.set(new URL(s.url, spec.pageUrl).href, 
 const out = [];
 let errors = 0;
 const errs = [];
+// What the page asked the document for by id, and what it got: the lookup that found an empty element is a page
+// reading state the walk did not carry, and the one that found nothing is markup past the route's page.
+const lookups = [];
 // The answer is written once the page has been quiet for the settle window, or at the hard cap: a page that signs a
 // moment late is still read, and one that never settles cannot hold the call.
 let settleTimer = null;
-const done = () => { process.stdout.write(JSON.stringify({ requests: out, errors, errs })); process.exit(0); };
+const done = () => { process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups })); process.exit(0); };
 const arm = () => { if (settleTimer) clearTimeout(settleTimer); settleTimer = setTimeout(done, spec.settleMs); };
 // A page's own code throws: in a promise it never awaited, in a timer, in a callback. That is the page's business, not
 // the end of the answer — the call it already made, or makes after, is still the page's.
 // What went wrong and where, from the page's own point of view: the message, then the deepest frames that name a
 // bundle the page loaded (a runtime's own frames say nothing about the page).
 const why = (e) => {
-  const head = String((e && e.message) || e);
-  const frames = String((e && e.stack) || '').split('\n').slice(1).map((l) => l.trim()).filter((l) => /https?:\/\//.test(l));
-  return (head + ' @ ' + frames.slice(0, 4).join(' | ')).slice(0, 900);
+  const head = String((e && e.message) || e).slice(0, 200);
+  // The frames that name a script and a place in it: a bundle is one long line, so the runtime's source excerpt is
+  // the whole bundle and says nothing. A `at fn (url:line:col)` is what locates the read.
+  const frames = String((e && e.stack) || '').split('\n').map((l) => l.trim()).filter((l) => l.indexOf('at ') === 0).map((l) => l.slice(3)).slice(0, 5);
+  return (head + (frames.length ? ' @ ' + frames.join(' | ') : '')).slice(0, 900);
 };
 const oops = (what) => (e) => {
   errors += 1;
@@ -94,7 +99,7 @@ const record = (url, init) => {
 };
 const response = () => ({ ok: true, status: 200, headers: { get: () => null, forEach: () => {} }, text: async () => '{}', json: async () => ({}), clone() { return this; } });
 class XHR {
-  constructor() { this._h = {}; this._u = ''; this._m = 'GET'; this._b = null; this.readyState = 0; this.status = 200; this.responseText = '{}'; }
+  constructor() { this._h = {}; this._rh = []; this._u = ''; this._m = 'GET'; this._b = null; this.readyState = 0; this.status = 200; this.statusText = ''; this.responseText = '{}'; this.response = '{}'; }
   open(m, u) { this._m = m; this._u = u; }
   setRequestHeader(k, v) { this._h[k] = v; }
   send(b) {
@@ -104,12 +109,12 @@ class XHR {
     let abs = String(this._u);
     try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
     const said = answered(abs);
-    if (said) { this.status = said.status; this.responseText = said.body; }
+    if (said) { this.status = said.status; this.responseText = said.body; this.response = said.body; this._rh = [['content-type', said.mime || 'application/json']]; }
     else if (net) {
       const self = this;
       if (settleTimer) clearTimeout(settleTimer);
       bridge({ method: text(this._m || 'GET').toUpperCase(), url: abs, headers: this._h, body: this._b })
-        .then((r) => { if (r && r.status) { self.status = r.status; self.responseText = r.body || ''; } })
+        .then((r) => { if (r && r.status) { self.status = r.status; self.responseText = r.body || ''; self.response = r.body || ''; self._rh = (r.headers || []).slice(); } })
         .finally(() => { arm(); self.readyState = 4; if (self.onreadystatechange) self.onreadystatechange(); if (self.onload) self.onload(); });
       return;
     }
@@ -117,8 +122,11 @@ class XHR {
     if (this.onreadystatechange) this.onreadystatechange();
     if (this.onload) this.onload();
   }
-  getAllResponseHeaders() { return ''; }
-  addEventListener() {}
+  // What a page reads off the answer itself: a tracker's id header, a request it aborts.
+  getResponseHeader(k) { const n = String(k).toLowerCase(); const h = this._rh.find(([a]) => String(a).toLowerCase() === n); return h ? h[1] : null; }
+  getAllResponseHeaders() { return this._rh.map(([a, b]) => a + ': ' + b).join('\r\n'); }
+  abort() { this._aborted = true; }
+  addEventListener(t, f) { if (t === 'readystatechange') this.onreadystatechange = f; if (t === 'load') this.onload = f; if (t === 'error') this.onerror = f; }
 }
 const F = spec.fingerprint || {};
 // A page's code often starts its work on the page events, not at parse: keep the listeners and fire them, in the
@@ -224,6 +232,17 @@ class UbWorker {
     this._ctx = null;
     this._dead = false;
     this.onerror = null;
+    // A shared worker's half is its `port`: the same messages, the same way, so code that waits on `port.onmessage`
+    // works as it would in a browser.
+    const w = this;
+    this.port = {
+      postMessage: (m) => w.postMessage(m),
+      start: noop,
+      close: () => w.terminate(),
+      get onmessage() { return w._onmessage; },
+      set onmessage(f) { w._onmessage = f; const q = w._mainQueue; w._mainQueue = []; for (const m of q) w._deliverMain(m); },
+      addEventListener: (t, f) => { if (t === 'message') this.onmessage = f; },
+    };
     this._load(abs);
   }
   get onmessage() { return this._onmessage; }
@@ -402,7 +421,9 @@ const matches = (el, sel) => {
 };
 const elementOf = (el) => {
   const src = spec.html || '';
-  const out = { tagName: el.tag.toUpperCase(), id: el.attrs.id || '', attributes: el.attrs, getAttribute: (k) => (String(k).toLowerCase() in el.attrs ? el.attrs[String(k).toLowerCase()] : null), hasAttribute: (k) => String(k).toLowerCase() in el.attrs };
+  // A parsed element is an element to a page's own framework too: React's `createRoot` refuses anything whose
+  // `nodeType` is not 1 (error #299), and the mount node is one of these.
+  const out = { tagName: el.tag.toUpperCase(), nodeName: el.tag.toUpperCase(), nodeType: 1, id: el.attrs.id || '', attributes: el.attrs, getAttribute: (k) => (String(k).toLowerCase() in el.attrs ? el.attrs[String(k).toLowerCase()] : null), hasAttribute: (k) => String(k).toLowerCase() in el.attrs };
   for (const k of Object.keys(el.attrs)) out[k] = el.attrs[k];
   if ('value' in el.attrs) out.value = el.attrs.value;
   if ('content' in el.attrs) out.content = el.attrs.content;
@@ -434,13 +455,33 @@ const inserted = (c) => {
   if (c && String(c.tagName || '').toUpperCase() === 'SCRIPT') { setTimeout(() => runScript(c), 0); }
   return c;
 };
-const dom = () => ({
+const textNode = (t) => ({ nodeType: 3, textContent: text(t), data: text(t) });
+// An element the page creates holds a text child once its `innerHTML` is set: a CSS-in-JS library (goober, and the
+// styled components built on it) appends a `<style>`, writes `innerHTML`, and keeps the CSS text on `firstChild.data`.
+// Without the child that read is `undefined.data`, and the page stops there. `firstChild` is non-enumerable so a tag
+// built from the page's markup keeps its own children rather than a copy of this getter's.
+const withText = (o) => {
+  // The document a node belongs to: a framework that builds nodes from a node (`ownerDocument.createElement`) finds
+  // the page's document, as in a browser, instead of null.
+  Object.defineProperty(o, 'ownerDocument', { configurable: true, get: () => (typeof g !== 'undefined' ? g.document : null) });
+  Object.defineProperty(o, 'firstChild', {
+    configurable: true,
+    get() {
+      const t = this.innerHTML != null && this.innerHTML !== '' ? String(this.innerHTML) : String(this.textContent || '');
+      return textNode(t);
+    },
+  });
+  // No `textContent` here: `elementOf` copies `dom()` over an element parsed from the page, and an empty default
+  // would overwrite the block's own text (a JSON state block read by id came back empty).
+  return o;
+};
+const dom = () => withText({
   style: {}, dataset: {}, setAttribute: noop, getAttribute: () => null, removeAttribute: noop, hasAttribute: () => false,
   appendChild: (c) => inserted(c), insertBefore: (c) => inserted(c), append: (c) => void inserted(c), prepend: noop, removeChild: (c) => c, remove: noop,
   addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true,
   querySelector: (s) => q(s), querySelectorAll: (s) => qa(s), getElementsByTagName: (t) => qa(t),
   contains: () => false, cloneNode: () => el(), getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }),
-  children: [], childNodes: [], parentNode: null, ownerDocument: null, focus: noop, click: noop, offsetWidth: 0, offsetHeight: 0,
+  children: [], childNodes: [], parentNode: null, focus: noop, click: noop, offsetWidth: 0, offsetHeight: 0,
 });
 const el = () => dom();
 // A canvas is what the page's own code saw it draw: its output is the strings the walk's probe recorded, and a WebGL
@@ -482,7 +523,7 @@ const g = {
   OffscreenCanvas: function (w, h) { const c = canvasEl(); if (w) c.width = w; if (h) c.height = h; return c; },
   crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
-  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [] },
+  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; }, createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => { const e = q('#' + id); if (lookups.length < 24) lookups.push([String(id), !!e, e ? String(e.textContent || '').length : -1]); return e; }, getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [] },
   navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 },
     // The client hints the browser reported: a producer that reads the platform or the brand list from the high-
     // entropy API gets the walk's own answer, not a made-up one.
@@ -524,6 +565,29 @@ const g = {
   CustomEvent: function (t, o) { Object.assign(this, { type: t, detail: (o || {}).detail }, o || {}); },
   EventTarget: function () {},
   Node: function () {}, Element: function () {}, HTMLElement: function () {},
+  // The element and event interfaces a page's own framework checks a node with (`t instanceof window.HTMLIFrameElement`,
+  // `e instanceof MouseEvent`). Each is the constructor its name promises: a value that is not one is not, and the
+  // code that only branches on the answer runs instead of stopping on a name that is not there.
+  ...[
+    'HTMLIFrameElement', 'HTMLCanvasElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement',
+    'HTMLFormElement', 'HTMLScriptElement', 'HTMLStyleElement', 'HTMLLinkElement', 'HTMLMetaElement', 'HTMLDivElement',
+    'HTMLSpanElement', 'HTMLAnchorElement', 'HTMLButtonElement', 'HTMLImageElement', 'HTMLVideoElement',
+    'HTMLAudioElement', 'HTMLBodyElement', 'HTMLHeadElement', 'HTMLHtmlElement', 'HTMLTableElement',
+    'HTMLTemplateElement', 'HTMLUnknownElement', 'SVGElement', 'ShadowRoot', 'Document', 'HTMLDocument',
+    'DocumentFragment', 'Text', 'Comment', 'CharacterData', 'NodeList', 'HTMLCollection', 'Window', 'Location',
+    'History', 'MessagePort', 'AbortSignal', 'DOMException', 'MouseEvent', 'KeyboardEvent',
+    'PointerEvent', 'TouchEvent', 'InputEvent', 'UIEvent', 'FocusEvent', 'WheelEvent', 'AnimationEvent',
+    'TransitionEvent', 'CompositionEvent', 'DragEvent', 'ClipboardEvent', 'ErrorEvent', 'ProgressEvent',
+    'PerformanceEntry', 'IntersectionObserverEntry', 'ResizeObserverEntry', 'TaskAttributionTiming',
+  ].reduce((o, n) => { const f = function () {}; Object.defineProperty(f, 'name', { value: n }); o[n] = f; return o; }, {}),
+  // Two ports that hand a message to the other's `onmessage` on the next turn, the way a browser does: a scheduler
+  // (React's) builds one and waits on `port1.onmessage`, and a stub without ports stops the page there.
+  MessageChannel: function () {
+    const after = (f, m) => setTimeout(() => { if (typeof f === 'function') f({ data: m }); }, 0);
+    const a = { onmessage: null, postMessage: (m) => after(b.onmessage, m) };
+    const b = { onmessage: null, postMessage: (m) => after(a.onmessage, m) };
+    this.port1 = a; this.port2 = b;
+  },
   MutationObserver: function () { this.observe = noop; this.disconnect = noop; this.takeRecords = () => []; },
   IntersectionObserver: function (f) { this.observe = (e) => { try { f([{ target: e, isIntersecting: true, intersectionRatio: 1 }]); } catch (_) {} }; this.unobserve = noop; this.disconnect = noop; this.takeRecords = () => []; },
   ResizeObserver: function () { this.observe = noop; this.unobserve = noop; this.disconnect = noop; },
@@ -575,9 +639,12 @@ setTimeout(done, spec.settleMs + 4000);
       vm.runInContext(body, g, { filename: s.url, timeout: spec.scriptMs });
     } catch (e) {
       try {
-        if (!/export|import|module/i.test(String(e && e.message))) throw e;
+        // A classic run fails on a module (`export`, `import`, `import.meta`), and also on a bundle whose syntax only
+        // a module grammar accepts (`Invalid or unexpected token` from a top-level `import`). Try it as one.
+        const said = String((e && e.message) || e);
+        if (!/export|import|module|Invalid or unexpected token|Unexpected token/i.test(said)) throw e;
         await loadModule(s.url, String(s.body));
-      } catch (e2) { errors += 1; if (errs.length < 8) errs.push(why(e2)); }
+      } catch (e2) { errors += 1; if (errs.length < 8) errs.push(s.url + ' :: ' + why(e2)); }
     }
   }
   // The document is ready, and then loaded: the events a page's own start-up listens for.
@@ -708,6 +775,7 @@ fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, a
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
             let calls: Vec<&str> = said.get("requests").and_then(|r| r.as_array()).into_iter().flatten().filter_map(|r| r.get("url").and_then(|u| u.as_str())).take(6).collect();
             eprintln!("   [sign] sandbox: {} errors {:?}; {} calls {:?}", said.get("errors").and_then(|e| e.as_u64()).unwrap_or(0), said.get("errs"), calls.len(), calls);
+            eprintln!("   [sign] lookups {:?}", said.get("lookups"));
         }
         let asked_path = asked.url.path();
         let made = said.get("requests")?.as_array()?.iter().find(|r| {
