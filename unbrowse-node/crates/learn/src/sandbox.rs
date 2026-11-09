@@ -204,6 +204,7 @@ const chunk = async (what) => {
     const body = src.replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
     vm.runInContext(body, g, { filename: abs, timeout: spec.scriptMs });
   } catch (e) {
+    try { console.error('unbrowse: chunk threw ' + abs + ': ' + ((e && e.message) || e)); } catch (_) {}
     // An ES module cannot run as a script; evaluate it as one, its dependencies linked through the same line.
     if (!/export|import|module/i.test(String(e && e.message))) throw new Error('import: ' + (e && e.message ? e.message : e));
     const mod = await loadModule(abs, src);
@@ -643,6 +644,31 @@ if (HD) {
       if (!(k in w)) { try { w[k] = g[k]; } catch (e) {} }
     }
     w.crypto = g.crypto; w.Buffer = g.Buffer; w.console = g.console;
+    // A chunk the page's own loader inserts must run here too: happy-dom has no execution, and its nodes are not the
+    // harness stubs whose `appendChild` runs a script. Watch the real nodes for a script with a source.
+    const kick = (node) => {
+      try {
+        if (node && String(node.tagName || '').toUpperCase() === 'SCRIPT' && node.src && !node.__ub_loaded) {
+          node.__ub_loaded = true;
+          setTimeout(() => runScript(node), 0);
+        }
+      } catch (e) {}
+    };
+    for (const proto of [w.Node && w.Node.prototype, w.HTMLElement && w.HTMLElement.prototype]) {
+      if (!proto || !proto.appendChild) continue;
+      const append = proto.appendChild;
+      proto.appendChild = function (child) { const r = append.call(this, child); kick(child); return r; };
+      if (proto.insertBefore) {
+        const insert = proto.insertBefore;
+        proto.insertBefore = function (child, ref) { const r = insert.call(this, child, ref); kick(child); return r; };
+      }
+    }
+    // A loader may set `src` and append in either order: watch the script element's own source too.
+    try {
+      const proto = w.HTMLScriptElement && w.HTMLScriptElement.prototype;
+      const d = proto && Object.getOwnPropertyDescriptor(proto, 'src');
+      if (d && d.set) Object.defineProperty(proto, 'src', { configurable: true, get: d.get, set(v) { d.set.call(this, v); kick(this); } });
+    } catch (e) {}
     w.window = w; w.self = w; w.globalThis = w; w.top = w; w.parent = w; w.frames = w;
     w.document.defaultView = w;
     g = w;
