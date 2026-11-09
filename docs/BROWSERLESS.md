@@ -313,7 +313,12 @@ and the recipe never saw it (Trip.com's `x-ctx-wclient-req`, 25 values over 25 r
 
 Measured on a probed walk, fitted offline from the capture and then printed by the node: the flight search's header
 becomes `Recipe { Md5, ";", [Path, Method, Fresh("-{d13}-{d7}"), Cookie GUID, Cookie UBT_VID, "", Cookie _RF1] }`
-(`UNBROWSE_SIGN_DEBUG=1` prints each fit and why a field was not one). Two other computed headers on the same step —
+(`UNBROWSE_SIGN_DEBUG=1` prints each fit and why a field was not one). The probe also records what a header's payload was before encoding, for a header built with `btoa` (the encoded string
+is matched inside the header). Measured on the flight page: neither `w-payload-source` nor `token` is `btoa`'s — both
+use the app's own encoder (`1001-common-…`, `1.0.9@102!…` over a custom alphabet), so nothing was decoded. Their inputs
+need the encoder itself hooked, where the page defines it — not a library call.
+
+Two other computed headers on the same step —
 `w-payload-source` (an SDK payload) and `token` (a session value that should be `Minted`) — still have no recipe, so
 the route still carries the page's scripts for them. One of three producers moved off the page; the other two are the
 next fits.

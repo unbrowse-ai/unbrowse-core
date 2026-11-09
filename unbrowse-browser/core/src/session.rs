@@ -1015,11 +1015,31 @@ const SIGN_PROBE: &str = r#"(() => {
     try { if (typeof out === 'string' && out.length < 4096 && out.indexOf(';') >= 0) window.__ub_last = out; } catch (e) {}
     return out;
   };
+  // What a header's payload was before it was encoded: a base64 header (a packed blob) holds the string its code
+  // encoded, and that string is what a recipe would have to rebuild. Kept in order, so the one a header carries is
+  // found by containment.
+  try { window.__ub_b64 = []; } catch (e) {}
+  const btoaOrig = window.btoa;
+  window.btoa = function (v) {
+    const out = btoaOrig.apply(this, arguments);
+    try { if (window.__ub_b64.length < 400) window.__ub_b64.push([String(v), out]); } catch (e) {}
+    return out;
+  };
+  const inner = (v) => {
+    try {
+      const s = String(v);
+      for (let i = (window.__ub_b64 || []).length - 1; i >= 0; i--) {
+        const p = window.__ub_b64[i];
+        if (p[1] && s.indexOf(p[1]) >= 0) return p[0];
+      }
+    } catch (e) {}
+    return '';
+  };
   const open = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (m, u) { try { this.__ub_url = String(u); } catch (e) {} return open.apply(this, arguments); };
   const set = XMLHttpRequest.prototype.setRequestHeader;
   XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
-    try { if (worth(k) && window.__ub_sign.length < 600) window.__ub_sign.push([String(k), String(v), this.__ub_url || '', window.__ub_last || '']); } catch (e) {}
+    try { if (worth(k) && window.__ub_sign.length < 600) window.__ub_sign.push([String(k), String(v), this.__ub_url || '', window.__ub_last || '', inner(v)]); } catch (e) {}
     return set.apply(this, arguments);
   };
   const f = window.fetch;
@@ -1027,7 +1047,7 @@ const SIGN_PROBE: &str = r#"(() => {
     try {
       const url = typeof i === 'string' ? i : (i && i.url) || '';
       const hh = (init && init.headers) || (i && i.headers);
-      const put = (k, v) => { if (worth(k) && window.__ub_sign.length < 600) window.__ub_sign.push([String(k), String(v), String(url), window.__ub_last || '']); };
+      const put = (k, v) => { if (worth(k) && window.__ub_sign.length < 600) window.__ub_sign.push([String(k), String(v), String(url), window.__ub_last || '', inner(v)]); };
       if (hh) {
         if (typeof hh.forEach === 'function' && !Array.isArray(hh)) hh.forEach((v, k) => put(k, v));
         else if (Array.isArray(hh)) hh.forEach(([k, v]) => put(k, v));
