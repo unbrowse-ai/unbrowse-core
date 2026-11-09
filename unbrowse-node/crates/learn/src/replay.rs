@@ -444,6 +444,13 @@ pub fn replay_ledgered(
             responses.insert(step.exchange, ex);
             continue;
         }
+        // A step whose answer nothing later reads — not the target, no cookie, no write, not the page markup — is the
+        // page's own: the route never sends it. A browser would make the call, but its answer goes nowhere, and the
+        // call can meet a wall the target never would.
+        if n < graph.steps.len() && step.on_load && !step.reads_page && !step.sets_cookie && !crate::ledger::writes(step) && !graph.feeds_later(n - 1) {
+            eprintln!("   [replay] step {} {} is the page's own: skipped, nothing reads it", n + 1, step.url);
+            continue;
+        }
         let bridged = graph.page.is_some() && step.is_page_signed();
         let values = match realize(graph, n, step, inputs, fetch, &responses, &fresh, bridged) {
             Ok(values) => values,
@@ -609,6 +616,15 @@ pub fn replay_ledgered(
         let expected = (200..400).contains(&ex.status) || ex.status == step.status;
         let found_nothing = n == graph.steps.len() && crate::answer::found_nothing(step, inputs, &ex);
         if !expected && !found_nothing {
+            // A call the page made that the site now refuses, and that nothing after it reads, is the page's own: the
+            // route goes on without it, as a browser that ignored the failed call would. The target and a step whose
+            // cookie later steps need are not skipped — their answer is the request.
+            // A failed call sets nothing, so a cookie the walk saw it set is not this call's either: skip it when no
+            // later step reads it. The target and a read answer are never skipped.
+            if n < graph.steps.len() && !graph.feeds_later(n - 1) {
+                eprintln!("   [replay] step {} {} answered {}: skipped, nothing reads it", n + 1, req.url.path(), ex.status);
+                continue;
+            }
             // The site's door, told apart from drift: the route knows one, or this answer shows one. A refusal with
             // no vendor's mark is the site's own (its scripts, its rule), and stays a plain failure for the values to
             // diagnose.
