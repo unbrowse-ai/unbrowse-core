@@ -351,6 +351,18 @@ the page's signed request fails at `getCityImageById` with a 403 and returns the
 `replay::signing_tests::the_page_the_route_carries_is_not_fetched_again`,
 `client::heal_tests::a_wall_or_a_failed_browser_is_not_a_walk_away`.
 
+**A server-sent stream is a stream in the sandbox.** Trip's `FlightListSearchSSE` is read with
+`response.body.getReader()`; the bridge's response had no body and, when the header was missing, no content-type, so the
+page stopped at the stream and never made the middle search built from it — that route fell to the browser. The
+sandbox response now carries a `ReadableStream` of the body, and a missing content-type is named from the body (an
+event stream, JSON, text). The page reads the stream and makes the call; the sandbox signs it. Also fixed with it: a
+page-load call whose answer nothing reads is skipped before it is sent (its 403 no longer opens a browser), and a
+walked cookie a later step already carried is minted (`Minted`) so a one-time bootstrap is skipped.
+
+Measured on the re-learned bank: **4/4 answered, 4/4 browserless** — FlightListSearchSSE 12.9 s,
+FlightMiddleSearch 31.9 s, calendar 9.7 s, Algolia 0.16 s. Gate:
+`sandbox::tests::a_page_can_read_a_server_sent_stream_and_make_the_call_after_it`.
+
 Also fixed and gated: **a heal carries the page it boots the scripts on** (`a_heal_keeps_the_page_it_boots_the_scripts_on`).
 A rebuilt chain used to lose `page`/`page_origin`, so a route that drifted fell to the browser even with the producer in
 its scripts — the runner printed "no page on the route".
