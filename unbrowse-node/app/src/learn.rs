@@ -1224,6 +1224,12 @@ fn reports_the_page(url: &url::Url, body: Option<&str>, page: &str) -> bool {
     carries_text(url.query().unwrap_or_default(), page) || body.is_some_and(|b| carries_text(b, page))
 }
 
+/// Whether the model's pick stands against the best call that passes the rule: it may differ from the rule, but not
+/// choose a call the rule scores far below the best (a goal that names a call's own words is read by the rule).
+fn model_stands(model: Option<usize>, top: Option<(f64, usize)>, score_of: impl Fn(usize) -> Option<f64>) -> bool {
+    model.is_some_and(|i| top.is_none_or(|(best, at)| at == i || score_of(i).is_some_and(|s| s + 1.0 >= best)))
+}
+
 /// The rule (FR-27b: answer by rule first where a rule is exact, a model otherwise): score each candidate by how
 /// much of the goal it carries, in its path, its answer's keys and its answer's text, how much data it answers
 /// with, and whether it is the site's own call; noise never wins. Every candidate, best first, with the reasons.
@@ -2358,9 +2364,17 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             && fails_goal(&trace.exchanges[i], goal, url, &query_values, &landed(trace), trace).is_none()
             && shows_nothing(&trace.exchanges[i], &shown, &view.site, &query_values).is_none()
     };
-    let (index, by, reasons) = match model_pick(trace, &view, goal, &query_values).filter(|&i| passes(i)) {
-        Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
-        None => match rule_pick(trace, &view, goal, &query_values, scores) {
+    // The model may choose, but not a call the rule scores far below one that passes: a goal that names a call's own
+    // words (`FlightListSearchSSE`) is read by the rule, and a model pick of a weaker call is not trusted over it.
+    let score_of = |i: usize| scores.iter().find(|(_, j, _, _)| *j == i).map(|s| s.0);
+    let top = scores.iter().filter(|(_, i, noise, _)| !*noise && passes(*i)).max_by(|a, b| a.0.total_cmp(&b.0));
+    let model = model_pick(trace, &view, goal, &query_values).filter(|&i| passes(i));
+    let model_stands = model_stands(model, top.map(|(best, at, _, _)| (*best, *at)), score_of);
+    let (index, by, reasons) = if model_stands {
+        let i = model.expect("a model pick that stands");
+        (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()])
+    } else {
+        match rule_pick(trace, &view, goal, &query_values, scores) {
             Ok((i, reasons)) => (i, "the rule", reasons),
             // No call answers, but a page the agent opened that serves the answer in its own content is the answer
             // itself: for a server-rendered page the route is just the GET that returns the HTML.
@@ -2368,7 +2382,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 Some(i) => (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()]),
                 None => return Err(Unlearned::Loading),
             },
-        },
+        }
     };
     drop(guard);
     if let Some(c) = at(index) {
@@ -5970,6 +5984,17 @@ mod mint_trial_tests {
         assert_eq!(moved_input(&word, &HashMap::from([("q".into(), "rust".into())])), Some(("q".into(), "rustx".into())));
         // An input the request never sends is not moved.
         assert_eq!(moved_input(&word, &HashMap::from([("other".into(), "1".into())])), None);
+    }
+
+    /// The model may differ from the rule, but a pick far below the best passing call does not stand.
+    #[test]
+    fn a_model_pick_far_below_the_rule_does_not_stand() {
+        let scores = |i: usize| match i { 1 => Some(10.0), 2 => Some(5.0), 3 => Some(9.5), _ => None };
+        assert!(model_stands(Some(1), Some((10.0, 1)), scores), "the rule's own pick stands");
+        assert!(model_stands(Some(3), Some((10.0, 1)), scores), "a pick within one point stands");
+        assert!(!model_stands(Some(2), Some((10.0, 1)), scores), "a pick far below does not");
+        assert!(model_stands(Some(2), None, scores), "with nothing passing, the model's pick stands");
+        assert!(!model_stands(None, Some((10.0, 1)), scores));
     }
 
     /// A value the walk sent for a header is read from the call at the step's method and path, never from another
