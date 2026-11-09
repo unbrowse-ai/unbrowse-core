@@ -836,6 +836,28 @@ export interface AgentPrimitives {
     };
     result: BrowseReply;
   };
+  unbrowse_observe: {
+    args: {
+      /** Which site's browser, when several are open; defaults to the last one used. */
+      site?: string;
+      /** Which of your browsing sessions this is (as for unbrowse_browse). */
+      session?: string;
+      /** What you're doing here, in plain words, so the node can name what the browsing learns. */
+      goal?: string;
+    };
+    result: {
+      site: string;
+      elements: {
+        ref: string;
+        role: string;
+        name: string;
+        actions: string[];
+        disabled?: boolean;
+        checked?: boolean;
+        value?: string;
+      }[];
+    };
+  };
   unbrowse_logins: {
     args: Record<string, never>;
     result: { logins: Login[]; cards: Card[] };
@@ -958,6 +980,7 @@ export const PRIMITIVES = {
   unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "fields", "goal", "inputs", "pages", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
   unbrowse_walk: { tool: "unbrowse_walk", method: "POST", path: "/v1/walk", renamed: [], args: ["goal", "pick", "session", "url", "what"], required: ["url"], sdk: ["walk"], cli: "walk" },
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
+  unbrowse_observe: { tool: "unbrowse_observe", method: "POST", path: "/v1/observe", renamed: [], args: ["goal", "session", "site"], required: [], sdk: ["observe"], cli: "observe" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_open: { tool: "unbrowse_open", method: "GET", path: "/v1/open", renamed: [{ http: "q", tool: "link" }], args: ["link"], required: ["link"], sdk: ["open"], cli: "open" },
   unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["fields", "inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },

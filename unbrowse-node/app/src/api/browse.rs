@@ -12,6 +12,76 @@ pub(super) async fn ready(node: &Arc<Node>, need: crate::browsers::Need, how: cr
     tokio::task::spawn_blocking(move || crate::browsers::ensure(&n, need, how)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(browser_missing)
 }
 
+/// The page as actions, not text: each interactive element the browser's own snapshot names, with its stable ref, role,
+/// accessible name, state and the commands it takes. Nothing is clicked and nothing is paid; a page that isn't open is
+/// the same browser_missing a browse command would give.
+pub(super) async fn do_observe(node: &Arc<Node>, a: &Agent, site: String, session: String, goal: String) -> Result<Value, Fail> {
+    let reply = do_browse(node, a, vec!["snapshot".into(), "-i".into()], site.clone(), goal, &session).await?;
+    let text = reply.get("output").and_then(|o| o.as_str()).unwrap_or_default();
+    Ok(json!({
+        "site": reply.get("site").cloned().unwrap_or(json!(site)),
+        "elements": parse_snapshot(text),
+    }))
+}
+
+/// The interactive elements in a snapshot (`- button "Go" [disabled, ref=e2]`): the ref the browser hands out, the role,
+/// the accessible name, its state and what it takes. A line without a ref is text, not an action.
+pub(crate) fn parse_snapshot(text: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start().strip_prefix("- ").unwrap_or(line.trim_start());
+        if line.is_empty() {
+            continue;
+        }
+        let first = line.split_whitespace().next().unwrap_or("");
+        let role = first.trim_end_matches(':');
+        let name = {
+            let after = line.find('"').map(|i| &line[i + 1..]).unwrap_or_default();
+            after.find('"').map(|i| after[..i].replace("\\\"", "\"")).unwrap_or_default()
+        };
+        let attrs = line.find('[').and_then(|open| line.rfind(']').filter(|&close| close > open).map(|close| &line[open + 1..close])).map(parse_attrs).unwrap_or_default();
+        let Some(reference) = attrs.get("ref").cloned() else { continue };
+        let mut v = json!({ "ref": reference, "role": role, "name": name, "actions": actions_for(role) });
+        if let Some(value) = attrs.get("disabled") {
+            v["disabled"] = json!(value != "false");
+        }
+        if let Some(value) = attrs.get("checked") {
+            v["checked"] = json!(value != "false");
+        }
+        if let Some(value) = attrs.get("value") {
+            v["value"] = json!(value);
+        }
+        out.push(v);
+    }
+    out
+}
+
+fn parse_attrs(body: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for part in body.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = part.split_once('=').unwrap_or((part, "true"));
+        let v = v.trim().trim_matches('"').trim_matches('\'');
+        out.insert(k.trim().to_ascii_lowercase(), v.to_string());
+    }
+    out
+}
+
+/// What a role takes: the commands an agent can send at its ref.
+fn actions_for(role: &str) -> Vec<&'static str> {
+    match role {
+        "textbox" | "searchbox" | "combobox" | "spinbutton" => vec!["fill", "type"],
+        "checkbox" | "radio" | "switch" => vec!["check", "uncheck"],
+        "select" | "listbox" => vec!["select"],
+        "file" | "button-file" => vec!["upload"],
+        "button" | "link" | "menuitem" | "tab" | "option" | "treeitem" => vec!["click"],
+        _ => vec!["click"],
+    }
+}
+
 pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
     // Every command runs in the node's browser: none here is `browser_missing`, after fetching it when the owner lets
     // the node.
@@ -409,4 +479,26 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
         }
     };
     Ok(json!({ "site": on, "output": output, "owner": answer, "url": url, "waited_s": wait.as_secs(), "note": note }))
+}
+
+
+#[cfg(test)]
+mod observe_tests {
+    use super::*;
+
+    /// A snapshot line is an action: its ref, role, name, state and what it takes. A line with no ref is text.
+    #[test]
+    fn an_observed_page_is_actions_not_text() {
+        let text = "- textbox \"Search\" [required, ref=e1]\n- button \"Go\" [disabled, ref=e2]\n- checkbox \"Remember\" [checked=true, ref=e3]\n- heading \"Flights\"";
+        let els = parse_snapshot(text);
+        assert_eq!(els.len(), 3, "{els:?}");
+        assert_eq!(els[0]["ref"], "e1");
+        assert_eq!(els[0]["role"], "textbox");
+        assert_eq!(els[0]["name"], "Search");
+        assert_eq!(els[0]["actions"], json!(["fill", "type"]));
+        assert_eq!(els[1]["disabled"], true);
+        assert_eq!(els[1]["actions"], json!(["click"]));
+        assert_eq!(els[2]["checked"], true);
+        assert_eq!(els[2]["actions"], json!(["check", "uncheck"]));
+    }
 }

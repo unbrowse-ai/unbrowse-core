@@ -300,6 +300,14 @@ export class UnbrowseNode {
    * step needs a browser, the scripts the route carries, and its own description. Nothing is called and nothing is
    * paid; no value is shown, only its class and where it came from.
    */
+  /**
+   * The page in the node's browser as actions, not text: each interactive element with its stable ref, role, name,
+   * state and the commands it takes (click, fill, type, select, check). Nothing is clicked and nothing is paid.
+   */
+  async observe(opts: { site?: string; session?: string; goal?: string } = {}) {
+    return this.primitive("unbrowse_observe", { site: opts.site ?? "", session: opts.session ?? "", goal: opts.goal ?? "" });
+  }
+
   async inspect(routeId: string) {
     return this.primitive("unbrowse_inspect", { route_id: routeId });
   }

@@ -5453,6 +5453,92 @@
       }
     },
     {
+      "tool": "unbrowse_observe",
+      "description": "The page in the node's browser as actions, not text: each interactive element with its stable ref, role, accessible name, state (disabled, checked, value) and the commands it takes (click, fill, type, select, check, uncheck, upload). Use it before unbrowse_browse to decide what to do, with the same session and site. Nothing is clicked and nothing is paid: the page is read. A page that isn't open gives the same browser_missing a browse command would.",
+      "method": "POST",
+      "path": "/v1/observe",
+      "renamed": [],
+      "args": [
+        "goal",
+        "session",
+        "site"
+      ],
+      "required": [],
+      "sdk": [
+        "observe"
+      ],
+      "cli": "observe",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string",
+            "description": "Which site's browser, when several are open; defaults to the last one used."
+          },
+          "session": {
+            "type": "string",
+            "description": "Which of your browsing sessions this is (as for unbrowse_browse)."
+          },
+          "goal": {
+            "type": "string",
+            "description": "What you're doing here, in plain words, so the node can name what the browsing learns."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "elements": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "ref": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "actions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "disabled": {
+                  "type": "boolean"
+                },
+                "checked": {
+                  "type": "boolean"
+                },
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref",
+                "role",
+                "name",
+                "actions"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "site",
+          "elements"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
       "tool": "unbrowse_logins",
       "description": "The owner's logins and payment cards in the node's vault, as references only: never a password, a code or a card number. Fill a reference into a page with unbrowse_browse (fill <ref> vault:…) and the node types the secret itself. Each login has ref (vault:<site>:<account>), and code (vault:code:<site>:<account>) when the vault makes its two-step codes. Each card has its label, its last four digits and a reference for each field the vault keeps: number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only when the owner chose to have the vault keep card security codes. Without cvv, when a checkout asks for the code, ask_owner and the owner types it on the page. Filling a card asks the owner first, in their window. A login or card that isn't listed is one the owner hasn't added: ask them.",
       "method": "GET",

@@ -20,6 +20,7 @@ TOOL_NAMES = (
     "unbrowse_do",
     "unbrowse_walk",
     "unbrowse_browse",
+    "unbrowse_observe",
     "unbrowse_logins",
     "unbrowse_open",
     "unbrowse_call",

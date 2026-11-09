@@ -297,6 +297,12 @@ class UnbrowseNode:
         """Stakes ``amount`` UNB of the owner's bond on ``route`` and checks it through ``entry``; 0 takes it off."""
         return self._primitive("unbrowse_verify", {"route": route, "entry": entry, "amount": amount})
 
+    def observe(self, site: str = "", session: str = "", goal: str = "") -> Dict[str, Any]:
+        """The page in the node's browser as actions, not text: each interactive element with its stable ref, role,
+        name, state and the commands it takes (click, fill, type, select, check). Nothing is clicked and nothing is
+        paid. Use the same ``site`` and ``session`` with :meth:`browse`."""
+        return self._primitive("unbrowse_observe", {"site": site, "session": session, "goal": goal})
+
     def inspect(self, route_id: str) -> Dict[str, Any]:
         """A route's values before you call or change it: each step, each field's class and where it comes from,
         whether a step needs a browser, the scripts the route carries, and its own description. Nothing is called and
