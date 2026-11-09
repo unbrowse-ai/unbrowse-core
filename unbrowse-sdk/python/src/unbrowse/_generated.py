@@ -283,6 +283,7 @@ class CallResult(_CallResultRequired, total=False):
     bounties: BountyAsks
     browser: bool
     session: Literal["recomputed", "signed_in", "browser"]
+    next: List[Next]
     network: CallResultNetwork
 
 
@@ -904,6 +905,79 @@ class NetworkSkippedEntriesItem(TypedDict):
 class NewAgent(TypedDict):
     agent: Agent
     setup: str
+
+
+class Next(TypedDict):
+    route: str
+    what: str
+    address: str
+    """Where a call of the route goes (its last step): each input's place in braces by its name ({item}), and each constant piece of the path written out. Any other place in braces is one keeps lists (a query value is never written out), or one filled at call time from elsewhere (an earlier answer, the session)."""
+    reads: str
+    """What a call of the route reads: one record of records, by the inputs it fills, each call sending what keeps lists as it was learned."""
+    records: str
+    inputs: Dict[str, NextInput]
+    """The inputs this edge fills, by name: where in this answer each one's value is, for any record of records. An input it doesn't fill is one with no default, yours to give or leave out, or a secret the node fills from the vault."""
+    example: Dict[str, str]
+    """The inputs for the first record that has them all, ready to send."""
+    keeps: List[NextKept]
+    """Every value the call sends as it was learned, in any step and wherever it sits: what stays the same whichever record it reads. From one list the node can't tell a word of the site's address from a value pinned to the record the route was learned on: judge them before you read a record by it."""
+
+
+class NextFitJoined(TypedDict):
+    fit: Literal["joined"]
+
+
+class NextFitNumber(TypedDict):
+    fit: Literal["number"]
+    width: int
+    """The same number written with this many digits, zeros in front; 0 for as few as it takes."""
+
+
+class NextFitPiece(TypedDict):
+    fit: Literal["piece"]
+    of: Union[NextFitPieceOfPath, NextFitPieceOfQuery]
+    """The field is a link to the route's address; the input is its piece here: the path piece at key (0 is the first after the host), or the query value named key."""
+
+
+NextFitPieceOfPath = TypedDict('NextFitPieceOfPath', {'in': 'Literal["path"]', 'key': 'int'})
+
+
+NextFitPieceOfQuery = TypedDict('NextFitPieceOfQuery', {'in': 'Literal["query"]', 'key': 'str'})
+
+
+_NextInputAnswerRequired = TypedDict('_NextInputAnswerRequired', {'in': 'Literal["answer"]', 'field': 'str'})
+NextInputAnswer = TypedDict('NextInputAnswer', {'fit': 'NextFit'}, total=False)  # and _NextInputAnswerRequired's
+
+
+_NextInputAskedRequired = TypedDict('_NextInputAskedRequired', {'in': 'Literal["asked"]', 'input': 'str'})
+NextInputAsked = TypedDict('NextInputAsked', {'fit': 'NextFit'}, total=False)  # and _NextInputAskedRequired's
+
+
+_NextInputRecordRequired = TypedDict('_NextInputRecordRequired', {'in': 'Literal["record"]', 'field': 'str'})
+NextInputRecord = TypedDict('NextInputRecord', {'fit': 'NextFit'}, total=False)  # and _NextInputRecordRequired's
+
+
+class NextKept(TypedDict):
+    step: int
+    """The call's step it is sent in, 0 for the first; the last is the one address names."""
+    at: Union[NextKeptAtPath, NextKeptAtQuery, NextKeptAtPart, NextKeptAtUrl]
+    """Where it sits: the path piece at key (0 is the first after the host), the query value, header or cookie named key, a JSON body's leaf at the pointer key (/listing), a form body's field named key, or a multipart part (its name, and the leaf's pointer inside it)."""
+    value: Optional[str]
+    """The value, written out for a constant piece of the path; null for one at a place the node never shows (a query, a body, a header, a cookie) and for one seen once (a nonce, a token)."""
+    learned: Literal["constant", "seen_once"]
+    """constant: the walk confirmed it is the call's own. seen_once: seen once with no source the walk shows; the site's, or that one sighting's."""
+
+
+NextKeptAtPart = TypedDict('NextKeptAtPart', {'in': 'Literal["part"]', 'key': 'List[str]'})
+
+
+NextKeptAtPath = TypedDict('NextKeptAtPath', {'in': 'Literal["path"]', 'key': 'int'})
+
+
+NextKeptAtQuery = TypedDict('NextKeptAtQuery', {'in': 'Literal["query", "header", "cookie", "json", "form"]', 'key': 'str'})
+
+
+NextKeptAtUrl = TypedDict('NextKeptAtUrl', {'in': 'Literal["url"]'})
 
 
 class NodeInfo(TypedDict):
@@ -1573,6 +1647,12 @@ DoResult = Union[DoResultCalled, DoResultNetwork, DoResultBrowse, DoResultPages]
 
 
 HandsInput = Union[HandsInputClick, HandsInputScroll, HandsInputText, HandsInputKey]
+
+
+NextFit = Union[NextFitJoined, NextFitNumber, NextFitPiece]
+
+
+NextInput = Union[NextInputRecord, NextInputAnswer, NextInputAsked]
 
 
 Retry = Literal["as_is", "check_first", "never"]

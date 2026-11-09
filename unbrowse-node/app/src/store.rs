@@ -367,6 +367,10 @@ pub struct Route {
     /// from the words.
     #[serde(default, skip_serializing_if = "Judged::is_empty")]
     pub judged: Judged,
+    /// The site's other routes whose answers list the values this route's inputs take (`feeds`): a search whose
+    /// records this route reads one of, by its slug. Each is read on its own: one this node can't read is passed over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::feeds::lenient")]
+    pub feeds: Vec<crate::feeds::Feed>,
     pub graph: Graph,
 }
 
@@ -576,6 +580,7 @@ impl Route {
             share: None,
             fields: Vec::new(),
             judged: Judged::default(),
+            feeds: Vec::new(),
             graph,
         })
     }
@@ -696,6 +701,9 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
         }
         route.judged = old.judged;
         route.write |= route.judged.writes;
+        // What lists the call's records is the site's, not the walk's: kept while each value it fills is still in the call.
+        let still = |f: &crate::feeds::Feed| f.binds.iter().all(|b| route.graph.steps.get(b.step).is_some_and(|s| s.fields.iter().any(|x| x.loc == b.at)));
+        route.feeds = old.feeds.into_iter().filter(still).collect();
     }
     write_route(&route)?;
     Ok((route, true))

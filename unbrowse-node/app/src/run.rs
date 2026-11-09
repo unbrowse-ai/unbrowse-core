@@ -44,6 +44,10 @@ pub struct CallResult {
     /// the list ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub more: Option<HashMap<String, String>>,
+    /// The site's other routes this answer feeds: each reads one of its records further, with a value from the field
+    /// named (`feeds`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next: Vec<crate::feeds::Next>,
     /// Whether the call opened the node's browser at all (a fresh session, a walled step or a signing page): the
     /// measure the browserless work is judged by. A warm route should answer with this false.
     #[serde(default)]
@@ -307,9 +311,27 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
     let mut learned_fields = None;
     let mut more = None;
+    let mut next = Vec::new();
     let (ok, data, error, whole) = match answer {
         Ok(v) => {
             let v = scrub.json(v);
+            // What the answer lists for the site's other routes to read further, read before it is cut to its fields,
+            // against what the call was asked. A secret the vault filled, and a file on this machine, are never among
+            // the values an edge is read from or kept against.
+            let asked: HashMap<String, String> = values
+                .iter()
+                .filter(|(k, v)| !route.inputs.iter().any(|i| (i.secret || i.file) && i.name == **k) && !filled.secrets.iter().any(|(s, _)| s == *v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            next = crate::feeds::follow(&route, &v, &asked);
+            // The address a route it feeds goes to, and what it keeps, write out values that route sends as learned:
+            // never a secret of the site's, said in them.
+            for n in &mut next {
+                n.address = scrub.text(&n.address);
+                for k in &mut n.keeps {
+                    k.value = k.value.as_deref().map(|v| scrub.text(v));
+                }
+            }
             more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
             // Fields chosen from an answer of another shape than this one (the page's state, before the page answered
             // with what it renders) name nothing here: they are chosen again. One a value's answer happens to lack (a
@@ -332,6 +354,16 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             } else {
                 route.fields.clone()
             };
+            // A list `next` reads further comes back whole: the caller's next step is to pick one of its records, by
+            // whatever it judges, and `next` points at its fields. The fields the routes it feeds read from outside any
+            // list (a company's number over its filings) come back too.
+            let mut defaults = defaults;
+            let outside = next.iter().flat_map(|n| n.inputs.values()).filter(|from| from["in"] == "answer").filter_map(|from| from["field"].as_str().map(String::from));
+            for f in crate::feeds::lists_read_further(&next).into_iter().chain(outside) {
+                if !defaults.contains(&f) {
+                    defaults.push(f);
+                }
+            }
             let (v, s) = unbrowse_learn::fields::shown(&v, &defaults, asked_for);
             let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
             shown = Some(s);
@@ -366,7 +398,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         tx: None,
         note: whole,
     });
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, session })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, next, browser: browser_used, session })
 }
 
 /// Whether a call of `route` may change the site: any step that writes makes it a write, as the client that runs it
@@ -732,7 +764,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, session: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, next: Vec::new(), browser: false, session: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
