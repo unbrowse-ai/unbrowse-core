@@ -372,13 +372,24 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
     });
     if needs {
         let document = page_document(trace, graph.page_origin.as_deref().unwrap_or_default());
+        // The page's code lives on the hosts its document names (its own, and the CDN its script tags point at). A
+        // lazy chunk the document never names directly (`list-store.js`) is on one of those hosts; carry the walk's
+        // scripts from there too, or the page's own loader cannot boot in the sandbox.
+        let page_host = graph.page_origin.as_deref().and_then(|o| url::Url::parse(o).ok()).and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+        let code_hosts: std::collections::HashSet<String> = scripts
+            .iter()
+            .filter(|(u, _)| document.is_some_and(|html| names(html, u)))
+            .filter_map(|(u, _)| url::Url::parse(u).ok().and_then(|x| x.host_str().map(String::from)))
+            .collect();
         let mut bytes: usize = kept.iter().map(|s| s.body.len()).sum();
         let mut boot: Vec<Script> = Vec::new();
         for (url, body) in &scripts {
             if kept.iter().any(|s| s.url == *url) || boot.iter().any(|s| s.url == *url) {
                 continue;
             }
-            if !document.is_some_and(|html| names(html, url)) || bytes + body.len() > SCRIPTS_CAP {
+            let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+            let page_code = !page_host.is_empty() && crate::identity::same_site(&host, &page_host);
+            if !(page_code || code_hosts.contains(&host)) || bytes + body.len() > SCRIPTS_CAP {
                 continue;
             }
             bytes += body.len();

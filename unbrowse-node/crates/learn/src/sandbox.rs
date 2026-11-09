@@ -53,6 +53,10 @@ const HARNESS: &str = r#"
 const fs = require('fs');
 const vm = require('vm');
 const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+// A real DOM, when one is configured (`UNBROWSE_DOM_MODULE`, the path to a module exporting `Window`): a page's
+// framework mounts only on a DOM that is one, and the hand-built shim is not. Optional: without it the shim runs.
+let HD = null;
+try { if (process.env.UNBROWSE_DOM_MODULE) HD = require(process.env.UNBROWSE_DOM_MODULE); } catch (e) { HD = null; }
 // A runtime takes its own time to start (a loaded machine, a cold module cache): the parent waits for this mark before
 // it starts the clock, so a slow start is not read as a page that said nothing.
 try { fs.writeFileSync('ready', '1'); } catch (e) {}
@@ -157,7 +161,9 @@ const bridge = (r) => new Promise((resolve) => {
   let buf = ''; let done = false;
   const finish = (v) => { if (!done) { done = true; try { s.destroy(); } catch (e) {} resolve(v); } };
   // A slow answer is not a failed one: the parent's own deadline bounds the run.
-  s.setTimeout(4000);
+  // A lazily loaded chunk may be hundreds of kilobytes over a fresh TLS handshake: give the line the settle budget,
+  // not four seconds, or a chunk the page needs reads as a failed load.
+  s.setTimeout(Math.max(10000, Number(spec.settleMs) || 0));
   s.on('connect', () => s.write(JSON.stringify(Object.assign({ token: spec.netToken }, r)) + '\n'));
   s.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) { let v = null; try { v = JSON.parse(buf.slice(0, i)); } catch (e) {} finish(v); } });
   s.on('timeout', () => finish(null));
@@ -186,7 +192,10 @@ const chunk = async (what) => {
   let src = carried.get(abs);
   if (src == null) {
     const r = await bridge({ method: 'GET', url: abs, headers: {}, body: null });
-    if (!r || !r.status) throw new Error('import failed: ' + what);
+    if (!r || !r.status) {
+      try { console.error('unbrowse: chunk ' + abs + ' failed: ' + ((r && r.error) || 'no answer')); } catch (e) {}
+      throw new Error('import failed: ' + what);
+    }
     src = String(r.body || '');
   }
   const before = {};
@@ -526,7 +535,7 @@ const create = (tag) => {
   e.tagName = name; e.nodeName = name; e.nodeType = 1;
   return e;
 };
-const g = {
+let g = {
   console: { log: noop, warn: noop, error: noop, info: noop, debug: noop },
   require, Buffer,
   setTimeout: (f, ms) => setTimeout(f, Math.min(Number(ms) || 0, spec.settleMs)), clearTimeout, setInterval: () => 0, clearInterval: noop, queueMicrotask,
@@ -612,6 +621,33 @@ const g = {
   matchMedia: () => ({ matches: false, addListener: noop, removeListener: noop, addEventListener: noop, removeEventListener: noop }),
 };
 g.window = g; g.self = g; g.globalThis = g; g.top = g; g.parent = g; g.frames = g; g.document.defaultView = g;
+if (HD) {
+  try {
+    const w = new HD.Window({ url: spec.pageUrl });
+    w.document.write(spec.html || '');
+    w.fetch = g.fetch;
+    w.XMLHttpRequest = g.XMLHttpRequest;
+    const nav = w.navigator;
+    const navProps = { userAgent: F.ua || nav.userAgent, language: F.lang || nav.language, languages: F.langs || nav.languages, platform: F.platform || nav.platform, vendor: F.vendor || nav.vendor, hardwareConcurrency: F.cores || nav.hardwareConcurrency, maxTouchPoints: F.touch || nav.maxTouchPoints };
+    for (const k of Object.keys(navProps)) { try { Object.defineProperty(nav, k, { configurable: true, get: () => navProps[k] }); } catch (e) {} }
+    for (const k of ['width', 'height', 'availWidth', 'availHeight', 'colorDepth', 'pixelDepth']) {
+      const v = F.screen && F.screen[k];
+      if (v !== undefined) { try { Object.defineProperty(w.screen, k, { configurable: true, get: () => v }); } catch (e) {} }
+    }
+    for (const k of Object.keys(spec.localStorage || {})) { try { w.localStorage.setItem(k, spec.localStorage[k]); } catch (e) {} }
+    for (const k of Object.keys(spec.sessionStorage || {})) { try { w.sessionStorage.setItem(k, spec.sessionStorage[k]); } catch (e) {} }
+    if (spec.cookies) { try { w.document.cookie = spec.cookies; } catch (e) {} }
+    // The harness's own capabilities (recording fetch/XHR, hashes, timers, our console) go onto the real window; the
+    // page's scripts and bare globals then share one global object, as in a browser.
+    for (const k of Object.keys(g)) {
+      if (!(k in w)) { try { w[k] = g[k]; } catch (e) {} }
+    }
+    w.crypto = g.crypto; w.Buffer = g.Buffer; w.console = g.console;
+    w.window = w; w.self = w; w.globalThis = w; w.top = w; w.parent = w; w.frames = w;
+    w.document.defaultView = w;
+    g = w;
+  } catch (e) { errors += 1; if (errs.length < 8) errs.push('dom: ' + String((e && e.message) || e)); }
+}
 g.Storage.prototype = { getItem: () => null, setItem: noop, removeItem: noop, clear: noop, key: () => null, length: 0 };
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;
@@ -777,7 +813,7 @@ const canvasEl = () => { const c = el(); c.width = 300; c.height = 150; c.getCon
 const create = (tag) => { const e = String(tag).toLowerCase() === 'canvas' ? canvasEl() : el(); e.tagName = String(tag).toUpperCase(); e.nodeName = e.tagName; e.nodeType = 1; return e; };
 const storeOf = (seed) => ({ getItem: (k) => (seed[String(k)] === undefined ? null : String(seed[String(k)])), setItem: (k, v) => { seed[String(k)] = String(v); }, removeItem: (k) => { delete seed[String(k)]; }, clear: () => { for (const k of Object.keys(seed)) delete seed[k]; }, key: () => null, length: 0 });
 const out = { ok: false, value: null, error: '' };
-const g = {
+let g = {
   ctx,
   crypto: safeCrypto,
   require: (name) => {
@@ -1109,7 +1145,12 @@ fn answer(line: &str, token: &str, net: &mut Net<'_>) -> String {
             "body": ex.response_body.unwrap_or_default(),
         })
         .to_string(),
-        Err(why) => serde_json::json!({ "status": 0, "headers": [], "body": "", "error": why }).to_string(),
+        Err(why) => {
+            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                eprintln!("   [sign] the page asked {}: {why}", req.url);
+            }
+            serde_json::json!({ "status": 0, "headers": [], "body": "", "error": why }).to_string()
+        }
     }
 }
 
