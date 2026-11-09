@@ -716,7 +716,7 @@ impl RouteClient {
             page_read: std::cell::Cell::new(false),
             sandbox_off: std::cell::Cell::new(false),
             sandbox_pages: std::cell::RefCell::new(HashMap::new()),
-            signing_targets: graph.steps.iter().filter(|s| s.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed))).map(|s| {
+            signing_targets: graph.steps.iter().filter(|s| s.is_page_signed()).map(|s| {
                 // The path is what a recorded call is keyed by; the step's query may hold `{loc}` holes, which no URL
                 // parser accepts, so the hole text is removed before the path is read.
                 let mut clean = String::new();
@@ -1450,8 +1450,10 @@ fn carry_inputs(old: &Graph, new: &mut Graph) -> bool {
         }
     }
     // What the walk read at a place the caller fills is the caller's now: a value only the page could make, or one seen
-    // once, no longer stands there.
-    n.needs_browser = n.fields.iter().any(|f| f.class == crate::graph::Class::Computed);
+    // once, no longer stands there. The marker is recomputed from what is left, never from the old step's flag.
+    let signed = n.page_signed || n.fields.iter().any(|f| matches!(f.class, crate::graph::Class::Script { .. } | crate::graph::Class::Computed));
+    n.page_signed = signed;
+    n.needs_browser = signed;
     new.provisional = new.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, crate::graph::Class::Unconfirmed { .. }));
     true
 }
@@ -2388,6 +2390,8 @@ mod tests {
             }
         }
         let step = |exchange: usize, url: &str, foreign: bool| crate::graph::Step {
+            page_signed: false,
+            page_producers: Vec::new(),
             exchange,
             method: "GET".into(),
             status: 200,
@@ -2524,6 +2528,8 @@ mod tests {
 
     fn session_step_route(step: impl FnOnce(&mut crate::graph::Step)) -> Graph {
         let plain = |exchange: usize, method: &str, url: &str| crate::graph::Step {
+            page_signed: false,
+            page_producers: Vec::new(),
             exchange,
             method: method.into(),
             status: 200,

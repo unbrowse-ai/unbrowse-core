@@ -559,7 +559,7 @@ impl Route {
             root,
             inputs,
             steps: graph.steps.len(),
-            browser_assisted: graph.steps.iter().any(|s| s.needs_browser),
+            browser_assisted: graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed()),
             paging: None,
             tried_page: false,
             page_tries: PageTries::default(),

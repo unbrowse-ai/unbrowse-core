@@ -500,7 +500,7 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
         // The body says what its own walk read, whoever runs it: the mark a fetching node puts on someone else's steps
         // (`Step::foreign`) is that node's, never part of the body, so a body made again is the same bytes.
         write: route.graph.steps.iter().any(|s| unbrowse_learn::ledger::writes_as(s, false)) || route.judged.writes,
-        browser_assisted: route.graph.steps.iter().any(|s| s.needs_browser),
+        browser_assisted: route.graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed()),
         steps,
     };
     // A listed body is checked by every node that fetches it as someone else's code, so it is held to that rule here,
@@ -765,6 +765,8 @@ fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result
         .iter()
         .zip(bodies)
         .map(|(s, body)| Step {
+            page_signed: false,
+            page_producers: Vec::new(),
             exchange: s.exchange,
             method: s.method.clone(),
             status: s.status,
@@ -1365,6 +1367,8 @@ mod tests {
     #[test]
     fn a_route_shares_an_account_key_as_a_parameter() {
         let step = unbrowse_learn::Step {
+            page_signed: false,
+            page_producers: Vec::new(),
             exchange: 0,
             method: "GET".into(),
             status: 200,
@@ -1406,6 +1410,8 @@ mod tests {
     #[test]
     fn a_shared_route_goes_only_to_its_own_site() {
         let step = |url: &str| unbrowse_learn::Step {
+            page_signed: false,
+            page_producers: Vec::new(),
             exchange: 0,
             method: "GET".into(),
             status: 200,

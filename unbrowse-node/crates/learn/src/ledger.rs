@@ -308,6 +308,8 @@ mod tests {
 
     fn step(n: usize, method: &str, url: &str, sets_cookie: bool) -> Step {
         Step {
+            page_signed: false,
+            page_producers: Vec::new(),
             exchange: n,
             method: method.into(),
             status: 200,

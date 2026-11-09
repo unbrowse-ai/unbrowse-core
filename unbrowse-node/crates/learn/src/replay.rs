@@ -288,7 +288,7 @@ pub fn replay_reseeded(
         // A write the site may hold is never sent again, stale or not.
         Err(e) if e.is_stale() && root >= 1 && root <= graph.steps.len() && ledger.sent_nothing() => {
             let step = &graph.steps[root - 1];
-            let bridged = graph.page.is_some() && step.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed));
+            let bridged = graph.page.is_some() && step.is_page_signed();
             let values = realize(graph, root, step, inputs, fetch, &HashMap::new(), &fresh_values(graph), bridged)?;
             let url = request_url(step, &values)?;
             let mut headers: Vec<(String, String)> = Vec::new();
@@ -389,8 +389,7 @@ pub fn replay_ledgered(
             responses.insert(step.exchange, ex);
             continue;
         }
-        let bridged = graph.page.is_some()
-            && step.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed));
+        let bridged = graph.page.is_some() && step.is_page_signed();
         let values = match realize(graph, n, step, inputs, fetch, &responses, &fresh, bridged) {
             Ok(values) => values,
             // A call the route can't put together — a value from the page the plain fetch doesn't hold — is the page's
@@ -486,8 +485,9 @@ pub fn replay_ledgered(
         // value whose producer the walk named (`Class::Script`) and one it couldn't place (`Class::Computed`): the
         // page makes the call either way. A transport with no bridge says so, and the step goes to the browser, as a
         // computed value always has.
-        let unplaced = step.fields.iter().find(|f| f.class == Class::Computed).map(|f| f.loc.clone());
-        let script_signed = unplaced.is_some() || step.fields.iter().any(|f| matches!(f.class, Class::Script { .. }));
+        // The page's own request is this step's request. `is_page_signed` covers both the step marker and the
+        // Script/Computed fields older routes carry; the page's call is authoritative either way.
+        let script_signed = step.is_page_signed();
         if script_signed {
             match fetch.sign_request(&req, inputs) {
                 Some(signed) => {
@@ -513,9 +513,7 @@ pub fn replay_ledgered(
                         eprintln!("   [replay] step {} {} is not one the page makes: skipped, nothing reads it", n + 1, req.url.path());
                         continue;
                     }
-                    let loc = unplaced
-                        .or_else(|| step.fields.iter().find(|f| matches!(f.class, Class::Script { .. })).map(|f| f.loc.clone()))
-                        .unwrap_or(Loc::Url);
+                    let loc = step.page_producers.first().map(|p| p.loc.clone()).unwrap_or(Loc::Url);
                     return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
                 }
             }
@@ -1457,6 +1455,29 @@ mod signing_tests {
         assert_eq!(types, vec!["text/event-stream"], "{:?}", sent[0].headers);
     }
 
+    /// The same, from the step-level marker: a route learned after the change has `page_signed` and its producers, not
+    /// a field per header. Replay asks the bridge for the page's request on the marker alone.
+    #[test]
+    fn a_page_signed_step_is_signed_from_the_marker() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{
+                "exchange": 0, "method": "POST", "status": 200,
+                "url": "https://shop.example/api/search", "needs_browser": true,
+                "page_signed": true,
+                "page_producers": [{ "loc": { "in": "header", "key": "x-sig" }, "producer": { "script": "https://cdn.shop.example/app.js", "at": 42 } }],
+                "fields": [{ "loc": { "in": "header", "key": "content-type" }, "class": "constant", "value": "application/json" }]
+            }],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut bridge = Signs { seen: RefCell::new(vec![]), signed: RefCell::new(vec![]) };
+        replay(&graph, &HashMap::new(), &mut bridge).unwrap();
+        assert_eq!(bridge.signed.borrow().len(), 1, "the marker asks the bridge once");
+        let sent = bridge.seen.borrow();
+        assert_eq!(sent.len(), 1, "the call was sent plain");
+        assert_eq!(sent[0].headers.iter().find(|(k, _)| k == "x-sig").map(|(_, v)| v.as_str()), Some("sig-of-POST"));
+    }
+
     /// A transport with no signing bridge says so, and the step goes to the browser exactly as a computed value always
     /// did: nothing about a route learned on a signed call changes for a runner that cannot run its producer.
     #[test]
@@ -1699,6 +1720,8 @@ mod rekey_tests {
         use crate::graph::{Body, Field, Step};
         let piece = |pointer: &str, from: usize, len: usize| Field { loc: Loc::Json(pointer.into()), class: Class::Piece { input: "dateTime".into(), from, len } };
         let step = Step {
+            page_signed: false,
+            page_producers: Vec::new(),
             exchange: 0, method: "POST".into(), status: 200, url: "https://book.example/api/availability".into(),
             fields: vec![piece("/date", 0, 10), piece("/time", 11, 5)],
             body: Some(Body::Json { template: serde_json::json!({"date": null, "time": null}), types: [("/date", "string"), ("/time", "string")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }),
@@ -1727,6 +1750,8 @@ mod rekey_tests {
         let held = |loc: Loc, sits: &str, written| Held { loc, input: "q".into(), sits: sits.into(), written };
         let constant = |loc: Loc, value: &str| crate::graph::Field { loc, class: Class::Constant { value: value.into(), origin: None } };
         let step = Step {
+            page_signed: false,
+            page_producers: Vec::new(),
             exchange: 0,
             method: "GET".into(),
             status: 200,
@@ -1765,6 +1790,8 @@ mod rekey_tests {
         use crate::graph::{Body, Class, Field, Step};
         let value = |loc: Loc| Field { loc, class: Class::Input { name: "restaurantIds".into(), secret: false, default: None, optional: false } };
         let step = |body: Body, fields: Vec<Field>| Step {
+            page_signed: false,
+            page_producers: Vec::new(),
             exchange: 0, method: "POST".into(), status: 200, url: "https://book.example/api".into(), fields, body: Some(body),
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
         };
@@ -1788,6 +1815,8 @@ mod rekey_tests {
         use crate::graph::{Body, Class, Field, Step};
         let optional = |loc: Loc, name: &str| Field { loc, class: Class::Input { name: name.into(), secret: false, default: None, optional: true } };
         let step = |body: Option<Body>, fields: Vec<Field>| Step {
+            page_signed: false,
+            page_producers: Vec::new(),
             exchange: 0, method: "POST".into(), status: 200, url: "https://shop.example/api".into(), fields, body,
             response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
         };

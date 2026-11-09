@@ -312,9 +312,18 @@ SDK whose value arrives from DOM/iframe/canvas work. It is not produced even wit
 (`read_global` answers nothing), so it is not a value a synchronous program can carry.
 
 But the page's own signed call **omits both headers** and the site answers (`browser: false`, prices returned). So
-those two fields are not values of that call: a learn-time pass should drop a header the page's own signed call does
-not carry, and the scripts it was keeping for it. The remaining page fields (`x-ctx-user-recognize`, `x-ctx-ubt-vid`,
-`x-ctx-wclient-req`) are carried by the signed call and still need producers or the same proof.
+those two fields are not values of that call at all.
+
+**That is now the model, not a pruning pass.** A page-made value is a property of the **step**, never a field the route
+sends: `Step.page_signed` says the page's own request is this step's request, and `Step.page_producers` keeps where
+the page's code wrote each value as evidence. `discover` emits the marker instead of per-header `Class::Script` fields;
+`replay` asks the transport for the page's request on the marker. There is nothing to reconcile and no pass: a header
+the page's call omits is simply not sent, and a header it carries is the page's own. Routes learned before the marker
+keep working (`is_page_signed` reads their `Script`/`Computed` fields the same way).
+
+Measured on a copy of the Trip route with **no Script fields** — only `page_signed` and two producers per step: both
+calls sign from one boot, `browser: false`, prices returned. The graph now describes what the route sends, not what
+the page did.
 
 Also fixed and gated: **a heal carries the page it boots the scripts on** (`a_heal_keeps_the_page_it_boots_the_scripts_on`).
 A rebuilt chain used to lose `page`/`page_origin`, so a route that drifted fell to the browser even with the producer in
