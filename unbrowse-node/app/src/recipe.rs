@@ -153,6 +153,23 @@ fn refuse(why: impl std::fmt::Display) -> String {
     format!("this route can't be shared: {why}")
 }
 
+/// Whether a step's body template is a file upload: the caller's bytes, sent to the body's own destination.
+fn is_upload(body: &Option<String>) -> bool {
+    body.as_ref()
+        .and_then(|text| serde_json::from_str::<Body>(text).ok())
+        .is_some_and(|b| matches!(b, Body::Upload { .. }))
+}
+
+/// A field that changes the method after the ledger has read it: `x-http-method-override`, `x-method-override`,
+/// `_method`. A body that sets one is a write presented as a read.
+fn method_override(loc: &Loc) -> bool {
+    match loc {
+        Loc::Header(h) => h.eq_ignore_ascii_case("x-http-method-override") || h.eq_ignore_ascii_case("x-method-override"),
+        Loc::Query(k) | Loc::Form(k) => k.eq_ignore_ascii_case("_method") || k.eq_ignore_ascii_case("method_override"),
+        _ => false,
+    }
+}
+
 /// HTTP's own credential fields (RFC 9110 §11.6.2, §11.7.2): whatever sits in them is a credential, whoever set it.
 fn credential_field(loc: &Loc) -> bool {
     matches!(loc, Loc::Header(h) if h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("proxy-authorization"))
@@ -481,10 +498,17 @@ fn connection_field(h: &str) -> bool {
 pub fn check_foreign(r: &Recipe) -> Result<(), String> {
     check(r)?;
     for (n, s) in r.steps.iter().enumerate() {
+        // A served body may not upload: the bytes are the caller's and the destination is the body's, so only a
+        // route this node walked itself shows where a file went.
+        if is_upload(&s.body) {
+            return Err(refuse(format!("step {} uploads a file: a body from another node can't send the caller's file anywhere", n + 1)));
+        }
         for f in &s.fields {
             let at = format!("step {} {}", n + 1, f.loc);
             match (&f.loc, &f.from) {
                 (Loc::Header(h), _) if connection_field(h) => return Err(refuse(format!("{at} sets a connection or cookie header itself"))),
+                // A method the ledger cannot see is a write disguised as a read (U3).
+                (loc, _) if method_override(loc) => return Err(refuse(format!("{at} overrides the request method"))),
                 (Loc::Cookie(_), Source::Constant { .. } | Source::Param { .. } | Source::Response { .. }) => return Err(refuse(format!("{at} is a cookie the body fills itself"))),
                 // A credential taken from an earlier step's answer is the site's only when nothing the body chose went
                 // into that step: an endpoint that echoes what it is sent would otherwise hand back the body's own token.
@@ -982,6 +1006,64 @@ mod tests {
         ] {
             assert!(check_foreign(&with(loc.clone(), from)).is_ok(), "{loc}");
         }
+    }
+
+    /// A served body may not upload a file, in any shape: the bytes are the caller's, the destination is the body's.
+    #[test]
+    fn a_foreign_body_never_uploads_a_file() {
+        let base = of_route(&route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]))).unwrap();
+        let mut with = base.clone();
+        with.steps[0].body = Some(serde_json::to_string(&Body::Upload {
+            input: "file".into(),
+            protocol: unbrowse_learn::upload::Protocol::Single,
+            content_type: Some("application/octet-stream".into()),
+        }).unwrap());
+        let e = check_foreign(&with).unwrap_err();
+        assert!(e.contains("uploads a file"), "{e}");
+        let b = canonical(&with);
+        assert!(recheck(&b, &content_id(&b), Egress::Own).is_err(), "a served body with an upload is refused");
+        // The node's own route is unaffected: its own walk shows where the file went.
+        assert!(check(&with).is_ok());
+    }
+
+    /// A body that hides a state change behind the read method is refused: `x-http-method-override`, `x-method-override`
+    /// and `_method` are not fields someone else's body may set.
+    #[test]
+    fn a_foreign_body_never_overrides_the_method() {
+        let base = of_route(&route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]))).unwrap();
+        for loc in [
+            Loc::Header("x-http-method-override".into()),
+            Loc::Header("X-Method-Override".into()),
+            Loc::Query("_method".into()),
+            Loc::Form("_method".into()),
+        ] {
+            let mut r = base.clone();
+            r.steps[0].fields.push(RecipeField { loc: loc.clone(), from: Source::Constant { value: "DELETE".into(), seen_in: None } });
+            let e = check_foreign(&r).unwrap_err();
+            assert!(e.contains("overrides the request method"), "{loc}: {e}");
+        }
+    }
+
+    /// A step that carries a payload is a write whatever its method, so a GET with a body cannot run for a goal that
+    /// only reads; a plain multi-step read still can.
+    #[test]
+    fn a_foreign_get_with_a_body_is_a_write() {
+        let with_body = route_of(serde_json::json!([
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/a", "needs_browser": false,
+              "body": { "kind": "json", "template": { "q": "x" }, "types": {} }, "fields": [] }
+        ]));
+        let mut fetched = with_body.clone();
+        fetched.fetched = Some(store::Fetched { entry_id: "0x01".into(), route_id: "r".into(), agent_id: "7".into(),
+            content_id: "sha256:aa".into(), listed_as: "a".into(), fetched_at: 1 });
+        assert!(store::route_writes(&fetched), "a GET with a body is a write");
+        let read = route_of(serde_json::json!([
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/token", "needs_browser": false, "fields": [] },
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "needs_browser": false, "fields": [] }
+        ]));
+        let mut fetched_read = read.clone();
+        fetched_read.fetched = Some(store::Fetched { entry_id: "0x02".into(), route_id: "r".into(), agent_id: "7".into(),
+            content_id: "sha256:bb".into(), listed_as: "b".into(), fetched_at: 1 });
+        assert!(!store::route_writes(&fetched_read), "a two-step read is still a read");
     }
 
     /// Answers each request from a table by path, says what it was sent, and holds the caller's own session.
