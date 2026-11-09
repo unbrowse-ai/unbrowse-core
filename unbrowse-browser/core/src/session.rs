@@ -196,12 +196,13 @@ mod tests {
         assert_eq!(next_after_refusal(&MintOptions::default(), "refused"), Next::Person);
     }
 
-    /// The clean browser is asked only of a site that refused: what it finds decides who keeps the profile, and a page
-    /// that never answered (slow, unreachable, a browser that stopped talking) says nothing about the profile.
+    /// A page that never answered (slow, unreachable, a challenge vendor holding the document) says nothing about the
+    /// profile on its own, so the first ask is a window in the same profile. A page that then refuses may have set a
+    /// cookie it judges on the next ask, so the same profile is not asked a third time: the window carries nothing.
     #[test]
-    fn a_page_that_never_answered_is_not_asked_of_a_clean_browser() {
+    fn a_page_that_never_answered_is_asked_in_a_window_then_a_window_that_remembers_nothing() {
         let warm = MintOptions { profile: Some("/tmp/site-profile".into()), ..Default::default() };
-        assert_eq!(next_after_refusal(&warm, "loading"), Next::Window);
+        assert_eq!(next_after_refusal(&warm, "loading"), Next::WindowClean);
         assert_eq!(next_after_refusal(&MintOptions { windowless: true, ..warm.clone() }, "loading"), Next::Stop);
         // Past a real refusal the clean browser stands in for the remembered one, and it is that refusal it answers.
         let clean = MintOptions { adopt: Some("/tmp/site-profile".into()), ..warm };
@@ -621,6 +622,16 @@ fn try_control(tried: &[String], undo: Option<&str>, home: Option<&str>) -> Stri
 // A document the browser never received is not a page at all: Chrome answers an
 // address it could not reach with its own error page, which has a body and a
 // complete readyState, and nothing on it was written by the site.
+/// How many browsers one walk may ask the site in: the remembered one, one that remembers nothing, a window, and a
+/// window that remembers nothing. A site that refuses all four has answered in every browser the walk can be, and
+/// asking again is the loop the retries exist to end.
+const ASKS: u8 = 4;
+
+/// How long a challenge that is showing gets to clear itself: a page's settle is the walk's clock, but a door runs
+/// its own script and reloads when it passes, and a real browser (headed, with an accepted profile) often needs
+/// 15–20 s. Waiting the settle window instead harvests the challenge.
+const DOOR_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
 const PAGE_STATE: &str = r#"(() => {
   if (document.querySelector('#main-frame-error')) return 'loading';
   const nav = performance.getEntriesByType('navigation')[0];
@@ -631,7 +642,14 @@ const PAGE_STATE: &str = r#"(() => {
   const verdict = /access denied|you have been blocked|request blocked|too many requests|forbidden/.test(title);
   // Words and scripts that ask for an act are a door on their own; a widget is
   // one only where the site is refusing, and only if a person could meet it.
-  const asks = !!window._cf_chl_opt
+  // Cloudflare's bot management puts `_cf_chl_opt` on every page it protects,
+  // passed or not, so its mere presence is not a challenge: the challenge
+  // config (`cType`, `cRay`, `cvId`) and the challenge's own DOM are. A passed
+  // page that carried the object was read as a door and never walked.
+  const chl = window._cf_chl_opt;
+  const cfConfig = !!chl && (typeof chl.cType === 'string' || typeof chl.cRay === 'string' || chl.cvId !== undefined);
+  const cfStage = !!document.querySelector('#challenge-stage, #challenge-running, #challenge-body-text, #cf-challenge-running, #cf-challenge-stage, .cf-browser-verification');
+  const asks = cfConfig || cfStage
     || /just a moment|human verification|performing security verification/.test(title)
     || /performing security verification|verify you are human|verify you’re a human/.test(text);
   if (asks) return 'challenge';
@@ -684,6 +702,10 @@ enum Next {
     /// Ask with a window in this same profile. The page never answered, so what the browser remembers isn't in
     /// question and no other browser is owed its place; only the lack of a window is left to change.
     Window,
+    /// Ask with a window in a browser that remembers nothing. A page that never answered may still have set a cookie
+    /// it judges on the next ask (a challenge vendor's id): the same profile carries it into the window and is
+    /// refused again. This is the last ask: a window on a browser that carries nothing.
+    WindowClean,
     /// Nothing is left that may be asked: the last browser the walk can be has a window, and the owner keeps windows off.
     Stop,
 }
@@ -708,7 +730,7 @@ fn next_after_refusal(opts: &MintOptions, state: &str) -> Next {
     let remembers = matches!(&opts.profile, Some(_)) && opts.adopt.is_none();
     match (remembers, site_refused(state), opts.windowless) {
         (true, true, _) => Next::Clean,
-        (true, false, false) => Next::Window,
+        (true, false, false) => Next::WindowClean,
         (false, _, false) => Next::Person,
         (_, _, true) => Next::Stop,
     }
@@ -864,6 +886,15 @@ const IN_FLIGHT_GRACE: std::time::Duration = std::time::Duration::from_millis(5_
 /// finishes never keeps a browser running forever; attached browsers are always
 /// left under their original owner's control.
 pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
+    // How many browsers one walk may ask the site in: the remembered one, one that remembers nothing, a window, and a
+    // window that remembers nothing. A site that refuses all four has answered in every browser the walk can be, and
+    // asking again is the loop the door wait and the retries exist to end.
+    mint_at(opts, 0).await
+}
+
+/// [`mint`] with the asks it has already made: a recursive walk counts them, so a site that keeps refusing ends in an
+/// answer instead of a new browser.
+async fn mint_at(opts: MintOptions, asked: u8) -> Result<MintedSession, String> {
     use crate::cdp::chrome::{launch_chrome, LaunchOptions};
     use crate::cdp::client::CdpClient;
 
@@ -977,7 +1008,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         return Err("no attachable page target".to_string());
     }
 
-    let walked = walk_tab(&client, &session_id, &mut chrome, &opts).await;
+    let walked = walk_tab(&client, &session_id, &mut chrome, &opts, asked).await;
     // The tab the walk opened in someone else's browser closes with the walk: a burst of walks must not leave a tab
     // each. Only a door left for a person to pass keeps its tab open: a plain refusal or a page that never answered
     // shows them nothing to do.
@@ -1066,6 +1097,7 @@ async fn walk_tab(
     session_id: &String,
     chrome: &mut Option<crate::cdp::chrome::ChromeProcess>,
     opts: &MintOptions,
+    asked: u8,
 ) -> Result<MintedSession, String> {
     // A walk with the network off would land with no calls and say nothing of why.
     client
@@ -1202,15 +1234,23 @@ async fn walk_tab(
     // Wait for the door, not for the clock: a challenge page runs its own
     // script and reloads when it passes, so a fixed wait harvests the
     // challenge. Poll the document until it is no longer a challenge (or the
-    // caller's settle time runs out), and only then harvest.
-    let pass_deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
+    // caller's settle time runs out), and only then harvest. A challenge gets
+    // a door's own budget: a non-interactive check that resolves on its own
+    // takes far longer than a page's settle (a headed browser often needs
+    // 15–20 s), and reading it at the settle window harvests the challenge.
+    // A refusal is the site's answer already, and waiting changes nothing.
+    let settled_at = tokio::time::Instant::now() + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
+    let door_deadline = tokio::time::Instant::now() + DOOR_WAIT;
+    let mut pass_deadline = settled_at;
     loop {
         if tokio::time::Instant::now() >= pass_deadline || events.line_closed() {
             break;
         }
-        if page_state(&client, &session_id).await == "ready" {
-            break;
+        match page_state(&client, &session_id).await.as_str() {
+            "ready" => break,
+            "refused" => break,
+            "challenge" => pass_deadline = pass_deadline.max(door_deadline),
+            _ => {}
         }
         match cast.as_mut() {
             Some(c) => c.pump(&client, &session_id, std::time::Duration::from_millis(400)).await,
@@ -1452,6 +1492,10 @@ async fn walk_tab(
                 let endpoint = c.ws_url.clone();
                 c.preserve_until_closed();
                 format!("browser left open for verification; reconnect at {endpoint}")
+            } else if asked >= ASKS {
+                // Every browser the walk can be has asked: this is the site's answer, not another question.
+                drop(c);
+                "the walk asked in every browser it can be and the site refused them all".to_string()
             } else {
                 drop(c);
                 match next_after_refusal(opts, &state) {
@@ -1470,7 +1514,7 @@ async fn walk_tab(
                         retry.profile = Some(clean.clone());
                         retry.adopt = Some(remembered);
                         let throwaway = Throwaway(Some(clean));
-                        let walked = Box::pin(mint(retry)).await;
+                        let walked = Box::pin(mint_at(retry, asked + 1)).await;
                         // This browser was refused and closed. Even when the
                         // walk goes on to leave a *headed* browser open for a
                         // person, that is another browser and another profile:
@@ -1502,7 +1546,7 @@ async fn walk_tab(
                             retry.profile = Some(clean.clone());
                             retry.adopt = Some(remembered);
                             let throwaway = Throwaway(Some(clean));
-                            let walked = Box::pin(mint(retry)).await;
+                            let walked = Box::pin(mint_at(retry, asked + 1)).await;
                             // A refusal that ends the walk left no memory worth
                             // keeping; one left open for a person keeps its
                             // profile for whatever they finish there.
@@ -1511,9 +1555,26 @@ async fn walk_tab(
                             }
                             return walked;
                         }
-                        return Box::pin(mint(retry)).await;
+                        return Box::pin(mint_at(retry, asked + 1)).await;
                     }
-                    Next::Window => return Box::pin(mint(MintOptions { headed: true, ..opts.clone() })).await,
+                    Next::WindowClean => {
+                        let remembered = opts.adopt.clone().or_else(|| opts.profile.clone()).unwrap_or_default();
+                        // A window on a browser that carries nothing, opened beside the profile it may replace.
+                        let clean = fresh_beside(&remembered);
+                        let mut retry = opts.clone();
+                        retry.headed = true;
+                        retry.profile = Some(clean.clone());
+                        retry.adopt = opts.adopt.clone().or_else(|| opts.profile.clone());
+                        let throwaway = Throwaway(Some(clean));
+                        let walked = Box::pin(mint_at(retry, asked + 1)).await;
+                        // A refusal that ends the walk left no memory worth keeping; one left open for a person
+                        // keeps its profile for whatever they finish there.
+                        if !walked.as_ref().is_err_and(|e| !e.contains("browser left open")) {
+                            throwaway.keep();
+                        }
+                        return walked;
+                    }
+                    Next::Window => return Box::pin(mint_at(MintOptions { headed: true, ..opts.clone() }, asked + 1)).await,
                     Next::Stop if site_refused(&state) => "the browser is closed: only a window could ask again, and the owner keeps windows off".to_string(),
                     Next::Stop => "the page never answered, so the site refused nothing: the browser is closed and its profile stays as it was".to_string(),
                 }
