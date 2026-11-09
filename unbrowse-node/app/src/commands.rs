@@ -556,6 +556,15 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, _| Box::pin(async move { out(owner_nodes::to_sign(node).await?) }),
     },
     OwnerCommand {
+        name: "listings_sign",
+        description: "Has the owner's wallet sign the listings listings_to_sign names, as it sends its grants: opens the sign-in page in the owner's browser in its signing mode, where the wallet's provider signs each one, and takes each signature back through the site's relay. The node keeps only the wallet's own signature. Up to 8 a page; answers the page's url and how many it asks.",
+        input: none,
+        returns: || r("ListingsSign"),
+        sdk_ts: "listingsSign",
+        sdk_py: "listings_sign",
+        run: |node, _| Box::pin(async move { out(link::sign_listings(node).await?) }),
+    },
+    OwnerCommand {
         name: "listing_sign",
         description: "Hands the node the owner's wallet's signature of a listing listings_to_sign names, by its id. The node takes only the wallet's own signature, never an agent key's or anyone else's, then puts the listing under a root and spreads it under the wallet's identity. Signing sends no transaction.",
         input: || args(json!({ "id": s(), "signature": s() }), &["id", "signature"]),
@@ -1541,6 +1550,7 @@ mod tests {
             ("collect_earnings", "writes to the chain"),
             ("wallet_renew", "opens the owner's browser"),
             ("listings_to_sign", "reads the chain (checked in owner_nodes' Anvil test)"),
+            ("listings_sign", "opens the owner's browser"),
             ("listing_sign", "reads and writes the chain (checked in owner_nodes' Anvil test)"),
             ("owner_nodes", "reads the chain"),
             ("fraud_commit", "writes to the chain"),

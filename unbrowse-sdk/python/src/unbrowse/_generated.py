@@ -834,6 +834,12 @@ class ListingToSign(TypedDict):
     typed_data: Dict[str, Any]
 
 
+class ListingsSign(TypedDict):
+    url: Optional[str]
+    opened: bool
+    asked: int
+
+
 class _LoginRequired(TypedDict):
     ref: str
     site: str
@@ -1386,7 +1392,7 @@ class ShareStandingFailed(TypedDict):
 
 
 class ShareStandingListed(TypedDict):
-    why: Literal["listed", "off", "opted_out", "not_run_yet", "queued", "preview"]
+    why: Literal["listed", "off", "opted_out", "not_run_yet", "queued", "preview", "unsigned"]
 
 
 class ShareStandingLocal(TypedDict):
@@ -1907,6 +1913,10 @@ class OwnerCommands:
     def listing_sign(self, id: str, signature: str) -> ListingSigned:
         """Hands the node the owner's wallet's signature of a listing listings_to_sign names, by its id. The node takes only the wallet's own signature, never an agent key's or anyone else's, then puts the listing under a root and spreads it under the wallet's identity. Signing sends no transaction."""
         return self.command("listing_sign", {"id": id, "signature": signature})
+
+    def listings_sign(self) -> ListingsSign:
+        """Has the owner's wallet sign the listings listings_to_sign names, as it sends its grants: opens the sign-in page in the owner's browser in its signing mode, where the wallet's provider signs each one, and takes each signature back through the site's relay. The node keeps only the wallet's own signature. Up to 8 a page; answers the page's url and how many it asks."""
+        return self.command("listings_sign")
 
     def listings_to_sign(self) -> List[ListingToSign]:
         """The listings this node keeps for the owner's wallet to sign. A node linked to the owner's wallet lists under the wallet's one identity, and only the wallet's own key signs a listing, never an agent key (issue #184), so a node that doesn't hold that key asks the owner to sign each one. Each is said in plain words and given as the EIP-712 typed data the wallet signs (eth_signTypedData_v4). Empty when the node lists under its own wallet."""
