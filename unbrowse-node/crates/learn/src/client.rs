@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::graph::Graph;
+use crate::graph::{Class, Graph};
 use crate::ledger::{route_writes, Ledger, Retry};
 use crate::mint::BrowserMint;
 use crate::replay::{replay_ledgered, Fetch, HttpFetch, ReplayError, Request};
@@ -715,6 +715,22 @@ impl RouteClient {
             signed: std::cell::RefCell::new(HashMap::new()),
             page_read: std::cell::Cell::new(false),
             sandbox_off: std::cell::Cell::new(false),
+            sandbox_pages: std::cell::RefCell::new(HashMap::new()),
+            signing_targets: graph.steps.iter().filter(|s| s.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed))).map(|s| {
+                // The path is what a recorded call is keyed by; the step's query may hold `{loc}` holes, which no URL
+                // parser accepts, so the hole text is removed before the path is read.
+                let mut clean = String::new();
+                let mut hole = false;
+                for c in s.url.chars() {
+                    match c {
+                        '{' => hole = true,
+                        '}' => hole = false,
+                        _ if !hole => clean.push(c),
+                        _ => {}
+                    }
+                }
+                (s.method.to_uppercase(), url::Url::parse(&clean).map(|u| u.path().to_string()).unwrap_or_default())
+            }).collect(),
         };
         let run = replay_ledgered(graph, inputs, &mut runner, &mut ledger);
         // A walled step kept the browser open for the steps after it. Its session is this client's alone: the next
@@ -840,6 +856,12 @@ struct Runner {
     page_read: std::cell::Cell<bool>,
     /// The sandbox could not sign this bundle: it answers the same nothing for every later step of this run.
     sandbox_off: std::cell::Cell<bool>,
+    /// Every call one sandbox boot made at a page address, by `METHOD path`: a route with several signed steps loads
+    /// the page once when the page makes them all, and a later step reads its call from that run.
+    sandbox_pages: std::cell::RefCell<HashMap<String, HashMap<String, crate::sandbox::Signed>>>,
+    /// The method and path of every step whose value the page's own code makes: the boot stops shortly after the page
+    /// has made them all, instead of waiting out its quiet window.
+    signing_targets: Vec<(String, String)>,
 }
 
 impl Runner {
@@ -994,6 +1016,11 @@ impl Fetch for Runner {
         if let Some(found) = self.signed.borrow().get(&key) {
             return Some(found.clone());
         }
+        // A page already booted at this address has already made every call it is going to make: read the one this
+        // step needs from that run, never a second page load.
+        if let Some(calls) = self.sandbox_pages.borrow().get(&page) {
+            return calls.get(&key).cloned();
+        }
         // A bundle simple enough for the sandbox is signed without opening a page — once: a bundle it could not sign
         // is not signable by it later either.
         if !self.scripts.is_empty() && !self.sandbox_off.get() {
@@ -1009,6 +1036,7 @@ impl Fetch for Runner {
             // node, not by the sandbox: with this call's session, through this call's transport, from the pinned
             // address. A host off the route's site is refused, as it is for any other step.
             let answers = self.answers.clone();
+            let targets = self.signing_targets.clone();
             let foreign = self.egress == crate::egress::Egress::Foreign;
             let mut bridge = |r: &Request| -> Result<Exchange, String> {
                 let with = self.with_session_cookies(r);
@@ -1019,8 +1047,19 @@ impl Fetch for Runner {
                 self.keep_set_cookies(&ex);
                 Ok(ex)
             };
-            match crate::sandbox::sign(&bundle, &page, req, &cookies, &storage, &html, &fingerprint, &answers, Some(&mut bridge)) {
-                Some(signed) => { eprintln!("   [sign] sandbox signed {} {}", req.method, req.url.path()); return Some(signed) }
+            match crate::sandbox::sign_page(&bundle, &page, &cookies, &storage, &html, &fingerprint, &answers, Some(&mut bridge), &targets) {
+                Some(calls) => {
+                    // One boot signs every step its page makes: keep them all, keyed as the route keys a step.
+                    let mut made: HashMap<String, crate::sandbox::Signed> = HashMap::new();
+                    for c in calls {
+                        let path = url::Url::parse(&c.url).map(|u| u.path().to_string()).unwrap_or_default();
+                        made.insert(format!("{} {}", c.method.to_uppercase(), path), c);
+                    }
+                    let found = made.get(&key).cloned();
+                    self.sandbox_pages.borrow_mut().insert(page.clone(), made);
+                    if found.is_some() { eprintln!("   [sign] sandbox signed {} {}", req.method, req.url.path()); return found }
+                    eprintln!("   [sign] sandbox ran the page but made no call at {} {}", req.method, req.url.path());
+                }
                 None => {
                     eprintln!("   [sign] sandbox made no matching call for {} {}", req.method, req.url.path());
                     self.sandbox_off.set(true);
@@ -1922,6 +1961,8 @@ mod tests {
             signed: std::cell::RefCell::new(HashMap::new()),
             page_read: std::cell::Cell::new(false),
             sandbox_off: std::cell::Cell::new(false),
+            sandbox_pages: std::cell::RefCell::new(HashMap::new()),
+            signing_targets: Vec::new(),
         }
     }
 

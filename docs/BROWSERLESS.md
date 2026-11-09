@@ -13,7 +13,7 @@ on the call path, and the order to remove it, with a measurable exit for each ph
 | Measure | Today | Target |
 |---|---|---|
 | browser launches per call, across the test bank | not measured; some sites open one per call (Trip.com's signing bridge) | **≤ 0.02**, and 0 for a warm route whose credential is alive |
-| warm call latency, median | 0.1–4 s on routes with no browser step; 35 s on Trip.com (its own code in the sandbox, no browser) | **< 3 s** median, no browser on the path |
+| warm call latency, median | 0.1–4 s on routes with no browser step; ~11 s on Trip.com (one sandbox boot, no browser) | **< 3 s** median, no browser on the path |
 | calls one browser visit buys on a walled site | 1 credential until its `Max-Age` | **hundreds**, bounded only by the credential's life |
 | sites that never answer without a browser | none measured so far: eBay's and OpenTable's refusals were address shapes (`/` vs `/sch/…`, `/s?` vs `/s/?`), not clients. A site that refuses every shape is still the wall | the wall costs one headed visit, or nothing |
 
@@ -256,8 +256,8 @@ longer than the 2 s constant — Trip.com's route needs ≥ 10 s). The debug lin
 each stop.
 
 So the sandbox is now executing the page's own application, not a fragment of it. **Trip.com's calendar route is now
-browserless**: the sandbox boots the page, signs both of its calls (`getCityImageById` and
-`GetLowPriceInCalender`), and the route answers `ok true, browser false` with the calendar's prices in ~35 s.
+browserless**: **one** boot of the page signs both of its calls (`getCityImageById` and `GetLowPriceInCalender`), and
+the route answers `ok true, browser false` with the calendar's prices in **~11 s** (a 6.5 s boot).
 
 Getting there needed one more platform piece, and it is general: **a page's first render assumes its declared
 initial chunks are already evaluated.** A browser reaches that through its own entry's module order; a harness that
@@ -278,8 +278,23 @@ Two facts stay as they are, and are the next work rather than mysteries:
 - **A page error must not cost the answer.** The sandbox survives `uncaughtException` and `unhandledRejection`,
   counting the error and sliding the settle window: a page's own throw does not end the run with no output. The
   settle window also slides with each call the page makes, so a slow chunk is not a page that said nothing.
-- **The boot is still slow.** ~35 s for the page's own code is a sandbox cost, not a browser one; the < 3 s target
-  needs the route to keep only the scripts its call needs (the compact gate above), now that the call is reached.
+- **What the boot spends its time on, measured.** 47 scripts execute in **0.39 s**; the declared-initial-chunk warm-up
+  is **0.10 s**. The rest is the page's own live work, and it is network: 19 bridge calls, dominated by
+  `FlightListSearchSSE` (~5 s, the flight list for the requested date — input-dependent, so the walk's answer cannot
+  stand in) and Google Tag Manager (~1.5 s, an analytics tag the page loads). The < 3 s target needs that work
+  reduced, not the scripts compacted.
+
+Two call-path levers landed with this, and both are general:
+
+- **Stop when the route's signed calls are in.** The runner tells the harness the `METHOD path` of every step whose
+  value the page's code makes; once all of them are recorded, a 400 ms grace ends the run instead of the whole quiet
+  window. A route at a 12 s settle used to pay 10 s of idle per boot.
+- **One boot per page address.** The runner keys every call one boot made by `METHOD path` and answers each later
+  step from that run; a page that makes both signed calls is loaded once. Before, each step booted the page again.
+  Measured: the calendar route went from 35 s (two boots, 12 s settle) to ~11 s (one boot, 6.5 s).
+
+Compaction is batched now (a group of scripts is proved unnecessary in one boot instead of one boot per script) and
+still opt-in: with script execution at 0.39 s, it cannot pay for itself on this page.
 
 Also fixed and gated: **a heal carries the page it boots the scripts on** (`a_heal_keeps_the_page_it_boots_the_scripts_on`).
 A rebuilt chain used to lose `page`/`page_origin`, so a route that drifted fell to the browser even with the producer in

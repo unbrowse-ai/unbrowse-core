@@ -623,19 +623,30 @@ fn reduce_with(scripts: &[Script], run: &mut impl FnMut(&[Script]) -> bool) -> O
         return None;
     }
     let mut kept: Vec<Script> = scripts.to_vec();
-    let mut at = kept.len();
-    while at > 0 {
-        at -= 1;
-        let candidate: Vec<Script> = kept.iter().enumerate().filter(|(n, _)| *n != at).map(|(_, s)| s.clone()).collect();
-        if candidate.is_empty() {
-            continue;
-        }
-        if run(&candidate) {
-            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                eprintln!("   [sign] dropped {} ({:.0} KB)", scripts[at].url, scripts[at].body.len() as f64 / 1024.0);
+    // Drop whole groups first: a page carries its bundles and third-party tags together, and one boot proves a
+    // group unnecessary. Halve the group until single scripts are tested, so the final proof is still one boot per
+    // script that remains — but a page with many redundant tags does not pay one boot per tag to find that out.
+    let mut batch = (kept.len() / 2).max(1);
+    loop {
+        let mut start = 0;
+        while start < kept.len() && kept.len() > 1 {
+            let end = (start + batch).min(kept.len());
+            let candidate: Vec<Script> = kept.iter().enumerate().filter(|(n, _)| *n < start || *n >= end).map(|(_, s)| s.clone()).collect();
+            if !candidate.is_empty() && run(&candidate) {
+                if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                    for s in &kept[start..end] {
+                        eprintln!("   [sign] dropped {} ({:.0} KB)", s.url, s.body.len() as f64 / 1024.0);
+                    }
+                }
+                kept = candidate;
+            } else {
+                start = end;
             }
-            kept = candidate;
         }
+        if batch == 1 {
+            break;
+        }
+        batch = (batch / 2).max(1);
     }
     Some(kept)
 }
@@ -809,6 +820,21 @@ mod tests {
         let mut never = |_: &[Script]| false;
         assert!(reduce_with(&all, &mut never).is_none(), "nothing verified, nothing dropped");
         assert!(reduce_with(&all[..1], &mut run).is_none(), "one script is already the whole set");
+    }
+
+    /// A group of scripts is proved unnecessary in one boot, not one boot per script: a page with many third-party
+    /// tags does not pay a full page load per tag to find out they do nothing.
+    #[test]
+    fn compaction_proves_a_group_in_one_boot() {
+        let all: Vec<Script> = (0..16).map(|n| Script { url: format!("https://cdn.example/{n}.js"), body: n.to_string() }).collect();
+        let mut boots = 0;
+        let mut run = |set: &[Script]| {
+            boots += 1;
+            set.iter().any(|x| x.body == "0") && set.iter().any(|x| x.body == "1")
+        };
+        let kept = reduce_with(&all, &mut run).expect("the full set makes the call");
+        assert_eq!(kept.iter().map(|s| s.body.as_str()).collect::<Vec<_>>(), vec!["0", "1"]);
+        assert!(boots < 16, "batches, not one boot per script: {boots}");
     }
 
     /// The Trip.com signature, fitted from the string the page's own code built (the concat probe, verified live: its

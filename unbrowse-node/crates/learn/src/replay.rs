@@ -1308,6 +1308,7 @@ mod signing_tests {
         fn sign_request(&mut self, req: &Request, _inputs: &std::collections::HashMap<String, String>) -> Option<crate::sandbox::Signed> {
             self.signed.borrow_mut().push(req.clone());
             Some(crate::sandbox::Signed {
+                method: req.method.to_uppercase(),
                 url: req.url.to_string(),
                 headers: vec![
                     ("x-sig".into(), format!("sig-of-{}", req.method)),
