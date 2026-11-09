@@ -1528,6 +1528,8 @@ test "a node with no linked wallet says it is on the network with its own, and o
     t.settle(1);
     try std.testing.expect(t.hasText("This node's wallet"));
     try std.testing.expect(t.hasText("None, and none is needed: your node uses its own wallet"));
+    // Before linking, it says plainly that a linked wallet signs every listing, and nothing is shared until it does.
+    try std.testing.expect(t.containsText("every listing waits until your wallet signs it"));
     try t.clickText("Link a wallet");
     try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
     // Waiting on the browser, with why the last one failed: the owner can start again.
@@ -1747,6 +1749,28 @@ test "before the account's permission runs out, Money's Advanced asks to renew i
     a.store.put(.owner_nodes, "{\"wallet\":\"0xfeed\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":null}");
     t.settle(1);
     try std.testing.expect(!t.containsText("runs out on"));
+}
+
+test "Money shows the listings waiting for the owner's wallet, in plain words, and signs them only in the browser" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
+    defer t.deinit();
+    a.go(.wallet);
+    a.store.put(.listings_to_sign, "[]");
+    t.settle(1);
+    try std.testing.expect(!t.containsText("for your wallet to sign"));
+    a.store.put(.listings_to_sign, "[{\"id\":\"0x01\",\"route_id\":\"r1\",\"site\":\"shop.example\",\"description\":\"Search items\",\"version\":1,\"price_usdc\":0.01,\"wallet\":\"0xfeed\",\"what\":\"Share your route on shop.example, \\\"Search items\\\", under your wallet's identity.\",\"typed_data\":{}}]");
+    t.settle(1);
+    try std.testing.expect(t.containsText("A listing for your wallet to sign"));
+    try std.testing.expect(t.containsText("Share your route on shop.example"));
+    try std.testing.expect(t.containsText("no agent key can"));
+    try t.clickText("Sign in my browser");
+    try std.testing.expectEqualStrings("listings_sign {}", a.store.lastLog());
 }
 
 /// The node's own answers, when UNB_CANNED_DIR names a folder of them (`<resource>.json`), in place of the canned ones.
