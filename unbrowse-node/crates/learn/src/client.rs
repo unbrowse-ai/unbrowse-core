@@ -979,6 +979,7 @@ impl Fetch for Runner {
             page_url: self.page.clone(),
             html: self.page_html.clone(),
             answers: self.answers.clone(),
+            scripts: self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect(),
         }
     }
 
