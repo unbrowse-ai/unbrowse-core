@@ -123,7 +123,14 @@ fn samples_for(header: &str, call: &Exchange, trace: &Trace, probes: &[Probe], h
 /// The code a generator reads: the write site and the definitions of the names it uses, picked out by `slice` — the
 /// encoder a write site calls, the hash that encoder calls, wherever the walk fetched them. Nothing here names a site.
 fn evidence_code(scripts: &[(&str, &str)], producer: &Producer) -> String {
-    crate::slice::of(scripts, producer).text()
+    // The page's own module list first, then the slice: a generator sees which scripts the walk loaded as well as the
+    // code the write site needs.
+    let mut out = String::from("// the page's scripts:\n");
+    for (url, _) in scripts {
+        out.push_str(&format!("//   {url}\n"));
+    }
+    out.push_str(&crate::slice::of(scripts, producer).text());
+    out
 }
 
 /// The scripts a walk fetched that could hold a producer: site code, not a stylesheet or an image.

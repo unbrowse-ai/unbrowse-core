@@ -1315,6 +1315,7 @@ mod signing_tests {
                     ("content-type".into(), "text/event-stream".into()),
                 ],
                 body: None,
+                modules: Vec::new(),
             })
         }
     }
