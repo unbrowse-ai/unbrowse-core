@@ -32,11 +32,23 @@ pub struct Piece {
     pub src: String,
 }
 
+/// How the write site's function is called: the variable that holds the request, where it comes from (`this`, a
+/// parameter, or a local alias), and the function's parameters in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Call {
+    pub request: String,
+    pub source: String,
+    pub params: Vec<String>,
+}
+
 /// The code a producer needs, in the order it was found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Slice {
     pub pieces: Vec<Piece>,
     pub bytes: usize,
+    /// Set by the parser when it can read the write site's call; the assembler uses it to pass the request where the
+    /// function expects it.
+    pub call: Option<Call>,
 }
 
 impl Slice {
@@ -153,6 +165,12 @@ fn parsed(scripts: &[(&str, &str)], producer: &Producer) -> Option<Slice> {
                 slice.push(url, (from, to), body[from..to].to_string(), name);
             }
         }
+        slice.call = said.get("call").and_then(|c| {
+            let request = c.get("request")?.as_str()?.to_string();
+            let source = c.get("source").and_then(|s| s.as_str()).unwrap_or(&request).to_string();
+            let params = c.get("params")?.as_array()?.iter().filter_map(|p| p.as_str().map(String::from)).collect();
+            Some(Call { request, source, params })
+        });
         (!slice.pieces.is_empty()).then_some(slice)
     })();
     let _ = std::fs::remove_dir_all(&dir);
@@ -443,6 +461,27 @@ pub fn assemble(scripts: &[(&str, &str)], producer: &Producer, header: &str) -> 
             }
         }
     }
+    // The write site's request is passed where its function expects it: the parameter the assignment reads (or
+    // `this` when the assignment reads a local alias of it). A context takes the first other parameter.
+    let (this_arg, args) = match &slice.call {
+        Some(c) if !c.params.is_empty() => {
+            let mut args = Vec::new();
+            let mut ctx = false;
+            for p in &c.params {
+                if *p == c.request || *p == c.source {
+                    args.push("__unbrowse_req");
+                } else if !ctx {
+                    args.push("__unbrowse_ctx");
+                    ctx = true;
+                } else {
+                    args.push("undefined");
+                }
+            }
+            (if c.source == "this" { "__unbrowse_req" } else { "null" }, args.join(", "))
+        }
+        Some(c) if c.source == "this" => ("__unbrowse_req", String::new()),
+        _ => ("__unbrowse_req", "__unbrowse_req, __unbrowse_ctx".to_string()),
+    };
     // Definitions come before the write site; a definition that calls another goes after it, so reverse the discovery
     // order (the slice found the write site's callee first, then its callee's callee).
     let defs: String = slice.pieces.iter().skip(1).rev().map(|p| format!("{}\n", p.src)).collect();
@@ -465,7 +504,7 @@ if (typeof module !== 'undefined' && module.exports && typeof module.exports ===
 function sign(ctx) {{
   var __unbrowse_req = {{ body: ctx.body, headers: {{}}, url: ctx.url, method: ctx.method, path: ctx.path, search: ctx.search, cookies: ctx.cookies || {{}}, headersIn: ctx.headers || {{}} }};
   var __unbrowse_ctx = {{ headers: {{}}, body: ctx.body, url: ctx.url, set: function () {{}}, get: function () {{ return undefined; }}, force: false }};
-  try {{ __unbrowse_producer.call(__unbrowse_req, __unbrowse_req, __unbrowse_ctx); }} catch (e) {{}}
+  try {{ __unbrowse_producer.apply({this_arg}, [{args}]); }} catch (e) {{}}
   var __unbrowse_v = __unbrowse_req.headers[{header_j}] !== undefined ? __unbrowse_req.headers[{header_j}]
     : (__unbrowse_req[{header_j}] !== undefined ? __unbrowse_req[{header_j}] : __unbrowse_ctx.headers[{header_j}]);
   if (__unbrowse_v === undefined) throw new Error('the page code set no {header}');
@@ -558,6 +597,29 @@ mod tests {
         let value = crate::sandbox::run_program(&program, &ctx, &serde_json::Value::Null, &Default::default()).expect("it runs");
         // md5('ab') with the page's own arithmetic: (97*31 + 98) | 0 = 3105.
         assert_eq!(value, "sig-3105");
+    }
+
+    /// The request is passed where the write site reads it: the second parameter when the function is `(e, t)`, and
+    /// `this` when it is a local alias of `this`.
+    #[test]
+    fn the_request_is_passed_where_the_write_site_reads_it() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the assembler is skipped");
+            return;
+        }
+        let swapped = r#"var i=function(e,t){t.headers["x-sig"]="s"+t.body}"#;
+        let scripts = vec![("https://cdn.example/app.js", swapped)];
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: swapped.find("x-sig").unwrap() };
+        let program = assemble(&scripts, &producer, "x-sig").expect("a program");
+        let value = crate::sandbox::run_program(&program, &serde_json::json!({ "body": "ab" }), &serde_json::Value::Null, &Default::default()).expect("it runs");
+        assert_eq!(value, "sab");
+
+        let on_this = r#"var i=function(){var t=this;t.headers["x-sig"]="s"+t.body}"#;
+        let scripts = vec![("https://cdn.example/app.js", on_this)];
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: on_this.find("x-sig").unwrap() };
+        let program = assemble(&scripts, &producer, "x-sig").expect("a program");
+        let value = crate::sandbox::run_program(&program, &serde_json::json!({ "body": "ab" }), &serde_json::Value::Null, &Default::default()).expect("it runs");
+        assert_eq!(value, "sab");
     }
 
     /// A module that exports its encoder is put on `window` under the name the write site calls, so a page's

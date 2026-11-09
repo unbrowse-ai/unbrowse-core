@@ -688,7 +688,7 @@ pub fn run_program_on_page(program: &str, ctx: &serde_json::Value, fingerprint: 
     // A CommonJS shim only inside the program's own scope: the page-shaped runtime stays a browser, and a program
     // that answers through `module.exports` still works.
     let body = format!(
-        ";(function(){{var module={{exports:{{}}}},exports=module.exports;{program}\n;var __ub_ctx={ctx_json};\nvar __ub_v=(typeof sign==='function')?sign(__ub_ctx):((typeof module.exports==='function')?module.exports(__ub_ctx):undefined);\nfetch('{path}',{{method:'POST',headers:{{'x-generated':String(__ub_v)}}}});}})();"
+        ";(function(){{var module={{exports:{{}}}},exports=module.exports;var md5=function(v){{return crypto.createHash('md5').update(String(v)).digest('hex')}},sha1=function(v){{return crypto.createHash('sha1').update(String(v)).digest('hex')}},sha256=function(v){{return crypto.createHash('sha256').update(String(v)).digest('hex')}},sha512=function(v){{return crypto.createHash('sha512').update(String(v)).digest('hex')}},hmacSha256=function(k,v){{return crypto.createHmac('sha256',String(k)).update(String(v)).digest('hex')}},base64=function(v){{return Buffer.from(String(v),'utf8').toString('base64')}},base64url=function(v){{return Buffer.from(String(v),'utf8').toString('base64url')}},hex=function(v){{return Buffer.from(String(v),'utf8').toString('hex')}};{program}\n;var __ub_ctx={ctx_json};\nvar __ub_v=(typeof sign==='function')?sign(__ub_ctx):((typeof module.exports==='function')?module.exports(__ub_ctx):undefined);\nfetch('{path}',{{method:'POST',headers:{{'x-generated':String(__ub_v)}}}});}})();"
     );
     let bundle: Bundle = vec![(format!("{origin}{path}"), body)];
     let asked = Request { method: "POST".into(), url: format!("{origin}{path}").parse().map_err(|e: url::ParseError| e.to_string())?, exchange: 0, headers: vec![], body: None };
@@ -720,6 +720,16 @@ const F = spec.fingerprint || {};
 const storage = spec.storage || {};
 const crypto = require('crypto');
 const safeCrypto = { createHash: crypto.createHash, createHmac: crypto.createHmac };
+// The primitives a page's own module calls (`n.md5(x)`, `base64(x)`): a program can name them directly, with no
+// bundler and no module graph. They are the runtime's, not a site's.
+const md5 = (v) => crypto.createHash('md5').update(String(v)).digest('hex');
+const sha1 = (v) => crypto.createHash('sha1').update(String(v)).digest('hex');
+const sha256 = (v) => crypto.createHash('sha256').update(String(v)).digest('hex');
+const sha512 = (v) => crypto.createHash('sha512').update(String(v)).digest('hex');
+const hmacSha256 = (k, v) => crypto.createHmac('sha256', String(k)).update(String(v)).digest('hex');
+const base64 = (v) => Buffer.from(String(v), 'utf8').toString('base64');
+const base64url = (v) => Buffer.from(String(v), 'utf8').toString('base64url');
+const hex = (v) => Buffer.from(String(v), 'utf8').toString('hex');
 const quiet = () => {};
 const el = () => ({ style: {}, setAttribute() {}, getAttribute() { return null; }, appendChild() {}, removeChild() {}, addEventListener() {}, removeEventListener() {}, getContext() { return null; }, innerHTML: '', textContent: '' });
 const webglOf = () => ({
@@ -745,6 +755,7 @@ const g = {
     throw new Error('the program may not require ' + name);
   },
   Buffer, TextEncoder, TextDecoder, atob, btoa, URL, URLSearchParams,
+  md5, sha1, sha256, sha512, hmacSha256, base64, base64url, hex,
   console: { log: quiet, warn: quiet, error: quiet, info: quiet, debug: quiet },
   module: { exports: {} },
   exports: {},
