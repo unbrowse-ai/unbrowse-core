@@ -933,13 +933,26 @@ impl BrowserMint {
         if !crate::sandbox::available() {
             return None;
         }
-        let trace = crate::walk::trace_from_walk(&self.capture_dir, &self.session)?;
+        let Some(trace) = crate::walk::trace_from_walk(&self.capture_dir, &self.session) else {
+            if std::env::var_os("UNBROWSE_REPLAY_DEBUG").is_some() {
+                eprintln!("   [door] no capture at {}/{}.jsonl", self.capture_dir.display(), self.session);
+            }
+            return None;
+        };
+        if std::env::var_os("UNBROWSE_REPLAY_DEBUG").is_some() {
+            eprintln!("   [door] the walk's trace holds {} exchange(s)", trace.exchanges.len());
+        }
         self.door_clearance_from(url, &trace)
     }
 
     /// The door pass over a walk's own trace: the capture made portable for a test, and the same one the browser met.
     fn door_clearance_from(&self, url: &url::Url, trace: &crate::trace::Trace) -> Option<MintedSession> {
-        let page = challenge_page(trace, url)?;
+        let Some(page) = challenge_page(trace, url) else {
+            if std::env::var_os("UNBROWSE_REPLAY_DEBUG").is_some() {
+                eprintln!("   [door] no main document for {url} in the walk");
+            }
+            return None;
+        };
         let html = page.response_body.clone()?;
         if asks_a_person(&html, trace, &page.url) {
             eprintln!("   [door] {} asks a person; the browser or the owner meets it", page.url);
