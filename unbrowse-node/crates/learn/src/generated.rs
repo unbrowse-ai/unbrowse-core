@@ -234,6 +234,33 @@ run. The program runs with a page-shaped surface (window, document stubs, screen
 sessionStorage, atob/btoa, Buffer) and no network, filesystem, or timers. Do not use randomness. Answer ONLY the \
 function's source, with no sentence before or after it and no markdown fence.";
 
+/// What a sample's context shows an agent: the names and shapes, never a session secret. Cookies and credential
+/// headers are replaced by their length; a program reads the real values at call time from `ctx`, so the generator
+/// does not need them. The body, URL and expected value stay — they are what the computation is about.
+fn shown_context(ctx: &serde_json::Value) -> serde_json::Value {
+    let mut shown = ctx.clone();
+    let mask = |v: &serde_json::Value| -> serde_json::Value {
+        match v.as_str() {
+            Some(s) if !s.is_empty() => serde_json::Value::String(format!("<redacted {} chars>", s.chars().count())),
+            _ => serde_json::Value::String("<redacted>".into()),
+        }
+    };
+    if let Some(cookies) = shown.get_mut("cookies").and_then(|c| c.as_object_mut()) {
+        for v in cookies.values_mut() {
+            *v = mask(v);
+        }
+    }
+    if let Some(headers) = shown.get_mut("headers").and_then(|h| h.as_object_mut()) {
+        let secret = ["authorization", "cookie", "token", "api-key", "apikey", "secret", "signature", "csrf", "xsrf"];
+        for (k, v) in headers.iter_mut() {
+            if secret.iter().any(|s| k.to_ascii_lowercase().contains(s)) {
+                *v = mask(v);
+            }
+        }
+    }
+    shown
+}
+
 /// Asks the configured agent for a program. The command reads the evidence JSON on stdin and writes the code on
 /// stdout. No agent configured, a refusal, or an empty answer is `None` — the route keeps the page's own code.
 pub fn propose(header: &str, samples: &[Sample], page_code: Option<&str>, feedback: Option<&str>) -> Option<String> {
@@ -244,7 +271,7 @@ pub fn propose(header: &str, samples: &[Sample], page_code: Option<&str>, feedba
         samples: samples
             .iter()
             .map(|s| {
-                let mut shown = serde_json::json!({ "context": sample_context(s), "expected": s.expected });
+                let mut shown = serde_json::json!({ "context": shown_context(&sample_context(s)), "expected": s.expected });
                 if let Some(pre) = &s.pre {
                     shown["pre_encoded_from"] = serde_json::Value::String(pre.clone());
                 }
@@ -470,6 +497,21 @@ mod tests {
         let program = "function sign(ctx) { return navigator.userAgent + '|' + (typeof document) + '|' + (typeof window); }";
         let value = crate::sandbox::run_program_on_page(program, &serde_json::json!({}), &env.fingerprint, &env.storage, env.page_url.as_deref().unwrap(), env.html.as_deref().unwrap(), &[]).expect("the program runs");
         assert_eq!(value, "WalkedUA/2.0|object|object");
+    }
+
+    /// A generator sees cookie and credential-header names and shapes, never their values: the program reads the
+    /// real ones at call time.
+    #[test]
+    fn a_generator_never_sees_a_session_secret() {
+        let s = sample("https://shop.example/api?d=1", Some("{\"d\":1}"), "x");
+        let mut ctx = sample_context(&s);
+        ctx["cookies"]["sid"] = serde_json::json!("c-1-2-3-4");
+        ctx["headers"]["authorization"] = serde_json::json!("Bearer super-secret");
+        let shown = shown_context(&ctx);
+        assert_eq!(shown["cookies"]["sid"], "<redacted 9 chars>");
+        assert_eq!(shown["headers"]["authorization"], "<redacted 19 chars>");
+        assert_eq!(shown["headers"]["x-trace"], "t-9", "a non-credential header stays");
+        assert_eq!(shown["body"], "{\"d\":1}", "the body is what the computation is about");
     }
 
     #[test]

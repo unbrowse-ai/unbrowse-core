@@ -251,8 +251,14 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
                         let attempts: usize = std::env::var("UNBROWSE_GENERATE_ATTEMPTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3);
                         let who = crate::generated::who(&std::env::var("UNBROWSE_GENERATE_PROGRAM").unwrap_or_default());
                         let mut feedback: Option<String> = None;
+                        // The agent is shown all but one sighting; the verifier still checks every one. A program that
+                        // memorises what it was shown fails on the held-out sighting.
+                        let shown = if samples.len() > 1 { &samples[..samples.len() - 1] } else { &samples[..] };
+                        if samples.len() > 1 && std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                            eprintln!("   [sign] {name}: {} sighting(s) held out for the verifier", samples.len() - shown.len());
+                        }
                         for _ in 0..attempts.max(1) {
-                            let Some(program) = crate::generated::propose(name, &samples, code.as_deref(), feedback.as_deref()) else { break };
+                            let Some(program) = crate::generated::propose(name, shown, code.as_deref(), feedback.as_deref()) else { break };
                             match crate::generated::verify(&program, &samples, env) {
                                 crate::generated::Verdict::Passed => {
                                     shipped = Some((program, true, who.clone()));
