@@ -259,11 +259,12 @@ self-contained JavaScript function `function sign(ctx)` that returns that header
 { method, url, path, pathname, search, host, origin, body, cookies, headers }: cookies and headers are objects keyed \
 by name, body is a string or null. Use only standard JavaScript, Math, JSON, TextEncoder/TextDecoder, atob/btoa, \
 Buffer, and crypto.createHash/createHmac (e.g. crypto.createHash('md5').update(s).digest('hex')). The runtime provides `md5(text)`, `sha1(text)`, `sha256(text)`, `sha512(text)`, `hmacSha256(key, text)`, \
-`base64(text)`, `base64url(text)` and `hex(text)`: the page's own module calls (`n.md5(x)`) are these. There are NO \
-other globals named md5, sha1, sha256, md5sum, hmac, CryptoJS, process, or fetch, and the page code shown is context \
-only: its helper functions and imports are not available by name. You MAY copy functions or module code from the page \
-code verbatim into your program and call them, including obfuscated code: you do not have to understand it, only \
-make it run. The program runs with a page-shaped surface (window, document stubs, screen, navigator, location, localStorage, \
+`base64(text)`, `base64url(text)` and `hex(text)`: the page's own module calls (`n.md5(x)`) are these. The page's own \
+scripts have ALREADY RUN in the runtime: a global they define is available on `window` (for example \
+`window.c_sign.toString(md5(ctx.body))`), so you can call the page's own code instead of copying it. There are NO \
+other globals named md5, sha1, sha256, md5sum, hmac, CryptoJS, process, or fetch. You MAY also copy functions or \
+module code from the page code verbatim and call them, including obfuscated code: you do not have to understand it, \
+only make it run. The program runs with a page-shaped surface (window, document stubs, screen, navigator, location, localStorage, \
 sessionStorage, atob/btoa, Buffer) and no network, filesystem, or timers. Do not use randomness. Answer ONLY the \
 function's source, with no sentence before or after it and no markdown fence.";
 
@@ -562,6 +563,33 @@ mod tests {
             sample("https://shop.example/api?d=2", Some("b"), "b"),
         ];
         let program = "function sign(ctx) { return ctx.body; }";
+        assert_eq!(verify(program, &samples, &env), Verdict::Passed);
+    }
+
+    /// The page's own scripts have run, so a program can call the global they define — the page's encoder — instead
+    /// of reproducing it. That is the producer for a body-bound header: page code, no browser.
+    #[test]
+    fn a_program_can_call_the_pages_own_encoder() {
+        if !runtime() {
+            eprintln!("no signing runtime on this machine: the page-encoder test is skipped");
+            return;
+        }
+        let env = Environment {
+            fingerprint: serde_json::Value::Null,
+            storage: Default::default(),
+            page_url: Some("https://shop.example/search".into()),
+            html: Some("<html></html>".into()),
+            answers: vec![],
+            scripts: vec![(
+                "https://shop.example/enc.js".into(),
+                "(function(){window.enc={toString:function(s){return 'E'+s}}})()".into(),
+            )],
+        };
+        let program = "function sign(ctx) { return window.enc.toString(ctx.body); }";
+        let samples = vec![
+            sample("https://shop.example/api?d=1", Some("a"), "Ea"),
+            sample("https://shop.example/api?d=2", Some("b"), "Eb"),
+        ];
         assert_eq!(verify(program, &samples, &env), Verdict::Passed);
     }
 
