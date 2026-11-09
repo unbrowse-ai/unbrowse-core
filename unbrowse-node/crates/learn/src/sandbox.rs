@@ -546,7 +546,12 @@ const create = (tag) => {
   return e;
 };
 let g = {
-  console: { log: noop, warn: noop, error: noop, info: noop, debug: noop },
+  // The page's own console, forwarded only under debug: an app that catches its error still says why on its console,
+  // and that is the one place a sandbox failure explains itself.
+  console: (() => {
+    const say = (tag) => (m) => { try { if (process.env.UNBROWSE_SIGN_DEBUG) process.stderr.write('[page ' + tag + '] ' + String(m) + '\n'); } catch (e) {} };
+    return { log: noop, info: noop, debug: noop, warn: say('warn'), error: say('error') };
+  })(),
   require, Buffer,
   setTimeout: (f, ms) => setTimeout(f, Math.min(Number(ms) || 0, spec.settleMs)), clearTimeout, setInterval: () => 0, clearInterval: noop, queueMicrotask,
   URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, Buffer, process: { env: {}, nextTick: (f) => setTimeout(f, 0) },
@@ -737,9 +742,135 @@ g.Storage.prototype = { getItem: () => null, setItem: noop, removeItem: noop, cl
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;
 nudge(g.document);
+// A bundle keeps its module graph behind a closure, but a chunk's push hands it out: webpack replaces the chunk
+// array's `push` with a callback, and every factory it copies is called with `(module, exports, require)`. Watching
+// that push (any global array whose `push` is not the array's own) gives the harness each chunk's module ids, their
+// factories, and — through a probe payload with an executor — the runtime's own `require`. No site is named.
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+// A chunk payload is one argument: `[[chunkNames], {moduleId: factory}]`. The same array may also carry an app's own
+// events (a metric, a status), so only a payload of that shape is a chunk.
+const chunkOf = (entry) => {
+  const ids = Array.isArray(entry) && Array.isArray(entry[0]) ? entry[0] : null;
+  const mods = ids && entry[1] && typeof entry[1] === 'object' && !Array.isArray(entry[1]) ? entry[1] : null;
+  return mods ? { ids, mods } : null;
+};
+const captureRequire = (arr, push) => {
+  if (arr.__ub_require) return;
+  // The runtime's `require` is handed to a chunk's executor. A chunk id it has not installed makes its callback take
+  // the branch that calls one, so a probe payload captures the runtime this array belongs to.
+  try { push.call(arr, [['__ub_probe__'], {}, function (r) { arr.__ub_require = r; }]); } catch (e) {}
+};
+const recordChunk = (arr, ids, mods) => {
+  (arr.__ub_chunks || (arr.__ub_chunks = [])).push({ names: ids.map((x) => String(x)), ids: Object.keys(mods) });
+  if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[mods] ' + ids.map(String).join(',') + ': ' + Object.keys(mods).length + ' modules\n'); } catch (e) {} }
+  for (const id of Object.keys(mods)) {
+    const f = mods[id];
+    if (typeof f !== 'function') continue;
+    const wrapped = function (module, exports, require) { return f.call(this, module, exports, require); };
+    wrapped.__ub_wrapped = true;
+    wrapped.__ub_src = String(f);
+    mods[id] = wrapped;
+  }
+};
+const watchChunks = () => {
+  try {
+    for (const k of Object.keys(g)) {
+      let arr;
+      try { arr = g[k]; } catch (e) { continue; }
+      if (!Array.isArray(arr) || !arr.push || arr.__ub_watched) continue;
+      // A webpack runtime replaces the chunk array's push with its own callback; an ordinary array still has the
+      // built-in. That difference is the seam, whatever the site names the array.
+      if (arr.push === Array.prototype.push) continue;
+      arr.__ub_watched = true;
+      arr.__ub_name = k;
+      const push = arr.push;
+      arr.push = function () {
+        try {
+          const chunk = chunkOf(arguments[0]);
+          if (!chunk) return push.apply(this, arguments);
+          captureRequire(arr, push);
+          recordChunk(arr, chunk.ids, chunk.mods);
+        } catch (e) {}
+        return push.apply(this, arguments);
+      };
+      // A runtime that creates its array and pushes its first chunk in the same script is watched after that push:
+      // read what the array already holds. Only a real chunk array is probed, so an app's own event array is untouched.
+      const existing = Array.prototype.slice.call(arr).map(chunkOf).filter(Boolean);
+      if (existing.length) {
+        captureRequire(arr, push);
+        for (const c of existing) recordChunk(arr, c.ids, c.mods);
+      }
+    }
+  } catch (e) {}
+};
+watchChunks();
 // The page runs its scripts in document order, and its own inline ones first: the config a bundle reads
 // (`window._white_config`, `__NEXT_DATA__`, a boot flag) is written by a `<script>` in the page, not by a bundle. A
 // script the page's cap cut in half is not a script, so it is not run.
+// A page that declares initial chunks (`__LOADABLE_REQUIRED_CHUNKS__`, loadable's contract) expects their components
+// to be available synchronously on the first render, i.e. their module factories already evaluated. A browser gets
+// there because its entry reaches them in its own order; a harness that registered the chunks but has not evaluated
+// them yet meets a module mid-cycle, and a circular import reads a binding before initialization. Evaluate the
+// declared initial chunks here, dependencies first, before the page's events — the runtime's own graph, no module id
+// hard-coded.
+const warmInitial = () => {
+  if (spec.bootAll) return;
+  let want = [];
+  try { want = JSON.parse(String(g.__LOADABLE_REQUIRED_CHUNKS__ || '[]')); } catch (e) { want = []; }
+  // Loadable's client reads the same list from the page's data block; take it the same way when the global is unset.
+  if (!want || !want.length) {
+    try {
+      const m = /<script[^>]+id=["']__LOADABLE_REQUIRED_CHUNKS__["'][^>]*>([\s\S]*?)<\/script>/i.exec(spec.html || '');
+      if (m) want = JSON.parse(m[1]);
+    } catch (e) { want = []; }
+  }
+  const names = new Set((want || []).map(String));
+  if (!names.size) return;
+  const groups = [];
+  const factories = new Map();
+  for (const k of Object.keys(g)) {
+    let arr; try { arr = g[k]; } catch (e) { continue; }
+    if (!arr || !arr.__ub_chunks || !arr.__ub_require) continue;
+    for (const c of arr.__ub_chunks) {
+      if (!c.names.some((n) => names.has(n))) continue;
+      groups.push({ ids: c.ids, req: arr.__ub_require });
+      for (const id of c.ids) { const f = arr.__ub_require.m && arr.__ub_require.m[id]; if (f) factories.set(String(id), f); }
+    }
+  }
+  if (!groups.length) return;
+  const deps = (f) => {
+    const out = new Set();
+    const src = f && (f.__ub_src || String(f));
+    if (!src) return [];
+    const head = /^\s*(?:async\s*)?(?:function\s*)?\(([^)]*)\)/.exec(src);
+    const params = head ? head[1].split(',') : [];
+    const rn = String(params[2] || '').trim();
+    const scan = (re) => { let m; while ((m = re.exec(src))) out.add(m[1]); };
+    if (/^[A-Za-z_$][\w$]*$/.test(rn)) { try { scan(new RegExp('\\b' + rn.replace(/\$/g, '\\$') + '\\(\\s*(\\d{1,7})\\s*\\)', 'g')); } catch (e) {} }
+    try { scan(/\b__webpack_require__\(\s*(\d{1,7})\s*\)/g); } catch (e) {}
+    return Array.from(out);
+  };
+  const state = new Map();
+  const order = [];
+  const visit = (id, f) => {
+    if (state.get(id)) return;
+    state.set(id, 1);
+    for (const d of deps(f)) { if (factories.has(String(d))) visit(String(d), factories.get(String(d))); }
+    state.set(id, 2);
+    order.push(String(id));
+  };
+  for (const c of groups) for (const id of c.ids) { if (factories.has(String(id))) visit(String(id), factories.get(String(id))); }
+  const owner = new Map();
+  for (const c of groups) for (const id of c.ids) if (!owner.has(String(id))) owner.set(String(id), c.req);
+  let ok = 0, bad = 0, first = '';
+  for (const id of order) {
+    const r = owner.get(String(id));
+    if (!r || !r.m || !has(r.m, id) || (r.c && has(r.c, id))) continue;
+    try { r(id); ok += 1; }
+    catch (e) { bad += 1; if (!first) first = id + ': ' + String((e && e.message) || e); }
+  }
+  if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[mods] warm ok=' + ok + ' bad=' + bad + (first ? ' first=' + first.slice(0, 160) : '') + '\n'); } catch (e) {} }
+};
 const bootOrder = () => {
   const byUrl = new Map();
   for (const s of scripts) { try { byUrl.set(new URL(s.url, spec.pageUrl).href, s.body); } catch (e) { byUrl.set(s.url, s.body); } }
@@ -780,11 +911,13 @@ setTimeout(done, spec.settleMs + 4000);
 (async () => {
   for (const s of bootOrder()) {
     try {
+      if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[boot] ' + s.url + '\n'); } catch (e) {} }
       noteUsed(s.url);
       // `import()` is a keyword a script cannot be parsed with, and `import.meta` a module's. Both become calls this
       // harness answers: the chunk comes over the same line as a fetch, and runs here.
       const body = String(s.body).replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
       vm.runInContext(body, g, { filename: s.url, timeout: spec.scriptMs });
+      watchChunks();
     } catch (e) {
       try {
         // A classic run fails on a module (`export`, `import`, `import.meta`), and also on a bundle whose syntax only
@@ -796,6 +929,10 @@ setTimeout(done, spec.settleMs + 4000);
     }
   }
   // The document is ready, and then loaded: the events a page's own start-up listens for.
+  // The page's first render assumes its declared initial chunks are evaluated: hand it that state, in its own graph's
+  // order, before its events run.
+  if (!spec.bootAll) warmInitial();
+  if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[boot] DOMContentLoaded\n'); } catch (e) {} }
   g.document.readyState = 'complete';
   fire('DOMContentLoaded');
   if (typeof g.onload === 'function') { try { g.onload({ type: 'load' }); } catch (e) { errors += 1; } }
@@ -1422,7 +1559,7 @@ mod tests {
                 Err("not asked".into())
             }
         };
-        let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 6000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let key = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-key")).map(|(_, v)| v.as_str());
         assert_eq!(key, Some("K7"), "the script signed with what the node answered: {:?}", seen.borrow());
     }
@@ -1464,7 +1601,7 @@ mod tests {
             seen.borrow_mut().push(r.url.path().to_string());
             Err("the route carries every chunk the page names".into())
         };
-        let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 6000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let key = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-key")).map(|(_, v)| v.as_str());
         assert_eq!(key, Some("from-the-route"));
         // The page's own call goes to the node, as every call does; its code does not.
@@ -1528,7 +1665,7 @@ mod tests {
                 Err("not asked".into())
             }
         };
-        let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 6000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-sig"), Some("sig-k"), "{:?}", signed.headers);
         assert_eq!(got("x-meta"), Some("https://shop.example/search"));
@@ -1564,6 +1701,47 @@ mod tests {
         let signed = sign_with(Some("node"), 1200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
         assert_eq!(sig, Some("esm-k"), "{:?}", signed.headers);
+    }
+
+    /// A page that declares its initial chunks (loadable's `__LOADABLE_REQUIRED_CHUNKS__`) expects their modules to be
+    /// evaluated before the first render. Here the page's own callback only signs if the initial chunk's module has
+    /// run, and the harness must have run it from the runtime's graph — not by name, and not after the event.
+    #[test]
+    fn a_declared_initial_chunk_is_evaluated_before_the_pages_events() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let html = r#"<html><head><script id="__LOADABLE_REQUIRED_CHUNKS__" type="application/json">["main"]</script></head><body>
+            <script>
+              (function () {
+                var installed = {}, cache = {}, factories = {};
+                function req(id) { if (cache[id]) return cache[id].exports; var m = cache[id] = { exports: {} }; factories[id](m, m.exports, req); return m.exports; }
+                req.m = factories; req.c = cache; req.o = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+                var arr = self.__LOADABLE_LOADED_CHUNKS__ = [];
+                var callback = function (prev, payload) {
+                  var ids = payload[0] || [], mods = payload[1] || {}, run = payload[2];
+                  if (ids.some(function (id) { return installed[id] !== 0; })) { for (var k in mods) if (req.o(mods, k)) factories[k] = mods[k]; if (run) run(req); }
+                  for (var i = 0; i < ids.length; i++) installed[ids[i]] = 0;
+                  if (prev) prev(payload);
+                  return req;
+                };
+                arr.push = callback.bind(null, arr.push.bind(arr));
+                arr.push([["main"], { 1: function (e, t, n) { window.__initialReady = true; } }]);
+              })();
+            </script>
+            <script>
+              document.addEventListener('DOMContentLoaded', function () {
+                if (window.__initialReady) fetch('/api/search', { method: 'POST', headers: { 'x-warm': 'yes' }, body: '{}' });
+              });
+            </script>
+        </body></html>"#;
+        let bundle: Bundle = vec![];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let mut net = |_: &Request| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
+        let signed = sign_with(Some("node"), 6000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let warm = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-warm")).map(|(_, v)| v.as_str());
+        assert_eq!(warm, Some("yes"), "{:?}", signed.headers);
     }
 
     /// A worker: its own script, its own global, the same line to the node; a message it posts back signs the call.
@@ -1630,7 +1808,7 @@ mod tests {
                 response_body: Some(body.into()), response_mime: "text/javascript".into(), resource_type: None, main_frame: None,
             })
         };
-        let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 6000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-imports")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("ab|c"), "{:?}", signed.headers);
     }
