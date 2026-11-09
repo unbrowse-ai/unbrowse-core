@@ -358,6 +358,29 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
 /// The page markup the route carries, when it is the first page step's answer: the walk's own page, which is what the
 /// route's page-derived values read. None when the step is the target itself, set a cookie, or a later step reads a
 /// live response header from it — those need the site's answer, not the walk's markup.
+/// Whether the route's first page step is served from the markup the route carries. The scoreboard's question: the
+/// page is data here, not a fetch.
+pub fn page_is_carried(graph: &Graph) -> bool {
+    graph.steps.first().is_some_and(|s| carried_page(graph, s, 1).is_some())
+}
+
+/// What the route reads from the page it carries: `text` (all text markers, so the markup answers), `live` (a value
+/// from a live header or a parsed script, so the page is fetched), or `none` (no page step or no reads).
+pub fn page_reads(graph: &Graph) -> &'static str {
+    let Some(first) = graph.steps.first().filter(|_| graph.page_html.is_some()) else { return "none" };
+    let mut any = false;
+    let mut live = false;
+    for f in graph.steps.iter().flat_map(|s| &s.fields) {
+        if let crate::graph::Class::Derived { origin } = &f.class {
+            if origin.exchange == first.exchange {
+                any = true;
+                live |= !matches!(origin.at, crate::provenance::At::Text { .. });
+            }
+        }
+    }
+    if live { "live" } else if any { "text" } else { "none" }
+}
+
 fn carried_page(graph: &Graph, step: &crate::graph::Step, n: usize) -> Option<String> {
     // The first step (1-based in the replay loop) is the page the walk started on; a single-step route's page is its
     // target and is fetched live.
