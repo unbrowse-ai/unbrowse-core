@@ -482,6 +482,7 @@ class ClientTest(unittest.TestCase):
             "search": lambda: node.search("x"),
             "walk": lambda: node.walk("https://hn.algolia.com/?q=x"),
             "inspect": lambda: node.inspect("hn-search"),
+            "observe": lambda: node.observe(site="hn.algolia.com"),
             "open": lambda: node.open("unbrowse://example.com"),
             "do": lambda: node.do("search HN stories", url="https://hn.algolia.com/?q=x"),
             "browse": lambda: node.browse(["snapshot"]),

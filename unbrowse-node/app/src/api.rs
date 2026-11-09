@@ -340,6 +340,48 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         },
     },
     Primitive {
+        tool: "unbrowse_observe",
+        method: "POST",
+        path: "/v1/observe",
+        renamed: &[],
+        description: "The page in the node's browser as actions, not text: each interactive element with its stable ref, role, accessible name, state (disabled, checked, value) and the commands it takes (click, fill, type, select, check, uncheck, upload). Use it before unbrowse_browse to decide what to do, with the same session and site. Nothing is clicked and nothing is paid: the page is read. A page that isn't open gives the same browser_missing a browse command would.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "site": { "type": "string", "description": "Which site's browser, when several are open; defaults to the last one used." },
+                "session": { "type": "string", "description": "Which of your browsing sessions this is (as for unbrowse_browse)." },
+                "goal": { "type": "string", "description": "What you're doing here, in plain words, so the node can name what the browsing learns." }
+            }
+        }),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "site": { "type": "string" },
+                "elements": list(json!({
+                    "type": "object",
+                    "properties": {
+                        "ref": { "type": "string" },
+                        "role": { "type": "string" },
+                        "name": { "type": "string" },
+                        "actions": { "type": "array", "items": { "type": "string" } },
+                        "disabled": { "type": "boolean" },
+                        "checked": { "type": "boolean" },
+                        "value": { "type": "string" }
+                    },
+                    "required": ["ref", "role", "name", "actions"],
+                    "additionalProperties": false
+                }))
+            },
+            "required": ["site", "elements"],
+            "additionalProperties": false
+        }),
+        sdk: &["observe"],
+        cli: "observe",
+        run: |node, a, args| Box::pin(async move {
+            do_observe(node, a, text_arg(&args, "site"), text_arg(&args, "session"), text_arg(&args, "goal")).await
+        }),
+    },
+    Primitive {
         tool: "unbrowse_logins",
         method: "GET",
         path: "/v1/logins",

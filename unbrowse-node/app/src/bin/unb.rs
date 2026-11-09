@@ -101,6 +101,21 @@ fn request(args: &[String]) -> Option<Req> {
         }
         Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
         Some("inspect") if args.len() >= 2 => Req::Get(format!("/v1/routes/{}/inspect", args[1]), None),
+        Some("observe") => {
+            let mut site = String::new();
+            let mut session = String::new();
+            let mut goal = String::new();
+            let mut rest = args[1..].iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--site" => site = rest.next().cloned().unwrap_or_default(),
+                    "--session" => session = rest.next().cloned().unwrap_or_default(),
+                    "--goal" => goal = rest.next().cloned().unwrap_or_default(),
+                    _ => {}
+                }
+            }
+            Req::Post("/v1/observe".into(), json!({ "site": site, "session": session, "goal": goal }))
+        }
         Some("walk") if args.len() >= 2 => {
             let mut goal = String::new();
             let mut pick = None;
