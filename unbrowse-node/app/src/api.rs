@@ -133,7 +133,7 @@ pub(crate) fn also_sends(r: &store::Route) -> Vec<Value> {
     let Some((_, before)) = r.graph.steps.split_last() else { return Vec::new() };
     before
         .iter()
-        .filter(|s| !matches!(s.method.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS"))
+        .filter(|s| !plain_read(s))
         .map(|s| {
             let bare = s.url.split('?').next().unwrap_or_default();
             let host = unbrowse_learn::replay::step_host(&s.url).unwrap_or_default();
@@ -143,11 +143,19 @@ pub(crate) fn also_sends(r: &store::Route) -> Vec<Value> {
         .collect()
 }
 
-/// Whether an agent is shown a value a call sends as learned at `at`, as `also_sends` shows a step: its address's path,
-/// never its query, its body, its headers or its cookies, where a site's key or a value only the page's code holds can
-/// sit. A value at any other place is said by its place alone (`feeds::Next::keeps`).
-pub(crate) fn shows_value(at: &unbrowse_learn::Loc) -> bool {
-    matches!(at, unbrowse_learn::Loc::Path(_))
+/// A step that only reads what is at its address: one `also_sends` never shows, so an agent never sees its address.
+fn plain_read(s: &unbrowse_learn::Step) -> bool {
+    matches!(s.method.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS")
+}
+
+/// Whether an agent is shown a value a call of `r` sends as learned at step `step`'s `at`, where the node shows it one
+/// anyway: the path of the route's last step (`route_json`) and of a step before it `also_sends` says, never a query, a
+/// body, a header or a cookie, where a site's key or a value only the page's code holds can sit, nor the path of an
+/// earlier plain read, which can carry a token. A value at any other place is said by its place alone
+/// (`feeds::Next::keeps`).
+pub(crate) fn shows_value(r: &store::Route, step: usize, at: &unbrowse_learn::Loc) -> bool {
+    let last = r.graph.steps.len().checked_sub(1);
+    matches!(at, unbrowse_learn::Loc::Path(_)) && (Some(step) == last || r.graph.steps.get(step).is_some_and(|s| !plain_read(s)))
 }
 
 fn route_json(r: &store::Route) -> Value {

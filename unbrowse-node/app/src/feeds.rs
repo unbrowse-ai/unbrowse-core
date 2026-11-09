@@ -150,14 +150,15 @@ impl Fit {
         (want.chars().all(char::is_alphanumeric) && joined.len() < field.len() && joined == want && want.chars().count() >= MIN_TRACEABLE).then_some(Fit::Joined)
     }
 
-    /// Whether `want`, found as this fit, says where it came from: what matched is long enough to trace. A number
-    /// matches on its digits after the leading zeros (`0000000042` on a `42`, two of them), and a link on its address's
-    /// shape, which a value's length has nothing to do with.
+    /// Whether `want`, found as this fit, says where it came from: what matched is long enough to trace. A number,
+    /// matched whole or as a number, counts its digits after the leading zeros (`0000000042` is two of them, however it
+    /// matched), and a link its address's shape, which a value's length has nothing to do with.
     fn traces(&self, want: &str) -> bool {
+        let digits = !want.is_empty() && want.chars().all(|c| c.is_ascii_digit());
         let matched = match self {
             Fit::Piece { .. } => return true,
-            Fit::Number { .. } => want.trim_start_matches('0').chars().count().max(1),
-            Fit::Same | Fit::Joined => want.chars().count(),
+            _ if digits => want.trim_start_matches('0').chars().count().max(1),
+            Fit::Number { .. } | Fit::Same | Fit::Joined => want.chars().count(),
         };
         matched >= MIN_TRACEABLE
     }
@@ -548,7 +549,7 @@ fn keeps(route: &Route) -> Vec<Kept> {
     for (n, s) in route.graph.steps.iter().enumerate() {
         for f in s.fields.iter().filter(|f| !how_it_is_made(&f.loc)) {
             let (value, learned) = match &f.class {
-                Class::Constant { value, .. } => (crate::api::shows_value(&f.loc).then(|| value.clone()), Learned::Constant),
+                Class::Constant { value, .. } => (crate::api::shows_value(route, n, &f.loc).then(|| value.clone()), Learned::Constant),
                 Class::Unconfirmed { .. } => (None, Learned::SeenOnce),
                 _ => continue,
             };
@@ -587,7 +588,7 @@ fn address(route: &Route) -> String {
                 let at = Loc::Query(name.clone());
                 match said(&at) {
                     Some(to) if value == format!("{{{name}}}") => format!("{key}={to}"),
-                    _ if crate::api::shows_value(&at) => pair.to_string(),
+                    _ if crate::api::shows_value(route, route.graph.steps.len().saturating_sub(1), &at) => pair.to_string(),
                     _ => format!("{key}={{{name}}}"),
                 }
             })
@@ -639,7 +640,9 @@ impl Shape {
             .into_iter()
             .enumerate()
             .map(|(k, p)| match fields.iter().find(|f| f.loc == Loc::Path(k)).map(|f| &f.class) {
-                Some(Class::Input { default, .. }) => Piece::Input(default.clone()),
+                // A secret is the vault's to fill, never a link's.
+                Some(Class::Input { secret: false, default, .. }) => Piece::Input(default.clone()),
+                Some(Class::Input { .. }) => Piece::Elsewhere,
                 Some(Class::Unconfirmed { value }) => Piece::Fixed(value.clone()),
                 _ if p.starts_with('{') && p.ends_with('}') => Piece::Elsewhere,
                 _ => Piece::Fixed(p),
@@ -1247,7 +1250,8 @@ mod tests {
             assert_eq!(next.len(), 1, "case {n}: {next:?}");
             assert!(!next[0].address.contains("1468878166") && next[0].address.ends_with("item={item}"), "case {n}: {}", next[0].address);
             let keeps = &next[0].keeps;
-            assert!(keeps.contains(&Kept { step: 0, at: Loc::Path(1), value: Some("spring-2026".into()), learned: Learned::Constant }), "case {n}: {keeps:?}");
+            // An earlier plain read's address is never shown to an agent (it can carry a token): its place alone.
+            assert!(keeps.contains(&Kept { step: 0, at: Loc::Path(1), value: None, learned: Learned::Constant }), "case {n}: {keeps:?}");
             assert!(keeps.contains(&Kept { step: 1, at: kept_at, value: None, learned }), "case {n}: {keeps:?}");
             assert!(!serde_json::to_string(keeps).unwrap().contains("1468878166"), "case {n}: {keeps:?}");
             fits_schema(&next[0]);
@@ -1325,6 +1329,8 @@ mod tests {
         store::save_route(&filer("0000000042")).unwrap();
         assert!(follow(&list, &json!({ "items": [{ "rank": 41 }, { "rank": 42 }] }), &none()).is_empty(), "never id <- rank");
         assert!(store::load_route("filer").unwrap().feeds.is_empty());
+        // Matched whole, as the same padded text, it is still two digits.
+        assert!(follow(&list, &json!({ "items": [{ "code": "0000000042" }, { "code": "0000000043" }] }), &none()).is_empty(), "never id <- code");
         store::scratch_home("feeds-padded-long");
         store::save_route(&filer("0000123456")).unwrap();
         let next = follow(&list, &json!({ "items": [{ "cik": 123456 }, { "cik": 654321 }] }), &none());
