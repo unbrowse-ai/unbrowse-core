@@ -47,7 +47,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
                 v
             })
             .collect();
-        steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "fields": fields }));
+        steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "page_signed": s.is_page_signed(), "fields": fields, "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "producer": p.producer })).collect::<Vec<_>>() }));
     }
     Ok(json!({
         "route": {

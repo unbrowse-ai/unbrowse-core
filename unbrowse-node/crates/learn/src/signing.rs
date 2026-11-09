@@ -174,10 +174,12 @@ fn names(html: &str, url: &str) -> bool {
     path.len() > 8 && html.contains(path.as_str())
 }
 
-/// Every computed field the walk's scripts can produce, made a [`Class::Script`]. Returns how many were found.
+/// Every computed field the walk's scripts can produce, folded into the step's page producer. Returns how many were
+/// found.
 ///
-/// A field is rewritten only when a script the page loaded names it: the producer is the code around that name. A
-/// computed field no script names stays `Computed`, and its step keeps going to the browser.
+/// A value is made a page producer only when a script the page loaded names it: the producer is the code around that
+/// name. The step becomes `page_signed` — the page's own request is its request — and the values the page writes are
+/// evidence (`page_producers`), not fields the route sends.
 pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate::generated::Environment, history: &[(Trace, Vec<Probe>)]) -> usize {
     let scripts: Vec<(&str, &str)> = scripts(trace).collect();
     if scripts.is_empty() {
@@ -198,6 +200,7 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
     let mut found = 0;
     let mut kept: Vec<Script> = Vec::new();
     for step in &mut graph.steps {
+        let mut page_producers: Vec<crate::graph::PageProducer> = Vec::new();
         for field in &mut step.fields {
             // A value the page's code makes is either what the graph knows is computed, or one it saw once with no
             // source of its own (`Unconfirmed`): a signature is exactly that — a value that changed every walk.
@@ -362,21 +365,35 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
                     }
                 }
             }
-            field.class = Class::Script { producer };
+            // The page's code writes this value into its own request. That is a producer for the **step**, not a
+            // value the route sends: the page's request is the call, and a value it omits is simply not sent.
+            page_producers.push(crate::graph::PageProducer { loc: field.loc.clone(), producer: producer.clone() });
+            field.class = Class::Computed;
             found += 1;
         }
-        // A step with nothing left to compute is a step plain HTTP can send.
-        step.needs_browser = step.fields.iter().any(|f| f.class == Class::Computed);
+        // Routes learned before the step-level marker carry `Class::Script` fields; they are the same evidence.
+        for f in step.fields.iter() {
+            if let Class::Script { producer } = &f.class {
+                if !page_producers.iter().any(|p| p.loc == f.loc) {
+                    page_producers.push(crate::graph::PageProducer { loc: f.loc.clone(), producer: producer.clone() });
+                }
+            }
+        }
+        if !page_producers.is_empty() || step.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed)) {
+            step.page_signed = true;
+            step.page_producers = page_producers;
+            step.fields.retain(|f| !matches!(f.class, Class::Script { .. } | Class::Computed));
+        }
+        // A page-signed step is one no plain HTTP call can make; the page's producer is what makes it.
+        step.needs_browser = step.is_page_signed();
     }
     // The page's own start-up: the scripts its document named, in the order the page loaded them, not only the
     // fragments that name a header. The app code that makes the call is what a producer lives in; a fragment alone
     // signs nothing. The document is the page's account of its own code, so this keeps a bundle a content host serves
     // (a CDN is where the site's own code lives) and drops a third party's. A chunk the entry loads later arrives
     // through the sandbox's own loader, over the runner line.
-    let needs = graph.steps.iter().flat_map(|s| &s.fields).any(|f| {
-        matches!(f.class, Class::Script { .. } | Class::Computed)
-            || matches!(&f.class, Class::Generated { evidence, .. } if !evidence.scripts.is_empty())
-    });
+    let needs = graph.steps.iter().any(|s| s.is_page_signed())
+        || graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(&f.class, Class::Generated { evidence, .. } if !evidence.scripts.is_empty()));
     if needs {
         let document = page_document(trace, graph.page_origin.as_deref().unwrap_or_default());
         // The page's code lives on the hosts its document names (its own, and the CDN its script tags point at). A
@@ -798,6 +815,8 @@ mod tests {
 
     fn step_with(class: Class, name: &str) -> Step {
         Step {
+            page_signed: false,
+            page_producers: Vec::new(),
             exchange: 0,
             method: "POST".into(),
             status: 200,
@@ -886,9 +905,15 @@ mod tests {
         let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
         assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]), 1);
-        let class = &graph.steps[0].fields[0].class;
-        assert!(matches!(class, Class::Script { producer } if producer.script == "https://cdn.example/app.js" && producer.at == body.find("x-sig").unwrap()), "{class:?}");
-        assert!(!graph.steps[0].needs_browser);
+        let step = &graph.steps[0];
+        assert!(step.is_page_signed(), "the page's request is the step's");
+        assert_eq!(step.page_producers.len(), 1, "{:?}", step.page_producers);
+        let p = &step.page_producers[0];
+        assert_eq!(p.producer.script, "https://cdn.example/app.js");
+        assert_eq!(p.producer.at, body.find("x-sig").unwrap());
+        assert!(p.loc == Loc::Header("x-sig".into()));
+        assert!(step.fields.is_empty(), "a page-made value is not a field the route sends: {:?}", step.fields);
+        assert!(step.needs_browser, "the step needs the page's producer");
         // The producer's own script rides on the route, so a signing bridge can run it without the walk.
         assert_eq!(graph.scripts.len(), 1);
         assert_eq!(graph.scripts[0].url, "https://cdn.example/app.js");
@@ -1001,7 +1026,8 @@ mod tests {
         let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
         assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]), 0);
-        assert_eq!(graph.steps[0].fields[0].class, Class::Computed);
+        assert!(graph.steps[0].is_page_signed(), "a value the walk couldn't place is still the page's");
+        assert!(graph.steps[0].page_producers.is_empty(), "nothing names a producer");
         assert!(graph.steps[0].needs_browser);
     }
 
@@ -1014,7 +1040,10 @@ mod tests {
         mixed.fields.push(Field { loc: Loc::Header("x-other".into()), class: Class::Computed });
         let mut graph = Graph { steps: vec![mixed], provisional: false, page_origin: None, ..Graph::default() };
         assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]), 2, "both headers are named");
-        assert!(!graph.steps[0].needs_browser);
+        assert!(graph.steps[0].is_page_signed());
+        assert_eq!(graph.steps[0].page_producers.len(), 2);
+        assert!(graph.steps[0].fields.is_empty(), "both are the page's request, not its fields");
+        assert!(graph.steps[0].needs_browser);
 
         let none = Trace { exchanges: vec![], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };

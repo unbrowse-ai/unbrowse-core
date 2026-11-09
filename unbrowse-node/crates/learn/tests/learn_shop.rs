@@ -13,6 +13,7 @@ use unbrowse_learn::provenance::At;
 use unbrowse_learn::{build, Class, Graph, Loc, Step};
 
 fn step<'a>(g: &'a Graph, method: &str, path_start: &str) -> &'a Step {
+
     g.steps
         .iter()
         .find(|s| s.method == method && s.url.split_once("//").unwrap().1.split_once('/').unwrap().1.starts_with(path_start))

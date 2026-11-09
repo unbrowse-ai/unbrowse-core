@@ -1370,6 +1370,7 @@ fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, a
 /// anti-bot proof, a session token) rather than writing into a request. `scripts` is the producer's own code, not the
 /// whole page. None when the global never appears.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // the seam for a page-set value (an async anti-bot proof); measured, not yet a class
 pub(crate) fn read_global(name: &str, scripts: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<String> {
     let program = runtime()?;
     run_all(Some(&program), settle_ms(), scripts, page_url, cookies, storage, html, fingerprint, answers, net, true, &[], Some(name))

@@ -85,11 +85,31 @@ pub enum Class {
     File { name: String, of: crate::upload::FileFact },
 }
 
+impl Step {
+    /// Whether the page's own code makes this step's request. Routes learned before the step-level marker carry
+    /// `Class::Script`/`Class::Computed` fields instead; they mean the same thing.
+    pub fn is_page_signed(&self) -> bool {
+        self.page_signed
+            || self.needs_browser
+            || self.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Field {
     pub loc: Loc,
     #[serde(flatten)]
     pub class: Class,
+}
+
+/// Where the page's own code writes a value its request carries, kept as evidence: the route sends the page's
+/// request, not this field, so the value is never a value of the step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageProducer {
+    /// The value's place in the request (a header, a body pointer), for the refusal's message; the request carries it.
+    pub loc: Loc,
+    /// The page's code that writes it.
+    pub producer: crate::signing::Producer,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -114,6 +134,14 @@ pub struct Step {
     /// Some value is computed by page code, so no plain call can make it: the step fails with
     /// `ReplayError::NeedsBrowser`, and a heal's fresh walk is what supplies a value that works for that call.
     pub needs_browser: bool,
+    /// The page's own request **is** this step's request: replay runs the page's producer and sends what it made. The
+    /// values the page writes are evidence (`page_producers`), not fields of the route — a header the page's call
+    /// omits is simply not sent, with nothing to prune.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub page_signed: bool,
+    /// Where the page's code writes the values its request carries, when the walk found it. Evidence only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub page_producers: Vec<PageProducer>,
     /// The step's recorded answer set a cookie: the site's session bookkeeping, which a write's answer doing means
     /// the write was a sign-in rather than the route's own state change.
     #[serde(default)]
@@ -661,6 +689,8 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
             let fields = fields_by_step.remove(&i).unwrap_or_default();
             let ex = &a.exchanges[i];
             Step {
+                page_signed: false,
+                page_producers: Vec::new(),
                 exchange: i,
                 method: ex.method.clone(),
                 status: ex.status,
@@ -1483,7 +1513,7 @@ impl Graph {
     pub fn feeds_later(&self, n: usize) -> bool {
         let Some(ex) = self.steps.get(n).map(|s| s.exchange) else { return false };
         let signed_by_page = |s: &Step| {
-            self.page.is_some() && s.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed))
+            self.page.is_some() && s.is_page_signed()
         };
         self.steps.iter().skip(n + 1).any(|s| {
             let reads = |f: &Field| matches!(&f.class, Class::Derived { origin } if origin.exchange == ex);
@@ -1500,7 +1530,7 @@ impl Graph {
     pub fn describe(&self) -> String {
         let mut out = String::new();
         for (n, step) in self.steps.iter().enumerate() {
-            let browser = if step.needs_browser { "  [needs browser]" } else { "" };
+            let browser = if step.is_page_signed() { "  [page-signed]" } else if step.needs_browser { "  [needs browser]" } else { "" };
             out.push_str(&format!("{}. {} {}{}\n", n + 1, step.method, step.url, browser));
             if let Some(Body::Upload { input, protocol, .. }) = &step.body {
                 out.push_str(&format!("     {:<22} the file input `{input}`, sent as {protocol:?}\n", "body"));
@@ -1536,6 +1566,9 @@ impl Graph {
                     }),
                 };
                 out.push_str(&format!("     {:<22} {what}\n", f.loc.to_string()));
+            }
+            for p in &step.page_producers {
+                out.push_str(&format!("     {:<22} the page's own code makes it ({} @ {})\n", p.loc.to_string(), p.producer.script, p.producer.at));
             }
         }
         out
@@ -2220,6 +2253,8 @@ mod held_tests {
 
     fn step(exchange: usize, method: &str, fields: Vec<Field>) -> Step {
         Step {
+            page_signed: false,
+            page_producers: Vec::new(),
             exchange,
             method: method.into(),
             status: 200,

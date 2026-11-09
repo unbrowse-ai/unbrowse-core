@@ -792,7 +792,7 @@ fn mint_if_the_site_answers(mut route: Route, walked: &Trace) -> Route {
         }
     }
     for step in &mut trial.steps {
-        step.needs_browser = step.fields.iter().any(|f| f.class == unbrowse_learn::graph::Class::Computed);
+        step.needs_browser = step.is_page_signed();
     }
     if trial.steps.iter().any(|s| s.needs_browser) {
         return route;
@@ -832,7 +832,7 @@ fn mint_if_the_site_answers(mut route: Route, walked: &Trace) -> Route {
             route.graph.page = None;
             route.graph.page_html = None;
             for step in &mut route.graph.steps {
-                step.needs_browser = step.fields.iter().any(|f| f.class == unbrowse_learn::graph::Class::Computed);
+                step.needs_browser = step.is_page_signed();
             }
             route.graph.provisional = route.graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, unbrowse_learn::graph::Class::Unconfirmed { .. }));
             route.browser_assisted = false;
@@ -856,7 +856,7 @@ fn mint_if_the_site_answers(mut route: Route, walked: &Trace) -> Route {
                 }
             }
             for step in &mut route.graph.steps {
-                step.needs_browser = step.fields.iter().any(|f| f.class == unbrowse_learn::graph::Class::Computed);
+                step.needs_browser = step.is_page_signed();
             }
             route
         }
