@@ -3504,6 +3504,30 @@ mod tests {
 
     /// Compact a recorded route's scripts with the sandbox as the oracle, off the stored file, so a route can be
     /// reduced without a fresh walk: `UNBROWSE_ROUTE=<route.json>`.
+    /// Rebuild a route from a recorded walk and print the steps it keeps: the target and what it needs, not every call
+    /// the page made. `UNBROWSE_WALK=<capture.jsonl> UNBROWSE_TARGET=<path substring>`.
+    #[test]
+    #[ignore]
+    fn rebuild_a_recorded_walk() {
+        let Ok(log) = std::env::var("UNBROWSE_WALK") else { return };
+        let needle = std::env::var("UNBROWSE_TARGET").unwrap_or_default();
+        let path = std::path::PathBuf::from(&log);
+        let session = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let trace = trace_from_walk(path.parent().unwrap(), &session).expect("a walk");
+        // A second sighting of the same page: a value that changed is the site's per call, one that held is carried.
+        let second = std::env::var("UNBROWSE_WALK2").ok().map(|p| {
+            let p = std::path::PathBuf::from(p);
+            let s = p.file_stem().unwrap().to_string_lossy().into_owned();
+            trace_from_walk(p.parent().unwrap(), &s).expect("a second walk")
+        });
+        let traces: Vec<unbrowse_learn::trace::Trace> = std::iter::once(trace.clone()).chain(second).collect();
+        let g = unbrowse_learn::build(&traces, |e| e.url.path().contains(&needle)).expect("a graph");
+        println!("steps {} of {} exchanges ({} walks)", g.steps.len(), trace.exchanges.len(), traces.len());
+        for s in &g.steps {
+            println!("  {} {}", s.method, s.url);
+        }
+    }
+
     #[test]
     #[ignore]
     fn compact_a_recorded_route() {
