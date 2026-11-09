@@ -66,6 +66,24 @@ pub struct Environment {
     pub fingerprint: serde_json::Value,
     #[serde(default)]
     pub storage: crate::sandbox::Storage,
+    /// The page the program's code was written for, and the markup and data answers the page read. A program that
+    /// copies page code runs in the page-shaped sandbox when these are here: the same environment the page's own code
+    /// ran in, which is what a lifted computation needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<crate::signing::Answer>,
+}
+
+/// Runs a program in the environment its code was written for: the page-shaped sandbox when the walk carried a page,
+/// the minimal one otherwise. The same program, and the same recorded environment, is what the verifier uses.
+fn call(program: &str, ctx: &serde_json::Value, env: &Environment) -> Result<String, String> {
+    match (env.page_url.as_deref(), env.html.as_deref()) {
+        (Some(page), Some(html)) => crate::sandbox::run_program_on_page(program, ctx, &env.fingerprint, &env.storage, page, html, &env.answers),
+        _ => crate::sandbox::run_program(program, ctx, &env.fingerprint, &env.storage),
+    }
 }
 
 /// Whether a program may ship.
@@ -118,7 +136,7 @@ pub fn sample_context(sample: &Sample) -> serde_json::Value {
 pub fn compute(program: &str, request: &crate::replay::Request, cookies: &[(String, String)], env: &Environment) -> Option<String> {
     let body = request.text();
     let headers: Vec<(String, String)> = request.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("cookie")).cloned().collect();
-    crate::sandbox::run_program(program, &context_of(&request.method, request.url.as_str(), body, cookies, &headers), &env.fingerprint, &env.storage).ok()
+    call(program, &context_of(&request.method, request.url.as_str(), body, cookies, &headers), env).ok()
 }
 
 /// Whether a program embeds one of the values it was shown: the cheapest hardcode, and the one the gate must never
@@ -170,13 +188,13 @@ pub fn verify(program: &str, samples: &[Sample], env: &Environment) -> Verdict {
     }
     let mut differs = false;
     for (n, sample) in samples.iter().enumerate() {
-        match crate::sandbox::run_program(program, &sample_context(sample), &env.fingerprint, &env.storage) {
+        match call(program, &sample_context(sample), env) {
             Ok(value) if value == sample.expected => {}
             Ok(_) => differs = true,
             Err(why) => return Verdict::Failed(format!("failed on sighting {} of {}: {why}", n + 1, samples.len())),
         }
     }
-    match crate::sandbox::run_program(program, &sample_context(&perturbed(&samples[0])), &env.fingerprint, &env.storage) {
+    match call(program, &sample_context(&perturbed(&samples[0])), env) {
         Ok(value) if !value.is_empty() => {
             if differs || !proven {
                 Verdict::Differs
@@ -413,6 +431,7 @@ mod tests {
         let env = Environment {
             fingerprint: serde_json::json!({ "ua": "WalkedUA/1.0", "screen": { "width": 1234 }, "cores": 12 }),
             storage: crate::sandbox::Storage { local: [("k".to_string(), "v".to_string())].into_iter().collect(), session: Default::default() },
+            ..Default::default()
         };
         let program = "function sign(ctx) { return navigator.userAgent + '|' + screen.width + '|' + navigator.hardwareConcurrency + '|' + localStorage.getItem('k'); }";
         let value = crate::sandbox::run_program(program, &serde_json::json!({}), &env.fingerprint, &env.storage).expect("the program runs");
@@ -431,6 +450,26 @@ mod tests {
         let program = "function sign(ctx) { return 'x-' + ctx.path.split('/').pop(); }";
         assert_eq!(verify(program, std::slice::from_ref(&sample), &Environment::default()), Verdict::Differs);
         assert!(matches!(verify("function sign(ctx) { return 'x-12345678'; }", &[sample], &Environment::default()), Verdict::Failed(_)));
+    }
+
+    /// A program that copies page code runs in the page-shaped sandbox: the environment, the DOM surface and the
+    /// recorded fingerprint the page's own code had. This is the same harness the page's scripts run in.
+    #[test]
+    fn a_program_runs_in_the_page_shaped_sandbox() {
+        if !runtime() {
+            eprintln!("no signing runtime on this machine: the page-shaped test is skipped");
+            return;
+        }
+        let env = Environment {
+            fingerprint: serde_json::json!({ "ua": "WalkedUA/2.0" }),
+            storage: Default::default(),
+            page_url: Some("https://shop.example/search".into()),
+            html: Some("<html><head></head><body></body></html>".into()),
+            answers: vec![],
+        };
+        let program = "function sign(ctx) { return navigator.userAgent + '|' + (typeof document) + '|' + (typeof window); }";
+        let value = crate::sandbox::run_program_on_page(program, &serde_json::json!({}), &env.fingerprint, &env.storage, env.page_url.as_deref().unwrap(), env.html.as_deref().unwrap(), &[]).expect("the program runs");
+        assert_eq!(value, "WalkedUA/2.0|object|object");
     }
 
     #[test]

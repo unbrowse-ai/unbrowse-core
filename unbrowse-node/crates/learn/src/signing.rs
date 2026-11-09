@@ -760,9 +760,18 @@ pub fn record(graph: &mut Graph, trace: &Trace, site: &str) -> usize {
     if graph.scripts.is_empty() || !graph.api.is_empty() {
         return 0;
     }
+    graph.api = answers(trace, site);
+    graph.api.len()
+}
+
+/// The data layer a page's code reads: its own calls' answers, in the walk's order, bounded. The same answers a
+/// signing bridge boots a page on, and the same a generated program reads when it copies the page's code — the route
+/// carries them either way.
+pub fn answers(trace: &Trace, site: &str) -> Vec<Answer> {
+    let mut found: Vec<Answer> = Vec::new();
     let mut total = 0;
     for e in &trace.exchanges {
-        if graph.api.len() >= ANSWERS || total >= ANSWERS_CAP {
+        if found.len() >= ANSWERS || total >= ANSWERS_CAP {
             break;
         }
         let Some(body) = e.response_body.as_deref().filter(|b| !b.is_empty()) else { continue };
@@ -782,16 +791,16 @@ pub fn record(graph: &mut Graph, trace: &Trace, site: &str) -> usize {
             }
         }
         let url = e.url.as_str().to_string();
-        if graph.api.iter().any(|a| a.url == url) {
+        if found.iter().any(|a| a.url == url) {
             continue;
         }
         if total + body.len() > ANSWERS_CAP {
             break;
         }
         total += body.len();
-        graph.api.push(Answer { url, status: e.status, mime: e.response_mime.clone(), body: body.to_string() });
+        found.push(Answer { url, status: e.status, mime: e.response_mime.clone(), body: body.to_string() });
     }
-    graph.api.len()
+    found
 }
 
 #[cfg(test)]
