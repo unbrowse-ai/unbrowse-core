@@ -766,35 +766,40 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
 /// doesn't check against the call needs no producer and no page: the jar keeps the walk's value, and the route names
 /// it (`Class::Minted`). Writes are never tried this way; a value the caller must supply with no default, or a step
 /// a browser is still needed for, means the call can't be made here at all and the producer stays.
-fn mint_if_the_site_answers(mut route: Route, walked: &Trace) -> Route {
-    // Every header the page's code makes, with the value the walk sent for it. A header with no walked value can't be
-    // tried: the value is what would be kept.
-    let mut mints: Vec<(usize, String, String)> = Vec::new();
+fn mint_if_the_site_answers(route: Route, walked: &Trace) -> Route {
+    let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| call_answers(g, i);
+    mint_trial(route, walked, &mut answers)
+}
+
+/// The trial itself, with the site's answer as a parameter: a test decides it without a site.
+fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> bool) -> Route {
+    use unbrowse_learn::graph::{Class, Field};
+    use unbrowse_learn::slots::Loc;
+
+    // What the page's own code writes that the route cannot compute: the step-level producers (and the Script/Computed
+    // fields a route learned before the marker carries), with the walk's value where the value is a header.
+    let mut produced: Vec<(usize, Loc, Option<String>)> = Vec::new();
+    let mut signed = false;
     for (n, step) in route.graph.steps.iter().enumerate() {
+        signed |= step.is_page_signed();
+        for p in &step.page_producers {
+            let value = match &p.loc {
+                Loc::Header(name) => walked_value(walked, step, name),
+                _ => None,
+            };
+            produced.push((n, p.loc.clone(), value));
+        }
         for f in &step.fields {
-            let unbrowse_learn::slots::Loc::Header(name) = &f.loc else { continue };
-            if !matches!(f.class, unbrowse_learn::graph::Class::Script { .. } | unbrowse_learn::graph::Class::Computed) {
-                continue;
-            }
-            let Some(value) = walked_value(walked, step, name) else { return route };
-            mints.push((n, name.clone(), value));
-        }
-    }
-    if mints.is_empty() || route.inputs.iter().any(|i| i.default.is_none()) {
-        return route;
-    }
-    let mut trial = route.graph.clone();
-    for (n, name, value) in &mints {
-        for f in &mut trial.steps[*n].fields {
-            if f.loc == unbrowse_learn::slots::Loc::Header(name.clone()) {
-                f.class = unbrowse_learn::graph::Class::Unconfirmed { value: value.clone() };
+            if matches!(f.class, Class::Script { .. } | Class::Computed) {
+                let value = match &f.loc {
+                    Loc::Header(name) => walked_value(walked, step, name),
+                    _ => None,
+                };
+                produced.push((n, f.loc.clone(), value));
             }
         }
     }
-    for step in &mut trial.steps {
-        step.needs_browser = step.is_page_signed();
-    }
-    if trial.steps.iter().any(|s| s.needs_browser) {
+    if !signed || route.inputs.iter().any(|i| i.default.is_none()) {
         return route;
     }
     // The trial asks what the walk did not: a value the request sends moves, so a header bound to the body is wrong.
@@ -802,65 +807,79 @@ fn mint_if_the_site_answers(mut route: Route, walked: &Trace) -> Route {
     if let Some((name, moved)) = moved_input(&route, &inputs) {
         inputs.insert(name, moved);
     }
-    // The trial is the call, not a page: no scripts, no answers, no markup.
-    trial.scripts.clear();
-    trial.api.clear();
-    trial.page = None;
-    trial.page_html = None;
-    let mut client = unbrowse_learn::RouteClient::new(trial).with_chrome_transport().with_session_store(store::jars_dir());
-    match client.call_with_ledger(&inputs).0 {
-        Ok(_) => {
-            // The site answered with the walk's value on another call: the header is the session's. The jar keeps it,
-            // the route only names it, and nothing needs the page for it again.
-            if let Some(name) = unbrowse_learn::client::jar_name(&route.graph) {
-                let path = store::jar_path(&name);
-                let mut jar: std::collections::BTreeMap<String, String> = store::read_json(&path, &unbrowse_files::JAR);
-                for (n, header, value) in &mints {
-                    for f in &mut route.graph.steps[*n].fields {
-                        if f.loc == unbrowse_learn::slots::Loc::Header(header.clone()) {
-                            f.class = unbrowse_learn::graph::Class::Minted { name: header.clone() };
-                        }
-                    }
-                    jar.insert(header.clone(), value.clone());
-                }
-                let _ = store::write_json(&path, &unbrowse_files::JAR, &jar);
-            } else {
-                return route;
-            }
-            route.graph.scripts.clear();
-            route.graph.api.clear();
-            route.graph.page = None;
-            route.graph.page_html = None;
-            for step in &mut route.graph.steps {
-                step.needs_browser = step.is_page_signed();
-            }
-            route.graph.provisional = route.graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, unbrowse_learn::graph::Class::Unconfirmed { .. }));
-            route.browser_assisted = false;
-            eprintln!("   [route] answers with the walk's {} page-made header value(s) on another call: the session keeps them", mints.len());
-            route
+    // The trial is the call, not a page: no scripts, no answers, no markup, and no page-signed step.
+    let strip = |g: &mut unbrowse_learn::Graph| {
+        for step in &mut g.steps {
+            step.page_signed = false;
+            step.page_producers.clear();
+            step.needs_browser = false;
+            step.fields.retain(|f| !matches!(f.class, Class::Script { .. } | Class::Computed));
         }
-        Err(why) => {
-            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                eprintln!("   [route] keeps {} page-made header(s): the walk's values did not answer another call: {why}", mints.len());
-            }
-            // A program that did not rebuild the walk's values was only a candidate: the call that decides refused it,
-            // so the field goes back to the page's own code (or the browser, when the walk found no producer).
-            for f in route.graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
-                if let unbrowse_learn::graph::Class::Generated { evidence, .. } = &f.class {
-                    if !evidence.exact {
-                        f.class = match &evidence.producer {
-                            Some(producer) => unbrowse_learn::graph::Class::Script { producer: producer.clone() },
-                            None => unbrowse_learn::graph::Class::Computed,
-                        };
-                    }
-                }
-            }
-            for step in &mut route.graph.steps {
-                step.needs_browser = step.is_page_signed();
-            }
-            route
+        g.scripts.clear();
+        g.api.clear();
+        g.page = None;
+        g.page_html = None;
+    };
+    // First: the route's own fields, with none of the page's values. A site that answers says the page wrote nothing
+    // this call needs — the step is plain, and no script or page rides on it.
+    let mut plain = route.graph.clone();
+    strip(&mut plain);
+    if answers(&plain, &inputs) {
+        route.graph = plain;
+        route.browser_assisted = false;
+        eprintln!("   [route] the page's own value(s) are not in the call: the step is plain ({} dropped)", produced.len());
+        return route;
+    }
+    // Then: the walk's values as they were. A site that answers on a moved input has not checked them against the
+    // call; they are the session's, kept by name, and the step needs no page.
+    if produced.is_empty() {
+        return route;
+    }
+    let Some(headers) = produced.iter().map(|(n, loc, value)| value.clone().map(|v| (*n, loc.clone(), v))).collect::<Option<Vec<_>>>() else { return route };
+    let mut minted = route.graph.clone();
+    for (n, loc, value) in &headers {
+        let step = &mut minted.steps[*n];
+        match step.fields.iter_mut().find(|f| f.loc == *loc) {
+            Some(f) => f.class = Class::Unconfirmed { value: value.clone() },
+            None => step.fields.push(Field { loc: loc.clone(), class: Class::Unconfirmed { value: value.clone() } }),
         }
     }
+    strip(&mut minted);
+    if !answers(&minted, &inputs) {
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [route] keeps {} page-made value(s): neither plain nor the walk's values answered", produced.len());
+        }
+        route.graph.provisional = route.graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
+        return route;
+    }
+    // The site answered with the walk's values on another call: the jar keeps them, the route only names them.
+    let Some(jar) = unbrowse_learn::client::jar_name(&minted) else { return route };
+    let path = store::jar_path(&jar);
+    let mut jar_values: std::collections::BTreeMap<String, String> = store::read_json(&path, &unbrowse_files::JAR);
+    let mut kept = 0usize;
+    for (n, loc, value) in &headers {
+        let Loc::Header(name) = loc else { continue };
+        if let Some(f) = minted.steps[*n].fields.iter_mut().find(|f| f.loc == *loc) {
+            f.class = Class::Minted { name: name.clone() };
+        }
+        jar_values.insert(name.clone(), value.clone());
+        kept += 1;
+    }
+    if kept == 0 {
+        return route;
+    }
+    let _ = store::write_json(&path, &unbrowse_files::JAR, &jar_values);
+    minted.provisional = minted.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
+    route.graph = minted;
+    route.browser_assisted = false;
+    eprintln!("   [route] answers with the walk's {kept} page-made header value(s) on another call: the session keeps them");
+    route
+}
+
+/// Whether the site answers this call: the trial's oracle.
+fn call_answers(graph: &unbrowse_learn::Graph, inputs: &HashMap<String, String>) -> bool {
+    let mut client = unbrowse_learn::RouteClient::new(graph.clone()).with_chrome_transport().with_session_store(store::jars_dir());
+    client.call_with_ledger(inputs).0.is_ok()
 }
 
 /// The value the walk sent for a header on a step's call: the last request the walk made at the step's method and path,
@@ -3536,6 +3555,42 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 
 #[cfg(test)]
 mod tests {
+
+    /// A page-signed step whose page values the site does not need is made plain by the call, not by a pruning pass:
+    /// the trial sends the route's own fields, and an answer drops the producers, the scripts and the page.
+    #[test]
+    fn a_page_signed_step_the_site_answers_without_is_made_plain() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page": "https://shop.example/search",
+            "page_html": "<html></html>",
+            "scripts": [{ "url": "https://shop.example/app.js", "body": "headers['x-sig']=1" }],
+            "steps": [{
+                "exchange": 0, "method": "POST", "status": 200,
+                "url": "https://shop.example/api/search", "needs_browser": true,
+                "page_signed": true,
+                "page_producers": [{ "loc": { "in": "header", "key": "x-sig" }, "producer": { "script": "https://shop.example/app.js", "at": 1 } }],
+                "fields": [{ "loc": { "in": "header", "key": "content-type" }, "class": "constant", "value": "application/json" }]
+            }]
+        }))
+        .unwrap();
+        let mut route = Route::from_graph("r".into(), "search".into(), "https://shop.example/".into(), graph).unwrap();
+        route.browser_assisted = true;
+        let mut tried: Option<unbrowse_learn::Graph> = None;
+        let mut answers = |g: &unbrowse_learn::Graph, _i: &HashMap<String, String>| {
+            tried = Some(g.clone());
+            true
+        };
+        let out = mint_trial(route, &Trace { exchanges: vec![], inputs: vec![] }, &mut answers);
+        let trial = tried.expect("the plain trial ran");
+        assert!(!trial.steps[0].is_page_signed(), "the trial sends no page");
+        assert!(trial.scripts.is_empty() && trial.page.is_none() && trial.api.is_empty());
+        assert!(!trial.steps[0].needs_browser);
+        assert!(trial.steps[0].fields.iter().all(|f| f.loc != unbrowse_learn::slots::Loc::Header("x-sig".into())));
+        assert!(!out.graph.steps[0].is_page_signed(), "the route keeps the plain step");
+        assert!(out.graph.scripts.is_empty());
+        assert!(!out.browser_assisted);
+    }
 
     /// The call whose answer lists the records wins: a search of itineraries beside a call answering a few policies.
     #[test]
