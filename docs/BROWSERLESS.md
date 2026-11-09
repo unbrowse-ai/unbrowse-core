@@ -296,6 +296,15 @@ contributor's session data, and a shared route generalizes the route, never the 
 element (half a script is not a script), then carries the page's `<script type="application/json">` blocks even when
 they sit past the cut — the state a bundle boots from. Markup past the cut stays in the walk.
 
+**A page's traffic is not the route.** A route's steps are its target's dependency closure, and a value the page made
+up is told to the site **once** — by the first call of its own that carried it — not by every call that happened to
+carry it afterwards. A visitor id rides on every request, so keeping every sender kept the page's whole load: Trip.com's
+flight search was **22 steps for one call** (its config, ads, tracking, comfort flags, neighbouring days' prices), of
+which the target read only the page. It is **3 steps** now — the page it reads, the first call that told the site the
+visitor id, the search — out of 313 captured exchanges, and the call still answers (`how: called`, 68 KB of
+itineraries). An upload that carries such an id still goes with it whole, so a post's video and cover both ride.
+Gate: `graph.rs::an_id_the_page_made_up_is_told_to_the_site_once`.
+
 **The ask is not evidence.** Four rules keep a page and its settings from beating the call that answers:
 the goal page's own query values earn nothing for being sent (it carries them by being asked), and its path naming a
 goal word is not it naming the answer; a call that carries the page's address along (`"url":"…?dcity=sin&acity=tyo"`,

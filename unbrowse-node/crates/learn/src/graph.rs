@@ -598,7 +598,19 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
                         let here = a.exchanges[i].url.host_str().unwrap_or_default();
                         let same_site = |j: usize| a.exchanges[j].url.host_str().is_some_and(|h| crate::identity::same_site(h, here));
                         let told = |j: usize| !reports_a_page(&a.exchanges[j], &pages) && a.exchanges[j].response_body.as_deref().is_some_and(|b| !b.trim().is_empty());
-                        prior.extend((0..i).filter(|&j| a.exchanges[j].method != "OPTIONS" && same_site(j) && told(j) && crate::fresh::carries(&a.exchanges[j], id)));
+                        // The site is told an id the page made up once, by the first call of its own that carried it:
+                        // every call of the page carries a visitor id, and keeping all of them made a route hold the
+                        // page's whole traffic to answer one call (22 steps for Trip.com's flight search, of which the
+                        // target reads only the page).
+                        let senders: Vec<usize> = (0..i)
+                            .filter(|&j| a.exchanges[j].method != "OPTIONS" && same_site(j) && told(j) && crate::fresh::carries(&a.exchanges[j], id))
+                            .collect();
+                        // The site is told once, by the first call of its own that carried it. An upload that carries
+                        // it is the thing the id was made for, and goes with it whole (a post's video and its cover).
+                        if let Some(&first) = senders.first() {
+                            prior.insert(first);
+                        }
+                        prior.extend(senders.iter().copied().filter(|j| walk.uploads.contains_key(j)));
                     }
                     _ => {}
                 }
@@ -1640,6 +1652,28 @@ mod tests {
             resource_type: Some("XHR".into()),
             main_frame: None,
         }
+    }
+
+    /// An id the page's own code made up (a clock reading) is told to the site once — by the first call of its own that
+    /// carried it — not by every call of the page that happened to carry it afterwards. A visitor id rides on every
+    /// request: keeping them all made Trip.com's route 22 steps for one search, of which the target read only the page.
+    #[test]
+    fn an_id_the_page_made_up_is_told_to_the_site_once() {
+        let id = crate::fresh::make(crate::fresh::Clock::Millis, 5);
+        let mut page = walked("GET", "https://shop.example/search", &[], None, "<html></html>");
+        page.response_mime = "text/html".into();
+        page.resource_type = Some("Document".into());
+        page.main_frame = Some(true);
+        let call = |path: &str| walked("POST", &format!("https://shop.example{path}?vid={id}"), &[], None, r#"{"ok":1}"#);
+        let trace = Trace {
+            exchanges: vec![page, call("/api/a"), call("/api/b"), call("/api/c"), call("/api/cart")],
+            inputs: Vec::new(),
+        };
+        let g = build(&[trace], |e| e.url.path() == "/api/cart").unwrap();
+        let urls: Vec<&str> = g.steps.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(g.steps.len(), 2, "the first call that told the site the id, and the target: {urls:?}");
+        assert!(urls[0].contains("/api/a"), "{urls:?}");
+        assert!(urls[1].contains("/api/cart"), "{urls:?}");
     }
 
     /// Steps in the order they run, by path, for a walk whose target takes a value from each of the two steps before it.
