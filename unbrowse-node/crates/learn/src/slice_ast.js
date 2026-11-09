@@ -50,10 +50,25 @@ if (!target) done({ error: 'no script' });
 const ast = parse(target.body);
 if (!ast) done({ error: 'the write site does not parse' });
 
+// Acorn measures in UTF-16 code units; Rust slices UTF-8 bytes. Convert one to the other, both ways: `at` comes from
+// Rust as a byte offset, and every range goes back as bytes.
+const toBytes = (src, i) => Buffer.byteLength(src.slice(0, i), 'utf8');
+const toUnits = (src, byte) => {
+  let bytes = 0;
+  let i = 0;
+  while (i < src.length && bytes < byte) {
+    const cp = src.codePointAt(i);
+    bytes += Buffer.byteLength(String.fromCodePoint(cp), 'utf8');
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return i;
+};
+const at16 = toUnits(target.body, at);
+
 let best = null;
 walk(ast, (node, ancestors) => {
   if (!isWrite(node)) return;
-  const d = Math.abs(node.start - at);
+  const d = Math.abs(node.start - at16);
   if (!best || d < best.d) best = { node, ancestors: ancestors.concat([node]), d };
 }, []);
 if (!best) done({ error: 'no write site near the offset' });
@@ -125,7 +140,7 @@ function topStatement(tree, pos) {
   return null;
 }
 
-const pieces = [{ url: scriptUrl, from: write.start, to: write.end, name: 'write site' }];
+const pieces = [{ url: scriptUrl, from: toBytes(target.body, write.start), to: toBytes(target.body, write.end), name: 'write site' }];
 const parsed = new Map();
 scripts.forEach((s) => parsed.set(s.url, parse(s.body)));
 const order = scripts.slice().sort((a, b) => a.body.length - b.body.length);
@@ -139,11 +154,11 @@ for (const name of names) {
     const def = findDef(tree, name);
     if (!def) continue;
     if (s.body.length <= WHOLE) {
-      pieces.push({ url: s.url, from: 0, to: s.body.length, name });
+      pieces.push({ url: s.url, from: 0, to: Buffer.byteLength(s.body, 'utf8'), name });
     } else {
       const stmt = topStatement(tree, def.start) || def;
       if (!stmt) continue;
-      pieces.push({ url: s.url, from: stmt.start, to: stmt.end, name });
+      pieces.push({ url: s.url, from: toBytes(s.body, stmt.start), to: toBytes(s.body, stmt.end), name });
     }
     break;
   }
