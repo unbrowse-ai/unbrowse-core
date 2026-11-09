@@ -33,6 +33,28 @@ pub fn trace_from_walk(capture_dir: &Path, session: &str) -> Option<Trace> {
     Trace::from_har(&har.to_string(), vec![]).ok()
 }
 
+/// What the page's own code built when it signed (`UNBROWSE_SIGN_PROBE=1`): each header the probe saw, its value, the
+/// call, and the string the page's code hashed just before. Empty when the walk didn't probe.
+pub fn probes_from_walk(capture_dir: &Path, session: &str) -> Vec<crate::trace::Probe> {
+    let Ok(text) = std::fs::read_to_string(capture_dir.join(format!("{session}.jsonl"))) else { return Vec::new() };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v.get("type").and_then(|t| t.as_str()) != Some("sign_probe") {
+            continue;
+        }
+        for p in v.get("probes").and_then(|p| p.as_array()).into_iter().flatten() {
+            let Some(a) = p.as_array() else { continue };
+            let at = |n: usize| a.get(n).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let probe = crate::trace::Probe { header: at(0), value: at(1), url: at(2), input: at(3), pre: at(4) };
+            if !probe.value.is_empty() && !probe.input.is_empty() && !probe.header.is_empty() {
+                out.push(probe);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

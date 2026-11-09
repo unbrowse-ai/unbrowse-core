@@ -213,6 +213,14 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
 6. **Request-shape details the walk's own headers already carry** (client hints, `priority`): keep them as constants,
    never invent them — a hint that disagrees with the transport's TLS/UA is worse than none.
 
+**A route keeps the scripts its call needs, measured, not the whole boot set.** `signing::compact` boots the page's own
+code with the full set, then drops one script at a time and keeps the drop only while the page still makes the call the
+route asks for. The set that remains is verified by execution; a page that makes no such call in the sandbox keeps the
+full set and the bridge runs it as before. It is off by default (`UNBROWSE_COMPACT=1` at learn time) because each drop
+costs a boot; the gate itself is one boot. Measured on Trip.com's route: the page stops in React's event system, so
+the gate refuses and the 20 scripts (7.8 MB) stand — the reduction is ready for the day the page's call is reached.
+Gates: `signing.rs::a_route_keeps_only_the_scripts_its_page_needs_to_make_the_call`.
+
 **The boot set is the document's own scripts, all of them.** Trip.com's results page names 22 scripts (7.8 MB): under
 a 4 MB cap the route kept 15 and dropped `vendor`, `biz-common`, `list-ssr-gateway` and `list-main` — its entry
 bundles. The sandbox then booted the page's start-up only (three calls, no errors) and never reached the flight list.
@@ -288,6 +296,79 @@ contributor's session data, and a shared route generalizes the route, never the 
 **The page's state survives the cap.** `page_html` is cut at 128 KB, and the cut now backs off to the last complete
 element (half a script is not a script), then carries the page's `<script type="application/json">` blocks even when
 they sit past the cut — the state a bundle boots from. Markup past the cut stays in the walk.
+
+**A producer is a recipe, measured, and Trip.com's is proven.** A live page was probed by wrapping `String.prototype.concat`
+and `setRequestHeader` for one call, which captured the signature and the exact string it was hashed from:
+
+```
+input : /restapi/soa2/27015/FlightListSearchSSE;POST;-1794198118858-6909512;09034102311421493297;1794198116912.eb47A68Ul2Z6;;
+header: x-ctx-wclient-req = 14606ea9e6854bf2b97485de48d54245
+md5   : 14606ea9e6854bf2b97485de48d54245
+```
+
+**The jar keeps only what held.** A header is moved to the session jar (`Class::Minted`) only when the walk shows one
+value for it — or a value some request repeated; a header whose value is different on every request is the page's to
+compute, and stays in the graph for a producer or a recipe. Without that, a per-call signature was frozen into the jar
+and the recipe never saw it (Trip.com's `x-ctx-wclient-req`, 25 values over 25 requests). Gate:
+`graph.rs::a_header_that_changed_per_call_is_not_the_sessions`. Measured live after it: the signature is a recipe.
+
+Measured on a probed walk, fitted offline from the capture and then printed by the node: the flight search's header
+becomes `Recipe { Md5, ";", [Path, Method, Fresh("-{d13}-{d7}"), Cookie GUID, Cookie UBT_VID, "", Cookie _RF1] }`
+(`UNBROWSE_SIGN_DEBUG=1` prints each fit and why a field was not one). The probe also records what a header's payload was before encoding, for a header built with `btoa` (the encoded string
+is matched inside the header). Measured on the flight page: neither `w-payload-source` nor `token` is `btoa`'s — both
+use the app's own encoder (`1001-common-…`, `1.0.9@102!…` over a custom alphabet), so nothing was decoded. Their inputs
+need the encoder itself hooked, where the page defines it — not a library call.
+
+Two other computed headers on the same step —
+`w-payload-source` (an SDK payload) and `token` (a session value that should be `Minted`) — still have no recipe, so
+the route still carries the page's scripts for them. One of three producers moved off the page; the other two are the
+next fits.
+
+**Carried, not described.** The recipe is a value in the graph (`Class::Recipe { algo, separator, parts }`), fitted at
+learn from the walk's signing probe and rebuilt at replay from the request as it stands and the session it carries —
+no page, no scripts, no bridge. A part is the call's path, method or body, a cookie by name, a clock reading rendered
+anew (`{ms}`, `{s}`, `{dN}`), or the empty string; a piece that is none of those is not fitted, because it could be a
+per-call value frozen into the route. Gates: `signing.rs::a_signature_is_fitted_to_a_recipe_and_rebuilt`.
+
+So `x-ctx-wclient-req = md5(path+search; method; requestId; GUID; UBT_VID; DUID; _RF1)`: the call's own address and
+method, a per-request id the page makes up (`-<millis>-<random>`), and four session values (cookies). None of it is
+page code — the sandbox exists here only because that was not known. The engine can fit this shape from a probe at walk
+time and carry a recipe (hash, separator, parts) of a few dozen bytes; `Class::Script` then covers only what no probe
+fits. The walk now records the cookies the browser actually sent (`requestWillBeSentExtraInfo`), which is what made the
+formula checkable at all.
+
+**A producer the recipe can't express is a program, verified.** A fitted recipe covers one shape: a hash over a tuple
+of the call and the session. For the rest — a custom base64 alphabet, a second hashing stage, a value only the page's
+own module knows — the engine carries a tiny program instead, behind a gate that keeps the generator honest:
+
+- **learn time only.** `UNBROWSE_GENERATE_PROGRAM` (a command) is given the walk's own sightings: each call's context
+  (method, URL, body, cookies, other headers) and the value the page's code wrote, plus the page's code around the
+  write site. It answers one `function sign(ctx)`. A call never asks a model for anything.
+- **the verifier decides.** `generated::verify` runs the program in `sandbox::run_program` — a standalone script with
+  no page, no network, no filesystem, no timers, no `require` beyond `crypto`/`buffer` — and ships it only if it
+  reproduces **every** sighting, carries none of the values it was shown (a hardcode is discarded), and still answers
+  an input it never saw (a lookup keyed by the exact sightings is discarded). Two sightings minimum.
+- **the route keeps the program, not its samples.** `Class::Generated { program, evidence }`; the evidence is
+  metadata (sightings reproduced, write site, who proposed it, a hash of the evidence), never a cookie or a value. A
+  program that fails at call time returns `NeedsBrowser`, never a guessed header.
+- **sharing follows the recipe's rule.** A shared route carries a generated producer as the browser's until the
+  shared format names it.
+
+Gates: `generated.rs::a_correct_program_passes_and_a_hardcoded_one_fails`,
+`generated.rs::a_program_that_only_answers_its_sightings_fails_on_a_new_input`,
+`replay.rs::a_generated_producer_is_run_without_a_page`,
+`replay.rs::a_generated_producer_that_fails_falls_back_to_the_browser`,
+`signing.rs::a_sighting_is_read_with_its_own_cookies_and_body`. The generator is a proposal source; the sandbox run
+is the proof.
+
+**A page's traffic is not the route.** A route's steps are its target's dependency closure, and a value the page made
+up is told to the site **once** — by the first call of its own that carried it — not by every call that happened to
+carry it afterwards. A visitor id rides on every request, so keeping every sender kept the page's whole load: Trip.com's
+flight search was **22 steps for one call** (its config, ads, tracking, comfort flags, neighbouring days' prices), of
+which the target read only the page. It is **3 steps** now — the page it reads, the first call that told the site the
+visitor id, the search — out of 313 captured exchanges, and the call still answers (`how: called`, 68 KB of
+itineraries). An upload that carries such an id still goes with it whole, so a post's video and cover both ride.
+Gate: `graph.rs::an_id_the_page_made_up_is_told_to_the_site_once`.
 
 **The ask is not evidence.** Four rules keep a page and its settings from beating the call that answers:
 the goal page's own query values earn nothing for being sent (it carries them by being asked), and its path naming a

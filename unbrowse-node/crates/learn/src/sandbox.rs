@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::io::BufRead;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::replay::Request;
 
@@ -33,7 +33,7 @@ const SETTLE_MS: u64 = 2_000;
 
 /// How long the page's scripts are given to boot before the sandbox reads what they made: the constant, or
 /// `UNBROWSE_SIGN_SETTLE_MS` for a page whose bundle is slow to reach its call (measured, not guessed by site).
-fn settle_ms() -> u64 {
+pub(crate) fn settle_ms() -> u64 {
     std::env::var("UNBROWSE_SIGN_SETTLE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(SETTLE_MS)
 }
 
@@ -57,19 +57,24 @@ for (const s of scripts) { try { carried.set(new URL(s.url, spec.pageUrl).href, 
 const out = [];
 let errors = 0;
 const errs = [];
+// What the page asked the document for by id, and what it got: the lookup that found an empty element is a page
+// reading state the walk did not carry, and the one that found nothing is markup past the route's page.
+const lookups = [];
 // The answer is written once the page has been quiet for the settle window, or at the hard cap: a page that signs a
 // moment late is still read, and one that never settles cannot hold the call.
 let settleTimer = null;
-const done = () => { process.stdout.write(JSON.stringify({ requests: out, errors, errs })); process.exit(0); };
+const done = () => { process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups })); process.exit(0); };
 const arm = () => { if (settleTimer) clearTimeout(settleTimer); settleTimer = setTimeout(done, spec.settleMs); };
 // A page's own code throws: in a promise it never awaited, in a timer, in a callback. That is the page's business, not
 // the end of the answer — the call it already made, or makes after, is still the page's.
 // What went wrong and where, from the page's own point of view: the message, then the deepest frames that name a
 // bundle the page loaded (a runtime's own frames say nothing about the page).
 const why = (e) => {
-  const head = String((e && e.message) || e);
-  const frames = String((e && e.stack) || '').split('\n').slice(1).map((l) => l.trim()).filter((l) => /https?:\/\//.test(l));
-  return (head + ' @ ' + frames.slice(0, 4).join(' | ')).slice(0, 900);
+  const head = String((e && e.message) || e).slice(0, 200);
+  // The frames that name a script and a place in it: a bundle is one long line, so the runtime's source excerpt is
+  // the whole bundle and says nothing. A `at fn (url:line:col)` is what locates the read.
+  const frames = String((e && e.stack) || '').split('\n').map((l) => l.trim()).filter((l) => l.indexOf('at ') === 0).map((l) => l.slice(3)).slice(0, 5);
+  return (head + (frames.length ? ' @ ' + frames.join(' | ') : '')).slice(0, 900);
 };
 const oops = (what) => (e) => {
   errors += 1;
@@ -94,7 +99,7 @@ const record = (url, init) => {
 };
 const response = () => ({ ok: true, status: 200, headers: { get: () => null, forEach: () => {} }, text: async () => '{}', json: async () => ({}), clone() { return this; } });
 class XHR {
-  constructor() { this._h = {}; this._u = ''; this._m = 'GET'; this._b = null; this.readyState = 0; this.status = 200; this.responseText = '{}'; }
+  constructor() { this._h = {}; this._rh = []; this._u = ''; this._m = 'GET'; this._b = null; this.readyState = 0; this.status = 200; this.statusText = ''; this.responseText = '{}'; this.response = '{}'; }
   open(m, u) { this._m = m; this._u = u; }
   setRequestHeader(k, v) { this._h[k] = v; }
   send(b) {
@@ -104,12 +109,12 @@ class XHR {
     let abs = String(this._u);
     try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
     const said = answered(abs);
-    if (said) { this.status = said.status; this.responseText = said.body; }
+    if (said) { this.status = said.status; this.responseText = said.body; this.response = said.body; this._rh = [['content-type', said.mime || 'application/json']]; }
     else if (net) {
       const self = this;
       if (settleTimer) clearTimeout(settleTimer);
       bridge({ method: text(this._m || 'GET').toUpperCase(), url: abs, headers: this._h, body: this._b })
-        .then((r) => { if (r && r.status) { self.status = r.status; self.responseText = r.body || ''; } })
+        .then((r) => { if (r && r.status) { self.status = r.status; self.responseText = r.body || ''; self.response = r.body || ''; self._rh = (r.headers || []).slice(); } })
         .finally(() => { arm(); self.readyState = 4; if (self.onreadystatechange) self.onreadystatechange(); if (self.onload) self.onload(); });
       return;
     }
@@ -117,8 +122,11 @@ class XHR {
     if (this.onreadystatechange) this.onreadystatechange();
     if (this.onload) this.onload();
   }
-  getAllResponseHeaders() { return ''; }
-  addEventListener() {}
+  // What a page reads off the answer itself: a tracker's id header, a request it aborts.
+  getResponseHeader(k) { const n = String(k).toLowerCase(); const h = this._rh.find(([a]) => String(a).toLowerCase() === n); return h ? h[1] : null; }
+  getAllResponseHeaders() { return this._rh.map(([a, b]) => a + ': ' + b).join('\r\n'); }
+  abort() { this._aborted = true; }
+  addEventListener(t, f) { if (t === 'readystatechange') this.onreadystatechange = f; if (t === 'load') this.onload = f; if (t === 'error') this.onerror = f; }
 }
 const F = spec.fingerprint || {};
 // A page's code often starts its work on the page events, not at parse: keep the listeners and fire them, in the
@@ -224,6 +232,17 @@ class UbWorker {
     this._ctx = null;
     this._dead = false;
     this.onerror = null;
+    // A shared worker's half is its `port`: the same messages, the same way, so code that waits on `port.onmessage`
+    // works as it would in a browser.
+    const w = this;
+    this.port = {
+      postMessage: (m) => w.postMessage(m),
+      start: noop,
+      close: () => w.terminate(),
+      get onmessage() { return w._onmessage; },
+      set onmessage(f) { w._onmessage = f; const q = w._mainQueue; w._mainQueue = []; for (const m of q) w._deliverMain(m); },
+      addEventListener: (t, f) => { if (t === 'message') this.onmessage = f; },
+    };
     this._load(abs);
   }
   get onmessage() { return this._onmessage; }
@@ -402,7 +421,9 @@ const matches = (el, sel) => {
 };
 const elementOf = (el) => {
   const src = spec.html || '';
-  const out = { tagName: el.tag.toUpperCase(), id: el.attrs.id || '', attributes: el.attrs, getAttribute: (k) => (String(k).toLowerCase() in el.attrs ? el.attrs[String(k).toLowerCase()] : null), hasAttribute: (k) => String(k).toLowerCase() in el.attrs };
+  // A parsed element is an element to a page's own framework too: React's `createRoot` refuses anything whose
+  // `nodeType` is not 1 (error #299), and the mount node is one of these.
+  const out = { tagName: el.tag.toUpperCase(), nodeName: el.tag.toUpperCase(), nodeType: 1, id: el.attrs.id || '', attributes: el.attrs, getAttribute: (k) => (String(k).toLowerCase() in el.attrs ? el.attrs[String(k).toLowerCase()] : null), hasAttribute: (k) => String(k).toLowerCase() in el.attrs };
   for (const k of Object.keys(el.attrs)) out[k] = el.attrs[k];
   if ('value' in el.attrs) out.value = el.attrs.value;
   if ('content' in el.attrs) out.content = el.attrs.content;
@@ -434,13 +455,33 @@ const inserted = (c) => {
   if (c && String(c.tagName || '').toUpperCase() === 'SCRIPT') { setTimeout(() => runScript(c), 0); }
   return c;
 };
-const dom = () => ({
+const textNode = (t) => ({ nodeType: 3, textContent: text(t), data: text(t) });
+// An element the page creates holds a text child once its `innerHTML` is set: a CSS-in-JS library (goober, and the
+// styled components built on it) appends a `<style>`, writes `innerHTML`, and keeps the CSS text on `firstChild.data`.
+// Without the child that read is `undefined.data`, and the page stops there. `firstChild` is non-enumerable so a tag
+// built from the page's markup keeps its own children rather than a copy of this getter's.
+const withText = (o) => {
+  // The document a node belongs to: a framework that builds nodes from a node (`ownerDocument.createElement`) finds
+  // the page's document, as in a browser, instead of null.
+  Object.defineProperty(o, 'ownerDocument', { configurable: true, get: () => (typeof g !== 'undefined' ? g.document : null) });
+  Object.defineProperty(o, 'firstChild', {
+    configurable: true,
+    get() {
+      const t = this.innerHTML != null && this.innerHTML !== '' ? String(this.innerHTML) : String(this.textContent || '');
+      return textNode(t);
+    },
+  });
+  // No `textContent` here: `elementOf` copies `dom()` over an element parsed from the page, and an empty default
+  // would overwrite the block's own text (a JSON state block read by id came back empty).
+  return o;
+};
+const dom = () => withText({
   style: {}, dataset: {}, setAttribute: noop, getAttribute: () => null, removeAttribute: noop, hasAttribute: () => false,
   appendChild: (c) => inserted(c), insertBefore: (c) => inserted(c), append: (c) => void inserted(c), prepend: noop, removeChild: (c) => c, remove: noop,
   addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true,
   querySelector: (s) => q(s), querySelectorAll: (s) => qa(s), getElementsByTagName: (t) => qa(t),
   contains: () => false, cloneNode: () => el(), getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }),
-  children: [], childNodes: [], parentNode: null, ownerDocument: null, focus: noop, click: noop, offsetWidth: 0, offsetHeight: 0,
+  children: [], childNodes: [], parentNode: null, focus: noop, click: noop, offsetWidth: 0, offsetHeight: 0,
 });
 const el = () => dom();
 // A canvas is what the page's own code saw it draw: its output is the strings the walk's probe recorded, and a WebGL
@@ -482,7 +523,7 @@ const g = {
   OffscreenCanvas: function (w, h) { const c = canvasEl(); if (w) c.width = w; if (h) c.height = h; return c; },
   crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
-  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => q('#' + id), getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [] },
+  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; }, createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => { const e = q('#' + id); if (lookups.length < 24) lookups.push([String(id), !!e, e ? String(e.textContent || '').length : -1]); return e; }, getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [] },
   navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 },
     // The client hints the browser reported: a producer that reads the platform or the brand list from the high-
     // entropy API gets the walk's own answer, not a made-up one.
@@ -524,6 +565,29 @@ const g = {
   CustomEvent: function (t, o) { Object.assign(this, { type: t, detail: (o || {}).detail }, o || {}); },
   EventTarget: function () {},
   Node: function () {}, Element: function () {}, HTMLElement: function () {},
+  // The element and event interfaces a page's own framework checks a node with (`t instanceof window.HTMLIFrameElement`,
+  // `e instanceof MouseEvent`). Each is the constructor its name promises: a value that is not one is not, and the
+  // code that only branches on the answer runs instead of stopping on a name that is not there.
+  ...[
+    'HTMLIFrameElement', 'HTMLCanvasElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement',
+    'HTMLFormElement', 'HTMLScriptElement', 'HTMLStyleElement', 'HTMLLinkElement', 'HTMLMetaElement', 'HTMLDivElement',
+    'HTMLSpanElement', 'HTMLAnchorElement', 'HTMLButtonElement', 'HTMLImageElement', 'HTMLVideoElement',
+    'HTMLAudioElement', 'HTMLBodyElement', 'HTMLHeadElement', 'HTMLHtmlElement', 'HTMLTableElement',
+    'HTMLTemplateElement', 'HTMLUnknownElement', 'SVGElement', 'ShadowRoot', 'Document', 'HTMLDocument',
+    'DocumentFragment', 'Text', 'Comment', 'CharacterData', 'NodeList', 'HTMLCollection', 'Window', 'Location',
+    'History', 'MessagePort', 'AbortSignal', 'DOMException', 'MouseEvent', 'KeyboardEvent',
+    'PointerEvent', 'TouchEvent', 'InputEvent', 'UIEvent', 'FocusEvent', 'WheelEvent', 'AnimationEvent',
+    'TransitionEvent', 'CompositionEvent', 'DragEvent', 'ClipboardEvent', 'ErrorEvent', 'ProgressEvent',
+    'PerformanceEntry', 'IntersectionObserverEntry', 'ResizeObserverEntry', 'TaskAttributionTiming',
+  ].reduce((o, n) => { const f = function () {}; Object.defineProperty(f, 'name', { value: n }); o[n] = f; return o; }, {}),
+  // Two ports that hand a message to the other's `onmessage` on the next turn, the way a browser does: a scheduler
+  // (React's) builds one and waits on `port1.onmessage`, and a stub without ports stops the page there.
+  MessageChannel: function () {
+    const after = (f, m) => setTimeout(() => { if (typeof f === 'function') f({ data: m }); }, 0);
+    const a = { onmessage: null, postMessage: (m) => after(b.onmessage, m) };
+    const b = { onmessage: null, postMessage: (m) => after(a.onmessage, m) };
+    this.port1 = a; this.port2 = b;
+  },
   MutationObserver: function () { this.observe = noop; this.disconnect = noop; this.takeRecords = () => []; },
   IntersectionObserver: function (f) { this.observe = (e) => { try { f([{ target: e, isIntersecting: true, intersectionRatio: 1 }]); } catch (_) {} }; this.unobserve = noop; this.disconnect = noop; this.takeRecords = () => []; },
   ResizeObserver: function () { this.observe = noop; this.unobserve = noop; this.disconnect = noop; },
@@ -575,9 +639,12 @@ setTimeout(done, spec.settleMs + 4000);
       vm.runInContext(body, g, { filename: s.url, timeout: spec.scriptMs });
     } catch (e) {
       try {
-        if (!/export|import|module/i.test(String(e && e.message))) throw e;
+        // A classic run fails on a module (`export`, `import`, `import.meta`), and also on a bundle whose syntax only
+        // a module grammar accepts (`Invalid or unexpected token` from a top-level `import`). Try it as one.
+        const said = String((e && e.message) || e);
+        if (!/export|import|module|Invalid or unexpected token|Unexpected token/i.test(said)) throw e;
         await loadModule(s.url, String(s.body));
-      } catch (e2) { errors += 1; if (errs.length < 8) errs.push(why(e2)); }
+      } catch (e2) { errors += 1; if (errs.length < 8) errs.push(s.url + ' :: ' + why(e2)); }
     }
   }
   // The document is ready, and then loaded: the events a page's own start-up listens for.
@@ -590,7 +657,7 @@ setTimeout(done, spec.settleMs + 4000);
 
 "#;
 
-fn runtime() -> Option<String> {
+pub(crate) fn runtime() -> Option<String> {
     std::env::var("SIGNING_PROGRAM").ok().filter(|p| !p.trim().is_empty()).or_else(|| {
         // The owner's own JS runtime, when it is on the path: the same arrangement as the browser program.
         let found = Command::new("sh").args(["-c", "command -v node"]).output().ok().filter(|o| o.status.success())?;
@@ -602,6 +669,154 @@ fn runtime() -> Option<String> {
 /// Whether this machine can run a bundle at all.
 pub fn available() -> bool {
     runtime().is_some()
+}
+
+/// The harness a generated producer runs under: one standalone script, no page and no net. The program defines
+/// `sign(ctx)` (or `module.exports = function (ctx)`) and answers one call's value from the context it is given.
+/// Its capabilities are the arithmetic a signature needs — hashes, bytes, base64, URLs — and nothing else: no
+/// network, no filesystem, no timers, no `require` beyond `crypto`/`buffer`. The page's own code is adversarial
+/// input, so a program read from it runs here, where the worst it can do is answer wrongly (and be discarded).
+const PROGRAM_HARNESS: &str = r#"
+const fs = require('fs');
+const vm = require('vm');
+const program = fs.readFileSync(process.argv[2], 'utf8');
+const spec = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const ctx = spec.ctx || {};
+// The browser the page's own code saw, as the walk recorded it: a copied module reads the same navigator, screen,
+// canvas and storage it read in the page, so its arithmetic is the page's. No site is named here; the walk is.
+const F = spec.fingerprint || {};
+const storage = spec.storage || {};
+const crypto = require('crypto');
+const safeCrypto = { createHash: crypto.createHash, createHmac: crypto.createHmac };
+const quiet = () => {};
+const el = () => ({ style: {}, setAttribute() {}, getAttribute() { return null; }, appendChild() {}, removeChild() {}, addEventListener() {}, removeEventListener() {}, getContext() { return null; }, innerHTML: '', textContent: '' });
+const webglOf = () => ({
+  getParameter: (n) => (F.webgl && F.webgl[String(n)] !== undefined ? F.webgl[String(n)] : null),
+  getExtension: () => null, getSupportedExtensions: () => [], getShaderPrecisionFormat: () => ({ precision: 23, rangeMin: 127, rangeMax: 127 }),
+});
+const ctx2d = () => ({
+  fillRect: quiet, fillText: quiet, strokeText: quiet, clearRect: quiet, beginPath: quiet, moveTo: quiet, lineTo: quiet, stroke: quiet, fill: quiet, arc: quiet,
+  measureText: (t) => ({ width: String(t).length * 7 }),
+  getImageData: () => ({ data: new Uint8ClampedArray(F.pixels || []), width: (F.pixelsAt && F.pixelsAt[0]) || 0, height: (F.pixelsAt && F.pixelsAt[1]) || 0 }),
+  createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+});
+const canvasEl = () => { const c = el(); c.width = 300; c.height = 150; c.getContext = (k) => (String(k).toLowerCase().indexOf('webgl') === 0 ? webglOf() : ctx2d()); c.toDataURL = () => (F.canvas && F.canvas[0]) || 'data:,'; c.toBlob = (f) => { try { f(null); } catch (e) {} }; return c; };
+const create = (tag) => { const e = String(tag).toLowerCase() === 'canvas' ? canvasEl() : el(); e.tagName = String(tag).toUpperCase(); e.nodeName = e.tagName; e.nodeType = 1; return e; };
+const storeOf = (seed) => ({ getItem: (k) => (seed[String(k)] === undefined ? null : String(seed[String(k)])), setItem: (k, v) => { seed[String(k)] = String(v); }, removeItem: (k) => { delete seed[String(k)]; }, clear: () => { for (const k of Object.keys(seed)) delete seed[k]; }, key: () => null, length: 0 });
+const out = { ok: false, value: null, error: '' };
+const g = {
+  ctx,
+  crypto: safeCrypto,
+  require: (name) => {
+    if (name === 'crypto') return safeCrypto;
+    if (name === 'buffer') return { Buffer };
+    throw new Error('the program may not require ' + name);
+  },
+  Buffer, TextEncoder, TextDecoder, atob, btoa, URL, URLSearchParams,
+  console: { log: quiet, warn: quiet, error: quiet, info: quiet, debug: quiet },
+  module: { exports: {} },
+  exports: {},
+};
+Object.assign(g, {
+  self: g, globalThis: g,
+  document: { cookie: '', createElement: create, createElementNS: create, getElementsByTagName: () => [], getElementsByClassName: () => [], querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {}, documentElement: el(), head: el(), body: el(), readyState: 'complete' },
+  screen: { width: (F.screen && F.screen.width) || 1920, height: (F.screen && F.screen.height) || 1080, availWidth: (F.screen && F.screen.availWidth) || 1920, availHeight: (F.screen && F.screen.availHeight) || 1080, colorDepth: (F.screen && F.screen.colorDepth) || 24, pixelDepth: (F.screen && F.screen.pixelDepth) || 24, orientation: { type: 'landscape-primary' } },
+  navigator: {
+    userAgent: F.ua || 'Mozilla/5.0', language: F.lang || 'en', languages: F.langs || ['en'], platform: F.platform || 'MacIntel',
+    vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [],
+    connection: { effectiveType: '4g', rtt: 50, downlink: 10 },
+    userAgentData: (() => { const d = F.uaData || {}; const brands = d.brands || []; const mobile = !!d.mobile; const platform = d.platform || F.platform || 'macOS'; return { brands, mobile, platform, getHighEntropyValues: async () => ({ brands, mobile, platform, architecture: 'x86', bitness: '64', model: '', platformVersion: '15.0.0', uaFullVersion: (F.ua || '').split('Chrome/')[1] || '', fullVersionList: brands }) }; })(),
+  },
+  location: { href: ctx.url || '', protocol: 'https:', host: ctx.host || '', hostname: ctx.host || '', pathname: ctx.path || '/', search: ctx.search || '', hash: '' },
+  innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 800, devicePixelRatio: F.dpr || 2, screenX: 0, screenY: 0,
+  chrome: { runtime: {}, loadTimes: quiet, csi: quiet, app: { isInstalled: false } },
+  history: { length: 1, state: null, pushState: quiet, replaceState: quiet, back: quiet, forward: quiet, go: quiet },
+  localStorage: storeOf(storage.local || {}),
+  sessionStorage: storeOf(storage.session || {}),
+  Storage: function Storage() {},
+  performance: { now: () => Date.now(), timeOrigin: Date.now() },
+});
+const classes = ['HTMLElement','Element','HTMLCanvasElement','HTMLDivElement','HTMLSpanElement','HTMLIFrameElement','HTMLInputElement','HTMLTextAreaElement','HTMLSelectElement','HTMLFormElement','HTMLScriptElement','HTMLStyleElement','HTMLDivElement','HTMLCollection','NodeList','DocumentFragment','CanvasRenderingContext2D','WebGLRenderingContext','AudioContext','OfflineAudioContext','Image','Document','HTMLDocument','Window','Location','History','MouseEvent','KeyboardEvent','Event','CustomEvent','MutationObserver','IntersectionObserver','ResizeObserver','Storage'];
+for (const name of classes) { const f = function () {}; Object.defineProperty(f, 'name', { value: name }); g[name] = f; }
+g.document.defaultView = g;
+g.window = g;
+try {
+  vm.createContext(g);
+  vm.runInContext(program, g, { filename: 'program.js', timeout: 2000 });
+  const expr = "(typeof sign === 'function') ? sign(ctx) : (module.exports && typeof module.exports === 'function' ? module.exports(ctx) : undefined)";
+  const v = vm.runInContext(expr, g, { timeout: 2000 });
+  if (v && typeof v.then === 'function') throw new Error('sign(ctx) must answer synchronously');
+  if (v === undefined || v === null) throw new Error('sign(ctx) answered nothing');
+  if (typeof v !== 'string' && typeof v !== 'number') throw new Error('sign(ctx) must answer a string');
+  out.ok = true;
+  out.value = String(v);
+  if (out.value.length > 65536) { out.ok = false; out.error = 'sign(ctx) answered more than 64 KiB'; }
+} catch (e) {
+  out.ok = false;
+  out.error = String((e && e.message) || e).slice(0, 500);
+}
+process.stdout.write(JSON.stringify(out));
+"#;
+
+/// How long a generated program gets to answer one call, in milliseconds.
+fn program_budget_ms() -> u64 {
+    std::env::var("UNBROWSE_PROGRAM_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)
+}
+
+/// Runs a generated producer on one call's context (`ctx`) and answers the value it returns, or why it didn't.
+/// The program is the route's own artifact: it is run as a standalone script in the restricted runtime above, not
+/// against a page and not over the signing bridge. A machine without a runtime answers so, and a call that needs
+/// the value falls back to the browser.
+pub fn run_program(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage) -> Result<String, String> {
+    let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("unbrowse-program-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let answer = (|| -> Result<String, String> {
+        std::fs::write(dir.join("program.js"), program).map_err(|e| e.to_string())?;
+        let spec = serde_json::json!({ "ctx": ctx, "fingerprint": fingerprint, "storage": storage });
+        std::fs::write(dir.join("spec.json"), spec.to_string()).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("harness.js"), PROGRAM_HARNESS).map_err(|e| e.to_string())?;
+        let out_path = dir.join("out.json");
+        let stdout = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(&runtime);
+        cmd.arg(dir.join("harness.js"))
+            .arg(dir.join("program.js"))
+            .arg(dir.join("spec.json"))
+            .current_dir(&dir)
+            .stdout(Stdio::from(stdout))
+            .stdin(Stdio::null())
+            .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() });
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        // A program that never answers is killed, not waited on: a call can fall back to the browser, but it can't
+        // hang on a generated leaf.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(program_budget_ms());
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("the program ran past its time".into());
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let said = std::fs::read_to_string(&out_path).map_err(|e| e.to_string())?;
+        let said: serde_json::Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [program] {:?}", said);
+        }
+        if said.get("ok").and_then(|o| o.as_bool()) == Some(true) {
+            said.get("value").and_then(|v| v.as_str()).map(String::from).ok_or_else(|| "the program answered no value".into())
+        } else {
+            Err(said.get("error").and_then(|e| e.as_str()).unwrap_or("the program failed").to_string())
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    answer
 }
 
 /// The request a page's own code would send: what a signing bridge answers with. Its URL, headers and body are the
@@ -637,7 +852,14 @@ pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, sto
 /// no test has to change the process's environment under another.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<Signed> {
-    run(program, settle_ms, bundle, page_url, asked, cookies, storage, html, fingerprint, &[], net)
+    sign_in(program, settle_ms, bundle, page_url, asked, cookies, storage, html, fingerprint, &[], net)
+}
+
+/// The same with the answers the walk's page read, so a bundle boots on its own data layer without a network: the
+/// seam a route's compaction uses to boot a page the way a call would.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_in(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<Signed> {
+    run(program, settle_ms, bundle, page_url, asked, cookies, storage, html, fingerprint, answers, net)
 }
 
 /// The run itself: the page's scripts (and nothing else) see the state the walk left them, plus the answers the page
@@ -708,6 +930,7 @@ fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, a
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
             let calls: Vec<&str> = said.get("requests").and_then(|r| r.as_array()).into_iter().flatten().filter_map(|r| r.get("url").and_then(|u| u.as_str())).take(6).collect();
             eprintln!("   [sign] sandbox: {} errors {:?}; {} calls {:?}", said.get("errors").and_then(|e| e.as_u64()).unwrap_or(0), said.get("errs"), calls.len(), calls);
+            eprintln!("   [sign] lookups {:?}", said.get("lookups"));
         }
         let asked_path = asked.url.path();
         let made = said.get("requests")?.as_array()?.iter().find(|r| {
