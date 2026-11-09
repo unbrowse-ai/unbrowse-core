@@ -1057,7 +1057,13 @@ impl Fetch for Runner {
                     }
                     let found = made.get(&key).cloned();
                     self.sandbox_pages.borrow_mut().insert(page.clone(), made);
-                    if found.is_some() { eprintln!("   [sign] sandbox signed {} {}", req.method, req.url.path()); return found }
+                    if let Some(f) = found.as_ref() {
+                        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                            let names: Vec<&str> = f.headers.iter().map(|(k, _)| k.as_str()).collect();
+                            eprintln!("   [sign] sandbox signed {} {} with {:?}", req.method, req.url.path(), names);
+                        }
+                        return found
+                    }
                     eprintln!("   [sign] sandbox ran the page but made no call at {} {}", req.method, req.url.path());
                 }
                 None => {

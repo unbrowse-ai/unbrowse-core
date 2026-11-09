@@ -315,22 +315,17 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
                         }
                     }
                     if let Some((program, exact, by)) = shipped {
-                        let evidence = crate::generated::Evidence {
-                            header: name.to_string(),
-                            sightings: samples.len(),
-                            producer: producer.clone(),
-                            proposed_by: by,
-                            evidence_hash: crate::generated::evidence_hash(name, &samples),
-                            exact,
-                        };
-                        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                            eprintln!("   [sign] generated program at {name}: {} sighting(s) {}", evidence.sightings, if exact { "reproduced" } else { "ran, values differ: a call decides" });
-                        }
-                        // A candidate that did not rebuild the walk's values may still ship on a call the site
-                        // answers. Until that call, the page's own producer rides along so a refusal can put the
-                        // field back to the code that made it.
-                        if !exact {
+                        // A program that still answers with no page scripts carries its producer's code itself, so the
+                        // route needs none. One that names a global it did not inline keeps the script that defines it
+                        // (the producer's script, for now) and the route runs that before the program.
+                        let self_contained = !matches!(
+                            crate::generated::verify(&program, &samples, &crate::generated::Environment { scripts: Vec::new(), ..env.clone() }),
+                            crate::generated::Verdict::Failed(_)
+                        );
+                        let mut evidence_scripts: Vec<String> = Vec::new();
+                        if !self_contained {
                             if let Some(p) = &producer {
+                                evidence_scripts.push(p.script.clone());
                                 if !kept.iter().any(|s| s.url == p.script) {
                                     if let Some((url, body)) = scripts.iter().find(|(u, _)| *u == p.script) {
                                         if kept.iter().map(|s| s.body.len()).sum::<usize>() + body.len() <= SCRIPTS_CAP {
@@ -339,6 +334,18 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
                                     }
                                 }
                             }
+                        }
+                        let evidence = crate::generated::Evidence {
+                            header: name.to_string(),
+                            sightings: samples.len(),
+                            producer: producer.clone(),
+                            proposed_by: by,
+                            evidence_hash: crate::generated::evidence_hash(name, &samples),
+                            exact,
+                            scripts: evidence_scripts,
+                        };
+                        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                            eprintln!("   [sign] generated program at {name}: {} sighting(s) {}", evidence.sightings, if exact { "reproduced" } else { "ran, values differ: a call decides" });
                         }
                         field.class = Class::Generated { program, evidence };
                         found += 1;
@@ -368,7 +375,7 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
     // through the sandbox's own loader, over the runner line.
     let needs = graph.steps.iter().flat_map(|s| &s.fields).any(|f| {
         matches!(f.class, Class::Script { .. } | Class::Computed)
-            || matches!(&f.class, Class::Generated { evidence, .. } if !evidence.exact)
+            || matches!(&f.class, Class::Generated { evidence, .. } if !evidence.scripts.is_empty())
     });
     if needs {
         let document = page_document(trace, graph.page_origin.as_deref().unwrap_or_default());
@@ -1141,5 +1148,84 @@ mod tests {
         discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]);
         assert_eq!(graph.scripts.len(), 1, "the second would pass the cap");
         assert_eq!(graph.scripts[0].url, "https://shop.example/one.aaaaaaaa.js");
+    }
+
+    #[test]
+    #[ignore]
+    fn assemble_a_recorded_producer() {
+        let Ok(path) = std::env::var("UNBROWSE_ROUTE") else { return };
+        let Ok(header) = std::env::var("UNBROWSE_HEADER") else { return };
+        let text = std::fs::read_to_string(&path).expect("a route file");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("route json");
+        let graph: crate::Graph = serde_json::from_value(v.get("graph").cloned().unwrap_or(v)).expect("a graph");
+        let scripts: Vec<(&str, &str)> = graph.scripts.iter().map(|s| (s.url.as_str(), s.body.as_str())).collect();
+        let producer = graph.steps.iter().flat_map(|s| &s.fields).find_map(|f| match (&f.class, &f.loc) {
+            (Class::Script { producer }, crate::slots::Loc::Header(k)) if k.eq_ignore_ascii_case(&header) => Some(producer.clone()),
+            _ => None,
+        }).expect("a script field for the header");
+        match crate::slice::assemble(&scripts, &producer, &header) {
+            Some(program) => println!("PROGRAM\n{program}"),
+            None => println!("no program assembled"),
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn verify_a_recorded_producer() {
+        let (Ok(path), Ok(header), Ok(walk)) = (std::env::var("UNBROWSE_ROUTE"), std::env::var("UNBROWSE_HEADER"), std::env::var("UNBROWSE_WALK")) else { return };
+        let text = std::fs::read_to_string(&path).expect("a route file");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("route json");
+        let graph: crate::Graph = serde_json::from_value(v.get("graph").cloned().unwrap_or(v)).expect("a graph");
+        let scripts: Vec<(&str, &str)> = graph.scripts.iter().map(|s| (s.url.as_str(), s.body.as_str())).collect();
+        let producer = graph.steps.iter().flat_map(|s| &s.fields).find_map(|f| match (&f.class, &f.loc) {
+            (Class::Script { producer }, crate::slots::Loc::Header(k)) if k.eq_ignore_ascii_case(&header) => Some(producer.clone()),
+            _ => None,
+        }).expect("a script field for the header");
+        let program = crate::slice::assemble(&scripts, &producer, &header).expect("a program");
+        let mut samples = Vec::new();
+        for line in std::fs::read_to_string(&walk).expect("a walk").lines() {
+            let Ok(e) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            let Some(req) = e.get("entry").and_then(|x| x.get("request")) else { continue };
+            let Some(url) = req.get("url").and_then(|u| u.as_str()) else { continue };
+            let hs: Vec<(String, String)> = req.get("headers").and_then(|h| h.as_array()).into_iter().flatten().filter_map(|h| Some((h.get("name")?.as_str()?.to_string(), h.get("value")?.as_str()?.to_string()))).collect();
+            let Some(expected) = hs.iter().find(|(k, _)| k.eq_ignore_ascii_case(&header)).map(|(_, v)| v.clone()) else { continue };
+            let body = req.get("postData").and_then(|p| p.get("text")).and_then(|t| t.as_str()).map(String::from);
+            let cookies: Vec<(String, String)> = req.get("cookies").and_then(|c| c.as_array()).into_iter().flatten().filter_map(|c| Some((c.get("name")?.as_str()?.to_string(), c.get("value")?.as_str()?.to_string()))).collect();
+            let headers = hs.into_iter().filter(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case(&header)).collect();
+            let sample = crate::generated::Sample { method: req.get("method").and_then(|m| m.as_str()).unwrap_or("POST").to_string(), url: url.to_string(), body, cookies, headers, expected, pre: None };
+            if !samples.iter().any(|s: &crate::generated::Sample| s.url == sample.url && s.body == sample.body && s.cookies == sample.cookies && s.expected == sample.expected) {
+                samples.push(sample);
+            }
+        }
+        let env = crate::generated::Environment { page_url: graph.page.clone(), html: graph.page_html.clone(), ..Default::default() };
+        let verdict = crate::generated::verify(&program, &samples, &env);
+        println!("VERDICT {verdict:?} over {} samples", samples.len());
+        if let Some(s) = samples.first() {
+            let ctx = crate::generated::context_of(&s.method, &s.url, s.body.as_deref(), &s.cookies, &s.headers);
+            match crate::sandbox::run_program_on_page(&program, &ctx, &env.fingerprint, &env.storage, env.page_url.as_deref().unwrap_or(""), env.html.as_deref().unwrap_or(""), &[], &[]) {
+                Ok(got) => println!("GOT {:?}\nWANT {:?}", got, s.expected),
+                Err(why) => println!("RUN FAILED {why}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn read_a_recorded_global() {
+        let (Ok(path), Ok(name)) = (std::env::var("UNBROWSE_ROUTE"), std::env::var("UNBROWSE_GLOBAL")) else { return };
+        let text = std::fs::read_to_string(&path).expect("a route file");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("route json");
+        let graph: crate::Graph = serde_json::from_value(v.get("graph").cloned().unwrap_or(v)).expect("a graph");
+        let html = graph.page_html.clone().unwrap_or_default();
+        let page = graph.page.clone().unwrap_or_default();
+        let answers = graph.api.clone();
+        let mut tries: Vec<(&str, Vec<(String, String)>)> = Vec::new();
+        let one: Vec<(String, String)> = graph.scripts.iter().filter(|s| s.body.contains(&name) && !s.body.contains("x-ctx-fvpc")).map(|s| (s.url.clone(), s.body.clone())).collect();
+        tries.push(("the scripts that name it", one));
+        tries.push(("every script", graph.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect()));
+        for (what, bundle) in tries {
+            let got = crate::sandbox::read_global(&name, &bundle, &page, "", &crate::sandbox::Storage::default(), &html, &serde_json::Value::Null, &answers, None);
+            println!("{what}: {} scripts -> {:?}", bundle.len(), got.as_deref().map(|v| &v[..v.len().min(40)]));
+        }
     }
 }

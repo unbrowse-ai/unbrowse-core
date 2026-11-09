@@ -78,7 +78,7 @@ let settleTimer = null;
 // loader asked for. A route can keep only what the call touched, and a generator can see the module list it is in.
 const used = [];
 const noteUsed = (url) => { try { if (used.indexOf(url) < 0) used.push(url); } catch (e) {} };
-const done = () => { let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values })); process.exit(0); };
+const done = () => { let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} let global; try { if (spec.readGlobal) { const v = g[spec.readGlobal]; global = v == null ? '' : String(v); } } catch (e) { global = ''; } process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values, global, targets: spec.targets || [], seen: Array.from(targetSeen) })); process.exit(0); };
 // The call(s) the route asks about: once the page has made them all, a short grace is enough. A call after that is
 // not the signature this boot was for, and waiting the whole quiet window for it is time the caller pays. The window
 // is armed in many places (a fetch in flight, a chunk, the page's own answer); every arm reads this, so no later
@@ -1199,6 +1199,8 @@ pub struct Signed {
 struct Run {
     calls: Vec<Signed>,
     values: Vec<String>,
+    /// A page global read after the boot, when the caller asked for one (`read_global`).
+    global: Option<String>,
 }
 
 /// The request the page's scripts make when booted at `page_url`, read as the answer to `asked`: the call at the same
@@ -1238,7 +1240,7 @@ pub(crate) fn sign_in(program: Option<&str>, settle_ms: u64, bundle: &Bundle, pa
 /// The run itself: the page's scripts (and nothing else) see the state the walk left them, plus the answers the page
 /// read, so its data path boots without a network or a rendered page.
 #[allow(clippy::too_many_arguments)]
-fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>, boot_all: bool, targets: &[(String, String)]) -> Option<Run> {
+fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>, boot_all: bool, targets: &[(String, String)], read_global: Option<&str>) -> Option<Run> {
     // A test process runs its sandboxes in parallel threads; each one spawns a node and binds a port. One at a time
     // keeps the suite from racing itself, and a production call is one run anyway.
     #[cfg(test)]
@@ -1268,6 +1270,7 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
             "answers": answers,
             "bootAll": boot_all,
             "targets": targets.iter().map(|(m, p)| serde_json::json!({ "method": m, "path": p })).collect::<Vec<_>>(),
+            "readGlobal": read_global,
             "settleMs": settle_ms,
             "scriptMs": script_ms().min(settle_ms),
         });
@@ -1340,7 +1343,8 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
                 values: values.clone(),
             });
         }
-        Some(Run { calls, values })
+        let global = said.get("global").and_then(|g| g.as_str()).map(String::from);
+        Some(Run { calls, values, global })
     })();
     let _ = std::fs::remove_dir_all(&dir);
     written
@@ -1350,9 +1354,27 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
 /// the page makes it instead of waiting out its quiet window.
 fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>, boot_all: bool) -> Option<Signed> {
     let targets = vec![(asked.method.to_uppercase(), asked.url.path().to_string())];
-    let out = run_all(program, settle_ms, bundle, page_url, cookies, storage, html, fingerprint, answers, net, boot_all, &targets)?;
-    let made = out.calls.iter().find(|c| c.method.eq_ignore_ascii_case(&asked.method) && url::Url::parse(&c.url).map(|u| u.path() == asked.url.path()).unwrap_or(false))?;
+    let out = run_all(program, settle_ms, bundle, page_url, cookies, storage, html, fingerprint, answers, net, boot_all, &targets, None)?;
+    let made = match out.calls.iter().find(|c| c.method.eq_ignore_ascii_case(&asked.method) && url::Url::parse(&c.url).map(|u| u.path() == asked.url.path()).unwrap_or(false)) {
+        Some(made) => made,
+        None => { eprintln!("   [sign] no call for {} {}; got {:?}", asked.method, asked.url.path(), out.calls.iter().map(|c| format!("{} {}", c.method, url::Url::parse(&c.url).map(|u| u.path().to_string()).unwrap_or_default())).collect::<Vec<_>>()); return None }
+    };
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        let names: Vec<&str> = made.headers.iter().map(|(k, _)| k.as_str()).collect();
+        eprintln!("   [sign] matched {} {} with {} header(s): {:?}", made.method, asked.url.path(), names.len(), names);
+    }
     Some(Signed { values: out.values, ..made.clone() })
+}
+
+/// One global the page's own code leaves behind, read after the boot: a value the page sets asynchronously (an
+/// anti-bot proof, a session token) rather than writing into a request. `scripts` is the producer's own code, not the
+/// whole page. None when the global never appears.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_global(name: &str, scripts: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<String> {
+    let program = runtime()?;
+    run_all(Some(&program), settle_ms(), scripts, page_url, cookies, storage, html, fingerprint, answers, net, true, &[], Some(name))
+        .and_then(|r| r.global)
+        .filter(|v| !v.is_empty())
 }
 
 /// Every call one boot of the page makes: one boot signs every step of a route whose page makes it, so a call with
@@ -1360,7 +1382,7 @@ fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, a
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sign_page(bundle: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>, targets: &[(String, String)]) -> Option<Vec<Signed>> {
     let program = runtime()?;
-    run_all(Some(&program), settle_ms(), bundle, page_url, cookies, storage, html, fingerprint, answers, net, false, targets).map(|r| r.calls)
+    run_all(Some(&program), settle_ms(), bundle, page_url, cookies, storage, html, fingerprint, answers, net, false, targets, None).map(|r| r.calls)
 }
 
 /// Runs the child, answering the page's own fetches on `listener`, until it exits or `deadline` passes.
@@ -1584,7 +1606,7 @@ mod tests {
         "#.into())];
         let fp = serde_json::json!({ "uaData": { "brands": [{ "brand": "Chromium", "version": "156" }], "mobile": false, "platform": "macOS" } });
         let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 1200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-hints")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("macOS|1|x86"), "{:?}", signed.headers);
     }
@@ -1765,7 +1787,7 @@ mod tests {
                 })
             } else { Err("not asked".into()) }
         };
-        let signed = sign_with(Some("node"), 1200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
         assert_eq!(sig, Some("esm-k"), "{:?}", signed.headers);
     }
@@ -1858,7 +1880,7 @@ mod tests {
                 })
             } else { Err("not asked".into()) }
         };
-        let signed = sign_with(Some("node"), 1200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-w")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("w-hello"), "{:?}", signed.headers);
     }

@@ -50,6 +50,10 @@ pub struct Evidence {
     /// proves its value is accepted (`learn`'s trial); a shared route carries it as the browser's either way.
     #[serde(default = "reproduced")]
     pub exact: bool,
+    /// The page scripts the program needs at call time, by URL: one that names a global the slice could not carry
+    /// inline. Empty for a self-contained program, which is most of them — the slice brings the page's own code.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<String>,
 }
 
 fn reproduced() -> bool {

@@ -485,7 +485,7 @@ pub fn assemble(scripts: &[(&str, &str)], producer: &Producer, header: &str) -> 
     // Definitions come before the write site; a definition that calls another goes after it, so reverse the discovery
     // order (the slice found the write site's callee first, then its callee's callee).
     let defs: String = slice.pieces.iter().skip(1).rev().map(|p| format!("{}\n", p.src)).collect();
-    Some(format!(
+    Some(alias_primitives(&format!(
         r#"{defs}
 {bridge}
 if (typeof module !== 'undefined' && module.exports && typeof module.exports === 'object') {{
@@ -512,7 +512,40 @@ function sign(ctx) {{
 }}
 "#,
         header_j = serde_json::to_string(header).ok()?,
-    ))
+    )))
+}
+
+/// A bundler hands the hash primitives out as module exports — `(0, n.md5)(body)`, `o.sha256(x)` — where the program's
+/// runtime has them by name. The call is the same function; the module graph is not what the producer needs. Rewrite
+/// the call and let the verifier decide: a name that was not the primitive fails to reproduce the walk's value.
+fn alias_primitives(code: &str) -> String {
+    const NAMES: [&str; 8] = ["md5", "sha1", "sha256", "sha512", "hmacSha256", "base64", "base64url", "hex"];
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0usize;
+    while i < code.len() {
+        let c = code[i..].chars().next().unwrap();
+        if c == '.' {
+            let after = &code[i + 1..];
+            if let Some(name) = NAMES.iter().find(|n| after.starts_with(**n)) {
+                let tail = after[name.len()..].trim_start();
+                // `o.md5(x)` is the call; `(0, n.md5)(x)` is the same call through the `(0, ...)` idiom, where the
+                // property is the callee and the `)` closes the idiom.
+                let called = tail.starts_with('(');
+                let j = out.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$').len();
+                let idiom = j >= 4 && out[..j].ends_with("(0,");
+                let ident = &out[j..];
+                if (called || idiom) && !ident.is_empty() && !ident.chars().next().unwrap().is_ascii_digit() {
+                    out.truncate(j);
+                    out.push_str(name);
+                    i += 1 + name.len();
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 /// The `window.<name>` names a piece of code calls, as the write site spells them.
@@ -532,6 +565,12 @@ fn window_names(code: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_module_hash_call_is_the_runtimes_primitive() {
+        let code = "var r=(0,n.md5)(t.body),o=(0,a.sha256)(x),b=o.md5(y);";
+        assert_eq!(super::alias_primitives(code), "var r=(0,md5)(t.body),o=(0,sha256)(x),b=md5(y);");
+    }
+
     use super::*;
 
     fn producer(url: &str, at: usize) -> Producer {
