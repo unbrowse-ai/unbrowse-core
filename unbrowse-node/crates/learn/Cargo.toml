@@ -20,6 +20,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 unbrowse-files = { path = "../files" }
 sha2 = "0.10"
+# The hashes a producer's recipe may name: a signature is one of them over a joined tuple.
+md-5 = "0.10"
+sha1 = "0.10"
 thiserror = "2"
 url = "2"
 dirs = "5"

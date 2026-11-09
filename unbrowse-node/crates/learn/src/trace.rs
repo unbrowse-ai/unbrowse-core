@@ -553,6 +553,15 @@ pub struct Trace {
     pub inputs: Vec<Input>,
 }
 
+/// A header the page's own code set, with the string it built just before: what a recipe is fitted from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Probe {
+    pub header: String,
+    pub value: String,
+    pub url: String,
+    pub input: String,
+}
+
 impl Exchange {
     /// Whether this may be a page the main frame was served, rather than a call or a frame's own document.
     /// Without frames recorded, every document may be.

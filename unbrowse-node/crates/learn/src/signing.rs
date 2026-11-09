@@ -17,6 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{Class, Graph};
+use crate::trace::Probe;
 use crate::trace::Trace;
 
 /// Where a walk's own code writes a value: the script, and the place in it. Kept so a route can say what produces the
@@ -60,6 +61,15 @@ const ANSWER_MAX: usize = 256 * 1024;
 /// 4 MB cap cut exactly those, leaving the sandbox with three start-up calls and no flight list (0 errors, no call).
 /// A route is bigger for it, and signs without a page.
 const SCRIPTS_CAP: usize = 8_000_000;
+
+/// Whether a probe's address is the step's call: a path alone (a page's own relative fetch) or a full address.
+fn same_call(probe_url: &str, call: &url::Url) -> bool {
+    let path = probe_url.split('?').next().unwrap_or_default();
+    match url::Url::parse(probe_url) {
+        Ok(u) => u.path() == call.path(),
+        Err(_) => path == call.path(),
+    }
+}
 
 /// The scripts a walk fetched that could hold a producer: site code, not a stylesheet or an image.
 fn scripts(trace: &Trace) -> impl Iterator<Item = (&str, &str)> {
@@ -106,7 +116,7 @@ fn names(html: &str, url: &str) -> bool {
 ///
 /// A field is rewritten only when a script the page loaded names it: the producer is the code around that name. A
 /// computed field no script names stays `Computed`, and its step keeps going to the browser.
-pub fn discover(graph: &mut Graph, trace: &Trace) -> usize {
+pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
     let scripts: Vec<(&str, &str)> = scripts(trace).collect();
     if scripts.is_empty() {
         return 0;
@@ -121,6 +131,18 @@ pub fn discover(graph: &mut Graph, trace: &Trace) -> usize {
                 continue;
             }
             let Some(name) = named(&field.loc) else { continue };
+            // Before the page's code: the walk's own probe may have shown what its code computed. A recipe carries the
+            // computation, not the code — no scripts, no bridge — and is kept only when the value checks out.
+            if let Some(ex) = trace.exchanges.get(step.exchange) {
+                if let Some(probe) = probes.iter().find(|p| p.header.eq_ignore_ascii_case(name) && same_call(&p.url, &ex.url)) {
+                    let request = crate::replay::Request { method: ex.method.clone(), url: ex.url.clone(), exchange: step.exchange, headers: Vec::new(), body: None };
+                    if let Some(recipe) = fit(&probe.value, &probe.input, &request, ex.request_body.as_deref(), &ex.cookies(), crate::fresh::now_millis() as u64) {
+                        field.class = Class::Recipe { recipe };
+                        found += 1;
+                        continue;
+                    }
+                }
+            }
             let producer = scripts.iter().find_map(|(url, body)| {
                 // The name as the site's code writes it, in quotes: `"x-traceid"` is not `"x-trace-id"`.
                 let at = body.find(name).filter(|&at| {
@@ -171,6 +193,203 @@ pub fn discover(graph: &mut Graph, trace: &Trace) -> usize {
     }
     graph.scripts.extend(kept);
     found
+}
+
+/// The hash a producer computes over the string its own code builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Algo {
+    Md5,
+    Sha1,
+    Sha256,
+}
+
+impl Algo {
+    fn hash(self, text: &str) -> String {
+        fn hex(bytes: impl AsRef<[u8]>) -> String {
+            bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+        }
+        match self {
+            Algo::Md5 => {
+                use md5::{Digest, Md5};
+                hex(Md5::digest(text.as_bytes()))
+            }
+            Algo::Sha1 => {
+                use sha1::{Digest, Sha1};
+                hex(Sha1::digest(text.as_bytes()))
+            }
+            Algo::Sha256 => {
+                use sha2::{Digest, Sha256};
+                hex(Sha256::digest(text.as_bytes()))
+            }
+        }
+    }
+}
+
+/// One piece of the string a producer hashes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "part", rename_all = "snake_case")]
+pub enum Part {
+    /// The call's own address, path and query, as the page read it.
+    Path,
+    /// The call's method, as the page read it.
+    Method,
+    /// The body the call sends, as text.
+    Body,
+    /// A session value, by cookie name: the jar's at call time.
+    Cookie { name: String },
+    /// A value the page read off the clock (a request id): `template` holds `{ms}`, `{s}` and `{dN}` (N random
+    /// digits), and is rendered anew on every call.
+    Fresh { template: String },
+    /// A literal, kept as it was. Only an empty one is fitted: any other could be a per-call value frozen.
+    Constant { value: String },
+}
+
+/// A producer expressed as what it is: a hash over a joined tuple of the call and the session, fitted from what the
+/// page's own code built at the walk and verified against the value it wrote. It carries no page code: a few dozen
+/// bytes, and the same recipe answers every call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recipe {
+    pub algo: Algo,
+    pub separator: String,
+    pub parts: Vec<Part>,
+}
+
+/// What a part is worth on a call, or why it can't be.
+fn part_value(part: &Part, request: &crate::replay::Request, body: Option<&str>, cookies: &[(String, String)], now_ms: u64, digits: &mut impl FnMut(usize) -> String) -> Option<String> {
+    Some(match part {
+        Part::Path => match request.url.query() {
+            Some(q) => format!("{}?{q}", request.url.path()),
+            None => request.url.path().to_string(),
+        },
+        Part::Method => request.method.to_uppercase(),
+        Part::Body => body.unwrap_or_default().to_string(),
+        Part::Cookie { name } => cookies.iter().find(|(k, _)| k == name).or_else(|| cookies.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))?.1.clone(),
+        Part::Constant { value } => value.clone(),
+        Part::Fresh { template } => render(template, now_ms, digits),
+    })
+}
+
+/// A fresh template rendered for this call: the clock reading it held, and random digits where the page's own were.
+fn render(template: &str, now_ms: u64, digits: &mut impl FnMut(usize) -> String) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        let Some(end) = rest[at..].find('}') else { break };
+        let token = &rest[at + 1..at + end];
+        match token {
+            "ms" => out.push_str(&now_ms.to_string()),
+            "s" => out.push_str(&(now_ms / 1000).to_string()),
+            _ if token.starts_with('d') && token[1..].parse::<usize>().is_ok() => out.push_str(&digits(token[1..].parse().unwrap())),
+            _ => out.push_str(&rest[at..at + end + 1]),
+        }
+        rest = &rest[at + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The recipe's value for a call: the parts joined and hashed.
+pub fn compute_with(recipe: &Recipe, request: &crate::replay::Request, body: Option<&str>, cookies: &[(String, String)], now_ms: u64, mut digits: impl FnMut(usize) -> String) -> Option<String> {
+    let parts: Option<Vec<String>> = recipe.parts.iter().map(|p| part_value(p, request, body, cookies, now_ms, &mut digits)).collect();
+    Some(recipe.algo.hash(&parts?.join(&recipe.separator)))
+}
+
+/// The same, on the clock and a page's own random: what a call sends.
+pub fn compute(recipe: &Recipe, request: &crate::replay::Request, body: Option<&str>, cookies: &[(String, String)]) -> Option<String> {
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+        ^ (std::process::id() as u64) << 32
+        ^ COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut state = seed | 1;
+    let mut digits = |n: usize| {
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                char::from(b'0' + ((state >> 33) % 10) as u8)
+            })
+            .collect::<String>()
+    };
+    compute_with(recipe, request, body, cookies, crate::fresh::now_millis() as u64, &mut digits)
+}
+
+static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A template for a value the page read off the clock: 13 digits near `now_ms` are the milliseconds, 10 near its
+/// seconds are the seconds, and any other run is that many random digits. None when the value holds no such run.
+fn fresh_template(piece: &str, now_ms: u64) -> Option<String> {
+    let chars: Vec<char> = piece.chars().collect();
+    let mut out = String::new();
+    let mut at = 0;
+    let mut replaced = false;
+    while at < chars.len() {
+        if !chars[at].is_ascii_digit() {
+            out.push(chars[at]);
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < chars.len() && chars[at].is_ascii_digit() {
+            at += 1;
+        }
+        let run: String = chars[start..at].iter().collect();
+        let near = |v: u64, now: u64| v.abs_diff(now) <= 120_000;
+        if run.len() == 13 && run.parse::<u64>().is_ok_and(|v| near(v, now_ms)) {
+            out.push_str("{ms}");
+            replaced = true;
+        } else if run.len() == 10 && run.parse::<u64>().is_ok_and(|v| near(v * 1000, now_ms)) {
+            out.push_str("{s}");
+            replaced = true;
+        } else if run.len() >= 4 {
+            out.push_str(&format!("{{d{}}}", run.len()));
+            replaced = true;
+        } else {
+            out.push_str(&run);
+        }
+    }
+    replaced.then_some(out)
+}
+
+/// Fit a value a page's code wrote to a recipe, from the string its own code built (`input`) and the call it signed.
+/// The fit is exact: a part that is not the call's path, method or body, a cookie the call carried, an empty literal,
+/// or a clock reading is not fitted at all — an unaccounted piece could be a per-call value that would freeze.
+pub fn fit(value: &str, input: &str, request: &crate::replay::Request, body: Option<&str>, cookies: &[(String, String)], now_ms: u64) -> Option<Recipe> {
+    let algo = [Algo::Md5, Algo::Sha1, Algo::Sha256].into_iter().find(|a| a.hash(input).eq_ignore_ascii_case(value))?;
+    let path = match request.url.query() {
+        Some(q) => format!("{}?{q}", request.url.path()),
+        None => request.url.path().to_string(),
+    };
+    for separator in [";", "&", "|", ","] {
+        let pieces: Vec<&str> = input.split(separator).collect();
+        if pieces.len() < 2 {
+            continue;
+        }
+        let mut parts = Vec::with_capacity(pieces.len());
+        let mut fitted = true;
+        for piece in pieces {
+            let part = if piece == path {
+                Part::Path
+            } else if piece.eq_ignore_ascii_case(&request.method) {
+                Part::Method
+            } else if body.is_some_and(|b| b == piece) {
+                Part::Body
+            } else if let Some((name, _)) = cookies.iter().find(|(_, v)| v == piece) {
+                Part::Cookie { name: name.clone() }
+            } else if piece.is_empty() {
+                Part::Constant { value: String::new() }
+            } else if let Some(template) = fresh_template(piece, now_ms) {
+                Part::Fresh { template }
+            } else {
+                fitted = false;
+                break;
+            };
+            parts.push(part);
+        }
+        if fitted {
+            return Some(Recipe { algo, separator: separator.to_string(), parts });
+        }
+    }
+    None
 }
 
 /// What a compaction changed, for the owner's log: the scripts before and after, and whether the page still made the
@@ -375,6 +594,40 @@ mod tests {
         assert!(reduce_with(&all[..1], &mut run).is_none(), "one script is already the whole set");
     }
 
+    /// The Trip.com signature, fitted from the string the page's own code built (the concat probe, verified live: its
+    /// md5 is the header): the call's path and method, a request id read off the clock, and two session cookies. The
+    /// recipe carries no page code, and rebuilds the value for another call with a new id.
+    #[test]
+    fn a_signature_is_fitted_to_a_recipe_and_rebuilt() {
+        let input = "/restapi/soa2/27015/FlightListSearchSSE;POST;-1794198118858-6909512;09034102311421493297;1794198116912.eb47A68Ul2Z6;;";
+        let value = Algo::Md5.hash(input);
+        let req = crate::replay::Request { method: "POST".into(), url: "https://sg.trip.com/restapi/soa2/27015/FlightListSearchSSE".parse().unwrap(), exchange: 0, headers: vec![], body: None };
+        let cookies = vec![("GUID".to_string(), "09034102311421493297".to_string()), ("UBT_VID".to_string(), "1794198116912.eb47A68Ul2Z6".to_string())];
+        let now = 1_794_198_119_000u64;
+        let recipe = fit(&value, input, &req, None, &cookies, now).expect("a recipe");
+        assert_eq!(recipe.algo, Algo::Md5);
+        assert_eq!(recipe.separator, ";");
+        assert_eq!(
+            recipe.parts,
+            vec![
+                Part::Path,
+                Part::Method,
+                Part::Fresh { template: "-{ms}-{d7}".into() },
+                Part::Cookie { name: "GUID".into() },
+                Part::Cookie { name: "UBT_VID".into() },
+                Part::Constant { value: String::new() },
+                Part::Constant { value: String::new() },
+            ]
+        );
+        let again = compute_with(&recipe, &req, None, &cookies, 1_794_198_200_000, |n| "1".repeat(n)).expect("a value");
+        assert_eq!(again, Algo::Md5.hash("/restapi/soa2/27015/FlightListSearchSSE;POST;-1794198200000-1111111;09034102311421493297;1794198116912.eb47A68Ul2Z6;;"));
+        // A piece that is nobody's known value is not fitted: it could be a per-call value frozen into the route.
+        let loose = "/restapi/soa2/27015/FlightListSearchSSE;POST;something-else;09034102311421493297;1794198116912.eb47A68Ul2Z6;;";
+        assert!(fit(&Algo::Md5.hash(loose), loose, &req, None, &cookies, now).is_none());
+        // Nor is a value no hash of it: the fit is proven against the value, not assumed from the shape.
+        assert!(fit("00000000000000000000000000000000", input, &req, None, &cookies, now).is_none());
+    }
+
     /// The walk's own code names the header: the producer is found and the field becomes a script, so the step no
     /// longer needs a browser — and nothing here knows the site.
     #[test]
@@ -382,7 +635,7 @@ mod tests {
         let body = r#"function add(t){var r=(0,n.md5)(t.body);t.headers["x-sig"]=window.sign(r)}"#;
         let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &trace), 1);
+        assert_eq!(discover(&mut graph, &trace, &[]), 1);
         let class = &graph.steps[0].fields[0].class;
         assert!(matches!(class, Class::Script { producer } if producer.script == "https://cdn.example/app.js" && producer.at == body.find("x-sig").unwrap()), "{class:?}");
         assert!(!graph.steps[0].needs_browser);
@@ -399,7 +652,7 @@ mod tests {
         let body = r#"var a={["x-signed"]:1};headers["other"]=2"#;
         let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &trace), 0);
+        assert_eq!(discover(&mut graph, &trace, &[]), 0);
         assert_eq!(graph.steps[0].fields[0].class, Class::Computed);
         assert!(graph.steps[0].needs_browser);
     }
@@ -412,12 +665,12 @@ mod tests {
         let mut mixed = step_with(Class::Computed, "x-sig");
         mixed.fields.push(Field { loc: Loc::Header("x-other".into()), class: Class::Computed });
         let mut graph = Graph { steps: vec![mixed], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &trace), 2, "both headers are named");
+        assert_eq!(discover(&mut graph, &trace, &[]), 2, "both headers are named");
         assert!(!graph.steps[0].needs_browser);
 
         let none = Trace { exchanges: vec![], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &none), 0);
+        assert_eq!(discover(&mut graph, &none, &[]), 0);
         assert!(graph.steps[0].needs_browser);
     }
 
@@ -499,7 +752,7 @@ mod tests {
             page_origin: Some("https://shop.example".into()),
             ..Graph::default()
         };
-        discover(&mut graph, &trace);
+        discover(&mut graph, &trace, &[]);
         let kept: Vec<&str> = graph.scripts.iter().map(|s| s.url.as_str()).collect();
         assert_eq!(kept, vec!["https://cdn.shop-cdn.example/b.9f8e7d.js", "https://cdn.shop-cdn.example/a.1a2b3c.js"], "the document names both, in the order the page loaded them");
     }
@@ -521,7 +774,7 @@ mod tests {
             page_origin: Some("https://shop.example".into()),
             ..Graph::default()
         };
-        discover(&mut graph, &trace);
+        discover(&mut graph, &trace, &[]);
         assert!(graph.scripts.is_empty(), "{:?}", graph.scripts.iter().map(|s| &s.url).collect::<Vec<_>>());
     }
 
@@ -544,7 +797,7 @@ mod tests {
             page_origin: Some("https://shop.example".into()),
             ..Graph::default()
         };
-        discover(&mut graph, &trace);
+        discover(&mut graph, &trace, &[]);
         assert_eq!(graph.scripts.len(), 1, "the second would pass the cap");
         assert_eq!(graph.scripts[0].url, "https://shop.example/one.aaaaaaaa.js");
     }

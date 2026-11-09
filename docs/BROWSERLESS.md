@@ -305,6 +305,12 @@ header: x-ctx-wclient-req = 14606ea9e6854bf2b97485de48d54245
 md5   : 14606ea9e6854bf2b97485de48d54245
 ```
 
+**Carried, not described.** The recipe is a value in the graph (`Class::Recipe { algo, separator, parts }`), fitted at
+learn from the walk's signing probe and rebuilt at replay from the request as it stands and the session it carries —
+no page, no scripts, no bridge. A part is the call's path, method or body, a cookie by name, a clock reading rendered
+anew (`{ms}`, `{s}`, `{dN}`), or the empty string; a piece that is none of those is not fitted, because it could be a
+per-call value frozen into the route. Gates: `signing.rs::a_signature_is_fitted_to_a_recipe_and_rebuilt`.
+
 So `x-ctx-wclient-req = md5(path+search; method; requestId; GUID; UBT_VID; DUID; _RF1)`: the call's own address and
 method, a per-request id the page makes up (`-<millis>-<random>`), and four session values (cookies). None of it is
 page code — the sandbox exists here only because that was not known. The engine can fit this shape from a probe at walk
