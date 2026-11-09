@@ -773,6 +773,9 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
     route.paging = offered.paging;
     // A header the page's own code writes is a value with a producer the walk recorded, not one only a browser can
     // make: the walk's scripts name it, and replay asks the transport to run it (`Class::Script`).
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [sign] {} probes for the route learned on {}", probes.len(), target.url.path());
+    }
     unbrowse_learn::signing::discover(&mut route.graph, walked, probes);
     // The page itself, for the bridge: a bundle that reads a `<meta>` or a config `<script>` when it signs finds what
     // this walk saw. Only a route the bridge runs carries it.
@@ -3263,7 +3266,7 @@ fn learn_from_session(
             return Ok(Outcome::Nothing(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall): nothing to learn", target.url.path())));
         }
     }
-    let mut route = route_of(&upto, last, goal.unwrap_or_default(), &page, false, &[])?;
+    let mut route = route_of(&upto, last, goal.unwrap_or_default(), &page, false, &session.probes)?;
     if goal.is_none_or(|g| g.trim().is_empty()) {
         route.what = name_of(target, route.write);
     }
