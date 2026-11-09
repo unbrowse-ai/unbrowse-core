@@ -325,6 +325,18 @@ Measured on a copy of the Trip route with **no Script fields** — only `page_si
 calls sign from one boot, `browser: false`, prices returned. The graph now describes what the route sends, not what
 the page did.
 
+**The call then decides whether the step can be plain.** At learn time the trial asks twice, in order:
+
+1. the route's own fields, with **none** of the page's values. An answer means the page wrote nothing this call
+   needs: the producers are dropped, the step is plain, and no script or page rides on it;
+2. the walk's values as they were. An answer on a moved input means the values are the session's: kept by name
+   (`Minted`), and the step needs no page.
+
+A refusal leaves the step page-signed. The trial's client has no browser, so a route whose *page step* is walled
+keeps its page — a false negative, never a wrong drop. Gate:
+`learn::tests::a_page_signed_step_the_site_answers_without_is_made_plain` (the site's answer is a parameter, so the
+test needs no site).
+
 Also fixed and gated: **a heal carries the page it boots the scripts on** (`a_heal_keeps_the_page_it_boots_the_scripts_on`).
 A rebuilt chain used to lose `page`/`page_origin`, so a route that drifted fell to the browser even with the producer in
 its scripts — the runner printed "no page on the route".
