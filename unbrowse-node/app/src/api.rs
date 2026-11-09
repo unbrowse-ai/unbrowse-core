@@ -384,6 +384,29 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         run: |node, a, args| Box::pin(async move { do_call_fields(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields")).await }),
     },
     Primitive {
+        tool: "unbrowse_inspect",
+        method: "GET",
+        path: "/v1/routes/{id}/inspect",
+        renamed: &[("id", "route_id")],
+        description: "Read a route's values before you call or change it: every step, every field's class and where its value comes from (an input, a constant, an earlier answer, the session, a recipe, a generated program, the page's code, or the browser), where a script or program comes from, whether a step needs a browser, the scripts the route carries, and the route's own description. Nothing is called and nothing is paid, and no value is shown: only its class and where it came from. Use it to see why a call needs a browser, what an input is, or what a generated producer rests on.",
+        schema: || json!({ "type": "object", "properties": { "route_id": { "type": "string", "description": "The route, by the id unbrowse_do, unbrowse_call or unbrowse_walk named." } }, "required": ["route_id"] }),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "route": { "type": "object" },
+                "browser": { "type": "boolean" },
+                "scripts": { "type": "object", "properties": { "count": { "type": "integer" }, "bytes": { "type": "integer" } }, "required": ["count", "bytes"], "additionalProperties": false },
+                "steps": list(json!({ "type": "object" })),
+                "describe": { "type": "string" }
+            },
+            "required": ["route", "browser", "scripts", "steps", "describe"],
+            "additionalProperties": false
+        }),
+        sdk: &["inspect"],
+        cli: "inspect",
+        run: |_, _, args| Box::pin(async move { do_inspect(text_arg(&args, "route_id")) }),
+    },
+    Primitive {
         tool: "unbrowse_judge",
         method: "POST",
         path: "/v1/routes/{id}/judge",

@@ -295,6 +295,15 @@ export class UnbrowseNode {
    * with their fetch fee; `overMax` on one the owner's maximum rules out), ranked together. An empty query lists
    * every local route.
    */
+  /**
+   * A route's values before you call or change it: each step, each field's class and where it comes from, whether a
+   * step needs a browser, the scripts the route carries, and its own description. Nothing is called and nothing is
+   * paid; no value is shown, only its class and where it came from.
+   */
+  async inspect(routeId: string) {
+    return this.primitive("unbrowse_inspect", { route_id: routeId });
+  }
+
   async search(query = ""): Promise<Route[]> {
     const r = await this.primitive("unbrowse_search", { query });
     return (r?.routes ?? []).map(toRoute);
