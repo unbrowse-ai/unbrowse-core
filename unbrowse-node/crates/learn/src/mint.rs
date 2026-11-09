@@ -609,7 +609,7 @@ impl BrowserMint {
         // The linked engine first, as `mint` does: one library call walks the root with capture on. The CLI below is
         // the fallback for a machine where the engine can't launch Chrome.
         if let Ok(url) = url::Url::parse(root) {
-            if let Some(session) = self.mint_in_process(&url)? {
+            if let Some(session) = self.mint_or_clear(&url)? {
                 if let Some(trace) = crate::walk::trace_from_walk(&self.capture_dir, &self.session) {
                     return Ok(Sighting { trace, session });
                 }
@@ -824,13 +824,247 @@ impl BrowserMint {
     }
 }
 
+/// Whether an error is the site's answer rather than a launch failure: the engine says what the page was.
+fn unresolved(e: &MintError) -> bool {
+    matches!(e, MintError::Browser(s) if s.starts_with("mint unresolved ("))
+}
+
+/// The challenge page the last walk met: its own main document, with the HTML it answered. A challenge can be served
+/// at the site's own address (status 200 or a refusal), so the page's origin is the site's, not its status.
+fn challenge_page<'a>(trace: &'a crate::trace::Trace, url: &url::Url) -> Option<&'a crate::trace::Exchange> {
+    let here = url.host_str()?;
+    let own = |e: &&crate::trace::Exchange| {
+        e.is_main_document()
+            && e.url.host_str().is_some_and(|h| crate::identity::same_site(h, here))
+            && e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty())
+    };
+    trace.exchanges.iter().rev().find(own).or_else(|| {
+        trace.exchanges.iter().rev().find(|e| e.is_main_document() && e.response_body.as_deref().is_some_and(crate::page::is_html))
+    })
+}
+
+/// The page's own code, as the walk captured it: inline scripts are in its HTML, and these are the external ones. A
+/// challenge page's proof lives in both. Bounded, so a page whose ads are huge cannot hold the door.
+fn door_scripts(trace: &crate::trace::Trace) -> Vec<(String, String)> {
+    const CAP: usize = 8 * 1024 * 1024;
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for e in &trace.exchanges {
+        let Some(body) = e.response_body.as_deref().filter(|b| !b.trim().is_empty()) else { continue };
+        let js = e.resource_type.as_deref() == Some("Script") || e.response_mime.contains("javascript") || e.response_mime.contains("ecmascript");
+        if !js {
+            continue;
+        }
+        bytes = bytes.saturating_add(body.len());
+        if bytes > CAP {
+            break;
+        }
+        out.push((e.url.to_string(), body.to_string()));
+    }
+    out
+}
+
+/// The browser the walk showed the page, rebuilt from what it sent: the user agent and language a challenge proof
+/// hashes, and the client hints Chrome always states. The canvas and WebGL samples are the browser's own, which a
+/// failed walk never read back; a page that hashes them cannot be passed here, and the site's answer says so.
+fn door_fingerprint(page: &crate::trace::Exchange) -> serde_json::Value {
+    let header = |name: &str| page.request_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+    let ua = header("user-agent").unwrap_or_default();
+    let language = header("accept-language").unwrap_or_else(|| "en-US".into());
+    let langs: Vec<String> = language.split(',').map(|p| p.split(';').next().unwrap_or("").trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let lang = langs.first().cloned().unwrap_or_else(|| "en-US".into());
+    let platform = if ua.contains("Macintosh") { "MacIntel" } else if ua.contains("Windows") { "Win32" } else { "Linux x86_64" };
+    let brands: Vec<serde_json::Value> = header("sec-ch-ua").map(|list| {
+        list.split(',').filter_map(|b| {
+            let (brand, rest) = b.trim().split_once(";v=")?;
+            Some(serde_json::json!({ "brand": brand.trim().trim_matches('"'), "version": rest.trim().trim_matches('"') }))
+        }).collect()
+    }).unwrap_or_default();
+    let hint_platform = header("sec-ch-ua-platform").map(|p| p.trim_matches('"').to_string()).unwrap_or_else(|| platform.to_string());
+    let mobile = header("sec-ch-ua-mobile").map(|m| m.contains("?1")).unwrap_or(false);
+    let mut fp = serde_json::json!({ "ua": ua, "lang": lang, "langs": langs, "platform": platform, "vendor": "Google Inc.", "cores": 8, "touch": 0 });
+    if !brands.is_empty() {
+        fp["uaData"] = serde_json::json!({ "brands": brands, "mobile": mobile, "platform": hint_platform });
+    }
+    fp
+}
+
+/// A cookie a response set: its name and value, and the domain when the site gave one (`Domain=`). A cleared cookie
+/// (`Max-Age=0`) is not a clearance.
+fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
+    let (pair, rest) = value.split_once(';').unwrap_or((value, ""));
+    let (name, value) = pair.split_once('=')?;
+    let name = name.trim();
+    let value = value.trim();
+    let cleared = rest.to_ascii_lowercase();
+    if name.is_empty() || cleared.contains("max-age=0") || cleared.contains("01 jan 1970") {
+        return None;
+    }
+    let domain = rest.split(';').find_map(|p| {
+        let p = p.trim();
+        p.strip_prefix("Domain=").or_else(|| p.strip_prefix("domain=")).map(|d| d.trim().to_ascii_lowercase())
+    });
+    Some((name.to_string(), value.to_string(), domain.filter(|d| !d.is_empty())))
+}
+
+/// Whether the page asks a person for an act a script cannot make (a slider, a captcha, an attestation). Such a door
+/// is the owner's by design; running its scripts in a sandbox earns nothing and must not pretend to. A person's act is
+/// shown in a frame of another site, and the walk's own traffic or the page's own markup says so: no vendor is named,
+/// because the frame is the page's evidence.
+fn asks_a_person(html: &str, trace: &crate::trace::Trace, at: &url::Url) -> bool {
+    let elsewhere = |u: &url::Url| u.host_str().is_some_and(|h| at.host_str().is_some_and(|here| !crate::identity::same_site(h, here)));
+    if trace.exchanges.iter().any(|e| e.main_frame == Some(false) && elsewhere(&e.url)) {
+        return true;
+    }
+    let doc = scraper::Html::parse_document(html);
+    let sel = scraper::Selector::parse("iframe[src], frame[src]").expect("static selector");
+    doc.select(&sel)
+        .filter_map(|f| f.value().attr("src"))
+        .filter_map(|src| at.join(src).ok())
+        .any(|u| elsewhere(&u))
+}
+
+/// The cookies a challenge page earns when its own scripts run, or none when it asks a person. The page is booted in
+/// the sandbox with the session the walk had; its calls go through the node's Chrome-shaped transport, and every
+/// `Set-Cookie` and `document.cookie` write it makes is a clearance the site issued to this client. Nothing here
+/// names a site: the page's own code is the producer, and the site's next answer is the verifier.
+impl BrowserMint {
+    fn door_clearance(&self, url: &url::Url) -> Option<MintedSession> {
+        if !crate::sandbox::available() {
+            return None;
+        }
+        let trace = crate::walk::trace_from_walk(&self.capture_dir, &self.session)?;
+        self.door_clearance_from(url, &trace)
+    }
+
+    /// The door pass over a walk's own trace: the capture made portable for a test, and the same one the browser met.
+    fn door_clearance_from(&self, url: &url::Url, trace: &crate::trace::Trace) -> Option<MintedSession> {
+        let page = challenge_page(trace, url)?;
+        let html = page.response_body.clone()?;
+        if asks_a_person(&html, trace, &page.url) {
+            eprintln!("   [door] {} asks a person; the browser or the owner meets it", page.url);
+            return None;
+        }
+        let at = if page.url.origin() == url.origin() { page.url.as_str().to_string() } else { url.to_string() };
+        let bundle = door_scripts(trace);
+        if bundle.is_empty() && !html.contains("<script") {
+            return None;
+        }
+        let fingerprint = door_fingerprint(page);
+        let site = url.host_str().unwrap_or_default().to_string();
+        // The jar a request carries: the session the walk had, plus what this boot has earned so far, sent only where
+        // the cookie goes. A host-only cookie goes to the walked host alone.
+        let mut jar: Vec<(String, String, Option<String>)> = self
+            .seed
+            .iter()
+            .map(|c| (c.name.clone(), c.value.clone(), c.domain.clone()))
+            .collect();
+        let cookie_header = |jar: &[(String, String, Option<String>)], host: &str| -> String {
+            jar.iter()
+                .filter(|(_, _, domain)| match domain {
+                    Some(d) => sent_to(d, host),
+                    None => host.eq_ignore_ascii_case(&site),
+                })
+                .map(|(k, v, _)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let ua = page.request_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.clone()).unwrap_or_default();
+        let mut fetch = crate::http::ChromeFetch::new().ok()?.with_identity(&ua).with_client_hints(crate::http::ClientHints::of(&fingerprint));
+        let mut earned: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut net = |req: &crate::replay::Request| -> Result<crate::trace::Exchange, String> {
+            use crate::replay::Fetch;
+            let mut req = req.clone();
+            let host = req.url.host_str().unwrap_or_default().to_string();
+            if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+                let cookies = cookie_header(&jar, &host);
+                if !cookies.is_empty() {
+                    req.headers.push(("cookie".to_string(), cookies));
+                }
+            }
+            let ex = fetch.fetch(&req).map_err(|e| e.to_string())?;
+            for (name, value) in &ex.response_headers {
+                if name.eq_ignore_ascii_case("set-cookie") {
+                    if let Some(c) = set_cookie(value) {
+                        if !earned.iter().any(|(k, _, _)| k == &c.0) {
+                            earned.push(c);
+                        }
+                    }
+                }
+            }
+            Ok(ex)
+        };
+        let seed = cookie_header(&jar, &site);
+        let run = crate::sandbox::door_pass(&bundle, &at, &seed, &crate::sandbox::Storage::default(), &html, &fingerprint, Some(&mut net))?;
+        // What the page wrote with `document.cookie` joins what its calls' answers set. Every one is the site's, and
+        // none is trusted until the site's next answer accepts it.
+        for (name, value) in run.cookies {
+            if !earned.iter().any(|(k, _, _)| k == &name) {
+                earned.push((name, value, None));
+            }
+        }
+        if earned.is_empty() {
+            eprintln!("   [door] {} ran its page but the site issued no cookie: the door is not script-only", page.url);
+            return None;
+        }
+        let mut session = MintedSession::default();
+        for (name, value, domain) in earned {
+            if let Some(old) = self.seed.iter().find(|c| c.name == name) {
+                if old.value == value {
+                    continue;
+                }
+            }
+            session.cookies.insert(name.clone(), value);
+            if let Some(domain) = domain {
+                session.domains.insert(name, domain);
+            }
+        }
+        if session.cookies.is_empty() {
+            return None;
+        }
+        eprintln!("   [door] {} earned {} cookie(s) from its own page: {:?}", page.url, session.cookies.len(), session.cookies.keys().collect::<Vec<_>>());
+        Some(session)
+    }
+
+    /// The in-process mint, and the page's own door pass when the site challenges: a clearance the page earned is put
+    /// into the browser and the jar, and the walk is asked again. The site's answer decides; a challenge it still
+    /// refuses is the answer.
+    fn mint_or_clear(&mut self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
+        match self.mint_in_process(url) {
+            Ok(landed) => Ok(landed),
+            Err(first) if unresolved(&first) => {
+                let Some(clearance) = self.door_clearance(url) else { return Err(first) };
+                let kept = self.seed.clone();
+                for (name, value) in &clearance.cookies {
+                    self.seed.push(agent_browser_core::session::SeedCookie {
+                        name: name.clone(),
+                        value: value.clone(),
+                        domain: clearance.domains.get(name).cloned(),
+                    });
+                }
+                let retried = self.mint_in_process(url);
+                self.seed = kept;
+                match retried {
+                    Ok(Some(mut session)) => {
+                        session.absorb(clearance);
+                        Ok(Some(session))
+                    }
+                    // The clearance was not what the site wanted; keep the walk's own report of the door.
+                    _ => Err(first),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl Mint for BrowserMint {
     fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
         // In-process first: the engine is linked (agent-browser-core), so the
         // mint is a library call — launch, walk, harvest — with no daemon, no
         // socket, and no launch-frozen environment. The CLI path below stays as
         // the fallback for a machine where the engine cannot launch Chrome.
-        if let Some(session) = self.mint_in_process(url)? {
+        if let Some(session) = self.mint_or_clear(url)? {
             return Ok(session);
         }
         self.mint_by_program(url)
@@ -946,6 +1180,134 @@ mod tests {
         assert_eq!(made[0].1.url, "https://shop.example/api/search");
         assert_eq!(made[0].1.body.as_deref(), Some(&b"{\"q\":\"k\"}".to_vec()[..]));
         assert!(made[0].1.headers.iter().any(|(k, v)| k == "x-sig" && v == "s1"));
+    }
+
+    /// The challenge page is the site's own last document, and the scripts are the ones the walk captured: the page's
+    /// inline code (in its HTML) plus every external script its own traffic brought.
+    #[test]
+    fn a_challenge_page_and_its_scripts_are_read_from_the_walk() {
+        let exchange = |url: &str, status: u16, mime: &str, body: &str| crate::trace::Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![("user-agent".into(), "Mozilla/5.0 (Macintosh) Chrome/156.0.0.0".into()), ("accept-language".into(), "en-GB,en;q=0.9".into())],
+            request_body: None,
+            status,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: mime.into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let script = |url: &str, body: &str| crate::trace::Exchange {
+            resource_type: Some("Script".into()),
+            response_mime: "text/javascript".into(),
+            response_body: Some(body.into()),
+            ..exchange(url, 200, "text/javascript", "")
+        };
+        let trace = crate::trace::Trace {
+            exchanges: vec![
+                exchange("https://shop.example/search", 403, "text/html", "<html><title>Just a moment...</title><script>window._cf_chl_opt={cType:'managed'};</script></html>"),
+                script("https://shop.example/cdn-cgi/challenge-platform/orchestrate.js", "var a = 1;"),
+                exchange("https://shop.example/search", 200, "text/html", "<html><body>results</body></html>"),
+            ],
+            inputs: vec![],
+        };
+        let url = url::Url::parse("https://shop.example/search").unwrap();
+        let page = challenge_page(&trace, &url).expect("the last document at the site");
+        assert_eq!(page.status, 200, "the page is the last one the site served, not the door's first refusal");
+        let scripts = door_scripts(&trace);
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].0, "https://shop.example/cdn-cgi/challenge-platform/orchestrate.js");
+        assert!(door_fingerprint(page)["ua"].as_str().unwrap().contains("Chrome/156"));
+    }
+
+    /// A door that asks a person (a slider, a captcha) is theirs: the sandbox does not run it and does not pretend a
+    /// script can finish it.
+    #[test]
+    fn a_door_that_asks_a_person_is_left_to_them() {
+        let url = url::Url::parse("https://www.etsy.com/search").unwrap();
+        let trace = crate::trace::Trace {
+            exchanges: vec![crate::trace::Exchange {
+                method: "GET".into(), url: "https://challenge.vendor.example/interstitial/".parse().unwrap(), request_headers: vec![],
+                request_body: None, status: 200, response_headers: vec![], response_body: None, response_mime: String::new(),
+                resource_type: Some("Document".into()), main_frame: Some(false),
+            }],
+            inputs: vec![],
+        };
+        assert!(asks_a_person("<html><title>shop.example</title></html>", &trace, &url), "a frame of another site asks a person");
+        assert!(!asks_a_person("<html><title>Just a moment...</title><script src=/cdn-cgi/challenge-platform/x.js></script></html>", &crate::trace::Trace { exchanges: vec![], inputs: vec![] }, &url), "a page proof is script-only");
+        assert!(asks_a_person("<html><iframe src=\"https://challenge.vendor.example/box\"></iframe></html>", &crate::trace::Trace { exchanges: vec![], inputs: vec![] }, &url), "the page's own markup says it too");
+    }
+
+    /// A script-only door: the challenge page's own code sends its proof, the site answers with the clearance, and the
+    /// door pass hands that cookie back for the browser and the jar. The site's traffic (`/verify`) is real; the page's
+    /// code is the walk's.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_only_door_is_passed_with_the_cookie_its_page_earns() {
+        use std::io::{Read, Write};
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0; 2048];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&head).to_string();
+            assert!(head.starts_with("POST /verify "), "{head}");
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: cf_clearance=earned; Path=/; HttpOnly\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+        });
+        let dir = std::env::temp_dir().join(format!("unbrowse-door-pass-{}", std::process::id()));
+        let mut mint = a_mint("in-process".into(), &dir);
+        mint.seed = vec![agent_browser_core::session::SeedCookie { name: "__cf_bm".into(), value: "seed".into(), domain: None }];
+        let page = |url: String, mime: &str, body: &str, kind: &str| crate::trace::Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![("user-agent".into(), "Mozilla/5.0 (Macintosh) Chrome/156.0.0.0".into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: mime.into(),
+            resource_type: Some(kind.into()),
+            main_frame: Some(true),
+        };
+        let trace = crate::trace::Trace {
+            exchanges: vec![
+                page(format!("http://{address}/search"), "text/html", "<html><title>Just a moment...</title><script src=\"/check.js\"></script><body>Verifying you are human</body></html>", "Document"),
+                page(
+                    format!("http://{address}/check.js"),
+                    "text/javascript",
+                    "fetch('/verify', { method: 'POST', headers: { 'x-proof': 'p1' }, body: '{}' });",
+                    "Script",
+                ),
+            ],
+            inputs: vec![],
+        };
+        let url = url::Url::parse(&format!("http://{address}/search")).unwrap();
+        let clearance = mint.door_clearance_from(&url, &trace).expect("the page's clearance");
+        assert_eq!(clearance.cookies.get("cf_clearance").map(String::as_str), Some("earned"), "{:?}", clearance.cookies);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A response's `Set-Cookie` is a clearance by its name and value, with the domain it was set for; a cleared
+    /// cookie is not.
+    #[test]
+    fn a_clearance_is_the_cookie_a_response_set() {
+        assert_eq!(set_cookie("cf_clearance=abc; Path=/; Domain=.shop.example; HttpOnly"), Some(("cf_clearance".into(), "abc".into(), Some(".shop.example".into()))));
+        assert_eq!(set_cookie("session=gone; Max-Age=0; Path=/"), None);
+        assert_eq!(set_cookie("lax"), None);
     }
 
     #[cfg(unix)]

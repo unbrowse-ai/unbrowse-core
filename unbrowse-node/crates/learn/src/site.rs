@@ -91,7 +91,8 @@ impl Site {
             profile_root: home.join("profiles"),
             capture_root: std::env::temp_dir().join("unbrowse-captures"),
             jar_root: home.join("jars"),
-            cdp_endpoint: std::env::var("UNBROWSE_CDP").ok(),
+            // An empty value is no endpoint: a scratch sets the variable on every run.
+            cdp_endpoint: std::env::var("UNBROWSE_CDP").ok().filter(|s| !s.trim().is_empty()),
             settle_ms: 6_000,
         }
     }

@@ -256,7 +256,9 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     // The site's profile opens in one browser at a time: a walk works in a browser already running in it, in a tab of
     // its own, else waits for another walk launched in it to end before launching its own.
     let profile = store::profile_dir(&host);
-    let mut cdp_endpoint = std::env::var("UNBROWSE_CDP").ok().or_else(|| crate::browse::browser_in(&host, &profile));
+    // An empty `UNBROWSE_CDP` is no endpoint: the scratch sets it on every run, and an empty string is not a browser
+    // address (the engine reads it as one and refuses the walk).
+    let mut cdp_endpoint = std::env::var("UNBROWSE_CDP").ok().filter(|s| !s.trim().is_empty()).or_else(|| crate::browse::browser_in(&host, &profile));
     let _profile = cdp_endpoint.is_none().then(|| crate::browse::hold_profile(&profile));
     if _profile.is_some() {
         cdp_endpoint = crate::browse::browser_in(&host, &profile);

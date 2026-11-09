@@ -78,7 +78,7 @@ let settleTimer = null;
 // loader asked for. A route can keep only what the call touched, and a generator can see the module list it is in.
 const used = [];
 const noteUsed = (url) => { try { if (used.indexOf(url) < 0) used.push(url); } catch (e) {} };
-const done = () => { let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} let global; try { if (spec.readGlobal) { const v = g[spec.readGlobal]; global = v == null ? '' : String(v); } } catch (e) { global = ''; } process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values, global, targets: spec.targets || [], seen: Array.from(targetSeen) })); process.exit(0); };
+const done = () => { let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} let global; try { if (spec.readGlobal) { const v = g[spec.readGlobal]; global = v == null ? '' : String(v); } } catch (e) { global = ''; } let cookies = []; try { cookies = Array.from(jar.entries()); } catch (e) {} process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values, global, cookies, targets: spec.targets || [], seen: Array.from(targetSeen) })); process.exit(0); };
 // The call(s) the route asks about: once the page has made them all, a short grace is enough. A call after that is
 // not the signature this boot was for, and waiting the whole quiet window for it is time the caller pays. The window
 // is armed in many places (a fetch in flight, a chunk, the page's own answer); every arm reads this, so no later
@@ -1219,6 +1219,9 @@ struct Run {
     values: Vec<String>,
     /// A page global read after the boot, when the caller asked for one (`read_global`).
     global: Option<String>,
+    /// The page's own cookie jar after the boot: what it was sent, and what it wrote (`document.cookie`). A challenge
+    /// page earns its clearance here as likely as in a response header.
+    cookies: Vec<(String, String)>,
 }
 
 /// The request the page's scripts make when booted at `page_url`, read as the answer to `asked`: the call at the same
@@ -1362,7 +1365,10 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
             });
         }
         let global = said.get("global").and_then(|g| g.as_str()).map(String::from);
-        Some(Run { calls, values, global })
+        let cookies = said.get("cookies").and_then(|c| c.as_array()).map(|a| {
+            a.iter().filter_map(|p| Some((p.get(0)?.as_str()?.to_string(), p.get(1)?.as_str().unwrap_or_default().to_string()))).collect()
+        }).unwrap_or_default();
+        Some(Run { calls, values, global, cookies })
     })();
     let _ = std::fs::remove_dir_all(&dir);
     written
@@ -1394,6 +1400,25 @@ pub(crate) fn read_global(name: &str, scripts: &Bundle, page_url: &str, cookies:
     run_all(Some(&program), settle_ms(), scripts, page_url, cookies, storage, html, fingerprint, answers, net, true, &[], Some(name))
         .and_then(|r| r.global)
         .filter(|v| !v.is_empty())
+}
+
+/// What one boot of a challenge page produced: every call it made, and the cookie jar it left (the session it was
+/// given plus whatever it wrote). A door's clearance is a cookie the site issued in a response or the page wrote; the
+/// caller installs it and the site's next answer decides whether it passed.
+pub(crate) struct DoorRun {
+    pub calls: Vec<Signed>,
+    pub cookies: Vec<(String, String)>,
+}
+
+/// Boots a challenge page's own scripts, with the session the walk had and a line to the node for its calls, and
+/// returns what it made and what it wrote. Not a route and not a site's data: the page's own proof, run in the
+/// page-shaped sandbox so a clearance the page earns is the site's, honestly computed. A page that asks for a
+/// person's act (a slider, a captcha) writes nothing, and the caller leaves the door to them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn door_pass(scripts: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<DoorRun> {
+    let program = runtime()?;
+    let run = run_all(Some(&program), settle_ms(), scripts, page_url, cookies, storage, html, fingerprint, &[], net, true, &[], None)?;
+    Some(DoorRun { calls: run.calls, cookies: run.cookies })
 }
 
 /// Every call one boot of the page makes: one boot signs every step of a route whose page makes it, so a call with
@@ -1873,6 +1898,37 @@ mod tests {
     }
 
     /// A page that reads a server-sent stream the way Trip's does (`response.body.getReader()`) and makes the call that
+    /// A challenge page's own proof: its script computes a value, sends it, and writes the clearance the site answers
+    /// with into its cookie jar. A door pass reads the page's scripts and hands back the cookie it earned.
+    #[test]
+    fn a_door_pass_returns_the_cookie_its_page_earned() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://shop.example/check.js".into(), r#"
+            document.cookie = 'cf_clearance=earned; path=/';
+            fetch('/verify', { method: 'POST', headers: { 'x-proof': 'p1' }, body: '{}' });
+        "#.into())];
+        let html = r#"<html><head><script src="/check.js"></script></head><body>Verifying you are human</body></html>"#;
+        let mut asked = false;
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/verify" {
+                asked = true;
+                Ok(crate::trace::Exchange {
+                    method: "POST".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("set-cookie".into(), "session=ok; Path=/".into())],
+                    response_body: Some("{}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None,
+                })
+            } else {
+                Err("not asked".into())
+            }
+        };
+        let run = door_pass(&bundle, "https://shop.example/", "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page ran");
+        assert!(asked, "the page's proof was sent: {:?}", run.calls.iter().map(|c| c.url.clone()).collect::<Vec<_>>());
+        assert!(run.cookies.iter().any(|(k, v)| k == "cf_clearance" && v == "earned"), "{:?}", run.cookies);
+    }
+
     /// follows it. The bridge answer may lose the content-type; the body says what it is, and the stream is readable.
     #[test]
     fn a_page_can_read_a_server_sent_stream_and_make_the_call_after_it() {
