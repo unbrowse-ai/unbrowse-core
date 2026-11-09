@@ -687,7 +687,7 @@ pub fn available() -> bool {
 /// program that copies a page's module gets the environment that module read, so a lifted computation answers what the
 /// page answered. Answers the value the program wrote into its synthetic request, or why it didn't.
 #[allow(clippy::too_many_arguments)]
-pub fn run_program_on_page(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer]) -> Result<String, String> {
+pub fn run_program_on_page(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer], scripts: &[(String, String)]) -> Result<String, String> {
     let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
     let page = url::Url::parse(page_url).map_err(|e| e.to_string())?;
     let origin = page.origin().ascii_serialization();
@@ -698,7 +698,10 @@ pub fn run_program_on_page(program: &str, ctx: &serde_json::Value, fingerprint: 
     let body = format!(
         ";(function(){{var module={{exports:{{}}}},exports=module.exports;var md5=function(v){{return crypto.createHash('md5').update(String(v)).digest('hex')}},sha1=function(v){{return crypto.createHash('sha1').update(String(v)).digest('hex')}},sha256=function(v){{return crypto.createHash('sha256').update(String(v)).digest('hex')}},sha512=function(v){{return crypto.createHash('sha512').update(String(v)).digest('hex')}},hmacSha256=function(k,v){{return crypto.createHmac('sha256',String(k)).update(String(v)).digest('hex')}},base64=function(v){{return Buffer.from(String(v),'utf8').toString('base64')}},base64url=function(v){{return Buffer.from(String(v),'utf8').toString('base64url')}},hex=function(v){{return Buffer.from(String(v),'utf8').toString('hex')}};{program}\n;var __ub_ctx={ctx_json};\nvar __ub_v=(typeof sign==='function')?sign(__ub_ctx):((typeof module.exports==='function')?module.exports(__ub_ctx):undefined);\nfetch('{path}',{{method:'POST',headers:{{'x-generated':String(__ub_v)}}}});}})();"
     );
-    let bundle: Bundle = vec![(format!("{origin}{path}"), body)];
+    // The page's own scripts first, in load order, then the program: a global the page defines (a class, its own
+    // encoder) exists for a program that calls it. This is the page's runtime as an opaque leaf; the verifier decides.
+    let mut bundle: Bundle = scripts.iter().cloned().collect();
+    bundle.push((format!("{origin}{path}"), body));
     let asked = Request { method: "POST".into(), url: format!("{origin}{path}").parse().map_err(|e: url::ParseError| e.to_string())?, exchange: 0, headers: vec![], body: None };
     let signed = sign_in(Some(&runtime), settle_ms(), &bundle, page_url, &asked, "", storage, html, fingerprint, answers, None)
         .ok_or_else(|| "the page sandbox made no generated call".to_string())?;

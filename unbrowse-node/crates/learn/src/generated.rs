@@ -71,6 +71,10 @@ pub struct Environment {
     /// ran in, which is what a lifted computation needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_url: Option<String>,
+    /// The page's own scripts, in load order. They run before the program, so a global the page defines (a class, its
+    /// own encoder) exists for a program that calls it — the page's runtime as an opaque leaf.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -81,7 +85,7 @@ pub struct Environment {
 /// the minimal one otherwise. The same program, and the same recorded environment, is what the verifier uses.
 fn call(program: &str, ctx: &serde_json::Value, env: &Environment) -> Result<String, String> {
     match (env.page_url.as_deref(), env.html.as_deref()) {
-        (Some(page), Some(html)) => crate::sandbox::run_program_on_page(program, ctx, &env.fingerprint, &env.storage, page, html, &env.answers),
+        (Some(page), Some(html)) => crate::sandbox::run_program_on_page(program, ctx, &env.fingerprint, &env.storage, page, html, &env.answers, &env.scripts),
         _ => crate::sandbox::run_program(program, ctx, &env.fingerprint, &env.storage),
     }
 }
@@ -504,8 +508,22 @@ mod tests {
             return;
         }
         let program = "function sign(ctx) { return md5('ab'); }";
-        let value = crate::sandbox::run_program_on_page(program, &serde_json::json!({}), &serde_json::Value::Null, &Default::default(), "https://shop.example/search", "<html></html>", &[]).expect("it runs");
+        let value = crate::sandbox::run_program_on_page(program, &serde_json::json!({}), &serde_json::Value::Null, &Default::default(), "https://shop.example/search", "<html></html>", &[], &[]).expect("it runs");
         assert_eq!(value, "187ef4436122d1cc2f40dc2b92f0eba0");
+    }
+
+    /// The page's own scripts run before the program: a global the page defines exists for it, so a program can call
+    /// the page's runtime instead of reproducing it.
+    #[test]
+    fn the_pages_scripts_run_before_the_program() {
+        if !runtime() {
+            eprintln!("no signing runtime on this machine: the page-scripts test is skipped");
+            return;
+        }
+        let scripts = vec![("https://shop.example/page.js".to_string(), "(function(){window.pageGlobal=function(){return 'g'}})()".to_string())];
+        let program = "function sign(ctx) { return pageGlobal(); }";
+        let value = crate::sandbox::run_program_on_page(program, &serde_json::json!({}), &serde_json::Value::Null, &Default::default(), "https://shop.example/search", "<html></html>", &[], &scripts).expect("it runs");
+        assert_eq!(value, "g");
     }
 
     #[test]
@@ -520,9 +538,10 @@ mod tests {
             page_url: Some("https://shop.example/search".into()),
             html: Some("<html><head></head><body></body></html>".into()),
             answers: vec![],
+            scripts: vec![],
         };
         let program = "function sign(ctx) { return navigator.userAgent + '|' + (typeof document) + '|' + (typeof window); }";
-        let value = crate::sandbox::run_program_on_page(program, &serde_json::json!({}), &env.fingerprint, &env.storage, env.page_url.as_deref().unwrap(), env.html.as_deref().unwrap(), &[]).expect("the program runs");
+        let value = crate::sandbox::run_program_on_page(program, &serde_json::json!({}), &env.fingerprint, &env.storage, env.page_url.as_deref().unwrap(), env.html.as_deref().unwrap(), &[], &[]).expect("the program runs");
         assert_eq!(value, "WalkedUA/2.0|object|object");
     }
 

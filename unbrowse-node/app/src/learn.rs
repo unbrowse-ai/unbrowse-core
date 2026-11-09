@@ -907,6 +907,7 @@ fn environment_of(graph: &unbrowse_learn::graph::Graph, walk: &Trace, root: &str
         page_url: Some(root.to_string()),
         html: unbrowse_learn::trace::page_html_of(walk, &name),
         answers: unbrowse_learn::signing::answers(walk, &name),
+        scripts: Vec::new(),
     }
 }
 

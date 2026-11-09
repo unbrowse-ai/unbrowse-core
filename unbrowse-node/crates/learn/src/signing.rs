@@ -183,6 +183,15 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
     if scripts.is_empty() {
         return 0;
     }
+    // The page's own scripts are the runtime a generated program runs in: give the environment them, so a program can
+    // call a global the page defines instead of reproducing it.
+    let own;
+    let env = if env.scripts.is_empty() {
+        own = crate::generated::Environment { scripts: scripts.iter().map(|(u, b)| (u.to_string(), b.to_string())).collect(), ..env.clone() };
+        &own
+    } else {
+        env
+    };
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         eprintln!("   [sign] generative agent: {}", if crate::generated::enabled() { "configured" } else { "none" });
     }
