@@ -39,7 +39,8 @@ pub(crate) fn parse_snapshot(text: &str) -> Vec<Value> {
             let after = line.find('"').map(|i| &line[i + 1..]).unwrap_or_default();
             after.find('"').map(|i| after[..i].replace("\\\"", "\"")).unwrap_or_default()
         };
-        let attrs = line.find('[').and_then(|open| line.rfind(']').filter(|&close| close > open).map(|close| &line[open + 1..close])).map(parse_attrs).unwrap_or_default();
+        // The first bracket group is the element's own: a later one describes what it does (`clickable [cursor:pointer]`).
+        let attrs = line.find('[').and_then(|open| line[open..].find(']').map(|close| &line[open + 1..open + close])).map(parse_attrs).unwrap_or_default();
         let Some(reference) = attrs.get("ref").cloned() else { continue };
         let mut v = json!({ "ref": reference, "role": role, "name": name, "actions": actions_for(role) });
         if let Some(value) = attrs.get("disabled") {
@@ -500,5 +501,9 @@ mod observe_tests {
         assert_eq!(els[1]["actions"], json!(["click"]));
         assert_eq!(els[2]["checked"], true);
         assert_eq!(els[2]["actions"], json!(["check", "uncheck"]));
+        let nested = parse_snapshot("- LabelText \"Stories\" [ref=e4] clickable [cursor:pointer, onclick]");
+        assert_eq!(nested[0]["ref"], "e4", "{nested:?}");
+        assert_eq!(nested[0]["role"], "LabelText");
+        assert_eq!(nested[0]["name"], "Stories");
     }
 }
