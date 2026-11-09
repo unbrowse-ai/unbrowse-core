@@ -143,6 +143,12 @@ pub trait Fetch {
         None
     }
 
+    /// The browser the page's own code saw (its fingerprint and storage), for a generated producer that reads it. A
+    /// runner that keeps the session answers it; one that doesn't gives the program an empty environment.
+    fn environment(&self) -> crate::generated::Environment {
+        crate::generated::Environment::default()
+    }
+
     /// The jar's copy of a cookie for a step whose recorded source no longer sets it, as a browser would send it to
     /// `host`: only where the jar's cookies go. A runner that keeps a session for one host answers for that host
     /// alone, so a step sent to another host never draws the owner's cookie by naming it (`host` is `None` when the
@@ -467,7 +473,8 @@ pub fn replay_ledgered(
                     return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc: f.loc.clone() });
                 };
                 let cookies = sent_cookies(&req);
-                let Some(value) = crate::generated::compute(program, &req, &cookies) else {
+                let env = fetch.environment();
+                let Some(value) = crate::generated::compute(program, &req, &cookies, &env) else {
                     return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc: f.loc.clone() });
                 };
                 req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));

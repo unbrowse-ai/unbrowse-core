@@ -680,23 +680,29 @@ const PROGRAM_HARNESS: &str = r#"
 const fs = require('fs');
 const vm = require('vm');
 const program = fs.readFileSync(process.argv[2], 'utf8');
-const ctx = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const spec = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const ctx = spec.ctx || {};
+// The browser the page's own code saw, as the walk recorded it: a copied module reads the same navigator, screen,
+// canvas and storage it read in the page, so its arithmetic is the page's. No site is named here; the walk is.
+const F = spec.fingerprint || {};
+const storage = spec.storage || {};
 const crypto = require('crypto');
 const safeCrypto = { createHash: crypto.createHash, createHmac: crypto.createHmac };
 const quiet = () => {};
-const stub = () => ({ style: {}, setAttribute() {}, getAttribute() { return null; }, appendChild() {}, removeChild() {}, addEventListener() {}, removeEventListener() {}, getContext() { return null; }, innerHTML: '', textContent: '' });
-class HTMLElement {}
-class Element {}
-class HTMLCanvasElement {}
-class HTMLDivElement {}
-class HTMLCollection {}
-class NodeList {}
-class DocumentFragment {}
-class CanvasRenderingContext2D {}
-class WebGLRenderingContext {}
-class AudioContext {}
-class OfflineAudioContext {}
-class Image {}
+const el = () => ({ style: {}, setAttribute() {}, getAttribute() { return null; }, appendChild() {}, removeChild() {}, addEventListener() {}, removeEventListener() {}, getContext() { return null; }, innerHTML: '', textContent: '' });
+const webglOf = () => ({
+  getParameter: (n) => (F.webgl && F.webgl[String(n)] !== undefined ? F.webgl[String(n)] : null),
+  getExtension: () => null, getSupportedExtensions: () => [], getShaderPrecisionFormat: () => ({ precision: 23, rangeMin: 127, rangeMax: 127 }),
+});
+const ctx2d = () => ({
+  fillRect: quiet, fillText: quiet, strokeText: quiet, clearRect: quiet, beginPath: quiet, moveTo: quiet, lineTo: quiet, stroke: quiet, fill: quiet, arc: quiet,
+  measureText: (t) => ({ width: String(t).length * 7 }),
+  getImageData: () => ({ data: new Uint8ClampedArray(F.pixels || []), width: (F.pixelsAt && F.pixelsAt[0]) || 0, height: (F.pixelsAt && F.pixelsAt[1]) || 0 }),
+  createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+});
+const canvasEl = () => { const c = el(); c.width = 300; c.height = 150; c.getContext = (k) => (String(k).toLowerCase().indexOf('webgl') === 0 ? webglOf() : ctx2d()); c.toDataURL = () => (F.canvas && F.canvas[0]) || 'data:,'; c.toBlob = (f) => { try { f(null); } catch (e) {} }; return c; };
+const create = (tag) => { const e = String(tag).toLowerCase() === 'canvas' ? canvasEl() : el(); e.tagName = String(tag).toUpperCase(); e.nodeName = e.tagName; e.nodeType = 1; return e; };
+const storeOf = (seed) => ({ getItem: (k) => (seed[String(k)] === undefined ? null : String(seed[String(k)])), setItem: (k, v) => { seed[String(k)] = String(v); }, removeItem: (k) => { delete seed[String(k)]; }, clear: () => { for (const k of Object.keys(seed)) delete seed[k]; }, key: () => null, length: 0 });
 const out = { ok: false, value: null, error: '' };
 const g = {
   ctx,
@@ -711,21 +717,28 @@ const g = {
   module: { exports: {} },
   exports: {},
 };
-// A value's own module often reaches for the browser it ran in. The program gets a page-shaped surface, not a
-// browser: no network, no storage that outlives the run, no canvas. A module that needs more fails, and the
-// verifier discards the program; it never reaches the site.
 Object.assign(g, {
   self: g, globalThis: g,
-  document: { cookie: '', createElement: stub, createElementNS: stub, getElementsByTagName: () => [], getElementsByClassName: () => [], querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {}, documentElement: stub(), head: stub(), body: stub(), readyState: 'complete' },
-  HTMLElement, Element,
-  HTMLCanvasElement, HTMLDivElement, HTMLCollection, NodeList, DocumentFragment,
-  CanvasRenderingContext2D, WebGLRenderingContext, AudioContext, OfflineAudioContext, Image,
-  screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1080, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary' } },
-  navigator: { userAgent: 'Mozilla/5.0', language: 'en', languages: ['en'], platform: 'MacIntel', hardwareConcurrency: 8 },
-  location: { href: ctx.url || '', protocol: 'https:', host: '', hostname: '', pathname: ctx.path || '/', search: ctx.search || '', hash: '' },
-  localStorage: { getItem: () => null, setItem: quiet, removeItem: quiet, clear: quiet },
-  sessionStorage: { getItem: () => null, setItem: quiet, removeItem: quiet, clear: quiet },
+  document: { cookie: '', createElement: create, createElementNS: create, getElementsByTagName: () => [], getElementsByClassName: () => [], querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {}, documentElement: el(), head: el(), body: el(), readyState: 'complete' },
+  screen: { width: (F.screen && F.screen.width) || 1920, height: (F.screen && F.screen.height) || 1080, availWidth: (F.screen && F.screen.availWidth) || 1920, availHeight: (F.screen && F.screen.availHeight) || 1080, colorDepth: (F.screen && F.screen.colorDepth) || 24, pixelDepth: (F.screen && F.screen.pixelDepth) || 24, orientation: { type: 'landscape-primary' } },
+  navigator: {
+    userAgent: F.ua || 'Mozilla/5.0', language: F.lang || 'en', languages: F.langs || ['en'], platform: F.platform || 'MacIntel',
+    vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [],
+    connection: { effectiveType: '4g', rtt: 50, downlink: 10 },
+    userAgentData: (() => { const d = F.uaData || {}; const brands = d.brands || []; const mobile = !!d.mobile; const platform = d.platform || F.platform || 'macOS'; return { brands, mobile, platform, getHighEntropyValues: async () => ({ brands, mobile, platform, architecture: 'x86', bitness: '64', model: '', platformVersion: '15.0.0', uaFullVersion: (F.ua || '').split('Chrome/')[1] || '', fullVersionList: brands }) }; })(),
+  },
+  location: { href: ctx.url || '', protocol: 'https:', host: ctx.host || '', hostname: ctx.host || '', pathname: ctx.path || '/', search: ctx.search || '', hash: '' },
+  innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 800, devicePixelRatio: F.dpr || 2, screenX: 0, screenY: 0,
+  chrome: { runtime: {}, loadTimes: quiet, csi: quiet, app: { isInstalled: false } },
+  history: { length: 1, state: null, pushState: quiet, replaceState: quiet, back: quiet, forward: quiet, go: quiet },
+  localStorage: storeOf(storage.local || {}),
+  sessionStorage: storeOf(storage.session || {}),
+  Storage: function Storage() {},
+  performance: { now: () => Date.now(), timeOrigin: Date.now() },
 });
+const classes = ['HTMLElement','Element','HTMLCanvasElement','HTMLDivElement','HTMLSpanElement','HTMLIFrameElement','HTMLInputElement','HTMLTextAreaElement','HTMLSelectElement','HTMLFormElement','HTMLScriptElement','HTMLStyleElement','HTMLDivElement','HTMLCollection','NodeList','DocumentFragment','CanvasRenderingContext2D','WebGLRenderingContext','AudioContext','OfflineAudioContext','Image','Document','HTMLDocument','Window','Location','History','MouseEvent','KeyboardEvent','Event','CustomEvent','MutationObserver','IntersectionObserver','ResizeObserver','Storage'];
+for (const name of classes) { const f = function () {}; Object.defineProperty(f, 'name', { value: name }); g[name] = f; }
+g.document.defaultView = g;
 g.window = g;
 try {
   vm.createContext(g);
@@ -754,7 +767,7 @@ fn program_budget_ms() -> u64 {
 /// The program is the route's own artifact: it is run as a standalone script in the restricted runtime above, not
 /// against a page and not over the signing bridge. A machine without a runtime answers so, and a call that needs
 /// the value falls back to the browser.
-pub fn run_program(program: &str, ctx: &serde_json::Value) -> Result<String, String> {
+pub fn run_program(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage) -> Result<String, String> {
     let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -762,14 +775,15 @@ pub fn run_program(program: &str, ctx: &serde_json::Value) -> Result<String, Str
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let answer = (|| -> Result<String, String> {
         std::fs::write(dir.join("program.js"), program).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("ctx.json"), ctx.to_string()).map_err(|e| e.to_string())?;
+        let spec = serde_json::json!({ "ctx": ctx, "fingerprint": fingerprint, "storage": storage });
+        std::fs::write(dir.join("spec.json"), spec.to_string()).map_err(|e| e.to_string())?;
         std::fs::write(dir.join("harness.js"), PROGRAM_HARNESS).map_err(|e| e.to_string())?;
         let out_path = dir.join("out.json");
         let stdout = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(&runtime);
         cmd.arg(dir.join("harness.js"))
             .arg(dir.join("program.js"))
-            .arg(dir.join("ctx.json"))
+            .arg(dir.join("spec.json"))
             .current_dir(&dir)
             .stdout(Stdio::from(stdout))
             .stdin(Stdio::null())

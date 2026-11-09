@@ -849,6 +849,17 @@ fn moved_input(route: &Route, defaults: &HashMap<String, String>) -> Option<(Str
     Some((pick.0.clone(), moved))
 }
 
+/// The browser the page's own code saw, as this machine's walk recorded it: the fingerprint sample and the two
+/// storages, kept beside the jar. A generated program that copies page code reads the same environment the page read;
+/// it is the walk's, never a site's.
+fn environment_of(graph: &unbrowse_learn::graph::Graph) -> unbrowse_learn::generated::Environment {
+    let Some(name) = unbrowse_learn::client::jar_name(graph) else { return unbrowse_learn::generated::Environment::default() };
+    let dir = store::jars_dir();
+    let fingerprint: serde_json::Value = unbrowse_files::JAR.read_at(&unbrowse_learn::client::fingerprint_path(&dir, &name)).ok().flatten().unwrap_or(serde_json::Value::Null);
+    let storage: unbrowse_learn::sandbox::Storage = unbrowse_files::JAR.read_at(&unbrowse_learn::client::storage_path(&dir, &name)).ok().flatten().unwrap_or_default();
+    unbrowse_learn::generated::Environment { fingerprint, storage }
+}
+
 /// Candidate `index` of a trace, as a route rooted at `root`: the dependency graph from the page to that call, with
 /// the trace's inputs as the caller's values. `on_load` says the page sent every call in the trace by itself, as it
 /// loaded, with nothing done on it (a walk). A call that is no answer (`answer::not_an_answer`), or a page the site
@@ -915,7 +926,8 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         eprintln!("   [sign] {} probes for the route learned on {}", probes.len(), target.url.path());
     }
-    unbrowse_learn::signing::discover(&mut route.graph, walked, probes);
+    let env = environment_of(&route.graph);
+    unbrowse_learn::signing::discover(&mut route.graph, walked, probes, &env);
     // The page itself, for the bridge: a bundle that reads a `<meta>` or a config `<script>` when it signs finds what
     // this walk saw. Only a route the bridge runs carries it.
     if !route.graph.scripts.is_empty() {
@@ -3668,7 +3680,7 @@ mod tests {
         let traces: Vec<unbrowse_learn::trace::Trace> = std::iter::once(trace.clone()).chain(second).collect();
         let probes = unbrowse_learn::walk::probes_from_walk(path.parent().unwrap(), &session);
         let mut g = unbrowse_learn::build(&traces, |e| e.url.path().contains(&needle)).expect("a graph");
-        unbrowse_learn::signing::discover(&mut g, &trace, &probes);
+        unbrowse_learn::signing::discover(&mut g, &trace, &probes, &unbrowse_learn::generated::Environment::default());
         println!("steps {} of {} exchanges ({} walks), {} probes", g.steps.len(), trace.exchanges.len(), traces.len(), probes.len());
         println!("scripts {} ({:.0} KB)", g.scripts.len(), g.scripts.iter().map(|s| s.body.len()).sum::<usize>() as f64 / 1024.0);
         for f in &g.steps.last().unwrap().fields {

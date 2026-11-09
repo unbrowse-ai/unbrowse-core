@@ -972,6 +972,10 @@ impl Fetch for Runner {
     /// The page's own scripts, run again: booted at the route's page with the caller's values in its address, the
     /// page's code builds and signs the call, and the headers it sets are the answer. A route with no scripts (or a
     /// machine with no signing runtime) says so, and the step goes to the browser.
+    fn environment(&self) -> crate::generated::Environment {
+        crate::generated::Environment { fingerprint: self.fingerprint.clone(), storage: self.storage.clone() }
+    }
+
     fn sign_request(&mut self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
         let Some(page) = self.page.as_deref() else { eprintln!("   [sign] no page on the route"); return None };
         if self.scripts.is_empty() { eprintln!("   [sign] no scripts on the route"); }
@@ -1356,7 +1360,7 @@ fn rebuilt(old: &Graph, trace: crate::trace::Trace, method: &str, frag: &str, or
     let seen = trace.exchanges.iter().rev().find(|e| e.is_main_document()).map(|e| e.url.to_string());
     g.page_origin = old.page_origin.clone().or_else(|| origin.map(|o| o.to_string()));
     g.page = old.page.clone().or(seen);
-    crate::signing::discover(&mut g, &trace, &[]);
+    crate::signing::discover(&mut g, &trace, &[], &crate::generated::Environment::default());
     if !g.scripts.is_empty() {
         // The data the fresh walk's page read, as the walk that learned the route kept it.
         crate::signing::record(&mut g, &trace, &site);
