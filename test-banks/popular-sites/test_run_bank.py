@@ -314,6 +314,14 @@ class RunTests(unittest.TestCase):
         site = run(Refused(answers, ROUTE))
         self.assertEqual((site["stopped"], next(c for c in site["checks"] if c["step"] == "no_results")["outcome"]), ("blocked", "blocked"), "a refusal stops it with or without the flag")
 
+    def test_a_wall_answered_as_ok_on_the_second_nonsense_call_stops_the_site(self):
+        popular = ["Popular kettle stand", "Bestselling mug", "Gift card", "Travel flask", "Tea towel set"]
+        answers = dict(GOOD, zqnonsense=page("You searched for zqnonsense", *popular), zqesnesnon=page("Verify you are human", title="Just a moment..."))
+        site = run(FakeNode(answers, ROUTE))
+        check = next(c for c in site["checks"] if c["step"] == "no_results")
+        self.assertEqual((site["stopped"], check["outcome"], check["why"]), ("blocked", "blocked", "the_second_nonsense_met_a_door"))
+        self.assertEqual(check["evidence"]["second_nonsense"]["overlap"], 0.0, "a wall's lines are never read as the site's fallback")
+
     def test_no_list_for_the_nonsense_where_every_value_had_one_is_nothing_found(self):
         def found(word, *titles):
             return {"cursor": {"resultCount": str(len(titles))}, "results": [{"title": f"{t} {word}", "url": f"https://docs.test/{t}"} for t in titles]}
@@ -1117,6 +1125,60 @@ class WallTests(unittest.TestCase):
         # From a live walk of 2026-11-07: a 202, the challenge's own files and a verify POST, then the results.
         self.assertTrue(saw_a_door([self.seen(status=202)]))
         self.assertTrue(saw_a_door([self.seen(path="/__challenge_h78IRK/d8c1/a18a/mp_verify", sort="data")]))
+
+    def test_a_challenge_that_did_something_is_a_door_and_a_script_the_page_loads_is_not(self):
+        # Booking, live 2026-11-07: a 202, the challenge's own script (an asset), its inputs and a verify POST (data).
+        booking = [self.seen(status=202), self.seen(path="/__challenge_h78IRK/d8c1/a18a/challenge.js", sort="asset"),
+                   self.seen(path="/__challenge_h78IRK/d8c1/a18a/inputs", sort="data"), self.seen(method="POST", path="/__challenge_h78IRK/d8c1/a18a/mp_verify", sort="data")]
+        self.assertTrue(saw_a_door(booking))
+        self.assertTrue(saw_a_door(booking[2:]), "its data calls alone, without the 202")
+        # eBay, live 2026-11-07: a route's call sent to the splash page.
+        self.assertTrue(saw_a_door(["   [call] failed before any heal: the site answered 200, but not with an answer: the site sent it to another page (/splashui/challenge) that names this one to come back to: a sign-in or a wall"]))
+        # Lazada, live 2026-11-09: a results page that loads a captcha vendor's script and its two frames, and nothing else.
+        lazada = [self.seen(host="www.lazada.sg", path="/tag/airpods/"), self.seen(host="www.google.com", path="/recaptcha/enterprise.js", sort="asset"),
+                  self.seen(host="www.gstatic.com", path="/recaptcha/releases/eiVW/recaptcha__en.js", sort="asset"),
+                  self.seen(host="www.google.com", path="/recaptcha/enterprise/anchor", sort="page"), self.seen(host="www.google.com", path="/recaptcha/enterprise/bframe", sort="page"),
+                  self.seen(host="www.lazada.sg", path="/tag/airpods/", sort="data")]
+        self.assertFalse(saw_a_door(lazada))
+        self.assertFalse(saw_a_door(lazada[:2]), "the script alone")
+        self.assertTrue(saw_a_door([self.seen(method="POST", path="/recaptcha/enterprise/reload", sort="page")]), "a frame's POST sent something")
+        self.assertTrue(saw_a_door([self.seen(path="/recaptcha/api2/userverify", sort="data")]), "the same vendor's call that answered is a door")
+
+    def test_an_on_site_wall_shown_only_by_its_address_is_a_door(self):
+        # eBay's splash and an on-site challenge page, each a 200 page on the host the walk landed on.
+        landed = self.seen(host="www.ebay.com", path="/sch/i.html")
+        self.assertTrue(saw_a_door([landed, self.seen(host="www.ebay.com", path="/splashui/challenge")]))
+        self.assertTrue(saw_a_door([self.seen(host="shop.test", path="/s"), self.seen(host="shop.test", path="/__challenge/d8c1/index.html")]))
+        # The same address on another host is a frame the page embeds, and a walk is keyed by its own field.
+        self.assertFalse(saw_a_door([landed, self.seen(host="www.google.com", path="/recaptcha/enterprise/anchor")]))
+        self.assertFalse(saw_a_door([landed, self.seen(walk="b", host="frames.test", path="/y"), self.seen(walk="b", host="www.google.com", path="/recaptcha/enterprise/bframe")]), "walk b landed on frames.test")
+        self.assertTrue(saw_a_door([self.seen(walk="b", host="www.google.com", path="/y"), self.seen(walk="b", host="www.google.com", path="/recaptcha/enterprise/bframe")]), "on the host walk b landed on, it is that site's wall")
+
+    def test_the_door_that_stopped_a_site_is_kept_short_on_its_check(self):
+        line = self.seen(host="shop.test", path="/splashui/challenge")
+        self.assertEqual(saw_a_door([self.seen(), line]), line, "the line that matched")
+        self.assertIsNone(saw_a_door([self.seen()]))
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp, "node.log")
+            log.write_text("")
+
+            class Walled(FakeNode):
+                def do(self, goal, url):
+                    log.write_text(self_seen + "\n" + line + "\n")
+                    return super().do(goal, url)
+
+            self_seen = self.seen()
+            site = run_site(Walled(GOOD, ROUTE), CASE, "zqnonsense", Files(node_log=log), gap=0, one_ask=True)
+        self.assertEqual(site["checks"][0]["door"], "GET shop.test/splashui/challenge 200 page")
+        self.assertLessEqual(len(site["checks"][0]["door"]), 160)
+
+    def test_known_limit_a_wall_served_as_a_200_picture_is_not_seen(self):
+        """A known limit, recorded: a wall that answers 200 with a page whose only content is a picture (a captcha image,
+        a block notice drawn as one) has no refused status, no 202, no challenge address and no words a door shows, so the
+        log can't tell it from a page. Its answer still fails the reads (`correct`), but the site is not stopped at it."""
+        picture_wall = [self.seen(host="shop.test", path="/s", sort="page"), self.seen(host="shop.test", path="/static/blocked.png", sort="asset")]
+        self.assertFalse(saw_a_door(picture_wall))
+        self.assertIsNone(door_in("Shop\n"), "and its words, a title and nothing else, show no door either")
 
     def test_a_redirect_to_another_of_the_sites_hosts_is_no_wall(self):
         # From the same run: .com to .sg marks a gate at 200, and the site was only saying where it thinks you are.

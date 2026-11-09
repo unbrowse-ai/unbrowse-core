@@ -1030,25 +1030,48 @@ def record_step(step, value, status, reply, route, kept):
 
 
 def saw_a_door(log_lines):
-    """Whether the node's log says a site put up a bot check, whether or not the node then got through: a walk's main page
-    refused (403, 429, 503), a main page answered 202 for its script to reload (Booking's), a call to a challenge's own
-    address, a walk that ended at one, or a route's call refused or sent to a wall. A redirect to another of the site's
-    hosts (`.com` to `.sg`) marks a walk's gate too, and is no wall."""
+    """The line of the node's log that says a site put up a bot check, whether or not the node then got through, or None:
+    a walk's main page refused (403, 429, 503), a main page answered 202 for its script to reload (Booking's), a call to a
+    challenge's own address, a walk that ended at one, or a route's call refused or sent to a wall. A redirect to another
+    of the site's hosts (`.com` to `.sg`) marks a walk's gate too, and is no wall.
+
+    A challenge's address counts for a call that did something, by the node's own `sort_of`: one answering data, a gate,
+    or one that sent something (not a GET). A page fetched by GET counts on the host the walk landed on (its first page or
+    gate), where it is the site's own wall (`/splashui/challenge`); on another host it is a frame the page embeds, as a
+    results page embeds a sign-in form's captcha. An asset, a script or a picture, never counts."""
+    landed = {}
     for line in log_lines:
         if line.startswith("eye "):
             if "mint unresolved (" in line or "kept challenging" in line:
-                return True
+                return line
             try:
                 seen = json.loads(line[4:])
             except ValueError:
                 continue
             if seen.get("kind") != "seen":
                 continue
-            if (seen.get("sort") == "gate" and seen.get("status") in REFUSED) or (seen.get("sort") == "page" and seen.get("status") == 202) or DOOR_PATH.search(str(seen.get("path"))):
-                return True
+            sort, method = seen.get("sort"), seen.get("method", "GET")
+            if sort in ("page", "gate"):
+                landed.setdefault(seen.get("walk"), seen.get("host"))
+            challenge = bool(DOOR_PATH.search(str(seen.get("path"))))
+            did_something = sort not in ("asset", "page") or method != "GET"
+            on_site_page = sort == "page" and seen.get("host") == landed.get(seen.get("walk"))
+            if (sort == "gate" and seen.get("status") in REFUSED) or (sort == "page" and seen.get("status") == 202) or (challenge and (did_something or on_site_page)):
+                return line
         elif "[call] failed before any heal" in line and CALL_WALLED.search(line):
-            return True
-    return False
+            return line
+    return None
+
+
+def door_said(line):
+    """A door's line, short, for the record: an eye line's call (method, host, path, status, sort), else its first words."""
+    try:
+        seen = json.loads(line[4:]) if line.startswith("eye ") else None
+    except ValueError:
+        seen = None
+    if isinstance(seen, dict) and seen.get("kind") == "seen":
+        return f"{seen.get('method')} {seen.get('host')}{str(seen.get('path'))[:80]} {seen.get('status')} {seen.get('sort')}"
+    return " ".join(str(line).split())[:120]
 
 
 def held_a_clean_browser(guard_lines):
@@ -1099,8 +1122,9 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
         check["window_refused"] = bool(refused is not None and now and now > refused)
         said = files.node_log_lines()[log_before:]
         check["healed"] = any("[heal]" in l for l in said)
-        if one_ask and (saw_a_door(said) or held_a_clean_browser(files.guard_lines()[guard_before:])):
-            check["outcome"], check["why"] = "blocked", "the_walk_met_a_door"
+        door = saw_a_door(said) or (held_a_clean_browser(files.guard_lines()[guard_before:]) and "HELD_CLEAN")
+        if one_ask and door:
+            check["outcome"], check["why"], check["door"] = "blocked", "the_walk_met_a_door", door_said(door)
         checks.append(check)
         return status, reply, route, check
 
@@ -1167,8 +1191,9 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             said = files.node_log_lines()[log_before:]
             check["healed"] = any("[heal]" in l for l in said)
             checks.append(check)
-            if one_ask and (saw_a_door(said) or held_a_clean_browser(files.guard_lines()[guard_before:])):
-                check["outcome"], check["why"] = "blocked", "the_call_met_a_door"
+            door = saw_a_door(said) or (held_a_clean_browser(files.guard_lines()[guard_before:]) and "HELD_CLEAN")
+            if one_ask and door:
+                check["outcome"], check["why"], check["door"] = "blocked", "the_call_met_a_door", door_said(door)
                 stop = "blocked"
                 break
             if one_ask and status == 0:
@@ -1252,15 +1277,19 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
         status, reply = node.call(route["id"], {input_name: as_sent(case, other)})
         calls[0] += 1
         said = files.node_log_lines()[log_before:]
-        walled = (one_ask and (saw_a_door(said) or held_a_clean_browser(files.guard_lines()[guard_before:]))) or (
-            reply.get("ok") is False and error_category(status, reply) in ("refused", "challenge", "rate_limited"))
-        again = read_answer(reply.get("data")) if reply.get("ok") and not walled else None
+        again = read_answer(reply.get("data")) if reply.get("ok") else None
+        door = saw_a_door(said) or (held_a_clean_browser(files.guard_lines()[guard_before:]) and "HELD_CLEAN")
+        walled = (one_ask and door) or (
+            reply.get("ok") is False and error_category(status, reply) in ("refused", "challenge", "rate_limited")) or bool(again and door_stops("no_results", again))
+        again = None if walled else again
         first = kept["no_results"][1]
         same = round(overlap(first["lines"], again["lines"]), 2) if again and again["lines"] and first["lines"] else 0.0
         says = again is not None and any(mentions(l, v) for l in first["lines"] + again["lines"] for v in (nonsense, other))
         check["evidence"]["second_nonsense"] = {"value": other, "status": status, "ok": reply.get("ok"), "overlap": same, "says_a_nonsense_word": says}
         if walled:
             check["outcome"], check["why"] = "blocked", "the_second_nonsense_met_a_door"
+            if one_ask and door:
+                check["door"] = door_said(door)
             stop = "blocked"
         elif same >= 0.8:
             check["outcome"], check["why"] = "pass", "site_fallback_same_for_any_nonsense"
