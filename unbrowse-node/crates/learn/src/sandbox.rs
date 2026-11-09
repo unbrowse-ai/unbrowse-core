@@ -126,7 +126,7 @@ const record = (url, init) => {
   arm();
   noteTarget(url, init.method);
 };
-const response = () => ({ ok: true, status: 200, headers: { get: () => null, forEach: () => {} }, text: async () => '{}', json: async () => ({}), clone() { return this; } });
+const response = () => ({ ok: true, status: 200, headers: { get: () => null, forEach: () => {} }, body: streamOf('{}'), bodyUsed: false, text: async () => '{}', json: async () => ({}), clone() { return this; } });
 class XHR {
   constructor() { this._h = {}; this._rh = []; this._u = ''; this._m = 'GET'; this._b = null; this.readyState = 0; this.status = 200; this.statusText = ''; this.responseText = '{}'; this.response = '{}'; }
   open(m, u) { this._m = m; this._u = u; }
@@ -183,11 +183,28 @@ const bridge = (r) => new Promise((resolve) => {
   s.on('timeout', () => finish(null));
   s.on('error', () => finish(null));
 });
+// A response a page's streaming reader can read: the body as a ReadableStream of one chunk, as a fetch's response is.
+// A server-sent-events call (`FlightListSearchSSE`) reads `response.body.getReader()`; without a body the page stops at
+// the stream and never makes the call that follows it (the middle search built from the stream).
+const streamOf = (text) => {
+  try {
+    const bytes = new TextEncoder().encode(String(text == null ? '' : text));
+    return new ReadableStream({ start(c) { try { c.enqueue(bytes); } catch (e) {} c.close(); } });
+  } catch (e) { return null; }
+};
 const responseOf = (r) => {
   const h = new Map((r && r.headers) || []);
   const body = (r && r.body) || '';
+  // A response that carries an event stream says so: a page's SSE reader checks the content-type before it reads, and a
+  // bridge answer that lost the header would stop it at the stream. The body says what it is.
+  if (!h.has('content-type')) {
+    const t = String(body).replace(/^\s+/, '');
+    h.set('content-type', /^(data|event|id|retry):/m.test(t) || /\n\ndata:/.test(t) ? 'text/event-stream' : (t.startsWith('{') || t.startsWith('[') ? 'application/json' : 'text/plain'));
+  }
   return { ok: !!(r && r.status >= 200 && r.status < 300), status: (r && r.status) || 0,
     headers: { get: (k) => (h.has(String(k).toLowerCase()) ? h.get(String(k).toLowerCase()) : null), forEach: (f) => h.forEach((v, k) => f(v, k)) },
+    body: streamOf(body), bodyUsed: false,
+    arrayBuffer: async () => new TextEncoder().encode(body).buffer,
     text: async () => body, json: async () => JSON.parse(body || '{}'), clone() { return this; } };
 };
 // A bundle's lazily loaded chunk: fetched from the node (the same line as its fetch), run in this context, and its
@@ -753,6 +770,7 @@ if (HD) {
   } catch (e) { errors += 1; if (errs.length < 8) errs.push('dom: ' + String((e && e.message) || e)); }
 }
 g.Storage.prototype = { getItem: () => null, setItem: noop, removeItem: noop, clear: noop, key: () => null, length: 0 };
+try { g.ReadableStream = ReadableStream; g.TextDecoder = TextDecoder; g.TextEncoder = TextEncoder; } catch (e) {}
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;
 nudge(g.document);
@@ -1852,6 +1870,43 @@ mod tests {
         let mut paths: Vec<&str> = calls.iter().map(|c| c.url.rsplit('/').next().unwrap_or_default()).collect();
         paths.sort();
         assert_eq!(paths, vec!["one", "two"], "both signed steps come from one boot: {:?}", calls.iter().map(|c| &c.url).collect::<Vec<_>>());
+    }
+
+    /// A page that reads a server-sent stream the way Trip's does (`response.body.getReader()`) and makes the call that
+    /// follows it. The bridge answer may lose the content-type; the body says what it is, and the stream is readable.
+    #[test]
+    fn a_page_can_read_a_server_sent_stream_and_make_the_call_after_it() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (async function () {
+                var r = await fetch('/sse', { method: 'GET' });
+                if (!r.body || !r.body.getReader) throw new Error('no stream body');
+                if (r.headers.get('content-type') !== 'text/event-stream') throw new Error('content-type ' + r.headers.get('content-type'));
+                var reader = r.body.getReader(), text = '';
+                for (;;) { var step = await reader.read(); if (step.done) break; text += new TextDecoder().decode(step.value); }
+                fetch('/api/call', { method: 'POST', headers: { 'x-sse': text.trim() }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/call", Some("{}"));
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/sse" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    // The header is missing on purpose: the body says it is an event stream.
+                    response_headers: vec![],
+                    response_body: Some("data: {\"a\":1}\n\n".into()), response_mime: String::new(),
+                    resource_type: None, main_frame: None,
+                })
+            } else {
+                Err("not asked".into())
+            }
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let sse = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sse")).map(|(_, v)| v.as_str());
+        assert_eq!(sse, Some("data: {\"a\":1}"), "the stream was read and the call after it made: {:?}", signed.headers);
     }
 
     /// A worker: its own script, its own global, the same line to the node; a message it posts back signs the call.
