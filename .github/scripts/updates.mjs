@@ -15,9 +15,13 @@
 //
 // The rollout: canary runs one release at a time. Once it has run PROMOTE_AFTER unhalted, the daily refresh gives it to
 // stable, and the newest release made meanwhile (`waiting`, the only one kept) takes canary and starts a clock of its
-// own. So stable moves every two or three days however often main releases, and what reaches it really ran on canary.
-// The clock can't restart at each release: main releases about every 1.5 hours, and replaying its first 52 tags that
-// way promotes nothing. Nor can canary keep moving while older releases age into stable: a node checks every six hours,
+// own. So stable moves at most every two days, and what reaches it really ran on canary. The clock can't restart at
+// each release, or a run of releases would promote nothing.
+//
+// A release candidate (X.Y.Z-rc.N, from a release/X.Y branch) runs on canary too, but never reaches stable: it holds
+// canary only until something newer comes, which takes canary at once, since its clock counts toward nothing. A
+// release (vX.Y.Z on main) never waits behind one: it queues against the releases ahead of it alone, and a candidate
+// doesn't take its place in the queue. Nor can canary keep moving while older releases age into stable: a node checks every six hours,
 // so a release that held canary for an hour may have run on no node at all. The price is that a fix waits its turn, which
 // a halt ends: nodes fetch nothing while halted, so the newest release takes canary at once, and the release halted
 // never reaches stable once one has replaced it. A halt stops the clock and its resume doesn't count the time.
@@ -175,11 +179,39 @@ function key(name) {
   return privateKey(pem);
 }
 
-function newer(a, b) {
-  const p = (v) => v.split(/[.+-]/).slice(0, 3).map(Number);
-  const [x, y] = [p(a), p(b)];
-  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
+/** Semantic versioning's order, as the node's semver crate has it: 13.19.0-rc.2 < 13.19.0-rc.10 < 13.19.0. */
+export function newer(a, b) {
+  const parse = (v) => {
+    const [core, pre] = v.split("+")[0].split(/-(.*)/s);
+    return { core: core.split(".").map(Number), pre: pre ? pre.split(".") : [] };
+  };
+  const [x, y] = [parse(a), parse(b)];
+  for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return x.core[i] > y.core[i];
+  if (!x.pre.length || !y.pre.length) return !x.pre.length && y.pre.length > 0;
+  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+    const [p, q] = [x.pre[i], y.pre[i]];
+    if (p === undefined || q === undefined) return q === undefined;
+    if (p === q) continue;
+    const [m, n] = [/^\d+$/.test(p), /^\d+$/.test(q)];
+    if (m && n) return Number(p) > Number(q);
+    if (m !== n) return n;
+    return p > q;
+  }
   return false;
+}
+
+/** A release candidate (or any prerelease): it runs on canary, never on stable. */
+export const candidate = (v) => Boolean(v) && v.split("+")[0].includes("-");
+
+/** Where a new release goes: `waiting` when it is newer than what it queues behind. A release queues behind the
+ *  releases ahead of it alone; a candidate behind everything, and never takes a release's place. */
+export function queue(t, version) {
+  if (!candidate(version)) {
+    const ahead = [t.waiting, t.channels.canary].filter((v) => v && !candidate(v));
+    if (newer(version, t.channels.stable) && ahead.every((v) => newer(version, v))) t.waiting = version;
+  } else if (!(t.waiting && !candidate(t.waiting)) && newer(version, t.waiting ?? t.channels.canary ?? t.channels.stable)) {
+    t.waiting = version;
+  }
 }
 
 /** How long canary's release has run unhalted. `canary_since` is when it would have started had it never been halted. */
@@ -189,7 +221,7 @@ export function soaked(t, now) {
 }
 
 /** Whether the daily refresh gives canary's release to stable. */
-export const promotionDue = (t, now) => !t.halt && soaked(t, now) >= PROMOTE_AFTER;
+export const promotionDue = (t, now) => !t.halt && !candidate(t.channels.canary) && soaked(t, now) >= PROMOTE_AFTER;
 
 /** What every change to the targets answers to: the rollout at the top of this file. `halted` is whether they were. */
 function settle(t, halted, now) {
@@ -200,7 +232,7 @@ function settle(t, halted, now) {
   }
   if (t.channels.canary && !newer(t.channels.canary, t.channels.stable)) t.channels.canary = null;
   if (!t.channels.canary) t.canary_since = null;
-  if (t.waiting && (t.halt || !t.channels.canary)) {
+  if (t.waiting && (t.halt || !t.channels.canary || candidate(t.channels.canary))) {
     t.channels.canary = t.waiting;
     t.canary_since = now;
     if (t.halt) t.halted_at = now;
@@ -337,9 +369,12 @@ export async function main(argv) {
         t.min_wanted = m.min_version;
         // The browser add-on's packages, apart from the node's since the browser became optional; an older release has none.
         t.releases[version] = { platforms: m.platforms, ...(m.browsers && Object.keys(m.browsers).length && { browsers: m.browsers }) };
-        if (!t.channels.stable) t.channels.stable = version;
+        if (!t.channels.stable) {
+          if (candidate(version)) throw new Error(`${version} is a release candidate: stable's first release is a release`);
+          t.channels.stable = version;
+        }
         // Signing a release again (a rerun) leaves it where it is, its clock running.
-        else if (newer(version, t.waiting ?? t.channels.canary ?? t.channels.stable)) t.waiting = version;
+        else queue(t, version);
       });
       break;
     }
@@ -347,6 +382,7 @@ export async function main(argv) {
       const [version] = rest;
       targets = nextTargets(now, was?.targets, (t) => {
         if (version !== t.channels.canary) throw new Error(`${version} isn't canary's release (${t.channels.canary})`);
+        if (candidate(version)) throw new Error(`${version} is a release candidate: stable runs only a release tagged on main`);
         t.channels.stable = version;
       });
       break;

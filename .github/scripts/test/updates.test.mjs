@@ -9,7 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PROMOTE_AFTER, ROOT_WARN, canonical, main, rootNotice, signedBy, testKey } from "../updates.mjs";
+import { PROMOTE_AFTER, ROOT_WARN, canonical, main, newer, rootNotice, signedBy, testKey } from "../updates.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const fixture = join(repo, "unbrowse-node", "app", "tests", "fixtures", "updates");
@@ -364,4 +364,53 @@ test("a root's notice is a rule of its expiry and the clock alone", () => {
   assert.equal(rootNotice({ version: 1 }, NOW), null);
   assert.equal(rootNotice({ version: 4, expires: NOW + ROOT_WARN }, NOW), null);
   assert.match(rootNotice({ version: 4, expires: NOW + 86400 }, NOW), /^root 4 expires in 1 days?:/);
+});
+
+test("versions are in semantic versioning's order, prereleases below their release", () => {
+  const order = ["13.18.1", "13.19.0-rc.2", "13.19.0-rc.10", "13.19.0-staging.3", "13.19.0", "13.19.1-rc.1", "13.19.1", "13.20.0-rc.1"];
+  for (let i = 0; i < order.length; i++) {
+    for (let j = 0; j < order.length; j++) assert.equal(newer(order[i], order[j]), i > j, `${order[i]} against ${order[j]}`);
+  }
+  assert.equal(newer("13.19.0-rc.1.1", "13.19.0-rc.1"), true);
+  assert.equal(newer("13.19.0-rc.a", "13.19.0-rc.9"), true, "an identifier of letters is above a number");
+});
+
+test("a release candidate runs on canary, gives canary up to anything newer, and never reaches stable", async () => {
+  const { dir, at: clock, empty } = await world();
+  let from = empty;
+  const step = async (name, args, when = NOW) => {
+    await main([...args, "--from", from, "--out", join(dir, name), ...clock(when)]);
+    from = join(dir, name);
+    return read(from, "targets.json").signed;
+  };
+  const release = (v, when) => step(`r-${v}`, ["release", v, dist(dir, v)], when);
+  await release("13.18.1");
+  let t = await release("13.19.0-rc.1");
+  assert.deepEqual(t.channels, { stable: "13.18.1", canary: "13.19.0-rc.1" });
+  t = await release("13.19.0-rc.2", NOW + 60);
+  assert.equal(t.channels.canary, "13.19.0-rc.2", "a newer candidate takes canary at once: the first's clock counts toward nothing");
+  // However long it runs, the daily refresh doesn't give a candidate to stable, and nor does a promotion by hand.
+  t = await step("refresh", ["refresh"], NOW + 10 * PROMOTE_AFTER);
+  assert.deepEqual(t.channels, { stable: "13.18.1", canary: "13.19.0-rc.2" });
+  await assert.rejects(main(["promote", "13.19.0-rc.2", "--from", from, "--out", join(dir, "x"), ...clock(NOW)]), /release candidate/);
+  // The release tagged on main takes canary from the candidate at once, and stable after its own soak.
+  const shipped = NOW + 11 * PROMOTE_AFTER;
+  t = await release("13.19.0", shipped);
+  assert.equal(t.channels.canary, "13.19.0");
+  assert.equal(t.waiting, undefined);
+  // A candidate made while the release soaks waits behind it, and the release's clock keeps running.
+  t = await release("13.20.0-rc.1", shipped + 60);
+  assert.deepEqual([t.channels.canary, t.waiting], ["13.19.0", "13.20.0-rc.1"]);
+  // A fix released meanwhile isn't kept from the queue by the candidate, which gives way to it.
+  t = await release("13.19.1", shipped + 120);
+  assert.deepEqual([t.channels.canary, t.waiting], ["13.19.0", "13.19.1"]);
+  t = await release("13.20.0-rc.2", shipped + 180);
+  assert.equal(t.waiting, "13.19.1", "a candidate never takes a release's place in the queue");
+  t = await step("promoted", ["refresh"], shipped + PROMOTE_AFTER);
+  assert.deepEqual(t.channels, { stable: "13.19.0", canary: "13.19.1" });
+});
+
+test("stable's first release is never a candidate", async () => {
+  const { dir, opts, empty } = await world();
+  await assert.rejects(main(["release", "13.19.0-rc.1", dist(dir, "13.19.0-rc.1"), "--from", empty, "--out", join(dir, "x"), ...opts]), /release candidate/);
 });
