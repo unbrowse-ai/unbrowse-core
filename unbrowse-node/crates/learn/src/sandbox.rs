@@ -33,7 +33,7 @@ const SETTLE_MS: u64 = 2_000;
 
 /// How long the page's scripts are given to boot before the sandbox reads what they made: the constant, or
 /// `UNBROWSE_SIGN_SETTLE_MS` for a page whose bundle is slow to reach its call (measured, not guessed by site).
-fn settle_ms() -> u64 {
+pub(crate) fn settle_ms() -> u64 {
     std::env::var("UNBROWSE_SIGN_SETTLE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(SETTLE_MS)
 }
 
@@ -657,7 +657,7 @@ setTimeout(done, spec.settleMs + 4000);
 
 "#;
 
-fn runtime() -> Option<String> {
+pub(crate) fn runtime() -> Option<String> {
     std::env::var("SIGNING_PROGRAM").ok().filter(|p| !p.trim().is_empty()).or_else(|| {
         // The owner's own JS runtime, when it is on the path: the same arrangement as the browser program.
         let found = Command::new("sh").args(["-c", "command -v node"]).output().ok().filter(|o| o.status.success())?;
@@ -704,7 +704,14 @@ pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, sto
 /// no test has to change the process's environment under another.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<Signed> {
-    run(program, settle_ms, bundle, page_url, asked, cookies, storage, html, fingerprint, &[], net)
+    sign_in(program, settle_ms, bundle, page_url, asked, cookies, storage, html, fingerprint, &[], net)
+}
+
+/// The same with the answers the walk's page read, so a bundle boots on its own data layer without a network: the
+/// seam a route's compaction uses to boot a page the way a call would.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_in(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<Signed> {
+    run(program, settle_ms, bundle, page_url, asked, cookies, storage, html, fingerprint, answers, net)
 }
 
 /// The run itself: the page's scripts (and nothing else) see the state the walk left them, plus the answers the page

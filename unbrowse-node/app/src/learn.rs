@@ -779,6 +779,17 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
         // already holds the answer. The markup stays as the fallback for a script that reads the DOM.
         unbrowse_learn::signing::record(&mut route.graph, walked, site);
         route.graph.page_html = unbrowse_learn::trace::page_html_of(walked, site);
+        // The set of scripts a route keeps is the page's whole document, and its call needs only part of it
+        // (`signing::compact`): each script is dropped only while the page still makes the call in the sandbox, so the
+        // reduced set is verified by execution. Off by default — it costs one boot per script — and a page that makes
+        // no such call in the sandbox keeps the full set, which the bridge runs as before.
+        if std::env::var_os("UNBROWSE_COMPACT").is_some() {
+            if let Some(tip) = route.graph.steps.last().cloned() {
+                if let Some(c) = unbrowse_learn::signing::compact(&mut route.graph, &tip) {
+                    eprintln!("   [sign] scripts {} -> {} ({:.0} KB -> {:.0} KB)", c.before, c.after, c.before_bytes as f64 / 1024.0, c.after_bytes as f64 / 1024.0);
+                }
+            }
+        }
     }
     // The wall the walk met, if it met one: a call that meets it again is told what it is (and what earns a fresh
     // credential) instead of treating it as the site drifting.
@@ -3489,6 +3500,24 @@ mod tests {
         // A page of another shape, or on another host, says nothing.
         assert!(with_other_pages("https://shop.example/c/hats/item/z9y8x7/", Vec::new(), &earlier).is_empty());
         assert!(with_other_pages("https://other.example/c/hats/item/z9y8x7/wool-cap/", Vec::new(), &earlier).is_empty());
+    }
+
+    /// Compact a recorded route's scripts with the sandbox as the oracle, off the stored file, so a route can be
+    /// reduced without a fresh walk: `UNBROWSE_ROUTE=<route.json>`.
+    #[test]
+    #[ignore]
+    fn compact_a_recorded_route() {
+        let Ok(path) = std::env::var("UNBROWSE_ROUTE") else { return };
+        let text = std::fs::read_to_string(&path).expect("a route file");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("route json");
+        let graph = v.get("graph").cloned().unwrap_or(v);
+        let mut graph: unbrowse_learn::Graph = serde_json::from_value(graph).expect("a graph");
+        println!("scripts {} ({:.0} KB)", graph.scripts.len(), graph.scripts.iter().map(|s| s.body.len()).sum::<usize>() as f64 / 1024.0);
+        let tip = graph.steps.last().cloned().expect("a target step");
+        match unbrowse_learn::signing::compact(&mut graph, &tip) {
+            Some(c) => println!("compacted {} -> {} ({:.0} KB -> {:.0} KB): {:?}", c.before, c.after, c.before_bytes as f64 / 1024.0, c.after_bytes as f64 / 1024.0, graph.scripts.iter().map(|s| s.url.rsplit('/').next().unwrap_or_default().to_string()).collect::<Vec<_>>()),
+            None => println!("nothing verified: the page makes no such call in the sandbox"),
+        }
     }
 
     #[test]
