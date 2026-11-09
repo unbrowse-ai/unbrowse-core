@@ -643,6 +643,7 @@ impl RouteClient {
         // The route's target is on its own origin: the fresh chain's target must be the same origin's call, so a heal
         // never moves the route, and its session, onto another host the root page also called.
         let origin = self.graph.steps.last().map(|s| origin_of(&s.url));
+        let fresh_trace = sighting.trace.clone();
         let mut g = match rebuilt(&self.graph, sighting.trace, &method, &frag, origin.as_deref(), &self.excluded) {
             Ok(g) => g,
             Err(why) => {
@@ -651,7 +652,7 @@ impl RouteClient {
             }
         };
         // A header seen once with no source is the session's: the jar keeps it, the graph only names it.
-        for (k, v) in crate::graph::session_headers(&mut g) {
+        for (k, v) in crate::graph::session_headers(&mut g, &fresh_trace) {
             self.jar.insert(k, v);
         }
         eprintln!("   [heal] route drifted; chain recomputed from a fresh root sighting ({} steps)", g.steps.len());
