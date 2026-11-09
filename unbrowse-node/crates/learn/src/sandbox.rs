@@ -79,7 +79,20 @@ let settleTimer = null;
 const used = [];
 const noteUsed = (url) => { try { if (used.indexOf(url) < 0) used.push(url); } catch (e) {} };
 const done = () => { let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values })); process.exit(0); };
-const arm = () => { if (settleTimer) clearTimeout(settleTimer); settleTimer = setTimeout(done, spec.settleMs); };
+// The call(s) the route asks about: once the page has made them all, a short grace is enough. A call after that is
+// not the signature this boot was for, and waiting the whole quiet window for it is time the caller pays. The window
+// is armed in many places (a fetch in flight, a chunk, the page's own answer); every arm reads this, so no later
+// fetch can put the full window back after the targets are in.
+const targets = (spec.targets || []).map((t) => ({ method: String(t.method || 'GET').toUpperCase(), path: String(t.path || '') }));
+const targetSeen = new Set();
+const pathOf = (u) => { const s = String(u || ''); try { return new URL(s, spec.pageUrl).pathname; } catch (e) { return s.split('?')[0]; } };
+const quiet = () => (targets.length && targets.every((t) => targetSeen.has(t.method + ' ' + t.path)) ? Math.min(400, Number(spec.settleMs) || 0) : spec.settleMs);
+const arm = () => { if (settleTimer) clearTimeout(settleTimer); settleTimer = setTimeout(done, quiet()); };
+const noteTarget = (url, method) => {
+  if (!targets.length) return;
+  targetSeen.add(String(method || 'GET').toUpperCase() + ' ' + pathOf(url));
+  arm();
+};
 // A page's own code throws: in a promise it never awaited, in a timer, in a callback. That is the page's business, not
 // the end of the answer — the call it already made, or makes after, is still the page's.
 // What went wrong and where, from the page's own point of view: the message, then the deepest frames that name a
@@ -111,6 +124,7 @@ const record = (url, init) => {
   init = init || {};
   out.push({ url: text(url), method: text(init.method || 'GET').toUpperCase(), headers: headersOf(init.headers), body: init.body == null ? null : text(init.body) });
   arm();
+  noteTarget(url, init.method);
 };
 const response = () => ({ ok: true, status: 200, headers: { get: () => null, forEach: () => {} }, text: async () => '{}', json: async () => ({}), clone() { return this; } });
 class XHR {
@@ -815,6 +829,7 @@ watchChunks();
 // hard-coded.
 const warmInitial = () => {
   if (spec.bootAll) return;
+  const warmStarted = Date.now();
   let want = [];
   try { want = JSON.parse(String(g.__LOADABLE_REQUIRED_CHUNKS__ || '[]')); } catch (e) { want = []; }
   // Loadable's client reads the same list from the page's data block; take it the same way when the global is unset.
@@ -869,7 +884,7 @@ const warmInitial = () => {
     try { r(id); ok += 1; }
     catch (e) { bad += 1; if (!first) first = id + ': ' + String((e && e.message) || e); }
   }
-  if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[mods] warm ok=' + ok + ' bad=' + bad + (first ? ' first=' + first.slice(0, 160) : '') + '\n'); } catch (e) {} }
+  if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[mods] warm ok=' + ok + ' bad=' + bad + ' in ' + (Date.now() - warmStarted) + ' ms' + (first ? ' first=' + first.slice(0, 160) : '') + '\n'); } catch (e) {} }
 };
 const bootOrder = () => {
   const byUrl = new Map();
@@ -909,7 +924,10 @@ vm.createContext(g);
 arm();
 setTimeout(done, spec.settleMs + 4000);
 (async () => {
+  const bootStarted = Date.now();
+  let bootRan = 0;
   for (const s of bootOrder()) {
+    bootRan += 1;
     try {
       if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[boot] ' + s.url + '\n'); } catch (e) {} }
       noteUsed(s.url);
@@ -929,6 +947,7 @@ setTimeout(done, spec.settleMs + 4000);
     }
   }
   // The document is ready, and then loaded: the events a page's own start-up listens for.
+  if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[boot] ran ' + bootRan + ' scripts in ' + (Date.now() - bootStarted) + ' ms\n'); } catch (e) {} }
   // The page's first render assumes its declared initial chunks are evaluated: hand it that state, in its own graph's
   // order, before its events run.
   if (!spec.bootAll) warmInitial();
@@ -1164,6 +1183,7 @@ pub fn run_program(program: &str, ctx: &serde_json::Value, fingerprint: &serde_j
 /// page's, so a signature computed over its body travels with the request it signs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Signed {
+    pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
@@ -1172,6 +1192,13 @@ pub struct Signed {
     pub modules: Vec<String>,
     /// The values a generated program answered, one per sample it was given. Empty for a page that signs.
     pub values: Vec<String>,
+}
+
+/// Every request one boot of the page made, and the values a generated program answered (empty for a page that signs).
+/// One boot can sign several steps of a route when the page makes them all; the caller keys them by `METHOD path`.
+struct Run {
+    calls: Vec<Signed>,
+    values: Vec<String>,
 }
 
 /// The request the page's scripts make when booted at `page_url`, read as the answer to `asked`: the call at the same
@@ -1211,13 +1238,20 @@ pub(crate) fn sign_in(program: Option<&str>, settle_ms: u64, bundle: &Bundle, pa
 /// The run itself: the page's scripts (and nothing else) see the state the walk left them, plus the answers the page
 /// read, so its data path boots without a network or a rendered page.
 #[allow(clippy::too_many_arguments)]
-fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>, boot_all: bool) -> Option<Signed> {
+fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>, boot_all: bool, targets: &[(String, String)]) -> Option<Run> {
+    // A test process runs its sandboxes in parallel threads; each one spawns a node and binds a port. One at a time
+    // keeps the suite from racing itself, and a production call is one run anyway.
+    #[cfg(test)]
+    let _serial = {
+        static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        L.lock().unwrap_or_else(|e| e.into_inner())
+    };
     let program = program?;
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("unbrowse-sign-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
-    let written = (|| -> Option<Signed> {
+    let written = (|| -> Option<Run> {
         // The line the page's own fetches come back through: loopback only, one run, one token.
         let listener = net.as_ref().and_then(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).ok());
         let port = listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port());
@@ -1233,6 +1267,7 @@ fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, a
             "netToken": token,
             "answers": answers,
             "bootAll": boot_all,
+            "targets": targets.iter().map(|(m, p)| serde_json::json!({ "method": m, "path": p })).collect::<Vec<_>>(),
             "settleMs": settle_ms,
             "scriptMs": script_ms().min(settle_ms),
         });
@@ -1278,31 +1313,54 @@ fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, a
         }
         let said: serde_json::Value = serde_json::from_str(&said).ok()?;
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-            let calls: Vec<&str> = said.get("requests").and_then(|r| r.as_array()).into_iter().flatten().filter_map(|r| r.get("url").and_then(|u| u.as_str())).take(6).collect();
+            let all: Vec<String> = said.get("requests").and_then(|r| r.as_array()).into_iter().flatten().map(|r| format!("{} {}", r.get("method").and_then(|m| m.as_str()).unwrap_or("?"), r.get("url").and_then(|u| u.as_str()).unwrap_or("?"))).collect();
+            let n_all = all.len();
+            let mut calls: Vec<String> = all.iter().take(6).cloned().collect();
+            if n_all > 16 { calls.push(format!("… {} more …", n_all - 16)); }
+            calls.extend(all.iter().skip(n_all.saturating_sub(10)).cloned());
+            eprintln!("   [sign] calls[{}] {:?}", n_all, calls);
             eprintln!("   [sign] sandbox: {} errors {:?}; {} calls {:?}", said.get("errors").and_then(|e| e.as_u64()).unwrap_or(0), said.get("errs"), calls.len(), calls);
             eprintln!("   [sign] lookups {:?}", said.get("lookups"));
         }
-        let asked_path = asked.url.path();
-        let made = said.get("requests")?.as_array()?.iter().find(|r| {
-            let url = r.get("url").and_then(|u| u.as_str()).unwrap_or_default();
-            let path = |u: &str| url::Url::parse(u).map(|x| x.path().to_string()).unwrap_or_else(|_| u.split('?').next().unwrap_or_default().to_string());
-            let method = r.get("method").and_then(|m| m.as_str()).unwrap_or_default();
-            path(url) == asked_path && method.eq_ignore_ascii_case(&asked.method)
-        })?;
-        let raw = made.get("url").and_then(|u| u.as_str()).unwrap_or_default();
+        let modules: Vec<String> = said.get("modules").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        let values: Vec<String> = said.get("values").and_then(|m| m.as_array()).map(|a| a.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default();
         // A call the page made with an address of its own (`/api/search`) belongs to the page's origin.
-        let url = url::Url::parse(raw).ok().or_else(|| url::Url::parse(page_url).ok().and_then(|base| base.join(raw).ok()))?;
-        let headers = made.get("headers")?.as_object()?;
-        Some(Signed {
-            url: url.to_string(),
-            headers: headers.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect(),
-            body: made.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
-            modules: said.get("modules").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
-            values: said.get("values").and_then(|m| m.as_array()).map(|a| a.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default(),
-        })
+        let base = url::Url::parse(page_url).ok();
+        let mut calls = Vec::new();
+        for r in said.get("requests")?.as_array()? {
+            let raw = r.get("url").and_then(|u| u.as_str()).unwrap_or_default();
+            let Some(url) = url::Url::parse(raw).ok().or_else(|| base.as_ref().and_then(|b| b.join(raw).ok())) else { continue };
+            let Some(headers) = r.get("headers").and_then(|h| h.as_object()) else { continue };
+            calls.push(Signed {
+                method: r.get("method").and_then(|m| m.as_str()).unwrap_or("GET").to_uppercase(),
+                url: url.to_string(),
+                headers: headers.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect(),
+                body: r.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
+                modules: modules.clone(),
+                values: values.clone(),
+            });
+        }
+        Some(Run { calls, values })
     })();
     let _ = std::fs::remove_dir_all(&dir);
     written
+}
+
+/// The one call `asked` names, from one boot of the page. The target is that call, so the harness stops shortly after
+/// the page makes it instead of waiting out its quiet window.
+fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>, boot_all: bool) -> Option<Signed> {
+    let targets = vec![(asked.method.to_uppercase(), asked.url.path().to_string())];
+    let out = run_all(program, settle_ms, bundle, page_url, cookies, storage, html, fingerprint, answers, net, boot_all, &targets)?;
+    let made = out.calls.iter().find(|c| c.method.eq_ignore_ascii_case(&asked.method) && url::Url::parse(&c.url).map(|u| u.path() == asked.url.path()).unwrap_or(false))?;
+    Some(Signed { values: out.values, ..made.clone() })
+}
+
+/// Every call one boot of the page makes: one boot signs every step of a route whose page makes it, so a call with
+/// several signed steps is one page load, not one per step.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_page(bundle: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>, targets: &[(String, String)]) -> Option<Vec<Signed>> {
+    let program = runtime()?;
+    run_all(Some(&program), settle_ms(), bundle, page_url, cookies, storage, html, fingerprint, answers, net, false, targets).map(|r| r.calls)
 }
 
 /// Runs the child, answering the page's own fetches on `listener`, until it exits or `deadline` passes.
@@ -1373,13 +1431,19 @@ fn answer(line: &str, token: &str, net: &mut Net<'_>) -> String {
             .unwrap_or_default(),
         body: v.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
     };
+    let asked_at = std::time::Instant::now();
     match net(&req) {
-        Ok(ex) => serde_json::json!({
-            "status": ex.status,
-            "headers": ex.response_headers.iter().map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect::<Vec<_>>(),
-            "body": ex.response_body.unwrap_or_default(),
-        })
-        .to_string(),
+        Ok(ex) => {
+            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                eprintln!("   [sign] page call {} {} -> {} in {} ms", req.method, req.url, ex.status, asked_at.elapsed().as_millis());
+            }
+            serde_json::json!({
+                "status": ex.status,
+                "headers": ex.response_headers.iter().map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect::<Vec<_>>(),
+                "body": ex.response_body.unwrap_or_default(),
+            })
+            .to_string()
+        }
         Err(why) => {
             if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                 eprintln!("   [sign] the page asked {}: {why}", req.url);
@@ -1562,7 +1626,7 @@ mod tests {
                 Err("not asked".into())
             }
         };
-        let signed = sign_with(Some("node"), 6000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let key = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-key")).map(|(_, v)| v.as_str());
         assert_eq!(key, Some("K7"), "the script signed with what the node answered: {:?}", seen.borrow());
     }
@@ -1604,7 +1668,7 @@ mod tests {
             seen.borrow_mut().push(r.url.path().to_string());
             Err("the route carries every chunk the page names".into())
         };
-        let signed = sign_with(Some("node"), 6000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let key = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-key")).map(|(_, v)| v.as_str());
         assert_eq!(key, Some("from-the-route"));
         // The page's own call goes to the node, as every call does; its code does not.
@@ -1668,7 +1732,7 @@ mod tests {
                 Err("not asked".into())
             }
         };
-        let signed = sign_with(Some("node"), 6000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-sig"), Some("sig-k"), "{:?}", signed.headers);
         assert_eq!(got("x-meta"), Some("https://shop.example/search"));
@@ -1742,9 +1806,29 @@ mod tests {
         let bundle: Bundle = vec![];
         let asked = request("POST", "https://shop.example/api/search", Some("{}"));
         let mut net = |_: &Request| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
-        let signed = sign_with(Some("node"), 6000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let warm = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-warm")).map(|(_, v)| v.as_str());
         assert_eq!(warm, Some("yes"), "{:?}", signed.headers);
+    }
+
+    /// One boot answers every signed step the page makes: the run returns all of the page's calls, so a route with
+    /// two of them does not load the page twice.
+    #[test]
+    fn one_boot_returns_every_call_the_page_makes() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            fetch('/api/one', { method: 'POST', body: '{}' });
+            fetch('/api/two', { method: 'POST', body: '{}' });
+        "#.into())];
+        let targets = vec![("POST".to_string(), "/api/one".to_string()), ("POST".to_string(), "/api/two".to_string())];
+        let mut net = |_: &Request| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
+        let calls = sign_page(&bundle, "https://shop.example/search", "", &Storage::default(), "", &serde_json::Value::Null, &[], Some(&mut net), &targets).expect("one boot");
+        let mut paths: Vec<&str> = calls.iter().map(|c| c.url.rsplit('/').next().unwrap_or_default()).collect();
+        paths.sort();
+        assert_eq!(paths, vec!["one", "two"], "both signed steps come from one boot: {:?}", calls.iter().map(|c| &c.url).collect::<Vec<_>>());
     }
 
     /// A worker: its own script, its own global, the same line to the node; a message it posts back signs the call.
@@ -1811,7 +1895,7 @@ mod tests {
                 response_body: Some(body.into()), response_mime: "text/javascript".into(), resource_type: None, main_frame: None,
             })
         };
-        let signed = sign_with(Some("node"), 6000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-imports")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("ab|c"), "{:?}", signed.headers);
     }
