@@ -1205,7 +1205,23 @@ fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Clas
 /// names the header and holds no value of it. Replayed, it is sent as before, from the jar (`Class::Minted`). The
 /// graph stays provisional: what the value is, a second sighting still settles. A header name that carries two
 /// different such values in one graph keeps them where they are, since one jar entry can hold only one.
-pub fn session_headers(graph: &mut Graph) -> Vec<(String, String)> {
+pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)> {
+    // What the walk sent for each header, across every request it made: a name whose value held is the session's (a
+    // bearer token, an API key it kept); one whose value changed per call is the page's to compute — a signature —
+    // and stays in the graph for a producer or a recipe to be fitted to.
+    // How many times the walk sent each header, and how many different values it had: a value some request repeated
+    // is session state (a token the session keeps, rotated now and then); one that is different on every request is
+    // the page's to compute, per call (a signature).
+    let mut in_walk: HashMap<String, (usize, std::collections::HashSet<String>)> = HashMap::new();
+    for ex in &trace.exchanges {
+        for s in slots(ex) {
+            if let Loc::Header(name) = s.loc {
+                let held = in_walk.entry(name.to_ascii_lowercase()).or_default();
+                held.0 += 1;
+                held.1.insert(s.value.clone());
+            }
+        }
+    }
     let mut seen: HashMap<String, Option<String>> = HashMap::new();
     for f in graph.steps.iter().flat_map(|s| &s.fields) {
         if let (Loc::Header(name), Class::Unconfirmed { value }) = (&f.loc, &f.class) {
@@ -1215,7 +1231,15 @@ pub fn session_headers(graph: &mut Graph) -> Vec<(String, String)> {
             }
         }
     }
-    let moved: Vec<(String, String)> = seen.into_iter().filter_map(|(k, v)| Some((k, v?))).collect();
+    let moved: Vec<(String, String)> = seen
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let v = v?;
+            // One request only, or a value the walk repeated: the session's. Every request a different value: the
+            // page's, kept for a producer or a recipe.
+            in_walk.get(&k).is_some_and(|(n, vals)| (*n == 1 || vals.len() < *n) && vals.contains(&v)).then_some((k, v))
+        })
+        .collect();
     for f in graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
         if let (Loc::Header(name), Class::Unconfirmed { .. }) = (&f.loc, &f.class) {
             let name = name.to_ascii_lowercase();
@@ -1230,6 +1254,31 @@ pub fn session_headers(graph: &mut Graph) -> Vec<(String, String)> {
 #[cfg(test)]
 mod session_header_tests {
     use super::*;
+
+    /// A header whose value changed between the walk's requests is the page's to compute (a signature), and stays in
+    /// the graph: a per-call value frozen into the jar is a stale signature. One whose value held is the session's.
+    #[test]
+    fn a_header_that_changed_per_call_is_not_the_sessions() {
+        let ex = |path: &str, sig: &str| Exchange {
+            method: "POST".into(),
+            url: format!("https://shop.example{path}").parse().unwrap(),
+            request_headers: vec![("x-sig".into(), sig.into()), ("authorization".into(), "Bearer tok_dummy_123456".into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = Trace { exchanges: vec![ex("/a", "s-1"), ex("/b", "s-2")], inputs: vec![] };
+        let mut g = build(&[trace.clone()], |e| e.url.path() == "/b").unwrap();
+        let moved = session_headers(&mut g, &trace);
+        assert!(moved.iter().any(|(k, _)| k == "authorization"), "a value that held is the session's: {moved:?}");
+        assert!(!moved.iter().any(|(k, _)| k == "x-sig"), "a value that changed per call is the page's: {moved:?}");
+        let sig = g.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Header("x-sig".into())).map(|f| f.class.clone());
+        assert!(!matches!(sig, Some(Class::Minted { .. })), "the signature stays in the graph: {sig:?}");
+    }
 
     /// A credential header seen once with no source is the session's: after the graph gives it up for the jar, the
     /// graph names the header and holds no value of it, and is still provisional.
@@ -1247,9 +1296,10 @@ mod session_header_tests {
             resource_type: Some("XHR".into()),
             main_frame: None,
         };
-        let mut g = build(&[Trace { exchanges: vec![ex], inputs: vec![] }], |_| true).unwrap();
+        let trace = Trace { exchanges: vec![ex], inputs: vec![] };
+        let mut g = build(&[trace.clone()], |_| true).unwrap();
         assert!(g.provisional);
-        let moved = session_headers(&mut g);
+        let moved = session_headers(&mut g, &trace);
         assert_eq!(moved, vec![("authorization".to_string(), "Bearer tok_dummy_123456".to_string())]);
         let text = serde_json::to_string(&g).unwrap();
         assert!(!text.contains("tok_dummy_123456"), "{text}");

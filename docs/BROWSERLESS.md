@@ -305,6 +305,12 @@ header: x-ctx-wclient-req = 14606ea9e6854bf2b97485de48d54245
 md5   : 14606ea9e6854bf2b97485de48d54245
 ```
 
+**The jar keeps only what held.** A header is moved to the session jar (`Class::Minted`) only when the walk shows one
+value for it — or a value some request repeated; a header whose value is different on every request is the page's to
+compute, and stays in the graph for a producer or a recipe. Without that, a per-call signature was frozen into the jar
+and the recipe never saw it (Trip.com's `x-ctx-wclient-req`, 25 values over 25 requests). Gate:
+`graph.rs::a_header_that_changed_per_call_is_not_the_sessions`. Measured live after it: the signature is a recipe.
+
 Measured on a probed walk, fitted offline from the capture and then printed by the node: the flight search's header
 becomes `Recipe { Md5, ";", [Path, Method, Fresh("-{d13}-{d7}"), Cookie GUID, Cookie UBT_VID, "", Cookie _RF1] }`
 (`UNBROWSE_SIGN_DEBUG=1` prints each fit and why a field was not one). Two other computed headers on the same step —
