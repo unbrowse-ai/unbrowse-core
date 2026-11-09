@@ -514,6 +514,13 @@ class RunTests(unittest.TestCase):
         self.assertEqual(as_sent({"url": "https://a.test/search/{q}-", "space": "-"}, "gluten free"), "gluten-free-")
         self.assertEqual(as_sent(CASE, "garden hose"), "garden hose")
 
+    def test_lazadas_tag_address_joins_words_with_a_hyphen(self):
+        """Lazada answers /tag/rice%20cooker/ with a 404 and /tag/rice-cooker/ with its results (canonical, 2026-11-09)."""
+        case = next(c for c in json.loads((HERE / "search-cases.json").read_text())["cases"] if c["site"] == "lazada.sg")
+        self.assertEqual(url_for(case, "rice cooker"), "https://www.lazada.sg/tag/rice-cooker/?q=rice-cooker")
+        self.assertEqual(url_for(case, "airpods"), "https://www.lazada.sg/tag/airpods/?q=airpods")
+        self.assertEqual(as_sent(case, "running shoes"), "running-shoes", "a call sends it as the walk did")
+
     def test_urls_carry_the_value_in_the_site_shape(self):
         self.assertEqual(url_for(CASE, "garden hose"), "https://shop.test/s?q=garden%20hose")
         self.assertEqual(url_for({"url": "https://a.test/search/{q}-", "space": "-"}, "gluten free"), "https://a.test/search/gluten-free-")

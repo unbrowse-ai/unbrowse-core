@@ -779,7 +779,8 @@
    "expect": [
     "price"
    ],
-   "url_note": "from the Eden report of 2026-11-06, on the host its Singapore traffic reached: the model picked the ajax call but the stored route lost that parameter and answered with the page's header and footer; www.lazada.com/tag/ answered 404 on 2026-11-07"
+   "url_note": "from the Eden report of 2026-11-06, on the host its Singapore traffic reached: the model picked the ajax call but the stored route lost that parameter and answered with the page's header and footer; www.lazada.com/tag/ answered 404 on 2026-11-07; its tag addresses join words with a hyphen (canonical /tag/rice-cooker/, 200, 2026-11-09), and /tag/rice%20cooker/ answers 404",
+   "space": "-"
   },
   {
    "site": "www.google.com",
