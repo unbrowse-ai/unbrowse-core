@@ -19,6 +19,7 @@
     "tools": [
       "unbrowse_search",
       "unbrowse_do",
+      "unbrowse_walk",
       "unbrowse_browse",
       "unbrowse_logins",
       "unbrowse_open",
@@ -35,6 +36,9 @@
       "replaySafe": true
     },
     "unbrowse_do": {
+      "sideEffecting": true
+    },
+    "unbrowse_walk": {
       "sideEffecting": true
     },
     "unbrowse_browse": {

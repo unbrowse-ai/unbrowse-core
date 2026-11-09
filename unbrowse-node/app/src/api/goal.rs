@@ -1016,6 +1016,28 @@ pub(super) async fn learn_plain(who: &str, url: &str, goal: &str) -> learn::Plai
 }
 
 /// Learns the call on `url` that answers `goal`: the node's browser walks the page once, and the call is kept.
+/// The calls a page made, for the agent to read before it picks: a walk (or the walk this session already made), its
+/// candidates with their method, host, path, size and the top-level keys of the answer, and — with `pick` — the route
+/// kept from one candidate, named `what`. The index is the candidate's own, as the view names it.
+pub(super) async fn do_walk(node: &Arc<Node>, a: &Agent, url: String, goal: String, pick: Option<u64>, what: String, session: String) -> Result<Value, Fail> {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "walk: url is the page to walk".into()));
+    }
+    let id = if session.trim().is_empty() { learn::walk_id(&url) } else { session.trim().to_string() };
+    let view = match learn::view(&node.walks, &id) {
+        Some(v) => v,
+        None => learn::walk_as(&node.walks, &url, &id, &a.name, &|_| {}).map_err(|e| (StatusCode::BAD_GATEWAY, e))?,
+    };
+    let mut out = json!({ "walk": view.walk, "url": view.url, "site": view.site, "candidates": view.candidates });
+    if let Some(index) = pick {
+        let what = if what.trim().is_empty() { goal.trim().to_string() } else { what.trim().to_string() };
+        let route = learn::keep_candidate(&node.walks, &view.walk, index as usize, &what, &a.name).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        out["route"] = route_json(&route);
+    }
+    Ok(out)
+}
+
 pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Result<(store::Route, &'static str), Unlearned> {
     let (n, who, url, goal) = (node.clone(), who.to_string(), url.to_string(), goal.to_string());
     let out = tokio::task::spawn_blocking(move || {

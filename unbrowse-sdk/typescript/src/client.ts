@@ -301,6 +301,23 @@ export class UnbrowseNode {
   }
 
   /**
+   * The calls a page makes, so you can pick the one that does your goal instead of guessing. Walks `url` once in the
+   * node's browser (or reuses the walk this session already made) and returns its candidates: `index` (the candidate's
+   * own index to pick), method, host, path, status, bytes, the top-level keys of the answer, and `page` when it is the
+   * page itself. With `pick` the node keeps that candidate as a route, named `what` (or `goal`), and returns it in
+   * `route`, ready for `call`.
+   */
+  async walk(url: string, opts: { goal?: string; pick?: number; what?: string; session?: string } = {}) {
+    return this.primitive("unbrowse_walk", {
+      url,
+      goal: opts.goal ?? "",
+      pick: opts.pick,
+      what: opts.what ?? "",
+      session: opts.session ?? "",
+    });
+  }
+
+  /**
    * What you want, done: the route that does `goal` is called. When none does yet and you give `url` (a page that
    * does it), the node's browser walks the page once, keeps the call that answers the goal, and calls that; the
    * next `do` with the same goal skips the browser. When the page needs clicks or typing, `how` is `"browse"` and the

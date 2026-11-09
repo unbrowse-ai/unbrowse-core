@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 TOOL_NAMES = (
     "unbrowse_search",
     "unbrowse_do",
+    "unbrowse_walk",
     "unbrowse_browse",
     "unbrowse_logins",
     "unbrowse_open",

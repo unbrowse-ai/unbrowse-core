@@ -266,6 +266,50 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         },
     },
     Primitive {
+        tool: "unbrowse_walk",
+        method: "POST",
+        path: "/v1/walk",
+        renamed: &[],
+        description: "List the calls a page makes, so you can pick the one that does your goal instead of guessing. Walks url once in the node's browser (or reuses the walk this session already made) and returns its candidates: index (the exchange index to pick), method, host, path, status, bytes, the top-level keys of the answer, and page (true when it is the page itself, not a call). Each candidate is one of the site's own calls, read from its traffic: nothing is called and no route is kept unless you pick. Pick one with pick and name it with what: the node keeps it as a route and returns it in route, ready for unbrowse_call. Use this when unbrowse_do's learned answer isn't the one you wanted, when a page makes several calls, or when you want to read the calls before choosing. The walk records only the page's own traffic; it opens the page in the node's browser and starts no interaction, so a page that needs clicks or typing still needs unbrowse_browse.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "url": { "type": "string", "description": "The page to walk, e.g. https://example.com/search?q=rust." },
+                "goal": { "type": "string", "description": "What you want from the page, in plain words: with pick and no what, it names the route." },
+                "pick": { "type": "integer", "description": "The candidate's index, as the reply names it: keep that candidate as a route." },
+                "what": { "type": "string", "description": "Your words for what the picked call is (e.g. 'the flight list'); defaults to goal." },
+                "session": { "type": "string", "description": "The walk's session, to read a walk you already made in this session rather than walking again." }
+            },
+            "required": ["url"]
+        }),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "walk": { "type": "string" },
+                "url": { "type": "string" },
+                "site": { "type": "string" },
+                "candidates": list(json!({
+                    "type": "object",
+                    "properties": {
+                        "index": { "type": "integer" }, "method": { "type": "string" }, "host": { "type": "string" },
+                        "path": { "type": "string" }, "status": { "type": "integer" }, "bytes": { "type": "integer" },
+                        "keys": { "type": "array", "items": { "type": "string" } }, "page": { "type": "boolean" }
+                    },
+                    "required": ["index", "method", "host", "path", "status", "bytes", "keys", "page"],
+                    "additionalProperties": false
+                })),
+                "route": { "type": "object", "description": "The route kept from pick, as unbrowse_do's route." }
+            },
+            "required": ["walk", "url", "site", "candidates"],
+            "additionalProperties": false
+        }),
+        sdk: &["walk"],
+        cli: "walk",
+        run: |node, a, args| Box::pin(async move {
+            do_walk(node, a, text_arg(&args, "url"), text_arg(&args, "goal"), args.get("pick").and_then(|v| v.as_u64()), text_arg(&args, "what"), text_arg(&args, "session")).await
+        }),
+    },
+    Primitive {
         tool: "unbrowse_browse",
         method: "POST",
         path: "/v1/browse",

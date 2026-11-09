@@ -306,6 +306,16 @@ class UnbrowseNode:
         r: wire.SearchResult = self._primitive("unbrowse_search", {"query": query})
         return [Route.of(x) for x in (r or {}).get("routes") or []]
 
+    def walk(self, url: str, goal: str = "", pick: Optional[int] = None, what: str = "", session: str = "") -> Dict[str, Any]:
+        """The calls a page makes, so you can pick the one that does your goal instead of guessing.
+
+        Walks ``url`` once in the node's browser (or reuses the walk this session already made) and returns its
+        candidates: ``index`` (the candidate's own index to pick), method, host, path, status, bytes, the top-level
+        keys of the answer, and ``page`` when it is the page itself. With ``pick`` the node keeps that candidate as a
+        route, named ``what`` (or ``goal``), and returns it in ``route``, ready for :meth:`call`.
+        """
+        return self._primitive("unbrowse_walk", {"url": url, "goal": goal, "pick": pick, "what": what, "session": session})
+
     def do(
         self,
         goal: str,

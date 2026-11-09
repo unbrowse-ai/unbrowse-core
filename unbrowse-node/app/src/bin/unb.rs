@@ -100,6 +100,23 @@ fn request(args: &[String]) -> Option<Req> {
             Req::Post("/v1/browse".into(), json!({ "do": steps, "site": site, "goal": goal, "session": session }))
         }
         Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
+        Some("walk") if args.len() >= 2 => {
+            let mut goal = String::new();
+            let mut pick = None;
+            let mut what = String::new();
+            let mut session = String::new();
+            let mut rest = args[2..].iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--goal" => goal = rest.next().cloned().unwrap_or_default(),
+                    "--pick" => pick = rest.next().and_then(|v| v.parse::<u64>().ok()),
+                    "--what" => what = rest.next().cloned().unwrap_or_default(),
+                    "--session" => session = rest.next().cloned().unwrap_or_default(),
+                    other => goal = format!("{goal} {other}").trim().to_string(),
+                }
+            }
+            Req::Post("/v1/walk".into(), json!({ "url": args[1], "goal": goal, "pick": pick, "what": what, "session": session }))
+        }
         Some("open") if args.len() >= 2 => Req::Get("/v1/open".into(), Some(args[1].clone())),
         Some("do") if args.len() >= 2 => {
             let (goal, url, inputs, fields) = parts(&args[1..]);
