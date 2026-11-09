@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::graph::{Class, Graph};
 use crate::trace::Probe;
 use crate::trace::Trace;
+use crate::trace::Exchange;
 
 /// Where a walk's own code writes a value: the script, and the place in it. Kept so a route can say what produces the
 /// value, and so a stale producer is found again by re-walking the same page.
@@ -69,6 +70,47 @@ fn same_call(probe_url: &str, call: &url::Url) -> bool {
         Ok(u) => u.path() == call.path(),
         Err(_) => path == call.path(),
     }
+}
+
+/// The walk's sightings of one header on one call, as the contexts a generated program is fitted on and verified
+/// against. Each probe's value names the exchange that carried it, so a sighting's cookies and body are its own —
+/// not a neighbouring call's on the same path. Two sightings of the same context are kept only once.
+fn samples_for(header: &str, call: &Exchange, trace: &Trace, probes: &[Probe]) -> Vec<crate::generated::Sample> {
+    let mut out: Vec<crate::generated::Sample> = Vec::new();
+    for probe in probes.iter().filter(|p| p.header.eq_ignore_ascii_case(header) && same_call(&p.url, &call.url)) {
+        let Some(ex) = trace.exchanges.iter().find(|e| {
+            e.method.eq_ignore_ascii_case(&call.method)
+                && e.url.path() == call.url.path()
+                && e.request_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case(header) && v == &probe.value)
+        }) else {
+            continue;
+        };
+        let headers = ex
+            .request_headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case(header))
+            .cloned()
+            .collect();
+        let sample = crate::generated::Sample { method: ex.method.clone(), url: ex.url.to_string(), body: ex.request_body.clone(), cookies: ex.cookies(), headers, expected: probe.value.clone() };
+        if !out.iter().any(|s| s.url == sample.url && s.body == sample.body && s.cookies == sample.cookies && s.expected == sample.expected) {
+            out.push(sample);
+        }
+        // The evidence an agent reads has a size too; eight sightings of one call say what the shape is.
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+/// The page's code around the place the walk found it writing the value, char-boundary safe: what a generator reads
+/// to see how the value is made. Bounded by `around` bytes.
+fn excerpt(body: &str, at: usize, around: usize) -> String {
+    let start = at.saturating_sub(around / 2);
+    let start = (0..=start.min(body.len())).rev().find(|&i| body.is_char_boundary(i)).unwrap_or(0);
+    let end = (at + around / 2).min(body.len());
+    let end = (end..=body.len()).find(|&i| body.is_char_boundary(i)).unwrap_or(body.len());
+    body[start..end].to_string()
 }
 
 /// The scripts a walk fetched that could hold a producer: site code, not a stylesheet or an image.
@@ -136,7 +178,9 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
             // The step's call in the walk, by what it is: a step's index counts the graph's own trace, and the walk
             // may hold the same call among assets and pages (the scripts a route needs are assets).
             let path = url::Url::parse(&step.url).map(|u| u.path().to_string()).unwrap_or_else(|_| step.url.split('?').next().unwrap_or_default().to_string());
-            if let Some(ex) = trace.exchanges.iter().find(|e| e.method == step.method && e.url.path() == path) {
+            let call = trace.exchanges.iter().find(|e| e.method == step.method && e.url.path() == path);
+            let mut fitted = false;
+            if let Some(ex) = call {
                 if let Some(probe) = probes.iter().find(|p| p.header.eq_ignore_ascii_case(name) && same_call(&p.url, &ex.url)) {
                     let request = crate::replay::Request { method: ex.method.clone(), url: ex.url.clone(), exchange: step.exchange, headers: Vec::new(), body: None };
                     match fit(&probe.value, &probe.input, &request, ex.request_body.as_deref(), &ex.cookies(), crate::fresh::now_millis() as u64) {
@@ -146,7 +190,7 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
                             }
                             field.class = Class::Recipe { recipe };
                             found += 1;
-                            continue;
+                            fitted = true;
                         }
                         None => {
                             if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
@@ -155,6 +199,9 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
                         }
                     }
                 }
+            }
+            if fitted {
+                continue;
             }
             let producer = scripts.iter().find_map(|(url, body)| {
                 // The name as the site's code writes it, in quotes: `"x-traceid"` is not `"x-trace-id"`.
@@ -165,6 +212,40 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
                 })?;
                 Some(Producer { script: url.to_string(), at })
             });
+            // A value no recipe fits: an agent may write a program for it from the walk's own sightings, and the
+            // verifier decides what ships. Learn time only; a call never asks a model for anything.
+            if crate::generated::enabled() {
+                if let Some(ex) = call {
+                    let samples = samples_for(name, ex, trace, probes);
+                    if samples.len() >= 2 {
+                        let code = producer.as_ref().and_then(|p| scripts.iter().find(|(url, _)| *url == p.script).map(|(_, body)| excerpt(body, p.at, 4_000)));
+                        if let Some(program) = crate::generated::propose(name, &samples, code.as_deref()) {
+                            match crate::generated::verify(&program, &samples) {
+                                crate::generated::Verdict::Passed => {
+                                    let evidence = crate::generated::Evidence {
+                                        header: name.to_string(),
+                                        sightings: samples.len(),
+                                        producer: producer.clone(),
+                                        proposed_by: crate::generated::who(&std::env::var("UNBROWSE_GENERATE_PROGRAM").unwrap_or_default()),
+                                        evidence_hash: crate::generated::evidence_hash(name, &samples),
+                                    };
+                                    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                        eprintln!("   [sign] generated program at {name}: {} sightings reproduced", evidence.sightings);
+                                    }
+                                    field.class = Class::Generated { program, evidence };
+                                    found += 1;
+                                    continue;
+                                }
+                                crate::generated::Verdict::Failed(why) => {
+                                    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                        eprintln!("   [sign] no generated program at {name}: {why}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let Some(producer) = producer else { continue };
             // The script that writes the value is what a signing bridge runs, so it rides on the route.
             if !kept.iter().any(|s| s.url == producer.script) {
@@ -656,6 +737,38 @@ mod tests {
         assert_eq!(graph.scripts.len(), 1);
         assert_eq!(graph.scripts[0].url, "https://cdn.example/app.js");
         assert!(graph.scripts[0].body.contains("x-sig"));
+    }
+
+    /// A probe's value names the exchange that carried it, so each sighting is read with its own cookies and body —
+    /// not a neighbouring call's on the same path. That is the context a generated program is fitted on and verified
+    /// against, and the produced header is never among its own inputs.
+    #[test]
+    fn a_sighting_is_read_with_its_own_cookies_and_body() {
+        let ex = |sig: &str, sid: &str, body: &str| Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/search".parse().unwrap(),
+            request_headers: vec![("x-sig".into(), sig.into()), ("cookie".into(), format!("sid={sid}")), ("content-type".into(), "application/json".into())],
+            request_body: Some(body.into()),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        };
+        let trace = Trace { exchanges: vec![ex("s-1", "c-1", "{\"d\":1}"), ex("s-2", "c-2", "{\"d\":2}")], inputs: vec![] };
+        let probes = vec![
+            Probe { header: "x-sig".into(), value: "s-2".into(), url: "/api/search".into(), input: "two".into() },
+            Probe { header: "x-sig".into(), value: "s-1".into(), url: "/api/search".into(), input: "one".into() },
+        ];
+        let samples = samples_for("x-sig", &trace.exchanges[0], &trace, &probes);
+        assert_eq!(samples.len(), 2);
+        let of = |sig: &str| samples.iter().find(|s| s.expected == sig).expect("a sighting");
+        assert_eq!(of("s-1").cookies, vec![("sid".into(), "c-1".into())]);
+        assert_eq!(of("s-1").body.as_deref(), Some("{\"d\":1}"));
+        assert_eq!(of("s-2").cookies, vec![("sid".into(), "c-2".into())]);
+        assert_eq!(of("s-2").body.as_deref(), Some("{\"d\":2}"));
+        assert!(of("s-1").headers.iter().all(|(k, _)| k != "x-sig"), "a header is not its own input");
     }
 
     /// A name only inside a longer word (`x-sig` in `x-signature`) is no producer, and neither is a computed field no

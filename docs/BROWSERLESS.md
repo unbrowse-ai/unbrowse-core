@@ -336,6 +336,30 @@ time and carry a recipe (hash, separator, parts) of a few dozen bytes; `Class::S
 fits. The walk now records the cookies the browser actually sent (`requestWillBeSentExtraInfo`), which is what made the
 formula checkable at all.
 
+**A producer the recipe can't express is a program, verified.** A fitted recipe covers one shape: a hash over a tuple
+of the call and the session. For the rest — a custom base64 alphabet, a second hashing stage, a value only the page's
+own module knows — the engine carries a tiny program instead, behind a gate that keeps the generator honest:
+
+- **learn time only.** `UNBROWSE_GENERATE_PROGRAM` (a command) is given the walk's own sightings: each call's context
+  (method, URL, body, cookies, other headers) and the value the page's code wrote, plus the page's code around the
+  write site. It answers one `function sign(ctx)`. A call never asks a model for anything.
+- **the verifier decides.** `generated::verify` runs the program in `sandbox::run_program` — a standalone script with
+  no page, no network, no filesystem, no timers, no `require` beyond `crypto`/`buffer` — and ships it only if it
+  reproduces **every** sighting, carries none of the values it was shown (a hardcode is discarded), and still answers
+  an input it never saw (a lookup keyed by the exact sightings is discarded). Two sightings minimum.
+- **the route keeps the program, not its samples.** `Class::Generated { program, evidence }`; the evidence is
+  metadata (sightings reproduced, write site, who proposed it, a hash of the evidence), never a cookie or a value. A
+  program that fails at call time returns `NeedsBrowser`, never a guessed header.
+- **sharing follows the recipe's rule.** A shared route carries a generated producer as the browser's until the
+  shared format names it.
+
+Gates: `generated.rs::a_correct_program_passes_and_a_hardcoded_one_fails`,
+`generated.rs::a_program_that_only_answers_its_sightings_fails_on_a_new_input`,
+`replay.rs::a_generated_producer_is_run_without_a_page`,
+`replay.rs::a_generated_producer_that_fails_falls_back_to_the_browser`,
+`signing.rs::a_sighting_is_read_with_its_own_cookies_and_body`. The generator is a proposal source; the sandbox run
+is the proof.
+
 **A page's traffic is not the route.** A route's steps are its target's dependency closure, and a value the page made
 up is told to the site **once** — by the first call of its own that carried it — not by every call that happened to
 carry it afterwards. A visitor id rides on every request, so keeping every sender kept the page's whole load: Trip.com's

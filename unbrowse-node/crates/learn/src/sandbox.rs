@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::io::BufRead;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::replay::Request;
 
@@ -669,6 +669,111 @@ pub(crate) fn runtime() -> Option<String> {
 /// Whether this machine can run a bundle at all.
 pub fn available() -> bool {
     runtime().is_some()
+}
+
+/// The harness a generated producer runs under: one standalone script, no page and no net. The program defines
+/// `sign(ctx)` (or `module.exports = function (ctx)`) and answers one call's value from the context it is given.
+/// Its capabilities are the arithmetic a signature needs — hashes, bytes, base64, URLs — and nothing else: no
+/// network, no filesystem, no timers, no `require` beyond `crypto`/`buffer`. The page's own code is adversarial
+/// input, so a program read from it runs here, where the worst it can do is answer wrongly (and be discarded).
+const PROGRAM_HARNESS: &str = r#"
+const fs = require('fs');
+const vm = require('vm');
+const program = fs.readFileSync(process.argv[2], 'utf8');
+const ctx = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const crypto = require('crypto');
+const safeCrypto = { createHash: crypto.createHash, createHmac: crypto.createHmac };
+const quiet = () => {};
+const out = { ok: false, value: null, error: '' };
+const g = {
+  ctx,
+  crypto: safeCrypto,
+  require: (name) => {
+    if (name === 'crypto') return safeCrypto;
+    if (name === 'buffer') return { Buffer };
+    throw new Error('the program may not require ' + name);
+  },
+  Buffer, TextEncoder, TextDecoder, atob, btoa, URL, URLSearchParams,
+  console: { log: quiet, warn: quiet, error: quiet, info: quiet, debug: quiet },
+  module: { exports: {} },
+  exports: {},
+};
+try {
+  vm.createContext(g);
+  vm.runInContext(program, g, { filename: 'program.js', timeout: 2000 });
+  const expr = "(typeof sign === 'function') ? sign(ctx) : (module.exports && typeof module.exports === 'function' ? module.exports(ctx) : undefined)";
+  const v = vm.runInContext(expr, g, { timeout: 2000 });
+  if (v && typeof v.then === 'function') throw new Error('sign(ctx) must answer synchronously');
+  if (v === undefined || v === null) throw new Error('sign(ctx) answered nothing');
+  if (typeof v !== 'string' && typeof v !== 'number') throw new Error('sign(ctx) must answer a string');
+  out.ok = true;
+  out.value = String(v);
+  if (out.value.length > 65536) { out.ok = false; out.error = 'sign(ctx) answered more than 64 KiB'; }
+} catch (e) {
+  out.ok = false;
+  out.error = String((e && e.message) || e).slice(0, 500);
+}
+process.stdout.write(JSON.stringify(out));
+"#;
+
+/// How long a generated program gets to answer one call, in milliseconds.
+fn program_budget_ms() -> u64 {
+    std::env::var("UNBROWSE_PROGRAM_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)
+}
+
+/// Runs a generated producer on one call's context (`ctx`) and answers the value it returns, or why it didn't.
+/// The program is the route's own artifact: it is run as a standalone script in the restricted runtime above, not
+/// against a page and not over the signing bridge. A machine without a runtime answers so, and a call that needs
+/// the value falls back to the browser.
+pub fn run_program(program: &str, ctx: &serde_json::Value) -> Result<String, String> {
+    let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("unbrowse-program-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let answer = (|| -> Result<String, String> {
+        std::fs::write(dir.join("program.js"), program).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("ctx.json"), ctx.to_string()).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("harness.js"), PROGRAM_HARNESS).map_err(|e| e.to_string())?;
+        let out_path = dir.join("out.json");
+        let stdout = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(&runtime);
+        cmd.arg(dir.join("harness.js"))
+            .arg(dir.join("program.js"))
+            .arg(dir.join("ctx.json"))
+            .current_dir(&dir)
+            .stdout(Stdio::from(stdout))
+            .stdin(Stdio::null())
+            .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() });
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        // A program that never answers is killed, not waited on: a call can fall back to the browser, but it can't
+        // hang on a generated leaf.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(program_budget_ms());
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("the program ran past its time".into());
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let said = std::fs::read_to_string(&out_path).map_err(|e| e.to_string())?;
+        let said: serde_json::Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [program] {:?}", said);
+        }
+        if said.get("ok").and_then(|o| o.as_bool()) == Some(true) {
+            said.get("value").and_then(|v| v.as_str()).map(String::from).ok_or_else(|| "the program answered no value".into())
+        } else {
+            Err(said.get("error").and_then(|e| e.as_str()).unwrap_or("the program failed").to_string())
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    answer
 }
 
 /// The request a page's own code would send: what a signing bridge answers with. Its URL, headers and body are the

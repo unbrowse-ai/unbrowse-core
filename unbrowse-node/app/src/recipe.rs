@@ -409,6 +409,8 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
                 // A recipe is the page's computation written down (a hash over the call and the session), not this
                 // node's capture: a shared route carries it as the browser's until the shared format names it.
                 Class::Recipe { .. } => Source::Browser,
+                // A generated producer is this node's own artifact too: shared, it is the page's to make again.
+                Class::Generated { .. } => Source::Browser,
                 // An upload reads a file on this machine and makes a new id for every call: the owner's alone,
                 // so the route stays on this node (`run::call_with` refuses one this node didn't learn).
                 Class::File { .. } | Class::Fresh { .. } => return Err(refuse(format!("{at} belongs to an upload from this machine: a route that uploads isn't shared"))),

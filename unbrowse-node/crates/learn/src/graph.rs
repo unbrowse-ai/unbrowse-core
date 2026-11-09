@@ -64,6 +64,11 @@ pub enum Class {
     /// session ([`crate::signing::Recipe`]), fitted from the string the page built at the walk and verified against the
     /// value it wrote. Replay computes it from the request as it stands — no page, no scripts, no bridge.
     Recipe { recipe: crate::signing::Recipe },
+    /// Made by the page's own code, and carried as a program written for the value: proposed by an agent from the
+    /// walk's own sightings and shipped only after it reproduced every one of them (and an input it never saw). Replay
+    /// runs the program in a sandbox, from the request as it stands — no page, no scripts, no bridge. A program that
+    /// fails at call time falls back to the browser, never to a guess. The evidence names how it was made.
+    Generated { program: String, evidence: crate::generated::Evidence },
     /// A session value the node's own browsing minted before the capture started, such as
     /// a cookie the site set on an earlier visit. The caller can't re-derive it from
     /// responses; the node supplies it from its live session or vault.
@@ -1521,6 +1526,7 @@ impl Graph {
                     Class::Computed => "computed by the page".into(),
                     Class::Script { producer } => format!("made by the page's code ({} @ {})", producer.script, producer.at),
                     Class::Recipe { recipe } => format!("made by a recipe ({:?} over {} parts, {})", recipe.algo, recipe.parts.len(), recipe.separator),
+                    Class::Generated { evidence, .. } => format!("made by a generated program ({} sightings, proposed by {})", evidence.sightings, evidence.proposed_by),
                     Class::Minted { name } => format!("browser-minted `{name}` (from the node's session)"),
                     Class::Unconfirmed { value } => format!("provisional constant {value}: needs a second sighting"),
                     Class::Fresh { id, .. } => format!("made anew each call (the walk's was {id})"),

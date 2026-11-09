@@ -1,0 +1,357 @@
+//! A producer the engine carries as a tiny program: proposed by an agent at learn time, verified against the walk's
+//! own sightings, and run in a sandbox at call time.
+//!
+//! Some page code computes a header with a shape a fitted [`Recipe`](crate::signing::Recipe) cannot express: a
+//! custom base64 alphabet, a second hashing stage, a rotation over values only the page's own module knows. The
+//! graph's honest answer for those is [`Class::Script`](crate::graph::Class::Script) (the page's own code, run again)
+//! or the browser. This module adds one more: a program written for the value, carried on the route as an opaque leaf.
+//!
+//! Nothing here trusts the generator. The evidence is the walk's own sightings; a program ships only when it
+//! reproduces **every** sighting, survives a perturbed input it never saw, and carries none of the values it was
+//! shown — a program that hardcodes a sighting is discarded. The verifier, not the model, decides. Generation happens
+//! at learn time only (a command named by `UNBROWSE_GENERATE_PROGRAM` receives the evidence and answers the code);
+//! a call runs the program, never a model. A program that fails at call time returns `NeedsBrowser`, never a guess.
+
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+
+/// One sighting the walk recorded: the call as it stood, and the value the page's code wrote into `header`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub method: String,
+    pub url: String,
+    pub body: Option<String>,
+    pub cookies: Vec<(String, String)>,
+    /// The other request headers as sent, without the cookie header and without the one being produced.
+    pub headers: Vec<(String, String)>,
+    /// The value the page's own code wrote. Never carried on a route.
+    pub expected: String,
+}
+
+/// What a route keeps of a generated producer: enough to audit it, and no sighting values (they are secrets).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    /// The header the program answers.
+    pub header: String,
+    /// How many of the walk's sightings the program reproduced.
+    pub sightings: usize,
+    /// Where the page's own code writes the value, when the walk found it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<crate::signing::Producer>,
+    /// Who proposed the program, and a hash of the evidence it was given (so a route says what it was made from).
+    pub proposed_by: String,
+    pub evidence_hash: String,
+}
+
+/// Whether a program may ship.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Passed,
+    Failed(String),
+}
+
+/// Whether a generative agent is configured at all. Without one, nothing is generated and the route reaches for the
+/// page's own code (`Class::Script`) as before.
+pub fn enabled() -> bool {
+    std::env::var("UNBROWSE_GENERATE_PROGRAM").ok().is_some_and(|v| !v.trim().is_empty())
+}
+
+/// The context a program is given for one call. The same shape is used to fit and to call, so a program verified on
+/// the walk's sightings reads a call the same way.
+pub fn context_of(method: &str, url: &str, body: Option<&str>, cookies: &[(String, String)], headers: &[(String, String)]) -> serde_json::Value {
+    let parsed = url::Url::parse(url).ok();
+    let cookie_map: serde_json::Map<String, serde_json::Value> = cookies.iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect();
+    let header_map: serde_json::Map<String, serde_json::Value> = headers
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
+        .map(|(k, v)| (k.to_ascii_lowercase(), serde_json::Value::String(v.clone())))
+        .collect();
+    serde_json::json!({
+        "method": method.to_uppercase(),
+        "url": url,
+        "path": parsed.as_ref().map(|u| u.path().to_string()).unwrap_or_default(),
+        "pathname": parsed.as_ref().map(|u| u.path().to_string()).unwrap_or_default(),
+        "search": parsed.as_ref().and_then(|u| u.query()).map(|q| format!("?{q}")).unwrap_or_default(),
+        "host": parsed.as_ref().and_then(|u| u.host_str()).unwrap_or_default(),
+        "origin": parsed.as_ref().map(|u| u.origin().ascii_serialization()).unwrap_or_default(),
+        "body": body,
+        "cookies": cookie_map,
+        "headers": header_map,
+    })
+}
+
+/// The context for one sighting.
+pub fn sample_context(sample: &Sample) -> serde_json::Value {
+    context_of(&sample.method, &sample.url, sample.body.as_deref(), &sample.cookies, &sample.headers)
+}
+
+/// Runs the program for one call, with the same context shape the samples used.
+pub fn compute(program: &str, request: &crate::replay::Request, cookies: &[(String, String)]) -> Option<String> {
+    let body = request.text();
+    let headers: Vec<(String, String)> = request.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("cookie")).cloned().collect();
+    crate::sandbox::run_program(program, &context_of(&request.method, request.url.as_str(), body, cookies, &headers)).ok()
+}
+
+/// Whether a program embeds one of the values it was shown: the cheapest hardcode, and the one the gate must never
+/// let through. A real producer may carry a constant prefix, but a whole value it reproduced is the answer, not a
+/// computation of it.
+fn hardcodes(program: &str, samples: &[Sample]) -> bool {
+    samples.iter().any(|s| {
+        let v = s.expected.trim();
+        v.len() >= 8 && program.contains(v)
+    })
+}
+
+/// A sighting's input with one value moved, for a run the program never saw: a program that only answers the exact
+/// sightings it was shown fails here instead of at a caller's first different call. The expected value is unknown for
+/// a perturbed input, so this asks only that the program still run and answer.
+fn perturbed(sample: &Sample) -> Sample {
+    let mut out = sample.clone();
+    if let Ok(mut u) = url::Url::parse(&sample.url) {
+        let path = u.path().to_string();
+        let mut bytes = path.into_bytes();
+        match bytes.iter().rposition(|b| b.is_ascii_digit()) {
+            Some(i) => {
+                bytes[i] = if bytes[i] == b'9' { b'8' } else { bytes[i] + 1 };
+                u.set_path(&String::from_utf8_lossy(&bytes));
+            }
+            None => u.set_query(Some("ubrowse=1")),
+        }
+        out.url = u.to_string();
+    } else {
+        out.url = format!("{}?ubrowse=1", sample.url);
+    }
+    out
+}
+
+/// Whether a program may ship: it reproduces every sighting, doesn't carry a sighting's value, and still answers an
+/// input it never saw. Two sightings minimum: one is a program that could be a constant.
+pub fn verify(program: &str, samples: &[Sample]) -> Verdict {
+    if program.trim().is_empty() {
+        return Verdict::Failed("the agent proposed no program".into());
+    }
+    if samples.len() < 2 {
+        return Verdict::Failed("fewer than two sightings of the value: a program that reproduces one could be a constant".into());
+    }
+    if hardcodes(program, samples) {
+        return Verdict::Failed("the program carries a sighting's own value instead of computing it".into());
+    }
+    for (n, sample) in samples.iter().enumerate() {
+        match crate::sandbox::run_program(program, &sample_context(sample)) {
+            Ok(value) if value == sample.expected => {}
+            Ok(_) => return Verdict::Failed(format!("did not reproduce sighting {} of {}", n + 1, samples.len())),
+            Err(why) => return Verdict::Failed(format!("failed on sighting {} of {}: {why}", n + 1, samples.len())),
+        }
+    }
+    match crate::sandbox::run_program(program, &sample_context(&perturbed(&samples[0]))) {
+        Ok(value) if !value.is_empty() => Verdict::Passed,
+        Ok(_) => Verdict::Failed("answered nothing on an input it never saw".into()),
+        Err(why) => Verdict::Failed(format!("failed on an input it never saw: {why}")),
+    }
+}
+
+/// The evidence an agent is given: the interface, the sightings, and the page's own code around the place it writes
+/// the value (when the walk found it). Only exchanged at learn time, never carried on a route.
+#[derive(Serialize)]
+struct Proposal<'a> {
+    header: &'a str,
+    instruction: &'a str,
+    samples: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_code: Option<&'a str>,
+}
+
+const INSTRUCTION: &str = "The site's own JavaScript computes the request header named in `header`. Write one \
+self-contained JavaScript function `function sign(ctx)` that returns that header's value as a string. `ctx` is \
+{ method, url, path, pathname, search, host, origin, body, cookies, headers }: cookies and headers are objects keyed \
+by name, body is a string or null. Use only standard JavaScript, Math, JSON, TextEncoder/TextDecoder, atob/btoa, \
+Buffer, and crypto.createHash/createHmac (e.g. crypto.createHash('md5').update(s).digest('hex')). Do not use the \
+network, the filesystem, timers, randomness, `process`, or any `require` beyond 'crypto' and 'buffer'. Answer only the \
+code, with no explanation and no markdown fence.";
+
+/// Asks the configured agent for a program. The command reads the evidence JSON on stdin and writes the code on
+/// stdout. No agent configured, a refusal, or an empty answer is `None` — the route keeps the page's own code.
+pub fn propose(header: &str, samples: &[Sample], page_code: Option<&str>) -> Option<String> {
+    let command = std::env::var("UNBROWSE_GENERATE_PROGRAM").ok().filter(|c| !c.trim().is_empty())?;
+    let proposal = Proposal {
+        header,
+        instruction: INSTRUCTION,
+        samples: samples
+            .iter()
+            .map(|s| serde_json::json!({ "context": sample_context(s), "expected": s.expected }))
+            .collect(),
+        page_code,
+    };
+    let input = serde_json::to_string(&proposal).ok()?;
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [generated] asking `{command}` for {header} from {} sightings ({} bytes)", samples.len(), input.len());
+    }
+    let said = run_agent(&command, &input)?;
+    let code = code_of(&said)?;
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [generated] {header}: {} bytes of program", code.len());
+    }
+    Some(code)
+}
+
+/// The hash of the evidence a program was proposed from, for a route to name what it was made from.
+pub fn evidence_hash(header: &str, samples: &[Sample]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(header.as_bytes());
+    for s in samples {
+        h.update(s.method.as_bytes());
+        h.update(s.url.as_bytes());
+        h.update(s.body.as_deref().unwrap_or_default().as_bytes());
+        h.update(s.expected.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The first line of a command, as its own name: a route says who proposed a program without carrying a whole
+/// invocation's arguments.
+pub fn who(command: &str) -> String {
+    command.split_whitespace().next().unwrap_or(command).to_string()
+}
+
+/// Runs the agent command with `input` on stdin and answers its stdout. Bounded: an agent that hangs is killed, and
+/// the route keeps the page's own code.
+fn run_agent(command: &str, input: &str) -> Option<String> {
+    let budget = std::env::var("UNBROWSE_GENERATE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180_000u64);
+    let mut child = Command::new("sh").arg("-c").arg(command).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let payload = input.to_string();
+    // The write and the read run beside the wait: an agent that answers more than a pipe holds must not be read as a
+    // hang, and one that never reads its stdin must not block us.
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(payload.as_bytes());
+    });
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut said = String::new();
+        let _ = stdout.read_to_string(&mut said);
+        said
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = writer.join();
+                let said = reader.join().ok()?;
+                return status.success().then_some(said);
+            }
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                eprintln!("   [generated] the agent ran past {budget}ms: the route keeps the page's own code");
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// The program in what an agent said: the code itself, or what a markdown fence holds (an agent that explains is
+/// still read for its code).
+fn code_of(said: &str) -> Option<String> {
+    let said = said.trim();
+    if said.is_empty() {
+        return None;
+    }
+    if let Some(start) = said.find("```") {
+        let after = &said[start + 3..];
+        let after = after.strip_prefix("javascript").or_else(|| after.strip_prefix("js")).unwrap_or(after);
+        let after = after.trim_start_matches(['\n', '\r']);
+        if let Some(end) = after.find("```") {
+            let code = after[..end].trim();
+            if !code.is_empty() {
+                return Some(code.to_string());
+            }
+        }
+    }
+    Some(said.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(url: &str, body: Option<&str>, expected: &str) -> Sample {
+        Sample {
+            method: "POST".into(),
+            url: url.into(),
+            body: body.map(String::from),
+            cookies: vec![("sid".into(), "c-1".into())],
+            headers: vec![("x-trace".into(), "t-9".into())],
+            expected: expected.into(),
+        }
+    }
+
+    fn runtime() -> bool {
+        crate::sandbox::available()
+    }
+
+    /// A program that actually computes the value from the call passes; one that returns the sighting it was shown
+    /// fails, whether it returns it plainly or carries it as a literal.
+    #[test]
+    fn a_correct_program_passes_and_a_hardcoded_one_fails() {
+        if !runtime() {
+            eprintln!("no signing runtime on this machine: the verifier is skipped");
+            return;
+        }
+        let samples = vec![
+            sample("https://shop.example/api/items?d=1", Some("{\"d\":1}"), "unused"),
+            sample("https://shop.example/api/items?d=2", Some("{\"d\":2}"), "unused"),
+        ];
+        // A real producer: a hash over the path, the body and the session's cookie.
+        let good = "function sign(ctx) { const s = ctx.path + '|' + (ctx.body || '') + '|' + (ctx.cookies.sid || ''); return 'sig-' + crypto.createHash('sha256').update(s).digest('hex').slice(0, 4); }";
+        let samples = samples
+            .into_iter()
+            .map(|s| {
+                let v = format!("sig-{}", &sha(&format!("{}|{}|c-1", url::Url::parse(&s.url).unwrap().path(), s.body.clone().unwrap_or_default()))[..4]);
+                Sample { expected: v, ..s }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(verify(good, &samples), Verdict::Passed);
+        let plain = "function sign(ctx) { return 'sig-b17f'; }";
+        assert!(matches!(verify(plain, &samples), Verdict::Failed(_)));
+        let carried = format!("function sign(ctx) {{ return '{}'; }}", samples[0].expected);
+        assert!(matches!(verify(&carried, &samples), Verdict::Failed(_)));
+    }
+
+    fn sha(text: &str) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A program that only answers the exact sightings it was shown (a lookup keyed by URL) fails the perturbed run.
+    #[test]
+    fn a_program_that_only_answers_its_sightings_fails_on_a_new_input() {
+        if !runtime() {
+            eprintln!("no signing runtime on this machine: the verifier is skipped");
+            return;
+        }
+        let samples = vec![
+            sample("https://shop.example/a/x", None, "one"),
+            sample("https://shop.example/a/y", None, "two"),
+        ];
+        let lookup = "function sign(ctx) { const t = { 'https://shop.example/a/x': 'one', 'https://shop.example/a/y': 'two' }; return t[ctx.url]; }";
+        // It reproduces both sightings, but the perturbed URL is in neither table.
+        assert!(matches!(verify(lookup, &samples), Verdict::Failed(_)));
+    }
+
+    #[test]
+    fn the_context_is_the_call_as_the_page_saw_it() {
+        let s = sample("https://shop.example/api/items?d=1", Some("{\"d\":1}"), "x");
+        let ctx = sample_context(&s);
+        assert_eq!(ctx["path"], "/api/items");
+        assert_eq!(ctx["search"], "?d=1");
+        assert_eq!(ctx["cookies"]["sid"], "c-1");
+        assert_eq!(ctx["headers"]["x-trace"], "t-9");
+        assert_eq!(ctx["body"], "{\"d\":1}");
+        assert_eq!(ctx["method"], "POST");
+    }
+}
