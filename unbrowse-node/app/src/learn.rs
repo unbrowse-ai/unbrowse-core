@@ -693,21 +693,145 @@ fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
 /// Keeps candidate `index` of a walk as a route named `what`.
 #[cfg(test)]
 pub fn keep(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)]) -> Result<Route, String> {
-    keep_as(walks, walk, index, what, extra, "You")
+    keep_as(walks, walk, index, what, extra, "You", false)
 }
 
-fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)], who: &str) -> Result<Route, String> {
+fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)], who: &str, live: bool) -> Result<Route, String> {
     let guard = walks.0.locked();
     let w = guard.get(walk).ok_or("that walk has expired; walk the page again")?;
     let mut trace = w.trace.clone();
     trace.inputs = walk_inputs(&w.url, extra);
     // A walk only loads the page: every call in it the page sent by itself.
-    let route = route_of(&trace, index, what, &w.url, true, &w.probes)?;
+    let mut route = route_of(&trace, index, what, &w.url, true, &w.probes)?;
+    // One live trial, at learn time: a route whose header the page's code makes is asked with the walk's own value on
+    // a different call. A site that answers has not checked that value against the call, so the header is the
+    // session's — kept in the jar by name, with no producer and no page. The answer is the proof, never the walk's
+    // value matching.
+    if live && !route.write {
+        route = mint_if_the_site_answers(route, &trace);
+    }
     if unbrowse_learn::goal::opens_with_a_read(what) && route.write {
         return Err("the page's candidate changes state, so it cannot answer a read-only goal".into());
     }
     drop(guard);
     save_learned(route, who)
+}
+
+/// Asks the route once with the walked value of every header the page's code makes, on a different call (one input
+/// sent in the request moves), and keeps that value as the session's only when the target answers. A header the site
+/// doesn't check against the call needs no producer and no page: the jar keeps the walk's value, and the route names
+/// it (`Class::Minted`). Writes are never tried this way; a value the caller must supply with no default, or a step
+/// a browser is still needed for, means the call can't be made here at all and the producer stays.
+fn mint_if_the_site_answers(mut route: Route, walked: &Trace) -> Route {
+    // Every header the page's code makes, with the value the walk sent for it. A header with no walked value can't be
+    // tried: the value is what would be kept.
+    let mut mints: Vec<(usize, String, String)> = Vec::new();
+    for (n, step) in route.graph.steps.iter().enumerate() {
+        for f in &step.fields {
+            let unbrowse_learn::slots::Loc::Header(name) = &f.loc else { continue };
+            if !matches!(f.class, unbrowse_learn::graph::Class::Script { .. } | unbrowse_learn::graph::Class::Computed) {
+                continue;
+            }
+            let Some(value) = walked_value(walked, step, name) else { return route };
+            mints.push((n, name.clone(), value));
+        }
+    }
+    if mints.is_empty() || route.inputs.iter().any(|i| i.default.is_none()) {
+        return route;
+    }
+    let mut trial = route.graph.clone();
+    for (n, name, value) in &mints {
+        for f in &mut trial.steps[*n].fields {
+            if f.loc == unbrowse_learn::slots::Loc::Header(name.clone()) {
+                f.class = unbrowse_learn::graph::Class::Unconfirmed { value: value.clone() };
+            }
+        }
+    }
+    for step in &mut trial.steps {
+        step.needs_browser = step.fields.iter().any(|f| f.class == unbrowse_learn::graph::Class::Computed);
+    }
+    if trial.steps.iter().any(|s| s.needs_browser) {
+        return route;
+    }
+    // The trial asks what the walk did not: a value the request sends moves, so a header bound to the body is wrong.
+    let mut inputs: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
+    if let Some((name, moved)) = moved_input(&route, &inputs) {
+        inputs.insert(name, moved);
+    }
+    // The trial is the call, not a page: no scripts, no answers, no markup.
+    trial.scripts.clear();
+    trial.api.clear();
+    trial.page = None;
+    trial.page_html = None;
+    let mut client = unbrowse_learn::RouteClient::new(trial).with_chrome_transport().with_session_store(store::jars_dir());
+    match client.call_with_ledger(&inputs).0 {
+        Ok(_) => {
+            // The site answered with the walk's value on another call: the header is the session's. The jar keeps it,
+            // the route only names it, and nothing needs the page for it again.
+            if let Some(name) = unbrowse_learn::client::jar_name(&route.graph) {
+                let path = store::jar_path(&name);
+                let mut jar: std::collections::BTreeMap<String, String> = store::read_json(&path, &unbrowse_files::JAR);
+                for (n, header, value) in &mints {
+                    for f in &mut route.graph.steps[*n].fields {
+                        if f.loc == unbrowse_learn::slots::Loc::Header(header.clone()) {
+                            f.class = unbrowse_learn::graph::Class::Minted { name: header.clone() };
+                        }
+                    }
+                    jar.insert(header.clone(), value.clone());
+                }
+                let _ = store::write_json(&path, &unbrowse_files::JAR, &jar);
+            } else {
+                return route;
+            }
+            route.graph.scripts.clear();
+            route.graph.api.clear();
+            route.graph.page = None;
+            route.graph.page_html = None;
+            for step in &mut route.graph.steps {
+                step.needs_browser = step.fields.iter().any(|f| f.class == unbrowse_learn::graph::Class::Computed);
+            }
+            route.graph.provisional = route.graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, unbrowse_learn::graph::Class::Unconfirmed { .. }));
+            route.browser_assisted = false;
+            eprintln!("   [route] answers with the walk's {} page-made header value(s) on another call: the session keeps them", mints.len());
+            route
+        }
+        Err(why) => {
+            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                eprintln!("   [route] keeps {} page-made header(s): the walk's values did not answer another call: {why}", mints.len());
+            }
+            route
+        }
+    }
+}
+
+/// The value the walk sent for a header on a step's call: the last request the walk made at the step's method and path,
+/// as that is the one the route's shape was taken from.
+fn walked_value(walked: &Trace, step: &unbrowse_learn::Step, name: &str) -> Option<String> {
+    let path = url::Url::parse(&step.url).map(|u| u.path().to_string()).unwrap_or_else(|_| step.url.split('?').next().unwrap_or_default().to_string());
+    let url = walked.exchanges.iter().rev().find(|e| e.method.eq_ignore_ascii_case(&step.method) && e.url.path() == path)?;
+    url.request_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+}
+
+/// An input the request sends, with a different value: a date moves a day, a number moves one, anything else gets a
+/// letter. A value the site refuses makes the trial fail, and the producer stays — a false negative is safe.
+fn moved_input(route: &Route, defaults: &HashMap<String, String>) -> Option<(String, String)> {
+    let sent: HashSet<&str> = route.graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| match &f.class {
+        unbrowse_learn::graph::Class::Input { name, .. } => Some(name.as_str()),
+        _ => None,
+    }).collect();
+    let is_date = |v: &str| v.len() == 10 && v.as_bytes().get(4) == Some(&b'-') && v.as_bytes().get(7) == Some(&b'-') && v.chars().all(|c| c.is_ascii_digit() || c == '-');
+    let mut values: Vec<(&String, &String)> = defaults.iter().filter(|(k, _)| sent.contains(k.as_str())).collect();
+    values.sort_by(|a, b| a.0.cmp(b.0));
+    let pick = values.iter().find(|(_, v)| is_date(v)).or_else(|| values.iter().find(|(_, v)| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))).or_else(|| values.first())?;
+    let moved = match pick.1.as_bytes().iter().rposition(|b| b.is_ascii_digit()) {
+        Some(i) => {
+            let mut bytes = pick.1.as_bytes().to_vec();
+            bytes[i] = if bytes[i] == b'9' { b'8' } else { bytes[i] + 1 };
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        None => format!("{}x", pick.1),
+    };
+    Some((pick.0.clone(), moved))
 }
 
 /// Candidate `index` of a trace, as a route rooted at `root`: the dependency graph from the page to that call, with
@@ -2173,7 +2297,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     if let Some(c) = at(index) {
         eye(Eye::Picked { walk: id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
     }
-    let route = keep_as(walks, &view.walk, index, goal, &in_path, who)?;
+    let route = keep_as(walks, &view.walk, index, goal, &in_path, who, node.is_some())?;
     if !in_path.is_empty() {
         eprintln!("learn: {} from the path, by {inputs_by}", in_path.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", "));
     }
@@ -5734,5 +5858,67 @@ $(document).ready(function() {
             other => panic!("an error said with 200 is no route: {other:?}"),
         }
         assert!(matches!(learn_plain(&at("/"), "read the page", "You"), Plain::Page(None)));
+    }
+}
+
+#[cfg(test)]
+mod mint_trial_tests {
+    use super::*;
+
+    /// A route whose request sends `name`, for `moved_input` to find.
+    fn route_sending(names: &[&str]) -> Route {
+        let fields: Vec<serde_json::Value> = names
+            .iter()
+            .map(|n| serde_json::json!({ "loc": { "in": "json", "key": format!("/{n}") }, "class": "input", "name": n, "secret": false, "default": null }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id": "r", "site": "shop.example", "what": "w", "method": "POST", "path": "/api",
+            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false,
+            "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api", "needs_browser": false, "fields": fields }], "provisional": false }
+        }))
+        .unwrap()
+    }
+
+    /// The trial asks a different question than the walk: a date moves a day, a number moves one, a word gets a
+    /// letter. The input it moves is one the request actually sends.
+    #[test]
+    fn a_trial_moves_a_value_the_request_sends() {
+        let route = route_sending(&["ddate", "q"]);
+        let defaults = HashMap::from([("ddate".to_string(), "2026-12-24".to_string()), ("q".to_string(), "rust".to_string())]);
+        assert_eq!(moved_input(&route, &defaults), Some(("ddate".into(), "2026-12-25".into())));
+        let numeric = route_sending(&["page"]);
+        assert_eq!(moved_input(&numeric, &HashMap::from([("page".into(), "2".into())])), Some(("page".into(), "3".into())));
+        let word = route_sending(&["q"]);
+        assert_eq!(moved_input(&word, &HashMap::from([("q".into(), "rust".into())])), Some(("q".into(), "rustx".into())));
+        // An input the request never sends is not moved.
+        assert_eq!(moved_input(&word, &HashMap::from([("other".into(), "1".into())])), None);
+    }
+
+    /// A value the walk sent for a header is read from the call at the step's method and path, never from another
+    /// call's.
+    #[test]
+    fn a_walked_header_value_is_that_steps_own() {
+        let trace = Trace {
+            exchanges: vec![
+                Exchange {
+                    method: "POST".into(), url: "https://shop.example/api/a".parse().unwrap(),
+                    request_headers: vec![("w-payload-source".into(), "one".into())], request_body: None, status: 200,
+                    response_headers: vec![], response_body: Some("{}".into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: Some(true),
+                },
+                Exchange {
+                    method: "POST".into(), url: "https://shop.example/api/b".parse().unwrap(),
+                    request_headers: vec![("w-payload-source".into(), "two".into())], request_body: None, status: 200,
+                    response_headers: vec![], response_body: Some("{}".into()), response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()), main_frame: Some(true),
+                },
+            ],
+            inputs: vec![],
+        };
+        let step: unbrowse_learn::Step = serde_json::from_value(serde_json::json!({
+            "exchange": 1, "method": "POST", "status": 200, "url": "https://shop.example/api/b", "needs_browser": false, "fields": []
+        })).unwrap();
+        assert_eq!(walked_value(&trace, &step, "w-payload-source"), Some("two".into()));
     }
 }
