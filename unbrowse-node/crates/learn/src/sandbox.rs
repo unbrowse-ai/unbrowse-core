@@ -1255,17 +1255,20 @@ fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, a
             .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { std::process::Stdio::inherit() } else { std::process::Stdio::null() })
             .stdin(std::process::Stdio::null());
         let mut child = cmd.spawn().ok()?;
+        let boot_started = std::time::Instant::now();
         // The clock starts when the harness says it is running: a cold or loaded runtime is not the page's silence.
         let spawned = std::time::Instant::now();
         while !dir.join("ready").exists() && spawned.elapsed() < std::time::Duration::from_secs(20) && child.try_wait().ok().flatten().is_none() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        let ready_ms = spawned.elapsed().as_millis();
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms + 5_000);
         let said_out = match (listener, net, token.as_deref()) {
             (Some(l), Some(fetch), Some(tok)) => serve(&mut child, l, &out_path, fetch, tok, deadline),
             _ => wait_out(&mut child, &out_path, deadline),
         };
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [sign] boot #{} {} ms (ready {} ms, settle {} ms)", n, boot_started.elapsed().as_millis(), ready_ms, settle_ms);
             eprintln!("   [sign] sandbox child output: {:?}", said_out.as_ref().map(String::len));
         }
         let said = said_out?;
