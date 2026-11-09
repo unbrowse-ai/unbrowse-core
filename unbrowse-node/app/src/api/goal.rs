@@ -1024,15 +1024,28 @@ pub(super) async fn do_walk(node: &Arc<Node>, a: &Agent, url: String, goal: Stri
     if url.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "walk: url is the page to walk".into()));
     }
-    let id = if session.trim().is_empty() { learn::walk_id(&url) } else { session.trim().to_string() };
-    let view = match learn::view(&node.walks, &id) {
-        Some(v) => v,
-        None => learn::walk_as(&node.walks, &url, &id, &a.name, &|_| {}).map_err(|e| (StatusCode::BAD_GATEWAY, e))?,
-    };
+    let id = if session.trim().is_empty() { learn::walk_key(&url) } else { session.trim().to_string() };
+    // A walk is blocking (the browser) and builds its own runtime: it runs off the async worker, as a learn does.
+    let who = a.name.clone();
+    let n = node.clone();
+    let (url2, id2) = (url.clone(), id.clone());
+    let view = tokio::task::spawn_blocking(move || match learn::view(&n.walks, &id2) {
+        Some(v) => Ok(v),
+        None => learn::walk_as(&n.walks, &url2, &id2, &who, &|_| {}),
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let mut out = json!({ "walk": view.walk, "url": view.url, "site": view.site, "candidates": view.candidates });
     if let Some(index) = pick {
         let what = if what.trim().is_empty() { goal.trim().to_string() } else { what.trim().to_string() };
-        let route = learn::keep_candidate(&node.walks, &view.walk, index as usize, &what, &a.name).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let who = a.name.clone();
+        let n = node.clone();
+        let walk = view.walk.clone();
+        let route = tokio::task::spawn_blocking(move || learn::keep_candidate(&n.walks, &walk, index as usize, &what, &who))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         out["route"] = route_json(&route);
     }
     Ok(out)
