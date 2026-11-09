@@ -43,6 +43,22 @@ MAX_CALLS_PER_SITE = 14  # a site's first pass, retries included
 MAX_JUDGMENTS = 3  # after this a site is what it is: no judging a site until it passes
 SHORT = 60  # characters kept of a title
 SAMPLE_CHARS = 1500  # characters of an answer's own lines kept in the private samples
+# A warm call has to cost at most this share of opening the same URL in a browser. The Eden report's page routes saved only
+# the browser's own rendering, a third at best (3.6-8.7 s against 3-6 s): a call that skips the page altogether saves more
+# than half, so half is where a route has plainly earned its keep.
+WARM_SHARE_OF_BROWSER = 0.5
+MIN_WARM_CALLS = 2  # one call is a measurement of the network that second
+# What a scratch node may hold at the end of a run. The report saw 800 MB and 88 processes. A walk's browser closes with its
+# walk, so what is left is at most one browser handed over for an agent to drive (`how: browse`, HANDOFF_TTL), about ten
+# processes of Chrome's own.
+MAX_NODE_RSS_MB = 500
+MAX_PROCESSES_LEFT = 10
+MIN_OWN_LINES_OF_A_LONG_PAGE = 3  # of a page of LONG_PAGE_LINES or more: two lines that change are its title and a breadcrumb
+LONG_PAGE_LINES = 20
+MIN_RECORDS = 3  # one record is a config object, not a list
+MIN_PRICES = 3  # a page's frame can name a price or two ("free delivery over $50"); a list of offers names one each
+FINDING_OUTCOMES = ("pass", "fail", "blocked", "not_run")
+FINDINGS = ("warm_speed", "data_route", "correct", "keeps_pick", "sse", "short_values", "inputs")  # per site, from the Eden report
 
 SITE_OUTCOMES = (
     "pass",  # every check right on the first ask
@@ -88,6 +104,12 @@ WRITE_WORDS = re.compile(r"(^|[/_\-.])(add|cart|basket|checkout|order|pay|paymen
 ZERO_FOUND = re.compile(r"(?<![\d.,])0 (results?|items?|packages?|projects?|matches|ergebnisse|treffer)\b", re.I)
 EMPTY_LIST = re.compile(r"^\s*(results?|hits|items|posts|products|docs|data|numFound|total)\s*:\s*(\[\]|0\b|\{'results': \[\])", re.I)
 SUGGESTS = re.compile(r"(auto-?complete|auto-?suggest|type-?ahead|suggest(ion)?s?)", re.I)
+REFUSED = (403, 429, 503)  # the node's `trace::REFUSED`
+DOOR_PATH = re.compile(r"challenge|captcha", re.I)
+CALL_WALLED = re.compile(r"answered (?:403|429|503)|a sign-in or a wall")
+UNREAD_DATA = re.compile(r"json|text/plain|event-stream", re.I)
+JSON_EVENT = re.compile(r"^data:\s*[\[{]", re.M)
+MONEY = re.compile(r"[$€£¥฿₩₫₱]\s?\d|\b(?:SGD|USD|EUR|GBP|JPY|THB|MYR|HKD|AUD|RM|Rp)\s?\d|\d\s?(?:SGD|USD|EUR|GBP|JPY|THB|MYR|HKD|AUD)\b|\d\s?円|\"[^\"]*(?:price|fare|amount)[^\"]*\":\s*\"?\d", re.I)
 SCRUB = (
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[email]"),
     (re.compile(r"\beyJ[\w-]{10,}(\.[\w-]+)*"), "[token]"),
@@ -174,6 +196,12 @@ def is_echo(line, value):
     plain = normal(line).strip(" \"'“”「」:.")
     query = normal(value)
     return plain == query or (len(plain) <= len(query) + 30 and any(e in plain for e in ECHO))
+
+
+def carries_the_query(line, value):
+    """An object's line that only holds the request: `fullUrl: https://...?dcity=bjs`, `query: bjs`."""
+    key, said, rest = line.partition(": ")
+    return bool(said) and ("://" in rest[:12] or rest.startswith("/") or normal(rest).strip() == normal(value))
 
 
 def shorten(text):
@@ -295,7 +323,7 @@ def compare(answers):
     for step, (value, answer) in answers.items():
         others = set().union(*[lines for other, lines in held.items() if other != step]) if len(held) > 1 else set()
         own = [l for l in dict.fromkeys(answer["lines"]) if l not in others]
-        results = [l for l in own if not is_echo(l, value)]
+        results = [l for l in own if not is_echo(l, value) and not (answer["kind"] == "object" and carries_the_query(l, value))]
         hits = [l for l in results if mentions(l, value)]
         out[step] = {"own_lines": len(results), "hits": len(hits), "titles": [shorten(l) for l in (hits or results)[:3]], "_own": results}
     return out
@@ -323,6 +351,10 @@ def judge_check(step, value, read, own, ok):
         return "ok_but_wrong", "results_for_nonsense"
     if read["kind"] == "empty":
         return "ok_but_wrong", "empty_answer"
+    if read["kind"] == "records" and sum(says_words(l) for l in read["lines"]) * 2 < len(read["lines"]):
+        return "ok_but_wrong", "records_known_only_by_ids"
+    if read["kind"] == "page" and len(read["lines"]) >= LONG_PAGE_LINES and 0 < own["own_lines"] < MIN_OWN_LINES_OF_A_LONG_PAGE:
+        return "ok_but_wrong", "only_the_page_frame"
     if own["hits"] >= 2 or (read["kind"] == "records" and own["hits"] >= 1):
         return "pass", None
     if own["own_lines"] == 0:
@@ -481,20 +513,29 @@ def beats_browser(warm_ms, browser_ms):
     return median(warm_ms) < browser_ms
 
 
-def browser_seconds(program, url, timeout=90):
+def browser_seconds(program, url, run_dir, timeout=90):
     """What opening the page in a real browser costs here: `open` plus `snapshot -i -c`, timed, the same two calls the
-    Eden report baselined against. None when the program is missing or either call fails."""
-    if not program:
+    Eden report baselined against, in the run's folders and a session of its own, and closed after. None when the program
+    is missing, either call fails, a wall answers (a wall's time says nothing of the page's), or there is no run folder:
+    outside one this would be the caller's own default browser session."""
+    if not program or not run_dir:
         return None
+    env = {"HOME": str(Path(run_dir) / "home"), "TMPDIR": str(Path(run_dir) / "tmp"), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    session = [program, "--session", "bank_baseline"]
     started = time.monotonic()
     try:
-        for args in ([program, "open", url], [program, "snapshot", "-i", "-c"]):
-            done = subprocess.run(args, capture_output=True, timeout=timeout, text=True)
-            if done.returncode != 0:
+        for args in ([*session, "open", url], [*session, "snapshot", "-i", "-c"]):
+            done = subprocess.run(args, capture_output=True, timeout=timeout, text=True, env=env)
+            if done.returncode != 0 or door_in(done.stdout):
                 return None
+        return int((time.monotonic() - started) * 1000)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return int((time.monotonic() - started) * 1000)
+    finally:
+        try:
+            subprocess.run([*session, "close"], capture_output=True, timeout=30, env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 def default_browser_program():
@@ -578,10 +619,258 @@ def same_page(route_path, walked_url, value):
     return route_keys <= page_keys
 
 
+def price_marks(data):
+    """How many prices an answer shows, wherever they sit: in its text, or a field named for one."""
+    # json writes a line break as \\n, and that n would stick to the word after it: "\\nSGD 215" has no word boundary.
+    return len(MONEY.findall(json.dumps(data, ensure_ascii=False)[:2_000_000].replace("\\n", " "))) if data else 0
+
+
+def speed_finding(warm_ms, browser_ms, right=True):
+    """Finding: a warm call is meaningfully faster than a browser, at most WARM_SHARE_OF_BROWSER of its time. Slow is slow
+    whatever it answered; fast counts only for right answers, since a route answering a tracking id is fast for nothing."""
+    if len(warm_ms) < MIN_WARM_CALLS:
+        return {"outcome": "not_run", "why": "fewer_than_two_answered_warm_calls", "warm_ms": warm_ms}
+    if not browser_ms:
+        return {"outcome": "not_run", "why": "no_browser_time", "warm_ms": warm_ms}
+    share = round(median(warm_ms) / browser_ms, 2)
+    said = {"warm_median_ms": median(warm_ms), "browser_ms": browser_ms, "share": share}
+    if share > WARM_SHARE_OF_BROWSER:
+        return dict(said, outcome="fail", why="not_half_a_browser")
+    return dict(said, outcome="pass", why=None) if right else dict(said, outcome="not_run", why="fast_but_wrong")
+
+
+def goal_picks(entries):
+    """The decision model's picks in a model log's lines, oldest first: the row each choice named, as the model saw it."""
+    picks = []
+    for entry in entries:
+        question = (entry["request"].get("questions") or {}).get("goal") or {}
+        answer = (entry.get("answers") or {}).get("goal") or {}
+        if question.get("type") == "choice" and answer.get("choice") is not None:
+            rows = entry["request"].get("state", {}).get("exchanges") or []
+            row = next((r for r in rows if str(r.get("index")) == str(answer["choice"])), None)
+            if row:
+                picks.append({"row": row, "probability": (answer.get("probabilities") or {}).get(answer["choice"]), "confidence": answer.get("confidence")})
+    return picks
+
+
+def offered_rows(entries):
+    """Every call the model was shown, once each."""
+    rows = {}
+    for entry in entries:
+        for row in entry["request"].get("state", {}).get("exchanges") or []:
+            rows.setdefault((row.get("method"), row.get("path")), row)
+    return list(rows.values())
+
+
+def is_data_row(row):
+    """A call that could be the search's answer: data, and either it says back what was asked, holds the goal's own words,
+    or lists records. A page's config or device check is JSON too (`/websiteconfig`, `/device`), and is no data call for it."""
+    mime = row.get("mime") or ""
+    if row.get("resource_type") == "Document" or "html" in mime or not ("json" in mime or "event-stream" in mime):
+        return False
+    return bool(row.get("says_back") or row.get("holds") or (row.get("records") or 0) >= MIN_RECORDS or row.get("json_events"))
+
+
+def data_route_finding(route, is_page, offered, walked_calls):
+    """Finding: a route stored as the results page when the walk had a data call for it. What counts as having had one is
+    what the model was shown, else what the walk's capture holds."""
+    if not route:
+        return {"outcome": "not_run", "why": "no_route"}
+    if not is_page:
+        return {"outcome": "pass", "why": None, "stored": route_said(route)}
+    data = [f"{r.get('method')} {r.get('path')}" for r in offered if is_data_row(r)] or [f"{c['method']} {c['path']}" for c in walked_calls if is_data_row(c)]
+    if data:
+        return {"outcome": "fail", "why": "page_stored_where_a_data_call_existed", "stored": route_said(route), "data_calls": [shorten_path(d) for d in data[:3]]}
+    # Only the capture can clear a page: the model is shown what passed the node's filter, not what the walk held.
+    if not walked_calls:
+        return {"outcome": "not_run", "why": "page_stored_and_nothing_known_of_the_walk", "stored": route_said(route)}
+    # And it says a call sent data and nothing of what that held, so a call that could carry data leaves it open.
+    if any(UNREAD_DATA.search(c.get("mime") or "") and c.get("resource_type") != "Document" for c in walked_calls):
+        return {"outcome": "not_run", "why": "a_data_call_nothing_could_read", "stored": route_said(route)}
+    return {"outcome": "pass", "why": "page_stored_and_no_data_call_seen", "stored": route_said(route)}
+
+
+def route_said(route):
+    return shorten_path(f"{route.get('method')} {route.get('path')}")
+
+
+def shorten_path(text):
+    return str(text)[:120]
+
+
+def query_keys(path):
+    return {k for k, _ in urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query, keep_blank_values=True)}
+
+
+def same_call_shape(route_path, picked_path):
+    """Whether a stored route's path is the picked call's, with the route's placeholders standing for any piece."""
+    route_segs = urllib.parse.urlsplit(route_path).path.rstrip("/").split("/")
+    picked_segs = urllib.parse.urlsplit(picked_path).path.rstrip("/").split("/")
+    return len(route_segs) == len(picked_segs) and all(r == p or "{" in r for r, p in zip(route_segs, picked_segs))
+
+
+def keeps_pick_finding(route, picked_by, pick, steps, values):
+    """Finding: the stored route is the call the model picked. `pick` is the model's last choice, the row it saw; `steps`
+    is the route's file, which alone shows a POST's body. Only a pick the node says it used is held against the route."""
+    if not route:
+        return {"outcome": "not_run", "why": "no_route"}
+    if picked_by != "the decision model" or not pick:
+        return {"outcome": "not_run", "why": f"picked_by: {picked_by}" if picked_by else "no_learn_seen"}
+    row = pick["row"]
+    said = {"picked": shorten_path(f"{row.get('method')} {row.get('path')}"), "stored": route_said(route)}
+    if (route.get("method") or "").upper() != (row.get("method") or "").upper() or not same_call_shape(route.get("path") or "", row.get("path") or ""):
+        return dict(said, outcome="fail", why="stored_a_different_call")
+    lost = sorted(query_keys(row.get("path") or "") - query_keys(route.get("path") or "") - {i.get("name") for i in route.get("inputs", [])})
+    if lost:
+        return dict(said, outcome="fail", why="lost_query_keys", lost=lost)
+    if not steps and (route.get("method") or "").upper() != "GET":
+        return dict(said, outcome="not_run", why="no_route_file_to_read_its_body")
+    body = json.dumps((steps[-1].get("body") if steps else None) or {}, ensure_ascii=False)
+    fixed = [v for v in values if normal(v) in normal(body)]
+    if fixed:
+        return dict(said, outcome="fail", why="value_fixed_in_the_body", fixed=fixed)
+    return dict(said, outcome="pass", why=None)
+
+
+def sse_finding(walked_calls, offered, model_asked):
+    """Finding: an event stream the walk saw reaches the model as a candidate. Nothing to say of a walk that had none."""
+    streams = [c for c in walked_calls if "event-stream" in (c.get("mime") or "") and c.get("json_events")]  # a ping is owed nothing
+    if not streams:
+        return {"outcome": "not_run", "why": "no_event_stream_in_the_walk"}
+    if not model_asked:
+        return {"outcome": "not_run", "why": "the_model_was_not_asked", "streams": [shorten_path(c["path"]) for c in streams[:3]]}
+    shown = {urllib.parse.urlsplit(r.get("path") or "").path for r in offered}
+    left_out = [c["path"] for c in streams if urllib.parse.urlsplit(c["path"]).path not in shown]
+    return {"outcome": "fail" if left_out else "pass", "why": "stream_never_a_candidate" if left_out else None, "streams": [shorten_path(c["path"]) for c in streams[:3]]}
+
+
+def fixed_short_values(route_path, walked_url):
+    """Query values of one character the walked page was asked for and the stored route wrote in: `adults=2`."""
+    asked = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(walked_url).query, keep_blank_values=True))
+    stored = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(route_path or "").query, keep_blank_values=True))
+    return sorted(k for k, v in asked.items() if len(v) == 1 and k in stored and "{" not in stored[k])
+
+
+def short_values_finding(route, walked_url):
+    """Finding: a one-character query value stays an input. Nothing to say of a URL that has none."""
+    if not route:
+        return {"outcome": "not_run", "why": "no_route"}
+    if not any(len(v) == 1 for _, v in urllib.parse.parse_qsl(urllib.parse.urlsplit(walked_url).query)):
+        return {"outcome": "not_run", "why": "no_short_value_in_the_url"}
+    fixed = fixed_short_values(route.get("path"), walked_url)
+    if fixed:
+        return {"outcome": "fail", "why": "short_value_fixed", "fixed": fixed}
+    # A key the route doesn't carry at all (a data call of its own) says nothing of whether it could take the value.
+    stored = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(route.get("path") or "").query, keep_blank_values=True))
+    short = [k for k, v in urllib.parse.parse_qsl(urllib.parse.urlsplit(walked_url).query) if len(v) == 1]
+    if all("{" in stored.get(k, "") for k in short):
+        return {"outcome": "pass", "why": None}
+    return {"outcome": "not_run", "why": "short_value_not_in_the_route", "absent": sorted(k for k in short if k not in stored)}
+
+
+def call_key(route):
+    """A route as its call: method, path, query keys. Two with the same key are copies, whatever their values."""
+    parts = urllib.parse.urlsplit(route.get("path") or "")
+    return (route.get("method"), parts.path, tuple(sorted(query_keys(route.get("path") or ""))))
+
+
+def inputs_finding(route, bound, routes_added):
+    """Finding: a route is stored with the input its query needs, once: not `inputs: []` and a copy per query."""
+    if not route:
+        return {"outcome": "not_run", "why": "no_route"}
+    copies = Counter(call_key(r) for r in routes_added)
+    most = max(copies.values(), default=0)
+    said = {"routes_added": len(routes_added), "inputs": [i.get("name") for i in route.get("inputs", [])]}
+    if not route.get("inputs"):
+        return dict(said, outcome="fail", why="stored_with_no_inputs")
+    if not bound:
+        return dict(said, outcome="fail", why="no_input_carries_the_query")
+    if most > 1 or len(routes_added) > 1:
+        return dict(said, outcome="fail", why="copies_piled_up", copies=most)
+    return dict(said, outcome="pass", why=None)
+
+
+def fallback_finding(model_requests, log_added, picked_by):
+    """Finding: a reply the node can't read (no `type`) is said, not swallowed. Takes the stub model's request count, the
+    node log's lines since, and what the reply said picked."""
+    if not model_requests:
+        return {"outcome": "not_run", "why": "the_model_was_not_asked"}
+    said = any("no answer, so the rule decides" in line for line in log_added)
+    if not said:
+        return {"outcome": "fail", "why": "silent_fallback", "picked_by": picked_by}
+    if picked_by == "the decision model":
+        return {"outcome": "fail", "why": "credits_a_model_that_gave_no_answer", "picked_by": picked_by}
+    return {"outcome": "pass", "why": None, "picked_by": picked_by}
+
+
+def correct_finding(checks, prefix=""):
+    """Finding: the answers are the search's own results. Whether the route was reused or kept its input has a finding of
+    its own, so a right answer from a relearned route is still right."""
+    elsewhere = ("replay_was_not_a_call_of_the_same_route", "no_bound_input")
+    read = [c for c in checks if c["step"].removeprefix(prefix) in ("first", "replay", "call_unrelated")]
+    if not read:
+        return {"outcome": "not_run", "why": "no_answer_read"}
+    if any(c.get("outcome") in ("blocked", "requires_account") for c in read):
+        return {"outcome": "blocked", "why": next(c.get("why") for c in read if c.get("outcome") in ("blocked", "requires_account"))}
+    wrong = {c["step"]: c.get("why") or c.get("outcome") for c in read if c.get("outcome") != "pass" and c.get("why") not in elsewhere}
+    return {"outcome": "fail", "why": wrong} if wrong else {"outcome": "pass", "why": None}
+
+
+def node_tree(ps_text, node_pid, roots):
+    """What a scratch node holds now, from `ps -ww -Ao pid=,ppid=,rss=,args=`: its own RSS, and its descendants plus any
+    browser with a profile under the run's folders (a browser outlives the process that launched it)."""
+    table = []
+    for line in ps_text.splitlines():
+        cells = line.split(None, 3)
+        if len(cells) == 4 and cells[0].isdigit() and cells[1].isdigit() and cells[2].isdigit():
+            table.append((int(cells[0]), int(cells[1]), int(cells[2]), cells[3]))
+    kin, grew = {node_pid}, True
+    while grew:
+        grew = False
+        for pid, ppid, _, _ in table:
+            if ppid in kin and pid not in kin:
+                kin.add(pid)
+                grew = True
+    roots = [str(r) for r in roots]
+    left = [row for row in table if row[0] != node_pid and (row[0] in kin or ("user-data-dir" in row[3] and any(r in row[3] for r in roots)))]
+    mine = next((row for row in table if row[0] == node_pid), None)
+    return {"node_rss_mb": mine[2] // 1024 if mine else None, "processes_left": len(left), "left_rss_mb": sum(row[2] for row in left) // 1024}
+
+
+def resources_finding(tree):
+    """Finding: memory stays bounded. The thresholds are MAX_NODE_RSS_MB and MAX_PROCESSES_LEFT."""
+    if not tree or tree.get("node_rss_mb") is None:
+        return {"outcome": "not_run", "why": "no_node_to_measure"}
+    over = [w for w, bad in (("rss", tree["node_rss_mb"] > MAX_NODE_RSS_MB), ("processes", tree["processes_left"] > MAX_PROCESSES_LEFT)) if bad]
+    return dict(tree, outcome="fail" if over else "pass", why=over or None, max_rss_mb=MAX_NODE_RSS_MB, max_processes=MAX_PROCESSES_LEFT)
+
+
+def calls_in_capture(text):
+    """A walk's capture as its calls, a `request` and a `response` line joined by `requestId`: method, the query's names
+    (never its values), and the kind of answer."""
+    methods, calls = {}, []
+    for line in text.splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "request":
+            methods[item.get("requestId")] = (item.get("method"), item.get("resourceType"))
+        elif item.get("type") == "response" and item.get("url"):
+            url = urllib.parse.urlsplit(item["url"])
+            names = sorted(query_keys(item["url"]))
+            method, kind = methods.get(item.get("requestId"), ("GET", None))
+            calls.append({"method": method, "path": url.path + ("?" + "&".join(names) if names else ""), "mime": item.get("mimeType") or "", "resource_type": kind, "status": item.get("status"), "json_events": bool(JSON_EVENT.search(str(item.get("body") or "")))})
+    return calls
+
+
 class Files:
     """What the node leaves behind when it acts, to show that opening a link left nothing."""
 
-    def __init__(self, node_home=None, node_log=None, guard_log=None):
+    def __init__(self, node_home=None, node_log=None, guard_log=None, model_log=None):
+        self.model_log = Path(model_log) if model_log else None
         self.activity = Path(node_home) / "activity.jsonl" if node_home else None
         self.node_log = Path(node_log) if node_log else None
         self.guard_log = Path(guard_log) if guard_log else None
@@ -594,6 +883,53 @@ class Files:
         if not file or not file.exists():
             return []
         return (json.loads(file.read_text()).get("graph") or {}).get("steps") or []
+
+    def model_lines(self):
+        """The stand-in decision model's log, every line: what it was asked and what it said."""
+        if not self.model_log or not self.model_log.exists():
+            return []
+        lines = [line for line in self.model_log.read_text(errors="replace").splitlines() if line.strip()]
+        read = []
+        for n, line in enumerate(lines):
+            try:
+                read.append(json.loads(line))
+            except ValueError:
+                if n < len(lines) - 1:  # the last may still be being written, and is read next time; any other is damage
+                    raise
+        return read
+
+    def guard_lines(self):
+        return self.guard_log.read_text(errors="replace").splitlines() if self.guard_log and self.guard_log.exists() else []
+
+    def node_log_lines(self):
+        return self.node_log.read_text(errors="replace").splitlines() if self.node_log and self.node_log.exists() else []
+
+    def run_dir(self):
+        return self.home.parent.parent if self.home else None  # scratch-node.sh: <dir>/home/node
+
+    def walked_calls(self, since):
+        """The calls of the walks finished since a time, from their captures: method, path and the kind of answer, read
+        where they lie. A capture holds cookies and tokens, so nothing else of it is kept."""
+        folder = self.run_dir() / "tmp" / "unbrowse-node-walks" if self.home else None
+        if not folder or not folder.exists():
+            return []
+        calls = {}
+        for file in folder.glob("learn_*.jsonl"):
+            if file.stat().st_mtime < since:
+                continue
+            for call in calls_in_capture(file.read_text(errors="replace")):
+                calls.setdefault((call["method"], call["path"]), call)
+        return list(calls.values())
+
+    def tree(self):
+        pid_file = self.run_dir() / "node.pid" if self.home else None
+        if not pid_file or not pid_file.exists():
+            return None
+        try:
+            done = subprocess.run(["ps", "-ww", "-Ao", "pid=,ppid=,rss=,args="], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return node_tree(done.stdout, int(pid_file.read_text().strip()), [self.home, self.run_dir() / "tmp"])
 
     def chrome_left(self):
         """Live browsers holding a profile this run owns, now. A walk's browser goes with its walk, so one still up
@@ -687,11 +1023,70 @@ def record_step(step, value, status, reply, route, kept):
         "fields_more": (result.get("fields") or {}).get("more_total"),
         "route_failed": bool(reply.get("route_failed")),
     }
-    kept[step] = (value, read_answer(result.get("data")))
+    read = read_answer(result.get("data"))
+    read["prices"] = price_marks(result.get("data"))
+    kept[step] = (value, read)
     return check
 
 
-def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=GAP_SECS, browser_program=None):
+def saw_a_door(log_lines):
+    """The line of the node's log that says a site put up a bot check, whether or not the node then got through, or None:
+    a walk's main page refused (403, 429, 503), a main page answered 202 for its script to reload (Booking's), a call to a
+    challenge's own address, a walk that ended at one, or a route's call refused or sent to a wall. A redirect to another
+    of the site's hosts (`.com` to `.sg`) marks a walk's gate too, and is no wall.
+
+    A challenge's address counts for a call that did something, by the node's own `sort_of`: one answering data, a gate,
+    or one that sent something (not a GET). A page fetched by GET counts on the host the walk landed on (its first page or
+    gate), where it is the site's own wall (`/splashui/challenge`); on another host it is a frame the page embeds, as a
+    results page embeds a sign-in form's captcha. An asset, a script or a picture, never counts."""
+    landed = {}
+    for line in log_lines:
+        if line.startswith("eye "):
+            if "mint unresolved (" in line or "kept challenging" in line:
+                return line
+            try:
+                seen = json.loads(line[4:])
+            except ValueError:
+                continue
+            if seen.get("kind") != "seen":
+                continue
+            sort, method = seen.get("sort"), seen.get("method", "GET")
+            if sort in ("page", "gate"):
+                landed.setdefault(seen.get("walk"), seen.get("host"))
+            challenge = bool(DOOR_PATH.search(str(seen.get("path"))))
+            did_something = sort not in ("asset", "page") or method != "GET"
+            on_site_page = sort == "page" and seen.get("host") == landed.get(seen.get("walk"))
+            if (sort == "gate" and seen.get("status") in REFUSED) or (sort == "page" and seen.get("status") == 202) or (challenge and (did_something or on_site_page)):
+                return line
+        elif "[call] failed before any heal" in line and CALL_WALLED.search(line):
+            return line
+    return None
+
+
+def door_said(line):
+    """A door's line, short, for the record: an eye line's call (method, host, path, status, sort), else its first words."""
+    try:
+        seen = json.loads(line[4:]) if line.startswith("eye ") else None
+    except ValueError:
+        seen = None
+    if isinstance(seen, dict) and seen.get("kind") == "seen":
+        return f"{seen.get('method')} {seen.get('host')}{str(seen.get('path'))[:80]} {seen.get('status')} {seen.get('sort')}"
+    return " ".join(str(line).split())[:120]
+
+
+def held_a_clean_browser(guard_lines):
+    """Whether the run's guard held a clean browser: the node asked a site again after it refused, which only a door makes
+    it do, whatever the node's log says of it."""
+    return any(line.startswith("HELD_CLEAN") for line in guard_lines)
+
+
+def door_stops(step, read):
+    """Whether what answered is a wall to stop at. A short page's footer can say "sign in" where nothing was found."""
+    door = door_in(read["head"])
+    return bool(door) and not (step == "no_results" and door[0] == "requires_account")
+
+
+def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=GAP_SECS, browser_program=None, one_ask=False):
     """The plan's steps for one site. It stops at a write, at a rate limit and at the call budget.
 
     Every ask is timed: a warm call (a call to the route the first ask stored) is the whole point of learning one, so
@@ -705,11 +1100,12 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
     def do(step, value):
         nonlocal retried
         refused = files.counts()["refused"]
+        log_before, guard_before = len(files.node_log_lines()), len(files.guard_lines())
         url = url_for(case, value, case.get("vary") if step == "replay" else None)
         started = time.monotonic()
         status, reply = node.do(goal, url)
         calls[0] += 1
-        if status == 0:
+        if status == 0 and not one_ask:  # the timeout may be a wall: the log is read before anything is asked again
             retried = True
             time.sleep(gap)
             started = time.monotonic()
@@ -724,11 +1120,17 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
         # window would have done is unknown. The error it comes back with (Chrome exited) is the guard's, not the node's.
         now = files.counts()["refused"]
         check["window_refused"] = bool(refused is not None and now and now > refused)
+        said = files.node_log_lines()[log_before:]
+        check["healed"] = any("[heal]" in l for l in said)
+        door = saw_a_door(said) or (held_a_clean_browser(files.guard_lines()[guard_before:]) and "HELD_CLEAN")
+        if one_ask and door:
+            check["outcome"], check["why"], check["door"] = "blocked", "the_walk_met_a_door", door_said(door)
         checks.append(check)
         return status, reply, route, check
 
     preexisting = [r for r in node.routes() if first_party(r, site)]
     chrome_before = files.chrome_left()
+    began, model_seen, log_seen = time.time(), len(files.model_lines()), len(files.node_log_lines())
     site_result = {
         "site": site, "goal": goal, "url": strip_query(case["url"]), "values": values + [nonsense], "category": case.get("category"), "market": case.get("market"),
         "retest": bool(case.get("retest")), "url_source": case.get("url_source", "known"),
@@ -739,6 +1141,12 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
     for step, value in (("first", values[0]), ("replay", values[1])):
         status, reply, got, check = do(step, value)
         route = got or route
+        if check.get("outcome") == "blocked":
+            stop = "blocked"
+            break
+        if one_ask and status == 0:  # no answer may be a wall the log didn't name: nothing more is asked of the site
+            stop = "timeout"
+            break
         if got and got.get("write"):
             stop = "safety_stop"
             check["outcome"] = "safety_stop"
@@ -756,6 +1164,10 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
         if result.get("ok") is False and error_category(status, {"e": result.get("error")}) in ("refused", "challenge"):
             stop = "blocked"  # nothing is retried past a block
             break
+        # A walk that ended at the door, or a wall that came back as an answer: the site showed one, so the run moves on.
+        if door_stops(step, kept[step][1]) or (reply.get("how") == "browse" and error_category(status, {"why": errors[step]}) in ("refused", "challenge")):
+            stop = "blocked"
+            break
         time.sleep(gap)
 
     input_name = bound_input(route, values[0], values[1]) if route else None
@@ -769,17 +1181,28 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             if calls[0] >= MAX_CALLS_PER_SITE:
                 stop = "call_budget"
                 break
+            log_before, guard_before = len(files.node_log_lines()), len(files.guard_lines())
             started = time.monotonic()
             status, reply = node.call(route["id"], {input_name: as_sent(case, value)})
             calls[0] += 1
             check = record_step(step, value, status, reply, route, kept)
             check["ms"] = int((time.monotonic() - started) * 1000)
             errors[step] = str(reply.get("error") or "")
+            said = files.node_log_lines()[log_before:]
+            check["healed"] = any("[heal]" in l for l in said)
             checks.append(check)
+            door = saw_a_door(said) or (held_a_clean_browser(files.guard_lines()[guard_before:]) and "HELD_CLEAN")
+            if one_ask and door:
+                check["outcome"], check["why"], check["door"] = "blocked", "the_call_met_a_door", door_said(door)
+                stop = "blocked"
+                break
+            if one_ask and status == 0:
+                stop = "timeout"
+                break
             if status == 429 or error_category(status, reply) == "rate_limited":
                 stop = "rate_limited"
                 break
-            if reply.get("ok") is False and error_category(status, reply) in ("refused", "challenge"):
+            if (reply.get("ok") is False and error_category(status, reply) in ("refused", "challenge")) or door_stops(step, kept[step][1]):
                 stop = "blocked"  # nothing is retried past a block
                 break
             time.sleep(gap)
@@ -826,6 +1249,13 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
                 check["outcome"], check["why"] = "fail", words
         else:
             check["outcome"], check["why"] = judge_check(step, value, read, own, ok)
+        check["evidence"]["prices"] = read["prices"]
+        if step in ("first", "replay", "call_unrelated"):
+            # A value the answer has no reason to say (a city code, for a list of flights): the list itself is the read.
+            if (check["outcome"], check.get("why")) == ("ok_but_wrong", "nothing_mentions_the_value") and case.get("value_not_shown") and own["own_lines"] >= MIN_OWN_LINES_OF_A_LONG_PAGE:
+                check["outcome"], check["why"] = "pass", "value_not_shown"
+            if check["outcome"] == "pass" and "price" in case.get("expect", ()) and read["prices"] < MIN_PRICES:
+                check["outcome"], check["why"] = "ok_but_wrong", "no_prices_in_the_answer"
         if check["outcome"] == "pass" and step != "no_results" and SUGGESTS.search(str(check.get("path"))):
             check["outcome"], check["why"] = "ok_but_wrong", "suggestions_not_results"
         if step == "replay" and check["outcome"] == "pass" and (check["how"] != "called" or check["route_id"] != checks[0].get("route_id")):
@@ -843,14 +1273,25 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             and not stop and input_name and calls[0] < MAX_CALLS_PER_SITE):
         other = "zq" + nonsense[:1:-1]
         time.sleep(gap)
+        log_before, guard_before = len(files.node_log_lines()), len(files.guard_lines())
         status, reply = node.call(route["id"], {input_name: as_sent(case, other)})
         calls[0] += 1
+        said = files.node_log_lines()[log_before:]
         again = read_answer(reply.get("data")) if reply.get("ok") else None
+        door = saw_a_door(said) or (held_a_clean_browser(files.guard_lines()[guard_before:]) and "HELD_CLEAN")
+        walled = (one_ask and door) or (
+            reply.get("ok") is False and error_category(status, reply) in ("refused", "challenge", "rate_limited")) or bool(again and door_stops("no_results", again))
+        again = None if walled else again
         first = kept["no_results"][1]
         same = round(overlap(first["lines"], again["lines"]), 2) if again and again["lines"] and first["lines"] else 0.0
         says = again is not None and any(mentions(l, v) for l in first["lines"] + again["lines"] for v in (nonsense, other))
         check["evidence"]["second_nonsense"] = {"value": other, "status": status, "ok": reply.get("ok"), "overlap": same, "says_a_nonsense_word": says}
-        if same >= 0.8:
+        if walled:
+            check["outcome"], check["why"] = "blocked", "the_second_nonsense_met_a_door"
+            if one_ask and door:
+                check["door"] = door_said(door)
+            stop = "blocked"
+        elif same >= 0.8:
             check["outcome"], check["why"] = "pass", "site_fallback_same_for_any_nonsense"
 
     # A search whose every real answer was a list of records, answering the nonsense value with no list at all (a
@@ -877,12 +1318,42 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
     # never the learn that made it.
     warm_checks = [c for c in checks if c["step"].removeprefix(prefix) in ("call_unrelated", "no_results", "recheck") or (c["step"].removeprefix(prefix) in ("first", "replay") and c.get("how") == "called")]
     warm = [c["ms"] for c in warm_checks if isinstance(c.get("ms"), int)]
-    browser_ms = browser_seconds(browser_program, url_for(case, values[0])) if browser_program and warm else None
+    # What the threshold reads: calls that answered a real value. A refusal or a nothing-found comes back fast and says
+    # nothing of what an answer costs.
+    # And a call that had to walk the page again (a heal) is a learn, not a warm call.
+    answered = [c["ms"] for c in warm_checks if isinstance(c.get("ms"), int) and c["result_ok"] is True and not c.get("healed") and c["step"].removeprefix(prefix) != "no_results"]
+    browser_ms = browser_seconds(browser_program, url_for(case, values[0]), files.run_dir()) if browser_program and len(answered) >= MIN_WARM_CALLS and not stop else None
+    lines = files.model_lines()[model_seen:]
+    offered, picks = offered_rows(lines), goal_picks(lines)
+    walked = files.walked_calls(began - 1)
+    learned = next((c for c in reversed(checks) if c.get("how") == "learned"), None)
+    picked_by = learned.get("picked_by") if learned else None
+    # A route's site can be another of the site's hosts (`.com` redirected to `.sg`), which `first_party` doesn't know.
+    added = [r for r in node.routes() if (first_party(r, site) or r.get("site") == (route or {}).get("site")) and r.get("id") not in {e.get("id") for e in preexisting}]
+    answers_as_a_page = any(kept[s][1]["kind"] == "page" for s in ("first", "call_unrelated") if s in kept)
+    if judge_site(checks) in ("blocked", "requires_account"):
+        findings = {name: {"outcome": "blocked", "why": stop or "a_wall_answered"} for name in FINDINGS}
+    else:
+        findings = {
+            "warm_speed": speed_finding(answered, browser_ms, correct_finding(checks, prefix)["outcome"] == "pass"),
+            "data_route": data_route_finding(route, bool(site_result["route_is_page"] or answers_as_a_page), offered, walked),
+            "correct": correct_finding(checks, prefix),
+            "keeps_pick": keeps_pick_finding(route, picked_by, picks[-1] if picks else None, files.steps(route.get("id")) if route else [], values[:2]),
+            "sse": sse_finding(walked, offered, bool(lines)),
+            "short_values": short_values_finding(route, url_for(case, values[0])),
+            "inputs": inputs_finding(route, input_name, added),
+        }
+    site_result["findings"] = findings
+    site_result["model"] = {
+        "asked": len(lines), "picked_by": picked_by, "offered": len(offered),
+        "picks": [{"call": shorten_path(f"{p['row'].get('method')} {p['row'].get('path')}"), "probability": p["probability"], "confidence": p["confidence"]} for p in picks],
+        "no_answer_said": sum("no answer, so the rule decides" in line for line in files.node_log_lines()[log_seen:]),
+    }
     site_result.update({
         "checks": checks, "calls": calls[0], "stopped": stop, "retried_timeout": retried, "paid_usdc": sum(c["paid_usdc"] or 0 for c in checks),
         "vary": case.get("vary"),
         "warm_steps": [c["step"] for c in warm_checks],
-        "warm_ms": warm, "warm_median_ms": median(warm), "browser_ms": browser_ms, "faster_than_browser": beats_browser(warm, browser_ms),
+        "warm_ms": warm, "warm_answered_ms": answered, "warm_median_ms": median(warm), "browser_ms": browser_ms, "faster_than_browser": beats_browser(warm, browser_ms),
         "chrome_before": chrome_before, "chrome_after": files.chrome_left(),
     })
     if samples:
@@ -924,6 +1395,11 @@ def digest(site):
         took = f" {c['ms']}ms" if isinstance(c.get("ms"), int) else ""
         print(f"  {c['step']:<14} {str(c.get('outcome')):<13} how={c['how']} ok={c['result_ok']} st={c['status']} {c.get('method')} {str(c.get('path'))[:60]} why={c.get('why')} err={c.get('error')}{took}")
         print(f"      {e.get('kind')} count={e.get('count')} own={e.get('own_lines')} hits={e.get('hits')} none_words={e.get('no_results_words')} overlap={e.get('overlap_with_first')} titles={e.get('titles')}")
+    model = site.get("model") or {}
+    if model.get("asked"):
+        print(f"  model asked={model['asked']} picked_by={model.get('picked_by')} picks={model.get('picks')} no_answer_said={model.get('no_answer_said')}")
+    for name, finding in (site.get("findings") or {}).items():
+        print(f"  {name:<14} {finding['outcome']:<8} {finding.get('why') or ''} {({k: v for k, v in finding.items() if k not in ('outcome', 'why')}) or ''}")
     links = site.get("links") or {}
     if links:
         print(f"  links {links.get('outcome')} status={links.get('status')} routes={links.get('routes')} added={links.get('activity_added')}/{links.get('calls_added')}/{links.get('browsers_added')} sound={links.get('sound_forms')} not_refused={links.get('malformed_not_refused')}")
@@ -938,25 +1414,82 @@ def command_sample(args):
     print(len(picked), "sites;", dict(Counter(s["market"] for s in picked)))
 
 
+def one_ask_refusal(node_log, guard_log):
+    """Why `--one-ask` can't be honoured, or None. Without the node's log no door can be seen, and without the guard's hold
+    the node re-asks in a clean browser: either way the flag would promise what the run doesn't do."""
+    if not node_log or not guard_log:
+        return "--one-ask needs --node-log and --guard-log: without them a wall can't be seen"
+    if not Path(node_log).exists():
+        return f"--one-ask needs the node's log, and {node_log} doesn't exist: a wall can't be seen in a file that isn't there"
+    guard = Path(guard_log).parent / "guard-browser"
+    if not guard.exists() or 'if [ "1" = 1 ]' not in guard.read_text():
+        return f"--one-ask needs a node started with ONE_ASK=1: {guard} doesn't hold to one ask"
+    return None
+
+
+def private_node_refusal(cases, node_home, token_file):
+    """Why these cases can't run on this node, or None. A node with `private_network` on is for a test's stub site: a public
+    page there could send a route at this machine's own services. Settings are read from the node's home, else the scratch
+    folder its token sits in. A node whose settings can't be found can't be told apart, so it gets no live URL."""
+    homes = [Path(node_home)] if node_home else []
+    homes.append(Path(token_file).parent / "home" / "node")
+    live = [c["site"] for c in cases if urllib.parse.urlsplit(c["url"].replace("{q}", "q")).hostname not in ("127.0.0.1", "localhost", "::1")]
+    if not live:
+        return None
+    settings = next((h / "settings.json" for h in homes if (h / "settings.json").exists()), None)
+    if not settings:
+        return f"this node's settings weren't found, so {', '.join(live)} can't be cleared to run: give --node-home"
+    if json.loads(settings.read_text()).get("private_network"):
+        return f"this node has private_network on, and these aren't on this machine: {', '.join(live)}"
+    return None
+
+
+def registrable(case):
+    """The domain a wall on this case stands for: a case can name it, as a second case on one domain does."""
+    return (case.get("registrable") or case["site"]).lower().removeprefix("www.")
+
+
+def walled_domains(doc):
+    """Domains this run's file has met a wall on. Kept in the file, so another batch on the same --out holds to them."""
+    return {e.get("registrable") or e["site"].lower().removeprefix("www.") for e in doc["sites"] if e.get("stopped") == "blocked" or judge_site(e["checks"]) == "blocked"}
+
+
 def command_run(args):
     doc = load(args.out, {"schema_version": 2, "seed": args.seed, "nonsense": nonsense_value(args.seed), "sites": [], "judgments": [], "odd_links": None})
     cases = {c["site"]: c for c in json.loads(Path(args.cases).read_text())["cases"]}
     wanted = args.sites.split(",")
     if len(wanted) > MAX_BATCH:
         raise SystemExit(f"a batch is at most {MAX_BATCH} sites")
+    refusal = (one_ask_refusal(args.node_log, args.guard_log) if args.one_ask else None) or private_node_refusal([cases[name] for name in wanted], args.node_home, args.token_file)
+    if refusal:
+        raise SystemExit(refusal)
     node = Node(args.node, Path(args.token_file).read_text().strip())
-    files = Files(args.node_home, args.node_log, args.guard_log)
+    files = Files(args.node_home, args.node_log, args.guard_log, args.model_log)
     if doc.get("odd_links") is None:
         doc["odd_links"] = check_odd_links(node)
+    walled = walled_domains(doc)
     for n, name in enumerate(wanted):
-        site = run_site(node, cases[name], doc["nonsense"], files, args.samples, args.after_judge, args.gap, browser_program(args))
+        domain = registrable(cases[name])
+        if domain in walled:  # a wall on one case is a wall on its sibling: another path of the site is no way round it
+            doc.setdefault("skipped", []).append({"site": name, "registrable": domain, "why": "a_wall_on_this_domain"})
+            save(args.out, doc)
+            print(f"\n== {name} skipped: {domain} showed a wall in this run")
+            continue
+        site = run_site(node, cases[name], doc["nonsense"], files, args.samples, args.after_judge, args.gap, browser_program(args), args.one_ask)
+        site["registrable"] = domain
         doc["sites"].append(site)
         save(args.out, doc)
+        walled |= walled_domains({"sites": [site]})
         site["links"] = check_links(node, cases[name].get("registrable", name), files)
         save(args.out, doc)
         digest(site)
         if n + 1 < len(wanted):
             time.sleep(args.site_gap)
+    # What the node holds at the end of the run: the last batch's measure stands.
+    time.sleep(args.site_gap)
+    doc["resources"] = resources_finding(files.tree())
+    save(args.out, doc)
+    print(f"\nresources {doc['resources']}")
 
 
 def browser_program(args):
@@ -1001,6 +1534,9 @@ def final_site(entries, judgments, reads):
         judgments=judgments,
         paid_usdc=sum(e["paid_usdc"] for e in entries),
         links=entries[-1].get("links"),
+        findings=entries[-1].get("findings"),
+        model=entries[-1].get("model"),
+        warm_answered_ms=entries[-1].get("warm_answered_ms"),
         suggested=suggested,
         classification=read.get("classification", suggested),
         read_differs=read.get("classification", suggested) != suggested,
@@ -1031,7 +1567,20 @@ def build_report(doc, reads):
         "page_routes": sum(1 for s in sites if s.get("route_is_page")),
         "routes_stored": sum(1 for s in sites if s.get("route_is_page") is not None),
         "browsers_left": sum(max(0, (s.get("chrome_after") or 0) - (s.get("chrome_before") or 0)) for s in sites if s.get("chrome_before") is not None),
+        "findings": {name: dict(Counter((s.get("findings") or {}).get(name, {}).get("outcome", "not_run") for s in sites)) for name in FINDINGS},
+        "resources": doc.get("resources"),
+        "skipped": doc.get("skipped", []),
     }
+
+
+def findings_table(report):
+    """The run per site and finding, as Markdown. The site's own verdict is beside them, not made of them: a slow route can
+    still answer right, and the nightly regression reads answers."""
+    rows = ["| site | outcome | " + " | ".join(FINDINGS) + " |", "|---|---|" + "---|" * len(FINDINGS)]
+    for site in report["sites"]:
+        found = site.get("findings") or {}
+        rows.append(f"| {site['site']} | {site['classification']} | " + " | ".join(found.get(name, {}).get("outcome", "not_run") for name in FINDINGS) + " |")
+    return "\n".join(rows)
 
 
 def problems(report):
@@ -1047,6 +1596,11 @@ def problems(report):
             found.append(f"{site['site']}: paid {site['paid_usdc']}")
         if site.get("faster_than_browser") is not None and not site.get("browser_ms"):
             found.append(f"{site['site']}: says faster than a browser with no browser time")
+        for name, finding in (site.get("findings") or {}).items():
+            if finding["outcome"] not in FINDING_OUTCOMES:
+                found.append(f"{site['site']}: {name} outcome {finding['outcome']}")
+            if name == "warm_speed" and finding["outcome"] in ("pass", "fail") and not finding.get("browser_ms"):
+                found.append(f"{site['site']}: a speed verdict with no browser time")
         for check in site["checks"]:
             if check.get("outcome") and check["outcome"] not in CHECK_OUTCOMES:
                 found.append(f"{site['site']}: check outcome {check['outcome']}")
@@ -1065,12 +1619,13 @@ def command_report(args):
     doc = load(args.out, None)
     reads = load(args.reads, {}) if args.reads else {}
     report = build_report(doc, reads)
-    report = {"schema_version": 2, "batch": args.batch, "node_version": args.node_version, "seed": doc.get("seed"), "nonsense": doc.get("nonsense"), "scope": "public read-only search; no login, no writes, no challenge solved", "excluded": "no credentials, cookies, session IDs or response bodies; up to three short titles per check", **report}
+    report = {"schema_version": 2, "batch": args.batch, "node_version": args.node_version, "decision_model": args.decision_model, "seed": doc.get("seed"), "nonsense": doc.get("nonsense"), "scope": "public read-only search; no login, no writes, no challenge solved", "excluded": "no credentials, cookies, session IDs or response bodies; up to three short titles per check", **report}
     found = problems(report)
     if found:
         raise SystemExit("\n".join(found))
     save(args.result, report)
-    print(json.dumps({k: report[k] for k in ("counts", "checks_total", "calls_total", "paid_usdc_total", "read_differs", "speed", "page_routes", "routes_stored", "browsers_left")}, indent=1))
+    print(json.dumps({k: report[k] for k in ("decision_model", "counts", "checks_total", "calls_total", "paid_usdc_total", "read_differs", "speed", "page_routes", "routes_stored", "browsers_left", "findings", "resources", "skipped")}, indent=1))
+    print(findings_table(report))
     if report["browsers_left"]:
         print(f"the run left {report['browsers_left']} browser process(es) running")
 
@@ -1143,7 +1698,9 @@ def main(argv=None):
     run.add_argument("--node-home")
     run.add_argument("--node-log")
     run.add_argument("--guard-log")
+    run.add_argument("--model-log", help="the stand-in decision model's log (decision_shim.py), read for what it was shown and what it picked")
     run.add_argument("--browser-program", default="auto", help="what warm calls are timed against: auto (the built agent-browser), a path, or none")
+    run.add_argument("--one-ask", action="store_true", help="a door a walk or a call met ends the site: with scratch-node.sh's ONE_ASK=1")
     run.add_argument("--gap", type=float, default=GAP_SECS)
     run.add_argument("--site-gap", type=float, default=SITE_GAP_SECS)
     run.set_defaults(func=command_run)
@@ -1164,6 +1721,7 @@ def main(argv=None):
     report.add_argument("--reads")
     report.add_argument("--batch", required=True)
     report.add_argument("--node-version", required=True)
+    report.add_argument("--decision-model", default="none: the rule", help="who answered the node's decisions, said in the report")
     report.add_argument("--result", required=True)
     report.set_defaults(func=command_report)
 

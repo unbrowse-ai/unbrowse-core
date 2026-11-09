@@ -11,7 +11,20 @@
 # ALLOW_HEADED=1 lets the node ask again in a window, as an owner's node may: the guards stop refusing `--headed` and a
 # launch without `--headless`, and the node runs with windows allowed (`UNBROWSE_HEADLESS=0`). Use it to check a site
 # whose door refuses a headless browser; the default run stays headless, as CI's does.
+# MODEL_BASE points the node's decision model at a server on this machine (decision_shim.py, or a test's stub), with a
+# placeholder key. Without it the node looks for its key in the Keychain, as it does for an owner. PRIVATE_NETWORK=true lets
+# routes reach this machine: for a test's stub site, never for a run against live sites. ONE_ASK=1 holds what the node's settings
+# can't turn off, each hold logged as HELD_: asking a site again in a clean browser after it refused (`Next::Clean`), the
+# background try that clicks a learned page's controls (`try_the_page`), and every command to the browser program but
+# `close`, which is how a walk falls back after a refusal and how a failed walk hands its page over (`browse_<site>`). For
+# a run that takes a wall as a fail. CLEF_OPT_IN=1 lets a node without MODEL_BASE look for the owner's Clef key in the
+# Keychain; without it the node gets a placeholder key and a model address where nothing listens, and the rule decides.
 set -eu
+
+refuse() {
+  echo "scratch-node: $1" >&2
+  exit 1
+}
 
 dir=${1:?usage: scratch-node.sh <folder>}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -21,6 +34,35 @@ program=${BROWSER_PROGRAM:-${CARGO_TARGET_DIR:-$root/unbrowse-browser/cli/target
 port=${PORT:-17810}
 headed=${ALLOW_HEADED:-0}
 
+# Nothing below may reach the owner's node or their keys, so all of it is checked before anything is written.
+case "$node" in
+  */debug/*) ;;
+  *) refuse "NODE must be a debug build: a macOS release build takes the owner's Keychain root key ($node)" ;;
+esac
+case "$port" in
+  *[!0-9]* | 0*) refuse "PORT must be a number with no leading zero, not $port" ;;
+esac
+[ "$port" != 7788 ] || refuse "7788 is the owner's port"
+if [ "$headed" = 1 ] && [ "${ONE_ASK:-}" = 1 ]; then
+  refuse "ALLOW_HEADED=1 and ONE_ASK=1 can't both hold: a window is one more way past a wall"
+fi
+if curl -sf -m 3 -o /dev/null "http://127.0.0.1:$port/v1/health"; then
+  refuse "a node already answers on port $port"
+fi
+case "${PRIVATE_NETWORK:-false}" in
+  true | false) ;;
+  *) refuse "PRIVATE_NETWORK is true or false, not ${PRIVATE_NETWORK}" ;;
+esac
+if [ -n "${MODEL_BASE:-}" ]; then
+  case "$MODEL_BASE" in
+    http://127.0.0.1:*) model_port=${MODEL_BASE#http://127.0.0.1:} ;;
+    *) refuse "MODEL_BASE must be http://127.0.0.1:<port>: the node's decisions stay on this machine" ;;
+  esac
+  case "$model_port" in
+    '' | *[!0-9]*) refuse "MODEL_BASE must be http://127.0.0.1:<port>: the node's decisions stay on this machine" ;;
+  esac
+fi
+
 mkdir -p "$dir"
 dir=$(cd "$dir" && pwd)
 home=$dir/home/node
@@ -28,17 +70,21 @@ mkdir -p "$home" "$dir/tmp"
 log=$dir/guard.log
 : > "$log"
 
+# The decision model: the caller's stand-in, else nothing at all. Port 9 on this machine answers no one, so each question
+# fails fast and the rule decides, and the node never reaches for the Keychain item an owner's Clef key sits in.
+if [ -n "${MODEL_BASE:-}" ] || [ "${CLEF_OPT_IN:-}" = 1 ]; then model_base=${MODEL_BASE:-}; else model_base=http://127.0.0.1:9; fi
+
 # Node env: nothing of the caller's. UNBROWSE_PORT stays unset, since it rewrites settings to the default.
 in_scratch() {
   env -i HOME="$dir/home" UNBROWSE_HOME="$home" TMPDIR="$dir/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
     UNBROWSE_BROWSER="$dir/guard-browser" UNBROWSE_DEVNET_PORT=$((port + 1)) UNBROWSE_DEVNET_FORK=none \
-    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} "$@"
+    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} ${model_base:+TYPESAFE_API_BASE="$model_base" TYPESAFE_API_KEY=placeholder TYPESAFE_MODEL=placeholder} "$@"
 }
 
 settings() {
   cat > "$home/settings.json" <<JSON
 {"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":$port,"storage_gb":1.0,
- "excluded":[],"share_routes":"off","share_notice_seen":true,"private_network":false,"terms_accepted":"2026-10-29",
+ "excluded":[],"share_routes":"off","share_notice_seen":true,"private_network":${PRIVATE_NETWORK:-false},"terms_accepted":"2026-10-29",
  "peer_network":false,"light":true,"auto_update":false,"fetch_browser":$1,"headless_only":$([ "$headed" = 1 ] && echo false || echo true),"passkeys":false,"passkeys_never":[],"max_fetch_usdc":0}
 JSON
 }
@@ -52,13 +98,19 @@ done
 case " \$* " in
   *" --session learn_"*" click "*) echo "REFUSED_CLICK \$*" >> "$log"; echo "the run's guard refused a click in a walk" >&2; exit 1 ;;
 esac
+if [ "${ONE_ASK:-}" = 1 ]; then
+  case " \$* " in
+    *" close "*) ;;
+    *) echo "HELD_PROGRAM \$*" >> "$log"; echo "the run's guard holds the site to one ask: no browser takes over after a walk" >&2; exit 1 ;;
+  esac
+fi
 exec "$program" "\$@"
 GUARD
 chmod +x "$dir/guard-browser"
 
+# The node's own pid goes in node.pid, not a background function's subshell: `kill` has to reach the node, and a run measures it.
 start() {
-  in_scratch nohup "$node" >> "$dir/node.log" 2>&1 &
-  echo $! > "$dir/node.pid"
+  in_scratch sh -c 'echo $$ > "$0"; exec nohup "$1"' "$dir/node.pid" "$node" >> "$dir/node.log" 2>&1 &
 }
 
 wait_for() {
@@ -95,9 +147,17 @@ fi
 # Chrome itself: runs only headless. A window a walk asked for is logged, and what it would have done stays unknown.
 cat > "$dir/guard-chrome" <<GUARD
 #!/bin/sh
+if [ "${ONE_ASK:-}" = 1 ]; then
+  for a in "\$@"; do
+    case "\$a" in
+      --user-data-dir=*/unbrowse-node-tries/*) echo "HELD_TRY" >> "$log"; exit 1 ;;
+      --user-data-dir=*/????????-????-????-????-????????????) echo "HELD_CLEAN" >> "$log"; exit 1 ;;
+    esac
+  done
+fi
 [ "$headed" = 1 ] && { echo chrome_headed_launch >> "$log"; exec "$chrome" "\$@"; }
 for a in "\$@"; do
-  case "\$a" in --headless*) echo chrome_headless_launch >> "$log"; exec "$chrome" "\$@" ;; esac
+  case "\$a" in --headless*) echo "chrome_headless_launch \$*" >> "$log"; exec "$chrome" "\$@" ;; esac
 done
 echo "REFUSED_WINDOW \$*" >> "$log"
 exit 1
