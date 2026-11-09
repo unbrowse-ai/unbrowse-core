@@ -296,6 +296,26 @@ Two call-path levers landed with this, and both are general:
 Compaction is batched now (a group of scripts is proved unnecessary in one boot instead of one boot per script) and
 still opt-in: with script execution at 0.39 s, it cannot pay for itself on this page.
 
+**The single path is one verified producer per value, and the route carries the producer's code — not the app.** Two
+steps toward it are in:
+
+- **A primitives alias in the slicer.** A bundler hands the hashes out as module exports (`(0, n.md5)(body)`); the
+  lifted program now calls the runtime's `md5` instead, and the verifier still decides. Trip.com's
+  `w-payload-source` (`c_sign.toString(md5(body))`) now lifts to a **self-contained** program — the whole `c-sign.js`
+  rides inline — and runs; its value differs from the walk's (`Differs`) because the encoder is seeded per call, so a
+  call decides.
+- **A program that answers with no page scripts keeps none.** `Evidence` carries the scripts a program names and did
+  not inline; a self-contained program keeps no scripts, and the route does not boot the page for it.
+
+The measured floor on this route is `x-ctx-fvpc`: the producer reads `window.FVPC`, set by `overlock.js`, an anti-bot
+SDK whose value arrives from DOM/iframe/canvas work. It is not produced even with **all 33 scripts and a 12 s settle**
+(`read_global` answers nothing), so it is not a value a synchronous program can carry.
+
+But the page's own signed call **omits both headers** and the site answers (`browser: false`, prices returned). So
+those two fields are not values of that call: a learn-time pass should drop a header the page's own signed call does
+not carry, and the scripts it was keeping for it. The remaining page fields (`x-ctx-user-recognize`, `x-ctx-ubt-vid`,
+`x-ctx-wclient-req`) are carried by the signed call and still need producers or the same proof.
+
 Also fixed and gated: **a heal carries the page it boots the scripts on** (`a_heal_keeps_the_page_it_boots_the_scripts_on`).
 A rebuilt chain used to lose `page`/`page_origin`, so a route that drifted fell to the browser even with the producer in
 its scripts — the runner printed "no page on the route".
