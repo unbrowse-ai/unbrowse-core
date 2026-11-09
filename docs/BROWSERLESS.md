@@ -213,6 +213,14 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
 6. **Request-shape details the walk's own headers already carry** (client hints, `priority`): keep them as constants,
    never invent them — a hint that disagrees with the transport's TLS/UA is worse than none.
 
+**A route keeps the scripts its call needs, measured, not the whole boot set.** `signing::compact` boots the page's own
+code with the full set, then drops one script at a time and keeps the drop only while the page still makes the call the
+route asks for. The set that remains is verified by execution; a page that makes no such call in the sandbox keeps the
+full set and the bridge runs it as before. It is off by default (`UNBROWSE_COMPACT=1` at learn time) because each drop
+costs a boot; the gate itself is one boot. Measured on Trip.com's route: the page stops in React's event system, so
+the gate refuses and the 20 scripts (7.8 MB) stand — the reduction is ready for the day the page's call is reached.
+Gates: `signing.rs::a_route_keeps_only_the_scripts_its_page_needs_to_make_the_call`.
+
 **The boot set is the document's own scripts, all of them.** Trip.com's results page names 22 scripts (7.8 MB): under
 a 4 MB cap the route kept 15 and dropped `vendor`, `biz-common`, `list-ssr-gateway` and `list-main` — its entry
 bundles. The sandbox then booted the page's start-up only (three calls, no errors) and never reached the flight list.

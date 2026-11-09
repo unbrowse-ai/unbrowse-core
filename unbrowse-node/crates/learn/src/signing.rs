@@ -173,6 +173,90 @@ pub fn discover(graph: &mut Graph, trace: &Trace) -> usize {
     found
 }
 
+/// What a compaction changed, for the owner's log: the scripts before and after, and whether the page still made the
+/// call with the reduced set (it is only reduced when it did).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compaction {
+    pub before: usize,
+    pub after: usize,
+    pub before_bytes: usize,
+    pub after_bytes: usize,
+}
+
+/// The scripts a route needs, measured rather than inferred: boot the page's own code with the full set, then drop
+/// one script at a time and keep the drop only while the page still makes the call the route asks for. A script the
+/// page's document names but its call does not need (`a locale table`, `a tracker`) goes; the ones `run` says the call
+/// needs stay. `None` when the full set does not make the call in the sandbox at all (the route keeps it, and the
+/// bridge runs the page as before).
+///
+/// The order is load order, reduced from the end: the last scripts a page loads are the ones it can most often do
+/// without, and each drop is verified, so the set that remains is one the page's own code runs.
+fn reduce_with(scripts: &[Script], run: &mut impl FnMut(&[Script]) -> bool) -> Option<Vec<Script>> {
+    if scripts.len() < 2 || !run(scripts) {
+        return None;
+    }
+    let mut kept: Vec<Script> = scripts.to_vec();
+    let mut at = kept.len();
+    while at > 0 {
+        at -= 1;
+        let candidate: Vec<Script> = kept.iter().enumerate().filter(|(n, _)| *n != at).map(|(_, s)| s.clone()).collect();
+        if candidate.is_empty() {
+            continue;
+        }
+        if run(&candidate) {
+            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                eprintln!("   [sign] dropped {} ({:.0} KB)", scripts[at].url, scripts[at].body.len() as f64 / 1024.0);
+            }
+            kept = candidate;
+        }
+    }
+    Some(kept)
+}
+
+/// Compact a route's scripts with the sandbox as the oracle (`reduce_with`): the page's own code is booted on the
+/// route's page, its answers and the target step's address, and a script is dropped only while the page still makes
+/// that call. Returns what changed, or None when nothing could be verified (no runtime, one script, or a page that
+/// makes no such call without a browser).
+pub fn compact(graph: &mut Graph, target: &crate::graph::Step) -> Option<Compaction> {
+    let program = crate::sandbox::runtime()?;
+    if graph.scripts.len() < 2 {
+        return None;
+    }
+    let page = graph.steps.first().map(|s| s.url.split('?').next().unwrap_or(s.url.as_str()).to_string()).unwrap_or_default();
+    let asked_url: url::Url = url::Url::parse(&target.url).or_else(|_| {
+        // A template's hole (`{q}`) is not an address: the call's path is what the sandbox matches, so a path with a
+        // hole is only asked for as the walk saw it. A path holding one keeps the full set (the oracle can't tell).
+        let mut out = String::new();
+        let mut in_hole = false;
+        for c in target.url.chars() {
+            match c {
+                '{' => in_hole = true,
+                '}' => in_hole = false,
+                _ if !in_hole => out.push(c),
+                _ => {}
+            }
+        }
+        url::Url::parse(&out)
+    }).ok()?;
+    let asked = crate::replay::Request { method: target.method.clone(), url: asked_url, exchange: 0, headers: Vec::new(), body: None };
+    let html = graph.page_html.clone().unwrap_or_default();
+    let answers = graph.api.clone();
+    let settle = crate::sandbox::settle_ms();
+    let mut run = |set: &[Script]| {
+        let bundle: crate::sandbox::Bundle = set.iter().map(|s| (s.url.clone(), s.body.clone())).collect();
+        crate::sandbox::sign_in(Some(&program), settle, &bundle, &page, &asked, "", &crate::sandbox::Storage::default(), &html, &serde_json::Value::Null, &answers, None).is_some()
+    };
+    let before = graph.scripts.len();
+    let before_bytes: usize = graph.scripts.iter().map(|s| s.body.len()).sum();
+    let kept = reduce_with(&graph.scripts, &mut run)?;
+    let after = kept.len();
+    let after_bytes: usize = kept.iter().map(|s| s.body.len()).sum();
+    if after < before {
+        graph.scripts = kept;
+    }
+    Some(Compaction { before, after, before_bytes, after_bytes })
+}
+
 /// The data the page read while the walk ran it: the answers to its own calls, from hosts of its own site, that are
 /// data rather than markup. A signing bridge answers these from the route — no network, no page to paint — so the
 /// bundle's own start-up (`getAppConfig`, a locale table, a session's bootstrap) runs on what it read, and goes on to
@@ -274,6 +358,21 @@ mod tests {
             fields: vec![Field { loc: Loc::Header(name.into()), class }],
             body: None,
         }
+    }
+
+    /// A route keeps only the scripts the page's own code needs to make its call: each drop is kept only when the
+    /// page still makes it, so the reduced set is verified by execution. A page that makes no such call in the sandbox
+    /// keeps the full set (the bridge runs it as before).
+    #[test]
+    fn a_route_keeps_only_the_scripts_its_page_needs_to_make_the_call() {
+        let s = |n: &str| Script { url: format!("https://cdn.example/{n}.js"), body: n.into() };
+        let all = vec![s("boot"), s("locale"), s("sign"), s("tracker")];
+        let mut run = |set: &[Script]| set.iter().any(|x| x.body == "boot") && set.iter().any(|x| x.body == "sign");
+        let kept = reduce_with(&all, &mut run).expect("the full set makes the call");
+        assert_eq!(kept.iter().map(|s| s.body.as_str()).collect::<Vec<_>>(), vec!["boot", "sign"]);
+        let mut never = |_: &[Script]| false;
+        assert!(reduce_with(&all, &mut never).is_none(), "nothing verified, nothing dropped");
+        assert!(reduce_with(&all[..1], &mut run).is_none(), "one script is already the whole set");
     }
 
     /// The walk's own code names the header: the producer is found and the field becomes a script, so the step no
