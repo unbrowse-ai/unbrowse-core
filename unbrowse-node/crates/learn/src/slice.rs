@@ -58,7 +58,7 @@ impl Slice {
 pub fn of(scripts: &[(&str, &str)], producer: &Producer) -> Slice {
     let mut slice = Slice::default();
     let Some((url, body)) = scripts.iter().find(|(u, _)| *u == producer.script) else { return slice };
-    let Some(site) = around(body, producer.at) else { return slice };
+    let Some(site) = around(body, producer.at, false) else { return slice };
     slice.push(url, (site.0, site.1), site.2.clone(), "write site");
     let mut seen: HashSet<String> = HashSet::new();
     let mut queue: Vec<(String, usize)> = Vec::new();
@@ -74,7 +74,7 @@ pub fn of(scripts: &[(&str, &str)], producer: &Producer) -> Slice {
         }
         for (script, src) in scripts {
             let Some(at) = defines(src, &name) else { continue };
-            let Some(piece) = around(src, at) else { continue };
+            let Some(piece) = around(src, at, true) else { continue };
             let mut more = Vec::new();
             names(&piece.2, &mut more);
             slice.push(script, (piece.0, piece.1), piece.2, &name);
@@ -89,8 +89,19 @@ pub fn of(scripts: &[(&str, &str)], producer: &Producer) -> Slice {
 
 /// The function or statement `at` sits in, as (from, to, source). A function whose braces enclose `at` is the unit;
 /// without one, the statement between `;`/`,` at the same depth; failing that, the line.
-fn around(src: &str, at: usize) -> Option<(usize, usize, String)> {
+fn around(src: &str, at: usize, definition: bool) -> Option<(usize, usize, String)> {
     let at = at.min(src.len());
+    // A definition is the statement that binds the name: `function f(){…}`, `var f=function(){…}`, so its whole body
+    // is carried, not the first line of it.
+    if definition {
+        let head = src[at..].trim_start();
+        let starts = head.starts_with("function") || head.starts_with("async function") || head.starts_with("var ") || head.starts_with("let ") || head.starts_with("const ") || head.starts_with("class ");
+        if starts {
+            if let Some(span) = statement_span(src, at) {
+                return Some((span.0, span.1, src[span.0..span.1].to_string()));
+            }
+        }
+    }
     if let Some(span) = enclosing_function(src, at) {
         return Some((span.0, span.1, src[span.0..span.1].to_string()));
     }
@@ -100,6 +111,55 @@ fn around(src: &str, at: usize) -> Option<(usize, usize, String)> {
     let start = src[..at].rfind([';', '\n']).map(|i| i + 1).unwrap_or(0);
     let end = src[at..].find([';', '\n']).map(|i| at + i + 1).unwrap_or(src.len());
     Some((start, end, src[start..end].to_string()))
+}
+
+/// The statement that starts at `at`, through its matching braces: a function declaration to its closing brace, an
+/// assignment to its `;`, and a value that ends without one to its last brace.
+fn statement_span(src: &str, at: usize) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
+    let mut depth = 0usize;
+    let mut close = None;
+    let mut i = at;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    return Some((at, i + 1));
+                }
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                }
+            }
+            b';' if depth == 0 => return Some((at, i + 1)),
+            b'\'' | b'"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i = src[i..].find('\n').map(|n| i + n).unwrap_or(bytes.len());
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = src[i..].find("*/").map(|n| i + n + 1).unwrap_or(bytes.len());
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    close.map(|c| (at, c + 1))
 }
 
 /// The nearest `function` whose body encloses `at`: its `(from, to)`, from the keyword to the matching brace.
@@ -247,6 +307,102 @@ fn find_ci(hay: &str, needle: &str) -> Option<usize> {
     (!n.is_empty()).then(|| hay.as_bytes().windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))).flatten()
 }
 
+/// A program built from the slice: the definitions it found, a bridge for a module's export under the name the write
+/// site calls, and the write site itself, called with a request and a context. No model is in this: the page's own
+/// code is lifted and run. The verifier (or a call) still decides whether the value it makes is the right one.
+///
+/// The write site is the function around it; it is called with the request as both `this` and its first argument, and
+/// a context as the second, as the page calls it (`i(t, e)`). The header it sets on the request is the answer.
+pub fn assemble(scripts: &[(&str, &str)], producer: &Producer, header: &str) -> Option<String> {
+    let slice = of(scripts, producer);
+    let site = slice.pieces.first()?;
+    let src = site.src.trim();
+    if src.is_empty() || !src.contains(header) {
+        return None;
+    }
+    // The write site's function: the slice's first piece is the function around it, or a statement to wrap.
+    let producer_fn = if src.starts_with("function") || src.starts_with("async function") {
+        format!("var __unbrowse_producer = {src};")
+    } else if src.contains("=>") && !src.starts_with('{') {
+        format!("var __unbrowse_producer = {src};")
+    } else {
+        format!("var __unbrowse_producer = function(__unbrowse_req, __unbrowse_ctx) {{ {src} }};")
+    };
+    // The names the write site calls on `window` (c_sign, say): a module's export is put there under the folded name.
+    let wants: Vec<String> = window_names(src);
+    let wanted = serde_json::to_string(&wants).ok()?;
+    // A global the definitions bind under another spelling (`function cSign`) is bridged to the write site's name
+    // (`window.c_sign`): the page's loader did that, and the lifted code needs it too.
+    let defs_text: String = slice.pieces.iter().skip(1).rev().map(|p| p.src.as_str()).collect::<Vec<_>>().join("\n");
+    let mut globals: Vec<(String, String)> = Vec::new();
+    for key in ["function ", "var ", "let ", "const "] {
+        let mut rest = defs_text.as_str();
+        while let Some(at) = rest.find(key) {
+            let after = &rest[at + key.len()..];
+            let name: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
+            if name.len() >= 3 && !globals.iter().any(|(n, _)| *n == name) {
+                globals.push((name, key.trim().to_string()));
+            }
+            rest = after;
+        }
+    }
+    let mut bridge = String::new();
+    for want in &wants {
+        let f = want.replace('_', "").to_ascii_lowercase();
+        for (name, _) in &globals {
+            if name.replace('_', "").to_ascii_lowercase() == f {
+                bridge.push_str(&format!("if (typeof window !== 'undefined' && window[{}] === undefined && typeof {} !== 'undefined') window[{}] = {};\n", serde_json::to_string(want).ok()?, name, serde_json::to_string(want).ok()?, name));
+            }
+        }
+    }
+    // Definitions come before the write site; a definition that calls another goes after it, so reverse the discovery
+    // order (the slice found the write site's callee first, then its callee's callee).
+    let defs: String = slice.pieces.iter().skip(1).rev().map(|p| format!("{}\n", p.src)).collect();
+    Some(format!(
+        r#"{defs}
+{bridge}
+if (typeof module !== 'undefined' && module.exports && typeof module.exports === 'object') {{
+  var __unbrowse_want = {wanted};
+  for (var __unbrowse_k in module.exports) {{
+    var __unbrowse_f = String(__unbrowse_k).replace(/_/g, '').toLowerCase();
+    for (var __unbrowse_i = 0; __unbrowse_i < __unbrowse_want.length; __unbrowse_i++) {{
+      var __unbrowse_w = __unbrowse_want[__unbrowse_i];
+      if (String(__unbrowse_w).replace(/_/g, '').toLowerCase() === __unbrowse_f && typeof window !== 'undefined' && window[__unbrowse_w] === undefined) {{
+        window[__unbrowse_w] = module.exports[__unbrowse_k];
+      }}
+    }}
+  }}
+}}
+{producer_fn}
+function sign(ctx) {{
+  var __unbrowse_req = {{ body: ctx.body, headers: {{}}, url: ctx.url, method: ctx.method, path: ctx.path, search: ctx.search, cookies: ctx.cookies || {{}}, headersIn: ctx.headers || {{}} }};
+  var __unbrowse_ctx = {{ headers: {{}}, body: ctx.body, url: ctx.url, set: function () {{}}, get: function () {{ return undefined; }}, force: false }};
+  try {{ __unbrowse_producer.call(__unbrowse_req, __unbrowse_req, __unbrowse_ctx); }} catch (e) {{}}
+  var __unbrowse_v = __unbrowse_req.headers[{header_j}] !== undefined ? __unbrowse_req.headers[{header_j}]
+    : (__unbrowse_req[{header_j}] !== undefined ? __unbrowse_req[{header_j}] : __unbrowse_ctx.headers[{header_j}]);
+  if (__unbrowse_v === undefined) throw new Error('the page code set no {header}');
+  return String(__unbrowse_v);
+}}
+"#,
+        header_j = serde_json::to_string(header).ok()?,
+    ))
+}
+
+/// The `window.<name>` names a piece of code calls, as the write site spells them.
+fn window_names(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = code;
+    while let Some(at) = rest.find("window.") {
+        let after = &rest[at + "window.".len()..];
+        let name: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
+        if name.len() >= 3 && !out.contains(&name) {
+            out.push(name);
+        }
+        rest = after;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,7 +439,7 @@ mod tests {
     fn a_braces_inside_a_string_do_not_end_the_function() {
         let code = "function f(){ var s = '} not the end {'; return s } function g(){return 1}";
         let at = code.find("return s").unwrap();
-        let (from, to, src) = around(code, at).unwrap();
+        let (from, to, src) = around(code, at, false).unwrap();
         assert!(from < at && to > at);
         assert!(src.contains("return s"));
         assert!(!src.contains("function g"), "{src}");
@@ -295,6 +451,43 @@ mod tests {
         let src = "var e=1;function cSign(t){return t}";
         assert!(defines(src, "c_sign").is_some());
         assert!(defines(src, "nothing").is_none());
+    }
+
+    /// A program is built from the slice: the helper and the write site, called with the request, and the header it
+    /// sets is the answer. No model, no per-site knowledge.
+    #[test]
+    fn a_program_is_assembled_from_the_slice() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the assembler is skipped");
+            return;
+        }
+        let site = r#"var i=function(t,e){var r=md5(t.body);t.headers["x-sig"]="sig-"+r}"#;
+        let hash = r#"function md5(s){var h=0;for(var i=0;i<s.length;i++){h=(h*31+s.charCodeAt(i))|0}return h}"#;
+        let scripts = vec![("https://cdn.example/app.js", site), ("https://cdn.example/hash.js", hash)];
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("x-sig").unwrap() };
+        let program = assemble(&scripts, &producer, "x-sig").expect("a program");
+        let ctx = serde_json::json!({ "body": "ab", "url": "https://shop.example/api" });
+        let value = crate::sandbox::run_program(&program, &ctx, &serde_json::Value::Null, &Default::default()).expect("it runs");
+        // md5('ab') with the page's own arithmetic: (97*31 + 98) | 0 = 3105.
+        assert_eq!(value, "sig-3105");
+    }
+
+    /// A module that exports its encoder is put on `window` under the name the write site calls, so a page's
+    /// `window.c_sign.toString` finds the module's `cSign`.
+    #[test]
+    fn a_module_export_is_bridged_to_the_name_the_write_site_calls() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the assembler is skipped");
+            return;
+        }
+        let site = r#"var i=function(t,e){t.headers["x-sig"]=window.c_sign(t.body)}"#;
+        let module = r#"function cSign(s){return "E"+s}"#;
+        let scripts = vec![("https://cdn.example/app.js", site), ("https://cdn.example/csign.js", module)];
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("x-sig").unwrap() };
+        let program = assemble(&scripts, &producer, "x-sig").expect("a program");
+        let ctx = serde_json::json!({ "body": "ab" });
+        let value = crate::sandbox::run_program(&program, &ctx, &serde_json::Value::Null, &Default::default()).expect("it runs");
+        assert_eq!(value, "Eab");
     }
 
     /// A slice is bounded: a chain of definitions stops at the cap, never carrying a bundle.

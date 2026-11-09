@@ -219,35 +219,50 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
                 })?;
                 Some(Producer { script: url.to_string(), at })
             });
-            // A value no recipe fits: an agent may write a program for it from the walk's own sightings, and the
-            // verifier decides what ships. Learn time only; a call never asks a model for anything.
-            if crate::generated::enabled() {
-                if let Some(ex) = call {
-                    let samples = samples_for(name, ex, trace, probes);
-                    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                        eprintln!("   [sign] {name}: {} sightings for a generated program", samples.len());
+            // A value no recipe fits: first the page's own code, lifted from the slice and run (no model), then — if
+            // that doesn't run — an agent may write one from the walk's own sightings. The verifier decides what
+            // ships; learn time only.
+            if let Some(ex) = call {
+                let samples = samples_for(name, ex, trace, probes);
+                if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                    eprintln!("   [sign] {name}: {} sightings for a generated program", samples.len());
+                }
+                if !samples.is_empty() {
+                    let mut shipped: Option<(String, bool, String)> = None;
+                    // The slice is the page's own code; run it as it is. A program that reproduces ships; one that
+                    // runs and differs is a candidate a call decides.
+                    if let Some(p) = producer.as_ref() {
+                        if let Some(program) = crate::slice::assemble(&scripts, p, name) {
+                            match crate::generated::verify(&program, &samples, env) {
+                                crate::generated::Verdict::Passed => shipped = Some((program, true, "the page's own code (slice)".into())),
+                                crate::generated::Verdict::Differs => shipped = Some((program, false, "the page's own code (slice)".into())),
+                                crate::generated::Verdict::Failed(why) => {
+                                    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                        eprintln!("   [sign] the lifted code at {name} did not answer: {why}");
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if !samples.is_empty() {
+                    if shipped.is_none() && crate::generated::enabled() {
                         let code = producer.as_ref().map(|p| evidence_code(&scripts, p)).filter(|c| !c.is_empty());
                         // A proposal the verifier rejects is repaired, not shipped: the agent is told what the
                         // verifier saw and asked again. A few tries, then the page's own code keeps the value.
                         let attempts: usize = std::env::var("UNBROWSE_GENERATE_ATTEMPTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3);
+                        let who = crate::generated::who(&std::env::var("UNBROWSE_GENERATE_PROGRAM").unwrap_or_default());
                         let mut feedback: Option<String> = None;
-                        let mut shipped: Option<(String, bool)> = None;
                         for _ in 0..attempts.max(1) {
                             let Some(program) = crate::generated::propose(name, &samples, code.as_deref(), feedback.as_deref()) else { break };
                             match crate::generated::verify(&program, &samples, env) {
                                 crate::generated::Verdict::Passed => {
-                                    shipped = Some((program, true));
+                                    shipped = Some((program, true, who.clone()));
                                     break;
                                 }
-                                // The program runs and answers, but its values differ from the walk's. The call the
-                                // site answers decides whether such a value is accepted; the learner tries it.
                                 crate::generated::Verdict::Differs => {
                                     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                                         eprintln!("   [sign] generated program at {name} runs but differs from the walk: a call decides");
                                     }
-                                    shipped = Some((program, false));
+                                    shipped = Some((program, false, who.clone()));
                                     break;
                                 }
                                 crate::generated::Verdict::Failed(why) => {
@@ -260,36 +275,36 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
                                 }
                             }
                         }
-                        if let Some((program, exact)) = shipped {
-                            let evidence = crate::generated::Evidence {
-                                header: name.to_string(),
-                                sightings: samples.len(),
-                                producer: producer.clone(),
-                                proposed_by: crate::generated::who(&std::env::var("UNBROWSE_GENERATE_PROGRAM").unwrap_or_default()),
-                                evidence_hash: crate::generated::evidence_hash(name, &samples),
-                                exact,
-                            };
-                            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                                eprintln!("   [sign] generated program at {name}: {} sighting(s) {}", evidence.sightings, if exact { "reproduced" } else { "ran, values differ: a call decides" });
-                            }
-                            // A candidate that did not rebuild the walk's values may still ship on a call the site
-                            // answers. Until that call, the page's own producer rides along so a refusal can put the
-                            // field back to the code that made it.
-                            if !exact {
-                                if let Some(p) = &producer {
-                                    if !kept.iter().any(|s| s.url == p.script) {
-                                        if let Some((url, body)) = scripts.iter().find(|(u, _)| *u == p.script) {
-                                            if kept.iter().map(|s| s.body.len()).sum::<usize>() + body.len() <= SCRIPTS_CAP {
-                                                kept.push(Script { url: url.to_string(), body: body.to_string() });
-                                            }
+                    }
+                    if let Some((program, exact, by)) = shipped {
+                        let evidence = crate::generated::Evidence {
+                            header: name.to_string(),
+                            sightings: samples.len(),
+                            producer: producer.clone(),
+                            proposed_by: by,
+                            evidence_hash: crate::generated::evidence_hash(name, &samples),
+                            exact,
+                        };
+                        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                            eprintln!("   [sign] generated program at {name}: {} sighting(s) {}", evidence.sightings, if exact { "reproduced" } else { "ran, values differ: a call decides" });
+                        }
+                        // A candidate that did not rebuild the walk's values may still ship on a call the site
+                        // answers. Until that call, the page's own producer rides along so a refusal can put the
+                        // field back to the code that made it.
+                        if !exact {
+                            if let Some(p) = &producer {
+                                if !kept.iter().any(|s| s.url == p.script) {
+                                    if let Some((url, body)) = scripts.iter().find(|(u, _)| *u == p.script) {
+                                        if kept.iter().map(|s| s.body.len()).sum::<usize>() + body.len() <= SCRIPTS_CAP {
+                                            kept.push(Script { url: url.to_string(), body: body.to_string() });
                                         }
                                     }
                                 }
                             }
-                            field.class = Class::Generated { program, evidence };
-                            found += 1;
-                            continue;
                         }
+                        field.class = Class::Generated { program, evidence };
+                        found += 1;
+                        continue;
                     }
                 }
             }
