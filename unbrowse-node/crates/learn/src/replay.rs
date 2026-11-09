@@ -355,6 +355,21 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
     replay_ledgered(graph, inputs, fetch, &mut ledger)
 }
 
+/// Whether every value a later step reads from `step` is already the session's: a cookie in the jar, or a header
+/// token it keeps. A one-time bootstrap (`createTUid`) the page skips on a warm session is this: the later steps read
+/// its cookie, and the jar already has it.
+fn held_for_later(graph: &Graph, step: &crate::graph::Step, fetch: &mut impl Fetch) -> bool {
+    let host = step_host(&step.url);
+    graph.steps.iter().flat_map(|s| &s.fields).all(|f| match &f.class {
+        crate::graph::Class::Derived { origin } if origin.exchange == step.exchange => match &f.loc {
+            Loc::Cookie(name) => fetch.minted_cookie(name, host.as_deref()).is_some(),
+            Loc::Header(name) => fetch.minted(name).is_some(),
+            _ => false,
+        },
+        _ => true,
+    })
+}
+
 /// The page markup the route carries, when it is the first page step's answer: the walk's own page, which is what the
 /// route's page-derived values read. None when the step is the target itself, set a cookie, or a later step reads a
 /// live response header from it — those need the site's answer, not the walk's markup.
@@ -548,9 +563,14 @@ pub fn replay_ledgered(
                 None => {
                     // A call the page didn't make, whose answer nothing after it reads, is the page's own: the route
                     // goes on without it, as a browser that never made that call would. One a later step reads from
-                    // is not optional — that step would have nothing to send — so the call goes to the browser.
+                    // is not optional — that step would have nothing to send — unless the session already holds what
+                    // it reads (a one-time bootstrap the page skips on a warm session): then the jar answers too.
                     if n < graph.steps.len() && !graph.feeds_later(n - 1) {
                         eprintln!("   [replay] step {} {} is not one the page makes: skipped, nothing reads it", n + 1, req.url.path());
+                        continue;
+                    }
+                    if n < graph.steps.len() && held_for_later(graph, step, fetch) {
+                        eprintln!("   [replay] step {} {} is not one the page makes: the session holds what later steps read", n + 1, req.url.path());
                         continue;
                     }
                     let loc = step.page_producers.first().map(|p| p.loc.clone()).unwrap_or(Loc::Url);
@@ -1513,6 +1533,46 @@ mod signing_tests {
         // A header the page set is one header, its value: the route's own is replaced, not left in front of it.
         let types: Vec<&str> = sent[0].headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).collect();
         assert_eq!(types, vec!["text/event-stream"], "{:?}", sent[0].headers);
+    }
+
+    /// A one-time bootstrap the page skips on a warm session is not a browser step when the jar already holds what
+    /// later steps read from it: the step is skipped and the jar answers.
+    #[test]
+    fn a_bootstrap_the_session_already_holds_is_not_a_browser_step() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page": "https://shop.example/search",
+            "steps": [
+                { "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/bootstrap", "needs_browser": true,
+                  "page_signed": true,
+                  "page_producers": [{ "loc": { "in": "header", "key": "x-sig" }, "producer": { "script": "https://shop.example/app.js", "at": 1 } }],
+                  "fields": [] },
+                { "exchange": 1, "method": "POST", "status": 200, "url": "https://shop.example/api/target", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "cookie", "key": "w_tuid" }, "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example/bootstrap", "at": { "from": "json", "pointer": "/tuid" } } }] }
+            ]
+        }))
+        .unwrap();
+        struct Skips { seen: RefCell<Vec<String>> }
+        impl Fetch for Skips {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(req.url.path().to_string());
+                Ok(Exchange {
+                    method: "POST".into(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(r#"{"ok":true}"#.into()), response_mime: "application/json".into(),
+                    resource_type: None, main_frame: None,
+                })
+            }
+            fn sign_request(&mut self, _req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                None
+            }
+            fn minted_cookie(&self, name: &str, _host: Option<&str>) -> Option<String> {
+                (name == "w_tuid").then(|| "jar-tuid".into())
+            }
+        }
+        let mut skips = Skips { seen: RefCell::new(vec![]) };
+        replay(&graph, &HashMap::new(), &mut skips).unwrap();
+        assert_eq!(&*skips.seen.borrow(), &["/api/target"], "the bootstrap is skipped; only the target is sent");
     }
 
     /// The page markup the route carries is the first page step's answer: the route's page-derived values read it, and

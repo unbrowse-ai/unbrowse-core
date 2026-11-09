@@ -747,6 +747,9 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     // A walk only loads the page: every call in it the page sent by itself.
     let history = history_of(&guard, walk, &w.url);
     let mut route = route_of(&trace, index, what, &w.url, true, &w.probes, &history)?;
+    // A cookie the walk's own later calls carried is the session's: put it in the jar and name it, so a one-time
+    // bootstrap that set it need not run again. The later step then reads the jar, and the bootstrap is skippable.
+    mint_walked_cookies(&mut route, &trace);
     // One live trial, at learn time: a route whose header the page's code makes is asked with the walk's own value on
     // a different call. A site that answers has not checked that value against the call, so the header is the
     // session's — kept in the jar by name, with no producer and no page. The answer is the proof, never the walk's
@@ -759,6 +762,23 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     }
     drop(guard);
     save_learned(route, who)
+}
+
+/// Every cookie a later step derived from an earlier response, but that the walk's own later call already sent, is the
+/// session's: the walk's request is the proof, so the jar keeps it and the field names it (`Minted`). A one-time
+/// bootstrap (`createTUid`) whose cookie this is then has nothing later reading its response, and replay skips it.
+fn mint_walked_cookies(route: &mut Route, walked: &Trace) {
+    let Some(jar) = unbrowse_learn::client::jar_name(&route.graph) else { return };
+    let cookies = unbrowse_learn::graph::walked_cookies(&mut route.graph, walked);
+    if cookies.is_empty() {
+        return;
+    }
+    let path = store::jar_path(&jar);
+    let mut values: std::collections::BTreeMap<String, String> = store::read_json(&path, &unbrowse_files::JAR);
+    for (k, v) in cookies {
+        values.insert(k, v);
+    }
+    let _ = store::write_json(&path, &unbrowse_files::JAR, &values);
 }
 
 /// Asks the route once with the walked value of every header the page's code makes, on a different call (one input

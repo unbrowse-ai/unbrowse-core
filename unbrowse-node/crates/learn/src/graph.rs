@@ -1240,6 +1240,31 @@ fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Clas
 /// names the header and holds no value of it. Replayed, it is sent as before, from the jar (`Class::Minted`). The
 /// graph stays provisional: what the value is, a second sighting still settles. A header name that carries two
 /// different such values in one graph keeps them where they are, since one jar entry can hold only one.
+/// Every cookie a later step derived from an earlier response, but that the walk's own later call already sent. The
+/// walk repeated the session's value, so the jar keeps it and the field names it (`Minted`). A one-time bootstrap
+/// (`createTUid`) whose cookie this is then has nothing later reading its response, and replay skips it.
+pub fn walked_cookies(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for step in &mut graph.steps {
+        let own = step.exchange;
+        let method = step.method.clone();
+        let url = step.url.clone();
+        let path = url::Url::parse(&url).map(|u| u.path().to_string()).unwrap_or_else(|_| url.split('?').next().unwrap_or_default().to_string());
+        for f in &mut step.fields {
+            let (Class::Derived { origin }, Loc::Cookie(name)) = (&f.class, &f.loc) else { continue };
+            if origin.exchange >= own {
+                continue;
+            }
+            let Some(ex) = trace.exchanges.iter().rev().find(|e| e.method.eq_ignore_ascii_case(&method) && e.url.path() == path) else { continue };
+            let Some(header) = ex.request_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.as_str()) else { continue };
+            let Some((_, value)) = header.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| *k == name.as_str()) else { continue };
+            f.class = Class::Minted { name: name.clone() };
+            out.push((name.clone(), value.to_string()));
+        }
+    }
+    out
+}
+
 pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)> {
     // What the walk sent for each header, across every request it made: a name whose value held is the session's (a
     // bearer token, an API key it kept); one whose value changed per call is the page's to compute — a signature —
