@@ -63,7 +63,11 @@ const lookups = [];
 // The answer is written once the page has been quiet for the settle window, or at the hard cap: a page that signs a
 // moment late is still read, and one that never settles cannot hold the call.
 let settleTimer = null;
-const done = () => { process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups })); process.exit(0); };
+// The scripts the page's own runtime resolved for this signing: the document's boot set, and every chunk or module a
+// loader asked for. A route can keep only what the call touched, and a generator can see the module list it is in.
+const used = [];
+const noteUsed = (url) => { try { if (used.indexOf(url) < 0) used.push(url); } catch (e) {} };
+const done = () => { process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used })); process.exit(0); };
 const arm = () => { if (settleTimer) clearTimeout(settleTimer); settleTimer = setTimeout(done, spec.settleMs); };
 // A page's own code throws: in a promise it never awaited, in a timer, in a callback. That is the page's business, not
 // the end of the answer — the call it already made, or makes after, is still the page's.
@@ -164,12 +168,14 @@ const responseOf = (r) => {
 // classic chunk) registers what it exports on `self`; this is the loader for those. While a chunk is in flight the
 // answer stays open: a slow chunk is not a page that said nothing.
 const doImport = async (what) => {
+  try { noteUsed(String(what)); } catch (e) {}
   if (settleTimer) clearTimeout(settleTimer);
   try { return await chunk(what); } finally { arm(); }
 };
 const chunk = async (what) => {
   let abs = String(what);
   try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
+  noteUsed(abs);
   let src = carried.get(abs);
   if (src == null) {
     const r = await bridge({ method: 'GET', url: abs, headers: {}, body: null });
@@ -194,6 +200,7 @@ const chunk = async (what) => {
 // An ES module chunk: fetched the same way, evaluated as a module with its own dependencies linked through the line.
 const moduleCache = new Map();
 const loadModule = async (abs, src) => {
+  noteUsed(abs);
   if (moduleCache.has(abs)) return moduleCache.get(abs);
   if (settleTimer) clearTimeout(settleTimer);
   if (typeof vm.SourceTextModule !== 'function') throw new Error('import: this runtime has no module support');
@@ -636,6 +643,7 @@ setTimeout(done, spec.settleMs + 4000);
 (async () => {
   for (const s of bootOrder()) {
     try {
+      noteUsed(s.url);
       // `import()` is a keyword a script cannot be parsed with, and `import.meta` a module's. Both become calls this
       // harness answers: the chunk comes over the same line as a fetch, and runs here.
       const body = String(s.body).replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
@@ -869,6 +877,9 @@ pub struct Signed {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+    /// The scripts the page's runtime resolved for this signing: the boot set, the chunks it loaded, the modules it
+    /// linked. Empty when the runtime is too old to say.
+    pub modules: Vec<String>,
 }
 
 /// The request the page's scripts make when booted at `page_url`, read as the answer to `asked`: the call at the same
@@ -990,6 +1001,7 @@ fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, a
             url: url.to_string(),
             headers: headers.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect(),
             body: made.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
+            modules: said.get("modules").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
         })
     })();
     let _ = std::fs::remove_dir_all(&dir);
@@ -1358,6 +1370,7 @@ mod tests {
         let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-sig"), Some("sig-k"), "{:?}", signed.headers);
         assert_eq!(got("x-meta"), Some("https://shop.example/search"));
+        assert!(signed.modules.iter().any(|m| m.ends_with("/producer.js")), "the chunk is traced: {:?}", signed.modules);
     }
 
 
