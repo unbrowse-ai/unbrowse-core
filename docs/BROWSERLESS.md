@@ -337,6 +337,20 @@ keeps its page — a false negative, never a wrong drop. Gate:
 `learn::tests::a_page_signed_step_the_site_answers_without_is_made_plain` (the site's answer is a parameter, so the
 test needs no site).
 
+Two more reasons a call healed when it did not need to, fixed:
+
+- **The page step is answered from the carried markup.** The first step was fetched again on every call, though the
+  route carries `page_html` and only its text-derived values read it. It is now served from that markup when it is
+  not the target, set no cookie, and every later read is text; the route fetches the page only when it needs the
+  live response. A page behind a wall can no longer open a browser on the call.
+- **A wall, a failed browser or a failed transport is reported, not re-learned.** A walk meets the same browser and
+  the same wall; only drift (a moved value, a changed shape) is a walk's to mend.
+
+Measured: the learned Trip route calls in **8.8 s, `browser: false`**, no page fetch and no heal; a plain copy without
+the page's signed request fails at `getCityImageById` with a 403 and returns the error instead of healing. Gates:
+`replay::signing_tests::the_page_the_route_carries_is_not_fetched_again`,
+`client::heal_tests::a_wall_or_a_failed_browser_is_not_a_walk_away`.
+
 Also fixed and gated: **a heal carries the page it boots the scripts on** (`a_heal_keeps_the_page_it_boots_the_scripts_on`).
 A rebuilt chain used to lose `page`/`page_origin`, so a route that drifted fell to the browser even with the producer in
 its scripts — the runner printed "no page on the route".
