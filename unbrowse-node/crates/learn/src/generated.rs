@@ -159,9 +159,12 @@ pub fn verify(program: &str, samples: &[Sample], env: &Environment) -> Verdict {
     if program.trim().is_empty() {
         return Verdict::Failed("the agent proposed no program".into());
     }
-    if samples.len() < 2 {
-        return Verdict::Failed("fewer than two sightings of the value: a program that reproduces one could be a constant".into());
+    if samples.is_empty() {
+        return Verdict::Failed("no sighting of the value to judge a program by".into());
     }
+    // Two sightings are what proves a program; one is what a call can decide. A one-sighting program is never
+    // `Passed` — it could be a constant — but it may still be a candidate.
+    let proven = samples.len() >= 2;
     if hardcodes(program, samples) {
         return Verdict::Failed("the program carries a sighting's own value instead of computing it".into());
     }
@@ -175,7 +178,7 @@ pub fn verify(program: &str, samples: &[Sample], env: &Environment) -> Verdict {
     }
     match crate::sandbox::run_program(program, &sample_context(&perturbed(&samples[0])), &env.fingerprint, &env.storage) {
         Ok(value) if !value.is_empty() => {
-            if differs {
+            if differs || !proven {
                 Verdict::Differs
             } else {
                 Verdict::Passed
@@ -414,6 +417,20 @@ mod tests {
         let program = "function sign(ctx) { return navigator.userAgent + '|' + screen.width + '|' + navigator.hardwareConcurrency + '|' + localStorage.getItem('k'); }";
         let value = crate::sandbox::run_program(program, &serde_json::json!({}), &env.fingerprint, &env.storage).expect("the program runs");
         assert_eq!(value, "WalkedUA/1.0|1234|12|v");
+    }
+
+    /// One sighting cannot prove a program — it could be a constant — so even one that reproduces it is only a
+    /// candidate a call decides.
+    #[test]
+    fn one_sighting_is_a_candidate_never_a_proof() {
+        if !runtime() {
+            eprintln!("no signing runtime on this machine: the one-sighting test is skipped");
+            return;
+        }
+        let sample = sample("https://shop.example/a/12345678", None, "x-12345678");
+        let program = "function sign(ctx) { return 'x-' + ctx.path.split('/').pop(); }";
+        assert_eq!(verify(program, std::slice::from_ref(&sample), &Environment::default()), Verdict::Differs);
+        assert!(matches!(verify("function sign(ctx) { return 'x-12345678'; }", &[sample], &Environment::default()), Verdict::Failed(_)));
     }
 
     #[test]

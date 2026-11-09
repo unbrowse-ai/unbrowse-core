@@ -357,7 +357,7 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
                     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                         eprintln!("   [sign] {name}: {} sightings for a generated program", samples.len());
                     }
-                    if samples.len() >= 2 {
+                    if !samples.is_empty() {
                         let code = producer.as_ref().map(|p| evidence_code(&scripts, p)).filter(|c| !c.is_empty());
                         // A proposal the verifier rejects is repaired, not shipped: the agent is told what the
                         // verifier saw and asked again. A few tries, then the page's own code keeps the value.
