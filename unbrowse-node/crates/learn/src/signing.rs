@@ -133,13 +133,26 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
             let Some(name) = named(&field.loc) else { continue };
             // Before the page's code: the walk's own probe may have shown what its code computed. A recipe carries the
             // computation, not the code — no scripts, no bridge — and is kept only when the value checks out.
-            if let Some(ex) = trace.exchanges.get(step.exchange) {
+            // The step's call in the walk, by what it is: a step's index counts the graph's own trace, and the walk
+            // may hold the same call among assets and pages (the scripts a route needs are assets).
+            let path = url::Url::parse(&step.url).map(|u| u.path().to_string()).unwrap_or_else(|_| step.url.split('?').next().unwrap_or_default().to_string());
+            if let Some(ex) = trace.exchanges.iter().find(|e| e.method == step.method && e.url.path() == path) {
                 if let Some(probe) = probes.iter().find(|p| p.header.eq_ignore_ascii_case(name) && same_call(&p.url, &ex.url)) {
                     let request = crate::replay::Request { method: ex.method.clone(), url: ex.url.clone(), exchange: step.exchange, headers: Vec::new(), body: None };
-                    if let Some(recipe) = fit(&probe.value, &probe.input, &request, ex.request_body.as_deref(), &ex.cookies(), crate::fresh::now_millis() as u64) {
-                        field.class = Class::Recipe { recipe };
-                        found += 1;
-                        continue;
+                    match fit(&probe.value, &probe.input, &request, ex.request_body.as_deref(), &ex.cookies(), crate::fresh::now_millis() as u64) {
+                        Some(recipe) => {
+                            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                eprintln!("   [sign] recipe at {name}: {:?} over {} parts", recipe.algo, recipe.parts.len());
+                            }
+                            field.class = Class::Recipe { recipe };
+                            found += 1;
+                            continue;
+                        }
+                        None => {
+                            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                eprintln!("   [sign] no recipe at {name}: input {} bytes, {} cookies ({}), body {}", probe.input.len(), ex.cookies().len(), ex.cookies().iter().take(4).map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(","), ex.request_body.as_deref().map(str::len).unwrap_or(0));
+                            }
+                        }
                     }
                 }
             }

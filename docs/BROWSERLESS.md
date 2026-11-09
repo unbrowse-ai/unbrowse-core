@@ -305,6 +305,13 @@ header: x-ctx-wclient-req = 14606ea9e6854bf2b97485de48d54245
 md5   : 14606ea9e6854bf2b97485de48d54245
 ```
 
+Measured on a probed walk, fitted offline from the capture and then printed by the node: the flight search's header
+becomes `Recipe { Md5, ";", [Path, Method, Fresh("-{d13}-{d7}"), Cookie GUID, Cookie UBT_VID, "", Cookie _RF1] }`
+(`UNBROWSE_SIGN_DEBUG=1` prints each fit and why a field was not one). Two other computed headers on the same step —
+`w-payload-source` (an SDK payload) and `token` (a session value that should be `Minted`) — still have no recipe, so
+the route still carries the page's scripts for them. One of three producers moved off the page; the other two are the
+next fits.
+
 **Carried, not described.** The recipe is a value in the graph (`Class::Recipe { algo, separator, parts }`), fitted at
 learn from the walk's signing probe and rebuilt at replay from the request as it stands and the session it carries —
 no page, no scripts, no bridge. A part is the call's path, method or body, a cookie by name, a clock reading rendered
