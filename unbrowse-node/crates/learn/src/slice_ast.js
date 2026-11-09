@@ -163,4 +163,22 @@ for (const name of names) {
     break;
   }
 }
-done({ pieces });
+// How the function is called: which variable holds the request (the object of `<x>.headers[...] = …`), where it
+// comes from (`this`, a parameter, or a local alias), and the function's parameters in order.
+let reqExpr = best.node.left.object;
+while (reqExpr && reqExpr.type === 'MemberExpression') reqExpr = reqExpr.object;
+let request = reqExpr && reqExpr.type === 'Identifier' ? reqExpr.name : reqExpr && reqExpr.type === 'ThisExpression' ? 'this' : '';
+let source = request;
+let params = [];
+if (fn) {
+  params = (fn.params || []).map((p) => (p.type === 'Identifier' ? p.name : ''));
+  if (request && request !== 'this' && !params.includes(request)) {
+    walk(fn, (n) => {
+      if (n.type === 'VariableDeclarator' && n.id && n.id.name === request && n.init) {
+        if (n.init.type === 'ThisExpression') source = 'this';
+        else if (n.init.type === 'Identifier') source = n.init.name;
+      }
+    }, []);
+  }
+}
+done({ pieces, call: { request, source, params } });

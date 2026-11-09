@@ -226,11 +226,12 @@ const INSTRUCTION: &str = "The site's own JavaScript computes the request header
 self-contained JavaScript function `function sign(ctx)` that returns that header's value as a string. `ctx` is \
 { method, url, path, pathname, search, host, origin, body, cookies, headers }: cookies and headers are objects keyed \
 by name, body is a string or null. Use only standard JavaScript, Math, JSON, TextEncoder/TextDecoder, atob/btoa, \
-Buffer, and crypto.createHash/createHmac (e.g. crypto.createHash('md5').update(s).digest('hex')). There are NO globals \
-named md5, sha1, sha256, md5sum, hmac, CryptoJS, process, or fetch, and the page code shown is context only: its \
-helper functions and imports are not available by name. You MAY copy functions or module code from the page code \
-verbatim into your program and call them, including obfuscated code: you do not have to understand it, only make it \
-run. The program runs with a page-shaped surface (window, document stubs, screen, navigator, location, localStorage, \
+Buffer, and crypto.createHash/createHmac (e.g. crypto.createHash('md5').update(s).digest('hex')). The runtime provides `md5(text)`, `sha1(text)`, `sha256(text)`, `sha512(text)`, `hmacSha256(key, text)`, \
+`base64(text)`, `base64url(text)` and `hex(text)`: the page's own module calls (`n.md5(x)`) are these. There are NO \
+other globals named md5, sha1, sha256, md5sum, hmac, CryptoJS, process, or fetch, and the page code shown is context \
+only: its helper functions and imports are not available by name. You MAY copy functions or module code from the page \
+code verbatim into your program and call them, including obfuscated code: you do not have to understand it, only \
+make it run. The program runs with a page-shaped surface (window, document stubs, screen, navigator, location, localStorage, \
 sessionStorage, atob/btoa, Buffer) and no network, filesystem, or timers. Do not use randomness. Answer ONLY the \
 function's source, with no sentence before or after it and no markdown fence.";
 
@@ -481,6 +482,32 @@ mod tests {
 
     /// A program that copies page code runs in the page-shaped sandbox: the environment, the DOM surface and the
     /// recorded fingerprint the page's own code had. This is the same harness the page's scripts run in.
+    /// The runtime's primitives are what a page's module calls: a program can name `md5` instead of a bundler
+    /// import.
+    #[test]
+    fn a_program_can_name_the_runtimes_primitives() {
+        if !runtime() {
+            eprintln!("no signing runtime on this machine: the primitives test is skipped");
+            return;
+        }
+        let program = "function sign(ctx) { return md5('ab') + '|' + base64('ab'); }";
+        let value = crate::sandbox::run_program(program, &serde_json::json!({}), &serde_json::Value::Null, &Default::default()).expect("it runs");
+        assert_eq!(value, "187ef4436122d1cc2f40dc2b92f0eba0|YWI=");
+    }
+
+    /// The page-shaped runtime carries the same primitives inside the program's scope, so a copied module's
+    /// `n.md5(x)` can be written as `md5(x)`.
+    #[test]
+    fn a_page_shaped_program_has_the_primitives() {
+        if !runtime() {
+            eprintln!("no signing runtime on this machine: the page-shaped primitives test is skipped");
+            return;
+        }
+        let program = "function sign(ctx) { return md5('ab'); }";
+        let value = crate::sandbox::run_program_on_page(program, &serde_json::json!({}), &serde_json::Value::Null, &Default::default(), "https://shop.example/search", "<html></html>", &[]).expect("it runs");
+        assert_eq!(value, "187ef4436122d1cc2f40dc2b92f0eba0");
+    }
+
     #[test]
     fn a_program_runs_in_the_page_shaped_sandbox() {
         if !runtime() {
