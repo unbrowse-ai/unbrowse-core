@@ -792,6 +792,37 @@ export interface AgentPrimitives {
     };
     result: DoResult;
   };
+  unbrowse_walk: {
+    args: {
+      /** The page to walk, e.g. https://example.com/search?q=rust. */
+      url: string;
+      /** What you want from the page, in plain words: with pick and no what, it names the route. */
+      goal?: string;
+      /** The candidate's index, as the reply names it: keep that candidate as a route. */
+      pick?: number;
+      /** Your words for what the picked call is (e.g. 'the flight list'); defaults to goal. */
+      what?: string;
+      /** The walk's session, to read a walk you already made in this session rather than walking again. */
+      session?: string;
+    };
+    result: {
+      walk: string;
+      url: string;
+      site: string;
+      candidates: {
+        index: number;
+        method: string;
+        host: string;
+        path: string;
+        status: number;
+        bytes: number;
+        keys: string[];
+        page: boolean;
+      }[];
+      /** The route kept from pick, as unbrowse_do's route. */
+      route?: Record<string, unknown>;
+    };
+  };
   unbrowse_browse: {
     args: {
       /** The command and its arguments, e.g. ["open", "https://example.com"], ["snapshot", "-i"], ["fill", "@e4", "hello"] */
@@ -912,6 +943,7 @@ export type PrimitiveSpec = {
 export const PRIMITIVES = {
   unbrowse_search: { tool: "unbrowse_search", method: "GET", path: "/v1/routes", renamed: [{ http: "q", tool: "query" }], args: ["query"], required: [], sdk: ["search"], cli: "search" },
   unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "fields", "goal", "inputs", "pages", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
+  unbrowse_walk: { tool: "unbrowse_walk", method: "POST", path: "/v1/walk", renamed: [], args: ["goal", "pick", "session", "url", "what"], required: ["url"], sdk: ["walk"], cli: "walk" },
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_open: { tool: "unbrowse_open", method: "GET", path: "/v1/open", renamed: [{ http: "q", tool: "link" }], args: ["link"], required: ["link"], sdk: ["open"], cli: "open" },

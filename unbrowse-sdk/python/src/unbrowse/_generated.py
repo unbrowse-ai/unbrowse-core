@@ -1484,6 +1484,45 @@ class VoteCommitted(TypedDict):
     salt: str
 
 
+class _WalkArgsRequired(TypedDict):
+    url: str
+    """The page to walk, e.g. https://example.com/search?q=rust."""
+
+
+class WalkArgs(_WalkArgsRequired, total=False):
+    goal: str
+    """What you want from the page, in plain words: with pick and no what, it names the route."""
+    pick: int
+    """The candidate's index, as the reply names it: keep that candidate as a route."""
+    what: str
+    """Your words for what the picked call is (e.g. 'the flight list'); defaults to goal."""
+    session: str
+    """The walk's session, to read a walk you already made in this session rather than walking again."""
+
+
+class _WalkResultRequired(TypedDict):
+    walk: str
+    url: str
+    site: str
+    candidates: List[WalkResultCandidatesItem]
+
+
+class WalkResult(_WalkResultRequired, total=False):
+    route: Dict[str, Any]
+    """The route kept from pick, as unbrowse_do's route."""
+
+
+class WalkResultCandidatesItem(TypedDict):
+    index: int
+    method: str
+    host: str
+    path: str
+    status: int
+    bytes: int
+    keys: List[str]
+    page: bool
+
+
 class Wallet(TypedDict):
     address: str
     chain_id: int
@@ -1594,6 +1633,7 @@ ShareStanding = Union[ShareStandingListed, ShareStandingLocal, ShareStandingUnsp
 PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_search": {"tool": "unbrowse_search", "method": "GET", "path": "/v1/routes", "renamed": [{"http": "q", "tool": "query"}], "args": ["query"], "required": [], "sdk": ["search"], "cli": "search"},
     "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "fields", "goal", "inputs", "pages", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
+    "unbrowse_walk": {"tool": "unbrowse_walk", "method": "POST", "path": "/v1/walk", "renamed": [], "args": ["goal", "pick", "session", "url", "what"], "required": ["url"], "sdk": ["walk"], "cli": "walk"},
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},

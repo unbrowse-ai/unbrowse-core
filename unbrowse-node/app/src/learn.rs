@@ -206,7 +206,7 @@ fn follow(path: &Path, walk: &str, site: &str, page: Option<&str>, done: &Atomic
     }
 }
 
-fn walk_id(url: &str) -> String {
+pub fn walk_id(url: &str) -> String {
     let h = Keccak256::digest(format!("{url}{}", store::now()).as_bytes());
     hex::encode(&h[..6])
 }
@@ -216,6 +216,21 @@ fn walk_id(url: &str) -> String {
 #[cfg(test)]
 pub fn walk(walks: &Walks, url: &str) -> Result<WalkView, String> {
     walk_as(walks, url, &walk_id(url), "You", &no_eye)
+}
+
+/// The candidates a walk already made, as the owner and the agent saw them, without walking again: an agent picks
+/// from the list it was shown, not from a fresh walk whose indexes moved.
+pub fn view(walks: &Walks, id: &str) -> Option<WalkView> {
+    let guard = walks.0.locked();
+    let w = guard.get(id)?;
+    let host = url::Url::parse(&w.url).ok()?.host_str()?.to_string();
+    Some(view_of(id, &w.url, &site_of(&host), &w.trace, 0))
+}
+
+/// Keeps candidate `index` (the exchange index a [`WalkView`] names) as a route, named `what`: the agent's pick, with
+/// its own words for what the call is.
+pub fn keep_candidate(walks: &Walks, walk: &str, index: usize, what: &str, who: &str) -> Result<Route, String> {
+    keep_as(walks, walk, index, what, &[], who, true)
 }
 
 /// The walk, for `who`, reporting what the browser sees to `eye` as it goes.

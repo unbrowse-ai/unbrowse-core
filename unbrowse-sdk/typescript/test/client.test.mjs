@@ -499,6 +499,7 @@ test("every primitive the node has is reachable from the SDK", async () => {
   // How to call each SDK method once; browser() opens nothing until it's used, so it's reached through browse().
   const calls = {
     search: () => node.search("x"),
+    walk: () => node.walk("https://hn.algolia.com/?q=x"),
     open: () => node.open("unbrowse://example.com"),
     do: () => node.do("search HN stories", { url: "https://hn.algolia.com/?q=x" }),
     browse: () => node.browse(["snapshot"]),

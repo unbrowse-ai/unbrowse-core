@@ -10,6 +10,7 @@ tags: [web, browser, api]
 provides_tools:
   - unbrowse_search
   - unbrowse_do
+  - unbrowse_walk
   - unbrowse_browse
   - unbrowse_logins
   - unbrowse_open

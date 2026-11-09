@@ -480,6 +480,7 @@ class ClientTest(unittest.TestCase):
         node = self.node()
         calls = {
             "search": lambda: node.search("x"),
+            "walk": lambda: node.walk("https://hn.algolia.com/?q=x"),
             "open": lambda: node.open("unbrowse://example.com"),
             "do": lambda: node.do("search HN stories", url="https://hn.algolia.com/?q=x"),
             "browse": lambda: node.browse(["snapshot"]),
