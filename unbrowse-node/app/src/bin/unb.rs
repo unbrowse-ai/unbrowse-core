@@ -100,6 +100,7 @@ fn request(args: &[String]) -> Option<Req> {
             Req::Post("/v1/browse".into(), json!({ "do": steps, "site": site, "goal": goal, "session": session }))
         }
         Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
+        Some("inspect") if args.len() >= 2 => Req::Get(format!("/v1/routes/{}/inspect", args[1]), None),
         Some("walk") if args.len() >= 2 => {
             let mut goal = String::new();
             let mut pick = None;

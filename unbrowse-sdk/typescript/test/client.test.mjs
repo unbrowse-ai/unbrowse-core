@@ -500,6 +500,7 @@ test("every primitive the node has is reachable from the SDK", async () => {
   const calls = {
     search: () => node.search("x"),
     walk: () => node.walk("https://hn.algolia.com/?q=x"),
+    inspect: () => node.inspect("hn-search"),
     open: () => node.open("unbrowse://example.com"),
     do: () => node.do("search HN stories", { url: "https://hn.algolia.com/?q=x" }),
     browse: () => node.browse(["snapshot"]),

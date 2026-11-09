@@ -689,6 +689,24 @@ class ImportSessionResult(TypedDict):
     cookies: int
 
 
+class InspectArgs(TypedDict):
+    route_id: str
+    """The route, by the id unbrowse_do, unbrowse_call or unbrowse_walk named."""
+
+
+class InspectResult(TypedDict):
+    route: Dict[str, Any]
+    browser: bool
+    scripts: InspectResultScripts
+    steps: List[Dict[str, Any]]
+    describe: str
+
+
+class InspectResultScripts(TypedDict):
+    count: int
+    bytes: int
+
+
 class _JudgeArgsRequired(TypedDict):
     route_id: str
     """The route, by the id the unbrowse_do or unbrowse_call reply named (route.id, or route_failed.route_id)."""
@@ -1638,6 +1656,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
+    "unbrowse_inspect": {"tool": "unbrowse_inspect", "method": "GET", "path": "/v1/routes/{id}/inspect", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["route_id"], "required": ["route_id"], "sdk": ["inspect"], "cli": "inspect"},
     "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "fields", "intent", "report", "route_id", "url", "verdict", "what", "why", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_verify_candidates": {"tool": "unbrowse_verify_candidates", "method": "GET", "path": "/v1/verify", "renamed": [], "args": [], "required": [], "sdk": ["candidates"], "cli": "verify-candidates"},
     "unbrowse_verify": {"tool": "unbrowse_verify", "method": "POST", "path": "/v1/verify", "renamed": [], "args": ["amount", "entry", "route"], "required": ["route", "entry", "amount"], "sdk": ["verify"], "cli": "verify"},

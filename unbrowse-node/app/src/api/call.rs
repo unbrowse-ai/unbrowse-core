@@ -2,6 +2,70 @@
 
 use super::*;
 
+/// A route's values, for an agent to read before it calls or changes it: each step, each field's class and where the
+/// value comes from, whether a step needs a browser, the scripts it carries, and the graph's own description. Nothing
+/// is called and nothing is paid; no value is revealed, only its class and where it came from.
+pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
+    use unbrowse_learn::graph::Class;
+    let route = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
+    let class = |c: &Class| -> &'static str {
+        match c {
+            Class::Input { .. } => "input",
+            Class::Constant { .. } => "constant",
+            Class::Derived { .. } => "derived",
+            Class::Piece { .. } => "piece",
+            Class::Computed => "computed",
+            Class::Script { .. } => "script",
+            Class::Recipe { .. } => "recipe",
+            Class::Generated { .. } => "generated",
+            Class::Minted { .. } => "minted",
+            Class::Unconfirmed { .. } => "unconfirmed",
+            Class::Fresh { .. } => "fresh",
+            Class::File { .. } => "file",
+        }
+    };
+    let mut steps = Vec::new();
+    for (n, s) in route.graph.steps.iter().enumerate() {
+        let fields: Vec<Value> = s
+            .fields
+            .iter()
+            .map(|f| {
+                let mut v = json!({ "loc": f.loc, "class": class(&f.class) });
+                match &f.class {
+                    Class::Input { name, secret, optional, .. } => v["input"] = json!({ "name": name, "secret": secret, "optional": optional }),
+                    Class::Minted { name } => v["name"] = json!(name),
+                    Class::Derived { origin } => v["from_exchange"] = json!(origin.exchange),
+                    Class::Script { producer } => v["producer"] = json!({ "script": producer.script, "at": producer.at }),
+                    Class::Recipe { recipe } => v["recipe"] = json!({ "algo": recipe.algo, "parts": recipe.parts.len() }),
+                    Class::Generated { program, evidence } => {
+                        v["evidence"] = json!(evidence);
+                        v["program_bytes"] = json!(program.len());
+                    }
+                    Class::Unconfirmed { .. } => v["provisional"] = json!(true),
+                    _ => {}
+                }
+                v
+            })
+            .collect();
+        steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "fields": fields }));
+    }
+    Ok(json!({
+        "route": {
+            "id": route.id,
+            "site": route.site,
+            "what": route.what,
+            "method": route.method,
+            "path": route.path,
+            "steps": route.steps,
+            "inputs": route.inputs.iter().map(|i| json!({ "name": i.name, "kind": i.kind(), "secret": i.secret, "optional": i.optional })).collect::<Vec<_>>(),
+        },
+        "browser": route.graph.steps.iter().any(|s| s.needs_browser),
+        "scripts": { "count": route.graph.scripts.len(), "bytes": route.graph.scripts.iter().map(|s| s.body.len()).sum::<usize>() },
+        "steps": steps,
+        "describe": route.graph.describe(),
+    }))
+}
+
 /// Calls route `id`, or another contributor's entry by its id, at once: nothing waits for the owner. A network entry
 /// whose body this node fetched before runs from that copy, with no new payment (R3.12); else its body is fetched and
 /// its fee paid by the node, within the key's cap and the owner's per-fetch maximum (`call_entry`).

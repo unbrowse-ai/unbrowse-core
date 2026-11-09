@@ -297,6 +297,12 @@ class UnbrowseNode:
         """Stakes ``amount`` UNB of the owner's bond on ``route`` and checks it through ``entry``; 0 takes it off."""
         return self._primitive("unbrowse_verify", {"route": route, "entry": entry, "amount": amount})
 
+    def inspect(self, route_id: str) -> Dict[str, Any]:
+        """A route's values before you call or change it: each step, each field's class and where it comes from,
+        whether a step needs a browser, the scripts the route carries, and its own description. Nothing is called and
+        nothing is paid; no value is shown, only its class and where it came from."""
+        return self._primitive("unbrowse_inspect", {"route_id": route_id})
+
     def search(self, query: str = "") -> List[Route]:
         """Routes for what you want, by plain words or the site's name.
 
