@@ -671,7 +671,7 @@ pub fn compact(graph: &mut Graph, target: &crate::graph::Step) -> Option<Compact
     let settle = crate::sandbox::settle_ms();
     let mut run = |set: &[Script]| {
         let bundle: crate::sandbox::Bundle = set.iter().map(|s| (s.url.clone(), s.body.clone())).collect();
-        crate::sandbox::sign_in(Some(&program), settle, &bundle, &page, &asked, "", &crate::sandbox::Storage::default(), &html, &serde_json::Value::Null, &answers, None).is_some()
+        crate::sandbox::sign_in(Some(&program), settle, &bundle, &page, &asked, "", &crate::sandbox::Storage::default(), &html, &serde_json::Value::Null, &answers, None, false).is_some()
     };
     let before = graph.scripts.len();
     let before_bytes: usize = graph.scripts.iter().map(|s| s.body.len()).sum();

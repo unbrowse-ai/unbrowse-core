@@ -465,12 +465,21 @@ const qa = (sel) => tags.filter((t) => matches(t, sel)).map(elementOf);
 // this, over the same line as its fetches, in the page's own context.
 const runScript = async (node) => {
   const src = node && (node.src || node.getAttribute && node.getAttribute('src'));
-  if (!src) return;
+  const text = node ? String(node.textContent != null ? node.textContent : (node.text != null ? node.text : '')) : '';
+  if (!src && !text) return;
   try {
-    await doImport(src);
-    node.readyState = 'complete';
-    if (typeof node.onload === 'function') { try { node.onload({ type: 'load', target: node }); } catch (e) {} }
-    node.dispatchEvent({ type: 'load' });
+    if (src) {
+      await doImport(src);
+    } else {
+      // A script the page's code writes itself (a JSONP-style boot, a module it builds): its text is the program.
+      const body = text.replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
+      vm.runInContext(body, g, { filename: String(node.id || 'inline:script'), timeout: spec.scriptMs });
+    }
+    try { node.readyState = 'complete'; } catch (_) {}
+    const load = { type: 'load', target: node };
+    if (typeof node.onload === 'function') { try { node.onload(load); } catch (_) {} }
+    // A real DOM's `dispatchEvent` wants its own Event; the page's loader may listen either way.
+    try { node.dispatchEvent(new g.Event('load')); } catch (_) { try { node.dispatchEvent(load); } catch (__) {} }
   } catch (e) {
     if (typeof node.onerror === 'function') { try { node.onerror({ type: 'error', target: node, message: String((e && e.message) || e) }); } catch (_) {} }
   }
@@ -624,7 +633,8 @@ let g = {
 g.window = g; g.self = g; g.globalThis = g; g.top = g; g.parent = g; g.frames = g; g.document.defaultView = g;
 if (HD) {
   try {
-    const w = new HD.Window({ url: spec.pageUrl });
+    // The DOM only: this harness runs the page's scripts itself, so happy-dom must not evaluate or fetch any.
+    const w = new HD.Window({ url: spec.pageUrl, settings: { enableJavaScriptEvaluation: false, disableJavaScriptFileLoading: true, disableCSSFileLoading: true } });
     w.document.write(spec.html || '');
     w.fetch = g.fetch;
     w.XMLHttpRequest = g.XMLHttpRequest;
@@ -644,31 +654,80 @@ if (HD) {
       if (!(k in w)) { try { w[k] = g[k]; } catch (e) {} }
     }
     w.crypto = g.crypto; w.Buffer = g.Buffer; w.console = g.console;
-    // A chunk the page's own loader inserts must run here too: happy-dom has no execution, and its nodes are not the
-    // harness stubs whose `appendChild` runs a script. Watch the real nodes for a script with a source.
+    // happy-dom is the DOM here, never a second loader. Its own script loader starts a fetch for every script the
+    // page's code inserts and fires `error` on it, which a webpack chunk reads as a failed load before this harness's
+    // own load can land ("Loading chunk failed"). So a script the page's code creates is a harness node: the page sets
+    // properties on it, appending it runs it over this harness's line in this same context, and happy-dom never sees a
+    // source, so it never fetches one.
     const kick = (node) => {
       try {
-        if (node && String(node.tagName || '').toUpperCase() === 'SCRIPT' && node.src && !node.__ub_loaded) {
+        if (node && String(node.tagName || '').toUpperCase() === 'SCRIPT' && !node.__ub_loaded) {
           node.__ub_loaded = true;
           setTimeout(() => runScript(node), 0);
         }
       } catch (e) {}
     };
+    const scriptNode = () => {
+      const attrs = new Map();
+      const listeners = {};
+      const node = {
+        __ub_script: true, tagName: 'SCRIPT', nodeName: 'SCRIPT', nodeType: 1, readyState: 'loading',
+        async: false, defer: false, type: 'text/javascript', charset: '', nonce: '', crossOrigin: null,
+        integrity: '', referrerPolicy: '', noModule: false, textContent: '', text: '', innerHTML: '',
+        parentNode: null, ownerDocument: w.document, isConnected: false,
+        setAttribute(n, v) { const k = String(n).toLowerCase(); if (k === 'src') { this.src = v; return; } attrs.set(k, String(v)); },
+        getAttribute(n) { const k = String(n).toLowerCase(); if (k === 'src') return this._src || null; return attrs.has(k) ? attrs.get(k) : null; },
+        removeAttribute(n) { const k = String(n).toLowerCase(); if (k === 'src') this._src = ''; else attrs.delete(k); },
+        hasAttribute(n) { const k = String(n).toLowerCase(); return k === 'src' ? !!this._src : attrs.has(k); },
+        addEventListener(t, f) { (listeners[t] || (listeners[t] = [])).push(f); },
+        removeEventListener(t, f) { const l = listeners[t]; if (l) { const i = l.indexOf(f); if (i >= 0) l.splice(i, 1); } },
+        dispatchEvent(ev) { const l = listeners[ev && ev.type]; if (l) for (const f of l.slice()) { try { f(ev); } catch (e) {} } return true; },
+        remove() { const p = this.parentNode; this.parentNode = null; this.isConnected = false; if (p && p.removeChild) { try { p.removeChild(this); } catch (e) {} } },
+        cloneNode() { return scriptNode(); },
+      };
+      Object.defineProperty(node, 'src', {
+        configurable: true,
+        get() { return this._src || ''; },
+        set(v) { const s = String(v == null ? '' : v); try { this._src = new URL(s, spec.pageUrl).href; } catch (e) { this._src = s; } kick(node); },
+      });
+      return node;
+    };
+    // The page's code creates its script tags through the document: hand it a harness node, not a happy-dom element.
+    // `createElement` sits on the document's own class, which is not the `Document` the window exports; find the
+    // prototype that owns it rather than assume.
+    try {
+      let p = w.document;
+      while (p) {
+        const d = Object.getOwnPropertyDescriptor(p, 'createElement');
+        if (d && typeof d.value === 'function') {
+          const make = d.value;
+          Object.defineProperty(p, 'createElement', {
+            configurable: true, writable: true,
+            value: function (tag, opts) {
+              if (String(tag).toLowerCase() === 'script') return scriptNode();
+              return make.call(this, tag, opts);
+            },
+          });
+          break;
+        }
+        p = Object.getPrototypeOf(p);
+      }
+    } catch (e) {}
     for (const proto of [w.Node && w.Node.prototype, w.HTMLElement && w.HTMLElement.prototype]) {
       if (!proto || !proto.appendChild) continue;
       const append = proto.appendChild;
-      proto.appendChild = function (child) { const r = append.call(this, child); kick(child); return r; };
+      proto.appendChild = function (child) {
+        if (child && child.__ub_script) { child.parentNode = this; child.isConnected = true; kick(child); return child; }
+        const r = append.call(this, child); kick(child); return r;
+      };
       if (proto.insertBefore) {
         const insert = proto.insertBefore;
-        proto.insertBefore = function (child, ref) { const r = insert.call(this, child, ref); kick(child); return r; };
+        proto.insertBefore = function (child, ref) {
+          if (child && child.__ub_script) { child.parentNode = this; child.isConnected = true; kick(child); return child; }
+          const r = insert.call(this, child, ref); kick(child); return r;
+        };
       }
     }
-    // A loader may set `src` and append in either order: watch the script element's own source too.
-    try {
-      const proto = w.HTMLScriptElement && w.HTMLScriptElement.prototype;
-      const d = proto && Object.getOwnPropertyDescriptor(proto, 'src');
-      if (d && d.set) Object.defineProperty(proto, 'src', { configurable: true, get: d.get, set(v) { d.set.call(this, v); kick(this); } });
-    } catch (e) {}
     w.window = w; w.self = w; w.globalThis = w; w.top = w; w.parent = w; w.frames = w;
     w.document.defaultView = w;
     g = w;
@@ -686,6 +745,7 @@ const bootOrder = () => {
   for (const s of scripts) { try { byUrl.set(new URL(s.url, spec.pageUrl).href, s.body); } catch (e) { byUrl.set(s.url, s.body); } }
   const list = [];
   const seen = new Set();
+  let named = false;
   for (const t of tags) {
     if (t.tag !== 'script') continue;
     // A block the page carries as data (`application/json`, `application/ld+json`, a template) is not executed by a
@@ -696,12 +756,20 @@ const bootOrder = () => {
     if (t.attrs.src) {
       let abs = String(t.attrs.src);
       try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
-      if (byUrl.has(abs) && !seen.has(abs)) { seen.add(abs); list.push({ url: abs, body: byUrl.get(abs) }); }
+      if (byUrl.has(abs) && !seen.has(abs)) { seen.add(abs); named = true; list.push({ url: abs, body: byUrl.get(abs) }); }
     } else if (t.close < spec.html.length && spec.html.slice(t.end, t.close).trim()) {
       list.push({ url: 'inline:' + list.length, body: spec.html.slice(t.end, t.close) });
     }
   }
-  for (const [url, body] of byUrl) if (!seen.has(url)) list.push({ url, body });
+  // A script the document does not name is a lazy chunk, and a browser runs it only when the page asks for it. Run it
+  // at boot and the page's own router finds it already registered, resolves it synchronously, and evaluates a module
+  // out of its dependency order (a circular import then reads a binding before initialization). The page's loader
+  // asks for it through `runScript` when it needs it. A program-shaped run is the exception: its scripts are the
+  // evidence it was built from (`bootAll`), not a page's live chunk graph, so every one of them runs.
+  // A document that names none of the bundle's scripts is the bundle itself (a test's page, a program's evidence):
+  // there is nothing else to run, so run all of it. A document that names some is a live page, and the rest is its
+  // own lazy graph, which its loader asks for when it needs it.
+  if (spec.bootAll || !named) for (const [url, body] of byUrl) if (!seen.has(url)) list.push({ url, body });
   return list;
 };
 vm.createContext(g);
@@ -781,7 +849,7 @@ pub fn run_program_on_page_many(program: &str, samples: &[serde_json::Value], fi
     let mut bundle: Bundle = scripts.iter().cloned().collect();
     bundle.push((format!("{origin}{path}"), body));
     let asked = Request { method: "POST".into(), url: format!("{origin}{path}").parse().map_err(|e: url::ParseError| e.to_string())?, exchange: 0, headers: vec![], body: None };
-    let signed = sign_in(Some(&runtime), settle_ms(), &bundle, page_url, &asked, "", storage, html, fingerprint, answers, None)
+    let signed = sign_in(Some(&runtime), settle_ms(), &bundle, page_url, &asked, "", storage, html, fingerprint, answers, None, true)
         .ok_or_else(|| "the page sandbox made no generated call".to_string())?;
     if !signed.values.is_empty() {
         return Ok(signed.values);
@@ -986,27 +1054,27 @@ pub type Net<'a> = dyn FnMut(&Request) -> Result<crate::trace::Exchange, String>
 /// the session): a bundle that keeps its key or a nonce there reads it back here.
 #[allow(clippy::too_many_arguments)]
 pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<Signed> {
-    run(runtime().as_deref(), settle_ms(), bundle, page_url, asked, cookies, storage, html, fingerprint, answers, net)
+    run(runtime().as_deref(), settle_ms(), bundle, page_url, asked, cookies, storage, html, fingerprint, answers, net, false)
 }
 
 /// The same, in a named runtime with the page's scripts given `settle_ms` to boot: the seam tests use it directly so
 /// no test has to change the process's environment under another.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<Signed> {
-    sign_in(program, settle_ms, bundle, page_url, asked, cookies, storage, html, fingerprint, &[], net)
+    sign_in(program, settle_ms, bundle, page_url, asked, cookies, storage, html, fingerprint, &[], net, false)
 }
 
 /// The same with the answers the walk's page read, so a bundle boots on its own data layer without a network: the
 /// seam a route's compaction uses to boot a page the way a call would.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sign_in(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<Signed> {
-    run(program, settle_ms, bundle, page_url, asked, cookies, storage, html, fingerprint, answers, net)
+pub(crate) fn sign_in(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>, boot_all: bool) -> Option<Signed> {
+    run(program, settle_ms, bundle, page_url, asked, cookies, storage, html, fingerprint, answers, net, boot_all)
 }
 
 /// The run itself: the page's scripts (and nothing else) see the state the walk left them, plus the answers the page
 /// read, so its data path boots without a network or a rendered page.
 #[allow(clippy::too_many_arguments)]
-fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>) -> Option<Signed> {
+fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>, boot_all: bool) -> Option<Signed> {
     let program = program?;
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1027,6 +1095,7 @@ fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, a
             "netPort": port,
             "netToken": token,
             "answers": answers,
+            "bootAll": boot_all,
             "settleMs": settle_ms,
             "scriptMs": script_ms().min(settle_ms),
         });
@@ -1610,7 +1679,7 @@ mod tests {
         }];
         let asked = request("POST", "https://shop.example/api/search", Some("{}"));
         let mut net = |_r: &Request| -> Result<crate::trace::Exchange, String> { Err("the line is not used".into()) };
-        let signed = run(Some("node"), 600, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, &answers, Some(&mut net)).expect("the page's signed call");
+        let signed = run(Some("node"), 600, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, &answers, Some(&mut net), false).expect("the page's signed call");
         let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-sig"), Some("cfg-1"));
         assert_eq!(got("x-cid"), Some("cid-9"));
