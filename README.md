@@ -153,8 +153,9 @@ The architecture, with diagrams of the pipeline, keys, peer network and payments
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); what each action costs and where the money goes is in
 [docs/MONEY.md](docs/MONEY.md). The two repository-wide guides sit at the root: [AGENTS.md](AGENTS.md) explains the pipeline and the rules learned
 building it; [CLAUDE.md](CLAUDE.md) adds the one rule every change follows — fixes are general, never written for one
-site. CI runs every directory's tests ([.github/workflows/ci.yml](.github/workflows/ci.yml)); every commit on `main`
-that passes is released with a semantic version ([CONTRIBUTING.md](CONTRIBUTING.md#releases)).
+site. CI runs every directory's tests ([.github/workflows/ci.yml](.github/workflows/ci.yml)); work lands on `staging`,
+is cut into `release/X.Y` branches and ships to `main` as tagged semantic versions
+([CONTRIBUTING.md](CONTRIBUTING.md#branches-and-releases)).
 
 ## Usage telemetry
 

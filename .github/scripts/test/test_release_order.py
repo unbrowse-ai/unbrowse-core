@@ -1,5 +1,5 @@
-"""The order of a release's jobs (REL-02): a tag and a GitHub release say a version is out, and the next run reads its
-version from the tag, so nothing is tagged before npm has the release.
+"""The order of a release's jobs (REL-02): a GitHub release says a version is out, so none is made before npm has the
+release.
 
     python3 -m unittest discover -s .github/scripts/test -p 'test_*.py'
 """
@@ -23,11 +23,11 @@ class ReleaseOrder(unittest.TestCase):
     def setUp(self):
         self.jobs = yaml.safe_load(RELEASE.read_text())["jobs"]
 
-    def test_nothing_is_tagged_before_npm_has_the_release(self):
+    def test_no_github_release_before_npm_has_the_release(self):
         self.assertIn("npm", needs(self.jobs, "release"))
         self.assertNotIn("release", needs(self.jobs, "npm"))
 
-    def test_only_the_last_job_makes_a_tag(self):
+    def test_only_the_last_job_makes_a_github_release(self):
         making = [name for name, job in self.jobs.items() if any("gh release create" in s.get("run", "") for s in job.get("steps", []))]
         self.assertEqual(making, ["release"])
 

@@ -1,12 +1,12 @@
-# When the node's API changes on main, the generator rewrites the SDKs' typed layers and the window's command lists
+# When the node's API changes on staging, the generator rewrites the SDKs' typed layers and the window's command lists
 # (unbrowse-sdk/codegen/generate.py), and Claude drafts what a generator can't: a friendlier method where a new
 # primitive or command deserves one, the READMEs' tables, and the unbrowse skill. It opens a pull request for a
-# person to review; nothing it does lands on main by itself.
+# person to review; nothing it does lands on staging by itself.
 name: SDK polish
 
 on:
   push:
-    branches: [main]
+    branches: [staging]
     paths:
       - unbrowse-node/agent-api.json
   workflow_dispatch:
@@ -35,7 +35,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
-        run: gh workflow run sdk-polish.yml --repo "$GITHUB_REPOSITORY" --ref main -f before="$BEFORE"
+        run: gh workflow run sdk-polish.yml --repo "$GITHUB_REPOSITORY" --ref staging -f before="$BEFORE"
 
   polish:
     if: github.event_name == 'workflow_dispatch'
@@ -76,7 +76,7 @@ jobs:
           # The hand-over's dispatch runs as the github-actions bot; the action refuses a bot's run otherwise.
           allowed_bots: github-actions
           prompt: |
-            The node's machine-readable API, unbrowse-node/agent-api.json, changed on main (commit ${{ github.sha }}).
+            The node's machine-readable API, unbrowse-node/agent-api.json, changed on staging (commit ${{ github.sha }}).
             The generator (unbrowse-sdk/codegen/generate.py) has already rewritten the files it owns:
             unbrowse-sdk/typescript/src/generated.ts and unbrowse-sdk/python/src/unbrowse/_generated.py. Those files
             are the generator's: never edit them by hand.
@@ -105,7 +105,7 @@ jobs:
                `python -m unittest discover -s unbrowse-sdk/python/tests -t unbrowse-sdk/python/tests`,
                `python unbrowse-sdk/codegen/generate.py --check` and `python3 integrations/check.py`.
             5. `git checkout -b sdk-polish/<short sha>`, commit (no Co-Authored-By or "Generated with" trailers),
-               `git push origin sdk-polish/<short sha>`, and open a pull request against main with `gh pr create`,
+               `git push origin sdk-polish/<short sha>`, and open a pull request against staging with `gh pr create --base staging`,
                saying what changed in the spec and what you added for it. You can't push anywhere else. If nothing
                needs a hand-written change and the generator changed nothing, open no pull request and say why.
           claude_args: >-

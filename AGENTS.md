@@ -119,7 +119,7 @@ finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
   never as an arm of its own: `owner()` runs it from there and the manifest carries it. Its entry says what it takes
   and what it answers (named types in `apischema.rs`). Then rewrite `agent-api.json` the same way.
 - **Generated files are never edited by hand.** `unbrowse-sdk/codegen/generate.py` writes the SDKs' typed layers
-  (`typescript/src/generated.ts`, `python/src/unbrowse/_generated.py`) from `agent-api.json`: run it after rewriting the manifest (CI runs `--check`). On main, the SDK polish workflow drafts the
+  (`typescript/src/generated.ts`, `python/src/unbrowse/_generated.py`) from `agent-api.json`: run it after rewriting the manifest (CI runs `--check`). On staging, the SDK polish workflow drafts the
   hand-written follow-ups (friendlier methods, READMEs, the skill) as a pull request.
 
 - **One identity end to end.** The browser mints under the same user agent the
@@ -136,6 +136,17 @@ finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
   go before the calls whose answers assume that state.
 - **Pages are the browser's job; calls are the node's.** A route is the site's
   API surface. The goal page is kept only when the goal is a page.
+
+## Branching rules (mandatory)
+
+- Never push directly to main, staging, or release/*. Always open a PR.
+- New work: branch from staging, PR into staging.
+- Never branch from main. Never merge main into anything.
+- release/* branches are feature-locked: only `fix:` PRs.
+- A fix merged into release/X.Y must be cherry-picked to staging in its own PR, titled "fix: ... (from release/X.Y)".
+- Only a release/* branch may be PR'd into main. Do not open PRs into main unless explicitly asked to ship a release.
+
+CONTRIBUTING.md ("Branches and releases") says how each branch releases.
 
 ## Review: when to ping steefpls
 

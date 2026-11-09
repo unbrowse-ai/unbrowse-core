@@ -3,8 +3,10 @@
 name: CI
 
 on:
+  # The three long-lived branches (CONTRIBUTING.md, "Branches and releases"): a push to staging or a release branch that
+  # passes here is what release.yml releases.
   push:
-    branches: [main]
+    branches: [main, staging, "release/**"]
   pull_request:
   workflow_dispatch:
 
