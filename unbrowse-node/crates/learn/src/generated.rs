@@ -46,12 +46,24 @@ pub struct Evidence {
     /// Who proposed the program, and a hash of the evidence it was given (so a route says what it was made from).
     pub proposed_by: String,
     pub evidence_hash: String,
+    /// Whether the program reproduced the walk's own values. One that did not still ships when a call the site answers
+    /// proves its value is accepted (`learn`'s trial); a shared route carries it as the browser's either way.
+    #[serde(default = "reproduced")]
+    pub exact: bool,
+}
+
+fn reproduced() -> bool {
+    true
 }
 
 /// Whether a program may ship.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
+    /// It rebuilt every sighting, and still answers an input it never saw: no call is needed to trust it.
     Passed,
+    /// It ran on every sighting but its values differ from the walk's — a page encoder seeded by the browser, say. Only
+    /// a call the site answers can decide whether such a value is accepted, so the learner tries it.
+    Differs,
     Failed(String),
 }
 
@@ -141,15 +153,22 @@ pub fn verify(program: &str, samples: &[Sample]) -> Verdict {
     if hardcodes(program, samples) {
         return Verdict::Failed("the program carries a sighting's own value instead of computing it".into());
     }
+    let mut differs = false;
     for (n, sample) in samples.iter().enumerate() {
         match crate::sandbox::run_program(program, &sample_context(sample)) {
             Ok(value) if value == sample.expected => {}
-            Ok(_) => return Verdict::Failed(format!("did not reproduce sighting {} of {}", n + 1, samples.len())),
+            Ok(_) => differs = true,
             Err(why) => return Verdict::Failed(format!("failed on sighting {} of {}: {why}", n + 1, samples.len())),
         }
     }
     match crate::sandbox::run_program(program, &sample_context(&perturbed(&samples[0]))) {
-        Ok(value) if !value.is_empty() => Verdict::Passed,
+        Ok(value) if !value.is_empty() => {
+            if differs {
+                Verdict::Differs
+            } else {
+                Verdict::Passed
+            }
+        }
         Ok(_) => Verdict::Failed("answered nothing on an input it never saw".into()),
         Err(why) => Verdict::Failed(format!("failed on an input it never saw: {why}")),
     }
@@ -337,10 +356,14 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(verify(good, &samples), Verdict::Passed);
-        let plain = "function sign(ctx) { return 'sig-b17f'; }";
-        assert!(matches!(verify(plain, &samples), Verdict::Failed(_)));
+        // A program that runs and answers, but not with the walk's value, is a candidate only a call can decide.
+        let plain = "function sign(ctx) { return 'sig-not-the-walks'; }";
+        assert_eq!(verify(plain, &samples), Verdict::Differs);
+        // One that carries a sighting's own value is never a candidate: that is the answer, not a computation.
         let carried = format!("function sign(ctx) {{ return '{}'; }}", samples[0].expected);
         assert!(matches!(verify(&carried, &samples), Verdict::Failed(_)));
+        // One that does not run at all is no candidate either.
+        assert!(matches!(verify("function sign(ctx) { throw new Error('no'); }", &samples), Verdict::Failed(_)));
     }
 
     fn sha(text: &str) -> String {

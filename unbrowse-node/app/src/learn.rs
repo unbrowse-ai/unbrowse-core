@@ -799,6 +799,21 @@ fn mint_if_the_site_answers(mut route: Route, walked: &Trace) -> Route {
             if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                 eprintln!("   [route] keeps {} page-made header(s): the walk's values did not answer another call: {why}", mints.len());
             }
+            // A program that did not rebuild the walk's values was only a candidate: the call that decides refused it,
+            // so the field goes back to the page's own code (or the browser, when the walk found no producer).
+            for f in route.graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+                if let unbrowse_learn::graph::Class::Generated { evidence, .. } = &f.class {
+                    if !evidence.exact {
+                        f.class = match &evidence.producer {
+                            Some(producer) => unbrowse_learn::graph::Class::Script { producer: producer.clone() },
+                            None => unbrowse_learn::graph::Class::Computed,
+                        };
+                    }
+                }
+            }
+            for step in &mut route.graph.steps {
+                step.needs_browser = step.fields.iter().any(|f| f.class == unbrowse_learn::graph::Class::Computed);
+            }
             route
         }
     }

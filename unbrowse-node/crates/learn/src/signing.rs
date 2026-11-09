@@ -363,12 +363,21 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
                         // verifier saw and asked again. A few tries, then the page's own code keeps the value.
                         let attempts: usize = std::env::var("UNBROWSE_GENERATE_ATTEMPTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3);
                         let mut feedback: Option<String> = None;
-                        let mut shipped: Option<String> = None;
+                        let mut shipped: Option<(String, bool)> = None;
                         for _ in 0..attempts.max(1) {
                             let Some(program) = crate::generated::propose(name, &samples, code.as_deref(), feedback.as_deref()) else { break };
                             match crate::generated::verify(&program, &samples) {
                                 crate::generated::Verdict::Passed => {
-                                    shipped = Some(program);
+                                    shipped = Some((program, true));
+                                    break;
+                                }
+                                // The program runs and answers, but its values differ from the walk's. The call the
+                                // site answers decides whether such a value is accepted; the learner tries it.
+                                crate::generated::Verdict::Differs => {
+                                    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                        eprintln!("   [sign] generated program at {name} runs but differs from the walk: a call decides");
+                                    }
+                                    shipped = Some((program, false));
                                     break;
                                 }
                                 crate::generated::Verdict::Failed(why) => {
@@ -381,16 +390,31 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
                                 }
                             }
                         }
-                        if let Some(program) = shipped {
+                        if let Some((program, exact)) = shipped {
                             let evidence = crate::generated::Evidence {
                                 header: name.to_string(),
                                 sightings: samples.len(),
                                 producer: producer.clone(),
                                 proposed_by: crate::generated::who(&std::env::var("UNBROWSE_GENERATE_PROGRAM").unwrap_or_default()),
                                 evidence_hash: crate::generated::evidence_hash(name, &samples),
+                                exact,
                             };
                             if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                                eprintln!("   [sign] generated program at {name}: {} sightings reproduced", evidence.sightings);
+                                eprintln!("   [sign] generated program at {name}: {} sighting(s) {}", evidence.sightings, if exact { "reproduced" } else { "ran, values differ: a call decides" });
+                            }
+                            // A candidate that did not rebuild the walk's values may still ship on a call the site
+                            // answers. Until that call, the page's own producer rides along so a refusal can put the
+                            // field back to the code that made it.
+                            if !exact {
+                                if let Some(p) = &producer {
+                                    if !kept.iter().any(|s| s.url == p.script) {
+                                        if let Some((url, body)) = scripts.iter().find(|(u, _)| *u == p.script) {
+                                            if kept.iter().map(|s| s.body.len()).sum::<usize>() + body.len() <= SCRIPTS_CAP {
+                                                kept.push(Script { url: url.to_string(), body: body.to_string() });
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             field.class = Class::Generated { program, evidence };
                             found += 1;
@@ -419,7 +443,10 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
     // signs nothing. The document is the page's account of its own code, so this keeps a bundle a content host serves
     // (a CDN is where the site's own code lives) and drops a third party's. A chunk the entry loads later arrives
     // through the sandbox's own loader, over the runner line.
-    let needs = graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Script { .. } | Class::Computed));
+    let needs = graph.steps.iter().flat_map(|s| &s.fields).any(|f| {
+        matches!(f.class, Class::Script { .. } | Class::Computed)
+            || matches!(&f.class, Class::Generated { evidence, .. } if !evidence.exact)
+    });
     if needs {
         let document = page_document(trace, graph.page_origin.as_deref().unwrap_or_default());
         let mut bytes: usize = kept.iter().map(|s| s.body.len()).sum();
