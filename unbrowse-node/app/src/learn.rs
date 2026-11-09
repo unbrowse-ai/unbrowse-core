@@ -818,7 +818,7 @@ fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrow
         g.scripts.clear();
         g.api.clear();
         g.page = None;
-        g.page_html = None;
+        // The markup stays: it is data the route's page step reads, not code the page runs.
     };
     // First: the route's own fields, with none of the page's values. A site that answers says the page wrote nothing
     // this call needs — the step is plain, and no script or page rides on it.

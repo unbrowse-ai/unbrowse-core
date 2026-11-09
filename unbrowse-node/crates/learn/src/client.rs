@@ -1108,6 +1108,9 @@ impl Fetch for Runner {
         let req = &with_cookies;
         let plain = self.transport.fetch(req)?;
         self.keep_set_cookies(&plain);
+        if plain.status == 403 && !self.refused_on_the_walk.contains(&req.exchange) {
+            eprintln!("   [debug] step {} {} -> 403 (a wall): the browser runs it", req.exchange, req.url.path());
+        }
         if plain.status != 403 || self.refused_on_the_walk.contains(&req.exchange) {
             if plain.status >= 400 {
                 eprintln!("   [debug] step {} {} -> {} ({} bytes sent)",
@@ -1366,8 +1369,26 @@ fn session_gone(e: &ReplayError) -> bool {
 fn a_walk_can_mend(e: &ReplayError) -> bool {
     match e {
         ReplayError::MissingInput(_) | ReplayError::File { .. } | ReplayError::BreaksBody { .. } | ReplayError::BadUrl(_) | ReplayError::Refused(_) | ReplayError::RefusedHop(_) => false,
+        // A walk can't mend a browser that failed, a network that failed, or a wall: a fresh sighting is the same
+        // browser and the same wall. Those are reported, not re-learned.
+        ReplayError::Transport(_) | ReplayError::Http(_) | ReplayError::Door { .. } | ReplayError::NeedsBrowser { .. } => false,
         ReplayError::Failed { status, .. } => *status < 500 || *status == 503,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod heal_tests {
+    use super::*;
+
+    /// A browser that failed, a network that failed, or a wall is not a drift a fresh walk mends: a walk would meet
+    /// the same browser and the same wall. A value that moved is.
+    #[test]
+    fn a_wall_or_a_failed_browser_is_not_a_walk_away() {
+        assert!(!a_walk_can_mend(&ReplayError::Transport("browser step: EOF".into())));
+        assert!(!a_walk_can_mend(&ReplayError::NeedsBrowser { step: 1, url: "https://shop.example/".into(), loc: crate::slots::Loc::Url }));
+        assert!(a_walk_can_mend(&ReplayError::SourceMissing { step: 1, url: "https://shop.example/".into(), loc: crate::slots::Loc::Url }));
+        assert!(a_walk_can_mend(&ReplayError::Failed { step: 1, url: "https://shop.example/".into(), status: 422, body: String::new() }));
     }
 }
 
@@ -1634,15 +1655,16 @@ mod tests {
         assert!(!session_gone(&ReplayError::NotAnAnswer { status: 200, why: String::new(), challenge: true }));
     }
 
-    /// A walk mends a site that moved. What the caller got wrong, what the rule refused and a site that is down are the
-    /// same after any walk, and no browser opens for them. A door's 503 is a wall, and a walk is what passes one.
+    /// A walk mends a site that moved. What the caller got wrong, what the rule refused, a site that is down, a
+    /// browser that failed or a wall are the same after any walk: a fresh sighting meets the same browser and the
+    /// same wall. A 503 is often a wall's own answer and stays a walk's to try; a 4xx is drift.
     #[test]
     fn a_walk_is_only_for_what_a_walk_can_mend() {
         let failed = |status| ReplayError::Failed { step: 1, url: String::new(), status, body: String::new() };
-        for e in [ReplayError::MissingInput("q".into()), ReplayError::BadUrl("x".into()), ReplayError::Refused("x".into()), ReplayError::RefusedHop("x".into()), failed(500), failed(502), failed(504)] {
+        for e in [ReplayError::MissingInput("q".into()), ReplayError::BadUrl("x".into()), ReplayError::Refused("x".into()), ReplayError::RefusedHop("x".into()), ReplayError::Transport("x".into()), ReplayError::NeedsBrowser { step: 1, url: String::new(), loc: crate::slots::Loc::Url }, failed(500), failed(502), failed(504)] {
             assert!(!a_walk_can_mend(&e), "{e}");
         }
-        for e in [failed(403), failed(404), failed(422), failed(429), failed(503), ReplayError::Transport("x".into())] {
+        for e in [failed(403), failed(404), failed(422), failed(429), failed(503)] {
             assert!(a_walk_can_mend(&e), "{e}");
         }
     }

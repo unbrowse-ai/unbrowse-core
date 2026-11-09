@@ -355,6 +355,23 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
     replay_ledgered(graph, inputs, fetch, &mut ledger)
 }
 
+/// The page markup the route carries, when it is the first page step's answer: the walk's own page, which is what the
+/// route's page-derived values read. None when the step is the target itself, set a cookie, or a later step reads a
+/// live response header from it — those need the site's answer, not the walk's markup.
+fn carried_page(graph: &Graph, step: &crate::graph::Step, n: usize) -> Option<String> {
+    // The first step (1-based in the replay loop) is the page the walk started on; a single-step route's page is its
+    // target and is fetched live.
+    if n != 1 || graph.steps.len() < 2 || step.sets_cookie || step.status != 200 || !step.method.eq_ignore_ascii_case("GET") {
+        return None;
+    }
+    let html = graph.page_html.clone()?;
+    let text_only = graph.steps.iter().flat_map(|s| &s.fields).all(|f| match &f.class {
+        crate::graph::Class::Derived { origin } if origin.exchange == step.exchange => matches!(origin.at, crate::provenance::At::Text { .. }),
+        _ => true,
+    });
+    text_only.then_some(html)
+}
+
 /// [`replay`], with the caller holding the ledger: a run that fails leaves it filled, so the caller knows whether the
 /// site may already hold the write before deciding to run again.
 pub fn replay_ledgered(
@@ -519,10 +536,30 @@ pub fn replay_ledgered(
             }
         }
         // A request the call's rule refuses is never made: it fails the call before it counts as sent.
-        fetch.allows(&req)?;
-        // From here the request may reach the site, whatever the transport answers or fails with.
-        ledger.sending(n);
-        let ex = fetch.fetch(&req)?;
+        // The page the route carries is the first step's own answer. Its markup is what the route's page-derived
+        // values read and what a signing bridge boots; re-fetching it buys nothing and can meet a wall the walk never
+        // did. It is fetched live only when a later step reads its live headers, it set a cookie, or it is the target.
+        let carried = carried_page(graph, step, n);
+        let ex = match carried {
+            Some(html) => crate::trace::Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: req.headers.clone(),
+                request_body: req.body.as_deref().filter(|b| !b.is_empty()).map(|b| String::from_utf8_lossy(b).into_owned()),
+                status: step.status,
+                response_headers: Vec::new(),
+                response_body: Some(html),
+                response_mime: "text/html".into(),
+                resource_type: Some("Document".into()),
+                main_frame: Some(true),
+            },
+            None => {
+                fetch.allows(&req)?;
+                // From here the request may reach the site, whatever the transport answers or fails with.
+                ledger.sending(n);
+                fetch.fetch(&req)?
+            }
+        };
         ledger.heard(n, &req.url, &ex);
         // The recorded status is the expected one: a route learned through a
         // guest probe that answers 401 does the same on every call.
@@ -1453,6 +1490,40 @@ mod signing_tests {
         // A header the page set is one header, its value: the route's own is replaced, not left in front of it.
         let types: Vec<&str> = sent[0].headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).collect();
         assert_eq!(types, vec!["text/event-stream"], "{:?}", sent[0].headers);
+    }
+
+    /// The page markup the route carries is the first page step's answer: the route's page-derived values read it, and
+    /// the page is not fetched again — so a wall the walk never met has nothing to refuse.
+    #[test]
+    fn the_page_the_route_carries_is_not_fetched_again() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page_html": "<html><meta name=\"build\" content=\"7\"></html>",
+            "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/", "reads_page": true, "needs_browser": false, "fields": [] },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "header", "key": "x-build" }, "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example/", "at": { "from": "text", "before": "content=\"", "after": "\"", "nth": 0 } } }] }
+            ]
+        }))
+        .unwrap();
+        struct Pages { seen: RefCell<Vec<String>> }
+        impl Fetch for Pages {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(req.url.path().to_string());
+                if req.url.path() == "/" {
+                    panic!("the page the route carries must not be fetched again");
+                }
+                Ok(Exchange {
+                    method: "GET".into(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(r#"{"items":[]}"#.into()), response_mime: "application/json".into(),
+                    resource_type: None, main_frame: None,
+                })
+            }
+        }
+        let mut pages = Pages { seen: RefCell::new(vec![]) };
+        replay(&graph, &HashMap::new(), &mut pages).unwrap();
+        assert_eq!(&*pages.seen.borrow(), &["/api/items"], "only the target is fetched");
     }
 
     /// The same, from the step-level marker: a route learned after the change has `page_signed` and its producers, not
