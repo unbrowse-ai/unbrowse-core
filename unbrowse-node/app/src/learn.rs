@@ -719,13 +719,34 @@ pub fn keep(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(Strin
     keep_as(walks, walk, index, what, extra, "You", false)
 }
 
+/// The page's other walks already in memory, as extra sightings for a producer: one walk is a sample of what the page
+/// does, and a second may see a header the first saw once. The graph is still the current walk's shape.
+fn history_of(walks: &HashMap<String, Walk>, id: &str, url: &str) -> Vec<(Trace, Vec<unbrowse_learn::trace::Probe>)> {
+    let Ok(parsed) = url::Url::parse(url) else { return Vec::new() };
+    let Some(site) = parsed.host_str().map(site_of) else { return Vec::new() };
+    let path = parsed.path().to_string();
+    let mut found: Vec<&Walk> = walks
+        .iter()
+        .filter(|(k, _)| k.as_str() != id)
+        .map(|(_, w)| w)
+        .filter(|w| {
+            let Ok(u) = url::Url::parse(&w.url) else { return false };
+            u.host_str().map(site_of).as_deref() == Some(site.as_str()) && u.path() == path
+        })
+        .collect();
+    found.sort_by_key(|w| std::cmp::Reverse(w.at));
+    found.truncate(3);
+    found.into_iter().map(|w| (w.trace.clone(), w.probes.clone())).collect()
+}
+
 fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)], who: &str, live: bool) -> Result<Route, String> {
     let guard = walks.0.locked();
     let w = guard.get(walk).ok_or("that walk has expired; walk the page again")?;
     let mut trace = w.trace.clone();
     trace.inputs = walk_inputs(&w.url, extra);
     // A walk only loads the page: every call in it the page sent by itself.
-    let mut route = route_of(&trace, index, what, &w.url, true, &w.probes)?;
+    let history = history_of(&guard, walk, &w.url);
+    let mut route = route_of(&trace, index, what, &w.url, true, &w.probes, &history)?;
     // One live trial, at learn time: a route whose header the page's code makes is asked with the walk's own value on
     // a different call. A site that answers has not checked that value against the call, so the header is the
     // session's — kept in the jar by name, with no producer and no page. The answer is the proof, never the walk's
@@ -893,7 +914,7 @@ fn environment_of(graph: &unbrowse_learn::graph::Graph, walk: &Trace, root: &str
 /// the trace's inputs as the caller's values. `on_load` says the page sent every call in the trace by itself, as it
 /// loaded, with nothing done on it (a walk). A call that is no answer (`answer::not_an_answer`), or a page the site
 /// sent the browser to instead of `root`, naming `root` to come back to (a sign-in, a wall), is never kept.
-fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, probes: &[unbrowse_learn::trace::Probe]) -> Result<Route, String> {
+fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, probes: &[unbrowse_learn::trace::Probe], history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)]) -> Result<Route, String> {
     let picked = trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
     // The walk before its assets are set aside: a page's scripts are where the values its own code makes come from.
     let walked = trace;
@@ -956,7 +977,7 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
         eprintln!("   [sign] {} probes for the route learned on {}", probes.len(), target.url.path());
     }
     let env = environment_of(&route.graph, walked, root);
-    unbrowse_learn::signing::discover(&mut route.graph, walked, probes, &env);
+    unbrowse_learn::signing::discover(&mut route.graph, walked, probes, &env, history);
     // The page itself, for the bridge: a bundle that reads a `<meta>` or a config `<script>` when it signs finds what
     // this walk saw. Only a route the bridge runs carries it.
     if !route.graph.scripts.is_empty() {
@@ -2101,7 +2122,7 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
     let (in_path, _) = path_inputs(url, goal, &trace);
     let in_path = with_other_pages(url, in_path, &pages_learned_for(url, goal));
     trace.inputs = walk_inputs(url, &in_path);
-    match route_of(&trace, 0, goal, url, false, &[]).and_then(|r| save_learned(r, who)) {
+    match route_of(&trace, 0, goal, url, false, &[], &[]).and_then(|r| save_learned(r, who)) {
         Ok(route) => Plain::Route(route),
         Err(e) => Plain::Page(Some(e)),
     }
@@ -3446,7 +3467,7 @@ fn learn_from_session(
             return Ok(Outcome::Nothing(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall): nothing to learn", target.url.path())));
         }
     }
-    let mut route = route_of(&upto, last, goal.unwrap_or_default(), &page, false, &session.probes)?;
+    let mut route = route_of(&upto, last, goal.unwrap_or_default(), &page, false, &session.probes, &[])?;
     if goal.is_none_or(|g| g.trim().is_empty()) {
         route.what = name_of(target, route.write);
     }
@@ -3709,7 +3730,7 @@ mod tests {
         let traces: Vec<unbrowse_learn::trace::Trace> = std::iter::once(trace.clone()).chain(second).collect();
         let probes = unbrowse_learn::walk::probes_from_walk(path.parent().unwrap(), &session);
         let mut g = unbrowse_learn::build(&traces, |e| e.url.path().contains(&needle)).expect("a graph");
-        unbrowse_learn::signing::discover(&mut g, &trace, &probes, &unbrowse_learn::generated::Environment::default());
+        unbrowse_learn::signing::discover(&mut g, &trace, &probes, &unbrowse_learn::generated::Environment::default(), &[]);
         println!("steps {} of {} exchanges ({} walks), {} probes", g.steps.len(), trace.exchanges.len(), traces.len(), probes.len());
         println!("scripts {} ({:.0} KB)", g.scripts.len(), g.scripts.iter().map(|s| s.body.len()).sum::<usize>() as f64 / 1024.0);
         for f in &g.steps.last().unwrap().fields {
@@ -4152,7 +4173,7 @@ mod tests {
         let page = walked("GET", root, "<html><body>a shop</body></html>", true);
         let api = walked("GET", "https://shop.example/api/search?q=lamp&page=2", r#"{"results":[{"id":"p1","name":"Lamp"}]}"#, false);
         let trace = Trace { exchanges: vec![page, api], inputs: walk_inputs(root, &[]) };
-        let route = route_of(&trace, 1, "search the shop for lamps", root, true, &[]).unwrap();
+        let route = route_of(&trace, 1, "search the shop for lamps", root, true, &[], &[]).unwrap();
         let mut unproduced: Vec<String> = Vec::new();
         let mut seen = 0usize;
         for step in &route.graph.steps {
@@ -4249,7 +4270,7 @@ mod tests {
             ],
             inputs: walk_inputs(url, &[]),
         };
-        let route = route_of(&trace, 0, "search lamps", url, true, &[]).unwrap();
+        let route = route_of(&trace, 0, "search lamps", url, true, &[], &[]).unwrap();
         assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 }));
         let page = route.inputs.iter().find(|i| i.name == "page").expect("the route takes the page");
         assert_eq!(page.default.as_deref(), Some("1"), "a call that says nothing asks for the first page");
@@ -4264,7 +4285,7 @@ mod tests {
             <form action="/search"><input name="q"><select name="sort"><option value="price">Price</option><option value="new">Newest</option></select></form>
             <a href="?q=desk&pg=2">2</a><a href="?q=desk&pg=3">3</a></body></html>"#;
         let trace = Trace { exchanges: vec![walked("GET", url, page, true)], inputs: walk_inputs(url, &[]) };
-        let route = route_of(&trace, 0, "search lamps", url, true, &[]).unwrap();
+        let route = route_of(&trace, 0, "search lamps", url, true, &[], &[]).unwrap();
         assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Count { input: "pg".into(), step: 1 }));
         let sort = route.inputs.iter().find(|i| i.name == "sort").expect("the page offers a sort");
         assert!(sort.optional && sort.default.is_none());
@@ -4280,7 +4301,7 @@ mod tests {
         let answer = serde_json::json!({ "results": [{ "id": 1, "title": "desk lamp" }] }).to_string();
         let call = |query: &str| walked("GET", &format!("https://shop.example/api/search?q=desk+lamp{query}"), &answer, false);
         let learned = Trace { exchanges: vec![call("")], inputs: walk_inputs(url, &[]) };
-        let mut route = route_of(&learned, 0, "search lamps", url, true, &[]).unwrap();
+        let mut route = route_of(&learned, 0, "search lamps", url, true, &[], &[]).unwrap();
         let tried = Trace { exchanges: vec![call(""), call("&material=brass"), call(""), call("&sort=price_asc"), call("&page=2")], inputs: Vec::new() };
         what_the_page_took(&mut route, &tried);
         let input = |n: &str| route.inputs.iter().find(|i| i.name == n);
@@ -4297,7 +4318,7 @@ mod tests {
         let url = "https://shop.example/search?q=lamp";
         let answer = serde_json::json!({ "results": [{ "id": 1, "title": "lamp" }] }).to_string();
         let learned = Trace { exchanges: vec![walked("GET", "https://shop.example/api/search?q=lamp", &answer, false)], inputs: walk_inputs(url, &[]) };
-        let mut route = route_of(&learned, 0, "search lamps", url, true, &[]).unwrap();
+        let mut route = route_of(&learned, 0, "search lamps", url, true, &[], &[]).unwrap();
         let before = route.inputs.len();
         let tried = Trace { exchanges: vec![walked("GET", "https://shop.example/api/recs?slot=a", &answer, false), walked("GET", "https://shop.example/api/recs?slot=b", &answer, false)], inputs: Vec::new() };
         what_the_page_took(&mut route, &tried);
@@ -4313,7 +4334,7 @@ mod tests {
         let answer = serde_json::json!({ "mods": { "listItems": [{ "name": "desk lamp", "price": "9.99" }] } }).to_string();
         let data = |page: &str| walked("GET", &format!("https://shop.example/tag/lamp/?ajax=true&page={page}&q=lamp"), &answer, false);
         let learned = Trace { exchanges: vec![data("1")], inputs: walk_inputs(url, &[]) };
-        let mut route = route_of(&learned, 0, "search lamps", url, true, &[]).unwrap();
+        let mut route = route_of(&learned, 0, "search lamps", url, true, &[], &[]).unwrap();
         let tried = Trace { exchanges: vec![walked("GET", url, "<html><body>lamps</body></html>", true), data("1"), data("2")], inputs: Vec::new() };
         what_the_page_took(&mut route, &tried);
         let step = route.graph.steps.last().unwrap();
@@ -4352,7 +4373,7 @@ mod tests {
         assert_eq!(asked_values(url, &[]), ["bangkok"]);
         let page = format!("<html><body>{}</body></html>", (0..30).map(|i| format!("<a href=\"/rooms/{i}\">Home {i} in Bangkok, S$ {i}0 a night</a>")).collect::<String>());
         let trace = Trace { exchanges: vec![walked("GET", url, &page, true)], inputs: walk_inputs(url, &[]) };
-        let route = route_of(&trace, 0, "search stays", url, true, &[]).unwrap();
+        let route = route_of(&trace, 0, "search stays", url, true, &[], &[]).unwrap();
         assert!(route.inputs.iter().any(|i| i.name == "adults" && i.default.as_deref() == Some("2")), "{:?}", route.inputs);
     }
 
@@ -5593,7 +5614,7 @@ $(document).ready(function() {
             main_frame: Some(true),
         };
         let trace = Trace { exchanges: vec![search(""), search("duckdb full text search")], inputs: vec![Input::new("Search stories", "duckdb full text search")] };
-        let route = route_of(&trace, 1, "search stories", "https://search.example/", false, &[]).unwrap();
+        let route = route_of(&trace, 1, "search stories", "https://search.example/", false, &[], &[]).unwrap();
         assert_eq!(route.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["Search stories"]);
         let body = serde_json::to_string(&route.graph.steps.last().unwrap().body).unwrap();
         assert!(!body.contains("duckdb"), "the query is filled in at call time, not kept: {body}");
@@ -5848,7 +5869,7 @@ $(document).ready(function() {
         .enumerate()
         {
             let trace = Trace { exchanges: vec![e.clone()], inputs: Vec::new() };
-            assert!(route_of(&trace, 0, "read it", root, true, &[]).is_err(), "{} {}", e.method, e.url);
+            assert!(route_of(&trace, 0, "read it", root, true, &[], &[]).is_err(), "{} {}", e.method, e.url);
             // The sign-in page is a page like any other until it is weighed against the page that was asked for.
             if n != 3 {
                 let site = site_of(e.url.host_str().unwrap());
@@ -5857,7 +5878,7 @@ $(document).ready(function() {
         }
         // The answer itself is kept.
         let ok = walked("GET", "https://api.example.com/items?q=lamps", r#"{"items":[{"id":1,"name":"desk lamp"}]}"#, false);
-        assert!(route_of(&Trace { exchanges: vec![ok], inputs: Vec::new() }, 0, "search items", "https://api.example.com/items?q=lamps", true, &[]).is_ok());
+        assert!(route_of(&Trace { exchanges: vec![ok], inputs: Vec::new() }, 0, "search items", "https://api.example.com/items?q=lamps", true, &[], &[]).is_ok());
     }
 
     /// A search the page sends as a POST by itself while it loads, nothing done on it, answering with data, is kept
@@ -5869,9 +5890,9 @@ $(document).ready(function() {
         let mut search = walked("POST", "https://adstransparency.google.com/anji/_/rpc/SearchService/SearchCreatives?authuser=0", r#"{"1":[{"1":"AR0123","2":"CR0456","3":{"4":"browserbase.com"}}]}"#, false);
         search.request_body = Some(r#"f.req={"2":40,"3":{"12":{"1":"browserbase.com"}}}"#.into());
         let trace = Trace { exchanges: vec![page, search], inputs: walk_inputs(root, &[]) };
-        let loaded = route_of(&trace, 1, "search Google Ads Transparency Center by advertiser domain", root, true, &[]).unwrap();
+        let loaded = route_of(&trace, 1, "search Google Ads Transparency Center by advertiser domain", root, true, &[], &[]).unwrap();
         assert!(!loaded.write, "sent by the page as it loaded, so a visit sends it again");
-        let acted = route_of(&trace, 1, "search Google Ads Transparency Center by advertiser domain", root, false, &[]).unwrap();
+        let acted = route_of(&trace, 1, "search Google Ads Transparency Center by advertiser domain", root, false, &[], &[]).unwrap();
         assert!(acted.write);
         // As it is read back from disk, too.
         store::scratch_home("on-load-read");

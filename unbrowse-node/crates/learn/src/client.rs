@@ -1366,7 +1366,7 @@ fn rebuilt(old: &Graph, trace: crate::trace::Trace, method: &str, frag: &str, or
     let seen = trace.exchanges.iter().rev().find(|e| e.is_main_document()).map(|e| e.url.to_string());
     g.page_origin = old.page_origin.clone().or_else(|| origin.map(|o| o.to_string()));
     g.page = old.page.clone().or(seen);
-    crate::signing::discover(&mut g, &trace, &[], &crate::generated::Environment::default());
+    crate::signing::discover(&mut g, &trace, &[], &crate::generated::Environment::default(), &[]);
     if !g.scripts.is_empty() {
         // The data the fresh walk's page read, as the walk that learned the route kept it.
         crate::signing::record(&mut g, &trace, &site);

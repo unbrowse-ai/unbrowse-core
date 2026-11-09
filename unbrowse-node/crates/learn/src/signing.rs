@@ -72,17 +72,25 @@ fn same_call(probe_url: &str, call: &url::Url) -> bool {
     }
 }
 
+/// The walk's exchange that carried a probe's value: the probe records a header and the value it wrote, so the call it
+/// belongs to is found by that value, not by the path alone.
+fn sighting<'a>(trace: &'a Trace, call: &Exchange, header: &str, probe: &Probe) -> Option<&'a Exchange> {
+    trace.exchanges.iter().find(|e| {
+        e.method.eq_ignore_ascii_case(&call.method)
+            && e.url.path() == call.url.path()
+            && e.request_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case(header) && v == &probe.value)
+    })
+}
+
 /// The walk's sightings of one header on one call, as the contexts a generated program is fitted on and verified
 /// against. Each probe's value names the exchange that carried it, so a sighting's cookies and body are its own —
 /// not a neighbouring call's on the same path. Two sightings of the same context are kept only once.
-fn samples_for(header: &str, call: &Exchange, trace: &Trace, probes: &[Probe]) -> Vec<crate::generated::Sample> {
+fn samples_for(header: &str, call: &Exchange, trace: &Trace, probes: &[Probe], history: &[(Trace, Vec<Probe>)]) -> Vec<crate::generated::Sample> {
     let mut out: Vec<crate::generated::Sample> = Vec::new();
-    for probe in probes.iter().filter(|p| p.header.eq_ignore_ascii_case(header) && same_call(&p.url, &call.url)) {
-        let Some(ex) = trace.exchanges.iter().find(|e| {
-            e.method.eq_ignore_ascii_case(&call.method)
-                && e.url.path() == call.url.path()
-                && e.request_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case(header) && v == &probe.value)
-        }) else {
+    let walks = std::iter::once((trace, probes)).chain(history.iter().map(|(t, p)| (t, p.as_slice())));
+    for (t, ps) in walks {
+    for probe in ps.iter().filter(|p| p.header.eq_ignore_ascii_case(header) && same_call(&p.url, &call.url)) {
+        let Some(ex) = sighting(t, call, header, probe) else {
             continue;
         };
         let headers = ex
@@ -107,6 +115,7 @@ fn samples_for(header: &str, call: &Exchange, trace: &Trace, probes: &[Probe]) -
         if out.len() >= 8 {
             break;
         }
+    }
     }
     out
 }
@@ -162,7 +171,7 @@ fn names(html: &str, url: &str) -> bool {
 ///
 /// A field is rewritten only when a script the page loaded names it: the producer is the code around that name. A
 /// computed field no script names stays `Computed`, and its step keeps going to the browser.
-pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate::generated::Environment) -> usize {
+pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate::generated::Environment, history: &[(Trace, Vec<Probe>)]) -> usize {
     let scripts: Vec<(&str, &str)> = scripts(trace).collect();
     if scripts.is_empty() {
         return 0;
@@ -188,7 +197,14 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
             let call = trace.exchanges.iter().find(|e| e.method == step.method && e.url.path() == path);
             let mut fitted = false;
             if let Some(ex) = call {
-                if let Some(probe) = probes.iter().find(|p| p.header.eq_ignore_ascii_case(name) && same_call(&p.url, &ex.url)) {
+                // A probe may be from an earlier walk of the page: every walk's sighting is evidence, and the probe
+                // names the call that carried its value, not just the path.
+                let sighted = std::iter::once((trace, probes)).chain(history.iter().map(|(t, p)| (t, p.as_slice()))).find_map(|(t, ps)| {
+                    ps.iter()
+                        .find(|p| p.header.eq_ignore_ascii_case(name) && same_call(&p.url, &ex.url))
+                        .and_then(|p| sighting(t, ex, name, p).map(|e| (e, p)))
+                });
+                if let Some((ex, probe)) = sighted {
                     let request = crate::replay::Request { method: ex.method.clone(), url: ex.url.clone(), exchange: step.exchange, headers: Vec::new(), body: None };
                     match fit(&probe.value, &probe.input, &request, ex.request_body.as_deref(), &ex.cookies(), crate::fresh::now_millis() as u64) {
                         Some(recipe) => {
@@ -223,7 +239,7 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
             // that doesn't run — an agent may write one from the walk's own sightings. The verifier decides what
             // ships; learn time only.
             if let Some(ex) = call {
-                let samples = samples_for(name, ex, trace, probes);
+                let samples = samples_for(name, ex, trace, probes, history);
                 if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                     eprintln!("   [sign] {name}: {} sightings for a generated program", samples.len());
                 }
@@ -809,7 +825,7 @@ mod tests {
         let body = r#"function add(t){var r=(0,n.md5)(t.body);t.headers["x-sig"]=window.sign(r)}"#;
         let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default()), 1);
+        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]), 1);
         let class = &graph.steps[0].fields[0].class;
         assert!(matches!(class, Class::Script { producer } if producer.script == "https://cdn.example/app.js" && producer.at == body.find("x-sig").unwrap()), "{class:?}");
         assert!(!graph.steps[0].needs_browser);
@@ -841,7 +857,7 @@ mod tests {
             Probe { header: "x-sig".into(), value: "s-2".into(), url: "/api/search".into(), input: "two".into(), pre: String::new() },
             Probe { header: "x-sig".into(), value: "s-1".into(), url: "/api/search".into(), input: "one".into(), pre: String::new() },
         ];
-        let samples = samples_for("x-sig", &trace.exchanges[0], &trace, &probes);
+        let samples = samples_for("x-sig", &trace.exchanges[0], &trace, &probes, &[]);
         assert_eq!(samples.len(), 2);
         let of = |sig: &str| samples.iter().find(|s| s.expected == sig).expect("a sighting");
         assert_eq!(of("s-1").cookies, vec![("sid".into(), "c-1".into())]);
@@ -849,6 +865,56 @@ mod tests {
         assert_eq!(of("s-2").cookies, vec![("sid".into(), "c-2".into())]);
         assert_eq!(of("s-2").body.as_deref(), Some("{\"d\":2}"));
         assert!(of("s-1").headers.iter().all(|(k, _)| k != "x-sig"), "a header is not its own input");
+    }
+
+    /// Two calls to one path are told apart by the header value the probe recorded: the probe is paired with the call
+    /// that carried it, not with the first one on the path.
+    #[test]
+    fn a_probe_is_fitted_to_the_call_that_carried_it() {
+        let ex = |sig: &str, body: &str, sid: &str| Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/search".parse().unwrap(),
+            request_headers: vec![("x-sig".into(), sig.into()), ("cookie".into(), format!("sid={sid}"))],
+            request_body: Some(body.into()),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        };
+        let trace = Trace { exchanges: vec![ex("s-1", "{\"d\":1}", "c-1"), ex("s-2", "{\"d\":2}", "c-2")], inputs: vec![] };
+        let probe = Probe { header: "x-sig".into(), value: "s-2".into(), url: "/api/search".into(), input: "two".into(), pre: String::new() };
+        let found = sighting(&trace, &trace.exchanges[0], "x-sig", &probe).expect("the call that carried it");
+        assert_eq!(found.request_body.as_deref(), Some("{\"d\":2}"));
+        assert_eq!(found.cookies(), vec![("sid".into(), "c-2".into())]);
+    }
+
+    /// A second walk of the page is evidence too: a header seen once in each walk gives the verifier two sightings,
+    /// with each walk's own body and cookies.
+    #[test]
+    fn a_program_is_fitted_from_more_than_one_walk() {
+        let ex = |sig: &str, body: &str, sid: &str| Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/search".parse().unwrap(),
+            request_headers: vec![("x-sig".into(), sig.into()), ("cookie".into(), format!("sid={sid}"))],
+            request_body: Some(body.into()),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        };
+        let now = Trace { exchanges: vec![ex("s-1", "{\"d\":1}", "c-1")], inputs: vec![] };
+        let past = Trace { exchanges: vec![ex("s-2", "{\"d\":2}", "c-2")], inputs: vec![] };
+        let probe = |v: &str| Probe { header: "x-sig".into(), value: v.into(), url: "/api/search".into(), input: v.into(), pre: String::new() };
+        let samples = samples_for("x-sig", &now.exchanges[0], &now, &[probe("s-1")], &[(past.clone(), vec![probe("s-2")])]);
+        assert_eq!(samples.len(), 2, "{samples:?}");
+        let of = |v: &str| samples.iter().find(|s| s.expected == v).expect("a sighting");
+        assert_eq!(of("s-1").body.as_deref(), Some("{\"d\":1}"));
+        assert_eq!(of("s-2").body.as_deref(), Some("{\"d\":2}"));
+        assert_eq!(of("s-2").cookies, vec![("sid".into(), "c-2".into())]);
     }
 
     /// The evidence a generator reads is the write site plus the code that makes the value: a write site that calls a
@@ -874,7 +940,7 @@ mod tests {
         let body = r#"var a={["x-signed"]:1};headers["other"]=2"#;
         let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default()), 0);
+        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]), 0);
         assert_eq!(graph.steps[0].fields[0].class, Class::Computed);
         assert!(graph.steps[0].needs_browser);
     }
@@ -887,12 +953,12 @@ mod tests {
         let mut mixed = step_with(Class::Computed, "x-sig");
         mixed.fields.push(Field { loc: Loc::Header("x-other".into()), class: Class::Computed });
         let mut graph = Graph { steps: vec![mixed], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default()), 2, "both headers are named");
+        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]), 2, "both headers are named");
         assert!(!graph.steps[0].needs_browser);
 
         let none = Trace { exchanges: vec![], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &none, &[], &crate::generated::Environment::default()), 0);
+        assert_eq!(discover(&mut graph, &none, &[], &crate::generated::Environment::default(), &[]), 0);
         assert!(graph.steps[0].needs_browser);
     }
 
@@ -974,7 +1040,7 @@ mod tests {
             page_origin: Some("https://shop.example".into()),
             ..Graph::default()
         };
-        discover(&mut graph, &trace, &[], &crate::generated::Environment::default());
+        discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]);
         let kept: Vec<&str> = graph.scripts.iter().map(|s| s.url.as_str()).collect();
         assert_eq!(kept, vec!["https://cdn.shop-cdn.example/b.9f8e7d.js", "https://cdn.shop-cdn.example/a.1a2b3c.js"], "the document names both, in the order the page loaded them");
     }
@@ -996,7 +1062,7 @@ mod tests {
             page_origin: Some("https://shop.example".into()),
             ..Graph::default()
         };
-        discover(&mut graph, &trace, &[], &crate::generated::Environment::default());
+        discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]);
         assert!(graph.scripts.is_empty(), "{:?}", graph.scripts.iter().map(|s| &s.url).collect::<Vec<_>>());
     }
 
@@ -1019,7 +1085,7 @@ mod tests {
             page_origin: Some("https://shop.example".into()),
             ..Graph::default()
         };
-        discover(&mut graph, &trace, &[], &crate::generated::Environment::default());
+        discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]);
         assert_eq!(graph.scripts.len(), 1, "the second would pass the cap");
         assert_eq!(graph.scripts[0].url, "https://shop.example/one.aaaaaaaa.js");
     }

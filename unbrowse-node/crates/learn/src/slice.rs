@@ -606,6 +606,20 @@ mod tests {
         assert!(!slice.pieces.iter().any(|p| p.name == "c_sign"), "{:?}", slice.pieces.iter().map(|p| &p.name).collect::<Vec<_>>());
     }
 
+    /// Acorn counts UTF-16 units and Rust slices UTF-8 bytes: a non-ASCII line before the write site must not move the
+    /// slice off its code.
+    #[test]
+    fn a_non_ascii_page_keeps_the_slice_on_its_code() {
+        let site = "var π=\"日本語\";var i=function(t,e){t.headers[\"x-sig\"]=\"é\"+t.body}";
+        let scripts = vec![("https://cdn.example/app.js", site)];
+        let at = site.find("x-sig").unwrap();
+        let slice = of(&scripts, &producer("https://cdn.example/app.js", at));
+        let text = slice.text();
+        assert!(text.contains("x-sig"), "{text}");
+        assert!(text.contains("\"é\""), "the write site's own bytes: {text}");
+        assert!(text.contains("function(t,e)"), "{text}");
+    }
+
     /// A slice is bounded: a chain of definitions stops at the cap, never carrying a bundle.
     #[test]
     fn a_slice_is_bounded() {
