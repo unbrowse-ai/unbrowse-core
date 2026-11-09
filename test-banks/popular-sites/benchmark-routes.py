@@ -86,6 +86,12 @@ def main() -> int:
                 "bytes": len(json.dumps(data)) if data is not None else 0,
                 "scripts": (ins.get("scripts") or {}).get("count"),
                 "script_bytes": (ins.get("scripts") or {}).get("bytes"),
+                # The scoreboard's four questions: is the page markup carried, are its reads text, how many steps still
+                # need the page, and did the plain trial answer at learn time.
+                "carried_page": ins.get("carried_page"),
+                "page_reads": ins.get("page_reads"),
+                "page_signed": ins.get("page_signed_steps"),
+                "plain_trial": ins.get("plain_trial"),
                 "error": reply.get("error"),
             }
         )
@@ -96,11 +102,12 @@ def main() -> int:
     if not rows:
         print("no routes to measure")
         return 0
-    print(f"{'route':<20} {'ok':<3} {'browser':<8} {'ms':>6} {'bytes':>8} {'scripts':>8}  what")
+    print(f"{'route':<20} {'ok':<3} {'browser':<8} {'ms':>7} {'bytes':>8} {'scr':>4} {'page':<6} {'reads':<5} {'signed':>6} {'trial':<5}  what")
     for x in rows:
         print(
-            f"{x['route']:<20} {str(x['ok']):<3} {str(x['browser']):<8} {str(x['ms']):>6} {x['bytes']:>8} "
-            f"{str(x['scripts']):>8}  {(x['what'] or '')[:60]}"
+            f"{x['route']:<20} {str(x['ok']):<3} {str(x['browser']):<8} {str(x['ms']):>7} {x['bytes']:>8} "
+            f"{str(x['scripts']):>4} {str(x['carried_page']):<6} {str(x['page_reads']):<5} {str(x['page_signed']):>6} "
+            f"{str(x['plain_trial']):<5}  {(x['what'] or '')[:44]}"
         )
     ok = sum(1 for x in rows if x["ok"])
     browserless = sum(1 for x in rows if x["ok"] and x["browser"] is False)

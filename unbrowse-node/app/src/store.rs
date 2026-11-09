@@ -314,6 +314,10 @@ pub struct Route {
     pub steps: usize,
     /// Some step needs the browser (a value only page code computes).
     pub browser_assisted: bool,
+    /// The learn-time trial's answer: whether the route's own fields answered **without** the page's values
+    /// (`Some(true)`), or they were needed / the page was kept (`Some(false)`). None when the trial didn't run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_trial: Option<bool>,
     /// How the route reads on to its list's next page, when the walk showed that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paging: Option<unbrowse_learn::paging::Paging>,
@@ -560,6 +564,7 @@ impl Route {
             inputs,
             steps: graph.steps.len(),
             browser_assisted: graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed()),
+            plain_trial: None,
             paging: None,
             tried_page: false,
             page_tries: PageTries::default(),

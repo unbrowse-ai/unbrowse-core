@@ -827,6 +827,7 @@ fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrow
     if answers(&plain, &inputs) {
         route.graph = plain;
         route.browser_assisted = false;
+        route.plain_trial = Some(true);
         eprintln!("   [route] the page's own value(s) are not in the call: the step is plain ({} dropped)", produced.len());
         return route;
     }
@@ -849,6 +850,7 @@ fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrow
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
             eprintln!("   [route] keeps {} page-made value(s): neither plain nor the walk's values answered", produced.len());
         }
+        route.plain_trial = Some(false);
         route.graph.provisional = route.graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
         return route;
     }
@@ -872,6 +874,7 @@ fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrow
     minted.provisional = minted.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
     route.graph = minted;
     route.browser_assisted = false;
+    route.plain_trial = Some(false);
     eprintln!("   [route] answers with the walk's {kept} page-made header value(s) on another call: the session keeps them");
     route
 }
@@ -3212,6 +3215,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         None => format!("Send {} over the socket on {}", if word.is_empty() { "a message".to_string() } else { word.clone() }, site_of(&site)),
     };
     Ok(Route {
+        plain_trial: None,
         paging: None,
         tried_page: false,
         page_tries: store::PageTries::default(),
