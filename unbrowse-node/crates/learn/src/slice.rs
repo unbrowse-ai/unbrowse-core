@@ -88,6 +88,11 @@ pub fn of(scripts: &[(&str, &str)], producer: &Producer) -> Slice {
                 let Some(piece) = around(src, at, true) else { continue };
                 ((piece.0, piece.1), piece.2)
             };
+            // A fragment of a big bundle is carried only if it is a statement: an object property (`cSign:l`) or an
+            // anonymous function is not one, and words of it at the top level are a syntax error, not a producer.
+            if src.len() > WHOLE && !plausible(&text) {
+                continue;
+            }
             let mut more = Vec::new();
             names(&text, &mut more);
             slice.push(script, span, text, &name);
@@ -289,6 +294,22 @@ const COMMON: &[&str] = &[
     "setItem", "addEventListener", "removeEventListener", "setTimeout", "clearTimeout", "console", "Math", "Date", "JSON",
     "URL", "Error", "Array", "Object", "String", "Number", "Boolean", "Promise", "document", "location", "navigator",
 ];
+
+/// Whether a piece is a statement, not a fragment: a declaration, an assignment, a call, a block. An object property
+/// (`cSign:l`) and an anonymous function are fragments.
+fn plausible(text: &str) -> bool {
+    let t = text.trim_start();
+    for head in ["function ", "async function ", "var ", "let ", "const ", "class ", "!", "(", "{", "[", "if ", "for ", "while ", "return ", "try ", "switch ", "setTimeout", "window."] {
+        if t.starts_with(head) {
+            return true;
+        }
+    }
+    // `name = …`, `name.prop = …`: an assignment, not a key.
+    t.find('=').is_some_and(|eq| {
+        let lhs = t[..eq].trim();
+        !lhs.is_empty() && !lhs.contains(':') && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')
+    })
+}
 
 /// Where a script defines `name`, by the forms a definition takes in a bundle: a function, an assignment, a
 /// `var`/`let`/`const`, a quoted key, a property, or a `window.<name>` assignment. A name is read with its case and
@@ -519,6 +540,16 @@ mod tests {
         let ctx = serde_json::json!({ "body": "ab" });
         let value = crate::sandbox::run_program(&program, &ctx, &serde_json::Value::Null, &Default::default()).expect("it runs");
         assert_eq!(value, "Eab");
+    }
+
+    /// A fragment of a big bundle is not carried: an object property or a half statement at the top level is a syntax
+    /// error, not a producer. The name is left out and the caller falls back.
+    #[test]
+    fn a_fragment_of_a_big_bundle_is_not_a_statement() {
+        let big = format!("var noise={{ {} cSign:l }};", "a:1,".repeat(WHOLE));
+        let scripts = vec![("https://cdn.example/app.js", "window.c_sign.toString(body)"), ("https://cdn.example/big.js", big.as_str())];
+        let slice = of(&scripts, &producer("https://cdn.example/app.js", 0));
+        assert!(!slice.pieces.iter().any(|p| p.name == "c_sign"), "{:?}", slice.pieces.iter().map(|p| &p.name).collect::<Vec<_>>());
     }
 
     /// A slice is bounded: a chain of definitions stops at the cap, never carrying a bundle.
