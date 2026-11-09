@@ -426,6 +426,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     if let Some(more) = &r.more {
         out["more"] = json!(more);
     }
+    if !r.next.is_empty() {
+        out["next"] = json!(r.next);
+    }
     if let Some(why) = unbilled {
         out["payment_note"] = json!(why);
     }
