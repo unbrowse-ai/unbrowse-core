@@ -521,7 +521,9 @@ const g = {
   // runtime's (the engine's), not a stub: a producer that lives in wasm runs.
   WebAssembly,
   OffscreenCanvas: function (w, h) { const c = canvasEl(); if (w) c.width = w; if (h) c.height = h; return c; },
-  crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
+  // The browser's WebCrypto, plus the runtime's hashes: a program written for the standalone sandbox may call
+  // createHash/createHmac, and the page's own code never does. The capability is the runtime's, not a site's.
+  crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle, createHash: require('crypto').createHash, createHmac: require('crypto').createHmac },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
   location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; }, createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa, getElementById: (id) => { const e = q('#' + id); if (lookups.length < 24) lookups.push([String(id), !!e, e ? String(e.textContent || '').length : -1]); return e; }, getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [] },
   navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 },
@@ -574,6 +576,7 @@ const g = {
     'HTMLSpanElement', 'HTMLAnchorElement', 'HTMLButtonElement', 'HTMLImageElement', 'HTMLVideoElement',
     'HTMLAudioElement', 'HTMLBodyElement', 'HTMLHeadElement', 'HTMLHtmlElement', 'HTMLTableElement',
     'HTMLTemplateElement', 'HTMLUnknownElement', 'SVGElement', 'ShadowRoot', 'Document', 'HTMLDocument',
+    'CanvasRenderingContext2D', 'WebGLRenderingContext', 'AudioContext', 'OfflineAudioContext',
     'DocumentFragment', 'Text', 'Comment', 'CharacterData', 'NodeList', 'HTMLCollection', 'Window', 'Location',
     'History', 'MessagePort', 'AbortSignal', 'DOMException', 'MouseEvent', 'KeyboardEvent',
     'PointerEvent', 'TouchEvent', 'InputEvent', 'UIEvent', 'FocusEvent', 'WheelEvent', 'AnimationEvent',
@@ -669,6 +672,35 @@ pub(crate) fn runtime() -> Option<String> {
 /// Whether this machine can run a bundle at all.
 pub fn available() -> bool {
     runtime().is_some()
+}
+
+/// Runs a generated program in the page-shaped runtime: the same harness the page's own scripts run in (document,
+/// window, storage, the recorded fingerprint and the answers the page read), with the program as the only script. A
+/// program that copies a page's module gets the environment that module read, so a lifted computation answers what the
+/// page answered. Answers the value the program wrote into its synthetic request, or why it didn't.
+#[allow(clippy::too_many_arguments)]
+pub fn run_program_on_page(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer]) -> Result<String, String> {
+    let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
+    let page = url::Url::parse(page_url).map_err(|e| e.to_string())?;
+    let origin = page.origin().ascii_serialization();
+    let path = "/__unbrowse_generated";
+    let ctx_json = serde_json::to_string(ctx).map_err(|e| e.to_string())?;
+    // A CommonJS shim only inside the program's own scope: the page-shaped runtime stays a browser, and a program
+    // that answers through `module.exports` still works.
+    let body = format!(
+        ";(function(){{var module={{exports:{{}}}},exports=module.exports;{program}\n;var __ub_ctx={ctx_json};\nvar __ub_v=(typeof sign==='function')?sign(__ub_ctx):((typeof module.exports==='function')?module.exports(__ub_ctx):undefined);\nfetch('{path}',{{method:'POST',headers:{{'x-generated':String(__ub_v)}}}});}})();"
+    );
+    let bundle: Bundle = vec![(format!("{origin}{path}"), body)];
+    let asked = Request { method: "POST".into(), url: format!("{origin}{path}").parse().map_err(|e: url::ParseError| e.to_string())?, exchange: 0, headers: vec![], body: None };
+    let signed = sign_in(Some(&runtime), settle_ms(), &bundle, page_url, &asked, "", storage, html, fingerprint, answers, None)
+        .ok_or_else(|| "the page sandbox made no generated call".to_string())?;
+    signed
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-generated"))
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty() && v != "undefined")
+        .ok_or_else(|| "the program answered no value".to_string())
 }
 
 /// The harness a generated producer runs under: one standalone script, no page and no net. The program defines

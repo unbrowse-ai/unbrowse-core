@@ -973,7 +973,13 @@ impl Fetch for Runner {
     /// page's code builds and signs the call, and the headers it sets are the answer. A route with no scripts (or a
     /// machine with no signing runtime) says so, and the step goes to the browser.
     fn environment(&self) -> crate::generated::Environment {
-        crate::generated::Environment { fingerprint: self.fingerprint.clone(), storage: self.storage.clone() }
+        crate::generated::Environment {
+            fingerprint: self.fingerprint.clone(),
+            storage: self.storage.clone(),
+            page_url: self.page.clone(),
+            html: self.page_html.clone(),
+            answers: self.answers.clone(),
+        }
     }
 
     fn sign_request(&mut self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
