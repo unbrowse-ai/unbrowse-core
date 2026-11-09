@@ -4,12 +4,15 @@
 // from the machines pack-platforms.sh packs, so a machine added there is asked about here. Whether a
 // package has a trusted publisher isn't public: npm-publish.sh says so when npm refuses.
 //
-// It also says which version the release can have. The tag comes after npm (release.yml), so a run that stopped part way
-// through publishing left no tag, and the next run works out the same number; npm never takes a version twice, and a new
-// build's bytes aren't the ones it holds. That number is spent, so the release takes the next patch free on npm.
+// It also says whether npm can still take the release's version, which npm never takes twice. A version is fixed before
+// the run starts (release-version.sh): a production release's is its tag's, and a prerelease's ends in the run's own
+// number. So a version npm already holds is refused, not moved off: a run that stopped part way through publishing is
+// rerun (npm-publish.sh leaves what it published alone), and a tag whose version is spent is tagged again at the next
+// patch.
 //
 //   node npm-preflight.mjs [version]            exits 1 with one ::error:: naming every package npm doesn't have; with a
-//                                               version, writes the one to release to $GITHUB_OUTPUT as `version`
+//                                               version, writes it to $GITHUB_OUTPUT as `version`, or exits 1 when npm
+//                                               holds it
 //
 // UNBROWSE_REGISTRY stands in for npmjs.org. Reads only, with no key and no token: Node's own fetch.
 import { appendFileSync, readFileSync } from "node:fs";
@@ -48,14 +51,6 @@ export async function survey(names, ask) {
   return { missing: names.filter((n) => missing.includes(n)), unknown: names.filter((n) => unknown.includes(n)), held: [...held] };
 }
 
-/** The first patch from `version` up that npm holds in no package. */
-export function freeVersion(version, held) {
-  const [major, minor, patch] = version.split(".").map(Number);
-  let p = patch;
-  while (held.includes(`${major}.${minor}.${p}`)) p++;
-  return `${major}.${minor}.${p}`;
-}
-
 /** The lines to print, and whether a release can go on. A registry that didn't answer stops nothing: the publish asks again. */
 export function verdict({ missing, unknown }, repository) {
   const lines = [];
@@ -81,8 +76,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   console.log(`npm has all ${names.length - found.unknown.length} packages it was asked about`);
   const wanted = process.argv[2];
   if (wanted) {
-    const version = freeVersion(wanted, found.held);
-    if (version !== wanted) console.log(`::warning::npm holds ${wanted} from a run that stopped part way and no tag says so: it is spent, and this release is ${version}`);
-    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`);
+    if (found.held.includes(wanted)) {
+      console.log(
+        `::error::npm holds ${wanted} already, and npm never takes a version twice. Rerun the failed jobs of the run that published it (npm-publish.sh finishes what it started), or for a tag, tag the next patch on main`,
+      );
+      process.exit(1);
+    }
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `version=${wanted}\n`);
   }
 }

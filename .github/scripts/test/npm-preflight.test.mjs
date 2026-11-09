@@ -1,14 +1,14 @@
 // The check that npm can take a release, run before anything is built or tagged, against a registry on this machine.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { freeVersion, machinesIn, packagesOf, survey, verdict } from "../npm-preflight.mjs";
+import { machinesIn, packagesOf, survey, verdict } from "../npm-preflight.mjs";
 
 const scripts = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -48,9 +48,7 @@ test("a version npm holds in any package is spent, and the metadata's own number
     status: 200,
     versions: n === "@unbrowse/updates" ? ["13.5.3"] : n === "unbrowse" ? ["12.5.0"] : ["0.0.0", "13.5.1", "13.5.2"],
   }));
-  assert.equal(freeVersion("13.5.1", found.held), "13.5.3", "a stopped run's platform packages spend its number, and the next if that stopped too");
-  assert.equal(freeVersion("13.5.3", found.held), "13.5.3");
-  assert.equal(freeVersion("13.6.0", found.held), "13.6.0");
+  assert.deepEqual(found.held.sort(), ["0.0.0", "12.5.0", "13.5.1", "13.5.2"], "a stopped run's platform packages spend its number");
 });
 
 /** The script as CI runs it, against a registry answering 404 for what `has` leaves out. */
@@ -84,11 +82,16 @@ test("the script fails with the whole list when npm lacks packages, and passes o
   assert.doesNotMatch(ready.out, /::error::/);
 });
 
-test("the script hands the job the version it can release", async () => {
+test("the script hands the job the version it can release, and refuses one npm holds", async () => {
+  // A version is fixed before the run (a tag's, or a prerelease's run number): a spent one isn't moved off.
   const stopped = await run(() => true, ["13.5.1"], "13.5.1");
-  assert.equal(stopped.code, 0, stopped.out);
-  assert.equal(readFileSync(stopped.output, "utf8"), "version=13.5.2\n");
-  assert.match(stopped.out, /::warning::npm holds 13\.5\.1/);
+  assert.equal(stopped.code, 1, stopped.out);
+  assert.match(stopped.out, /::error::npm holds 13\.5\.1/);
+  assert.equal(existsSync(stopped.output), false);
+  const rc = await run(() => true, ["13.6.0-rc.4"], "13.6.0-rc.4");
+  assert.equal(rc.code, 1, rc.out);
+  const next = await run(() => true, ["13.6.0-rc.4"], "13.6.0-rc.5");
+  assert.equal(readFileSync(next.output, "utf8"), "version=13.6.0-rc.5\n");
   const clean = await run(() => true, ["13.5.0"], "13.5.1");
   assert.equal(readFileSync(clean.output, "utf8"), "version=13.5.1\n");
 });
@@ -97,5 +100,5 @@ test("the release asks before its first build, and only when it has something to
   const release = readFileSync(join(scripts, "..", "workflows", "release.yml"), "utf8");
   const asks = release.indexOf("node .github/scripts/npm-preflight.mjs");
   assert.ok(asks > 0 && asks < release.indexOf("\n  programs:\n"), "it runs in the version job");
-  assert.match(release.slice(release.lastIndexOf("- name:", asks), asks), /if: steps\.next\.outputs\.version != ''/, "a commit that says Release: none isn't failed for it");
+  assert.match(release.slice(release.lastIndexOf("- name:", asks), asks), /if: steps\.next\.outputs\.version != ''/, "it asks about the version the ref gave");
 });
