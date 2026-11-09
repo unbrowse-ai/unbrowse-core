@@ -292,7 +292,7 @@ fn names(html: &str, url: &str) -> bool {
 ///
 /// A field is rewritten only when a script the page loaded names it: the producer is the code around that name. A
 /// computed field no script names stays `Computed`, and its step keeps going to the browser.
-pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
+pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate::generated::Environment) -> usize {
     let scripts: Vec<(&str, &str)> = scripts(trace).collect();
     if scripts.is_empty() {
         return 0;
@@ -366,7 +366,7 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe]) -> usize {
                         let mut shipped: Option<(String, bool)> = None;
                         for _ in 0..attempts.max(1) {
                             let Some(program) = crate::generated::propose(name, &samples, code.as_deref(), feedback.as_deref()) else { break };
-                            match crate::generated::verify(&program, &samples) {
+                            match crate::generated::verify(&program, &samples, env) {
                                 crate::generated::Verdict::Passed => {
                                     shipped = Some((program, true));
                                     break;
@@ -909,7 +909,7 @@ mod tests {
         let body = r#"function add(t){var r=(0,n.md5)(t.body);t.headers["x-sig"]=window.sign(r)}"#;
         let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &trace, &[]), 1);
+        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default()), 1);
         let class = &graph.steps[0].fields[0].class;
         assert!(matches!(class, Class::Script { producer } if producer.script == "https://cdn.example/app.js" && producer.at == body.find("x-sig").unwrap()), "{class:?}");
         assert!(!graph.steps[0].needs_browser);
@@ -974,7 +974,7 @@ mod tests {
         let body = r#"var a={["x-signed"]:1};headers["other"]=2"#;
         let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &trace, &[]), 0);
+        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default()), 0);
         assert_eq!(graph.steps[0].fields[0].class, Class::Computed);
         assert!(graph.steps[0].needs_browser);
     }
@@ -987,12 +987,12 @@ mod tests {
         let mut mixed = step_with(Class::Computed, "x-sig");
         mixed.fields.push(Field { loc: Loc::Header("x-other".into()), class: Class::Computed });
         let mut graph = Graph { steps: vec![mixed], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &trace, &[]), 2, "both headers are named");
+        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default()), 2, "both headers are named");
         assert!(!graph.steps[0].needs_browser);
 
         let none = Trace { exchanges: vec![], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &none, &[]), 0);
+        assert_eq!(discover(&mut graph, &none, &[], &crate::generated::Environment::default()), 0);
         assert!(graph.steps[0].needs_browser);
     }
 
@@ -1074,7 +1074,7 @@ mod tests {
             page_origin: Some("https://shop.example".into()),
             ..Graph::default()
         };
-        discover(&mut graph, &trace, &[]);
+        discover(&mut graph, &trace, &[], &crate::generated::Environment::default());
         let kept: Vec<&str> = graph.scripts.iter().map(|s| s.url.as_str()).collect();
         assert_eq!(kept, vec!["https://cdn.shop-cdn.example/b.9f8e7d.js", "https://cdn.shop-cdn.example/a.1a2b3c.js"], "the document names both, in the order the page loaded them");
     }
@@ -1096,7 +1096,7 @@ mod tests {
             page_origin: Some("https://shop.example".into()),
             ..Graph::default()
         };
-        discover(&mut graph, &trace, &[]);
+        discover(&mut graph, &trace, &[], &crate::generated::Environment::default());
         assert!(graph.scripts.is_empty(), "{:?}", graph.scripts.iter().map(|s| &s.url).collect::<Vec<_>>());
     }
 
@@ -1119,7 +1119,7 @@ mod tests {
             page_origin: Some("https://shop.example".into()),
             ..Graph::default()
         };
-        discover(&mut graph, &trace, &[]);
+        discover(&mut graph, &trace, &[], &crate::generated::Environment::default());
         assert_eq!(graph.scripts.len(), 1, "the second would pass the cap");
         assert_eq!(graph.scripts[0].url, "https://shop.example/one.aaaaaaaa.js");
     }

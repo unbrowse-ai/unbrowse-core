@@ -56,6 +56,18 @@ fn reproduced() -> bool {
     true
 }
 
+/// The browser the page's own code saw, as the walk recorded it: the fingerprint sample and the two storages. A
+/// program that copies page code reads the same navigator, screen, canvas and storage the page read, so its arithmetic
+/// is the page's. This is the walk's, never a site's: the same environment is what the signing bridge boots scripts
+/// with, and every site gets it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Environment {
+    #[serde(default)]
+    pub fingerprint: serde_json::Value,
+    #[serde(default)]
+    pub storage: crate::sandbox::Storage,
+}
+
 /// Whether a program may ship.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -103,10 +115,10 @@ pub fn sample_context(sample: &Sample) -> serde_json::Value {
 }
 
 /// Runs the program for one call, with the same context shape the samples used.
-pub fn compute(program: &str, request: &crate::replay::Request, cookies: &[(String, String)]) -> Option<String> {
+pub fn compute(program: &str, request: &crate::replay::Request, cookies: &[(String, String)], env: &Environment) -> Option<String> {
     let body = request.text();
     let headers: Vec<(String, String)> = request.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("cookie")).cloned().collect();
-    crate::sandbox::run_program(program, &context_of(&request.method, request.url.as_str(), body, cookies, &headers)).ok()
+    crate::sandbox::run_program(program, &context_of(&request.method, request.url.as_str(), body, cookies, &headers), &env.fingerprint, &env.storage).ok()
 }
 
 /// Whether a program embeds one of the values it was shown: the cheapest hardcode, and the one the gate must never
@@ -143,7 +155,7 @@ fn perturbed(sample: &Sample) -> Sample {
 
 /// Whether a program may ship: it reproduces every sighting, doesn't carry a sighting's value, and still answers an
 /// input it never saw. Two sightings minimum: one is a program that could be a constant.
-pub fn verify(program: &str, samples: &[Sample]) -> Verdict {
+pub fn verify(program: &str, samples: &[Sample], env: &Environment) -> Verdict {
     if program.trim().is_empty() {
         return Verdict::Failed("the agent proposed no program".into());
     }
@@ -155,13 +167,13 @@ pub fn verify(program: &str, samples: &[Sample]) -> Verdict {
     }
     let mut differs = false;
     for (n, sample) in samples.iter().enumerate() {
-        match crate::sandbox::run_program(program, &sample_context(sample)) {
+        match crate::sandbox::run_program(program, &sample_context(sample), &env.fingerprint, &env.storage) {
             Ok(value) if value == sample.expected => {}
             Ok(_) => differs = true,
             Err(why) => return Verdict::Failed(format!("failed on sighting {} of {}: {why}", n + 1, samples.len())),
         }
     }
-    match crate::sandbox::run_program(program, &sample_context(&perturbed(&samples[0]))) {
+    match crate::sandbox::run_program(program, &sample_context(&perturbed(&samples[0])), &env.fingerprint, &env.storage) {
         Ok(value) if !value.is_empty() => {
             if differs {
                 Verdict::Differs
@@ -355,15 +367,15 @@ mod tests {
                 Sample { expected: v, ..s }
             })
             .collect::<Vec<_>>();
-        assert_eq!(verify(good, &samples), Verdict::Passed);
+        assert_eq!(verify(good, &samples, &Environment::default()), Verdict::Passed);
         // A program that runs and answers, but not with the walk's value, is a candidate only a call can decide.
         let plain = "function sign(ctx) { return 'sig-not-the-walks'; }";
-        assert_eq!(verify(plain, &samples), Verdict::Differs);
+        assert_eq!(verify(plain, &samples, &Environment::default()), Verdict::Differs);
         // One that carries a sighting's own value is never a candidate: that is the answer, not a computation.
         let carried = format!("function sign(ctx) {{ return '{}'; }}", samples[0].expected);
-        assert!(matches!(verify(&carried, &samples), Verdict::Failed(_)));
+        assert!(matches!(verify(&carried, &samples, &Environment::default()), Verdict::Failed(_)));
         // One that does not run at all is no candidate either.
-        assert!(matches!(verify("function sign(ctx) { throw new Error('no'); }", &samples), Verdict::Failed(_)));
+        assert!(matches!(verify("function sign(ctx) { throw new Error('no'); }", &samples, &Environment::default()), Verdict::Failed(_)));
     }
 
     fn sha(text: &str) -> String {
@@ -384,7 +396,24 @@ mod tests {
         ];
         let lookup = "function sign(ctx) { const t = { 'https://shop.example/a/x': 'one', 'https://shop.example/a/y': 'two' }; return t[ctx.url]; }";
         // It reproduces both sightings, but the perturbed URL is in neither table.
-        assert!(matches!(verify(lookup, &samples), Verdict::Failed(_)));
+        assert!(matches!(verify(lookup, &samples, &Environment::default()), Verdict::Failed(_)));
+    }
+
+    /// A program that copies page code reads the browser the page saw: the walk's fingerprint and storage, not a
+    /// made-up one. Nothing here names a site — the environment is the walk's.
+    #[test]
+    fn a_program_reads_the_browser_the_page_saw() {
+        if !runtime() {
+            eprintln!("no signing runtime on this machine: the environment test is skipped");
+            return;
+        }
+        let env = Environment {
+            fingerprint: serde_json::json!({ "ua": "WalkedUA/1.0", "screen": { "width": 1234 }, "cores": 12 }),
+            storage: crate::sandbox::Storage { local: [("k".to_string(), "v".to_string())].into_iter().collect(), session: Default::default() },
+        };
+        let program = "function sign(ctx) { return navigator.userAgent + '|' + screen.width + '|' + navigator.hardwareConcurrency + '|' + localStorage.getItem('k'); }";
+        let value = crate::sandbox::run_program(program, &serde_json::json!({}), &env.fingerprint, &env.storage).expect("the program runs");
+        assert_eq!(value, "WalkedUA/1.0|1234|12|v");
     }
 
     #[test]
