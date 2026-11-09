@@ -10,6 +10,11 @@ use std::collections::HashSet;
 
 use crate::signing::Producer;
 
+/// The parser helper and its vendored parser, written to a temp dir and run by the node runtime the signing bridge
+/// uses. Acorn gives exact ranges and scope; the scanner below is the fallback when no runtime is on the machine.
+const AST_HELPER: &str = include_str!("slice_ast.js");
+const ACORN: &str = include_str!("acorn.js");
+
 /// How much code a slice may carry. A producer is a few functions; a route's evidence stays an exchange, not a walk.
 const CAP: usize = 192 * 1024;
 /// A script under this is carried whole when it defines a name: a module is a unit, and a slice of minified code is
@@ -59,6 +64,9 @@ impl Slice {
 
 /// The code the write site at `producer` needs, followed from the names it uses.
 pub fn of(scripts: &[(&str, &str)], producer: &Producer) -> Slice {
+    if let Some(slice) = parsed(scripts, producer) {
+        return slice;
+    }
     let mut slice = Slice::default();
     let Some((url, body)) = scripts.iter().find(|(u, _)| *u == producer.script) else { return slice };
     let Some(site) = around(body, producer.at, false) else { return slice };
@@ -103,6 +111,52 @@ pub fn of(scripts: &[(&str, &str)], producer: &Producer) -> Slice {
         }
     }
     slice
+}
+
+/// The slice from the parser helper: acorn parses the scripts, finds the write site, and reads its free names to their
+/// definitions. None when no runtime is on the machine or the helper can't answer, and the scanner below carries on.
+fn parsed(scripts: &[(&str, &str)], producer: &Producer) -> Option<Slice> {
+    let runtime = crate::sandbox::runtime()?;
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("unbrowse-slice-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let answer = (|| -> Option<Slice> {
+        std::fs::write(dir.join("acorn.js"), ACORN).ok()?;
+        std::fs::write(dir.join("helper.js"), AST_HELPER).ok()?;
+        let spec = serde_json::json!({
+            "scripts": scripts.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect::<Vec<_>>(),
+            "script": producer.script,
+            "at": producer.at,
+        });
+        std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
+        let out = std::process::Command::new(&runtime)
+            .arg(dir.join("helper.js"))
+            .arg(dir.join("spec.json"))
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let said: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        let mut slice = Slice::default();
+        for p in said.get("pieces")?.as_array()? {
+            let url = p.get("url")?.as_str()?;
+            let from = p.get("from")?.as_u64()? as usize;
+            let to = p.get("to")?.as_u64()? as usize;
+            let name = p.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+            let Some((_, body)) = scripts.iter().find(|(u, _)| *u == url) else { continue };
+            if from <= to && to <= body.len() && body.is_char_boundary(from) && body.is_char_boundary(to) {
+                slice.push(url, (from, to), body[from..to].to_string(), name);
+            }
+        }
+        (!slice.pieces.is_empty()).then_some(slice)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    answer
 }
 
 /// The function or statement `at` sits in, as (from, to, source). A function whose braces enclose `at` is the unit;
