@@ -46,7 +46,7 @@ pub fn probes_from_walk(capture_dir: &Path, session: &str) -> Vec<crate::trace::
         for p in v.get("probes").and_then(|p| p.as_array()).into_iter().flatten() {
             let Some(a) = p.as_array() else { continue };
             let at = |n: usize| a.get(n).and_then(|x| x.as_str()).unwrap_or_default().to_string();
-            let probe = crate::trace::Probe { header: at(0), value: at(1), url: at(2), input: at(3) };
+            let probe = crate::trace::Probe { header: at(0), value: at(1), url: at(2), input: at(3), pre: at(4) };
             if !probe.value.is_empty() && !probe.input.is_empty() && !probe.header.is_empty() {
                 out.push(probe);
             }

@@ -28,6 +28,9 @@ pub struct Sample {
     pub headers: Vec<(String, String)>,
     /// The value the page's own code wrote. Never carried on a route.
     pub expected: String,
+    /// What that value was before the page encoded it, when the probe could see it (a `btoa` input). A hint for the
+    /// generator, never carried on a route.
+    pub pre: Option<String>,
 }
 
 /// What a route keeps of a generated producer: enough to audit it, and no sighting values (they are secrets).
@@ -161,32 +164,47 @@ struct Proposal<'a> {
     samples: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     page_code: Option<&'a str>,
+    /// Why the previous program was rejected, when this is a retry: the agent is told what the verifier saw, so it
+    /// repairs instead of repeating.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feedback: Option<&'a str>,
 }
 
 const INSTRUCTION: &str = "The site's own JavaScript computes the request header named in `header`. Write one \
 self-contained JavaScript function `function sign(ctx)` that returns that header's value as a string. `ctx` is \
 { method, url, path, pathname, search, host, origin, body, cookies, headers }: cookies and headers are objects keyed \
 by name, body is a string or null. Use only standard JavaScript, Math, JSON, TextEncoder/TextDecoder, atob/btoa, \
-Buffer, and crypto.createHash/createHmac (e.g. crypto.createHash('md5').update(s).digest('hex')). Do not use the \
-network, the filesystem, timers, randomness, `process`, or any `require` beyond 'crypto' and 'buffer'. Answer only the \
-code, with no explanation and no markdown fence.";
+Buffer, and crypto.createHash/createHmac (e.g. crypto.createHash('md5').update(s).digest('hex')). There are NO globals \
+named md5, sha1, sha256, md5sum, hmac, CryptoJS, process, or fetch, and the page code shown is context only: its \
+helper functions and imports are not available by name. You MAY copy functions or module code from the page code \
+verbatim into your program and call them, including obfuscated code: you do not have to understand it, only make it \
+run. The program runs with a page-shaped surface (window, document stubs, screen, navigator, location, localStorage, \
+sessionStorage, atob/btoa, Buffer) and no network, filesystem, or timers. Do not use randomness. Answer ONLY the \
+function's source, with no sentence before or after it and no markdown fence.";
 
 /// Asks the configured agent for a program. The command reads the evidence JSON on stdin and writes the code on
 /// stdout. No agent configured, a refusal, or an empty answer is `None` — the route keeps the page's own code.
-pub fn propose(header: &str, samples: &[Sample], page_code: Option<&str>) -> Option<String> {
+pub fn propose(header: &str, samples: &[Sample], page_code: Option<&str>, feedback: Option<&str>) -> Option<String> {
     let command = std::env::var("UNBROWSE_GENERATE_PROGRAM").ok().filter(|c| !c.trim().is_empty())?;
     let proposal = Proposal {
         header,
         instruction: INSTRUCTION,
         samples: samples
             .iter()
-            .map(|s| serde_json::json!({ "context": sample_context(s), "expected": s.expected }))
+            .map(|s| {
+                let mut shown = serde_json::json!({ "context": sample_context(s), "expected": s.expected });
+                if let Some(pre) = &s.pre {
+                    shown["pre_encoded_from"] = serde_json::Value::String(pre.clone());
+                }
+                shown
+            })
             .collect(),
         page_code,
+        feedback,
     };
     let input = serde_json::to_string(&proposal).ok()?;
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-        eprintln!("   [generated] asking `{command}` for {header} from {} sightings ({} bytes)", samples.len(), input.len());
+        eprintln!("   [generated] asking `{command}` for {header} from {} sightings ({} bytes){}", samples.len(), input.len(), if feedback.is_some() { ", a retry" } else { "" });
     }
     let said = run_agent(&command, &input)?;
     let code = code_of(&said)?;
@@ -255,7 +273,7 @@ fn run_agent(command: &str, input: &str) -> Option<String> {
 }
 
 /// The program in what an agent said: the code itself, or what a markdown fence holds (an agent that explains is
-/// still read for its code).
+/// still read for its code). Prose before an unfenced program is cut off at the first line that starts it.
 fn code_of(said: &str) -> Option<String> {
     let said = said.trim();
     if said.is_empty() {
@@ -272,7 +290,9 @@ fn code_of(said: &str) -> Option<String> {
             }
         }
     }
-    Some(said.to_string())
+    let starts = ["function sign", "async function sign", "const sign", "let sign", "var sign", "sign =", "module.exports"];
+    let at = starts.iter().filter_map(|m| said.find(m)).min();
+    Some(at.map(|i| &said[i..]).unwrap_or(said).trim().to_string())
 }
 
 #[cfg(test)]
@@ -287,6 +307,7 @@ mod tests {
             cookies: vec![("sid".into(), "c-1".into())],
             headers: vec![("x-trace".into(), "t-9".into())],
             expected: expected.into(),
+            pre: None,
         }
     }
 
