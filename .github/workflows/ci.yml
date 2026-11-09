@@ -313,3 +313,23 @@ jobs:
       - name: Antithesis harness reads match the embedded ABIs
         working-directory: .
         run: python3 -I antithesis/test/check_contract_reads.py
+
+  coins-spec:
+    # The Quint spec of the route-coin contracts (unbrowse-settlement/spec/coins): the invariants every switch holds
+    # hold, each finding is still found, every reachability witness is reached, and the trace fixtures are the ones the
+    # spec makes now.
+    name: Route-coin spec
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    defaults:
+      run:
+        working-directory: unbrowse-settlement
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: npm i -g @informalsystems/quint@0.33.1
+      - run: SAMPLES=2000 STEPS=20 spec/coins/check.sh
+      - run: spec/coins/traces.sh && git diff --exit-code -- test/coins/fixtures/quint
