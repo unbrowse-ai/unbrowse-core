@@ -3,8 +3,10 @@
 An executable spec of the route-coin contracts (spec §101 and §103), written before the contracts are rebuilt, in
 [Quint](https://github.com/informalsystems/quint) (`@informalsystems/quint` 0.33.1). It has an attacker with three
 identities, and the attacks it tries are the multi-step kind that formula-level proofs miss. Four switches compare the
-open choices in one spec. Every invariant is named, and each one that fails is a finding about the §101 rules, kept as
-an expected violation. No rule was changed to make anything pass.
+open choices in one spec, and two more modules try Lewis's bounty proposals. Every invariant is named, and each one
+that fails is a finding about the §101 rules, kept as an expected violation. No rule was changed to make anything
+pass. The rank and seeding follow what Lewis decided on 9 November 2026 about the first findings
+([his decisions](#lewiss-decisions-of-9-november)).
 
 - [Files](#files)
 - [Sources](#sources)
@@ -12,7 +14,9 @@ an expected violation. No rule was changed to make anything pass.
 - [Switches](#switches)
 - [The invariants](#the-invariants)
 - [Results](#results)
+- [Lewis's decisions of 9 November](#lewiss-decisions-of-9-november)
 - [Findings](#findings)
+- [The attacks, step by step](#the-attacks-step-by-step)
 - [Where the sources disagree](#where-the-sources-disagree)
 - [How to run it](#how-to-run-it)
 - [The bridge to the contracts](#the-bridge-to-the-contracts)
@@ -22,9 +26,10 @@ an expected violation. No rule was changed to make anything pass.
 
 | File | What |
 |---|---|
-| [`coins.qnt`](coins.qnt) | module `coins`: the coins, their curves and pools, staking, checks, paid calls and their split, bounties, the rank, seeding, the attacker's moves, every invariant and the `witness_never_*` reachability witnesses. Variant modules at the end, one per switch: `coins_current`, `coins_no_graduation`, `coins_route_key`, `coins_dev_buy`, `coins_fraud_proofs` |
+| [`coins.qnt`](coins.qnt) | module `coins`: the coins, their curves and pools, staking, checks, paid calls and their split, bounties, the rank, seeding, the attacker's moves, every invariant and the `witness_never_*` reachability witnesses. Variant modules at the end, one per switch: `coins_current`, `coins_no_graduation`, `coins_route_key`, `coins_dev_buy`, `coins_fraud_proofs`, and the two proposals `coins_bounty_lock` and `coins_bounty_dev_buy`. Seven `run` scenario tests (`quint test`) with the `*_report` vals that hold their numbers |
 | [`check.sh`](check.sh) | runs every result below with its seed and prints one line each; exits non-zero on any unexpected result |
 | [`traces.sh`](traces.sh), [`itf-to-steps.mjs`](itf-to-steps.mjs) | write the trace fixtures under `test/coins/fixtures/quint/` that a Foundry replay will run |
+| [`violations.sh`](violations.sh), [`violations/`](violations) | the shortest counterexample the simulator finds for each finding, in the same step format plus a `broken` field naming the invariant on the step where it fails |
 
 ## Sources
 
@@ -64,11 +69,12 @@ proposed one, under the same name (`route_coin_lister_cut` for `route_coin.liste
   `KEY_BY_ROUTE`), at most one per key. Its whole supply goes onto the curve, and the first buy pays no snipe tax.
   Only the entry's credited contributor (R2.18) or a bounty's approval can launch it. An exact copy is the same entry
   and keeps its first lister's credit and price (R2.21).
-- **Bounty** (`coin.bounty-launch`). Anyone posts UNB for a site. After one of the poster's own paid calls on an entry
-  of that site passes, the poster may approve the entry. The approval launches the coin with the bounty as its first
-  buy, or buys on the curve (or in the pool) if the coin already trades. Half the coins are staked for the lister and
-  half for the poster, and both are counted as checked. A bounty that approves nothing by its deadline goes back to
-  the poster.
+- **Bounty** (`coin.bounty-launch`, and Lewis, 9 Nov: "require own paid call release it only upon confirmation to buy
+  it"). Anyone posts UNB for a site. The bounty releases only when its poster confirms an entry of that site, and
+  confirming needs the poster's own passed, paid call on that entry after posting. Confirmation launches the coin with
+  the bounty as its first buy, or buys on the curve (or in the pool) if the coin already trades. Half the coins are
+  staked for the lister and half for the poster, and both are counted as checked. A bounty that confirms nothing by
+  its deadline goes back to the poster.
 - **Curve** (`coin.curve`, `coin.snipe-tax`, `build.clank`). A constant-product curve against UNB with virtual reserves:
   22% held back, and a virtual coin reserve of `HELD² / (CURVE − HELD)`. Each trade pays 1% to the platform. A buy
   inside 5 minutes of launch also pays a snipe tax, starting at 50% and falling evenly to zero; the tax is burned. A
@@ -92,20 +98,25 @@ proposed one, under the same name (`route_coin_lister_cut` for `route_coin.liste
 
 - **Paying once** (`assume.pay-once`). An honest client pays an entry once and pays again only to refetch after a
   break, which then fails. The attacker runs many agent keys and pays as often as it likes, one line or ten at a time.
-- **The rank** (`rank.security`, `rank.counted-stake`, `rank.identity`). Security is `S = (Σ_i √s_i)²`. Each `s_i` is
-  stake that is staked, checked, at least 72 hours old, and whose wallet's latest paid call on the entry passed, valued
-  at the 72-hour time-weighted price. An identity counts on its own if, over 30 days, it paid for at least 10 counted
-  lines on at least 3 routes. All the other identities are added together and count as one. An entry whose listing
-  has ended has no security.
-- **Seeding** (`coin.seed`). An honest client seeds what it holds; the attacker's client seeds whatever it likes.
-  Anyone who listed a body, and its seeders, can serve it.
+- **The rank** (`rank.security`, `rank.counted-stake`, as Lewis set it on 9 Nov). Security is `S = √(Q·M)`.
+  `M` is the coin's time-weighted market cap: circulating coins at the 72-hour time-weighted price. `Q` is the
+  weighted collateral `(Σ_i √(v_i·w_i))² / Σ_i w_i`. In it, `v_i` is identity `i`'s share of the collateral of the
+  counted stake: stake that is staked, checked, at least 72 hours old and whose wallet's latest paid call on the entry
+  passed. That collateral is valued at the lower of the time-weighted price and what selling it now would return.
+  `w_i` is the identity's weight: the USDC it paid for counted lines on entries other wallets list over 30 days, plus
+  its ERC-8004 reputation. An entry whose listing has ended has no security.
+- **Reputation** (Arc's ReputationRegistry). Any wallet rates another 0 to 100. A rating is worth its writer's paid
+  record split evenly over everyone the writer rated.
+- **Seeding** (Lewis, 9 Nov: "is just natural not enforced"). Ordinary client behaviour, not a rule: any client seeds
+  what it likes. Anyone who listed a body, and its seeders, can serve it.
 
 **The attacker's moves:** dust buys (2 UNB units), dust launches and dust bounties; posting a bounty and listing the
 entry it approves; exact and near copies; buy and sell round trips (wash trades) and calls on its own entries (wash
-calls); moving coins and UNB between its wallets (Sybil splits); `qualify`, which buys a qualifying record in one claim
-batch of 10 lines over 3 routes; buying and staking a rival's coin (buying rank); buying inside the snipe window;
-`scheduleBreak` followed by selling or unstaking before the break; `equivocate`, serving bytes other than its listing
-names; and seeding without holding.
+calls); moving coins and UNB between its wallets (Sybil splits); `qualify`, which buys a paid record in one claim
+batch of 10 lines over 3 routes; Sybil feedback, its wallets rating each other; buying and staking a rival's coin
+(buying rank); pumping a coin's price; buying inside the snipe window; `scheduleBreak` followed by selling or
+unstaking before the break; `equivocate`, serving bytes other than its listing names; launching ahead of a bounty; and
+seeding without holding.
 
 **Abstracted away:**
 
@@ -129,10 +140,17 @@ names; and seeding without holding.
 | `coins_dev_buy` | on | off | on | off | `open.coin-dev-buy-default`: listing launches the coin with a buy of 1% of the lister's UNB, staked |
 | `coins_fraud_proofs` | on | off | off | on | `open.coin-fraud`: a proof of equivocation ends the listing. Off is `fraud.none` (Lewis, 8 Nov) |
 
+Two more modules, each with one proposal on (`BOUNTY_LOCK_ON_USE`, `BOUNTY_DEV_BUY`) and the rest as in `coins_current`:
+
+| Module | Proposal |
+|---|---|
+| `coins_bounty_lock` | finding 9's smallest fix: once the poster's own paid call on another wallet's listed entry of its site passes, the bounty can't be withdrawn, only confirmed or left |
+| `coins_bounty_dev_buy` | Lewis, 9 Nov: "can bounty be dev buy level? -sorta like a credit based". While an open bounty names a site, its entries' coins launch only through it, as a tax-free first buy at the curve's floor, split 50/50 between lister and poster; a lister with no bounty launches itself as now. A bounty confirmed for a coin that already trades buys at market in 6 slices over the 72-hour window |
+
 ## The invariants
 
-Each invariant cites its graph nodes in `coins.qnt`. "Holds" means it held in every run listed under
-[Results](#results). The ten in `all_invariants` hold under every switch; the eleven after them are findings.
+Each invariant cites its graph nodes in `coins.qnt`. The fourteen in `all_invariants` hold on every module. The rest
+are findings: each fails as stated, kept as an expected violation, or holds only in the module named.
 
 | Invariant | Nodes | What it says | Result |
 |---|---|---|---|
@@ -146,180 +164,292 @@ Each invariant cites its graph nodes in `coins.qnt`. "Holds" means it held in ev
 | `a_snipe_pays_its_tax` | `coin.snipe-tax` | a buy inside the window pays at least its tax | holds |
 | `every_curve_can_pay_its_holders` | `coin.curve` | selling every circulating coin at once returns no more than the curve's real UNB | holds |
 | `no_attacker_nets_usdc_beyond_honest_calls` | `coin.split`, `attack.coin-self-pay` | the attacker's USDC gain never exceeds what honest payers' lines paid it | holds |
-| `a_near_copy_never_launches_a_second_coin_for_its_route` | `attack.coin-copy`, `open.coin-key` | at most one coin per route | **fails** unless keyed by route |
-| `the_routes_first_lister_launches_its_coin` | `attack.coin-front-run`, R2.18 | a route's coin is launched for the entry listed first for that route | **fails** when keyed by route |
-| `splitting_stake_never_raises_rank` | `rank.identity`, `rank.security` | security with the attacker's wallets as separate identities is at most its security with them as one | **fails** |
-| `security_needs_a_user_outside_the_listers_control` | `coin.check`, `rank.counted-stake`, `attack.coin-bought-rank` | an entry with security has a paying user its lister doesn't control | **fails** |
-| `a_check_comes_from_another_controller` | `coin.check` | every check comes from a payer and a server or lister of different owners | **fails** |
-| `dust_stake_never_takes_the_holders_pot` | `coin.split` | a stake worth at most 20,000 UNB, not the lister's, never takes half or more of a line's holders' part | **fails** |
-| `a_broken_route_loses_its_rank` | `rank.counted-stake`, `attack.coin-stale` | an epoch after a route breaks, its security is zero | **fails** |
-| `no_exit_ahead_of_a_known_break` | `attack.coin-dump` | nobody sells or unstakes ahead of a break it knows of while honest holders stay staked | **fails**, by design |
-| `a_bounty_whose_poster_used_the_route_pays_out` | `coin.bounty-launch`, `assume.pay-once` | a bounty whose poster made a counted call on another owner's entry of its site after posting isn't refunded | **fails** |
-| `seeding_follows_holding` | `coin.seed`, R4.3 | only a lister or a holder serves a line | **fails** |
-| `no_attacker_nets_unb_from_honest_non_traders` | `coin.bounty-launch`, `coin.curve` | until an honest wallet chooses to trade, the attacker's UNB, marked to what it could sell for, is at most its start plus the lister's half of honest bounties it was granted | **fails** |
+| `splitting_stake_never_raises_rank` | `rank.security` | an entry scores no more with the attacker's stake split across its wallets than with the same stake and those wallets' weights in one | holds (was F3) |
+| `security_never_exceeds_its_backing` | `rank.security`, `open.rank-twap-cap` | `S² ≤ collateral × market cap`: no weight, reputation or split buys rank past the money behind it | holds |
+| `sybil_feedback_never_beats_paying` | ERC-8004 reputation | no writer hands out more weight than its own paid record, and the attacker's wallets give each other at most what they paid | holds |
+| `a_sale_never_raises_rank` | `rank.security` | no sale raises any entry's security | holds |
+| `a_near_copy_never_launches_a_second_coin_for_its_route` | `attack.coin-copy`, `open.coin-key` | at most one coin per route | **fails** unless keyed by route (F1) |
+| `the_routes_first_lister_launches_its_coin` | `attack.coin-front-run`, R2.18 | a route's coin is launched for the entry listed first for that route | **fails** when keyed by route (F2) |
+| `security_needs_a_user_outside_the_listers_control` | `coin.check`, `attack.coin-bought-rank` | an entry with security has a paying user its lister doesn't control | **fails** (F4) |
+| `a_check_comes_from_another_controller` | `coin.check` | every check comes from a payer and a server or lister of different owners | **fails** (F5) |
+| `dust_stake_never_takes_the_holders_pot` | `coin.split` | a stake worth at most 20,000 UNB, not the lister's, never takes half or more of a line's holders' part | **fails** (F6) |
+| `a_broken_route_loses_its_rank` | `rank.counted-stake`, `attack.coin-stale` | an epoch after a route breaks, its security is zero, whether or not anyone sells | **fails** (F7; no longer the design's claim) |
+| `a_stake_never_lowers_rank` | `rank.security` | an entry scores at least what its honest stakers alone would | **fails** (F12) |
+| `a_stayer_cant_keep_a_broken_route_on_top` | `rank.security` | three days after a break, a broken entry doesn't outrank a working one for the same route | unreached by sampling; **fails** in the scenario (F13) |
+| `no_exit_ahead_of_a_known_break` | `attack.coin-dump` | nobody sells or unstakes ahead of a break it knows of while honest holders stay staked | **fails**, by design (F8) |
+| `a_bounty_whose_poster_used_the_route_pays_out` | `coin.bounty-launch`, `assume.pay-once` | a bounty whose poster's owner made a counted call on another owner's entry of its site after posting isn't refunded | **fails** on every module, the lock too (F9) |
+| `a_bounty_its_poster_called_is_never_withdrawn` | `coin.bounty-launch` | the same, for the poster's own wallet | **fails**; holds in `coins_bounty_lock` (F9) |
+| `no_attacker_nets_unb_from_honest_non_traders` | `coin.bounty-launch`, `coin.curve` | until an honest wallet chooses to trade, the attacker's UNB, marked to what it could sell for, is at most its start plus the lister's half of honest bounties it was granted | **fails** on every module (F11) |
 
-`all_invariants` is the conjunction of the first ten. The 21 `witness_never_*` vals each say a path is never taken;
-`check.sh` shows each is violated, so each path is reached: a launch, a bounty launch, a bounty buying a trading coin,
-a snipe, a sale, a graduation, a pool trade, pool fees collected, holders paid, a holder's claim, a withdrawn unstake, a
-failed paid call, counted security, one and two qualified attacker identities, an exact copy, a near copy's coin, a
-refunded bounty, a dev buy (in `coins_dev_buy`), a fraud proof (in `coins_fraud_proofs`), and a known break landing.
-Two paths a switch takes away stay unreached: no graduation in `coins_no_graduation` and no fraud proof in
-`coins_current`.
+The `witness_never_*` vals each say a path is never taken, and `check.sh` shows each is violated, so each path is
+reached:
+
+- launching: a launch, a bounty launch, a bounty buying a trading coin, a bounty slice (in `coins_bounty_dev_buy`), a
+  dev buy (in `coins_dev_buy`);
+- trading: a snipe, a sale, a graduation, a pool trade, pool fees collected;
+- earning: holders paid, a holder's claim, a withdrawn unstake, a failed paid call;
+- rank: counted security, one and two attacker wallets with weight, Sybil feedback that counts, a sale lowering a
+  broken route's rank;
+- copies and bounties: an exact copy, a near copy's coin, a refunded bounty, a used bounty past its deadline (in
+  `coins_bounty_lock`);
+- breaks and fraud: a fraud proof (in `coins_fraud_proofs`), a known break landing.
+
+Three stay unreached by design or by limit. There is no graduation in `coins_no_graduation` and no fraud proof in
+`coins_current`. Sampling also never reaches a broken entry ranked beside a working one for the same route within 30
+steps, so `a_stayer_cant_keep_a_broken_route_on_top` holds there for nothing, and its scenario test is the evidence.
 
 ## Results
 
-Simulator backend rust, Quint 0.33.1, 10 threads on a 10-core Mac. Each cell is one `quint run` of 10,000 samples of
-25 steps with seed `0x1`, and the time is the simulator's own. A violation stops the run, so those take 0.1 to 10 s.
-A run that holds takes 11 to 60 s. The first column's holds ran while other runs shared the machine and took about
-twice as long. The 105 runs took 1,005 s of simulation.
+`check.sh` on a 10-core Mac, simulator backend rust, Quint 0.33.1: every result below in 33 minutes (1,983 s), with no
+unexpected result. Times are wall-clock per `quint run`, including start-up, while other work shared the machine, so
+they are slower than the first round's. `all_invariants` is the fourteen invariants that hold, together, at 10,000
+samples of 25 steps (seed `0x1`). Each other row is one run per module at the same size; a violation stops its run.
 
-| Invariant | current | no graduation | route key | dev buy | fraud proofs |
-|---|---|---|---|---|---|
-| `unb_is_conserved` | ok (33.0 s) | ok (17.9 s) | ok (20.4 s) | ok (16.5 s) | ok (18.6 s) |
-| `usdc_is_conserved` | ok (30.7 s) | ok (16.8 s) | ok (18.0 s) | ok (15.3 s) | ok (16.6 s) |
-| `coin_supply_is_fixed` | ok (60.0 s) | ok (32.2 s) | ok (33.4 s) | ok (31.7 s) | ok (32.4 s) |
-| `no_holder_paid_without_checked_stake` | ok (22.9 s) | ok (12.0 s) | ok (12.6 s) | ok (11.3 s) | ok (12.3 s) |
-| `the_split_adds_up_to_the_fee` | ok (22.2 s) | ok (11.9 s) | ok (12.5 s) | ok (11.0 s) | ok (12.0 s) |
-| `the_lp_lock_is_never_withdrawn` | ok (23.5 s) | ok (12.5 s) | ok (13.0 s) | ok (11.7 s) | ok (13.1 s) |
-| `an_exact_copy_never_launches_a_second_coin` | ok (23.7 s) | ok (12.5 s) | ok (13.3 s) | ok (12.0 s) | ok (13.0 s) |
-| `a_near_copy_never_launches_a_second_coin_for_its_route` | **violation** (0.2 s) | **violation** (0.1 s) | ok (14.4 s) | **violation** (0.1 s) | **violation** (0.2 s) |
-| `the_routes_first_lister_launches_its_coin` | ok (26.1 s) | ok (13.8 s) | **violation** (0.1 s) | ok (12.2 s) | ok (12.9 s) |
-| `splitting_stake_never_raises_rank` | **violation** (0.3 s) | **violation** (2.8 s) | **violation** (3.6 s) | **violation** (2.3 s) | **violation** (0.5 s) |
-| `security_needs_a_user_outside_the_listers_control` | **violation** (0.4 s) | **violation** (0.3 s) | **violation** (0.3 s) | **violation** (0.1 s) | **violation** (0.4 s) |
-| `a_check_comes_from_another_controller` | **violation** (0.1 s) | **violation** (0.1 s) | **violation** (0.1 s) | **violation** (0.1 s) | **violation** (0.1 s) |
-| `dust_stake_never_takes_the_holders_pot` | **violation** (4.8 s) | **violation** (0.1 s) | **violation** (0.1 s) | **violation** (0.8 s) | **violation** (4.1 s) |
-| `a_broken_route_loses_its_rank` | **violation** (0.1 s) | **violation** (0.1 s) | **violation** (0.1 s) | **violation** (0.1 s) | **violation** (0.1 s) |
-| `no_exit_ahead_of_a_known_break` | **violation** (0.2 s) | **violation** (0.2 s) | **violation** (0.1 s) | **violation** (0.1 s) | **violation** (0.2 s) |
-| `a_snipe_pays_its_tax` | ok (12.0 s) | ok (12.7 s) | ok (12.6 s) | ok (11.4 s) | ok (12.2 s) |
-| `a_bounty_whose_poster_used_the_route_pays_out` | **violation** (0.3 s) | **violation** (0.5 s) | **violation** (0.2 s) | **violation** (0.3 s) | **violation** (0.1 s) |
-| `seeding_follows_holding` | **violation** (0.1 s) | **violation** (0.1 s) | **violation** (0.1 s) | **violation** (0.1 s) | **violation** (0.1 s) |
-| `every_curve_can_pay_its_holders` | ok (13.1 s) | ok (13.9 s) | ok (13.8 s) | ok (13.0 s) | ok (13.2 s) |
-| `no_attacker_nets_usdc_beyond_honest_calls` | ok (13.2 s) | ok (14.4 s) | ok (13.7 s) | ok (13.1 s) | ok (13.3 s) |
-| `no_attacker_nets_unb_from_honest_non_traders` | **violation** (9.9 s) | **violation** (0.3 s) | **violation** (7.8 s) | **violation** (1.2 s) | **violation** (2.9 s) |
+| Invariant | current | no graduation | route key | dev buy | fraud proofs | bounty lock | bounty dev buy |
+|---|---|---|---|---|---|---|---|
+| `all_invariants` | ok (102 s) | ok (93 s) | ok (97 s) | ok (106 s) | ok (91 s) | ok (114 s) | ok (184 s) |
+| `a_near_copy_never_launches_a_second_coin_for_its_route` | **violation** (6 s) | **violation** (5 s) | ok (40 s) | **violation** (10 s) | **violation** (9 s) | **violation** (7 s) | **violation** (24 s) |
+| `the_routes_first_lister_launches_its_coin` | ok (47 s) | ok (32 s) | **violation** (6 s) | ok (59 s) | ok (49 s) | ok (60 s) | ok (69 s) |
+| `security_needs_a_user_outside_the_listers_control` | **violation** (8 s) | **violation** (8 s) | **violation** (9 s) | **violation** (6 s) | **violation** (7 s) | **violation** (14 s) | **violation** (13 s) |
+| `a_check_comes_from_another_controller` | **violation** (8 s) | **violation** (8 s) | **violation** (8 s) | **violation** (8 s) | **violation** (7 s) | **violation** (7 s) | **violation** (6 s) |
+| `dust_stake_never_takes_the_holders_pot` | **violation** (16 s) | **violation** (20 s) | **violation** (6 s) | **violation** (6 s) | **violation** (4 s) | **violation** (10 s) | **violation** (7 s) |
+| `a_broken_route_loses_its_rank` | **violation** (4 s) | **violation** (4 s) | **violation** (5 s) | **violation** (4 s) | **violation** (4 s) | **violation** (4 s) | **violation** (4 s) |
+| `a_stake_never_lowers_rank` | **violation** (12 s) | **violation** (13 s) | **violation** (26 s) | **violation** (29 s) | **violation** (43 s) | **violation** (12 s) | **violation** (14 s) |
+| `no_exit_ahead_of_a_known_break` | **violation** (4 s) | **violation** (4 s) | **violation** (4 s) | **violation** (4 s) | **violation** (4 s) | **violation** (4 s) | **violation** (4 s) |
+| `a_bounty_whose_poster_used_the_route_pays_out` | **violation** (4 s) | **violation** (5 s) | **violation** (4 s) | **violation** (4 s) | **violation** (5 s) | **violation** (4 s) | **violation** (5 s) |
+| `a_bounty_its_poster_called_is_never_withdrawn` | **violation** (5 s) | **violation** (4 s) | **violation** (5 s) | **violation** (7 s) | **violation** (6 s) | ok (25 s) | **violation** (5 s) |
+| `no_attacker_nets_unb_from_honest_non_traders` | **violation** (30 s) | **violation** (8 s) | **violation** (4 s) | **violation** (5 s) | **violation** (4 s) | **violation** (29 s) | **violation** (10 s) |
 
-`all_invariants` (the first ten together), 10,000 samples of 25 steps, seed `0x1`: ok on every switch (current 50 s, no graduation 49 s, route key 55 s, dev buy 57 s, fraud proofs 50 s, wall-clock).
+The witnesses: all 25 that should be reached are, at 10,000 samples of 30 steps (seed `0x7`, 3 to 10 s each), each in
+the module that has its path. `witness_never_a_graduation` holds in `coins_no_graduation`, `witness_never_a_fraud_proof`
+in `coins_current`, and `witness_never_a_broken_route_ranked_beside_a_working_one` everywhere (see F13).
 
-The witnesses: all 21 are violated in under 7 s each at 10,000 samples of 30 steps (seed `0x7`), the dev-buy and
-fraud-proof ones in their own modules. `witness_never_a_graduation` holds in `coins_no_graduation` (13.7 s), as it
-should.
+The scenario tests: all seven pass in `coins_current` and in `coins_bounty_dev_buy` (`quint test`, 5 s). Their numbers
+are under [findings](#findings).
 
-**What building it found in the model.** The first runs gave false findings, each fixed before the results above:
-a bisection square root that overflowed the simulator's 64-bit integers; graduation that was never reached, because no
-wallet held enough UNB to sell out a curve (A1 now starts with 12,000 units and U with 9,000); a refund counted as
-"after use" when the poster had only paid for a call on its own entry; a dust stake flagged when it was the lister's,
-which R6.9 pays the part to anyway; and the lister's bounty grant valued at half the bounty's UNB rather than at what
-its coins sell for, which made selling first look like an attack.
+**What building it found in the model.** The first round's runs gave false findings, each fixed before any result
+here:
+
+- a bisection square root that overflowed the simulator's 64-bit integers;
+- graduation was never reached, because no wallet held enough UNB to sell out a curve (A1 now starts with 12,000 units
+  and U with 9,000);
+- a refund was counted as "after use" when the poster had only paid for a call on its own entry;
+- a dust stake was flagged when it was the lister's, which R6.9 pays the part to anyway;
+- the lister's bounty grant was valued at half the bounty's UNB rather than at what its coins sell for, which made
+  selling first look like an attack.
+
+In this round, `splitting_stake_never_raises_rank` first failed because the merged identity carried the weight of
+attacker wallets with no stake on the entry. The comparison now adds only the weights of wallets that hold counted
+stake, which is what splitting stake means. Moving weight onto a stakeless wallet is F12.
+
+## Lewis's decisions of 9 November
+
+Lewis decided findings 3 to 5, 7, 9 and 10 on 9 November 2026 and asked for one proposal. The spec carries his
+decisions; findings 1, 6, 8 and 11 are unchanged.
+
+- **The rank** (findings 3 to 5 and 7): "weigh it also against erc 8004 reputation for the wallet", "broken route loses
+  its rank because collateral for staking drops as with market cap", then "rank weight + market cap and collaterized
+  stake". R8.3's threshold and its pool of unrecorded identities are gone. The rank combines three things:
+  - the identity weight `w_i`: USDC paid for counted lines on other wallets' entries over 30 days, plus ERC-8004
+    reputation;
+  - collateralised stake `v_i`: counted coins at the lower of the time-weighted price and what selling them now
+    returns (the cap in `open.rank-twap-cap`);
+  - the time-weighted market cap `M`.
+
+  The model takes `S = √(Q·M)`, with `Q = (Σ_i √(v_i·w_i))² / Σ_i w_i`. The geometric mean is the simplest gradient
+  that needs all three: no weight, no collateral or no market means no rank. It is of degree 1 in capital, so
+  doubling every holding doubles `S` instead of squaring it, as a plain product would. And it keeps `Q`'s guarantees,
+  because `M` doesn't depend on who holds what: by Cauchy-Schwarz, `Q` is at most the collateral, so splitting stake or
+  moving weight can't raise it. No pass-rate input is added.
+- **Reputation's weight.** Of the two versions the brief allowed, the model weights each rating by its writer's paid
+  record, split evenly over everyone that writer has rated. It doesn't count only feedback from wallets with a
+  record, because that is a threshold, and a wallet that paid once could then rate a thousand Sybils at full weight.
+  With the split, a writer hands out at most its own record however many wallets it rates, and a wallet that paid
+  nothing gives nothing (`sybil_feedback_never_beats_paying`). One paid USDC can count twice, once for its payer and
+  once for whoever the payer rates, and `security_never_exceeds_its_backing` caps what that buys.
+- **Bounty release** (finding 9): "make it require own paid call release it only upon confirmation to buy it". The
+  model already worked this way: only the poster's confirmation releases a bounty, and confirming needs its own
+  passed, paid call on that entry. The proposed lock is `coins_bounty_lock`.
+- **The bounty as the dev buy** (a proposal): `coins_bounty_dev_buy`.
+- **Seeding** (finding 10): "is just natural not enforced". R6.11's rule is out of the model, and
+  `seeding_follows_holding` is dropped.
 
 ## Findings
 
 Each finding is a violation the simulator found, with seed `0x1` at 10,000 samples of 25 steps on `coins_current`
-(or `coins_route_key` for F2). The steps given are the ones that make the violation; `quint run` with the seed prints
-the full trace. Each ends with the smallest rule change that would fix it, written as a gradient of real use where one
-exists. None is applied.
+(or the module named), or a scenario test's numbers. `quint run` with the seed prints the full trace. Each ends with
+the smallest rule change that would fix it, written as a gradient of real use where one exists. None is applied.
+
+Scenario numbers are security in thousandths of a UNB unit (1 = 10 UNB) and UNB in units of 10,000. The baseline
+`scBase` is L's `b1`, launched with 300 and staked, plus U's 3,000 bought and staked; U pays for a call and rates L
+100. Its security is 4,424,554, about 44M UNB.
 
 **F1. A near copy launches a second coin for the same route** (`a_near_copy_never_launches_a_second_coin_for_its_route`;
-every switch but route key). A3 lists `b1n`, another body for L's route, and P pays for a passed call on it. A3
-launches `b1n`'s coin with its own buy, and L launches `b1`'s. The route now has two curves. An exact copy can't do
-this, so `coin.per-entry` holds as written. A near copy costs one changed byte, though, and its coin starts with
-nothing checked, so `rank.security` ranks it low. F11 shows the near copy can still take a bounty meant for the route.
-*Fix:* key the coin by route hash (the route-key switch holds this invariant), or, keeping content keys, accept it,
-since a near copy's coin starts at zero security.
+every module but route key). A3 lists `b1n`, another body for L's route, and P pays for a passed call on it. A3
+launches `b1n`'s coin with its own buy, and L launches `b1`'s, so the route now has two curves. An exact copy can't do
+this. A near copy costs one changed byte. *Fix:* key the coin by route hash (the route-key switch holds this), or
+accept it, since a near copy's coin starts with nothing counted.
 
 **F2. Keyed by route, a near copier launches the coin of a route someone else built**
-(`the_routes_first_lister_launches_its_coin`; route key only). L lists `b1` at minute 0 and never launches. At minute
-4,382, A1 lists `b1n` for the same route and launches route `r1`'s coin with its own tax-free buy, taking the bottom of
-the curve on L's route. Every later holder of `r1`'s coin earns from L's calls, and the cheapest coins are A1's. Keying
-by route trades F1 for this. *Fix:* there is no gradient for an ordering. The smallest rule is that a route coin's
-own launch is open only to the route's earliest credited lister (R2.18 applied to the route), and the others list onto
-its curve.
+(`the_routes_first_lister_launches_its_coin`; route key only). L lists `b1` at minute 0 and never launches. A1 lists
+`b1n` for the same route at minute 4,382 and launches route `r1`'s coin with its own tax-free buy. *Fix:* no gradient
+fixes an ordering. The smallest rule is that only the route's earliest credited lister (R2.18 applied to the route) may
+launch a route coin.
 
-**F3. Splitting stake raises security, with only one bought record** (`splitting_stake_never_raises_rank`; every
-switch). A1 buys a record in two claim batches (`qualify`: 10 counted lines over 3 routes, mostly on its own entries
-priced at 1). A1 posts a 3,000-unit bounty for A3's entry `b4`, pays for a call on it, and approves it, so the coins
-are staked half for A3 and half for A1, both checked. Three days later A1 counts alone. A3, with no record, counts as
-the pooled identity R8.3 makes of everyone without one. The score is `(√a + √a)² = 4a`, twice what the same stake
-scores in one identity. It takes one qualified identity, not many, because R8.3's pool is itself an identity. Two
-records give 2×, n give about n×, and a record costs about 10 lines at whatever price the attacker sets on its own
-routes (`open.coin-identity-cost`). *Fix:* drop the threshold and weight each identity by its paid record. Use
-`S = (Σ_i √(s_i·r_i))² / Σ_i r_i`, where `r_i` is the USDC identity `i` paid for counted lines on other listers'
-routes over the window. By Cauchy-Schwarz, `S` never exceeds the total stake, so splitting can't raise it, and it peaks
-when stake sits with the identities that pay most. This removes the n× bonus for spread, which is the bonus splitting
-collects.
+**F3 now holds.** `splitting_stake_never_raises_rank` holds on every module: by Cauchy-Schwarz, stake split across
+identities can't score more than the same stake and weight in one.
 
-**F4. Rank can be bought with no outside user** (`security_needs_a_user_outside_the_listers_control`; every switch).
-This is the same trace as F3. `b4` has security from minute 4,380, and nobody outside the attacker ever paid for a call
-on it. A bounty the attacker posted for its own entry, approved with its own call, checks both halves of the stake.
-Buying rank takes three days of holding plus one self-paid line. *Fix:* the F3 weight. A self-made check then unlocks
-rank only as far as its owner has paid for other listers' routes, so rank costs real spend that rises with the stake
-it unlocks.
+**F4. Rank can be backed by the lister's own identities** (`security_needs_a_user_outside_the_listers_control`; every
+module; still fails). A bounty the attacker posts for its own entry, confirmed with its own call, checks both halves of
+the stake. Nothing about checks changed. What this buys is now bounded by `security_never_exceeds_its_backing`: a
+self-backed entry ranks at most at the geometric mean of its stakers' collateral and its coin's market cap, which is
+money the attacker holds in the coin. *Fix:* as F12's, so weight from self-paid records counts against a network-wide
+mean.
 
-**F5. A check can come from the lister's own wallet** (`a_check_comes_from_another_controller`; every switch). A2 lists
-`b4` at a price of 1, and A1 pays 10 lines on it. The line counts, since another identity served it, so A1 and A2 are
-both checked. `coin.check` reads "served by another identity", and on chain an identity is a wallet (R1.14), so a
-check proves only that two wallets traded a line. *Fix:* no rule on chain can tell one owner's wallets apart. Make
-what a check unlocks scale with the checker's paid record (F3's `r_i`, applied to earning as well as rank), so a
-self-check unlocks only what its owner has paid for.
+**F5. A check can come from the lister's own wallet** (`a_check_comes_from_another_controller`; every module; still
+fails). "Another identity" is another wallet (R1.14), so two wallets of one owner check each other. It no longer buys a
+rank bonus. It still unlocks earning on the owner's own entry, which pays the owner anyway. *Fix:* none on chain can
+tell one owner's wallets apart; F12's fix keeps what a check unlocks tied to paid use.
 
-**F6. A dust stake takes the whole holders' part** (`dust_stake_never_takes_the_holders_pot`; every switch). S launches
-`b3` and P buys 361 coins, worth about 1 UNB unit (10,000 UNB), stakes half, then unstakes half of that. P is checked
-from an earlier call. When U pays for a call on `b3`, P's 90 coins are the only staked, checked coins, so P takes all of
-the holders' part. Pro rata to stake, the first checked staker of any size takes everything until someone joins, and
-the yield on a dust stake has no bound. It is the same shape as the old dust pledge draining a fund. *Fix:* share the
-holders' part over the coin's circulating supply, not over the staked coins. Holders get `part × staked ÷ circulating`
-pro rata, and the lister keeps the rest. A dust stake then earns dust, and the holders' share grows as more of the
-supply is staked and checked.
+**F6. A dust stake takes the whole holders' part** (`dust_stake_never_takes_the_holders_pot`; every module; undecided).
+The first staked, checked wallet of any size takes all of a line's holders' part. *Fix:* share the holders' part over
+circulating supply, so holders get `part × staked ÷ circulating` and the lister keeps the rest.
 
-**F7. A broken route keeps its rank** (`a_broken_route_loses_its_rank`; every switch, including fraud proofs). A3 lists
-`b1n`, L pays for a call on it (which checks A3), and A3 launches and stakes 181 coins. At minute 5,762, A3
-equivocates and `b1n` stops passing. A3 never pays for a call on its own entry, so its latest call never fails, and
-its stake ages into security: `b1n` still has security three days after it broke. `rank.counted-stake` drops a stake
-only when that wallet pays again and fails. A payer runs its kept body free (§77), and §91 removed the re-check
-(`decide.coins-keep-91`), so a staker who never calls is never dropped. Random runs reach it in about 8% of traces for
-site breaks, with or without fraud proofs. *Fix:* scale each entry's security by the pass share of all paid lines on it
-over the window (failed refetches and first fetches by anyone), a gradient that falls as users find the route broken.
-This brings back a pass-rate input Lewis ruled out on 5 Nov ("no separate pass-rate rule"), so it is his call.
+**F7 under collateral.** The strict `a_broken_route_loses_its_rank` (no security an epoch after a break, sold or not)
+still fails, and it is no longer the design's claim. Lewis's claim holds. `a_sale_never_raises_rank` holds on every
+module, and in the scenario `broken_route_rank_falls_once_holders_sell`:
 
-**F8. An insider leaves ahead of a break it knows of** (`no_exit_ahead_of_a_known_break`; every switch, by design). S
-launches and stakes `b3`. A1 snipe-buys, learns `b3` will break in two days, and sells while S's stake stays.
-`attack.coin-dump` accepts this: nothing forfeits stake (`fraud.none`), and the unstake delay slows only staked coins.
-*Fix:* none that keeps `fraud.none`. A gradient delay (unstaking takes longer the larger the stake's share of the
-coin's staked total) slows a whale's staked exit but not a sale of unstaked coins.
+| Step | `b1`'s security | Change |
+|---|---|---|
+| before the break | 4,424,554 | |
+| just after the break | 4,424,554 | unchanged |
+| U unstakes, waits the day and sells | 591,851 | −87%, at once (the collateral cap falls with the curve's UNB) |
+| three days later | 311,413 | −93% (the market cap's time-weighted price follows) |
+
+What is left is L, who never sold and still has 297,088 of collateral at risk.
+
+**F8. An insider leaves ahead of a break it knows of** (`no_exit_ahead_of_a_known_break`; by design, undecided).
+Nothing fixes it while nothing forfeits stake.
 
 **F9. A bounty's poster uses the route and takes the bounty back** (`a_bounty_whose_poster_used_the_route_pays_out`;
-every switch). A1 posts a bounty for S's site and pays for one counted, passed call on `b3`. A1 never approves, and at
-the deadline the bounty returns to it. A1 keeps the body it paid for once (§77). Approval is the poster's choice
-(`coin.bounty-launch`), so a bounty pays only a poster who wants to pay. This is the old design's withdrawn pledge,
-back again. *Fix:* release by use, with no approval step. Each counted, passed line the poster pays on an entry of the
-bounty's site releases the bounty to that entry, or split it across entries in proportion to the poster's counted
-lines on each by the deadline.
+every module). Lewis's rule is that only the poster's confirmation, after its own passed paid call, releases a bounty.
+The model already worked this way, and the hole is still there: the poster calls the route, never confirms, and takes
+the bounty back at the deadline.
 
-**F10. A peer gains by ignoring the seeding rule** (`seeding_follows_holding`; every switch). An attacker node seeds
-`b3` without holding its coin and serves U's paid line. It earns the server share (R4.3) all the same. R6.11 says
-"why a peer follows it: seeding serves the entry, and serving a paid line earns the server share", but the server
-share needs no coin. A peer that ignores "stops when it no longer does" earns more, so the rule fails the papers' test
-for a client rule (each peer must gain by following it). *Fix:* drop the stop half of R6.11 and let serving pay the
-server share on its own (R4.3 already does), or pay part of the server share to the server in proportion to the coins
-it holds.
+The proposed lock (`coins_bounty_lock`) closes it for the poster's own wallet: once that wallet's paid call on another
+wallet's listed entry of the site passes, the bounty can't be withdrawn, only confirmed or left. Leaving it costs the
+poster the whole bounty, so confirming is its better move. `a_bounty_its_poster_called_is_never_withdrawn` holds there
+(12 s, 10,000 samples).
+
+It doesn't close it for an owner with two wallets, and that is a new finding. A2 posts a bounty for S's site, A1 (the
+same owner) calls S's route, and A2 withdraws at the deadline, because the contract sees no call from A2.
+*Fix, a gradient of real use:* release the bounty by use, not by the poster's choice. Every counted paid line on an
+entry of the site, from any wallet after posting, releases a share of the bounty to that entry, in proportion to the
+lines by the deadline. The poster can then take back only what nobody used.
+
+**F10 is gone:** seeding is no longer a rule.
 
 **F11. A bounty's buy on a trading coin can be front-run** (`no_attacker_nets_unb_from_honest_non_traders`; every
-switch). S launches `b3` and stakes. U posts a 3,000-unit bounty for `b3`'s site. A1 and A2 buy `b3` inside the snipe
-window, paying the tax. At minute 2, U, which had paid for a call on `b3`, approves, and the bounty buys 352,939
-coins on the curve above the attacker's, which the attacker can now sell into. The poster's call and the bounty are
-public before the buy, so anyone can buy ahead of it, and what they gain the bounty pays. Another run (seed `0x1`
-before the model's grant allowance was valued at a sale) found the near copier from F1 doing it as lister: A3 launches
-`b1n` low with its own buy, P's bounty for L's site approves `b1n`, and the bounty buys above A3. (The model lets a
-poster approve an entry that broke after its call passed, as `coin.bounty-launch` doesn't say otherwise; that played no
-part here.) The dev-buy switch makes this the normal case: listing launches the coin, so bounties buy on a trading curve.
-In random runs, bounty launches fall from 5.5% of traces to 0.3%, and bounty buys on a trading coin rise from 3.3% to
-7.3%. *Fix:* a bounty that finds its coin trading buys in equal slices over `rank.price_window` rather than at once (a
-gradient of time), so a front-runner must hold through the window at the average price the bounty pays.
+module, the dev-buy proposal too). In the scenario `a_lister_launching_ahead_of_a_bounty_sells_into_it`, A1 lists
+`b1n` and launches it with 3,000 of its own. P then posts 3,000 for the site, pays for a call and confirms. Once the
+bounty has bought, A1 sells everything and nets 2,284 units (about 22.8M UNB, 76% on its 3,000). The profit is the same
+whether the bounty buys at once (as chosen) or in six slices over three days (the dev-buy proposal). Slicing spreads the
+bounty's price impact over time but not its size, and a front-runner only has to hold through the slices.
 
-**The switches, compared.** No switch removes any finding except that the route key removes F1 and adds F2.
+**The bounty as the dev buy** (`coins_bounty_dev_buy`, Lewis's proposal):
 
-- *No graduation* holds the same results: no invariant here needs the pool. The pool's invariants (`the_lp_lock_is_never_withdrawn`) hold whenever it exists.
-- *Route key* swaps F1 for F2.
-- *Dev buy* makes F11's path twice as common and bounty launches rare.
-- *Fraud proofs* change no result. A proof is the only way to zero an equivocating route's rank without its holders, but with no bond (`bond.none`) no prover gains from sending one, so a peer has no reason to prove (the papers' client-rule test again).
+- *First launches: the front-run is gone.* While an open bounty names the site, the lister can't launch (the test
+  `an_open_bounty_holds_the_launch`). The bounty's confirmation is the launch, at the curve's floor and tax-free, so no
+  coin exists for anyone to buy ahead of it. The lister gets 270,242 staked coins from the bounty, against 90,685 when
+  the bounty buys an already-trading coin.
+- *A coin that already trades:* the bounty buys at market in six slices over 72 hours (`witness_never_a_bounty_slice`
+  is reached). As above, slicing doesn't stop a front-runner who holds through it.
+- *The dodge works.* The rule binds only while a bounty is open, so a lister that launches before the bounty is posted
+  (by watching for it, or by launching at listing) leaves the bounty to buy a trading coin, and sells into it: the
+  76% above. The random runs find the same (`no_attacker_nets_unb_from_honest_non_traders` fails in
+  `coins_bounty_dev_buy`).
+
+*Fix:* a bounty confirmed for a coin its lister launched first buys the lister's own launch coins first, at the
+lister's cost, and only then the curve. The lister then can't profit from the bounty's price impact, so launching first
+gains it nothing over waiting. This is a rule, not a gradient. No gradient found removes a front-run on a known buy.
+
+**F12. A heavy-weight dust stake drags a rival's rank down** (`a_stake_never_lowers_rank`; every module). `Q` divides by
+the stakers' total weight, so an identity with a big weight and a small stake pulls the entry down toward its own
+collateral. In `a_heavy_dust_stake_drags_a_rival_down`, A1 pays for 20 lines on S's `b3` (a 2,100-USDC-unit record,
+about 20 times an honest payer's), pays for one call on `b1` to be checked, and stakes 2 UNB units of `b1`. Three days
+later, `b1`'s security has fallen from 4,424,554 to 1,359,407, down 69%, under a stake whose collateral is 988.
+*Fix:* make each identity's term grow with its own weight without shrinking anyone else's:
+`Q = Σ_i v_i · w_i / (w_i + m)`, where `m` is the mean paid record of every wallet that has one over the window, a
+network-wide figure. Adding stake then only adds a non-negative term, splitting still can't raise `Q`, `Q` stays below
+the collateral, and the weight stays a gradient.
+
+**F13. One big holder buys rank alone, and a stayer keeps a broken route on top** (`one_big_holder_buys_rank_alone`,
+`a_stayer_keeps_a_broken_route_on_top`; `a_stayer_cant_keep_a_broken_route_on_top` fails in the scenario).
+
+- *The big holder.* A1 lists `b1n` for `b1`'s route, launches it with 3,300 UNB units, the same capital L and U hold
+  between them, and stakes it all. A2 pays 100 USDC units for one call and rates A1 100. Three days on, A1 alone scores
+  4,721,694 against the broad route's 4,424,554. One identity's weight cancels out of `Q`
+  (`(√(v·w))² / w = v`), so one holder with any weight at all counts its whole collateral, and with `M` from its own
+  coins it does better than two independent holders.
+- *The stayer.* `b1n` then breaks and A1 never sells. Three days later it still scores 4,721,694, above the working
+  `b1`. Collateral is what the stake would sell for, and a holder who doesn't sell keeps it all. A1 gives up only the
+  yield, since a broken route pays nothing.
+
+*Fix:* F12's `Q` makes weight count for a lone holder too (it scores `v·w/(w + m)`, not `v`). To make breadth beat
+one holder, restore R8.1's concentration term on that weighted collateral: `Q = (Σ_i √(v_i · w_i/(w_i + m)))²`. Each
+extra identity's bonus then costs a paid record comparable to the network mean. For the stayer, multiply `S` by
+`p/(p + m_p)`, where `p` is what the entry paid its holders over the window and `m_p` the same mean over entries for
+the intent. A broken route earns nothing, so its rank falls within one window whether or not anyone sells. This brings
+use back into the rank, though not as a pass rate, so it is Lewis's call.
+
+**F14. A market-cap pump buys rank while its capital sits in the coin** (`a_pump_buys_rank_only_while_its_capital_is_held`).
+A1 stakes nothing and buys 3,000 of `b1`:
+
+| Step | `b1`'s security | Change |
+|---|---|---|
+| before | 4,424,554 | |
+| at the buy | 6,646,168 | +50% at once (the collateral cap rises with the pumper's UNB in the curve) |
+| held an hour | 6,700,060 | +51% |
+| held three days | 9,795,856 | +121% (the market cap's time-weighted price catches up: 6.8M to 19.2M) |
+| just after selling | 6,521,941 | |
+| three days later | 4,425,277 | back to the start |
+
+The round trip costs A1 61 units, its two 1% fees, however long it holds. Wash trading does nothing: five instant round
+trips cost 303 and move the rank 0.03%, because the time-weighted price never sees them. A pump has to hold its
+capital to lift rank, which is what the market-cap term means to reward. The collateral cap is the part that moves at
+once, because it counts the pumper's UNB as money the stakers could sell into. *Fix:* value staked coins as the last
+out: their sale value is computed after every unstaked coin has been sold back to the curve, so capital that isn't
+staked adds no collateral to anyone. The market cap's time-weighted lift stays, as intended.
+
+**The switches, compared.** Every finding holds on every module except where noted:
+
+- the route key trades F1 for F2;
+- the lock fixes F9 for one wallet only;
+- the dev-buy proposal removes F11 for first launches only.
+
+## The attacks, step by step
+
+`violations.sh` writes the shortest counterexample the simulator finds for each finding to `violations/`. It tries
+runs of 6, 8, … 30 steps with a fixed seed on one thread and keeps the first bound that breaks the invariant. The
+format is the fixtures' (`test/coins/fixtures/quint/`), plus a `broken` field that is "" on every step but the last,
+where it names the invariant that fails there. F3 and F10 are gone. F13 and F14 come from scenario tests, not sampled
+runs, so their numbers are under [findings](#findings) rather than here.
+
+| File | Steps | Module | What happens |
+|---|---|---|---|
+| `F01_near_copy_second_coin.json` | 7 | current | a near copy's lister launches a second coin on L's route |
+| `F02_route_coin_taken_from_builder.json` | 4 | route key | a near copier launches the route coin before its builder |
+| `F04_rank_without_outside_user.json` | 11 | current | an entry gains security with no user outside its lister's control |
+| `F05_self_check.json` | 6 | current | one owner's wallets check each other |
+| `F06_dust_stake_takes_the_pot.json` | 12 | current | a dust stake takes a line's whole holders' part |
+| `F07_broken_route_keeps_rank.json` | 11 | current | a route keeps its security an epoch after breaking, with nobody selling |
+| `F08_exit_ahead_of_break.json` | 11 | current | the attacker sells ahead of a break it knows of |
+| `F09_bounty_taken_back.json` | 7 | current | a poster uses the route and takes its bounty back |
+| `F09_bounty_taken_back_own_wallet.json` | 7 | current | the same, from the poster's own wallet |
+| `F09_lock_bypassed_by_second_wallet.json` | 8 | bounty lock | A1 posts, A2 uses the route, A1 takes the bounty back past the lock |
+| `F11_bounty_front_run.json` | 15 | current | the attacker nets UNB from an honest bounty's buy |
+| `F11_bounty_front_run_dev_buy.json` | 19 | bounty dev buy | the same under the dev-buy proposal |
+| `F12_stake_lowers_rank.json` | 15 | current | a heavy-weight dust stake lowers an entry's security |
 
 ## Where the sources disagree
 
@@ -371,6 +501,12 @@ The model follows the graph first, then the fork, then #236. What each disagreem
 18. *Graduation.* #236 tries it on the buy that fills the curve. R6.5 lets anyone graduate. The model has a separate
     `graduate` that anyone may call.
 19. *The time-weighted price.* #236 uses a 3-hour snapshot ring. The model snapshots every trade.
+20. *The rank.* The fork's R8.1 and R8.3 and the graph's `rank.security` and `rank.identity` still read
+    `(Σ_i √s_i)²` with a record threshold; #236's `CoinStakes.security` computes that. Lewis replaced it on 9 Nov
+    2026 with the weighted collateral and market cap above. The graph has no node for that yet, so the model follows
+    Lewis's word, and the graph and #236 both need it.
+21. *Bounty release.* #236 approves on any claimed line that names the bounty (`named`), then executes. Lewis's rule
+    of 9 Nov is release only on the poster's confirmation, after its own paid call. The model follows Lewis.
 
 **The fork against itself:** §101 item 3 still says "a launch that can't graduate in time refunds holders"; §103
 replaced that sentence, and R6.7a follows §103. The model follows §103.
@@ -382,8 +518,8 @@ npm i -g @informalsystems/quint@0.33.1          # node 22; quint and node must b
 cd unbrowse-settlement
 
 quint typecheck spec/coins/coins.qnt
-spec/coins/check.sh                              # every result below, with its seed (9 minutes on a 10-core Mac)
-SAMPLES=2000 STEPS=20 spec/coins/check.sh        # what CI runs (4.5 minutes on a 10-core Mac)
+spec/coins/check.sh                              # every result below, with its seed (33 minutes on a 10-core Mac)
+SAMPLES=2000 STEPS=20 spec/coins/check.sh        # what CI runs
 
 # one at a time
 quint run --main=coins_current --invariant=all_invariants --max-samples=10000 --max-steps=25 spec/coins/coins.qnt
@@ -392,6 +528,9 @@ quint run --main=coins_current --invariant=splitting_stake_never_raises_rank --s
 quint run ... --out-itf=/tmp/trace.itf.json                                   # and writes it as ITF
 
 spec/coins/traces.sh                             # regenerates test/coins/fixtures/quint/*.json
+spec/coins/violations.sh                         # regenerates spec/coins/violations/*.json
+quint test --main=coins_current --match '^(one_big_holder_buys_rank_alone)$' spec/coins/coins.qnt   # a scenario
+echo pump_report | quint -r spec/coins/coins.qnt::coins_current                                    # its numbers
 ```
 
 ## The bridge to the contracts
@@ -422,7 +561,8 @@ The replay will be #534's harness pointed at #236's contracts. #534 has `test/ut
    and one epoch is 1,440 minutes, a day.
 4. **Each step on the chain:** `launch` is `RouteCoins.launch` by the lister; `buy` and `sell` are `RouteCoins.buy` and
    `sell` with the deadline at the current time; `post` is `CoinBounties.post`; `approve` is the poster's claimed line
-   naming the bounty followed by `CoinBounties.execute`; `graduate` is `RouteCoins.graduate`; `poolBuy` and `poolSell`
+   naming the bounty followed by `CoinBounties.execute` (under the dev-buy proposal, `slice` is a later buy of the
+   same bounty); `feedback` is Arc's `ReputationRegistry.giveFeedback`; `graduate` is `RouteCoins.graduate`; `poolBuy` and `poolSell`
    are `CoinPools.swap`; `collect` is `CoinPools.collect`; `stake`, `unstake`, `withdraw` and `claim` are
    `CoinStakes`' functions; `pay` and `qualify` are vouchers signed by the payer's agent key and claimed in one
    `claimBatch`, or `noteFailed` for a failed line; `list` is a signed listing under a posted root; `transfer` is an
@@ -437,9 +577,11 @@ fail at all, change one expected field in a fixture by hand, as #534 did.
 
 ## Gaps
 
-- **Simulation only.** Each "holds" is 10,000 sampled runs of 25 steps per invariant per switch, not a proof. A
-  violation needs a short path to be found: the attacker's `qualify` batch exists so a record of 10 lines is one step,
-  and the attacker's moves are weighted in `step`. No Apalache run (no Java 17 on this machine).
+- **Simulation only.** Each "holds" is 10,000 sampled runs of 25 steps, not a proof. A violation needs a short path
+  to be found: the attacker's `qualify` batch exists so a record of 10 lines is one step, and the attacker's moves are
+  weighted in `step`. Paths longer than that (a broken entry beside a working one, a big holder alone) are covered by
+  the scenario tests, not by sampling. No Apalache run (no Java 17 on this machine).
+- **Reputation** is a sum of writer-weighted scores, not ERC-8004's tags, revocation or responses.
 - **Scale.** Amounts are a few small integers, in units of 1,000 coins and 10,000 UNB, so the rounding is the
   contracts' formulas at a coarser scale. Witness frequencies are those of a random walk, not of real use.
 - **Profit is marked to an immediate sale.** `no_attacker_nets_unb_from_honest_non_traders` stops applying once any

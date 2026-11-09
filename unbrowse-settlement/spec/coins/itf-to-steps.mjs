@@ -2,10 +2,13 @@
 // contracts will run (README, "The bridge to the contracts"): each step's action and what the model says the chain
 // holds after it. Keys are sorted, as `vm.parseJson` decodes an object into a struct by its keys in order.
 //
-//   node spec/coins/itf-to-steps.mjs <trace.itf.json> <out.json>
+//   node spec/coins/itf-to-steps.mjs <trace.itf.json> <out.json> [invariant]
+//
+// With an invariant (violations.sh), every step also carries `broken`: "" until the last step, the state the
+// simulator stopped at because the invariant failed there, which carries the invariant's name.
 import fs from 'node:fs';
 
-const [, , inPath, outPath] = process.argv;
+const [, , inPath, outPath, broken] = process.argv;
 const itf = JSON.parse(fs.readFileSync(inPath, 'utf8'));
 
 const val = (x) => {
@@ -58,8 +61,11 @@ const steps = itf.states.map((st, i) => {
     out[`lister_${e}`] = en.lister;
     out[`live_${e}`] = en.live;
   }
+  if (broken) out.broken = i === itf.states.length - 1 ? broken : '';
   return Object.fromEntries(Object.keys(out).sort().map((k) => [k, out[k]]));
 });
 
-fs.writeFileSync(outPath, JSON.stringify({ source: inPath.split('/').pop(), count: steps.length, steps }, null, 1) + '\n');
+const head = { source: inPath.split('/').pop(), count: steps.length };
+if (broken) head.broken = broken;
+fs.writeFileSync(outPath, JSON.stringify({ ...head, steps }, null, 1) + '\n');
 console.log(`${outPath}: ${steps.length} steps, kinds ${[...new Set(steps.map((s) => s.kind))].join(',')}`);
