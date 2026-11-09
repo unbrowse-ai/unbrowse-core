@@ -77,12 +77,15 @@ fn account(a: *App, c: *ui.Context) void {
     defer sec.end();
     const l = a.store.get(.link_status) orelse return look.body(c, "Reading…");
     if (l.owner) |owner| {
-        const r = ui.div(c).row().wFull().gap(8).itemsCenter();
-        defer r.end();
-        look.label(c, "Linked");
-        look.mono(c, c.print("Wallet {s}", .{@import("../fmt.zig").short(c.alloc(), owner)}), null);
-        ui.spacer(c);
-        if (look.secondary(c, "Unlink", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+        {
+            const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+            defer r.end();
+            look.label(c, "Linked");
+            look.mono(c, c.print("Wallet {s}", .{@import("../fmt.zig").short(c.alloc(), owner)}), null);
+            ui.spacer(c);
+            if (look.secondary(c, "Unlink", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+        }
+        look.small(c, "Your node lists and earns under this wallet. Every listing waits until the wallet signs it, under Money: nothing is shared until you do.");
     } else wallet.signIn(a, c);
 }
 
