@@ -3524,8 +3524,16 @@ mod tests {
             trace_from_walk(p.parent().unwrap(), &s).expect("a second walk")
         });
         let traces: Vec<unbrowse_learn::trace::Trace> = std::iter::once(trace.clone()).chain(second).collect();
-        let g = unbrowse_learn::build(&traces, |e| e.url.path().contains(&needle)).expect("a graph");
-        println!("steps {} of {} exchanges ({} walks)", g.steps.len(), trace.exchanges.len(), traces.len());
+        let probes = unbrowse_learn::walk::probes_from_walk(path.parent().unwrap(), &session);
+        let mut g = unbrowse_learn::build(&traces, |e| e.url.path().contains(&needle)).expect("a graph");
+        unbrowse_learn::signing::discover(&mut g, &trace, &probes);
+        println!("steps {} of {} exchanges ({} walks), {} probes", g.steps.len(), trace.exchanges.len(), traces.len(), probes.len());
+        println!("scripts {} ({:.0} KB)", g.scripts.len(), g.scripts.iter().map(|s| s.body.len()).sum::<usize>() as f64 / 1024.0);
+        for f in &g.steps.last().unwrap().fields {
+            if matches!(&f.class, unbrowse_learn::Class::Recipe { .. }) {
+                println!("recipe at {}: {:?}", f.loc, f.class);
+            }
+        }
         for s in &g.steps {
             println!("  {} {}", s.method, s.url);
         }
