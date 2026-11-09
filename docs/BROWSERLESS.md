@@ -13,7 +13,7 @@ on the call path, and the order to remove it, with a measurable exit for each ph
 | Measure | Today | Target |
 |---|---|---|
 | browser launches per call, across the test bank | not measured; some sites open one per call (Trip.com's signing bridge) | **≤ 0.02**, and 0 for a warm route whose credential is alive |
-| warm call latency, median | 0.1–4 s on routes with no browser step; 22 s on Trip.com (page bridge) | **< 3 s** median, no browser on the path |
+| warm call latency, median | 0.1–4 s on routes with no browser step; 35 s on Trip.com (its own code in the sandbox, no browser) | **< 3 s** median, no browser on the path |
 | calls one browser visit buys on a walled site | 1 credential until its `Max-Age` | **hundreds**, bounded only by the credential's life |
 | sites that never answer without a browser | none measured so far: eBay's and OpenTable's refusals were address shapes (`/` vs `/sch/…`, `/s?` vs `/s/?`), not clients. A site that refuses every shape is still the wall | the wall costs one headed visit, or nothing |
 
@@ -194,7 +194,11 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
    over the runner bridge and runs it in the same context, handing back the globals it declared as the module's
    namespace; `import.meta` is `__ubMeta` (the page's URL). An **ES module** chunk is detected (the classic run's
    `export`/`import` syntax error) and evaluated as a module with `vm.SourceTextModule`, its dependencies linked
-   through the same line. Gate: `a_chunk_loaded_lazily_is_fetched_and_run`,
+   through the same line. A script the page's code creates is a **harness node**, not a DOM node: `append` runs it
+   over the same line in the page's context, so a bundle's own loader (`createElement('script')`, `src`, `onload`)
+   works and the runtime registers the chunk in its own realm. happy-dom, when configured (`UNBROWSE_DOM_MODULE`),
+   is the DOM only and never a second loader; its own fetch would fire `error` on the node and webpack would reject
+   the chunk before the harness's load landed. Gate: `a_chunk_loaded_lazily_is_fetched_and_run`,
    `an_es_module_chunk_is_evaluated_as_a_module`.
 2. **A worker in the sandbox.** *Built*: `new Worker(url)` fetches the worker script over the same line, runs it in
    its own context (no DOM, its own messages, the page's `fetch`), and the calls it makes join the page's signed map;
@@ -251,16 +255,31 @@ its stores were already the page's) and `UNBROWSE_SIGN_SETTLE_MS` (a page whose 
 longer than the 2 s constant — Trip.com's route needs ≥ 10 s). The debug line (`[sign] sandbox: N errors [...]`) names
 each stop.
 
-So the sandbox is now executing the page's own application, not a fragment of it. Two facts still keep the Trip.com
-call on the page bridge, and they are the next work rather than a mystery:
+So the sandbox is now executing the page's own application, not a fragment of it. **Trip.com's calendar route is now
+browserless**: the sandbox boots the page, signs both of its calls (`getCityImageById` and
+`GetLowPriceInCalender`), and the route answers `ok true, browser false` with the calendar's prices in ~35 s.
 
-- **The boot stops inside the app.** The error now is the app's own (`Cannot read properties of undefined (reading
-  'data')`, in `list-main`), and the app never reaches the flight-search call the route asks for. Each site's stop is a
-  missing platform piece (here a DOM/state field the bundle reads, probably a `data-` attribute or an inline state
-  block), found from the harness's error list — `UNBROWSE_SIGN_DEBUG=1` prints it.
-- **A page error must not cost the answer.** The sandbox now survives `uncaughtException` and `unhandledRejection`,
-  counting the error and sliding the settle window: a page's own throw no longer ends the run with no output. The
+Getting there needed one more platform piece, and it is general: **a page's first render assumes its declared
+initial chunks are already evaluated.** A browser reaches that through its own entry's module order; a harness that
+registered the chunks but has not evaluated them meets a module mid-cycle, and a circular import reads a binding
+before initialization — on Trip.com, `loadSync` → `defaultResolveComponent` → `Cannot access 'qd' before
+initialization`, which leaves the component unrecoverable and the page's data layer unstarted. The harness now:
+
+- watches every global array whose `push` a webpack runtime replaced (`__LOADABLE_LOADED_CHUNKS__` or any other
+  name), records each chunk's module ids and factories, and captures that runtime's own `require` through a probe
+  payload with an executor — no module id or array name is hard-coded;
+- before the page's events, evaluates the chunks the page itself declares as initial
+  (`__LOADABLE_REQUIRED_CHUNKS__`, loadable's contract) in **dependency order** (the factories' literal `require`
+  calls), skipping cycles, and ignores a module that throws (the runtime re-evaluates it on demand). Measured:
+  335 evaluated, 1 harmless failure (`13004`: it expects a DOM node).
+
+Two facts stay as they are, and are the next work rather than mysteries:
+
+- **A page error must not cost the answer.** The sandbox survives `uncaughtException` and `unhandledRejection`,
+  counting the error and sliding the settle window: a page's own throw does not end the run with no output. The
   settle window also slides with each call the page makes, so a slow chunk is not a page that said nothing.
+- **The boot is still slow.** ~35 s for the page's own code is a sandbox cost, not a browser one; the < 3 s target
+  needs the route to keep only the scripts its call needs (the compact gate above), now that the call is reached.
 
 Also fixed and gated: **a heal carries the page it boots the scripts on** (`a_heal_keeps_the_page_it_boots_the_scripts_on`).
 A rebuilt chain used to lose `page`/`page_origin`, so a route that drifted fell to the browser even with the producer in
