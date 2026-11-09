@@ -389,6 +389,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The session's cookies travel as the browser sent them: `requestWillBeSent` omits `Cookie` (it is added at the
+    /// network layer), and the same request's extra info carries it. The walk keeps them, so a route's session values
+    /// are the ones the browser actually sent.
+    #[test]
+    fn a_requests_cookies_are_kept_as_sent() {
+        let dir = std::env::temp_dir().join(format!("core-cookies-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let walk = [
+            serde_json::json!({"type": "request", "requestId": "1", "method": "POST", "url": "https://sg.example/api/search", "headers": {"content-type": "application/json"}, "resourceType": "Fetch", "frameId": "MAIN"}),
+            serde_json::json!({"type": "request_extra", "requestId": "1", "headers": {"Cookie": "_RF1=abc; DUID=d-7", "Accept": "*/*"}}),
+            serde_json::json!({"type": "response", "requestId": "1", "url": "https://sg.example/api/search", "status": 200, "mimeType": "application/json", "headers": {}, "body": "{}"}),
+        ];
+        let text: String = walk.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(capture_path(&dir, "w"), text).unwrap();
+        let har = walk_har(&dir, "w");
+        let entry = &har["log"]["entries"][0]["request"]["headers"].as_array().unwrap();
+        let header = |name: &str| entry.iter().find(|h| h["name"] == name).map(|h| h["value"].as_str().unwrap().to_string());
+        assert_eq!(header("cookie").as_deref(), Some("_RF1=abc; DUID=d-7"), "the cookie as the browser sent it");
+        assert_eq!(header("accept").as_deref(), Some("*/*"), "and the rest of the extra info");
+        assert_eq!(header("content-type").as_deref(), Some("application/json"), "the request's own stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A walk the site refused is tried again in another browser, whose page is a new frame. That page is still the
     /// walk's, so the door closes on it and what the site answered after it is the site's data, not the door's; a
     /// frame inside the second browser is still a frame, and so is the browser's own new-tab page, which can load before
@@ -979,6 +1002,62 @@ const FINGERPRINT_PROBE: &str = r#"(() => {
 })();"#;
 
 /// The sample the page left: what the probe recorded, and the fields every fingerprint script reads.
+/// The page's own signing, as it happens: for each request header its code sets, the last string it built (a producer
+/// hashes a joined tuple, and the page builds it with `concat`), the header, and the call. Bounded and narrow: only a
+/// header whose value reads like a signature (a hash, a token, a request id) and only strings holding a separator.
+/// `UNBROWSE_SIGN_PROBE=1` installs it for a walk; a route's recipe is fitted from it.
+const SIGN_PROBE: &str = r#"(() => {
+  try { window.__ub_sign = []; window.__ub_last = ''; } catch (e) {}
+  const worth = (k) => /(sig|sign|token|auth|req|nonce|payload|key|ts|time)/i.test(String(k));
+  const orig = String.prototype.concat;
+  String.prototype.concat = function (...args) {
+    const out = orig.apply(this, args);
+    try { if (typeof out === 'string' && out.length < 4096 && out.indexOf(';') >= 0) window.__ub_last = out; } catch (e) {}
+    return out;
+  };
+  // What a header's payload was before it was encoded: a base64 header (a packed blob) holds the string its code
+  // encoded, and that string is what a recipe would have to rebuild. Kept in order, so the one a header carries is
+  // found by containment.
+  try { window.__ub_b64 = []; } catch (e) {}
+  const btoaOrig = window.btoa;
+  window.btoa = function (v) {
+    const out = btoaOrig.apply(this, arguments);
+    try { if (window.__ub_b64.length < 400) window.__ub_b64.push([String(v), out]); } catch (e) {}
+    return out;
+  };
+  const inner = (v) => {
+    try {
+      const s = String(v);
+      for (let i = (window.__ub_b64 || []).length - 1; i >= 0; i--) {
+        const p = window.__ub_b64[i];
+        if (p[1] && s.indexOf(p[1]) >= 0) return p[0];
+      }
+    } catch (e) {}
+    return '';
+  };
+  const open = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (m, u) { try { this.__ub_url = String(u); } catch (e) {} return open.apply(this, arguments); };
+  const set = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+    try { if (worth(k) && window.__ub_sign.length < 600) window.__ub_sign.push([String(k), String(v), this.__ub_url || '', window.__ub_last || '', inner(v)]); } catch (e) {}
+    return set.apply(this, arguments);
+  };
+  const f = window.fetch;
+  window.fetch = function (i, init) {
+    try {
+      const url = typeof i === 'string' ? i : (i && i.url) || '';
+      const hh = (init && init.headers) || (i && i.headers);
+      const put = (k, v) => { if (worth(k) && window.__ub_sign.length < 600) window.__ub_sign.push([String(k), String(v), String(url), window.__ub_last || '', inner(v)]); };
+      if (hh) {
+        if (typeof hh.forEach === 'function' && !Array.isArray(hh)) hh.forEach((v, k) => put(k, v));
+        else if (Array.isArray(hh)) hh.forEach(([k, v]) => put(k, v));
+        else Object.keys(hh).forEach((k) => put(k, hh[k]));
+      }
+    } catch (e) {}
+    return f.apply(this, arguments);
+  };
+})();"#;
+
 const FINGERPRINT_READ: &str = "JSON.stringify(Object.assign({}, window.__unbrowse_fp || {}, {screen: {width: screen.width, height: screen.height, availWidth: screen.availWidth, availHeight: screen.availHeight, colorDepth: screen.colorDepth, pixelDepth: screen.pixelDepth}, dpr: devicePixelRatio, lang: navigator.language, langs: navigator.languages, platform: navigator.platform, vendor: navigator.vendor, cores: navigator.hardwareConcurrency, touch: navigator.maxTouchPoints, tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), ua: navigator.userAgent, uaData: (navigator.userAgentData ? { brands: (navigator.userAgentData.brands || []).map((b) => ({ brand: b.brand, version: b.version })), mobile: !!navigator.userAgentData.mobile, platform: navigator.userAgentData.platform } : null)}))";
 
 /// The walk itself, in the page session the mint chose.
@@ -1030,6 +1109,20 @@ async fn walk_tab(
         .await
     {
         eprintln!("[mint] the fingerprint probe wasn't installed: {e}");
+    }
+    // What the page's own code built when it signed (`UNBROWSE_SIGN_PROBE=1`): the input of a signed header, so a
+    // route can carry the computation rather than the code.
+    if std::env::var_os("UNBROWSE_SIGN_PROBE").is_some() {
+        if let Err(e) = client
+            .send_command(
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(serde_json::json!({ "source": SIGN_PROBE })),
+                Some(&session_id),
+            )
+            .await
+        {
+            eprintln!("[mint] the signing probe wasn't installed: {e}");
+        }
     }
 
     // The browser's own identity, before the page reads it: a launch mode is
@@ -1276,6 +1369,22 @@ async fn walk_tab(
                                 log.write(response_line(&log_id, &resp, &body));
                             }
                         }
+                        // The headers Chrome sent, which `requestWillBeSent` does not carry: a `Cookie` is added at
+                        // the network layer and reported here, in the same request's extra info. The walk keeps them,
+                        // so a route's session values are the ones the browser actually sent.
+                        if method == "Network.requestWillBeSentExtraInfo" {
+                            let headers: serde_json::Map<String, serde_json::Value> = v
+                                .pointer("/params/headers")
+                                .and_then(|h| h.as_object())
+                                .cloned()
+                                .unwrap_or_default();
+                            log.write(serde_json::json!({
+                                "type": "request_extra",
+                                "t": now_secs(),
+                                "requestId": log_id,
+                                "headers": headers,
+                            }));
+                        }
                         if v.get("method").and_then(|m| m.as_str()) == Some("Network.requestWillBeSent") {
                             let req = v.pointer("/params/request").cloned().unwrap_or_default();
                             let headers: serde_json::Map<String, serde_json::Value> = req
@@ -1463,6 +1572,24 @@ async fn walk_tab(
         .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .filter(|v| v.as_object().is_some_and(|o| o.len() > 0));
+
+    // What the page's own code built when it signed: kept in the walk, so a recipe can be fitted from it.
+    if std::env::var_os("UNBROWSE_SIGN_PROBE").is_some() {
+        if let Some(log) = log.as_mut() {
+            let said = client
+                .send_command(
+                    "Runtime.evaluate",
+                    Some(serde_json::json!({ "expression": "JSON.stringify(window.__ub_sign || [])", "returnByValue": true })),
+                    Some(&session_id),
+                )
+                .await
+                .ok()
+                .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .unwrap_or_else(|| serde_json::json!([]));
+            log.write(serde_json::json!({ "type": "sign_probe", "t": now_secs(), "probes": said }));
+        }
+    }
 
     // Harvest: the cookies the browser would send are the session.
     let cookies = client
@@ -1679,6 +1806,16 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
     let mut pending: std::collections::HashMap<String, serde_json::Value> =
         std::collections::HashMap::new();
     let mut entries: Vec<serde_json::Value> = Vec::new();
+    // What Chrome sent on the wire, per request: `requestWillBeSent` omits the session's `Cookie`, which arrives in
+    // the same request's extra info. Merged into the request it belongs to, the walk shows the request as sent.
+    let mut extras: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    for v in &lines {
+        if v.get("type").and_then(|t| t.as_str()) == Some("request_extra") {
+            if let Some(id) = v.get("requestId").and_then(|r| r.as_str()) {
+                extras.insert(id.to_string(), v.get("headers").cloned().unwrap_or_default());
+            }
+        }
+    }
     let main = main_frames(&lines);
     for v in lines {
         match v.get("type").and_then(|t| t.as_str()) {
@@ -1721,13 +1858,20 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                 } else {
                     "Other"
                 };
+                let mut sent = req.get("headers").cloned().unwrap_or_default();
+                if let (Some(sent), Some(extra)) = (sent.as_object_mut(), extras.get(v.get("requestId").and_then(|r| r.as_str()).unwrap_or_default()).and_then(|e| e.as_object())) {
+                    for (k, val) in extra {
+                        // Header names are case-insensitive, and the HAR's are Chrome's own (lowercase).
+                        sent.insert(k.to_ascii_lowercase(), val.clone());
+                    }
+                }
                 entries.push(serde_json::json!({
                     "_resourceType": resource_type,
                     "_mainFrame": in_main_frame(&req, &main),
                     "request": {
                         "method": req.get("method").cloned().unwrap_or_default(),
                         "url": url,
-                        "headers": pairs(req.get("headers")),
+                        "headers": pairs(Some(&sent)),
                         "postData": req.get("postData").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(|text| serde_json::json!({
                             "mimeType": req.pointer("/headers/Content-Type").or_else(|| req.pointer("/headers/content-type")).cloned().unwrap_or_default(),
                             "text": text,

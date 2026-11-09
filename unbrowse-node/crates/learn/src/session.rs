@@ -59,6 +59,9 @@ pub struct Session {
     pub sockets: Vec<SocketEvent>,
     /// Requests in the order they started.
     pub trace: Trace,
+    /// What the page's own code built when it signed, if the walk probed it (`UNBROWSE_SIGN_PROBE=1`): a recipe is
+    /// fitted from it at learn time.
+    pub probes: Vec<crate::trace::Probe>,
     /// Start time of each request in `trace`, and its CDP resource type.
     times: Vec<f64>,
     resource_types: Vec<String>,
@@ -69,6 +72,10 @@ pub struct Session {
 enum Line {
     Action { t: f64, action: String, selector: Option<String>, #[serde(default)] field: Option<String>, #[serde(default)] locator: Option<String>, value: Option<Value>, #[serde(default)] secret: bool },
     Exchange { t: f64, #[serde(rename = "resourceType", default)] resource_type: String, entry: HarEntry },
+    SignProbe {
+        #[serde(default)]
+        probes: Vec<Vec<String>>,
+    },
     Socket {
         t: f64,
         id: String,
@@ -89,6 +96,7 @@ impl Session {
         let mut actions = Vec::new();
         let mut sockets = Vec::new();
         let mut exchanges: Vec<(f64, String, Exchange)> = Vec::new();
+        let mut probes: Vec<crate::trace::Probe> = Vec::new();
         for line in log.lines().filter(|l| !l.trim().is_empty()) {
             match serde_json::from_str::<Line>(line)? {
                 Line::Action { t, action, selector, field, locator, value, secret } => {
@@ -103,6 +111,15 @@ impl Session {
                 Line::Exchange { t, resource_type, entry } => {
                     if let Some(ex) = entry.into_exchange() {
                         exchanges.push((t, resource_type, ex));
+                    }
+                }
+                Line::SignProbe { probes: said } => {
+                    for p in said {
+                        let at = |n: usize| p.get(n).cloned().unwrap_or_default();
+                        let probe = crate::trace::Probe { header: at(0), value: at(1), url: at(2), input: at(3), pre: at(4) };
+                        if !probe.header.is_empty() && !probe.value.is_empty() && !probe.input.is_empty() {
+                            probes.push(probe);
+                        }
                     }
                 }
                 Line::Socket { t, id, event, url, headers, opcode, data } => {
@@ -161,7 +178,7 @@ impl Session {
         let times = exchanges.iter().map(|e| e.0).collect();
         let resource_types = exchanges.iter().map(|e| e.1.clone()).collect();
         let trace = Trace { exchanges: exchanges.into_iter().map(|e| e.2).collect(), inputs };
-        Ok(Self { actions, sockets, trace, times, resource_types })
+        Ok(Self { actions, sockets, trace, probes, times, resource_types })
     }
 
     /// When request `i` of the trace started, in seconds since the Unix epoch.
@@ -177,6 +194,7 @@ impl Session {
             actions: self.actions.iter().filter(|a| keep(a.t)).cloned().collect(),
             sockets: self.sockets.iter().filter(|e| keep(e.t)).cloned().collect(),
             trace: Trace { exchanges: kept.iter().map(|&i| self.trace.exchanges[i].clone()).collect(), inputs: self.trace.inputs.clone() },
+            probes: self.probes.clone(),
             times: kept.iter().map(|&i| self.times[i]).collect(),
             resource_types: kept.iter().map(|&i| self.resource_types[i].clone()).collect(),
         }

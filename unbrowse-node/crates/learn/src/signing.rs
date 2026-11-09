@@ -17,7 +17,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{Class, Graph};
+use crate::trace::Probe;
 use crate::trace::Trace;
+use crate::trace::Exchange;
 
 /// Where a walk's own code writes a value: the script, and the place in it. Kept so a route can say what produces the
 /// value, and so a stale producer is found again by re-walking the same page.
@@ -60,6 +62,183 @@ const ANSWER_MAX: usize = 256 * 1024;
 /// 4 MB cap cut exactly those, leaving the sandbox with three start-up calls and no flight list (0 errors, no call).
 /// A route is bigger for it, and signs without a page.
 const SCRIPTS_CAP: usize = 8_000_000;
+
+/// Whether a probe's address is the step's call: a path alone (a page's own relative fetch) or a full address.
+fn same_call(probe_url: &str, call: &url::Url) -> bool {
+    let path = probe_url.split('?').next().unwrap_or_default();
+    match url::Url::parse(probe_url) {
+        Ok(u) => u.path() == call.path(),
+        Err(_) => path == call.path(),
+    }
+}
+
+/// The walk's sightings of one header on one call, as the contexts a generated program is fitted on and verified
+/// against. Each probe's value names the exchange that carried it, so a sighting's cookies and body are its own —
+/// not a neighbouring call's on the same path. Two sightings of the same context are kept only once.
+fn samples_for(header: &str, call: &Exchange, trace: &Trace, probes: &[Probe]) -> Vec<crate::generated::Sample> {
+    let mut out: Vec<crate::generated::Sample> = Vec::new();
+    for probe in probes.iter().filter(|p| p.header.eq_ignore_ascii_case(header) && same_call(&p.url, &call.url)) {
+        let Some(ex) = trace.exchanges.iter().find(|e| {
+            e.method.eq_ignore_ascii_case(&call.method)
+                && e.url.path() == call.url.path()
+                && e.request_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case(header) && v == &probe.value)
+        }) else {
+            continue;
+        };
+        let headers = ex
+            .request_headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case(header))
+            .cloned()
+            .collect();
+        let sample = crate::generated::Sample {
+            method: ex.method.clone(),
+            url: ex.url.to_string(),
+            body: ex.request_body.clone(),
+            cookies: ex.cookies(),
+            headers,
+            expected: probe.value.clone(),
+            pre: (!probe.pre.is_empty()).then(|| probe.pre.clone()),
+        };
+        if !out.iter().any(|s| s.url == sample.url && s.body == sample.body && s.cookies == sample.cookies && s.expected == sample.expected) {
+            out.push(sample);
+        }
+        // The evidence an agent reads has a size too; eight sightings of one call say what the shape is.
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+/// The page's code around the place the walk found it writing the value, char-boundary safe: what a generator reads
+/// to see how the value is made. Bounded by `around` bytes.
+fn excerpt(body: &str, at: usize, around: usize) -> String {
+    let start = at.saturating_sub(around / 2);
+    let start = (0..=start.min(body.len())).rev().find(|&i| body.is_char_boundary(i)).unwrap_or(0);
+    let end = (at + around / 2).min(body.len());
+    let end = (end..=body.len()).find(|&i| body.is_char_boundary(i)).unwrap_or(body.len());
+    body[start..end].to_string()
+}
+
+/// The code an agent needs to see how a value is made: the write site in the script that names it, and the
+/// definitions of the names that site uses, from wherever the walk fetched them. A write site is often one call into
+/// a separately loaded module (`window.c_sign.toString(md5(body))`); the call alone says nothing, and the module is
+/// another script. Nothing here knows a site: the names are read from the write site, and a script that defines one
+/// is included whole around its definition. Bounded, so a route's evidence stays an exchange, not a walk.
+fn evidence_code(scripts: &[(&str, &str)], producer: &Producer) -> String {
+    const CAP: usize = 300_000;
+    const WHOLE: usize = 64_000;
+    let Some((_, body)) = scripts.iter().find(|(url, _)| *url == producer.script) else { return String::new() };
+    let mut out = format!("// write site: {} @ {}\n", producer.script, producer.at);
+    let site = excerpt(body, producer.at, 3_000);
+    out.push_str(&site);
+    out.push('\n');
+    let names = identifiers(&line_around(body, producer.at, 400));
+    // A module the write site calls is often the smallest script that names it: look at the small ones first, so a
+    // 28 KB encoder is not crowded out by the 800 KB bundle that also mentions its name.
+    let mut order: Vec<usize> = (0..scripts.len()).collect();
+    order.sort_by_key(|&i| scripts[i].1.len());
+    for i in order {
+        if out.len() >= CAP {
+            break;
+        }
+        let (url, src) = scripts[i];
+        if url == producer.script {
+            continue;
+        }
+        let found = names.iter().find_map(|id| defines(src, id).map(|at| (id, at)));
+        if let Some((id, at)) = found {
+            out.push_str(&format!("// {} @ {} (defines `{id}`)\n", url, at));
+            if src.len() <= WHOLE {
+                out.push_str(src);
+            } else {
+                out.push_str(&excerpt(src, at, 48_000));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The line `at` sits on, with `slack` bytes either side: the names a write site uses, where a module is called.
+fn line_around(code: &str, at: usize, slack: usize) -> String {
+    let at = at.min(code.len());
+    let start = code[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = code[at..].find('\n').map(|i| at + i).unwrap_or(code.len());
+    let lo = start.saturating_sub(slack);
+    let lo = (0..=lo).rev().find(|&i| code.is_char_boundary(i)).unwrap_or(0);
+    let hi = (end + slack).min(code.len());
+    let hi = (hi..=code.len()).find(|&i| code.is_char_boundary(i)).unwrap_or(code.len());
+    code[lo..hi].to_string()
+}
+
+/// The names a piece of code uses, longest first (a name with an underscore is more telling than `var`).
+fn identifiers(code: &str) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut found = Vec::new();
+    let mut word = String::new();
+    for ch in code.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
+            word.push(ch);
+        } else {
+            push_name(std::mem::take(&mut word), &mut seen, &mut found);
+        }
+    }
+    push_name(word, &mut seen, &mut found);
+    found.sort_by_key(|w: &String| std::cmp::Reverse(w.len()));
+    found
+}
+
+fn push_name(w: String, seen: &mut std::collections::BTreeSet<String>, found: &mut Vec<String>) {
+    const WORDS: &[&str] = &[
+        "function", "return", "window", "document", "this", "true", "false", "null", "undefined", "var", "let", "const",
+        "new", "typeof", "async", "await", "else", "for", "while", "catch", "try", "throw", "from", "require",
+        "toString", "prototype", "length", "string", "number", "object", "value", "type", "then", "push", "shift",
+        "charAt", "slice", "substr", "substring", "replace", "split", "join", "parse", "stringify", "encode", "decode",
+        "URL", "JSON", "Math", "Date", "Error", "Array", "Object", "String", "Number", "Boolean", "Promise",
+    ];
+    let name = w.to_ascii_lowercase();
+    let common = WORDS.iter().any(|k| k.eq_ignore_ascii_case(&name));
+    if w.len() >= 3 && !common && seen.insert(w.clone()) {
+        found.push(w);
+    }
+}
+
+/// Where a script defines `id`, by the forms a definition takes in a bundle: a function declaration, an assignment,
+/// a `var`/`let`/`const`, a quoted key, or a property. A reference alone is not a definition, so the excerpt carries
+/// the code that makes the value.
+fn defines(src: &str, id: &str) -> Option<usize> {
+    let groups: [Vec<String>; 4] = [
+        vec![format!("function {id}"), format!("{id}=function"), format!("{id} = function"), format!("{id}:function"), format!("{id}: function")],
+        vec![format!("var {id}"), format!("let {id}"), format!("const {id}")],
+        vec![format!("\"{id}\""), format!("'{id}'")],
+        vec![format!(".{id}="), format!(".{id} =")],
+    ];
+    for group in groups {
+        if let Some(at) = group.iter().filter_map(|p| src.find(p)).min() {
+            return Some(at);
+        }
+    }
+    // A module exports `cSign` for the write site's `c_sign`: a name is read with its underscores and case folded,
+    // so the definition is found wherever the bundle spells it differently.
+    let normalized: String = id.chars().filter(|c| *c != '_' && *c != '$').collect::<String>().to_ascii_lowercase();
+    if normalized.len() >= 3 && normalized != id.to_ascii_lowercase() {
+        if let Some(at) = find_ci(src, &normalized) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The first ASCII-case-insensitive occurrence of `needle` in `hay`.
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return None;
+    }
+    hay.as_bytes().windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
 
 /// The scripts a walk fetched that could hold a producer: site code, not a stylesheet or an image.
 fn scripts(trace: &Trace) -> impl Iterator<Item = (&str, &str)> {
@@ -105,10 +284,13 @@ fn names(html: &str, url: &str) -> bool {
 ///
 /// A field is rewritten only when a script the page loaded names it: the producer is the code around that name. A
 /// computed field no script names stays `Computed`, and its step keeps going to the browser.
-pub fn discover(graph: &mut Graph, trace: &Trace) -> usize {
+pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate::generated::Environment) -> usize {
     let scripts: Vec<(&str, &str)> = scripts(trace).collect();
     if scripts.is_empty() {
         return 0;
+    }
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [sign] generative agent: {}", if crate::generated::enabled() { "configured" } else { "none" });
     }
     let mut found = 0;
     let mut kept: Vec<Script> = Vec::new();
@@ -120,6 +302,36 @@ pub fn discover(graph: &mut Graph, trace: &Trace) -> usize {
                 continue;
             }
             let Some(name) = named(&field.loc) else { continue };
+            // Before the page's code: the walk's own probe may have shown what its code computed. A recipe carries the
+            // computation, not the code — no scripts, no bridge — and is kept only when the value checks out.
+            // The step's call in the walk, by what it is: a step's index counts the graph's own trace, and the walk
+            // may hold the same call among assets and pages (the scripts a route needs are assets).
+            let path = url::Url::parse(&step.url).map(|u| u.path().to_string()).unwrap_or_else(|_| step.url.split('?').next().unwrap_or_default().to_string());
+            let call = trace.exchanges.iter().find(|e| e.method == step.method && e.url.path() == path);
+            let mut fitted = false;
+            if let Some(ex) = call {
+                if let Some(probe) = probes.iter().find(|p| p.header.eq_ignore_ascii_case(name) && same_call(&p.url, &ex.url)) {
+                    let request = crate::replay::Request { method: ex.method.clone(), url: ex.url.clone(), exchange: step.exchange, headers: Vec::new(), body: None };
+                    match fit(&probe.value, &probe.input, &request, ex.request_body.as_deref(), &ex.cookies(), crate::fresh::now_millis() as u64) {
+                        Some(recipe) => {
+                            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                eprintln!("   [sign] recipe at {name}: {:?} over {} parts", recipe.algo, recipe.parts.len());
+                            }
+                            field.class = Class::Recipe { recipe };
+                            found += 1;
+                            fitted = true;
+                        }
+                        None => {
+                            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                eprintln!("   [sign] no recipe at {name}: input {} bytes, {} cookies ({}), body {}", probe.input.len(), ex.cookies().len(), ex.cookies().iter().take(4).map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(","), ex.request_body.as_deref().map(str::len).unwrap_or(0));
+                            }
+                        }
+                    }
+                }
+            }
+            if fitted {
+                continue;
+            }
             let producer = scripts.iter().find_map(|(url, body)| {
                 // The name as the site's code writes it, in quotes: `"x-traceid"` is not `"x-trace-id"`.
                 let at = body.find(name).filter(|&at| {
@@ -129,6 +341,80 @@ pub fn discover(graph: &mut Graph, trace: &Trace) -> usize {
                 })?;
                 Some(Producer { script: url.to_string(), at })
             });
+            // A value no recipe fits: an agent may write a program for it from the walk's own sightings, and the
+            // verifier decides what ships. Learn time only; a call never asks a model for anything.
+            if crate::generated::enabled() {
+                if let Some(ex) = call {
+                    let samples = samples_for(name, ex, trace, probes);
+                    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                        eprintln!("   [sign] {name}: {} sightings for a generated program", samples.len());
+                    }
+                    if samples.len() >= 2 {
+                        let code = producer.as_ref().map(|p| evidence_code(&scripts, p)).filter(|c| !c.is_empty());
+                        // A proposal the verifier rejects is repaired, not shipped: the agent is told what the
+                        // verifier saw and asked again. A few tries, then the page's own code keeps the value.
+                        let attempts: usize = std::env::var("UNBROWSE_GENERATE_ATTEMPTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3);
+                        let mut feedback: Option<String> = None;
+                        let mut shipped: Option<(String, bool)> = None;
+                        for _ in 0..attempts.max(1) {
+                            let Some(program) = crate::generated::propose(name, &samples, code.as_deref(), feedback.as_deref()) else { break };
+                            match crate::generated::verify(&program, &samples, env) {
+                                crate::generated::Verdict::Passed => {
+                                    shipped = Some((program, true));
+                                    break;
+                                }
+                                // The program runs and answers, but its values differ from the walk's. The call the
+                                // site answers decides whether such a value is accepted; the learner tries it.
+                                crate::generated::Verdict::Differs => {
+                                    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                        eprintln!("   [sign] generated program at {name} runs but differs from the walk: a call decides");
+                                    }
+                                    shipped = Some((program, false));
+                                    break;
+                                }
+                                crate::generated::Verdict::Failed(why) => {
+                                    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                        eprintln!("   [sign] no generated program at {name}: {why}");
+                                        let shown: String = program.chars().take(2_000).collect();
+                                        eprintln!("   [sign] it proposed: {shown}");
+                                    }
+                                    feedback = Some(why);
+                                }
+                            }
+                        }
+                        if let Some((program, exact)) = shipped {
+                            let evidence = crate::generated::Evidence {
+                                header: name.to_string(),
+                                sightings: samples.len(),
+                                producer: producer.clone(),
+                                proposed_by: crate::generated::who(&std::env::var("UNBROWSE_GENERATE_PROGRAM").unwrap_or_default()),
+                                evidence_hash: crate::generated::evidence_hash(name, &samples),
+                                exact,
+                            };
+                            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                                eprintln!("   [sign] generated program at {name}: {} sighting(s) {}", evidence.sightings, if exact { "reproduced" } else { "ran, values differ: a call decides" });
+                            }
+                            // A candidate that did not rebuild the walk's values may still ship on a call the site
+                            // answers. Until that call, the page's own producer rides along so a refusal can put the
+                            // field back to the code that made it.
+                            if !exact {
+                                if let Some(p) = &producer {
+                                    if !kept.iter().any(|s| s.url == p.script) {
+                                        if let Some((url, body)) = scripts.iter().find(|(u, _)| *u == p.script) {
+                                            if kept.iter().map(|s| s.body.len()).sum::<usize>() + body.len() <= SCRIPTS_CAP {
+                                                kept.push(Script { url: url.to_string(), body: body.to_string() });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            field.class = Class::Generated { program, evidence };
+                            found += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
             let Some(producer) = producer else { continue };
             // The script that writes the value is what a signing bridge runs, so it rides on the route.
             if !kept.iter().any(|s| s.url == producer.script) {
@@ -149,7 +435,10 @@ pub fn discover(graph: &mut Graph, trace: &Trace) -> usize {
     // signs nothing. The document is the page's account of its own code, so this keeps a bundle a content host serves
     // (a CDN is where the site's own code lives) and drops a third party's. A chunk the entry loads later arrives
     // through the sandbox's own loader, over the runner line.
-    let needs = graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Script { .. } | Class::Computed));
+    let needs = graph.steps.iter().flat_map(|s| &s.fields).any(|f| {
+        matches!(f.class, Class::Script { .. } | Class::Computed)
+            || matches!(&f.class, Class::Generated { evidence, .. } if !evidence.exact)
+    });
     if needs {
         let document = page_document(trace, graph.page_origin.as_deref().unwrap_or_default());
         let mut bytes: usize = kept.iter().map(|s| s.body.len()).sum();
@@ -170,6 +459,287 @@ pub fn discover(graph: &mut Graph, trace: &Trace) -> usize {
     }
     graph.scripts.extend(kept);
     found
+}
+
+/// The hash a producer computes over the string its own code builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Algo {
+    Md5,
+    Sha1,
+    Sha256,
+}
+
+impl Algo {
+    fn hash(self, text: &str) -> String {
+        fn hex(bytes: impl AsRef<[u8]>) -> String {
+            bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+        }
+        match self {
+            Algo::Md5 => {
+                use md5::{Digest, Md5};
+                hex(Md5::digest(text.as_bytes()))
+            }
+            Algo::Sha1 => {
+                use sha1::{Digest, Sha1};
+                hex(Sha1::digest(text.as_bytes()))
+            }
+            Algo::Sha256 => {
+                use sha2::{Digest, Sha256};
+                hex(Sha256::digest(text.as_bytes()))
+            }
+        }
+    }
+}
+
+/// One piece of the string a producer hashes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "part", rename_all = "snake_case")]
+pub enum Part {
+    /// The call's own address, path and query, as the page read it.
+    Path,
+    /// The call's method, as the page read it.
+    Method,
+    /// The body the call sends, as text.
+    Body,
+    /// A session value, by cookie name: the jar's at call time.
+    Cookie { name: String },
+    /// A value the page read off the clock (a request id): `template` holds `{ms}`, `{s}` and `{dN}` (N random
+    /// digits), and is rendered anew on every call.
+    Fresh { template: String },
+    /// A literal, kept as it was. Only an empty one is fitted: any other could be a per-call value frozen.
+    Constant { value: String },
+}
+
+/// A producer expressed as what it is: a hash over a joined tuple of the call and the session, fitted from what the
+/// page's own code built at the walk and verified against the value it wrote. It carries no page code: a few dozen
+/// bytes, and the same recipe answers every call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recipe {
+    pub algo: Algo,
+    pub separator: String,
+    pub parts: Vec<Part>,
+}
+
+/// What a part is worth on a call, or why it can't be.
+fn part_value(part: &Part, request: &crate::replay::Request, body: Option<&str>, cookies: &[(String, String)], now_ms: u64, digits: &mut impl FnMut(usize) -> String) -> Option<String> {
+    Some(match part {
+        Part::Path => match request.url.query() {
+            Some(q) => format!("{}?{q}", request.url.path()),
+            None => request.url.path().to_string(),
+        },
+        Part::Method => request.method.to_uppercase(),
+        Part::Body => body.unwrap_or_default().to_string(),
+        Part::Cookie { name } => cookies.iter().find(|(k, _)| k == name).or_else(|| cookies.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))?.1.clone(),
+        Part::Constant { value } => value.clone(),
+        Part::Fresh { template } => render(template, now_ms, digits),
+    })
+}
+
+/// A fresh template rendered for this call: the clock reading it held, and random digits where the page's own were.
+fn render(template: &str, now_ms: u64, digits: &mut impl FnMut(usize) -> String) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        let Some(end) = rest[at..].find('}') else { break };
+        let token = &rest[at + 1..at + end];
+        match token {
+            "ms" => out.push_str(&now_ms.to_string()),
+            "s" => out.push_str(&(now_ms / 1000).to_string()),
+            _ if token.starts_with('d') && token[1..].parse::<usize>().is_ok() => out.push_str(&digits(token[1..].parse().unwrap())),
+            _ => out.push_str(&rest[at..at + end + 1]),
+        }
+        rest = &rest[at + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The recipe's value for a call: the parts joined and hashed.
+pub fn compute_with(recipe: &Recipe, request: &crate::replay::Request, body: Option<&str>, cookies: &[(String, String)], now_ms: u64, mut digits: impl FnMut(usize) -> String) -> Option<String> {
+    let parts: Option<Vec<String>> = recipe.parts.iter().map(|p| part_value(p, request, body, cookies, now_ms, &mut digits)).collect();
+    Some(recipe.algo.hash(&parts?.join(&recipe.separator)))
+}
+
+/// The same, on the clock and a page's own random: what a call sends.
+pub fn compute(recipe: &Recipe, request: &crate::replay::Request, body: Option<&str>, cookies: &[(String, String)]) -> Option<String> {
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+        ^ (std::process::id() as u64) << 32
+        ^ COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut state = seed | 1;
+    let mut digits = |n: usize| {
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                char::from(b'0' + ((state >> 33) % 10) as u8)
+            })
+            .collect::<String>()
+    };
+    compute_with(recipe, request, body, cookies, crate::fresh::now_millis() as u64, &mut digits)
+}
+
+static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A template for a value the page read off the clock: 13 digits near `now_ms` are the milliseconds, 10 near its
+/// seconds are the seconds, and any other run is that many random digits. None when the value holds no such run.
+fn fresh_template(piece: &str, now_ms: u64) -> Option<String> {
+    let chars: Vec<char> = piece.chars().collect();
+    let mut out = String::new();
+    let mut at = 0;
+    let mut replaced = false;
+    while at < chars.len() {
+        if !chars[at].is_ascii_digit() {
+            out.push(chars[at]);
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < chars.len() && chars[at].is_ascii_digit() {
+            at += 1;
+        }
+        let run: String = chars[start..at].iter().collect();
+        let near = |v: u64, now: u64| v.abs_diff(now) <= 120_000;
+        if run.len() == 13 && run.parse::<u64>().is_ok_and(|v| near(v, now_ms)) {
+            out.push_str("{ms}");
+            replaced = true;
+        } else if run.len() == 10 && run.parse::<u64>().is_ok_and(|v| near(v * 1000, now_ms)) {
+            out.push_str("{s}");
+            replaced = true;
+        } else if run.len() >= 4 {
+            out.push_str(&format!("{{d{}}}", run.len()));
+            replaced = true;
+        } else {
+            out.push_str(&run);
+        }
+    }
+    replaced.then_some(out)
+}
+
+/// Fit a value a page's code wrote to a recipe, from the string its own code built (`input`) and the call it signed.
+/// The fit is exact: a part that is not the call's path, method or body, a cookie the call carried, an empty literal,
+/// or a clock reading is not fitted at all — an unaccounted piece could be a per-call value that would freeze.
+pub fn fit(value: &str, input: &str, request: &crate::replay::Request, body: Option<&str>, cookies: &[(String, String)], now_ms: u64) -> Option<Recipe> {
+    let algo = [Algo::Md5, Algo::Sha1, Algo::Sha256].into_iter().find(|a| a.hash(input).eq_ignore_ascii_case(value))?;
+    let path = match request.url.query() {
+        Some(q) => format!("{}?{q}", request.url.path()),
+        None => request.url.path().to_string(),
+    };
+    for separator in [";", "&", "|", ","] {
+        let pieces: Vec<&str> = input.split(separator).collect();
+        if pieces.len() < 2 {
+            continue;
+        }
+        let mut parts = Vec::with_capacity(pieces.len());
+        let mut fitted = true;
+        for piece in pieces {
+            let part = if piece == path {
+                Part::Path
+            } else if piece.eq_ignore_ascii_case(&request.method) {
+                Part::Method
+            } else if body.is_some_and(|b| b == piece) {
+                Part::Body
+            } else if let Some((name, _)) = cookies.iter().find(|(_, v)| v == piece) {
+                Part::Cookie { name: name.clone() }
+            } else if piece.is_empty() {
+                Part::Constant { value: String::new() }
+            } else if let Some(template) = fresh_template(piece, now_ms) {
+                Part::Fresh { template }
+            } else {
+                fitted = false;
+                break;
+            };
+            parts.push(part);
+        }
+        if fitted {
+            return Some(Recipe { algo, separator: separator.to_string(), parts });
+        }
+    }
+    None
+}
+
+/// What a compaction changed, for the owner's log: the scripts before and after, and whether the page still made the
+/// call with the reduced set (it is only reduced when it did).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compaction {
+    pub before: usize,
+    pub after: usize,
+    pub before_bytes: usize,
+    pub after_bytes: usize,
+}
+
+/// The scripts a route needs, measured rather than inferred: boot the page's own code with the full set, then drop
+/// one script at a time and keep the drop only while the page still makes the call the route asks for. A script the
+/// page's document names but its call does not need (`a locale table`, `a tracker`) goes; the ones `run` says the call
+/// needs stay. `None` when the full set does not make the call in the sandbox at all (the route keeps it, and the
+/// bridge runs the page as before).
+///
+/// The order is load order, reduced from the end: the last scripts a page loads are the ones it can most often do
+/// without, and each drop is verified, so the set that remains is one the page's own code runs.
+fn reduce_with(scripts: &[Script], run: &mut impl FnMut(&[Script]) -> bool) -> Option<Vec<Script>> {
+    if scripts.len() < 2 || !run(scripts) {
+        return None;
+    }
+    let mut kept: Vec<Script> = scripts.to_vec();
+    let mut at = kept.len();
+    while at > 0 {
+        at -= 1;
+        let candidate: Vec<Script> = kept.iter().enumerate().filter(|(n, _)| *n != at).map(|(_, s)| s.clone()).collect();
+        if candidate.is_empty() {
+            continue;
+        }
+        if run(&candidate) {
+            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                eprintln!("   [sign] dropped {} ({:.0} KB)", scripts[at].url, scripts[at].body.len() as f64 / 1024.0);
+            }
+            kept = candidate;
+        }
+    }
+    Some(kept)
+}
+
+/// Compact a route's scripts with the sandbox as the oracle (`reduce_with`): the page's own code is booted on the
+/// route's page, its answers and the target step's address, and a script is dropped only while the page still makes
+/// that call. Returns what changed, or None when nothing could be verified (no runtime, one script, or a page that
+/// makes no such call without a browser).
+pub fn compact(graph: &mut Graph, target: &crate::graph::Step) -> Option<Compaction> {
+    let program = crate::sandbox::runtime()?;
+    if graph.scripts.len() < 2 {
+        return None;
+    }
+    let page = graph.steps.first().map(|s| s.url.split('?').next().unwrap_or(s.url.as_str()).to_string()).unwrap_or_default();
+    let asked_url: url::Url = url::Url::parse(&target.url).or_else(|_| {
+        // A template's hole (`{q}`) is not an address: the call's path is what the sandbox matches, so a path with a
+        // hole is only asked for as the walk saw it. A path holding one keeps the full set (the oracle can't tell).
+        let mut out = String::new();
+        let mut in_hole = false;
+        for c in target.url.chars() {
+            match c {
+                '{' => in_hole = true,
+                '}' => in_hole = false,
+                _ if !in_hole => out.push(c),
+                _ => {}
+            }
+        }
+        url::Url::parse(&out)
+    }).ok()?;
+    let asked = crate::replay::Request { method: target.method.clone(), url: asked_url, exchange: 0, headers: Vec::new(), body: None };
+    let html = graph.page_html.clone().unwrap_or_default();
+    let answers = graph.api.clone();
+    let settle = crate::sandbox::settle_ms();
+    let mut run = |set: &[Script]| {
+        let bundle: crate::sandbox::Bundle = set.iter().map(|s| (s.url.clone(), s.body.clone())).collect();
+        crate::sandbox::sign_in(Some(&program), settle, &bundle, &page, &asked, "", &crate::sandbox::Storage::default(), &html, &serde_json::Value::Null, &answers, None).is_some()
+    };
+    let before = graph.scripts.len();
+    let before_bytes: usize = graph.scripts.iter().map(|s| s.body.len()).sum();
+    let kept = reduce_with(&graph.scripts, &mut run)?;
+    let after = kept.len();
+    let after_bytes: usize = kept.iter().map(|s| s.body.len()).sum();
+    if after < before {
+        graph.scripts = kept;
+    }
+    Some(Compaction { before, after, before_bytes, after_bytes })
 }
 
 /// The data the page read while the walk ran it: the answers to its own calls, from hosts of its own site, that are
@@ -275,6 +845,55 @@ mod tests {
         }
     }
 
+    /// A route keeps only the scripts the page's own code needs to make its call: each drop is kept only when the
+    /// page still makes it, so the reduced set is verified by execution. A page that makes no such call in the sandbox
+    /// keeps the full set (the bridge runs it as before).
+    #[test]
+    fn a_route_keeps_only_the_scripts_its_page_needs_to_make_the_call() {
+        let s = |n: &str| Script { url: format!("https://cdn.example/{n}.js"), body: n.into() };
+        let all = vec![s("boot"), s("locale"), s("sign"), s("tracker")];
+        let mut run = |set: &[Script]| set.iter().any(|x| x.body == "boot") && set.iter().any(|x| x.body == "sign");
+        let kept = reduce_with(&all, &mut run).expect("the full set makes the call");
+        assert_eq!(kept.iter().map(|s| s.body.as_str()).collect::<Vec<_>>(), vec!["boot", "sign"]);
+        let mut never = |_: &[Script]| false;
+        assert!(reduce_with(&all, &mut never).is_none(), "nothing verified, nothing dropped");
+        assert!(reduce_with(&all[..1], &mut run).is_none(), "one script is already the whole set");
+    }
+
+    /// The Trip.com signature, fitted from the string the page's own code built (the concat probe, verified live: its
+    /// md5 is the header): the call's path and method, a request id read off the clock, and two session cookies. The
+    /// recipe carries no page code, and rebuilds the value for another call with a new id.
+    #[test]
+    fn a_signature_is_fitted_to_a_recipe_and_rebuilt() {
+        let input = "/restapi/soa2/27015/FlightListSearchSSE;POST;-1794198118858-6909512;09034102311421493297;1794198116912.eb47A68Ul2Z6;;";
+        let value = Algo::Md5.hash(input);
+        let req = crate::replay::Request { method: "POST".into(), url: "https://sg.trip.com/restapi/soa2/27015/FlightListSearchSSE".parse().unwrap(), exchange: 0, headers: vec![], body: None };
+        let cookies = vec![("GUID".to_string(), "09034102311421493297".to_string()), ("UBT_VID".to_string(), "1794198116912.eb47A68Ul2Z6".to_string())];
+        let now = 1_794_198_119_000u64;
+        let recipe = fit(&value, input, &req, None, &cookies, now).expect("a recipe");
+        assert_eq!(recipe.algo, Algo::Md5);
+        assert_eq!(recipe.separator, ";");
+        assert_eq!(
+            recipe.parts,
+            vec![
+                Part::Path,
+                Part::Method,
+                Part::Fresh { template: "-{ms}-{d7}".into() },
+                Part::Cookie { name: "GUID".into() },
+                Part::Cookie { name: "UBT_VID".into() },
+                Part::Constant { value: String::new() },
+                Part::Constant { value: String::new() },
+            ]
+        );
+        let again = compute_with(&recipe, &req, None, &cookies, 1_794_198_200_000, |n| "1".repeat(n)).expect("a value");
+        assert_eq!(again, Algo::Md5.hash("/restapi/soa2/27015/FlightListSearchSSE;POST;-1794198200000-1111111;09034102311421493297;1794198116912.eb47A68Ul2Z6;;"));
+        // A piece that is nobody's known value is not fitted: it could be a per-call value frozen into the route.
+        let loose = "/restapi/soa2/27015/FlightListSearchSSE;POST;something-else;09034102311421493297;1794198116912.eb47A68Ul2Z6;;";
+        assert!(fit(&Algo::Md5.hash(loose), loose, &req, None, &cookies, now).is_none());
+        // Nor is a value no hash of it: the fit is proven against the value, not assumed from the shape.
+        assert!(fit("00000000000000000000000000000000", input, &req, None, &cookies, now).is_none());
+    }
+
     /// The walk's own code names the header: the producer is found and the field becomes a script, so the step no
     /// longer needs a browser — and nothing here knows the site.
     #[test]
@@ -282,7 +901,7 @@ mod tests {
         let body = r#"function add(t){var r=(0,n.md5)(t.body);t.headers["x-sig"]=window.sign(r)}"#;
         let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &trace), 1);
+        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default()), 1);
         let class = &graph.steps[0].fields[0].class;
         assert!(matches!(class, Class::Script { producer } if producer.script == "https://cdn.example/app.js" && producer.at == body.find("x-sig").unwrap()), "{class:?}");
         assert!(!graph.steps[0].needs_browser);
@@ -292,6 +911,54 @@ mod tests {
         assert!(graph.scripts[0].body.contains("x-sig"));
     }
 
+    /// A probe's value names the exchange that carried it, so each sighting is read with its own cookies and body —
+    /// not a neighbouring call's on the same path. That is the context a generated program is fitted on and verified
+    /// against, and the produced header is never among its own inputs.
+    #[test]
+    fn a_sighting_is_read_with_its_own_cookies_and_body() {
+        let ex = |sig: &str, sid: &str, body: &str| Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/search".parse().unwrap(),
+            request_headers: vec![("x-sig".into(), sig.into()), ("cookie".into(), format!("sid={sid}")), ("content-type".into(), "application/json".into())],
+            request_body: Some(body.into()),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        };
+        let trace = Trace { exchanges: vec![ex("s-1", "c-1", "{\"d\":1}"), ex("s-2", "c-2", "{\"d\":2}")], inputs: vec![] };
+        let probes = vec![
+            Probe { header: "x-sig".into(), value: "s-2".into(), url: "/api/search".into(), input: "two".into(), pre: String::new() },
+            Probe { header: "x-sig".into(), value: "s-1".into(), url: "/api/search".into(), input: "one".into(), pre: String::new() },
+        ];
+        let samples = samples_for("x-sig", &trace.exchanges[0], &trace, &probes);
+        assert_eq!(samples.len(), 2);
+        let of = |sig: &str| samples.iter().find(|s| s.expected == sig).expect("a sighting");
+        assert_eq!(of("s-1").cookies, vec![("sid".into(), "c-1".into())]);
+        assert_eq!(of("s-1").body.as_deref(), Some("{\"d\":1}"));
+        assert_eq!(of("s-2").cookies, vec![("sid".into(), "c-2".into())]);
+        assert_eq!(of("s-2").body.as_deref(), Some("{\"d\":2}"));
+        assert!(of("s-1").headers.iter().all(|(k, _)| k != "x-sig"), "a header is not its own input");
+    }
+
+    /// The evidence a generator reads is the write site plus the code that makes the value: a write site that calls a
+    /// separately loaded module names it, and the module's own definition is another script in the walk. Nothing here
+    /// knows the site: the names come from the write site.
+    #[test]
+    fn the_evidence_carries_the_module_a_write_site_calls() {
+        let site = r#"(function(){var t=this;t.headers["w-payload-source"]=window.c_sign.toString(md5(t.body))})()"#;
+        let module = r#"function c_sign(t){return "1.0.9@102!"+t}"#;
+        let scripts = vec![("https://cdn.example/app.js", site), ("https://cdn.example/csign.js", module)];
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("w-payload-source").unwrap() };
+        let code = evidence_code(&scripts, &producer);
+        assert!(code.contains("write site"), "{code}");
+        assert!(code.contains("c_sign"), "the name the write site calls: {code}");
+        assert!(code.contains("https://cdn.example/csign.js"), "the module's own script: {code}");
+        assert!(code.contains("1.0.9@102!"), "the module's body: {code}");
+    }
+
     /// A name only inside a longer word (`x-sig` in `x-signature`) is no producer, and neither is a computed field no
     /// script names: both stay computed, and the step still goes to the browser.
     #[test]
@@ -299,7 +966,7 @@ mod tests {
         let body = r#"var a={["x-signed"]:1};headers["other"]=2"#;
         let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &trace), 0);
+        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default()), 0);
         assert_eq!(graph.steps[0].fields[0].class, Class::Computed);
         assert!(graph.steps[0].needs_browser);
     }
@@ -312,12 +979,12 @@ mod tests {
         let mut mixed = step_with(Class::Computed, "x-sig");
         mixed.fields.push(Field { loc: Loc::Header("x-other".into()), class: Class::Computed });
         let mut graph = Graph { steps: vec![mixed], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &trace), 2, "both headers are named");
+        assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default()), 2, "both headers are named");
         assert!(!graph.steps[0].needs_browser);
 
         let none = Trace { exchanges: vec![], inputs: vec![] };
         let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
-        assert_eq!(discover(&mut graph, &none), 0);
+        assert_eq!(discover(&mut graph, &none, &[], &crate::generated::Environment::default()), 0);
         assert!(graph.steps[0].needs_browser);
     }
 
@@ -399,7 +1066,7 @@ mod tests {
             page_origin: Some("https://shop.example".into()),
             ..Graph::default()
         };
-        discover(&mut graph, &trace);
+        discover(&mut graph, &trace, &[], &crate::generated::Environment::default());
         let kept: Vec<&str> = graph.scripts.iter().map(|s| s.url.as_str()).collect();
         assert_eq!(kept, vec!["https://cdn.shop-cdn.example/b.9f8e7d.js", "https://cdn.shop-cdn.example/a.1a2b3c.js"], "the document names both, in the order the page loaded them");
     }
@@ -421,7 +1088,7 @@ mod tests {
             page_origin: Some("https://shop.example".into()),
             ..Graph::default()
         };
-        discover(&mut graph, &trace);
+        discover(&mut graph, &trace, &[], &crate::generated::Environment::default());
         assert!(graph.scripts.is_empty(), "{:?}", graph.scripts.iter().map(|s| &s.url).collect::<Vec<_>>());
     }
 
@@ -444,7 +1111,7 @@ mod tests {
             page_origin: Some("https://shop.example".into()),
             ..Graph::default()
         };
-        discover(&mut graph, &trace);
+        discover(&mut graph, &trace, &[], &crate::generated::Environment::default());
         assert_eq!(graph.scripts.len(), 1, "the second would pass the cap");
         assert_eq!(graph.scripts[0].url, "https://shop.example/one.aaaaaaaa.js");
     }

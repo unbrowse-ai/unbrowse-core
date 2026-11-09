@@ -944,6 +944,10 @@ impl Fetch for Runner {
     /// The page's own scripts, run again: booted at the route's page with the caller's values in its address, the
     /// page's code builds and signs the call, and the headers it sets are the answer. A route with no scripts (or a
     /// machine with no signing runtime) says so, and the step goes to the browser.
+    fn environment(&self) -> crate::generated::Environment {
+        crate::generated::Environment { fingerprint: self.fingerprint.clone(), storage: self.storage.clone() }
+    }
+
     fn sign_request(&mut self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
         let Some(page) = self.page.as_deref() else { eprintln!("   [sign] no page on the route"); return None };
         if self.scripts.is_empty() { eprintln!("   [sign] no scripts on the route"); }

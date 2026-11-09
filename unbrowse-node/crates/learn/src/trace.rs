@@ -29,7 +29,11 @@ fn now_secs() -> f64 {
 /// (a signing bundle reads a `<meta>` or a `<script>` from it). Capped: a route travels to other nodes, and a page's
 /// state blob can be megabytes. None when the walk saw no such document.
 pub fn page_html_of(trace: &Trace, host: &str) -> Option<String> {
-    const CAP: usize = 128 * 1024;
+    // A page's own setup is not all in its head: the state a bundle boots from (`__APP_INITIAL_STATE__`, an inline
+    // `<script>` writing a global) often sits in the body, just past a smaller cut. Measured on Trip.com's results
+    // page: 271 KB, with that state at 129 KB — a 128 KB cap carried the page without the state, and the app stopped
+    // on it. A page that fits is kept whole.
+    const CAP: usize = 512 * 1024;
     let doc = trace.exchanges.iter().rev().find(|e| {
         e.is_main_document() && e.url.host_str().is_some_and(|h| crate::identity::same_site(h, host))
     })?;
@@ -549,6 +553,18 @@ pub struct Trace {
     pub inputs: Vec<Input>,
 }
 
+/// A header the page's own code set, with the string it built just before: what a recipe is fitted from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Probe {
+    pub header: String,
+    pub value: String,
+    pub url: String,
+    pub input: String,
+    /// What the header's payload was before the page encoded it, when the probe could see it (a `btoa` call). Empty
+    /// otherwise: a custom encoder is not a library call, and its input is not observable without hooking it.
+    pub pre: String,
+}
+
 impl Exchange {
     /// Whether this may be a page the main frame was served, rather than a call or a frame's own document.
     /// Without frames recorded, every document may be.
@@ -862,10 +878,14 @@ mod tests {
         assert!(html.contains("csrf"), "{html}");
         assert!(page_html_of(&trace, "elsewhere.example").is_none(), "another site's document is not the route's page");
         // A page over the cap keeps its start, where the tags a bundle reads are.
-        let big = format!("<html><head><meta name=\"csrf\" content=\"x\"></head><body>{}</body></html>", "a".repeat(200 * 1024));
+        let big = format!("<html><head><meta name=\"csrf\" content=\"x\"></head><body>{}</body></html>", "a".repeat(600 * 1024));
         let long = Trace { exchanges: vec![doc("https://www.shop.example/", big)], inputs: vec![] };
         let kept = page_html_of(&long, "www.shop.example").expect("a page");
-        assert!(kept.len() <= 128 * 1024 && kept.contains("csrf"), "{}", kept.len());
+        assert!(kept.len() <= 512 * 1024 && kept.contains("csrf"), "{}", kept.len());
+        // A page that fits is kept whole: the state a bundle boots from often sits past a smaller cut.
+        let fits = format!("<html><head></head><body>{}</body><script>window.__STATE__=1</script></html>", "a".repeat(200 * 1024));
+        let whole = page_html_of(&Trace { exchanges: vec![doc("https://www.shop.example/", fits)], inputs: vec![] }, "www.shop.example").expect("a page");
+        assert!(whole.contains("window.__STATE__=1"), "a page under the cap is whole");
     }
 
     /// A page's state travels with its head even past the cut: the page's own code reads a JSON block as data, and a
@@ -887,13 +907,13 @@ mod tests {
         let state = r#"{"page":"search","sig":"s-1"}"#;
         let body = format!(
             r#"<html><head><meta name="csrf" content="x"></head><body>{}</body><script type="application/json" id="__DATA__">{state}</script><div id="painted">later</div></html>"#,
-            "a".repeat(200 * 1024)
+            "a".repeat(600 * 1024)
         );
         let trace = Trace { exchanges: vec![doc(body)], inputs: vec![] };
         let kept = page_html_of(&trace, "shop.example").expect("a page");
         assert!(kept.contains("csrf"), "the head");
         assert!(kept.contains(state), "the page's state, past the cut");
         assert!(!kept.contains("painted"), "markup past the cut stays in the walk");
-        assert!(kept.len() < 128 * 1024 + 192 * 1024, "{}", kept.len());
+        assert!(kept.len() < 512 * 1024 + 192 * 1024, "{}", kept.len());
     }
 }
