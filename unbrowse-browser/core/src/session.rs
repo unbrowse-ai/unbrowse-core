@@ -389,6 +389,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The session's cookies travel as the browser sent them: `requestWillBeSent` omits `Cookie` (it is added at the
+    /// network layer), and the same request's extra info carries it. The walk keeps them, so a route's session values
+    /// are the ones the browser actually sent.
+    #[test]
+    fn a_requests_cookies_are_kept_as_sent() {
+        let dir = std::env::temp_dir().join(format!("core-cookies-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let walk = [
+            serde_json::json!({"type": "request", "requestId": "1", "method": "POST", "url": "https://sg.example/api/search", "headers": {"content-type": "application/json"}, "resourceType": "Fetch", "frameId": "MAIN"}),
+            serde_json::json!({"type": "request_extra", "requestId": "1", "headers": {"Cookie": "_RF1=abc; DUID=d-7", "Accept": "*/*"}}),
+            serde_json::json!({"type": "response", "requestId": "1", "url": "https://sg.example/api/search", "status": 200, "mimeType": "application/json", "headers": {}, "body": "{}"}),
+        ];
+        let text: String = walk.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(capture_path(&dir, "w"), text).unwrap();
+        let har = walk_har(&dir, "w");
+        let entry = &har["log"]["entries"][0]["request"]["headers"].as_array().unwrap();
+        let header = |name: &str| entry.iter().find(|h| h["name"] == name).map(|h| h["value"].as_str().unwrap().to_string());
+        assert_eq!(header("cookie").as_deref(), Some("_RF1=abc; DUID=d-7"), "the cookie as the browser sent it");
+        assert_eq!(header("accept").as_deref(), Some("*/*"), "and the rest of the extra info");
+        assert_eq!(header("content-type").as_deref(), Some("application/json"), "the request's own stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A walk the site refused is tried again in another browser, whose page is a new frame. That page is still the
     /// walk's, so the door closes on it and what the site answered after it is the site's data, not the door's; a
     /// frame inside the second browser is still a frame, and so is the browser's own new-tab page, which can load before
@@ -1276,6 +1299,22 @@ async fn walk_tab(
                                 log.write(response_line(&log_id, &resp, &body));
                             }
                         }
+                        // The headers Chrome sent, which `requestWillBeSent` does not carry: a `Cookie` is added at
+                        // the network layer and reported here, in the same request's extra info. The walk keeps them,
+                        // so a route's session values are the ones the browser actually sent.
+                        if method == "Network.requestWillBeSentExtraInfo" {
+                            let headers: serde_json::Map<String, serde_json::Value> = v
+                                .pointer("/params/headers")
+                                .and_then(|h| h.as_object())
+                                .cloned()
+                                .unwrap_or_default();
+                            log.write(serde_json::json!({
+                                "type": "request_extra",
+                                "t": now_secs(),
+                                "requestId": log_id,
+                                "headers": headers,
+                            }));
+                        }
                         if v.get("method").and_then(|m| m.as_str()) == Some("Network.requestWillBeSent") {
                             let req = v.pointer("/params/request").cloned().unwrap_or_default();
                             let headers: serde_json::Map<String, serde_json::Value> = req
@@ -1679,6 +1718,16 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
     let mut pending: std::collections::HashMap<String, serde_json::Value> =
         std::collections::HashMap::new();
     let mut entries: Vec<serde_json::Value> = Vec::new();
+    // What Chrome sent on the wire, per request: `requestWillBeSent` omits the session's `Cookie`, which arrives in
+    // the same request's extra info. Merged into the request it belongs to, the walk shows the request as sent.
+    let mut extras: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    for v in &lines {
+        if v.get("type").and_then(|t| t.as_str()) == Some("request_extra") {
+            if let Some(id) = v.get("requestId").and_then(|r| r.as_str()) {
+                extras.insert(id.to_string(), v.get("headers").cloned().unwrap_or_default());
+            }
+        }
+    }
     let main = main_frames(&lines);
     for v in lines {
         match v.get("type").and_then(|t| t.as_str()) {
@@ -1721,13 +1770,20 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                 } else {
                     "Other"
                 };
+                let mut sent = req.get("headers").cloned().unwrap_or_default();
+                if let (Some(sent), Some(extra)) = (sent.as_object_mut(), extras.get(v.get("requestId").and_then(|r| r.as_str()).unwrap_or_default()).and_then(|e| e.as_object())) {
+                    for (k, val) in extra {
+                        // Header names are case-insensitive, and the HAR's are Chrome's own (lowercase).
+                        sent.insert(k.to_ascii_lowercase(), val.clone());
+                    }
+                }
                 entries.push(serde_json::json!({
                     "_resourceType": resource_type,
                     "_mainFrame": in_main_frame(&req, &main),
                     "request": {
                         "method": req.get("method").cloned().unwrap_or_default(),
                         "url": url,
-                        "headers": pairs(req.get("headers")),
+                        "headers": pairs(Some(&sent)),
                         "postData": req.get("postData").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(|text| serde_json::json!({
                             "mimeType": req.pointer("/headers/Content-Type").or_else(|| req.pointer("/headers/content-type")).cloned().unwrap_or_default(),
                             "text": text,

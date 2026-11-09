@@ -296,6 +296,22 @@ contributor's session data, and a shared route generalizes the route, never the 
 element (half a script is not a script), then carries the page's `<script type="application/json">` blocks even when
 they sit past the cut — the state a bundle boots from. Markup past the cut stays in the walk.
 
+**A producer is a recipe, measured, and Trip.com's is proven.** A live page was probed by wrapping `String.prototype.concat`
+and `setRequestHeader` for one call, which captured the signature and the exact string it was hashed from:
+
+```
+input : /restapi/soa2/27015/FlightListSearchSSE;POST;-1794198118858-6909512;09034102311421493297;1794198116912.eb47A68Ul2Z6;;
+header: x-ctx-wclient-req = 14606ea9e6854bf2b97485de48d54245
+md5   : 14606ea9e6854bf2b97485de48d54245
+```
+
+So `x-ctx-wclient-req = md5(path+search; method; requestId; GUID; UBT_VID; DUID; _RF1)`: the call's own address and
+method, a per-request id the page makes up (`-<millis>-<random>`), and four session values (cookies). None of it is
+page code — the sandbox exists here only because that was not known. The engine can fit this shape from a probe at walk
+time and carry a recipe (hash, separator, parts) of a few dozen bytes; `Class::Script` then covers only what no probe
+fits. The walk now records the cookies the browser actually sent (`requestWillBeSentExtraInfo`), which is what made the
+formula checkable at all.
+
 **A page's traffic is not the route.** A route's steps are its target's dependency closure, and a value the page made
 up is told to the site **once** — by the first call of its own that carried it — not by every call that happened to
 carry it afterwards. A visitor id rides on every request, so keeping every sender kept the page's whole load: Trip.com's
