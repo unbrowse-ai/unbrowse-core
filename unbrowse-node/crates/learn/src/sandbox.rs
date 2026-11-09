@@ -67,7 +67,7 @@ let settleTimer = null;
 // loader asked for. A route can keep only what the call touched, and a generator can see the module list it is in.
 const used = [];
 const noteUsed = (url) => { try { if (used.indexOf(url) < 0) used.push(url); } catch (e) {} };
-const done = () => { process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used })); process.exit(0); };
+const done = () => { let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values })); process.exit(0); };
 const arm = () => { if (settleTimer) clearTimeout(settleTimer); settleTimer = setTimeout(done, spec.settleMs); };
 // A page's own code throws: in a promise it never awaited, in a timer, in a callback. That is the page's business, not
 // the end of the answer — the call it already made, or makes after, is still the page's.
@@ -688,15 +688,24 @@ pub fn available() -> bool {
 /// page answered. Answers the value the program wrote into its synthetic request, or why it didn't.
 #[allow(clippy::too_many_arguments)]
 pub fn run_program_on_page(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer], scripts: &[(String, String)]) -> Result<String, String> {
+    run_program_on_page_many(program, std::slice::from_ref(ctx), fingerprint, storage, page_url, html, answers, scripts)
+        .and_then(|values| values.into_iter().next().filter(|v| !v.is_empty()).ok_or_else(|| "the program answered no value".to_string()))
+}
+
+/// The same, for every sample at once: the page's scripts boot **once**, and the program is called for each context in
+/// that one runtime. This is the shape the verifier uses — a page boot per sighting was the cost that made a pick take
+/// minutes. Answers one value per sample; a sample the program threw on is an empty string.
+#[allow(clippy::too_many_arguments)]
+pub fn run_program_on_page_many(program: &str, samples: &[serde_json::Value], fingerprint: &serde_json::Value, storage: &Storage, page_url: &str, html: &str, answers: &[crate::signing::Answer], scripts: &[(String, String)]) -> Result<Vec<String>, String> {
     let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
     let page = url::Url::parse(page_url).map_err(|e| e.to_string())?;
     let origin = page.origin().ascii_serialization();
     let path = "/__unbrowse_generated";
-    let ctx_json = serde_json::to_string(ctx).map_err(|e| e.to_string())?;
-    // A CommonJS shim only inside the program's own scope: the page-shaped runtime stays a browser, and a program
-    // that answers through `module.exports` still works.
+    let samples_json = serde_json::to_string(samples).map_err(|e| e.to_string())?;
+    // A CommonJS shim and the primitives only inside the program's own scope: the page-shaped runtime stays a browser,
+    // and a program that answers through `module.exports` still works.
     let body = format!(
-        ";(function(){{var module={{exports:{{}}}},exports=module.exports;var md5=function(v){{return crypto.createHash('md5').update(String(v)).digest('hex')}},sha1=function(v){{return crypto.createHash('sha1').update(String(v)).digest('hex')}},sha256=function(v){{return crypto.createHash('sha256').update(String(v)).digest('hex')}},sha512=function(v){{return crypto.createHash('sha512').update(String(v)).digest('hex')}},hmacSha256=function(k,v){{return crypto.createHmac('sha256',String(k)).update(String(v)).digest('hex')}},base64=function(v){{return Buffer.from(String(v),'utf8').toString('base64')}},base64url=function(v){{return Buffer.from(String(v),'utf8').toString('base64url')}},hex=function(v){{return Buffer.from(String(v),'utf8').toString('hex')}};{program}\n;var __ub_ctx={ctx_json};\nvar __ub_v=(typeof sign==='function')?sign(__ub_ctx):((typeof module.exports==='function')?module.exports(__ub_ctx):undefined);\nfetch('{path}',{{method:'POST',headers:{{'x-generated':String(__ub_v)}}}});}})();"
+        ";(function(){{var module={{exports:{{}}}},exports=module.exports;var md5=function(v){{return crypto.createHash('md5').update(String(v)).digest('hex')}},sha1=function(v){{return crypto.createHash('sha1').update(String(v)).digest('hex')}},sha256=function(v){{return crypto.createHash('sha256').update(String(v)).digest('hex')}},sha512=function(v){{return crypto.createHash('sha512').update(String(v)).digest('hex')}},hmacSha256=function(k,v){{return crypto.createHmac('sha256',String(k)).update(String(v)).digest('hex')}},base64=function(v){{return Buffer.from(String(v),'utf8').toString('base64')}},base64url=function(v){{return Buffer.from(String(v),'utf8').toString('base64url')}},hex=function(v){{return Buffer.from(String(v),'utf8').toString('hex')}};{program}\n;window.__ub_values=[];var __ub_samples={samples_json};\nfor(var __ub_i=0;__ub_i<__ub_samples.length;__ub_i++){{try{{var __ub_v=(typeof sign==='function')?sign(__ub_samples[__ub_i]):((typeof module.exports==='function')?module.exports(__ub_samples[__ub_i]):undefined);window.__ub_values.push(String(__ub_v));}}catch(e){{window.__ub_values.push('');}}}}\nfetch('{path}',{{method:'POST',headers:{{'x-generated':String(window.__ub_values[0]||'')}}}});}})();"
     );
     // The page's own scripts first, in load order, then the program: a global the page defines (a class, its own
     // encoder) exists for a program that calls it. This is the page's runtime as an opaque leaf; the verifier decides.
@@ -705,12 +714,16 @@ pub fn run_program_on_page(program: &str, ctx: &serde_json::Value, fingerprint: 
     let asked = Request { method: "POST".into(), url: format!("{origin}{path}").parse().map_err(|e: url::ParseError| e.to_string())?, exchange: 0, headers: vec![], body: None };
     let signed = sign_in(Some(&runtime), settle_ms(), &bundle, page_url, &asked, "", storage, html, fingerprint, answers, None)
         .ok_or_else(|| "the page sandbox made no generated call".to_string())?;
+    if !signed.values.is_empty() {
+        return Ok(signed.values);
+    }
     signed
         .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("x-generated"))
         .map(|(_, v)| v.clone())
         .filter(|v| !v.is_empty() && v != "undefined")
+        .map(|v| vec![v])
         .ok_or_else(|| "the program answered no value".to_string())
 }
 
@@ -883,6 +896,8 @@ pub struct Signed {
     /// The scripts the page's runtime resolved for this signing: the boot set, the chunks it loaded, the modules it
     /// linked. Empty when the runtime is too old to say.
     pub modules: Vec<String>,
+    /// The values a generated program answered, one per sample it was given. Empty for a page that signs.
+    pub values: Vec<String>,
 }
 
 /// The request the page's scripts make when booted at `page_url`, read as the answer to `asked`: the call at the same
@@ -1005,6 +1020,7 @@ fn run(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, a
             headers: headers.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect(),
             body: made.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
             modules: said.get("modules").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            values: said.get("values").and_then(|m| m.as_array()).map(|a| a.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default(),
         })
     })();
     let _ = std::fs::remove_dir_all(&dir);

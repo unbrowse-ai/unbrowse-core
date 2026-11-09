@@ -190,6 +190,34 @@ pub fn verify(program: &str, samples: &[Sample], env: &Environment) -> Verdict {
     if hardcodes(program, samples) {
         return Verdict::Failed("the program carries a sighting's own value instead of computing it".into());
     }
+    // A page-shaped environment boots the page's scripts once and evaluates every sample in that runtime; a minimal
+    // environment runs the program per sample, where there is no page to boot.
+    if let (Some(page), Some(html)) = (env.page_url.as_deref(), env.html.as_deref()) {
+        let mut contexts: Vec<serde_json::Value> = samples.iter().map(sample_context).collect();
+        contexts.push(sample_context(&perturbed(&samples[0])));
+        return match crate::sandbox::run_program_on_page_many(program, &contexts, &env.fingerprint, &env.storage, page, html, &env.answers, &env.scripts) {
+            Ok(values) if values.len() == contexts.len() => {
+                let mut differs = false;
+                for (n, sample) in samples.iter().enumerate() {
+                    match values.get(n) {
+                        Some(value) if value == &sample.expected => {}
+                        Some(_) => differs = true,
+                        None => return Verdict::Failed(format!("answered no value for sighting {} of {}", n + 1, samples.len())),
+                    }
+                }
+                if values.last().is_none_or(|v| v.is_empty()) {
+                    return Verdict::Failed("answered nothing on an input it never saw".into());
+                }
+                if differs || !proven {
+                    Verdict::Differs
+                } else {
+                    Verdict::Passed
+                }
+            }
+            Ok(_) => Verdict::Failed("the page sandbox answered fewer values than it was given".into()),
+            Err(why) => Verdict::Failed(why),
+        };
+    }
     let mut differs = false;
     for (n, sample) in samples.iter().enumerate() {
         match call(program, &sample_context(sample), env) {
@@ -514,6 +542,29 @@ mod tests {
 
     /// The page's own scripts run before the program: a global the page defines exists for it, so a program can call
     /// the page's runtime instead of reproducing it.
+    /// The verifier boots the page once and evaluates every sample in it: both sighting values come from one runtime.
+    #[test]
+    fn a_page_shaped_verify_evaluates_every_sample_in_one_boot() {
+        if !runtime() {
+            eprintln!("no signing runtime on this machine: the page-shaped verify test is skipped");
+            return;
+        }
+        let env = Environment {
+            fingerprint: serde_json::Value::Null,
+            storage: Default::default(),
+            page_url: Some("https://shop.example/search".into()),
+            html: Some("<html></html>".into()),
+            answers: vec![],
+            scripts: vec![("https://shop.example/page.js".into(), "(function(){window.pageGlobal=true})()".into())],
+        };
+        let samples = vec![
+            sample("https://shop.example/api?d=1", Some("a"), "a"),
+            sample("https://shop.example/api?d=2", Some("b"), "b"),
+        ];
+        let program = "function sign(ctx) { return ctx.body; }";
+        assert_eq!(verify(program, &samples, &env), Verdict::Passed);
+    }
+
     #[test]
     fn the_pages_scripts_run_before_the_program() {
         if !runtime() {

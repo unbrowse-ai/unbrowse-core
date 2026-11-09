@@ -1316,6 +1316,7 @@ mod signing_tests {
                 ],
                 body: None,
                 modules: Vec::new(),
+                values: Vec::new(),
             })
         }
     }
