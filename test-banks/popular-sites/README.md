@@ -50,6 +50,11 @@ does not infer the visitor's location or the site's legal domicile.
   opentable.sg complete the report's ten sites: a sentence query the site breaks
   into parts, a next-page cursor that carried the walk's search into every later
   one, an answer that held only its own search parameters, and a door that refuses.
+  Each run now turns those measurements into per-site verdicts: see
+  [Findings](#findings-of-a-run).
+- `decision_shim.py`: a stand-in decision model for a scratch node, on this machine
+  only, answering `POST /v1/systemone` through the local `claude -p`. Its picks come
+  from Claude, not Clef: a run that uses it says so (`report --decision-model`).
 - `MCP_TEST_PLAN.md`, `mcp-runs/`: a Claude Code prompt and result location for
   separate fresh, replay, and site-specific authenticated route tests. The
   [reviewed five-site public batch](mcp-runs/2026-10-28-public-batch-1.md) records
@@ -82,7 +87,8 @@ does not infer the visitor's location or the site's legal domicile.
   browser read passed. Learned route replay remains untested because page URLs
   contain session identifiers.
 - `future-targets.json`: X, Instagram, LinkedIn, and Carousell reserved for
-  later site-specific testing.
+  later site-specific testing. The sampler still leaves them out; Carousell also has
+  a plain public search case now, as one of the Eden report's ten sites.
 - `curation.py`, `build_inventory.py`: reproducible editorial selection and
   rank join against the permanent Tranco CSV.
 - `validate.py`, `test_safety.py`: dependency-free structural, rank, fixture,
@@ -162,6 +168,61 @@ python3 test-banks/popular-sites/validate.py
 python3 -m unittest discover -s test-banks/popular-sites -p 'test_*.py'
 ```
 
+`BANK_E2E=1` also runs the findings against the built node and Chrome, on stub
+servers on this machine (a site with the report's shapes, a model that leaves out
+`type`), with no network. They need `scratch-node.sh`'s two binaries built.
+
+## Findings of a run
+
+`run_bank.py run` writes these per site under `findings`, and `report` prints them as a
+table. Each is `pass`, `fail`, `blocked` (a wall answered: the bank asks that domain
+nothing more, its sibling cases included, and across batches on one `--out`) or `not_run`
+(the case or the run gave it nothing to judge, never a pass). They sit
+beside the site's outcome, not inside it: `compare`, the nightly regression, reads
+answers only, so a slow route doesn't fail it.
+
+| Finding | Fails when | Threshold or source |
+| --- | --- | --- |
+| `warm_speed` | the median answered warm call costs more than half of `open` + `snapshot -i -c` on the same URL | `WARM_SHARE_OF_BROWSER` 0.5; at least 2 answered calls; a refusal or a nothing-found doesn't count |
+| `data_route` | the stored route is the page, by shape or by answering as one, and a data call existed; `not_run` with no capture, or while it holds a JSON, plain-text or stream call nothing could read | what the model was shown, else the walk's capture |
+| `correct` | an answer is only ids, only the page's frame, only the request said back, or has no prices where the case says `expect: ["price"]` | `judge_check`; `MIN_PRICES` 3 |
+| `keeps_pick` | the stored route isn't the call the model picked: another call, a lost query key, or the value fixed in its POST body | needs `--model-log`; the route's file for the body, so a POST without one is `not_run` |
+| `sse` | an event stream in the walk was not shown to the model | the walk's capture and `--model-log` |
+| `short_values` | a one-character query value is written into the route; passes only with a placeholder for it, and a route without the key is `not_run` | the stored path; `vary` tests the same by relearning |
+| `inputs` | `inputs: []`, no input carries the query, or the run added more than one route | the agent API's routes |
+
+Two more are not per site. `resources`, at the end of `run`: the node above 500 MB RSS
+(`MAX_NODE_RSS_MB`) or more than 10 processes left (`MAX_PROCESSES_LEFT`, about one
+browser handed over). A silent fallback from a reply with no `type` is checked offline
+(`FallbackOnANodeTests`), since `decision_shim.py` always sends one.
+
+A run that must take a wall as the answer uses `ONE_ASK=1` on `scratch-node.sh` and
+`--one-ask` on `run`. The guard holds what no setting turns off: asking a site again in a
+clean browser after it refused, and the background try that clicks a learned page's controls,
+each logged as `HELD_`. The flag ends a site at the first door the node's log shows
+(`saw_a_door`), and such a site's findings read `blocked`. A timeout ends the site too, with
+no retry, since it may be a wall the log didn't name. It refuses to run without an existing
+`--node-log` and a `--guard-log`, or on a node started without `ONE_ASK=1`. The bank then makes one `do` of a walled site, but that `do` is not one
+request. It can still send a plain request for the page, the walk's own browser load, and a call
+of a route the node already holds or has just learned. The guard holds every command to the
+browser program but `close`, so neither the walk's fallback nor the hand-over browser that
+opens the page after a failed walk (`how: browse`, session `browse_<site>`) reaches the site:
+a wall is a fail, and no browser takes over. It can't stop two more things: a
+page's own script challenge running and clearing in the walk's browser, and a route's call
+walking the page again after a refusal (`[heal]`). Those are seen afterwards, not prevented.
+
+To run with the stand-in model, start it and name it to the scratch node:
+
+```sh
+python3 decision_shim.py --port 18790 --log /private/dir/shim.jsonl &
+ONE_ASK=1 MODEL_BASE=http://127.0.0.1:18790 sh scratch-node.sh /tmp/b
+# Without MODEL_BASE the node gets a placeholder key and a dead model address, so the rule decides; the owner's Clef key
+# in the Keychain is read only with CLEF_OPT_IN=1.
+python3 run_bank.py run --cases search-cases.json --sites trip.com --token-file /tmp/b/token --seed 2026-11-07 \
+  --out run.json --node-home /tmp/b/home/node --node-log /tmp/b/node.log --guard-log /tmp/b/guard.log --model-log /private/dir/shim.jsonl --one-ask
+python3 run_bank.py report --out run.json --batch eden --node-version <v> --result <file> --decision-model "Claude Sonnet via decision_shim.py, not Clef"
+```
+
 To verify every rank and the full-list hash against the permanent source:
 
 ```sh
@@ -234,7 +295,8 @@ site-specific expiry strategy. The auth flow has been tested with an offline
 mock browser, not a live account.
 
 X, Instagram, LinkedIn, and Carousell are reserved for a later site-specific
-route test and were **not** visited by the browser harness. X, Instagram, and
+route test and were **not** visited by the browser harness (Carousell's public search
+is a `run_bank.py` case, which goes through a node). X, Instagram, and
 LinkedIn are in the 400-site inventory; Carousell's Tranco rank is 14,537 in
 the same source list, outside the selected 400.
 
