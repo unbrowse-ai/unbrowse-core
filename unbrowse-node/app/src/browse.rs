@@ -1650,32 +1650,28 @@ pub(crate) fn site_holds_a_card(site: &str) -> bool {
     crate::payhold::held(site).is_some()
 }
 
-/// Whether a command only reads the page it is sent to: what an agent may still do on a site no hold covers while a
-/// checkout waits for the owner. Default-deny: a read of the page (`snapshot`, `get`, `is`), a picture, a wait on
-/// nothing the agent wrote, and closing its tab. A click, a key, a fill, a choice, a focus, a hover, a scroll, a
-/// navigation, an upload, a `find` (which can act), a script, and any command named later, are steps.
-fn reads_a_page(args: &[String]) -> bool {
-    matches!(args.first().map(String::as_str), Some("snapshot" | "get" | "is" | "screenshot" | "wait" | "close")) && !runs_script(args)
-}
 
 /// The rule every agent command on `site` crosses, from any session and any tab, the node's own heal included: while
 /// a card sits in a page of the site, or the owner is deciding on one, only what [`card_safe`] names goes. `Ok(None)`:
 /// the command goes on to the browser. `Ok(Some(answer))`: the node answered it itself, from the browser's own list of
 /// its tabs. `Err`: refused, nothing sent.
 fn card_gate(site: &str, tab: &str, args: &[String]) -> Result<Option<String>, String> {
-    if !site_holds_a_card(site) {
-        // Another site, while a checkout waits anywhere: its pages are read, but no step is taken in them.
-        if let Some(why) = crate::payhold::waiting().filter(|_| !reads_a_page(args)) {
-            return Err(why);
+    // On a held site, and on every other site while a checkout waits anywhere, only what [`card_safe`] names goes: a
+    // read of a page runs code the page defines (a getter behind `innerText`), and that code can send a request.
+    let why = if site_holds_a_card(site) {
+        CARD_IS_THE_OWNERS.to_string()
+    } else {
+        match crate::payhold::waiting() {
+            Some(why) => why,
+            None => return Ok(None),
         }
-        return Ok(None);
-    }
-    let answer = |field: &str| tab_info(site, tab).and_then(|t| t[field].as_str().map(String::from)).map(|v| Some(unsaid(site, v))).ok_or_else(|| CARD_IS_THE_OWNERS.to_string());
+    };
+    let answer = |field: &str| tab_info(site, tab).and_then(|t| t[field].as_str().map(String::from)).map(|v| Some(unsaid(site, v))).ok_or_else(|| why.clone());
     match card_safe(args) {
         Some(CardSafe::Close) => Ok(None),
         Some(CardSafe::Url) => answer("url"),
         Some(CardSafe::Title) => answer("title"),
-        None => Err(CARD_IS_THE_OWNERS.into()),
+        None => Err(why.clone()),
     }
 }
 
@@ -1732,14 +1728,16 @@ pub(crate) fn scrubbed(site: &str, text: String) -> String {
 /// Refuses, before anything else runs, a command [`card_gate`] would refuse on `site`: the caller does nothing of its
 /// own in the site's pages first.
 pub(crate) fn refuse_where_a_card_sits(site: &str, args: &[String]) -> Result<(), String> {
-    if site_holds_a_card(site) {
-        if card_safe(args).is_none() {
-            return Err(CARD_IS_THE_OWNERS.into());
-        }
-    } else if let Some(why) = crate::payhold::waiting().filter(|_| !reads_a_page(args)) {
-        return Err(why);
+    if card_safe(args).is_some() {
+        return Ok(());
     }
-    Ok(())
+    if site_holds_a_card(site) {
+        return Err(CARD_IS_THE_OWNERS.into());
+    }
+    match crate::payhold::waiting() {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
 }
 
 /// Runs `f` in a turn of `site`'s browser: no agent command (each takes the same turn, `run`) and no card fill (which
@@ -3416,23 +3414,25 @@ mod tests {
             })
             .collect();
         names.extend(COMMANDS.iter().map(|c| c.to_string()));
-        names.extend(["focus", "hover", "scroll", "open", "find", "tomorrows_command"].map(String::from));
+        names.extend(["focus", "hover", "scroll", "open", "find", "snapshot", "get", "is", "screenshot", "wait", "tomorrows_command"].map(String::from));
         for name in &names {
-            let a = args(&[name.as_str(), "@e1"]);
-            let read = matches!(name.as_str(), "snapshot" | "get" | "is" | "screenshot" | "wait" | "close");
-            assert_eq!(reads_a_page(&a), read, "{name}");
-            if !read {
+            for a in [args(&[name.as_str()]), args(&[name.as_str(), "text", "body"]), args(&[name.as_str(), "@e1"])] {
+                if card_safe(&a).is_some() {
+                    continue;
+                }
                 let why = card_gate("unrelated.example", &tab, &a).unwrap_err();
-                assert!(why.contains("waiting for the owner"), "{name}: {why}");
-                assert!(refuse_where_a_card_sits("unrelated.example", &a).is_err(), "{name}");
+                assert!(why.contains("waiting for the owner"), "{a:?}: {why}");
+                assert!(refuse_where_a_card_sits("unrelated.example", &a).is_err(), "{a:?}");
             }
         }
+        // A read of a page runs code the page defines (a getter behind innerText): none goes, on any site.
         for read in [&["snapshot", "-i"][..], &["get", "text", "body"], &["is", "visible", "@e2"], &["screenshot"], &["wait", "1000"]] {
-            assert_eq!(card_gate("unrelated.example", &tab, &args(read)), Ok(None), "{read:?} reads another site");
+            assert!(card_gate("unrelated.example", &tab, &args(read)).is_err(), "{read:?} is refused while a checkout waits");
         }
-        assert!(card_gate("unrelated.example", &tab, &args(&["wait", "--fn", "go()"])).is_err(), "a wait on a script is a step");
+        assert_eq!(card_gate("unrelated.example", &tab, &args(&["close"])), Ok(None), "close goes");
         crate::payhold::release("waiting-shop.example").unwrap();
-        assert_eq!(card_gate("unrelated.example", &tab, &args(&["click", "@e1"])), Ok(None), "released, the agent acts again");
+        assert_eq!(card_gate("unrelated.example", &tab, &args(&["get", "text", "body"])), Ok(None), "released, reads go");
+        assert_eq!(card_gate("unrelated.example", &tab, &args(&["click", "@e1"])), Ok(None), "and steps");
     }
 
     /// A checkout adds at most a few other hosts to its hold, and the owner is shown every one it holds and how many
