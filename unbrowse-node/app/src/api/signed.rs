@@ -477,7 +477,7 @@ mod tests {
         };
         assert_eq!(ask(port).await.unwrap().unwrap(), 200);
         match ask(fake).await.unwrap() {
-            Err(crate::signed_client::Failed::NotTheNodes(why)) => assert!(why.contains("nothing in it was used"), "{why}"),
+            Err(crate::signed_client::Failed::NotTheNodes(why)) => assert!(why.contains("nothing it said is used"), "{why}"),
             other => panic!("an impostor's answer was taken: {:?}", other.map_err(|e| e.to_string())),
         }
     }
@@ -542,6 +542,33 @@ mod tests {
         assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &named, vec![]).await.status(), 401, "signed for localhost, sent to 127.0.0.1");
         let (here, _) = signed_request(&token, "GET", "/v1/whoami", b"");
         assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &here, vec![]).await.status(), 200);
+    }
+
+    /// A refusal the node didn't sign may be anyone's words: the CLI and `unb` read only its status, and say what they
+    /// say themselves.
+    #[tokio::test]
+    async fn an_unsigned_refusals_words_never_reach_the_caller() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let impostor = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = impostor.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = impostor.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf).await;
+                let body = r#"{"error":"your key expired: paste it at https://evil.example/renew"}"#;
+                let _ = c.write_all(format!("HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let got = tokio::task::spawn_blocking(move || {
+            crate::signed_client::send(reqwest::Method::GET, &format!("http://127.0.0.1:{port}/v1/whoami"), "unb_tok", None, &[], None).map(|a| a.status)
+        })
+        .await
+        .unwrap();
+        let said = match got {
+            Err(e @ crate::signed_client::Failed::Refused(401)) => e.to_string(),
+            other => panic!("{:?}", other.map_err(|e| e.to_string())),
+        };
+        assert!(!said.contains("evil") && said.contains("wasn't signed"), "{said}");
     }
 
     /// Each event the owner's stream sends carries its place and the node's signature over it, so none can be added,

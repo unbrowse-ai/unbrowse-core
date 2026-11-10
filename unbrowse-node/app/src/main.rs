@@ -3628,6 +3628,7 @@ fn ask_at(url: &str, token: &str, body: serde_json::Value, wait: std::time::Dura
         signed_client::Failed::Send(e) if e.is_connect() => Unanswered::NoNode("the node isn't answering: start it first (`unbrowse-node` or the app)".into()),
         signed_client::Failed::Send(e) => Unanswered::Node(format!("the node took the command but its answer never came: {e}")),
         signed_client::Failed::NotTheNodes(why) => Unanswered::Node(why),
+        signed_client::Failed::Refused(status) => Unanswered::Node(signed_client::unsigned_refusal(status)),
     })?;
     let ok = (200..300).contains(&r.status);
     let v: serde_json::Value = serde_json::from_slice(&r.body).map_err(|e| Unanswered::Node(e.to_string()))?;

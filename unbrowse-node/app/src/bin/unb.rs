@@ -88,7 +88,7 @@ fn ask(base: &str, token: &str, req: Req) -> Result<Value, String> {
     };
     let answer = signed_client::send(method, &url, token, body.as_deref(), &[], None).map_err(|e| match e {
         signed_client::Failed::Send(e) => format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?"),
-        signed_client::Failed::NotTheNodes(why) => why,
+        refused => refused.to_string(),
     })?;
     serde_json::from_slice(&answer.body).map_err(|e| format!("the node's answer didn't read: {e}"))
 }
@@ -158,7 +158,7 @@ fn mcp_one(http: &reqwest::blocking::Client, base: &str, token: &str, message: &
     let answer = match signed_client::send(reqwest::Method::POST, &format!("{base}/mcp"), token, Some(&body), &extra, None) {
         Ok(a) => a,
         Err(signed_client::Failed::Send(e)) => return refuse(format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?")),
-        Err(signed_client::Failed::NotTheNodes(why)) => return refuse(why),
+        Err(other) => return refuse(other.to_string()),
     };
     if message.get("method").and_then(Value::as_str) == Some("initialize") {
         if let Some(s) = answer.headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
