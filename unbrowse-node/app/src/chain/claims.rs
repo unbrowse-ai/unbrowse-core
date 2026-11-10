@@ -117,8 +117,12 @@ pub(super) static LEDGER: Mutex<()> = Mutex::new(());
 /// One claim pass at a time (the minute's loop, the owner's claim now), so two never submit the same lines.
 pub(super) static CLAIMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub(super) fn ledger() -> std::sync::MutexGuard<'static, ()> {
-    LEDGER.locked()
+/// The receipt and owed files' lock: this process's, then the one every process on the chain's folder takes, held
+/// together for one change. One that can't be taken is an error, and nothing is changed.
+pub(super) fn ledger() -> Result<(std::sync::MutexGuard<'static, ()>, crate::store::FileHeld), String> {
+    let one = LEDGER.locked();
+    let file = crate::store::hold_money_file(&dir().join("ledger"), crate::store::MONEY_LOCK_WAIT)?;
+    Ok((one, file))
 }
 
 /// What paid calls in flight have set aside, by (agent, voucher epoch): each took its place under the key's cap and
@@ -133,7 +137,7 @@ pub(super) fn held() -> std::sync::MutexGuard<'static, std::collections::BTreeMa
 
 /// Changes an agent's receipt lines for an epoch as the file holds them now, and writes them back.
 pub(super) fn edit_receipts<T>(agent: u32, epoch: u64, change: impl FnOnce(&mut Vec<Receipt>) -> Result<T, String>) -> Result<T, String> {
-    let _one = ledger();
+    let _one = ledger()?;
     let mut all = receipts(agent, epoch)?;
     let out = change(&mut all)?;
     store::write_json(&receipts_path(agent, epoch), &unbrowse_files::RECEIPTS, &all)?;
@@ -145,7 +149,8 @@ pub(super) fn edit_receipts<T>(agent: u32, epoch: u64, change: impl FnOnce(&mut 
 /// has begun it as a line has: it took its place against that payer's deposit. A file that doesn't read may hold lines.
 /// Under the lock `reserve` takes, so a place is either seen here or taken after the change, where the call sees it.
 pub fn moving_payer<T>(agent: u32, now: u64, change: impl FnOnce(u64) -> T) -> T {
-    let _one = ledger();
+    // The places it reads are this process's own, and it writes no file: this process's lock is enough.
+    let _one = LEDGER.locked();
     let empty = receipts(agent, now).is_ok_and(|r| r.is_empty()) && !held().contains_key(&(agent, now));
     change(if empty { now } else { now + 1 })
 }
@@ -171,7 +176,7 @@ pub struct Reserved {
 /// every unclaimed line and place in every epoch still claimable. All of it is read under the lock that writes lines,
 /// so two calls checked at once can't both take the last room.
 pub fn reserve(agent: u32, epoch: u64, amount: f64, spent: f64, cap: f64, deposit: f64) -> Result<Reserved, String> {
-    let _one = ledger();
+    let _one = ledger()?;
     let all = receipts(agent, epoch)?;
     let mut places = held();
     let in_flight = places.get(&(agent, epoch)).copied().unwrap_or(0.0);
@@ -197,7 +202,7 @@ impl Reserved {
     /// named call, which releases the stake once it is claimed, if it counts (R8.26, R4.33).
     pub fn named_line(mut self, entry: FixedBytes<32>, server: Option<Address>, passed: bool, bounty: Option<[u64; 2]>) -> Result<Receipt, String> {
         self.open = false;
-        let _one = ledger();
+        let _one = ledger()?;
         self.give_back();
         let written = write_line(self.agent, self.epoch, entry, server.into_iter().collect(), self.amount, passed, bounty, self.spent, self.cap, self.deposit);
         // The place was taken under the same lock before the call reached the site, so the cap and the deposit can't
@@ -225,7 +230,8 @@ impl Reserved {
 impl Drop for Reserved {
     fn drop(&mut self) {
         if self.open {
-            let _one = ledger();
+            // Giving a place back changes only this process's places, never a file.
+            let _one = LEDGER.locked();
             self.give_back();
         }
     }

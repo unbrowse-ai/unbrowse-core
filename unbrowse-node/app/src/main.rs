@@ -1866,6 +1866,8 @@ fn new_agent_key_in(keys: &(dyn KeyStore + Send + Sync), key_in_file: bool, name
             agents::set_tx(agent.index, &tx);
             agent.tx = Some(tx);
         }
+        // The running node holds the chain's folder and signs for it: it grants the new key itself (`agents::keep_granted`).
+        Err(e) if e.contains("another Unbrowse process is running") => eprintln!("the running node grants this key to pay within the hour: this command signs nothing beside it"),
         Err(e) => eprintln!("the key works for free routes; authorising it to pay failed: {e}"),
     }
     Ok((agent, setup))

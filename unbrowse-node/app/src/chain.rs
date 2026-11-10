@@ -769,6 +769,9 @@ impl Chain {
         // Named before the RPC is asked: a node waiting on its network's RPC is still on that network, so `dir` and `url`
         // must never answer with the devnet's folder and port meanwhile, however long the wait.
         set_live(Some(l.clone()));
+        // One process signs from a chain's folder: a second, reading the same nonces, kept writes and gas count, would
+        // sign beside it.
+        store::hold_for_process(&dir())?;
         check_rpc(&l).await?;
         let file = network_file(l.net)?;
         *self.live.locked() = Some(l.clone());
@@ -814,6 +817,7 @@ impl Chain {
     async fn start_devnet(&self) -> Result<Deployment, String> {
         set_live(None);
         std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+        store::hold_for_process(&dir())?;
         let probe = ProviderBuilder::new().connect_http(url());
         let mut started = false;
         if probe.get_chain_id().await.is_err() {

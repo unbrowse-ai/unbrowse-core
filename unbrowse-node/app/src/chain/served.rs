@@ -261,7 +261,7 @@ pub fn owed_key(o: &PaidLine) -> (Address, Address, u64, U256) {
 
 /// Keeps a line to claim, once. A line not kept yet is kept only if `admit` says so.
 pub fn owe(line: PaidLine, admit: impl FnOnce() -> bool) -> Result<(), String> {
-    let _one = ledger();
+    let _one = ledger()?;
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     if all.iter().any(|o| owed_key(o) == owed_key(&line)) {
         return Ok(());
@@ -275,7 +275,7 @@ pub fn owe(line: PaidLine, admit: impl FnOnce() -> bool) -> Result<(), String> {
 
 /// Lets go of owed lines that were claimed or can't be any more, leaving every other line, kept since or not.
 pub(super) fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
-    let _one = ledger();
+    let _one = ledger()?;
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     all.retain(|o| !gone.contains(&owed_key(o)));
     store::write_json(&owed_path(), &unbrowse_files::OWED, &all)

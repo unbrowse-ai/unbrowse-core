@@ -475,6 +475,12 @@ Arc's gas. Nobody is sent USDC to spend.
   the node signed: its own, or another of the node's at its nonce. If the chain says another transaction took its
   nonce and none of the node's did (the key used elsewhere), the node never signs it again and tells the owner, who
   removes its entry from `<chain>/sending.json` once they have checked it never landed.
+- **One signer a chain folder.** A node takes its chain's folder (`<chain>/node.lock`) for its whole life, and a second
+  process on it is refused at start; `chain deploy` and the shell's `agent create` take it too, and leave signing to a
+  running node. Every money file (the day's gas count, `sending.json`, receipts and owed lines, the paid-out sum, the
+  watchtower's store and allowance, the stake book, the bounty memory, the witness duty) is changed only under its own
+  lock across processes (`store::hold_money_file`), held from the read to the write; a lock that can't be had within
+  ten seconds refuses the change.
 - **Settings.** Any change that lets the node spend more, sooner, or on another chain (`store::SPENDING`: every
   cap, budget, floor and reserve above, the gas cap and budget, the routes listed a day, the chain) is asked in the
   owner's own dialog.
