@@ -75,9 +75,13 @@ fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>) -> Re
     }
     if done {
         page.settle(600);
+    } else if act.is_none() {
+        // A widget that inserts itself after load (a Turnstile, a late challenge frame) is in the picture taken a moment
+        // later, so the page is given that moment before it is read: a state read first would miss what the shot shows.
+        page.settle(500);
     }
-    let state = page.state()?;
     let shot = page.shot()?;
+    let state = page.state()?;
     let image = save_shot(session, &shot.png)?;
     let reply = json!({
         "site": site,

@@ -84,13 +84,17 @@ pub struct State {
 }
 
 /// Whether a page asks for a person: a document that is only a script and a check (`page::a_door`), or one that shows
-/// a challenge widget in a frame — another site's frame, or the site's own at an address whose own path says what it is
-/// (`verify::challenge_response`) — as the mint's own door reader holds. A property of the page, not a vendor's name.
+/// a challenge widget — another site's frame, the site's own frame at an address whose path says what it is
+/// (`verify::challenge_response`), or a container carrying the widget's public key (`data-sitekey`, the attribute every
+/// widget mounts on, whatever its frame does). A property of the page, not a vendor's name.
 pub fn asks_a_person(html: &str, at: &url::Url) -> bool {
     if crate::page::a_door(200, html, at) {
         return true;
     }
     let doc = scraper::Html::parse_document(html);
+    if scraper::Selector::parse("[data-sitekey]").is_ok_and(|s| doc.select(&s).next().is_some()) {
+        return true;
+    }
     let Ok(sel) = scraper::Selector::parse("iframe[src], frame[src]") else { return false };
     doc.select(&sel)
         .filter_map(|f| f.value().attr("src"))
@@ -131,8 +135,10 @@ mod tests {
         let at = url::Url::parse("https://site.example/").unwrap();
         assert!(asks_a_person("<html><head><title>One moment</title><script src=/c.js></script></head><body>Checking</body></html>", &at));
         assert!(asks_a_person("<html><body><iframe src=\"https://widget.example/frame\"></iframe></body></html>", &at));
-        // A widget the site serves itself still asks when its own address says what it is.
+        // A widget the site serves itself still asks when its own address says what it is, and so does one whose frame
+        // lives out of reach (a closed shadow root): its container carries the widget's public key.
         assert!(asks_a_person("<html><body><iframe src=\"/recaptcha/api2/anchor\"></iframe></body></html>", &at));
+        assert!(asks_a_person("<html><body><div class=\"cf-turnstile\" data-sitekey=\"1x000\"></div></body></html>", &at));
         assert!(!asks_a_person("<html><body><iframe src=\"/embed/player\"></iframe><p>Welcome</p></body></html>", &at));
         assert!(!asks_a_person(
             "<html><body><form><input name=q></form><a href=/about>About</a><p>Welcome to the site</p></body></html>",
