@@ -151,6 +151,9 @@ pub async fn run_daemon(session: &str) {
     remove_session_files(session);
 
     if let Err(e) = result {
+    // Unreachable now, so a new command starts a new daemon, which finds a browser this one launched and still
+    // serves for another: the browser lives as long as this process, which waits until the last of them has gone.
+    let _ = tokio::task::spawn_blocking(super::cdp::chrome::serve_kept_browsers).await;
         let _ = writeln!(std::io::stderr(), "Daemon error: {}", e);
         process::exit(1);
     }
