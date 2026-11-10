@@ -714,12 +714,53 @@ fn forms(secret: &str, name: &str) -> Vec<(String, String)> {
         q[1..q.len() - 1].to_string()
     };
     let mut out = vec![(secret.to_string(), name.to_string())];
-    for (a, b) in [(form(secret), form(name)), (form(secret).replace('+', "%20"), form(name).replace('+', "%20")), (json(secret), json(name))] {
-        if !out.iter().any(|(x, _)| *x == a) {
-            out.push((a, b));
+    // A card's number the page regrouped (fours, or four-six-rest, with a space, a dash or a dot): its forms too, so
+    // whatever reads the forms (the rewrite's look at each line, the plain replace) knows it by its groupings beside the
+    // digit-sequence match ([`scrub_line`]).
+    let mut written = vec![secret.to_string()];
+    if is_card_shaped(secret) {
+        written.extend(card_groupings(secret));
+    }
+    for w in &written {
+        for (a, b) in [(w.clone(), name.to_string()), (form(w), form(name)), (form(w).replace('+', "%20"), form(name).replace('+', "%20")), (json(w), json(name))] {
+            if !out.iter().any(|(x, _)| *x == a) {
+                out.push((a, b));
+            }
         }
     }
     out
+}
+
+/// The ways a page writes a card number in groups: in fours, and as four, six and the rest, each with a space, a dash
+/// or a dot between the groups. Derived from the number's length, not from any issuer.
+fn card_groupings(number: &str) -> Vec<String> {
+    let cut = |sizes: &[usize]| {
+        let mut parts = Vec::new();
+        let mut at = 0;
+        for &n in sizes.iter().chain(std::iter::repeat(&4)) {
+            if at >= number.len() {
+                break;
+            }
+            let end = (at + n).min(number.len());
+            parts.push(&number[at..end]);
+            at = end;
+            if sizes.len() == 2 && parts.len() == 2 {
+                parts.push(&number[at..]);
+                break;
+            }
+        }
+        parts
+    };
+    let mut all = Vec::new();
+    for parts in [cut(&[4]), cut(&[4, 6])] {
+        for sep in [" ", "-", "."] {
+            let g = parts.join(sep);
+            if g != number && !all.contains(&g) {
+                all.push(g);
+            }
+        }
+    }
+    all
 }
 
 pub fn now_secs() -> f64 {
@@ -967,8 +1008,10 @@ mod tests {
         for digits in ["4242 4242", "4242-4242", "4242.4242", "4242+4242", "4242%204242", "822463", "3782"] {
             assert!(!text.contains(digits), "{digits}: {text}");
         }
-        assert_eq!(text.matches("vault:card:visa:number").count(), 5, "{text}");
-        assert_eq!(text.matches("vault:card:amex:number").count(), 2, "{text}");
+        // Named as the reference, or as its form-encoding where the page form-encoded the number.
+        let named = |card: &str| text.lines().filter(|l| l.contains(&format!("vault:card:{card}:number")) || l.contains(&format!("vault%3Acard%3A{card}%3Anumber"))).count();
+        assert_eq!(named("visa"), 5, "{text}");
+        assert_eq!(named("amex"), 2, "{text}");
     }
 
     /// A card number a page transforms before sending leaves the record all the same: encoded (base64, hex, percent,
@@ -1015,6 +1058,34 @@ mod tests {
         }
         let last = text.lines().last().unwrap();
         assert!(last.contains("qty=3") && last.contains("n=12"), "a request without the card keeps its numbers: {last}");
+    }
+
+    /// A card number a page regrouped and sent before the log knew it as a secret leaves the local walk log once it is
+    /// named: the rewrite finds the line by the number's forms (every grouping of it) and names it, however it is
+    /// grouped. Nothing of the digits stays in the file.
+    #[test]
+    fn the_local_walk_log_never_keeps_a_regrouped_card_number() {
+        let pan = "378282246310005";
+        let forms_of: Vec<String> = super::forms(pan, "vault:card:amex:number").into_iter().map(|(f, _)| f).collect();
+        for grouped in ["3782 822463 10005", "3782-822463-10005", "3782.8224.6310.005", "3782+822463+10005"] {
+            assert!(forms_of.iter().any(|f| f == grouped), "{grouped}: {forms_of:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = CaptureLog::open_in(dir.path(), "s").unwrap();
+        for body in ["pan=3782 822463 10005", "pan=3782-8224-6310-005", "{\"pan\":\"3782.822463.10005\"}", "pan=3782%20822463%2010005"] {
+            log.write(serde_json::json!({ "type": "request", "body": body }));
+        }
+        log.keep_secret(pan, Some("vault:card:amex:number"));
+        log.forget(pan);
+        drop(log);
+        let text = std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap();
+        let digits: String = text.chars().filter_map(super::digit_of).collect();
+        assert!(!digits.contains(pan), "{text}");
+        for leak in ["822463", "8224", "10005"] {
+            assert!(!text.contains(leak), "{leak}: {text}");
+        }
+        let named = text.lines().filter(|l| l.contains("vault:card:amex:number") || l.contains("vault%3Acard%3Aamex%3Anumber") || l.contains("secret:")).count();
+        assert_eq!(named, 4, "every line names it: {text}");
     }
 
     fn sealed(dir: &Path) -> CaptureLog {
