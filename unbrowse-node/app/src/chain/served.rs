@@ -284,23 +284,59 @@ pub fn unwitnessed_owed() -> Result<Vec<PaidLine>, String> {
     store::read_json_strict(&unwitnessed_path(), &unbrowse_files::UNWITNESSED)
 }
 
+/// The most served lines a node on a chain over the network with one RPC holds, owed and set aside together, before it
+/// takes on no more (`may_take_paid_lines`): lines it can't settle there are never dropped, so the books are bounded by
+/// taking no new ones, not by forgetting old ones (R6-CHAIN-3). Each is a line of about a kilobyte on disk.
+pub const MAX_HELD_LINES: usize = 10_000;
+
+/// What a server says when it takes on no more paid lines (`may_take_paid_lines`).
+pub const LEDGER_FULL: &str = "this node holds as many served lines as it keeps while only its one RPC can read them: it serves no more paid calls until the owner names a second RPC (check_rpc in Settings), which settles the lines it holds";
+
+/// Whether a server may take on another paid line, holding `held` (owed and set aside): always where a witness can
+/// read them (they are then claimed or let go, and the books drain), and below `MAX_HELD_LINES` where none can.
+pub fn ledger_has_room(held: usize, witnessed: bool) -> bool {
+    witnessed || held < MAX_HELD_LINES
+}
+
+/// Asked before a body is released against a payment (`share::release`), so that no line is owed that the books would
+/// then have to drop: an error, and the owner told once, when they are full (`ledger_has_room`).
+pub fn may_take_paid_lines() -> Result<(), String> {
+    if crate::rpc::witnessed()? {
+        return Ok(());
+    }
+    let owed: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    if ledger_has_room(owed.len() + unwitnessed_owed()?.len(), false) {
+        return Ok(());
+    }
+    store::tell_once(&unwitnessed_path(), &format!("The node {LEDGER_FULL}."));
+    Err(LEDGER_FULL.into())
+}
+
+/// Adds `lines` to `into`, each once by its key, in time linear in both (R6-CHAIN-3).
+pub(crate) fn add_once(into: &mut Vec<PaidLine>, lines: impl IntoIterator<Item = PaidLine>) {
+    let mut have: std::collections::HashSet<_> = into.iter().map(owed_key).collect();
+    for l in lines {
+        if have.insert(owed_key(&l)) {
+            into.push(l);
+        }
+    }
+}
+
 /// Moves `lines` from `owed.json` to the lines set aside unwitnessed (`unwitnessed_owed`), once each.
 fn set_aside_owed(lines: &[PaidLine]) -> Result<(), String> {
     let _one = ledger()?;
     let mut aside = unwitnessed_owed()?;
-    for l in lines {
-        if !aside.iter().any(|a| owed_key(a) == owed_key(l)) {
-            aside.push(l.clone());
-        }
-    }
+    add_once(&mut aside, lines.iter().cloned());
     store::write_json(&unwitnessed_path(), &unbrowse_files::UNWITNESSED, &aside)?;
-    let keys: Vec<_> = lines.iter().map(owed_key).collect();
+    let keys: std::collections::HashSet<_> = lines.iter().map(owed_key).collect();
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     all.retain(|o| !keys.contains(&owed_key(o)));
     store::write_json(&owed_path(), &unbrowse_files::OWED, &all)
 }
 
 /// Puts every line set aside unwitnessed back among the owed, for a pass that can witness them to claim or let go.
+/// Written to `owed.json` before the set-aside file is emptied, so a stop between the two leaves a line in both (read
+/// once, by its key), never in neither.
 fn bring_back_owed() -> Result<(), String> {
     let _one = ledger()?;
     let aside = unwitnessed_owed()?;
@@ -308,11 +344,7 @@ fn bring_back_owed() -> Result<(), String> {
         return Ok(());
     }
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
-    for l in aside {
-        if !all.iter().any(|o| owed_key(o) == owed_key(&l)) {
-            all.push(l);
-        }
-    }
+    add_once(&mut all, aside);
     store::write_json(&owed_path(), &unbrowse_files::OWED, &all)?;
     store::write_json(&unwitnessed_path(), &unbrowse_files::UNWITNESSED, &Vec::<PaidLine>::new())
 }
@@ -348,6 +380,7 @@ pub(crate) fn window_of(epoch: u64, now: u64, seen: Option<u64>, witnessed: bool
 pub(super) fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
     let _one = ledger()?;
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    let gone: std::collections::HashSet<_> = gone.iter().copied().collect();
     all.retain(|o| !gone.contains(&owed_key(o)));
     store::write_json(&owed_path(), &unbrowse_files::OWED, &all)
 }
