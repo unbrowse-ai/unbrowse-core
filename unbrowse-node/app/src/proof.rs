@@ -187,6 +187,12 @@ pub async fn prove_on<P: Provider>(p: &P, ours: B256, number: u64, signed: Optio
     let receipts: Vec<_> = receipts.into_iter().map(|r| r.inner.into_primitives_receipt()).collect();
     let proven = prove(&block.header.inner, block.header.hash, &txs, &receipts, ours, signed).map_err(|e| format!("block {number}: {e}"))?;
     crate::rpc::second_agrees_on_block(number, proven.block_hash).await?;
+    // A block that holds the write is not yet the chain's: it must be on the finalized chain the node has followed
+    // itself, header by header (`anchor`).
+    let followed = crate::anchor::advance(chain).await?;
+    if !crate::anchor::anchored(&followed, number, proven.block_hash, &crate::anchor::FromRpc(url)).await? {
+        return Ok(Inclusion::Unprovable(format!("block {number} isn't on the finalized chain the node has followed (before it began, in a gap it couldn't link, or not final yet)")));
+    }
     Ok(Inclusion::Proven(proven))
 }
 
