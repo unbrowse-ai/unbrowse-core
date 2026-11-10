@@ -60,6 +60,7 @@ echo "$machines" | while read -r platform archive os cpu browser; do
     about="The Unbrowse window, the node and unb for $os-$cpu."
   fi
   chmod 0755 "$dir/browser/bin/agent-browser$x"
+  browser_sha256=$(sha256sum "$dir/browser/bin/agent-browser$x" | awk '{print $1}')
   libc=""; [ "$os" = linux ] && libc='
   "libc": ["glibc"],'
   # npm's trusted publishing takes a package only when its repository is the one the workflow runs in.
@@ -87,6 +88,7 @@ EOF
   "license": "Apache-2.0",$repository
   "os": ["$os"],
   "cpu": ["$cpu"],$libc
+  "unbrowseBrowserSha256": "$browser_sha256",
   "files": ["bin", "LICENSE"]
 }
 EOF
