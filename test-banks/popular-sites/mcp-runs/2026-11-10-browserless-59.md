@@ -48,6 +48,20 @@ value is in the answer (the value is searched in the whole reply, so a site that
 | ieee.org | learned | called | 1746 | false | yes (`photonics`) |
 | foodnetwork.com | learned | called | 1805 | false | yes (`pasta`) |
 
+## Re-checked after the run (2026-11-11)
+
+The table is the run as it happened. Calling the stored routes again today, four of the thirty-seven no longer answer
+browserlessly, so the reproducible count is **33**:
+
+| Site | Today |
+|---|---|
+| asos.com, wp.pl | no route left in the store (a later learn superseded theirs) |
+| marriott.com | `ok: false`, `browser: true`: "the target answered, but not in the recorded shape" (Akamai) |
+| makemytrip.com | `ok: false`, `browser: false`: "a request did not complete" |
+
+Six sampled passes still answer: `booking.com` (1048 ms), `google.co.jp` (483 ms), `amazon.co.jp` (1599 ms), `ieee.org`
+(2636 ms), `pypi.org` (482 ms), `huawei.com` (379 ms).
+
 ## The rest, and what stopped each
 
 A second pass took the eight `browse` cases and the two unrun ones through `unbrowse_walk`: the walk's candidate list
