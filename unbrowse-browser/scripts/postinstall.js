@@ -3,20 +3,18 @@
 /**
  * Postinstall script for agent-browser
  * 
- * Downloads the platform-specific native binary if not present.
+ * Uses a platform binary already present in this package. Browser binaries ship in
+ * the separately signed @unbrowse/browser-<platform> packages.
  * On global installs, patches npm's bin entry to use the native binary directly:
  * - Windows: Overwrites .cmd/.ps1 shims
  * - Mac/Linux: Replaces symlink to point to native binary
  */
 
-import { existsSync, mkdirSync, chmodSync, createWriteStream, unlinkSync, writeFileSync, symlinkSync, lstatSync, realpathSync, renameSync, rmSync, statSync, readFileSync } from 'fs';
-import { createHash } from 'crypto';
+import { existsSync, mkdirSync, chmodSync, writeFileSync, symlinkSync, lstatSync, realpathSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { platform, arch } from 'os';
-import { get } from 'https';
 import { execSync, spawnSync } from 'child_process';
-import { pipeline } from 'stream/promises';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const projectRoot = join(__dirname, '..');
@@ -43,32 +41,7 @@ const ext = platform() === 'win32' ? '.exe' : '';
 const binaryName = `agent-browser-${platformKey}${ext}`;
 const binaryPath = join(binDir, binaryName);
 
-// Package info
-const packageJson = JSON.parse(
-  (await import('fs')).readFileSync(join(projectRoot, 'package.json'), 'utf8')
-);
-const version = packageJson.version;
-
-// Unbrowse fork: the binary comes from this repository's own release of this version, never upstream's, and its
-// digest is carried by this npm package rather than another asset from the same release.
-const RELEASE_REPO = 'unbrowse-ai/unbrowse-core';
-const RELEASE_URL = `https://github.com/${RELEASE_REPO}/releases/download/v${version}`;
-const DOWNLOAD_URL = `${RELEASE_URL}/${binaryName}`;
-const PACKAGE_DIGEST = packageJson.unbrowseBrowserSha256;
-
-/** Check downloaded bytes against the immutable digest embedded in this npm package's metadata. */
-export function assertPackageBinaryDigest(bytes, packageMetadata) {
-  const digest = packageMetadata?.unbrowseBrowserSha256;
-  if (!/^[0-9a-f]{64}$/.test(digest)) throw new Error('Refused: no valid SHA-256 was provided');
-  const actual = createHash('sha256').update(bytes).digest('hex');
-  if (actual !== digest) throw new Error(`Refused: its SHA-256 is ${actual}, and the package carries ${digest}`);
-  return actual;
-}
-
-/**
- * Unbrowse fork: whether the binary at `path` runs. A file being there says only
- * that something wrote it: a refused or cut download leaves one too.
- */
+/** Whether the packaged native binary runs. */
 function runs(path) {
   try {
     // npm doesn't preserve the execute bit
@@ -78,62 +51,6 @@ function runs(path) {
     return spawnSync(path, ['--version'], { stdio: 'ignore', timeout: 30_000 }).status === 0;
   } catch {
     return false;
-  }
-}
-
-/**
- * Unbrowse fork: writes beside `dest` and moves the file there only once all of
- * it arrived and it runs, so a failure at any point leaves nothing a later
- * install reads as done, and a working binary is never replaced by a broken one.
- */
-function fetchResponse(url) {
-  return new Promise((resolve, reject) => {
-    const request = (url) => {
-      get(url, (response) => {
-        // Handle redirects
-        if ([301, 302, 307, 308].includes(response.statusCode)) {
-          response.resume();
-          request(response.headers.location);
-          return;
-        }
-
-        if (response.statusCode !== 200) {
-          response.resume();
-          reject(new Error(`Failed to download: HTTP ${response.statusCode}`));
-          return;
-        }
-
-        resolve(response);
-      }).on('error', reject);
-    };
-
-    request(url);
-  });
-}
-
-/**
- * Unbrowse fork: the file is kept only when its SHA-256 matches the digest carried by this npm package.
- */
-async function downloadFile(url, dest) {
-  const part = `${dest}.download${ext}`;
-  const response = await fetchResponse(url);
-
-  try {
-    await pipeline(response, createWriteStream(part));
-
-    const said = Number(response.headers['content-length']);
-    const got = statSync(part).size;
-    if (said && got !== said) {
-      throw new Error(`Download cut short: got ${got} of ${said} bytes`);
-    }
-    assertPackageBinaryDigest(readFileSync(part), packageJson);
-    if (!runs(part)) {
-      throw new Error('The downloaded file does not run');
-    }
-    renameSync(part, dest);
-  } catch (err) {
-    rmSync(part, { force: true });
-    throw err;
   }
 }
 
@@ -181,35 +98,7 @@ async function main() {
     mkdirSync(binDir, { recursive: true });
   }
 
-  console.log(`Downloading native binary for ${platformKey}...`);
-  if (platform() === 'win32' && arch() === 'arm64') {
-    console.log(`  Note: Using x64 binary on ARM64 Windows (runs via emulation)`);
-  }
-  console.log(`URL: ${DOWNLOAD_URL}`);
-
-  // The npm package carries the expected digest, so release assets cannot change both the binary and its checksum.
-  const digest = PACKAGE_DIGEST;
-  if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) {
-    return noBinary(
-      `Skipped the native binary: this package carries no valid SHA-256 for ${binaryName}, and an unchecked download is never installed.`
-    );
-  }
-
-  try {
-    await downloadFile(DOWNLOAD_URL, binaryPath);
-
-    console.log(`✓ Downloaded native binary: ${binaryName} (SHA-256 checked)`);
-  } catch (err) {
-    return noBinary(`Could not download native binary: ${err.message}`);
-  }
-
-  writeInstallMethod();
-
-  // On global installs, fix npm's bin entry to use native binary directly
-  // This avoids the /bin/sh error on Windows and provides zero-overhead execution
-  await fixGlobalInstallBin();
-
-  showInstallReminder();
+  return noBinary(`No ${binaryName} is included in this package. Install the signed @unbrowse/browser-${platformKey} package or build it locally.`);
 }
 
 /** Says why there is no native binary and how to build one. The global command stays on the JS wrapper, which says what is missing. */

@@ -117,15 +117,21 @@ export function signWith(signed, keys) {
 /** Pretty, as the files are published: the signatures cover the canonical bytes, not these. */
 const text = (file) => `${JSON.stringify(file, null, 2)}\n`;
 
-export function builtinRoot(releaseKey) {
+export function builtinRoot(releaseKey, offline = {}) {
+  if (offline.root?.length) {
+    if (offline.root.length < 2 || offline.targets?.length < 2 || !offline.timestamp?.length) throw new Error("offline root, targets (2-of-N), and timestamp keys must all be configured");
+    return { _type: "root", version: 2, expires: 4102444800, roles: {
+      root: { keys: offline.root, threshold: 2 }, targets: { keys: offline.targets, threshold: 2 }, timestamp: { keys: offline.timestamp, threshold: 1 },
+    } };
+  }
   const one = { keys: [releaseKey], threshold: 1 };
   return { _type: "root", version: 1, roles: { root: one, targets: one, timestamp: one } };
 }
 
 /** The root nodes trust: the built-in one, followed through `roots` (a folder of <N>.root.json) as a node follows it. */
-export function trustedRoot(releaseKey, roots, now) {
-  let root = builtinRoot(releaseKey);
-  for (let n = 2; existsSync(join(roots, `${n}.root.json`)); n++) {
+export function trustedRoot(releaseKey, roots, now, offline = {}) {
+  let root = builtinRoot(releaseKey, offline);
+  for (let n = root.version + 1; existsSync(join(roots, `${n}.root.json`)); n++) {
     const file = JSON.parse(readFileSync(join(roots, `${n}.root.json`), "utf8"));
     const next = file.signed;
     if (next._type !== "root" || next.version !== n) throw new Error(`${n}.root.json isn't root ${n}`);
@@ -178,6 +184,26 @@ function key(name, root) {
   const pem = process.env[name] || (fallbackAllowed ? process.env.UNBROWSE_RELEASE_KEY : undefined);
   if (!pem) throw new Error(`${name} must be set${fallbackAllowed ? " (or UNBROWSE_RELEASE_KEY before root 2)" : `; root ${root.version} disables the release-key fallback`}`);
   return privateKey(pem);
+}
+
+function roleKeys(name, role, root) {
+  const roleName = name.includes("TARGETS") ? "targets" : "timestamp";
+  const values = [process.env[name], ...Array.from({ length: 15 }, (_, i) => process.env[`${name}_${i + 2}`])].filter(Boolean);
+  if (!values.length && root.version === 1 && process.env.UNBROWSE_RELEASE_KEY) values.push(process.env.UNBROWSE_RELEASE_KEY);
+  if (!values.length && root.version > 1) throw new Error(`root ${root.version} disables the release-key fallback; set ${name}`);
+  const keys = values.map(privateKey);
+  if (keys.length < role.threshold) throw new Error(`${name} needs ${role.threshold} private keys for root ${root.version}`);
+  for (const key of keys) if (!role.keys.includes(key.id)) throw new Error(`${name} key ${key.id} isn't a ${roleName} key root ${root.version} names`);
+  return keys;
+}
+
+function offlineRoleKeys(source) {
+  const text = readFileSync(source, "utf8");
+  const parse = (name) => {
+    const match = new RegExp(`const ${name}: &\\[&str\\] = &\\[([^\\]]*)\\];`).exec(text);
+    return match ? [...match[1].matchAll(/"([0-9a-f]{64})"/g)].map((item) => item[1]) : [];
+  };
+  return { root: parse("OFFLINE_ROOT_KEYS"), targets: parse("OFFLINE_TARGETS_KEYS"), timestamp: parse("OFFLINE_TIMESTAMP_KEYS") };
 }
 
 /** Semantic versioning's order, as the node's semver crate has it: 13.19.0-rc.2 < 13.19.0-rc.10 < 13.19.0. */
@@ -264,12 +290,12 @@ export function nextTargets(now, was, change) {
 
 /** Writes the package: the roots, the targets and a timestamp naming them, checked under `root` before anything else. */
 function write(out, root, roots, targets, timestampVersion, now, keys) {
-  const t = text(signWith(targets, [keys.targets]));
+  const t = text(signWith(targets, keys.targets));
   const ts = signWith(
     { _type: "timestamp", version: timestampVersion, expires: now + TIMESTAMP_LIFE, targets: { version: targets.version, sha256: createHash("sha256").update(t).digest("hex") } },
-    [keys.timestamp],
+    keys.timestamp,
   );
-  if (!signedBy(JSON.parse(t), root.roles.targets)) throw new Error(`UNBROWSE_TARGETS_KEY (${keys.targets.id}) isn't a targets key root ${root.version} names`);
+  if (!signedBy(JSON.parse(t), root.roles.targets)) throw new Error(`UNBROWSE_TARGETS_KEY signatures don't meet the targets threshold root ${root.version} names`);
   if (!signedBy(ts, root.roles.timestamp)) throw new Error(`UNBROWSE_TIMESTAMP_KEY (${keys.timestamp.id}) isn't a timestamp key root ${root.version} names`);
   rmSync(out, { recursive: true, force: true });
   mkdirSync(join(out, "root"), { recursive: true });
@@ -320,7 +346,8 @@ export async function main(argv) {
     const [file] = rest;
     const days = Number(option(rest, "--days") ?? 365);
     const roles = { root: role(option(rest, "--root")), targets: role(option(rest, "--targets")), timestamp: role(option(rest, "--timestamp")) };
-    const was = trustedRoot(releaseKey, roots, 0);
+    const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+    const was = trustedRoot(releaseKey, roots, 0, offline);
     if (roles.root.threshold < 2) throw new Error("a rotated root needs at least two offline root keys");
     const roleSets = [roles.root.keys, roles.targets.keys, roles.timestamp.keys];
     if (roleSets.some((set) => set.includes(releaseKey))) throw new Error("root 2 and its online roles must exclude the built-in release key");
@@ -345,7 +372,8 @@ export async function main(argv) {
 
   if (command === "root-check") {
     // From 0, so a root already expired reaches the notice rather than trustedRoot's refusal.
-    const root = trustedRoot(releaseKey, roots, 0);
+    const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+    const root = trustedRoot(releaseKey, roots, 0, offline);
     const notice = rootNotice(root, now);
     if (notice) {
       console.log(`::error::${notice}`);
@@ -356,14 +384,15 @@ export async function main(argv) {
   }
 
   if (!out) throw new Error("--out <dir> says where the package goes");
-  const root = trustedRoot(releaseKey, roots, now);
+  const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+  const root = trustedRoot(releaseKey, roots, now, offline);
   const was = await current(from);
   if (was) {
     if (!signedBy(was.targets, root.roles.targets) || !signedBy(was.timestamp, root.roles.timestamp)) {
       throw new Error(`${PACKAGE} now isn't signed by the keys root ${root.version} names: nodes would refuse what follows it`);
     }
   }
-  const keys = { targets: key("UNBROWSE_TARGETS_KEY", root), timestamp: key("UNBROWSE_TIMESTAMP_KEY", root) };
+  const keys = { targets: roleKeys("UNBROWSE_TARGETS_KEY", root.roles.targets, root), timestamp: [key("UNBROWSE_TIMESTAMP_KEY", root)] };
   const tsVersion = (was?.timestamp.signed.version ?? 0) + 1;
   let targets;
   switch (command) {

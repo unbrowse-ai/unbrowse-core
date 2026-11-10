@@ -1,10 +1,26 @@
 from pathlib import Path
+import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
 class WorkflowSecurityTest(unittest.TestCase):
+    def test_model_secrets_are_unavailable_to_pull_request_controlled_workflow_code(self):
+        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]
+        for workflow in workflows:
+            text = workflow.read_text()
+            if not re.search(r"\$\{\{\s*secrets\.[A-Za-z0-9_]+", text):
+                continue
+            # Secret-bearing automation is post-merge/manual on staging; reject PR triggers and explicit PR checkouts.
+            self.assertNotRegex(text, r"(?m)^\s*pull_request(?:_[a-z_]+)?:", str(workflow))
+            self.assertNotRegex(text, r"(?i)pull_request\.head|refs/pull/|github\.event\.pull_request\.head")
+        qa = (ROOT / ".github/workflows/qa.yml").read_text()
+        self.assertIn("branches: [staging]", qa)
+        self.assertNotIn("pull_request:", qa)
+        polish = (ROOT / ".github/workflows/sdk-polish.yml").read_text()
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/staging'", polish)
+
     def test_no_step_with_a_model_secret_runs_pull_request_scripts_or_unlocked_installs(self):
         workflows = [
             *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
@@ -51,17 +67,17 @@ class WorkflowSecurityTest(unittest.TestCase):
     def test_claude_secret_workflows_require_trusted_authors(self):
         claude = (ROOT / ".github/workflows/claude.yml").read_text()
         review = (ROOT / ".github/workflows/claude-review.yml").read_text()
-        self.assertIn("github.event.comment.author_association", claude)
-        self.assertIn("github.event.review.author_association", claude)
-        self.assertIn("github.event.issue.author_association", claude)
-        self.assertIn("github.event.pull_request.author_association", review)
+        self.assertIn("github.ref == 'refs/heads/staging'", claude)
+        self.assertNotIn("pull_request_review_comment:", claude)
+        self.assertNotIn("issue_comment:", claude)
+        self.assertIn("branches: [staging]", review)
         self.assertIn("persist-credentials: false", claude)
         self.assertIn("persist-credentials: false", review)
 
     def test_qa_does_not_run_secret_bearing_pr_code_from_untrusted_forks(self):
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
-        self.assertIn("github.event.pull_request.author_association", qa)
-        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/staging'", qa)
+        self.assertNotIn("github.event.pull_request.author_association", qa)
+        self.assertIn("github.ref == 'refs/heads/staging'", qa)
 
     def test_release_builds_do_not_restore_shared_caches(self):
         release_workflows = [
@@ -75,9 +91,8 @@ class WorkflowSecurityTest(unittest.TestCase):
 
     def test_bank_does_not_run_secret_bearing_agent_on_pull_request_code(self):
         bank = (ROOT / ".github/workflows/bank.yml").read_text()
-        writes = bank.split("      - name: Writes\n", 1)[1].split("      - name:", 1)[0]
-        self.assertIn("if: github.event_name != 'pull_request'", writes)
-        self.assertIn('if [ "$EVENT_NAME" != pull_request ]; then', bank)
+        self.assertNotIn("pull_request:", bank)
+        self.assertIn("if: github.ref == 'refs/heads/staging'", bank)
 
 
 if __name__ == "__main__":
