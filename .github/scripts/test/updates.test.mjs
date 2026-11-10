@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PROMOTE_AFTER, ROOT_WARN, builtinRoot, canonical, checkPublishedRoot2, main, newer, rootNotice, signWith, signedBy, testKey } from "../updates.mjs";
+import { PROMOTE_AFTER, ROOT_WARN, builtinRoot, canonical, checkPublishedRoot2, main, newer, requireCoSignerOnMain, rootNotice, signWith, signedBy, testKey } from "../updates.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const fixture = join(repo, "unbrowse-node", "app", "tests", "fixtures", "updates");
@@ -165,7 +165,7 @@ test("the_co_signer_refuses_targets_that_differ_from_the_change_it_recomputes", 
   delete process.env.UNBROWSE_TARGETS_KEY_2;
 });
 
-test("the release co-signer recomputes targets from the signed manifest and package inventory", async () => {
+test("the_cosigner_verifies_release_inputs_with_the_documented_attestation_key", async () => {
   const { dir, opts, empty } = await world(`${targetsKey.id},${targetsKey2.id}:2`);
   process.env.UNBROWSE_TARGETS_KEY = pem(4);
   process.env.UNBROWSE_TARGETS_KEY_2 = pem(7);
@@ -201,6 +201,14 @@ test("the release co-signer recomputes targets from the signed manifest and pack
   await main(["release", "13.5.0", manifestDir, "--from", base, "--out", partial, ...opts]);
   process.env.UNBROWSE_TARGETS_KEY_2 = pem(7);
   const result = join(dir, "release-cosigned");
+  const validManifestSignature = readFileSync(join(manifestDir, "manifest.sig"), "utf8");
+  writeFileSync(join(manifestDir, "manifest.sig"), signBytes(null, manifestBytes, stranger.key).toString("hex"));
+  await assert.rejects(main([
+    "co-sign", partial, "--action", "release", "--release-version", "13.5.0",
+    "--manifest-dir", manifestDir, "--inventory-dir", inventoryDir, "--from", base,
+    "--out", join(dir, "wrong-attestation"), ...opts.slice(0, -2), "--now", String(NOW + 1),
+  ]), /release manifest version or signature is invalid/);
+  writeFileSync(join(manifestDir, "manifest.sig"), validManifestSignature);
   await main([
     "co-sign", partial, "--action", "release", "--release-version", "13.5.0",
     "--manifest-dir", manifestDir, "--inventory-dir", inventoryDir, "--from", base,
@@ -209,6 +217,22 @@ test("the release co-signer recomputes targets from the signed manifest and pack
   assert.ok(signedBy(read(result, "targets.json"), { keys: [targetsKey.id, targetsKey2.id], threshold: 2 }));
   delete process.env.UNBROWSE_TARGETS_KEY;
   delete process.env.UNBROWSE_TARGETS_KEY_2;
+});
+
+test("root_check_requires_the_two_of_n_cosigner_on_trusted_main", () => {
+  const dir = mkdtempSync(join(tmpdir(), "root-cosigner-check-"));
+  const mainUpdates = join(dir, "updates.mjs");
+  const root = builtinRoot(release.id, {
+    root: [rootA.id, rootB.id],
+    targets: [targetsKey.id, targetsKey2.id],
+    timestamp: [timestampKey.id],
+  });
+  writeFileSync(mainUpdates, 'if (command === "root-check") {}');
+  assert.throws(() => requireCoSignerOnMain(root, mainUpdates), /main's updates\.mjs has no co-sign command/);
+  writeFileSync(mainUpdates, 'if (command === "co-sign") {}');
+  assert.equal(requireCoSignerOnMain(root, mainUpdates), true);
+  assert.equal(requireCoSignerOnMain(builtinRoot(release.id), undefined), true, "the single-key pre-transition root does not need a co-signer");
+  rmSync(dir, { recursive: true, force: true });
 });
 
 

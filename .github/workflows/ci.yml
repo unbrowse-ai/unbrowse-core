@@ -27,9 +27,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: trusted-main
+          persist-credentials: false
+          sparse-checkout: .github/scripts/updates.mjs
+          sparse-checkout-cone-mode: false
       - run: python3 -I .github/scripts/check-pinned-actions.py --verify-upstream
       - name: Check update root transition metadata
-        run: node .github/scripts/updates.mjs root-check
+        run: node .github/scripts/updates.mjs root-check --main-updates "$GITHUB_WORKSPACE/trusted-main/.github/scripts/updates.mjs"
       - run: python3 -I .github/scripts/test/test_pinned_actions.py
       - run: python3 -I .github/scripts/test/test_artifact_hashes.py
       - run: python3 -I .github/scripts/test/test_workflow_security.py

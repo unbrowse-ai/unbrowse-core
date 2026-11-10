@@ -167,6 +167,17 @@ export function checkPublishedRoot2(roots, releaseKey, offline) {
   return true;
 }
 
+/** A 2-of-N targets role can only make progress when the verifier already on the co-signer's trusted ref. */
+export function requireCoSignerOnMain(root, mainUpdates) {
+  if (root.roles.targets.threshold < 2) return true;
+  if (!mainUpdates) throw new Error("targets threshold is 2 or more; check out trusted main and pass --main-updates before enabling co-signing");
+  const source = readFileSync(mainUpdates, "utf8");
+  if (!/if\s*\(\s*command\s*===\s*[\"']co-sign[\"']\s*\)/.test(source)) {
+    throw new Error("targets threshold is 2 or more, but main's updates.mjs has no co-sign command; co-signed changes fail closed until the verifier reaches main");
+  }
+  return true;
+}
+
 /** What to tell the owner of a root near its end, else null. An expired root fails every node's check, and signing the
  *  next takes the offline keys. The root built in has no expiry. */
 export function rootNotice(root, now) {
@@ -504,6 +515,7 @@ export async function main(argv) {
   const releaseVersion = option(args, "--release-version");
   const manifestDir = option(args, "--manifest-dir");
   const inventoryDir = option(args, "--inventory-dir");
+  const mainUpdates = option(args, "--main-updates");
   const roots = option(args, "--roots") ?? join(repo, "unbrowse-node", "updates", "root");
   const releaseKey = option(args, "--release-key") ?? releaseKeyIn(join(repo, "unbrowse-node", "app", "src", "update.rs"));
   const now = Number(option(args, "--now") ?? Math.floor(Date.now() / 1000));
@@ -542,6 +554,7 @@ export async function main(argv) {
     const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
     checkPublishedRoot2(roots, releaseKey, offline);
     const root = trustedRoot(releaseKey, roots, 0, offline);
+    requireCoSignerOnMain(root, mainUpdates);
     const notice = rootNotice(root, now);
     if (notice) {
       console.log(`::error::${notice}`);
