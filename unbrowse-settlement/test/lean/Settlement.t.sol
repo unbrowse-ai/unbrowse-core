@@ -815,6 +815,47 @@ contract LeanSettlementTest is Test {
         assertEq(held, 0, "no route pool");
     }
 
+    /// R6.38, spec §93: earned stake weighs early only when its source added paid use to the route. A skill's line adds
+    /// none, so a payer the chain can't link to the author (here simply another wallet) buys no early weight with it: the
+    /// withheld half weighs its UNB, while a counting line on a site's route still weighs early.
+    function test_earned_stake_from_a_line_that_added_no_paid_use_weighs_at_par() public {
+        _listSkill();
+        bytes32 route = s.entryRoute(SKILL);
+        Signed memory x = _streamOn(SKILL, agentPk, e0, 1, 1, usd(20 ether));
+        _claim(x, 0);
+        (uint256 staked,,) = s.stakes().stakeOf(route, contributor);
+        (uint256 w, uint256 paidUse, uint256 mult) = s.stakes().weightOf(route, contributor);
+        assertGt(staked, 0, "the withheld half is staked on the skill's route");
+        assertEq(paidUse, 0, "a skill's line adds no paid use");
+        assertEq(mult, 120_000, "the route would still weigh a counting line's stake twelve times");
+        assertEq(w, staked, "but this stake weighs its UNB");
+    }
+
+    /// Withheld USDC that waited for a swap is staked later, in a transaction with no line on the route: it weighs its
+    /// UNB, so a claim can't route its withheld half through a failed swap to reach the early weight. Each call is its own
+    /// transaction here (`isolate`), as on a chain, so this transaction's lines are read afresh.
+    /// forge-config: default.isolate = true
+    function test_withheld_usdc_that_waited_is_staked_at_par() public {
+        UnbPool empty = new UnbPool(usdc, unb);
+        _deploy(empty);
+        (address w, bytes32 fe) = _freshWallet("waits-par", 0);
+        bytes32 route = _freshRoute("waits-par");
+        _claimOneLine(fe, 0, usd(10 ether), usd(10 ether));
+        usdc.faucet(lp, usd(SEED));
+        unb.faucet(lp, SEED);
+        vm.startPrank(lp);
+        usdc.approve(address(empty), type(uint256).max);
+        unb.approve(address(empty), type(uint256).max);
+        empty.addLiquidity(usd(SEED), SEED, 0, lp);
+        vm.stopPrank();
+        vm.prank(w);
+        s.stakeHeld(route);
+        (uint256 staked,,) = s.stakes().stakeOf(route, w);
+        (uint256 weight,,) = s.stakes().weightOf(route, w);
+        assertGt(staked, 0);
+        assertEq(weight, staked, "staked in a later transaction, it weighs its UNB");
+    }
+
     /// The split adds up to the price exactly, and the burn is at least 5% of it (`Unb.call_split_conserves`,
     /// `Unb.call_burn_at_least_twentieth`), whatever the price.
     function testFuzz_skill_theSplitConserves(uint96 price) public {

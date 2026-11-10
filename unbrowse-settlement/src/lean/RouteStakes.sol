@@ -177,20 +177,54 @@ contract RouteStakes {
     }
 
     /// @notice Only Settlement: stakes `amount` UNB of `who`'s own, which Settlement has just taken in, on `route` (R6.8):
-    ///         the withheld half of a claim, on the routes its lines came from (R6.9), or a builder's part of a released
-    ///         bounty, on the bounty's route (R8.10). Ordinary stake, which a fraud proof forfeits with the bond. A record
-    ///         a fraud proof left void on the route is cleared first, what it had earned there burned, so no claim stops
-    ///         on it.
-    ///         It is earned stake, so it weighs more the less the route has been paid for so far (R6.38, spec §93).
+    ///         the withheld half of a claim, on the routes its lines came from (R6.9), or withheld USDC that waited for a
+    ///         swap (`stakeHeld`). Ordinary stake, which a fraud proof forfeits with the bond. A record a fraud proof left
+    ///         void on the route is cleared first, what it had earned there burned, so no claim stops on it.
+    ///         It is earned stake, and weighs more the less the route has been paid for so far (R6.38, spec §93), only
+    ///         when its source added paid use: `who`'s entry served a counting line on `route` in this transaction, and
+    ///         served none there that added no paid use (`line`, `_source`). Anything else weighs its UNB: a skill's line
+    ///         or a line that doesn't count adds no paid use, so a wallet the chain can't link to the author can't buy
+    ///         the early weight with it; a server's share is no route's own use; and withheld USDC that waited is staked
+    ///         in a later transaction, with no line to read.
     function stakeFor(address who, bytes32 route, uint256 amount) external onlySettlement {
-        (, uint256 paid) = _book.weightOf(route, who);
-        uint256 h = _halflife;
-        if (h == 0) _halflife = h = earlyHalflife();
-        _stakeAs(who, route, amount, RoutePool.earnedWeight(amount, paid, EARLY_MULTIPLIER_BPS, h), epoch());
+        uint256 weight = amount;
+        if (_source(route, who) == EARLY) {
+            (, uint256 paid) = _book.weightOf(route, who);
+            uint256 h = _halflife;
+            if (h == 0) _halflife = h = earlyHalflife();
+            weight = RoutePool.earnedWeight(amount, paid, EARLY_MULTIPLIER_BPS, h);
+        }
+        _stakeAs(who, route, amount, weight, epoch());
         _staked(who, route, int256(amount));
     }
 
-    /// @notice Stakes Settlement-paid earned UNB as ordinary 1:1 weight when its source is self-dealt.
+    /// @dev What this transaction's lines said of `who`'s entries on `route` (EIP-1153 transient storage, set by `line`):
+    ///      zero, none served a line; `EARLY`, one served a counting line, which added its price to the route's paid use;
+    ///      `PAR`, one served a line that added none. `PAR` wins, so a claim mixing the two is staked at par.
+    uint256 private constant EARLY = 1;
+    uint256 private constant PAR = 2;
+
+    function _sourceKey(bytes32 route, address who) private pure returns (bytes32) {
+        return keccak256(abi.encode("unbrowse/earned-source", route, who));
+    }
+
+    function _source(bytes32 route, address who) private view returns (uint256 v) {
+        bytes32 k = _sourceKey(route, who);
+        assembly ("memory-safe") {
+            v := tload(k)
+        }
+    }
+
+    function _setSource(bytes32 route, address who, uint256 used) private {
+        bytes32 k = _sourceKey(route, who);
+        uint256 v = used == 0 ? PAR : EARLY;
+        assembly ("memory-safe") {
+            if lt(tload(k), v) { tstore(k, v) }
+        }
+    }
+
+    /// @notice Only Settlement: stakes earned UNB weighing its UNB, never early (R6.38): a builder's part of a released
+    ///         bounty (R8.10), whose source added no paid use to the route.
     function stakeForAtPar(address who, bytes32 route, uint256 amount) external onlySettlement {
         _stakeAs(who, route, amount, amount, epoch());
         _staked(who, route, int256(amount));
@@ -285,6 +319,7 @@ contract RouteStakes {
         if (takenDown[takedownKey(contributor, route)]) revert TakenDown();
         took = _book.line(route, p, contributor, payer, entry, used, epoch());
         if (took != 0) emit Pooled(route, took);
+        _setSource(route, contributor, used);
         if (payer != contributor && payersOf[contributor] < PAYERS_COUNTED && !_paidBy[contributor][payer]) {
             _paidBy[contributor][payer] = true;
             payersOf[contributor] += 1;

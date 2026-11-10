@@ -428,21 +428,14 @@ contract Bounties is ReentrancyGuard {
         staked = x - part;
     }
 
-    /// @dev Whether the chain sees `a` and `b` as one party: one wallet, a payer and a key that signed for it, or two
-    ///      keys of one payer (`LeanSettlement.controllerOf`, `linked`).
-    function _oneParty(address a, address b) private view returns (bool) {
-        LeanSettlement s = settlement;
-        return s.controllerOf(a) == s.controllerOf(b) || s.linked(a, b) || s.linked(b, a);
-    }
-
     function _payOut(uint256 id, uint256 rid, Bounty storage d, address builder, bytes32 route) private {
         uint256 x = d.amount;
         _close(d);
         (uint256 toBuilder, uint256 burned, uint256 toPlatform, uint256 staked) = split(x);
         // The builder's whole part is staked on the reported route in its name: its bond, ordinary route stake (R8.10).
-        // It is earned, and weighs early (R6.38), only when someone else paid it: a poster releasing to a builder the
-        // chain sees as its own party has moved its own UNB, which weighs one to one like any top-up.
-        if (toBuilder != 0) settlement.bounty(builder, toBuilder, 0, route, true, !_oneParty(d.poster, builder));
+        // It weighs its UNB (R6.38, spec §93): a bounty adds no paid use to the route, and a poster and builder the chain
+        // can't link may be one party, so the early weight is never the bounty's to give.
+        if (toBuilder != 0) settlement.bounty(builder, toBuilder, 0, route, true);
         if (toPlatform != 0) unb.safeTransfer(settlement.platform(), toPlatform);
         _burn(burned);
         // A repair bounty pays its first prover out of the poster's kept part, once (R8.39).
@@ -454,7 +447,7 @@ contract Bounties is ReentrancyGuard {
             if (cut != 0) unb.safeTransfer(prover, cut);
             emit ProverPaid(id, d.brk, prover, cut);
         }
-        if (staked != 0) settlement.bounty(d.poster, staked, 0, route, false, false);
+        if (staked != 0) settlement.bounty(d.poster, staked, 0, route, false);
         d.amount = staked;
         emit Released(id, rid, builder, route, toBuilder, burned, toPlatform, staked);
     }
@@ -488,7 +481,7 @@ contract Bounties is ReentrancyGuard {
         if (why == Failure.None) revert NotFailed();
         Bounty storage d = _bounty[id];
         _failed[id][keccak256(abi.encode(d.builder, d.route))] = true;
-        uint256 back = settlement.bounty(d.poster, 0, d.route, 0, false, false);
+        uint256 back = settlement.bounty(d.poster, 0, d.route, 0, false);
         if (settlement.stakes().bountyStakeOf(d.route, d.poster) != 0) revert Frozen();
         if (back == 0) {
             d.state = State.Withdrawn;

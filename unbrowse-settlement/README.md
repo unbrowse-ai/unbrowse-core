@@ -1038,6 +1038,16 @@ skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and not
   (three seats of five take about half the pledged weight); and a site that controls what each witness fetches can make honest witnesses the losing
   minority, or have a re-check overturn their binding, and take a share of their answer deposits.
 
+### The 10 November 2026 second-pass fixes
+
+The findings the first pass left open as needing an economy or spec decision, each closed with the most conservative
+rule that removes the attack. Each value named here is an owner-tunable default (a constant; changing it is a new
+deployment). [MIGRATION.md](MIGRATION.md) has the detail.
+
+| Finding | Rule now | Test |
+|---|---|---|
+| Unlinked-wallet early weight | earned stake weighs early only when its source added paid use: a contributor whose entry served a counting line on the route in the same transaction, and none that added no paid use; bounty builder parts, servers' shares and `stakeHeld` stake at par (`RouteStakes.stakeFor`, `_source`) | `test_a_bounty_from_a_wallet_the_chain_cannot_link_builds_at_par`, `test_earned_stake_from_a_line_that_added_no_paid_use_weighs_at_par`, `test_withheld_usdc_that_waited_is_staked_at_par` |
+
 ### The 2026-11-02 audit fixes
 
 `/home/deck/work/audits/unbrowse-core-contracts-2026-11-02/REPORT.md` found 4 Highs and 11 Mediums; each fix has a

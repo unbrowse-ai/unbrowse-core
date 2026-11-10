@@ -26,6 +26,27 @@ contract BountiesAttacksTest is BountiesBase {
         assertApproxEqAbs(weightAfter - weightBefore, expectedWeight, 4, "self-funded builder share is weighted one to one");
     }
 
+    /// R6.38, spec §93: a bounty adds no paid use to its route, so the builder's part weighs its UNB even when the chain
+    /// sees poster and builder as two parties. A self-dealer posting from a wallet it never linked to its builder gains
+    /// no weight above par; only the named call's own counting line, which paid the entry, is staked early.
+    function test_a_bounty_from_a_wallet_the_chain_cannot_link_builds_at_par() public {
+        assertTrue(s.controllerOf(poster) != s.controllerOf(builder), "two parties as far as the chain can tell");
+        uint256 amount = 10 * K;
+        uint256 id = _post(poster, amount);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        (uint256 weightBefore,,) = st.weightOf(ROUTE_A, builder);
+        (uint256 stakeBefore,,) = st.stakeOf(ROUTE_A, builder);
+        _release(id, rid, ENTRY_A);
+        (uint256 weightAfter,, uint256 multBps) = st.weightOf(ROUTE_A, builder);
+        (uint256 stakeAfter,,) = st.stakeOf(ROUTE_A, builder);
+        uint256 builderShare = amount * 40 / 100;
+        uint256 lineStake = stakeAfter - stakeBefore - builderShare;
+        assertGt(multBps, 10_000, "the route still weighs a counting line's stake early");
+        assertApproxEqAbs(
+            weightAfter - weightBefore, builderShare + lineStake * multBps / 10_000, 4, "the builder's part at par"
+        );
+    }
+
     /// A builder that once signed for the poster as its agent key is the poster's party for good: revoking the key before
     /// the named call doesn't turn the poster's own UNB into earned stake. Its part weighs one to one.
     function test_a_revoked_key_of_the_poster_still_builds_at_par() public {

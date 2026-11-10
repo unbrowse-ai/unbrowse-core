@@ -762,14 +762,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice Only `bounties`: stakes `amount` UNB drawn from them on route `to` in `who`'s name. A builder's part
-    ///         (`builder`) is its ordinary stake there, its bond like any other (R8.10); a poster's rest is bounty stake,
-    ///         which a backing proof spares (R8.27, R8.30). With `from` set instead, `from` failed: `who`'s bounty stake
-    ///         still on it comes off, out of its bond, back to the bounties as a bounty stake again (R8.5). Returns the
-    ///         stake put on `to`, or the UNB sent back.
-    function bounty(address who, uint256 amount, bytes32 from, bytes32 to, bool builder, bool earlyWeight)
-        external
-        returns (uint256)
-    {
+    ///         (`builder`) is its ordinary stake there, its bond like any other (R8.10), weighing its UNB: a bounty adds
+    ///         no paid use to the route, so nothing it releases is staked early (R6.38, spec §93); a poster's rest is
+    ///         bounty stake, which a backing proof spares (R8.27, R8.30). With `from` set instead, `from` failed: `who`'s
+    ///         bounty stake still on it comes off, out of its bond, back to the bounties as a bounty stake again (R8.5).
+    ///         Returns the stake put on `to`, or the UNB sent back.
+    function bounty(address who, uint256 amount, bytes32 from, bytes32 to, bool builder) external returns (uint256) {
         if (msg.sender != bounties) revert NotAuthorized();
         if (from != 0) {
             uint256 off = stakes.bounty(who, from, 0, 0);
@@ -782,8 +780,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (amount == 0 || to == 0) return 0;
         _fill(who, msg.sender, amount);
         if (builder) {
-            if (earlyWeight) _stakeFor(who, to, amount);
-            else stakes.stakeForAtPar(who, to, amount);
+            stakes.stakeForAtPar(who, to, amount);
             return amount;
         }
         return stakes.bounty(who, 0, to, amount);

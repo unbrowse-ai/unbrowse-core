@@ -179,3 +179,18 @@ The Settlement, RouteStakes, Domains, Bounties (and the Breaks it makes) and Fra
 changed: the owner redeploys the whole set (`unbrowse-node chain deploy`, docs/OPERATIONS.md §3) and ships the new
 network file with a node release; nodes pin the new runtimes (`unbrowse-node/app/contracts/runtime.json`) and refuse
 the old ones.
+
+## Open findings closed (10 November 2026, second pass)
+
+The security round's contract findings left open as "needs an economy/spec decision" are closed here with the most
+conservative rule that removes each attack. Every value a rule introduces is an **owner-tunable default**: a constant
+the owner may change, which is a new deployment.
+
+- **Earned stake weighs early only when its source added paid use (spec §93, R6.38).** `RouteStakes.line` notes, in
+  transient storage for the transaction, whether each contributor's entry served a counting line on the route (it added
+  its price to the route's paid use) or one that added none (a skill's line, a failed line past the cap, a line below
+  the fee). `stakeFor` weighs the withheld half early only for the first, and never once the second was seen. A bounty
+  release's builder part is always staked at par (`LeanSettlement.bounty` lost its `earlyWeight` argument; `Bounties`
+  lost `_oneParty`). A server's withheld share and withheld USDC staked later by `stakeHeld` weigh their UNB. A bounty
+  or a skill line from a wallet the chain can't link to the builder no longer buys up to ~5.9x weight for ~10%.
+
