@@ -14,6 +14,7 @@ mod browse;
 mod browsers;
 mod build_config;
 mod chain;
+mod checkout;
 mod commands;
 mod bounty;
 mod erc8004;
@@ -4108,6 +4109,8 @@ fn main() {
     terms::announce();
     // The browsers outlive a restart, and so do the pages that hold a secret and the tabs scripts ran in.
     browse::restore_holds();
+    // While a card sits in a checkout of a site, nothing the node sends reaches that site (`unbrowse_learn::hold`).
+    browse::hold_requests_where_a_card_sits();
     browse::find_browsers();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
     let rt = tokio::runtime::Runtime::new().expect("runtime");

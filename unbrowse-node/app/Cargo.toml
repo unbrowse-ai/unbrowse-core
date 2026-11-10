@@ -42,6 +42,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # Updates: the release key's signature, the packages' sha512, and their tarballs.
 ed25519-dalek = "3"
 sha2 = "0.10"
+# Card fields compared as their digits whatever script wrote them (`checkout::norm`).
+unicode-normalization = "0.1"
 base64 = "0.22"
 semver = "1"
 flate2 = "1"

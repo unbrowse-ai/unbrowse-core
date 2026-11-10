@@ -264,6 +264,8 @@ impl ChromeFetch {
         // answer, before the answer's own, so the route's jar keeps it for the calls after this one.
         let mut set_on_the_way: Vec<(String, String)> = Vec::new();
         for hop in 0..=crate::egress::MAX_REDIRECTS {
+            // A site the owner is paying on is sent nothing, on any hop (`hold`).
+            crate::hold::check(&at.url).map_err(|e| if hop == 0 { e } else { past_the_first_hop(e) })?;
             let (status, headers, body) = self.send_once(&at).map_err(|e| if hop == 0 { e } else { past_the_first_hop(e) })?;
             let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
             match location {

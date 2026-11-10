@@ -203,7 +203,7 @@ impl CaptureLog {
 
     pub fn write(&mut self, mut line: Value) {
         if !self.secrets.is_empty() {
-            scrub(&mut line, &self.secrets);
+            scrub_line(&mut line, &self.secrets);
         }
         self.follow_a_rewrite();
         let _ = writeln!(self.file, "{line}");
@@ -374,10 +374,10 @@ fn rewrite(path: &Path, secrets: &[(String, String)]) -> std::io::Result<()> {
         for line in BufReader::new(File::open(path)?).lines() {
             let line = line?;
             let holds = forms.iter().any(|f| !f.is_empty() && line.contains(f.as_str()))
-                || secrets.iter().any(|(s, _)| is_card_shaped(s) && holds_digits_of(&line, s));
+                || secrets.iter().any(|(s, _)| is_card_shaped(s) && (holds_digits_of(&line, s) || carries_digits(&line, s)));
             match serde_json::from_str::<Value>(&line) {
                 Ok(mut v) if holds => {
-                    scrub(&mut v, secrets);
+                    scrub_line(&mut v, secrets);
                     writeln!(out, "{v}")?;
                 }
                 _ => writeln!(out, "{line}")?,
@@ -520,6 +520,190 @@ fn replace_digit_runs(text: &str, secret: &str, name: &str) -> String {
     }
     // Only whole ASCII runs (and whole separators) were cut, so what is left is the text's own UTF-8.
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// A line said with each secret as its name ([`scrub`]), and then, for a card-shaped secret, wherever its digits are
+/// still carried: in a string that says them under an encoding or with any characters between them (base64, hex,
+/// percent, `\\u` and HTML escapes, full-width digits, `4242..4242//4242`), that whole string is the card's name; and
+/// where the page split the number across the line's strings (two fields of a body, an address and a body), every run
+/// of digits in each string of the line is. A checkout request that carries a card loses its other numbers with it;
+/// nothing of the card stays.
+fn scrub_line(v: &mut Value, secrets: &[(String, String)]) {
+    scrub(v, secrets);
+    for (secret, name) in secrets.iter().filter(|(s, _)| is_card_shaped(s)) {
+        name_carriers(v, secret, name);
+        let mut digits = String::new();
+        each_string(v, &mut |s| digits.push_str(&digits_in(s)));
+        if digits.contains(secret.as_str()) {
+            each_string_mut(v, &mut |s| *s = replace_all_digit_runs(s, name));
+        }
+    }
+}
+
+/// Every string of a line a request carries (never the response, which is the walk's data).
+fn each_string(v: &Value, f: &mut dyn FnMut(&str)) {
+    match v {
+        Value::String(s) => f(s),
+        Value::Array(a) => a.iter().for_each(|x| each_string(x, f)),
+        Value::Object(m) => m.iter().filter(|(k, _)| *k != "response").for_each(|(_, x)| each_string(x, f)),
+        _ => {}
+    }
+}
+
+fn each_string_mut(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
+    match v {
+        Value::String(s) => f(s),
+        Value::Array(a) => a.iter_mut().for_each(|x| each_string_mut(x, f)),
+        Value::Object(m) => m.iter_mut().filter(|(k, _)| *k != "response").for_each(|(_, x)| each_string_mut(x, f)),
+        _ => {}
+    }
+}
+
+/// Says as `name` every string of `v` that carries `secret`'s digits on its own ([`carries_digits`]).
+fn name_carriers(v: &mut Value, secret: &str, name: &str) {
+    each_string_mut(v, &mut |s| {
+        if s.as_str() != name && carries_digits(s, secret) {
+            *s = name.to_string();
+        }
+    });
+}
+
+/// The ASCII digit a character writes, if it writes one: an ASCII digit, a full-width one (U+FF10..), or one of the
+/// mathematical digit styles (U+1D7CE..). Other scripts' digits are not read: see `SECURITY.md`.
+fn digit_of(c: char) -> Option<char> {
+    let cp = c as u32;
+    let value = match cp {
+        0x30..=0x39 => cp - 0x30,
+        0xFF10..=0xFF19 => cp - 0xFF10,
+        0x1D7CE..=0x1D7FF => (cp - 0x1D7CE) % 10,
+        _ => return None,
+    };
+    char::from_digit(value, 10)
+}
+
+/// The digits `text` writes, in order, whatever stands between them.
+fn digits_in(text: &str) -> String {
+    text.chars().filter_map(digit_of).collect()
+}
+
+/// `text` with every run of digits (as [`digit_of`] reads them) said as `name`.
+fn replace_all_digit_runs(text: &str, name: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_run = false;
+    for c in text.chars() {
+        if digit_of(c).is_some() {
+            if !in_run {
+                out.push_str(name);
+                in_run = true;
+            }
+        } else {
+            in_run = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The ways a string may carry text: as itself; percent-decoded; with `\\uXXXX` escapes and HTML numeric entities
+/// decoded; and every run of base64 (16 characters or more) or hex (26 or more) in it decoded.
+fn decodings(text: &str) -> Vec<String> {
+    use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    let mut out = vec![text.to_string()];
+    out.push(percent_decoded(text));
+    out.push(unescape(text));
+    let runs = |keep: fn(char) -> bool, shortest: usize| -> Vec<String> {
+        let mut found = Vec::new();
+        let mut cur = String::new();
+        for c in text.chars().chain(std::iter::once('\0')) {
+            if keep(c) {
+                cur.push(c);
+            } else {
+                if cur.len() >= shortest {
+                    found.push(std::mem::take(&mut cur));
+                }
+                cur.clear();
+            }
+        }
+        found
+    };
+    // A run of base64 ends at its padding; it may start a character or three into a word (`tokenNDI0…`), so it is
+    // read from each of the four places a group of four can start.
+    for run in runs(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '-' | '_'), 16) {
+        for skip in 0..4 {
+            let Some(at) = run.get(skip..) else { continue };
+            let at = &at[..at.len() - at.len() % 4 + if at.len() % 4 >= 2 { at.len() % 4 } else { 0 }];
+            for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+                if let Ok(bytes) = engine.decode(at) {
+                    out.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+            }
+        }
+    }
+    for run in runs(|c| c.is_ascii_hexdigit(), 26) {
+        let even = &run[..run.len() & !1];
+        let bytes: Option<Vec<u8>> = (0..even.len()).step_by(2).map(|i| u8::from_str_radix(&even[i..i + 2], 16).ok()).collect();
+        if let Some(bytes) = bytes {
+            out.push(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    out
+}
+
+/// `text` with each `%XX` said as the byte it writes.
+fn percent_decoded(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |x: u8| (x as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `text` with `\\uXXXX` escapes and HTML numeric entities (`&#52;`, `&#x34;`) said as the characters they write.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let (hex, len) = if rest.starts_with("\\u") && rest.len() >= 6 {
+            (u32::from_str_radix(&rest[2..6], 16).ok(), 6)
+        } else if let Some(entity) = rest.strip_prefix("&#").and_then(|r| r.find(';').filter(|&e| e <= 8).map(|e| &r[..e])) {
+            let value = match entity.strip_prefix(['x', 'X']) {
+                Some(h) => u32::from_str_radix(h, 16).ok(),
+                None => entity.parse().ok(),
+            };
+            (value, entity.len() + 3)
+        } else {
+            (None, 0)
+        };
+        match hex.and_then(char::from_u32) {
+            Some(ch) => {
+                out.push(ch);
+                rest = &rest[len..];
+            }
+            None => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    out
+}
+
+/// Whether `text`, under any of its [`decodings`], writes the card-shaped `secret`'s digits in order with nothing
+/// but other characters between them.
+fn carries_digits(text: &str, secret: &str) -> bool {
+    text.chars().filter_map(digit_of).count() + text.len() / 2 >= secret.len() && decodings(text).iter().any(|d| digits_in(d).contains(secret))
 }
 
 /// A secret and its name the ways a request writes them.
@@ -785,6 +969,52 @@ mod tests {
         }
         assert_eq!(text.matches("vault:card:visa:number").count(), 5, "{text}");
         assert_eq!(text.matches("vault:card:amex:number").count(), 2, "{text}");
+    }
+
+    /// A card number a page transforms before sending leaves the record all the same: encoded (base64, hex, percent,
+    /// `\u` and HTML escapes), written in full-width digits, split by any characters, or split across the fields of
+    /// one request (two values of a body, the address and the body). A request without it keeps its numbers.
+    #[test]
+    fn capture_redacts_transformed_card_values() {
+        use base64::Engine;
+        let pan = "4242424242424242";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pan);
+        let hex: String = pan.bytes().map(|b| format!("{b:02x}")).collect();
+        let pct: String = pan.bytes().map(|b| format!("%{b:02X}")).collect();
+        let uni: String = pan.chars().map(|c| format!("\\u{:04x}", c as u32)).collect();
+        let html: String = pan.chars().map(|c| format!("&#{};", c as u32)).collect();
+        let wide: String = pan.chars().map(|c| char::from_u32(0xFF10 + c.to_digit(10).unwrap()).unwrap()).collect();
+        let bodies = [
+            format!("token={b64}"),
+            format!("{{\"p\":\"{hex}\"}}"),
+            format!("pan={pct}"),
+            format!("{{\"p\":\"{uni}\"}}"),
+            format!("<v>{html}</v>"),
+            format!("pan={wide}"),
+            "pan=4242..4242//4242__4242".to_string(),
+            r#"{"first":"42424242","second":"42424242"}"#.to_string(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = CaptureLog::open_in(dir.path(), "s").unwrap();
+        log.keep_secret(pan, Some("vault:card:visa:number"));
+        for body in &bodies {
+            log.write(serde_json::json!({ "type": "request", "url": "https://pay.example/charge?n=12", "body": body }));
+        }
+        // Split between the address and the body of one request.
+        log.write(serde_json::json!({ "type": "request", "url": "https://pay.example/charge?a=42424242", "body": "b=42424242" }));
+        log.write(serde_json::json!({ "type": "request", "url": "https://pay.example/cart?n=12", "body": "qty=3" }));
+        drop(log);
+        let text = std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap();
+        for (n, line) in text.lines().enumerate().take(bodies.len() + 1) {
+            let digits: String = line.chars().filter_map(super::digit_of).collect();
+            assert!(!digits.contains(pan), "line {n} still carries the card: {line}");
+            for leak in [b64.as_str(), hex.as_str(), pct.as_str(), wide.as_str(), "42424242"] {
+                assert!(!line.contains(leak), "line {n}: {line}");
+            }
+            assert!(line.contains("vault:card:visa:number"), "line {n}: {line}");
+        }
+        let last = text.lines().last().unwrap();
+        assert!(last.contains("qty=3") && last.contains("n=12"), "a request without the card keeps its numbers: {last}");
     }
 
     fn sealed(dir: &Path) -> CaptureLog {
