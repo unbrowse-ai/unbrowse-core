@@ -373,13 +373,19 @@ fn wait_settled(
     }
 }
 
-/// The DevTools address of a browser holding `profile`, if one is running: the profile's `DevToolsActivePort`.
+/// The DevTools address of the browser holding `profile` now, proven to be that browser
+/// ([`agent_browser_core::cdp::chrome::proven_profile_endpoint`]): a `DevToolsActivePort` file alone names a port anyone
+/// may answer on by now. None when nothing proves it, and the walk launches its own browser instead.
 pub(crate) fn live_endpoint_of(profile: &str) -> Option<String> {
-    let said = std::fs::read_to_string(std::path::Path::new(profile).join("DevToolsActivePort")).ok()?;
-    let mut lines = said.lines();
-    let port: u16 = lines.next()?.trim().parse().ok()?;
-    let path = lines.next().unwrap_or("").trim();
-    path.starts_with('/').then(|| format!("ws://127.0.0.1:{port}{path}"))
+    let dir = std::path::PathBuf::from(profile);
+    // Its own thread and runtime: a caller may be on a runtime of its own, which can't be blocked on from inside.
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        rt.block_on(agent_browser_core::cdp::chrome::proven_profile_endpoint(&dir, std::time::Duration::from_secs(2)))
+    })
+    .join()
+    .ok()
+    .flatten()
 }
 
 impl BrowserMint {
@@ -801,19 +807,10 @@ fn pass_challenge(ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Result<b
     Ok(true)
 }
 
-/// The DevTools address of the browser holding this mint's profile, when one is running: the profile's
-/// `DevToolsActivePort` file is Chrome's own way back in (port, then the browser's path on it).
+/// The DevTools address of the browser holding this mint's profile, when one is running and proven to be it
+/// ([`live_endpoint_of`]).
 pub(crate) fn live_endpoint(opts: &agent_browser_core::session::MintOptions) -> Option<String> {
-    let profile = opts.profile.as_deref()?;
-    let dir = std::path::Path::new(profile);
-    let said = std::fs::read_to_string(dir.join("DevToolsActivePort")).ok()?;
-    let mut lines = said.lines();
-    let port: u16 = lines.next()?.trim().parse().ok()?;
-    let path = lines.next().unwrap_or("").trim();
-    if !path.starts_with('/') {
-        return None;
-    }
-    Some(format!("ws://127.0.0.1:{port}{path}"))
+    live_endpoint_of(opts.profile.as_deref()?)
 }
 
 impl BrowserMint {
@@ -821,7 +818,7 @@ impl BrowserMint {
     fn mint_in_process(&self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| MintError::Browser(format!("mint runtime: {e}")))?;
-        let mut opts = agent_browser_core::session::MintOptions {
+        let opts = agent_browser_core::session::MintOptions {
             url: url.to_string(),
             session: self.session.clone(),
             capture_dir: Some(self.capture_dir.clone()),
