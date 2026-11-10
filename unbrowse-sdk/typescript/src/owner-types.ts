@@ -70,7 +70,7 @@ export type Activity = W.Activity;
 
 /** An agent key. `cap_usdc` is the most it spends a day, in USDC; `cap_unb` is the same amount under its deprecated name. */
 export type Agent = W.Agent;
-/** A new agent key, and its setup: shown once, carries the agent's token. */
+/** A new agent key: its setup, which names the agent and never its token, and the token, on this answer alone. */
 export type NewAgent = W.NewAgent;
 export type AgentSpend = W.AgentSpend;
 

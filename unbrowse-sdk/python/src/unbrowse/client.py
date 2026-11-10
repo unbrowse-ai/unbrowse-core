@@ -642,7 +642,7 @@ def _send(base_url: str, token: Optional[str], method: str, path: str, body: Opt
         if raw and streams:
             if token and not answer_is_the_nodes(token, res.status, res.headers, STREAM, nonce):
                 res.close()
-                raise _not_the_nodes(base_url, res.status, "")
+                raise _not_the_nodes(base_url, res.status)
             res.unbrowse_nonce = nonce  # type: ignore[attr-defined]
             return res
         with res:
@@ -651,8 +651,12 @@ def _send(base_url: str, token: Optional[str], method: str, path: str, body: Opt
     except urllib.error.HTTPError as e:
         if 300 <= e.code < 400:
             raise error_for(f"what answered at {base_url} pointed elsewhere (status {e.code}): a request to the node is never sent on", 0, "unreachable") from None
-        # A refusal is said as a failure whether or not it is the node's, and nothing in it is acted on.
-        text = e.read().decode("utf-8", "replace")
+        # A refusal the node didn't sign (it couldn't tell whose the request was) may be anyone's words: only its status
+        # is read, and what is said is this client's own. One the node signed is said in its words.
+        got = e.read()
+        if token and not answer_is_the_nodes(token, e.code, e.headers, body_hash(got), nonce):
+            raise error_for(unsigned_refusal(e.code), e.code, CODES.get(e.code, f"http_{e.code}")) from None
+        text = got.decode("utf-8", "replace")
         parsed = _json(text)
         why = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), str) else (text or e.reason)
         # A code the node names (``browser_missing``) says more than the status; a node from before codes names none.
@@ -669,19 +673,31 @@ def _send(base_url: str, token: Optional[str], method: str, path: str, body: Opt
         raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({e})", 0, "unreachable") from None
     text = got.decode("utf-8", "replace")
     if token and not answer_is_the_nodes(token, status, answer_headers, body_hash(got), nonce):
-        raise _not_the_nodes(base_url, status, text)
+        raise _not_the_nodes(base_url, status)
     if raw:
         return io.BytesIO(got)
     return _json(text)
 
 
-def _not_the_nodes(base_url: str, status: int, text: str) -> UnbrowseError:
-    said = f": {text[:200]}" if text else ""
+def _not_the_nodes(base_url: str, status: int) -> UnbrowseError:
     return error_for(
-        f"what answered at {base_url} didn't sign its answer as the node this token is for does (status {status}{said}): nothing in it was used",
+        f"what answered at {base_url} didn't sign its answer as the node this token is for does (status {status}): nothing it said is used or shown",
         0,
         "unreachable",
     )
+
+
+def unsigned_refusal(status: int) -> str:
+    """What a client says of a refusal the node didn't sign, by its status alone: the node signs every answer once it
+    knows whose the request is, so an unsigned one is the node refusing before that (an unknown key, a bad signature, a
+    clock too far off, a node not ready) or something else holding its address. Its words are never shown."""
+    said = {
+        401: "the node refused this request before it could tell whose it was: the key may be unknown, revoked or expired, or this machine's clock too far off (get a fresh key: `unbrowse connect`, or `unbrowse agent token`)",
+        413: "the request was larger than the node takes",
+        421: "the node takes requests at 127.0.0.1 or localhost on its own port only",
+        503: "the node isn't ready for this (starting, paused, or waiting for its key, or it couldn't record the request): try again shortly",
+    }.get(status, "the node refused this request")
+    return f"{said} (status {status}; the answer wasn't signed, so nothing it said is shown)"
 
 
 def _json(text: str) -> Any:

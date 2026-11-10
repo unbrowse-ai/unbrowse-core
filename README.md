@@ -111,11 +111,11 @@ token:
 
 ```bash
 # Claude Code
-claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 --env UNBROWSE_AGENT_TOKEN=<token> -- unb mcp   # unb mcp signs each request with the token, which never goes over the wire
+claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 -- unb mcp --agent first   # unb mcp signs each request with the token, which never goes over the wire
 
 # Any other MCP client, or the CLI
 export UNBROWSE_NODE=http://127.0.0.1:7788
-export UNBROWSE_AGENT_TOKEN=<token>
+export UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
 unbrowse connect                        # starts the node if needed, registers your first agent with Claude Code
 ```
 

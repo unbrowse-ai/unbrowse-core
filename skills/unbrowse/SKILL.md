@@ -21,9 +21,9 @@ commands. With the window open there's nothing to start.
 The owner makes your key in the app (Money, Add agent) and gives you its setup:
 
 ```sh
-claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 --env UNBROWSE_AGENT_TOKEN=<token> -- unb mcp
+claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 -- unb mcp --agent first
 # or, for the CLI and HTTP:
-export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
+export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
 ```
 
 ## Work

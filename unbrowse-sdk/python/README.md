@@ -63,7 +63,7 @@ node's address and the agent's token:
 
 ```bash
 export UNBROWSE_NODE=http://127.0.0.1:7788
-export UNBROWSE_AGENT_TOKEN=<token>
+export UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
 ```
 
 ```python
@@ -296,7 +296,7 @@ from unbrowse.local import owner_token
 owner = UnbrowseOwner(token=owner_token)  # the function: each request reads the token; or UNBROWSE_OWNER_TOKEN
 
 new = owner.agent_create("claude", cap_usdc=5, days=30)  # spends up to 5 USDC a day
-# new["setup"] carries the agent's token and is shown once: hand it to the agent.
+# new["setup"] names the agent, never its token; new["token"] is the token, on this answer alone: hand it to the agent, then let it go.
 owner.set_max_fetch(0.1)  # the most the node pays to fetch one route, in USDC
 m = owner.money()  # one balance in dollars: m["balance"], m["needed_to_start"], each agent's daily limit
 

@@ -26,7 +26,7 @@ Claude Code asks for two values when the plugin is enabled:
 
 | Value | What to give |
 |---|---|
-| Agent token | `unbrowse agent token` prints the token of the agent key the node made on its first run. For a key of its own, `unbrowse agent new <name>` (or the window's Money, Add agent) makes one and prints its setup once; the token is the one after `UNBROWSE_AGENT_TOKEN=`. Kept in the system's secure storage, not in `settings.json` |
+| Agent | Which agent key Claude uses: `first` (the default, the key the node made on its first run) or a key's number (`unbrowse agent new <name>` prints it; the window shows it under Money, Agents). `unbrowse mcp` reads that key's token from the node's keystore as it starts: no token is asked for or kept anywhere |
 | Node address | Where the node listens. Defaults to `http://127.0.0.1:7788` |
 
 Change them later in `/config`, or with `/plugin` on the plugin's page.

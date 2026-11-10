@@ -948,6 +948,7 @@ class NetworkSkippedEntriesItem(TypedDict):
 class NewAgent(TypedDict):
     agent: Agent
     setup: str
+    token: str
 
 
 class NodeInfo(TypedDict):
