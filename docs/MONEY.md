@@ -522,12 +522,31 @@ Arc's gas. Nobody is sent USDC to spend.
       windows), never dropped, and put back among the owed on the first pass a witness can read it (by key, in time
       linear in the lines). A payer is refused for a skipped backstop only on witnessed readings. Nothing. The books
       are bounded by taking on no more, never by dropping a line: with one RPC on a chain over the network, a node
-      holding `MAX_HELD_LINES` (10,000) served lines, owed and set aside together, releases no more bodies against
-      payment (`may_take_paid_lines`) and tells the owner to name a second RPC, which settles the lines it holds.
+      holding `MAX_HELD_LINES` (10,000) served lines, owed, set aside and still to come together, releases no more
+      bodies against payment and tells the owner to name a second RPC, which settles the lines it holds. A line still
+      to come is a body released whose payer hasn't sent its line yet: its note in `served.json` is the line's
+      reserved place, counted and written in one step under the ledger's lock before the body goes out
+      (`network::reserve_served`), and a line is kept only against such a note, which it takes (`chain::owe`), so
+      keeping it never adds to the count and a line already served is never refused for want of room.
+    - *Served notes* (`served.json`): the evidence that the node released a body, which its payer's line is kept
+      against. Pruned only once a witnessed epoch puts them past their window (`chain::seen_epoch`, the latest epoch
+      read through `rpc::call_witnessed`), never on the one RPC's epoch, which could otherwise erase the evidence of
+      bodies already served. Nothing.
+    - *Spent vouchers and refusals* (`spent-vouchers.json`, `refused-payers.json`): pruned only by a witnessed epoch.
+      A far-future epoch from the one RPC can neither free a spent voucher to buy a second body once that RPC goes
+      back to the true epoch, nor end a refusal on disk. (While it lies, it can make vouchers look stale or a refusal
+      look over for the checks of that moment: a denial or a served call it then answers for, never a record lost.)
+      Nothing.
     - *Lines it holds as a watchtower* (`watching.json`): a line the one RPC says is spent is kept and not sent until
-      a witness reads it spent. Lines the one RPC says are past their window still go, as every line past it does
-      from the tower's bounded store: they are other nodes' lines, which their payer's node still holds. A lying RPC
-      can make the tower drop lines it watches for others early; never a line owed to this node.
+      a witness reads it spent, and a line goes as past its window only by a witnessed epoch; one only the one RPC
+      calls past it is neither tried nor dropped, held within the store's bounds (which refuse new hand-overs, not old
+      lines). Nothing.
+    - *A domain witness's rounds and answers* (`witness-<wallet>.json`): a round this wallet has a seat, an answer or a
+      request in is let go of, with its answer, only when a witness reads it done with nothing of its seat's deposit
+      held. Nothing.
+    - *The court book* (`court.json`): a juror's vote (its salt) and a reporter's case leave the book only when
+      witnessed reads of the epoch and the case give the same step; a reveal's receipt alone no longer drops the
+      vote. Nothing.
     - *Allowance resets* (`allowance-resets.json`): cleared only when the allowance, read with a witness, is nothing. On one
       RPC's reading of nothing the reset is kept, read again before every approval, and the owner told; nothing
       waits on it. Nothing.
