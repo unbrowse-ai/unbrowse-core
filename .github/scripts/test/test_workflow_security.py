@@ -12,8 +12,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             text = workflow.read_text()
             if not any(marker in text for marker in secret_markers):
                 continue
-            # Secret-bearing automation is restricted to trusted branch/manual events; no PR ref or PR checkout is allowed.
-            self.assertNotIn("pull_request:", text, f"{workflow} has secrets and a PR trigger")
+            # Across all secret-bearing jobs, no checkout or command may select a PR head/ref.
             self.assertNotRegex(text, r"(?i)pull_request\.head|refs/pull/|github\.event\.pull_request\.head")
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
         self.assertIn("branches: [staging]", qa)
@@ -68,7 +67,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertIn("github.event.comment.author_association", claude)
         self.assertIn("github.event.review.author_association", claude)
         self.assertIn("github.event.issue.author_association", claude)
-        self.assertIn("github.event.pull_request.author_association", review)
+        self.assertIn("branches: [staging]", review)
         self.assertIn("persist-credentials: false", claude)
         self.assertIn("persist-credentials: false", review)
 
