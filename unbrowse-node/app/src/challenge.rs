@@ -167,15 +167,69 @@ pub(crate) fn picture(path: &str) -> Option<Vec<u8>> {
     ours.then(|| std::fs::read(&file).ok()).flatten()
 }
 
-/// Where a picture of the page is kept for the agent to read, under the node's home.
+/// The most pictures kept: one per session, the oldest let go beyond this. An agent that looks again and again
+/// overwrites its own picture, and many sessions can't fill the owner's disk.
+const SHOTS_MOST: usize = 16;
+
+/// Where a picture of the page is kept for the agent to read, under the node's home: one file per session, written
+/// whole and private before it takes the place of the last (a temporary file, owner-only, renamed over it), with the
+/// pictures kept bounded ([`SHOTS_MOST`]) and stray temporary files cleared.
 fn save_shot(session: &str, png: &[u8]) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
     let dir = shots_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let safe: String = session.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let path = dir.join(format!("challenge-{safe}-{stamp}.png"));
-    std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+    let _ = unbrowse_core::keystore::keep_private(&dir);
+    let name = hex::encode(&Sha256::digest(session.as_bytes())[..12]);
+    let path = dir.join(format!("challenge-{name}.png"));
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let part = dir.join(format!(".challenge-{name}-{}-{stamp}.part", std::process::id()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let written = o.open(&part).and_then(|mut f| std::io::Write::write_all(&mut f, png));
+    if let Err(e) = written.and_then(|()| std::fs::rename(&part, &path)) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    prune_shots(&dir, Some(&path));
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Keeps the pictures in `dir` to the newest [`SHOTS_MOST`] (`keep` among them), and clears temporary files a write
+/// that didn't finish left behind.
+fn prune_shots(dir: &std::path::Path, keep: Option<&std::path::Path>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut shots: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    for e in entries.flatten() {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".challenge-") && name.ends_with(".part") {
+            // Another write's, still going, is a moment old: only one a minute old is left over.
+            if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 60)) {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if name.starts_with("challenge-") && name.ends_with(".png") {
+            let at = e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+            shots.push((at, path));
+        }
+    }
+    shots.sort_by_key(|s| std::cmp::Reverse(s.0));
+    let mut kept = 0;
+    for (_, path) in shots {
+        if Some(path.as_path()) == keep || kept < SHOTS_MOST - usize::from(keep.is_some()) {
+            if Some(path.as_path()) != keep {
+                kept += 1;
+            }
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Clears what the last run of the node left of its pictures beyond the bound, at its start.
+pub fn tidy_shots() {
+    prune_shots(&shots_dir(), None);
 }
 
 /// What the page is before the first step: the tab's line, its size, and where it is.
@@ -399,6 +453,36 @@ mod gate_tests {
         assert!(!text.contains("Owner-Code-4417") && text.contains(crate::hands::BY_OWNER), "{text}");
         let text = crate::browse::scrubbed("vaulted.example", "pw: Vault-Pass-77".into());
         assert!(!text.contains("Vault-Pass-77") && text.contains("vault:vaulted.example:me"), "{text}");
+    }
+
+    /// Pictures stay bounded: a session's every look overwrites its one picture (owner-only), many sessions keep at
+    /// most the newest few, and a temporary file a write left behind is cleared.
+    #[test]
+    fn repeated_looks_keep_the_pictures_within_their_bound() {
+        let _home = crate::store::scratch_home("challenge-shots");
+        for _ in 0..50 {
+            save_shot("1:agent", b"png-bytes").unwrap();
+        }
+        let count = || std::fs::read_dir(shots_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".png")).count();
+        assert_eq!(count(), 1, "one session's looks are one picture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let only = std::fs::read_dir(shots_dir()).unwrap().flatten().next().unwrap().path();
+            assert_eq!(std::fs::metadata(&only).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for n in 0..40 {
+            save_shot(&format!("{n}:session"), b"png").unwrap();
+        }
+        assert!(count() <= SHOTS_MOST, "{} pictures", count());
+        let newest = save_shot("41:session", b"png").unwrap();
+        assert!(picture(&newest).is_some(), "the newest picture is kept and readable");
+        std::fs::write(shots_dir().join(".challenge-x-1-1.part"), b"left").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::File::options().write(true).open(shots_dir().join(".challenge-x-1-1.part")).unwrap().set_modified(old).unwrap();
+        tidy_shots();
+        assert!(!shots_dir().join(".challenge-x-1-1.part").exists(), "a write's leftover is cleared");
+        assert!(count() <= SHOTS_MOST);
     }
 
     /// A look asks the page policy about each thing it does: its step, its picture and the words it reads back, as
