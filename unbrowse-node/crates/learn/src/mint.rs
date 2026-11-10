@@ -349,6 +349,15 @@ fn wait_settled(
     }
 }
 
+/// The DevTools address of a browser holding `profile`, if one is running: the profile's `DevToolsActivePort`.
+pub(crate) fn live_endpoint_of(profile: &str) -> Option<String> {
+    let said = std::fs::read_to_string(std::path::Path::new(profile).join("DevToolsActivePort")).ok()?;
+    let mut lines = said.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let path = lines.next().unwrap_or("").trim();
+    path.starts_with('/').then(|| format!("ws://127.0.0.1:{port}{path}"))
+}
+
 impl BrowserMint {
     /// Closes the browser this mint's session opened through the program, once nothing more will run in it.
     pub(crate) fn close(&self) {
@@ -757,12 +766,27 @@ fn pass_challenge(ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Result<b
     Ok(true)
 }
 
+/// The DevTools address of the browser holding this mint's profile, when one is running: the profile's
+/// `DevToolsActivePort` file is Chrome's own way back in (port, then the browser's path on it).
+pub(crate) fn live_endpoint(opts: &agent_browser_core::session::MintOptions) -> Option<String> {
+    let profile = opts.profile.as_deref()?;
+    let dir = std::path::Path::new(profile);
+    let said = std::fs::read_to_string(dir.join("DevToolsActivePort")).ok()?;
+    let mut lines = said.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let path = lines.next().unwrap_or("").trim();
+    if !path.starts_with('/') {
+        return None;
+    }
+    Some(format!("ws://127.0.0.1:{port}{path}"))
+}
+
 impl BrowserMint {
     /// The engine's own mint: one library call, no process boundary.
     fn mint_in_process(&self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| MintError::Browser(format!("mint runtime: {e}")))?;
-        let opts = agent_browser_core::session::MintOptions {
+        let mut opts = agent_browser_core::session::MintOptions {
             url: url.to_string(),
             session: self.session.clone(),
             capture_dir: Some(self.capture_dir.clone()),
@@ -803,6 +827,8 @@ impl BrowserMint {
             executable_path: chromium(),
             cookies: self.seed.clone(),
         };
+        // A retry needs the settings once they have been handed to the engine.
+        let retry = opts.clone();
         let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
             Ok(s) => s,
             Err(e) => {
@@ -817,6 +843,17 @@ impl BrowserMint {
                 // next call, or someone browsing. No second browser can open it, and the CLI path can't either: say so
                 // rather than walk nothing and answer an empty list of calls (trip.com's walk came back with none).
                 if e.contains("already open in a running browser") {
+                    // The profile is open in a browser the node already has — the one page signing visits, or an owner's.
+                    // Its DevTools address is the way back in: ask the browser that holds the profile instead of opening a
+                    // second one (a walk of a page-signed site could otherwise never mint again).
+                    if let Some(endpoint) = live_endpoint(&retry) {
+                        let mut again = retry.clone();
+                        again.cdp_endpoint = Some(endpoint.clone());
+                        match rt.block_on(agent_browser_core::session::mint(again)) {
+                            Ok(s) => return Ok(Some(s)),
+                            Err(e) => eprintln!("[mint] the browser at {endpoint} answered nothing: {e}"),
+                        }
+                    }
                     return Err(MintError::Browser(format!("the site's browser is open, so this walk can't open it: {e}")));
                 }
                 eprintln!("[mint] in-process engine: {e}");
