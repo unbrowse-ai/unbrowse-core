@@ -437,6 +437,8 @@ export type LinkPreview = {
   checked?: boolean;
   unavailable?: string;
   next: string;
+  asked_network?: boolean;
+  not_asked?: string;
 };
 export type LinkStart = { url: string; opened: boolean };
 export type ListingSigned = { id: string; spread: boolean };
@@ -565,7 +567,7 @@ export type ReportLastError = {
   error?: string;
 };
 export type ReportResult = {
-  report: "sent" | "queued" | "already_sent" | "limited" | "off" | "refused";
+  report: "sent" | "queued" | "already_sent" | "limited" | "off" | "refused" | "waiting_for_owner";
   fingerprint: string;
   scrubbed: Record<string, number>;
   contents: ReportContents;
@@ -666,6 +668,7 @@ export type Settings = {
   terms_accepted: string | null;
   peer_network: boolean;
   light: boolean;
+  serve_kept: boolean;
   auto_update: boolean;
   fetch_browser: boolean;
   headless_only: boolean;
@@ -1306,7 +1309,7 @@ export interface OwnerCommandTypes {
     result: NodeInfo;
   };
   open_link: {
-    args: { link: string };
+    args: { link: string; ask_network?: boolean | null };
     result: LinkPreview;
   };
   owner_nodes: {
@@ -1340,6 +1343,18 @@ export interface OwnerCommandTypes {
   release_route: {
     args: { id: string };
     result: string;
+  };
+  report_discard: {
+    args: { fingerprint: string };
+    result: null;
+  };
+  report_send: {
+    args: { fingerprint: string };
+    result: ReportResult;
+  };
+  reports_waiting: {
+    args: Record<string, never>;
+    result: { fingerprint: string; at: number; contents: ReportContents; scrubbed: Record<string, number> }[];
   };
   request_withdraw: {
     args: { amount: number };
@@ -1378,6 +1393,7 @@ export interface OwnerCommandTypes {
         terms_accepted?: string | null;
         peer_network?: boolean;
         light?: boolean;
+        serve_kept?: boolean;
         auto_update?: boolean;
         fetch_browser?: boolean;
         headless_only?: boolean;
@@ -1878,9 +1894,9 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"node_info">>("node_info");
   }
 
-  /** What an unbrowse:// link names: a site's routes, or one route, as the network lists them and the chain proves them. Calls nothing and pays nothing. */
-  openLink(link: string): Promise<LinkPreview> {
-    return this.command<OwnerResult<"open_link">>("open_link", { link });
+  /** What an unbrowse:// link names: a site's routes, or one route. Calls nothing and pays nothing. A link can come from any page, so by default only this node's own routes are shown and the peer network is asked nothing; `ask_network`, sent when the owner clicks for more, also shows the routes the network lists and the chain proves. */
+  openLink(link: string, askNetwork?: boolean | null): Promise<LinkPreview> {
+    return this.command<OwnerResult<"open_link">>("open_link", { link, ask_network: askNetwork });
   }
 
   /** The owner's wallet, its deposit, and every agent key it granted, on this node and its others: each spends from the one deposit up to its own cap, and this node's are marked. */
@@ -1921,6 +1937,21 @@ export abstract class OwnerCommands {
   /** Frees stake taken off a route once it has cooled, answering the transaction. */
   releaseRoute(id: string): Promise<string> {
     return this.command<OwnerResult<"release_route">>("release_route", { id });
+  }
+
+  /** Drops an agent's waiting bug report unsent. */
+  reportDiscard(fingerprint: string): Promise<null> {
+    return this.command<OwnerResult<"report_discard">>("report_discard", { fingerprint });
+  }
+
+  /** Sends an agent's waiting bug report, as it waits, to be filed as a public issue: asked in the node's own dialog, which shows the report's text. */
+  reportSend(fingerprint: string): Promise<ReportResult> {
+    return this.command<OwnerResult<"report_send">>("report_send", { fingerprint });
+  }
+
+  /** The bug reports agents wrote that wait for the owner: each with its fingerprint, when it was written, and what it would be filed with as a public issue. Nothing an agent writes is sent until the owner sends it. */
+  reportsWaiting(): Promise<{ fingerprint: string; at: number; contents: ReportContents; scrubbed: Record<string, number> }[]> {
+    return this.command<OwnerResult<"reports_waiting">>("reports_waiting");
   }
 
   /** Asks to take USDC out of the deposit, which withdraw completes two epochs later. */
