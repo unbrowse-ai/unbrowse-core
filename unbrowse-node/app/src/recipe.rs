@@ -329,7 +329,24 @@ fn bare_root(root: &str) -> String {
 pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
     let recipe = compile(route)?;
     leaks(&canonical(&recipe))?;
+    split_card(&recipe)?;
     Ok(recipe)
+}
+
+/// Refuses a recipe one of whose steps carries a card number split across its fixed values (`card::split_across`):
+/// a page that types a number into four boxes sends four values no one of which is a card. Read on the parsed
+/// recipe, each step's values in the order it sends them: its fields' constants, then its address's query values.
+fn split_card(recipe: &Recipe) -> Result<(), String> {
+    for step in &recipe.steps {
+        let mut values: Vec<String> = step.fields.iter().filter_map(|f| match &f.from { Source::Constant { value, .. } => Some(value.clone()), _ => None }).collect();
+        if let Ok(u) = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")) {
+            values.extend(u.query_pairs().map(|(_, v)| v.into_owned()));
+        }
+        if unbrowse_detector::card::split_across(&values) {
+            return Err(format!("{LEAK_REFUSAL} found a card number split across a step's values. Nothing was listed; take it out of the route and list it again"));
+        }
+    }
+    Ok(())
 }
 
 /// What every refusal of the detector's starts with, so a caller can tell it from the compiler's own.
@@ -339,7 +356,7 @@ pub const LEAK_REFUSAL: &str = "this route can't be shared: the credential detec
 /// (`unbrowse_detector::card`: a Luhn-valid run of 13 to 19 digits, however grouped), which a walk on a checkout can
 /// capture as a constant. The value is never repeated.
 pub fn leaks(bytes: &[u8]) -> Result<(), String> {
-    if unbrowse_detector::card::find(bytes).is_some() {
+    if unbrowse_detector::card::find_anywhere(bytes).is_some() {
         return Err(format!("{LEAK_REFUSAL} found a card number in the body (a run of 13 to 19 digits that passes the card check digit). Nothing was listed; take it out of the route and list it again"));
     }
     let hits = unbrowse_detector::scan(bytes);
@@ -1092,6 +1109,24 @@ mod tests {
             assert!(!e.contains("4242") && !e.contains("3782"), "{e}");
         }
         assert!(of_route(&with("4242424242424241")).is_ok(), "a number that fails the check digit is no card");
+    }
+
+    /// A card number a page split across the boxes of one request never goes out in a listed body: four constants of
+    /// four digits each that together make a card are refused, as is a number encoded in one value.
+    #[test]
+    fn recipe_rejects_pan_split_across_fields() {
+        let seen = serde_json::json!({ "exchange": 0, "url": "https://shop.example/checkout", "at": { "from": "text", "before": "v=\"", "after": "\"" } });
+        let constant = |key: &str, value: &str| field(serde_json::json!({ "in": "query", "key": key }), serde_json::json!({ "class": "constant", "value": value, "origin": seen.clone() }));
+        let split = route_of(serde_json::json!([step("https://shop.example/api/pay?a={a}&b={b}&c={c}&d={d}", serde_json::json!([
+            constant("a", "4242"), constant("b", "4242"), constant("c", "4242"), constant("d", "4242"),
+        ]))]));
+        let e = of_route(&split).unwrap_err();
+        assert!(e.starts_with(LEAK_REFUSAL) && e.contains("split"), "{e}");
+        assert!(!e.contains("4242"), "{e}");
+        let encoded = route_of(serde_json::json!([step("https://shop.example/api/pay?t={t}", serde_json::json!([constant("t", "NDI0MjQyNDI0MjQyNDI0Mg")]))]));
+        assert!(of_route(&encoded).unwrap_err().contains("card number"));
+        let fine = route_of(serde_json::json!([step("https://shop.example/api/pay?a={a}&b={b}", serde_json::json!([constant("a", "12"), constant("b", "2028")]))]));
+        assert!(of_route(&fine).is_ok());
     }
 
     /// A bearer token the session carries makes the route a bearer route; the token itself is never in the body.
