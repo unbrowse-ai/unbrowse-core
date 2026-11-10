@@ -1144,15 +1144,26 @@ const REGISTRY_LOOKUPS: usize = 8;
 /// How many hellos may wait for a registry read. Past it a hello is left unjudged and asked again later (`unread`).
 const LOOKUPS_WAITING: usize = 256;
 
+/// How many peers refused a place at `LOOKUPS_WAITING` are remembered as next in line: when one says hello again it
+/// waits ahead of every hello that came since, past `LOOKUPS_WAITING` if need be.
+const NEXT_IN_LINE: usize = 64;
+
 /// The registry reads for hellos: those running and those waiting, in the order they came. A peer has at most one read
 /// running or waiting, each read ends by `registry_timeout`, and a freed place goes to the peer that has waited longest,
 /// never to whoever says hello again first. So peers that hold their reads as long as they can (a registry slow for
 /// their identity) take their turn and give it up, and a peer that came while they held every place is next, not
 /// refused for as long as they keep coming back.
+///
+/// A peer refused because `LOOKUPS_WAITING` hellos wait is remembered, the first `NEXT_IN_LINE` of them in the order
+/// they were refused, while it stays connected. Its hello asked again then waits at the front, behind only remembered
+/// peers that came back before it, so peers that keep arriving can't refuse it again on every retry.
 #[derive(Default)]
 struct Lookups {
     running: HashSet<PeerId>,
     waiting: VecDeque<(PeerId, Claim)>,
+    /// How many hellos at the front of `waiting` are from peers that were next in line.
+    ahead: usize,
+    next_in_line: VecDeque<PeerId>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1169,7 +1180,17 @@ impl Lookups {
         if self.running.contains(&peer) || self.waiting.iter().any(|(p, _)| *p == peer) {
             return Offer::AlreadyAsked;
         }
+        if let Some(i) = self.next_in_line.iter().position(|p| *p == peer) {
+            // Remembered when it was refused: it waits ahead of every hello not remembered.
+            self.next_in_line.remove(i);
+            self.waiting.insert(self.ahead, (peer, claim));
+            self.ahead += 1;
+            return Offer::Waiting;
+        }
         if self.waiting.len() >= LOOKUPS_WAITING {
+            if self.next_in_line.len() < NEXT_IN_LINE && !self.next_in_line.contains(&peer) {
+                self.next_in_line.push_back(peer);
+            }
             return Offer::Full;
         }
         self.waiting.push_back((peer, claim));
@@ -1182,12 +1203,18 @@ impl Lookups {
             return None;
         }
         let (peer, claim) = self.waiting.pop_front()?;
+        self.ahead = self.ahead.saturating_sub(1);
         self.running.insert(peer);
         Some((peer, claim))
     }
 
     fn done(&mut self, peer: PeerId) {
         self.running.remove(&peer);
+    }
+
+    /// The peer has gone: it is no longer next in line.
+    fn gone(&mut self, peer: &PeerId) {
+        self.next_in_line.retain(|p| p != peer);
     }
 }
 
@@ -2205,6 +2232,7 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
             }
             st.hop.remove(&peer_id);
             st.asking.remove(&peer_id);
+            st.lookups.gone(&peer_id);
             if st.standing(&peer_id).is_none() || st.unlisted.contains_key(&peer_id) {
                 st.held.remove(&peer_id);
             }
@@ -2346,8 +2374,10 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
         SwarmEvent::Behaviour(BehaviourEvent::Hello(request_response::Event::OutboundFailure { peer, .. })) => {
             // Still connected (the ask went out on a connection that closed, or timed out): no word on the peer, so
             // it is asked again later, as one whose identity couldn't be read is. Nothing else would ask it while
-            // the connection stands.
+            // the connection stands. A peer next in line that doesn't answer when asked again gives its place up: a
+            // place is held by coming back, never by staying connected and silent.
             st.asking.remove(&peer);
+            st.lookups.gone(&peer);
             st.tell(&peer, Standing::Unreachable);
             if swarm.is_connected(&peer) {
                 later(itx, UNREAD_RETRY, Inner::AskAgain(peer));
@@ -2510,6 +2540,50 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::Unbounded
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer refused because the hello queue was full is next in line: when it says hello again it is served before
+    /// every peer that arrived after it was refused, however many keep arriving and however full the queue is. Those
+    /// remembered are served in the order they come back, at most NEXT_IN_LINE are remembered, and one that leaves
+    /// gives its place up.
+    #[test]
+    fn a_peer_refused_at_capacity_is_served_before_newer_arrivals() {
+        let claim = || Claim { identity: "7".into(), index: 0 };
+        let mut lookups = Lookups::default();
+        for _ in 0..REGISTRY_LOOKUPS {
+            assert_eq!(lookups.offer(PeerId::random(), claim()), Offer::Waiting);
+            assert!(lookups.next().is_some());
+        }
+        while lookups.waiting.len() < LOOKUPS_WAITING {
+            assert_eq!(lookups.offer(PeerId::random(), claim()), Offer::Waiting);
+        }
+        let (first, honest) = (PeerId::random(), PeerId::random());
+        assert_eq!(lookups.offer(first, claim()), Offer::Full);
+        assert_eq!(lookups.offer(honest, claim()), Offer::Full);
+        // Fresh keys keep arriving while the queue is full: each is refused, and none goes ahead of those refused before.
+        let churn: Vec<PeerId> = (0..NEXT_IN_LINE * 2).map(|_| PeerId::random()).collect();
+        for p in &churn {
+            assert_eq!(lookups.offer(*p, claim()), Offer::Full);
+        }
+        assert_eq!(lookups.next_in_line.len(), NEXT_IN_LINE, "the remembered are bounded");
+        // The honest peer is asked again before the one refused ahead of it; the newcomers retry too. It still gets a
+        // place, past the full queue, ahead of every newcomer.
+        assert_eq!(lookups.offer(honest, claim()), Offer::Waiting);
+        assert_eq!(lookups.offer(PeerId::random(), claim()), Offer::Full, "a newcomer is still refused");
+        assert_eq!(lookups.offer(churn[NEXT_IN_LINE - 3], claim()), Offer::Waiting, "one remembered after it, waiting behind it");
+        assert_eq!(lookups.offer(first, claim()), Offer::Waiting);
+        assert_eq!(lookups.offer(churn[NEXT_IN_LINE], claim()), Offer::Full, "one refused past the bound wasn't remembered");
+        let order: Vec<PeerId> = lookups.waiting.iter().take(3).map(|(p, _)| *p).collect();
+        assert_eq!(order, vec![honest, churn[NEXT_IN_LINE - 3], first], "the remembered wait at the front, in the order they came back");
+        let ended = *lookups.running.iter().next().unwrap();
+        lookups.done(ended);
+        assert_eq!(lookups.next().map(|(p, _)| p), Some(honest), "served before every newer arrival");
+        assert!(lookups.waiting.len() <= LOOKUPS_WAITING + NEXT_IN_LINE);
+        // One that leaves gives its place up, and a peer refused now is remembered in its stead.
+        lookups.gone(&churn[0]);
+        let late = PeerId::random();
+        assert_eq!(lookups.offer(late, claim()), Offer::Full);
+        assert!(lookups.next_in_line.contains(&late));
+    }
 
     /// Peers holding every registry read can't keep a peer that came meanwhile out: at most REGISTRY_LOOKUPS run, one
     /// per peer, and a freed place goes to the peer that has waited longest, ahead of the holders saying hello again.
