@@ -27,6 +27,10 @@ use crate::sync::Locked;
 /// How often a hold nobody released is said again to the owner, in seconds. It is never released by time.
 pub const REMIND_EVERY: u64 = 24 * 60 * 60;
 
+/// The most other hosts one checkout can add to its hold: a page can name any number, and every host held is one the
+/// agent can't even read while the hold lasts, so the list stays short enough for the owner to read in full.
+pub const MOST_HOSTS: usize = 8;
+
 /// The label the record's seal is made under.
 const SEAL_LABEL: &str = "checkout-holds";
 
@@ -44,6 +48,10 @@ pub struct Hold {
     /// What the owner is told when the page is handed to them: what changed that the node didn't do.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// How many other hosts the checkout named past the most a hold lists ([`MOST_HOSTS`]): not held for reads, and
+    /// told to the owner. Nothing that changes state reaches them either way while any checkout waits.
+    #[serde(default)]
+    pub more: usize,
 }
 
 impl Hold {
@@ -149,13 +157,17 @@ impl Holds {
         let at = match list.iter().position(|h| h.site == site) {
             Some(at) => at,
             None => {
-                list.push(Hold { site: site.into(), hosts: Vec::new(), since: now, remind_at: now + REMIND_EVERY, warnings: Vec::new() });
+                list.push(Hold { site: site.into(), hosts: Vec::new(), since: now, remind_at: now + REMIND_EVERY, warnings: Vec::new(), more: 0 });
                 list.len() - 1
             }
         };
         for host in hosts {
             if !host.is_empty() && *host != list[at].site && !list[at].hosts.contains(host) {
-                list[at].hosts.push(host.clone());
+                if list[at].hosts.len() < MOST_HOSTS {
+                    list[at].hosts.push(host.clone());
+                } else {
+                    list[at].more += 1;
+                }
             }
         }
         self.save()
@@ -339,6 +351,27 @@ pub fn of(site: &str) -> Option<Hold> {
 /// Every hold.
 pub fn list() -> Result<Vec<Hold>, String> {
     with(|h| h.list())
+}
+
+/// Why nothing that changes state may be sent anywhere now: a checkout waits for the owner (any hold, or a record that
+/// can't be trusted). `None` when none does.
+pub fn waiting() -> Option<String> {
+    match list() {
+        Err(e) => Some(format!("the node's record of card checkouts can't be trusted ({e}), so it changes nothing anywhere until the owner dismisses them all")),
+        Ok(holds) => holds.first().map(|h| format!("a card checkout on {} is waiting for the owner: until they say it is finished or dismissed, the node sends nothing that changes state to any site and takes no step in any page, though it still reads pages and calls read routes on other sites", h.site)),
+    }
+}
+
+/// What the owner is shown of a hold: the site, the other hosts it holds, and how many more the checkout named.
+pub fn shown(h: &Hold) -> String {
+    let mut said = h.site.clone();
+    if !h.hosts.is_empty() {
+        said.push_str(&format!(" and {}", h.hosts.join(", ")));
+    }
+    if h.more > 0 {
+        said.push_str(&format!(" ({} more the checkout named aren't listed, and aren't held for reads)", h.more));
+    }
+    said
 }
 
 /// Ends the hold on `site` (`*`: all). The owner's own act only: a command in their window or dialog, their "done" on
