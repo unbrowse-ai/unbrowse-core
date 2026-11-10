@@ -340,8 +340,14 @@ pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: O
 /// and the charge sent by a later checkout action, so limits cannot authorize a fill from a caller-stated number.
 async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, card: &vault::CardRef) -> Result<(), Fail> {
     let (named, args2, session2) = (site.trim().to_string(), args.to_vec(), session.to_string());
-    let (browser, on, page, checkout) = tokio::task::spawn_blocking(move || -> Result<(String, String, String, String), String> {
+    let locked = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let locked2 = locked.clone();
+    let asked = tokio::task::spawn_blocking(move || -> Result<(String, String, String, String), String> {
         let browser = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
+        // From before the page is read until the approval lapses, nothing an agent sends changes or submits this tab's
+        // page: a request sent while the owner decides can't change what they are shown, nor one sent after.
+        crate::browse::lock_for_a_card(&browser, &session2, store::now() + crate::hands::ASK_WAIT + 60);
+        *locked2.lock().unwrap_or_else(|e| e.into_inner()) = Some(browser.clone());
         let (on, page) = crate::browse::checkout_site(&browser, &session2)?;
         let checkout = crate::browse::checkout_fingerprint(&browser, &session2)?;
         // The owner's window shows the checkout of the session asking.
@@ -349,8 +355,23 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
         Ok((browser, on, page, checkout))
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    .and_then(|r| r.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e)));
+    let held = locked.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let approved = match asked {
+        Ok(asked) => ask_and_check(node, a, args, session, card, asked).await,
+        Err(e) => Err(e),
+    };
+    // No approval: the tab is the agent's again. An approval keeps it locked for as long as it lives.
+    if let (Err(_), Some(browser)) = (&approved, held) {
+        crate::browse::unlock_card(&browser, session);
+    }
+    approved
+}
+
+/// The owner's answer on the checkout `asked` read, and the check that the page is still the one they were shown.
+async fn ask_and_check(node: &Arc<Node>, a: &Agent, args: &[String], session: &str, card: &vault::CardRef, asked: (String, String, String, String)) -> Result<(), Fail> {
+    let (browser, on, page, checkout) = asked;
     let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
     let over = Some("the amount and currency are not bound to the charge sent by the page; check the live checkout".into());
     ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new(), over }).await?;
@@ -364,6 +385,7 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
         return Err((StatusCode::CONFLICT, "checkout changed while approval was pending; ask the owner again".into()));
     }
     crate::browse::approve_card_fill(&on, &card.label, session, &page, &checkout, &args[1], card.field);
+    crate::browse::lock_for_a_card(&browser, session, store::now() + crate::browse::CARD_APPROVAL_LIFE);
     Ok(())
 }
 
