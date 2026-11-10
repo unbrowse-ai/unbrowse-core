@@ -715,32 +715,76 @@ pub(crate) async fn epoch_witnessed(p: &impl Provider, settlement: Address) -> R
     Ok(seen)
 }
 
-/// The latest voucher epoch a witness stood behind on this chain (by its folder), as `epoch_witnessed` last read it.
+/// The latest voucher epoch a witness stood behind on this chain (by its folder): a cache of `epoch-floor.json`.
 static SEEN_EPOCH: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
 
+/// The floor kept on disk (`<chain>/epoch-floor.json`): the highest epoch a witness stood behind on this deployment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EpochFloor {
+    pub epoch: u64,
+}
+
+fn floor_path() -> PathBuf {
+    dir().join("epoch-floor.json")
+}
+
+/// Raises the witnessed floor to `e`, never lowers it, and keeps it on disk so it outlasts a restart (R8-CHAIN-2). A
+/// floor that can't be written stays raised in memory for this run.
 pub(crate) fn note_seen_epoch(e: u64) {
     let mut seen = SEEN_EPOCH.locked();
     let here = dir();
-    match seen.as_mut() {
-        Some((d, at)) if *d == here => *at = (*at).max(e),
-        _ => *seen = Some((here, e)),
+    let before = match seen.as_ref() {
+        Some((d, at)) if *d == here => Some(*at),
+        _ => read_floor(),
+    };
+    let at = before.map_or(e, |b| b.max(e));
+    *seen = Some((here, at));
+    if before != Some(at) {
+        let _ = store::write_json(&floor_path(), &unbrowse_files::EPOCH_FLOOR, &EpochFloor { epoch: at });
     }
 }
 
-/// The latest voucher epoch a witness stood behind on this chain, if one has been read: what every record kept by the
-/// epoch (served notes, spent vouchers, refusals, a tower's lines) is pruned by, never the one RPC's word (R7-CHAIN-2).
-/// It may lag the chain, which only keeps a record longer.
-pub fn seen_epoch() -> Option<u64> {
-    SEEN_EPOCH.locked().as_ref().filter(|(d, _)| *d == dir()).map(|(_, e)| *e)
+/// Forgets the floor held in memory, as a restart does, for a test.
+#[cfg(test)]
+pub(crate) fn forget_seen_in_memory() {
+    *SEEN_EPOCH.locked() = None;
 }
 
-/// Reads the epoch with a witness, for a pass about to prune by it (`seen_epoch`): a reading that fails keeps what was
-/// seen before.
-pub async fn witness_epoch(chain: &Chain) -> Option<u64> {
-    let d = chain.deployed().ok()?;
+fn read_floor() -> Option<u64> {
+    store::read_json_opt::<EpochFloor>(&floor_path(), &unbrowse_files::EPOCH_FLOOR).map(|f| f.epoch)
+}
+
+/// The latest voucher epoch a witness stood behind on this chain, kept across restarts (`epoch-floor.json`): what every
+/// record kept by the epoch (served notes, spent vouchers, refusals, a tower's lines) is pruned by, and what no voucher
+/// may be older than, never the one RPC's word (R7-CHAIN-2, R8-CHAIN-2). It may lag the chain, which only keeps a
+/// record longer; it never goes back.
+pub fn seen_epoch() -> Option<u64> {
+    let mut seen = SEEN_EPOCH.locked();
+    let here = dir();
+    if let Some((d, at)) = seen.as_ref() {
+        if *d == here {
+            return Some(*at);
+        }
+    }
+    let at = read_floor()?;
+    *seen = Some((here, at));
+    Some(at)
+}
+
+/// The floor for a decision that serves something (`network::verify_body_voucher`): 0 when none was ever witnessed, and
+/// an error, never 0, when `epoch-floor.json` is there and doesn't read, so a lost floor serves nothing old.
+pub fn epoch_floor() -> Result<u64, String> {
+    let kept = store::read_json_strict::<EpochFloor>(&floor_path(), &unbrowse_files::EPOCH_FLOOR)?.epoch;
+    Ok(seen_epoch().unwrap_or(0).max(kept))
+}
+
+/// Reads the epoch with a witness now, raising the floor (`seen_epoch`): the epoch read, `None` when no witness stood
+/// behind a reading. An error, never ignored, when the read failed for a reason that stops writes (a second RPC that
+/// disagrees): a caller deciding something on the chain's epoch refuses then.
+pub async fn witness_epoch(chain: &Chain) -> Result<Option<u64>, String> {
+    let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    let _ = epoch_witnessed(&p, d.settlement).await;
-    seen_epoch()
+    epoch_witnessed(&p, d.settlement).await
 }
 
 /// Whether `proof` takes `leaf` to `root` in a sorted-pair tree, as OpenZeppelin's `MerkleProof` checks it.
