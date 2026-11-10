@@ -143,6 +143,7 @@ pub async fn extend<H: Headers>(chain: &mut Anchored, number: u64, hash: B256, w
 /// Whether block `number` at `hash` is on the finalized chain the node has followed: the walk down from the lowest
 /// checkpoint at or above it, in the same run, arrives at `hash` at that height. False for a block below every run,
 /// above every checkpoint, or in a gap between runs.
+#[cfg(test)]
 pub async fn anchored<H: Headers>(chain: &Anchored, number: u64, hash: B256, src: &H) -> Result<bool, String> {
     Ok(anchored_at(chain, number, hash, src).await?.is_some())
 }
