@@ -194,6 +194,13 @@ enum Turn {
     Wait,
 }
 
+/// Whether a witness sets the allowance its answer deposit is drawn by: when it is `on` and `listed` (enlisted, or
+/// wrote this pass), and only where the commit that spends it may be signed (`may_commit`, `rpc::once_allowed`),
+/// checked before the allowance as a stake's and a bounty's are. Otherwise the allowance is taken back.
+fn allows_deposit(on: bool, listed: bool, may_commit: bool) -> bool {
+    on && listed && may_commit
+}
+
 /// A drawn round's next step for a node: `bit` is its witness bit, zero when it wasn't drawn; `mine` whether it asked
 /// for the round. A witness past its commit window has no answer left to give, so nothing of its own holds the round up:
 /// it settles a stalled round like any other witness, and a round with a silent seat doesn't stay drawn for good. `now`
@@ -250,8 +257,11 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
 
     // Its answer deposits come from the wallet's own UNB, which Domains may take when it commits: a draw passes over a
     // wallet that hasn't allowed one. The allowance is one answer deposit, no more, set again each pass a commit spent
-    // it; off the list, it goes back to nothing, so no allowance outlives the duty it was for.
-    if on && (enlisted || writes > 0) {
+    // it; off the list, it goes back to nothing, so no allowance outlives the duty it was for. An answer deposit is
+    // money the commit moves, held like a stake's: where such a write can't be signed (`rpc::once_allowed`), no
+    // allowance is set for it and no commit goes, while reveals, settles and releases (which only give back) go on.
+    let may_commit = crate::rpc::once_allowed().is_ok();
+    if allows_deposit(on, enlisted || writes > 0, may_commit) {
         let pledge = dm.witnessOf(me).call().await.map_err(e)?.pledge;
         let deposit = dm.answerDeposit(pledge).call().await.map_err(e)?;
         chain::approve(&p, d, d.domains, d.unb, me, deposit).await?;
@@ -298,7 +308,7 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
                     continue;
                 }
                 match turn(bit, r.committed, r.revealed, mine, number, r.commitEnd, r.revealEnd, stalled_after) {
-                    Turn::Commit => {
+                    Turn::Commit if may_commit => {
                         // An answer already kept may be on the chain from a commit whose receipt never came: it is the
                         // only one that can be revealed, so it is sent again and never fetched anew.
                         let kept = duty.answers.get(&id).copied();
@@ -336,7 +346,7 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
                             writes += 1;
                         }
                     }
-                    Turn::Wait => {}
+                    Turn::Commit | Turn::Wait => {}
                 }
                 still.push(id);
             }
@@ -658,6 +668,17 @@ pub(crate) mod tests {
 
     /// Where a test serves every domain's file from, in place of the domain over HTTPS.
     pub(crate) static ORIGIN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    /// An answer deposit is money a commit moves: where that write can't be signed, as a stake can't with one RPC on a
+    /// chain over the network, no allowance is set for it (audit R5, approvals).
+    #[test]
+    fn a_witness_allows_no_deposit_where_its_commit_cant_be_signed() {
+        assert!(allows_deposit(true, true, true));
+        assert!(!allows_deposit(true, true, false), "a commit that can't be signed sets no allowance");
+        assert!(!allows_deposit(false, true, true), "off duty");
+        assert!(!allows_deposit(true, false, true), "not on the list");
+        assert!(crate::rpc::may_write(false, false, crate::rpc::Signs::Once).is_err(), "the gate stakes and bounties pass refuses one RPC over the network");
+    }
 
     #[test]
     fn a_file_names_one_wallet_or_none() {
