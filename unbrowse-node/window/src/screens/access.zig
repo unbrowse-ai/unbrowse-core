@@ -38,10 +38,11 @@ pub fn view(a: *App, c: *ui.Context) void {
 /// How an agent connects, for the screen to show and copy: Claude Code starts `unb mcp`, which signs each request with
 /// the token, so no example hands the token to an HTTP MCP client (which would send it to whatever answers there).
 pub const example_fmt =
-    \\# Claude Code, with the token from the agent's key:
-    \\claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:{d} --env UNBROWSE_AGENT_TOKEN="$UNBROWSE_AGENT_TOKEN" -- unb mcp
+    \\# Claude Code: names the agent (its number, or first); unb mcp reads its token from the node's keystore:
+    \\claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:{d} -- unb mcp --agent first
     \\
-    \\# Any agent, or a script:
+    \\# Any agent, or a script (the token is read as the line runs, never written down):
+    \\export UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
     \\unb do search Hacker News stories --url "https://hn.algolia.com/?q=rust"
     \\unb do search Hacker News stories q=tauri
     \\unb search hn stories
@@ -52,7 +53,10 @@ test "the window's example never hands an MCP client a bearer token" {
     const shown = try std.fmt.bufPrint(&buf, example_fmt, .{7788});
     try std.testing.expect(std.mem.indexOf(u8, shown, "Bearer") == null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "--transport") == null);
-    try std.testing.expect(std.mem.indexOf(u8, shown, "-- unb mcp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "-- unb mcp --agent first") != null);
+    // No token on a command line or in a config: the agent is named, and a shell reads the token as the line runs.
+    try std.testing.expect(std.mem.indexOf(u8, shown, "--env UNBROWSE_AGENT_TOKEN") == null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "unb_") == null);
 }
 
 /// The example requests typing themselves out once the screen opens, 120 characters a second with a block caret, as

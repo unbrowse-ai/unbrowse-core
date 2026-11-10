@@ -220,7 +220,8 @@ fn make(keys: &dyn KeyStore, name: &str, cap_usdc: f64, days: u64, port: u16, au
         note: Some(format!("cap {cap_usdc} USDC a day")),
     });
     let token = token_of(&root, &agent);
-    Ok((agent, setup_for(port, &token, &unb_program())))
+    drop(token);
+    Ok((agent.clone(), setup_for(port, agent.index, &unb_program(), &node_program())))
 }
 
 /// `unb` beside this program (the app bundle and the npm platform package keep them together), else the name on PATH.
@@ -234,12 +235,25 @@ fn unb_program() -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
-/// The setup an agent key is shown once. An MCP client is given `unb mcp` to start, which signs each request with the
-/// token: no setup hands the token to an HTTP MCP client, which would send it to whatever answers at the address.
-fn setup_for(port: u16, token: &str, unb: &str) -> String {
-    let unb = if unb.contains(' ') { format!("\"{unb}\"") } else { unb.to_string() };
+/// `unbrowse-node`: this program when it is the node, else beside it, else the name on PATH.
+fn node_program() -> String {
+    let name = if cfg!(windows) { "unbrowse-node.exe" } else { "unbrowse-node" };
+    std::env::current_exe()
+        .ok()
+        .and_then(|me| if me.file_name().is_some_and(|f| f == name) { Some(me) } else { me.parent().map(|d| d.join(name)) })
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// The setup an agent key is shown. It names the agent, never its token: an MCP client is given `unb mcp --agent
+/// <index>`, which reads the token from the node's keystore as it starts, and a shell reads it with `agent token` when
+/// the line runs. No setup text, command line or config holds the token.
+fn setup_for(port: u16, index: u32, unb: &str, node: &str) -> String {
+    let quote = |p: &str| if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() };
+    let (unb, node) = (quote(unb), quote(node));
     format!(
-        "# Claude Code (MCP):\nclaude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:{port} --env UNBROWSE_AGENT_TOKEN={token} -- {unb} mcp\n\n# Any other agent, or the unb CLI:\nexport UNBROWSE_NODE=http://127.0.0.1:{port}\nexport UNBROWSE_AGENT_TOKEN={token}"
+        "# Claude Code (MCP):\nclaude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:{port} -- {unb} mcp --agent {index}\n\n# Any other agent, or the unb CLI (the token is read from the node's keystore when the line runs):\nexport UNBROWSE_NODE=http://127.0.0.1:{port}\nexport UNBROWSE_AGENT_TOKEN=\"$({node} agent token {index})\""
     )
 }
 
@@ -771,9 +785,9 @@ mod tests {
         let keys = keys();
         let (a, setup) = create(&keys, "first", 1.0, 30, 7788).unwrap();
         assert!(!setup.contains("--transport") && !setup.contains("Bearer"), "no setup hands an MCP client a bearer token: {setup}");
-        assert!(setup.contains(" mcp\n"), "{setup}");
+        assert!(setup.contains(&format!(" mcp --agent {}\n", a.index)), "{setup}");
         let old = token(&keys, &a);
-        assert!(setup.contains(&old));
+        assert!(!setup.contains(&old), "no setup text holds the token: {setup}");
         assert_eq!(by_token(&keys, &old).map(|x| x.index), Some(a.index));
         revoke(a.index).unwrap();
         assert!(by_token(&keys, &old).is_none());

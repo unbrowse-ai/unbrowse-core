@@ -104,16 +104,15 @@ Hermes can also reach the node as an MCP server. Add it to `~/.hermes/config.yam
 mcp_servers:
   unbrowse:
     command: "unbrowse"
-    args: ["mcp"]
+    args: ["mcp", "--agent", "first"]   # the key's number, or first: its token is read from the node's keystore
     env:
       UNBROWSE_NODE: "http://127.0.0.1:7788"
-      UNBROWSE_AGENT_TOKEN: "${UNBROWSE_AGENT_TOKEN}"
     timeout: 330   # unbrowse_do may walk a page, which can take minutes
 ```
 
 `unbrowse mcp` (from `npm install -g unbrowse`) relays Hermes's MCP messages to the node, each signed with the token: the token
-never goes over the wire, so a process that took or relays the node's port keeps nothing it can use. Hermes
-resolves `${UNBROWSE_AGENT_TOKEN}` from your environment and `~/.hermes/.env` when it starts the server. The tools then
+never goes over the wire, so a process that took or relays the node's port keeps nothing it can use. It reads the
+token of the key it names (`--agent`) from the node's keystore as it starts, so the config holds no token. The tools then
 show as `mcp__unbrowse__unbrowse_do` and so on. The skill isn't included this way; copy the repository's
 [skills/unbrowse](../../skills/unbrowse) into `~/.hermes/skills/` if you want it.
 

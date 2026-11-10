@@ -94,7 +94,9 @@ jobs:
           else
             echo "VAULT_READY=no" >> "$GITHUB_ENV"
           fi
-          token=$("$node" agent new qa 2>/dev/null | grep -o 'unb_[A-Za-z0-9_.-]*' | head -n 1)
+          # The setup names the key by its number, never its token: read the token by that number.
+          index=$("$node" agent new qa 2>/dev/null | grep -o -- '--agent [0-9]*' | head -n 1 | cut -d' ' -f2)
+          token=$([ -n "$index" ] && "$node" agent token "$index")
           [ -n "$token" ] || { echo "::error::couldn't make an agent key"; exit 1; }
           echo "::add-mask::$token"
 

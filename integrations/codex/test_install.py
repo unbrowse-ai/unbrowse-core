@@ -59,7 +59,8 @@ class Install(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         config = (self.codex / "config.toml").read_text()
         self.assertIn('command = "unbrowse"', config)
-        self.assertIn('args = ["mcp"]', config)
+        self.assertIn('args = ["mcp", "--agent", "first"]', config)
+        self.assertNotIn("UNBROWSE_AGENT_TOKEN", config, "the config names the agent, never its token")
         self.assertNotIn("bearer_token_env_var", config)
         self.assertNotIn("url =", config)
 

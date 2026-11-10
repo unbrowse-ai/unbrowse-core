@@ -4,7 +4,7 @@
 # - Adds the node's MCP server to $CODEX_HOME/config.toml (default ~/.codex/config.toml) as [mcp_servers.unbrowse]:
 #   `unbrowse mcp`, which signs each message with the token and never sends it (npm install -g unbrowse puts it on PATH).
 #   The file is only appended to. If it already names an unbrowse server, it is left alone.
-#   The token is never written: Codex reads it from UNBROWSE_AGENT_TOKEN.
+#   It names the agent (`--agent first`), never its token, which `unbrowse mcp` reads from the node's keystore.
 # - Copies the skills into ~/.agents/skills, where Codex reads a user's skills. A folder already there under a skill's
 #   name that isn't this copy is moved aside (to <name>.before-unbrowse-<time>), never deleted.
 #
@@ -136,13 +136,9 @@ for skill in "$here"/plugins/unbrowse/skills/*/; do
   echo "skill: $target"
 done
 
-if [ -z "${UNBROWSE_AGENT_TOKEN:-}" ]; then
-  cat << EOF
+cat << EOF
 
-UNBROWSE_AGENT_TOKEN isn't set here. Codex hands it to \`unbrowse mcp\`, which signs each request with it, so set it where Codex starts
-(your shell profile, for example). \`unbrowse agent token\` prints the token of the key the node made on its first run;
-\`unbrowse agent new codex\` makes a key of Codex's own and prints its setup once:
-
-  export UNBROWSE_AGENT_TOKEN=<token>
+Codex starts \`unbrowse mcp --agent first\`, which reads the token of the node's first agent key from the node's
+keystore as it starts: no token is written anywhere. For a key of Codex's own, run \`unbrowse agent new codex\` and
+put the number it shows in place of first in $config.
 EOF
-fi

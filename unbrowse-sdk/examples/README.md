@@ -12,7 +12,7 @@ Each folder is one agent framework's quickstart, under 20 lines, asking a real q
 Run one against the node on your machine, with the setup the Unbrowse app shows when it makes an agent key:
 
 ```bash
-export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
+export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
 cd ai-sdk && npm install && OPENAI_API_KEY=<key> npm start
 cd langchain && pip install -r requirements.txt && OPENAI_API_KEY=<key> python main.py
 ```

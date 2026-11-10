@@ -148,3 +148,14 @@ test("without an app bundle, unbrowse app starts the window beside the programs,
   for (let i = 0; i < 50 && !existsSync(said); i++) await new Promise((ok) => setTimeout(ok, 50));
   assert.equal(readFileSync(said, "utf8").trim(), "unbrowse-window");
 });
+
+test("an MCP server that names its agent goes to unb, which reads the key by name: no token on a command line", () => {
+  const bin = mkdtempSync(join(tmpdir(), "unbrowse-bin-"));
+  const said = join(bin, "said");
+  writeFileSync(join(bin, "unb"), `#!/bin/sh\necho "unb $*" > "${said}"\nexit 0\n`, { mode: 0o644 });
+  const env = { ...process.env, UNBROWSE_BIN: bin };
+  delete env.UNBROWSE_AGENT_TOKEN;
+  const r = spawnSync(process.execPath, [cli, "mcp", "--agent", "first"], { env, input: "" });
+  assert.equal(r.status, 0);
+  assert.equal(readFileSync(said, "utf8").trim(), "unb mcp --agent first");
+});
