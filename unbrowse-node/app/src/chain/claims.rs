@@ -718,7 +718,7 @@ pub(crate) async fn epoch_witnessed(p: &impl Provider, settlement: Address) -> R
 /// The latest voucher epoch a witness stood behind on this chain (by its folder), as `epoch_witnessed` last read it.
 static SEEN_EPOCH: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
 
-fn note_seen_epoch(e: u64) {
+pub(crate) fn note_seen_epoch(e: u64) {
     let mut seen = SEEN_EPOCH.locked();
     let here = dir();
     match seen.as_mut() {
