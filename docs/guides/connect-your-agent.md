@@ -52,9 +52,11 @@ Then give Claude Code the skill: a global npm install puts it in `~/.claude/skil
 
 ## Any other MCP client
 
-Point it at `http://127.0.0.1:7788/mcp` with the header `Authorization: Bearer <token>`. A framework that takes an MCP
-server as an object can have it from the SDK: `node.mcpServer()` in TypeScript, `node.mcp_server()` in Python, which
-read `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN` and carry the token (keep it out of logs). Where the agent takes
+Point it at `http://127.0.0.1:7788/mcp` with the header `Authorization: Bearer <token>`. An MCP client sends the token
+to whatever answers there without asking it to prove it is the node, so a process that took the port while the node
+was away would get it; the SDKs and `unb` ask first. A framework that takes an MCP server as an object can have it
+from the SDK: `await node.mcpServer()` in TypeScript, `node.mcp_server()` in Python, which read `UNBROWSE_NODE` and
+`UNBROWSE_AGENT_TOKEN`, check the node's proof, and carry the token (keep it out of logs). Where the agent takes
 skills, copy [`skills/unbrowse`](../../skills/unbrowse) into its skills folder.
 
 ## A script, or a shell

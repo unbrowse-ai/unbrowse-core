@@ -12,6 +12,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from proof_fixture import proof_answer  # noqa: E402
 
 from unbrowse import (  # noqa: E402
     AuthenticationError,
@@ -153,6 +155,14 @@ def answer(method, path, query, headers, body):
 
 class Handler(BaseHTTPRequestHandler):
     def _handle(self):
+        proof = proof_answer(self.path, self.server.server_address[1], agents=(TOKEN, OLD_TOKEN))
+        if proof is not None:
+            data = json.dumps(proof).encode()
+            self.send_response(200)
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         u = urlparse(self.path)
         n = int(self.headers.get("content-length") or 0)
         body = json.loads(self.rfile.read(n)) if n else None
@@ -582,3 +592,62 @@ class ClientTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProofTest(unittest.TestCase):
+    """A token goes only to a listener that proved it holds it: one that took the node's port while it was away never
+    sees it."""
+
+    def impostor(self, answer_proof):
+        heard = []
+
+        class Fake(BaseHTTPRequestHandler):
+            def do_GET(self):
+                heard.append((self.path, self.headers.get("authorization")))
+                out = answer_proof(self.path) if self.path.startswith("/v1/node/proof") else {"agent": "claude", "node": "impostor"}
+                data = json.dumps(out).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_POST = do_GET
+
+            def log_message(self, *a):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}", heard
+
+    def test_a_client_sends_no_token_to_a_listener_that_cannot_prove_the_node(self):
+        from unbrowse import AuthenticationError
+        from unbrowse._proof import node_proof
+
+        answers = [
+            lambda p: {"agents": []},
+            lambda p: {"address": "0x1", "signature": "0x2", "agents": ["00" * 32]},
+            lambda p: {"agents": [parse_qs(urlparse(p).query)["challenge"][0]], "owner": node_proof(TOKEN, 1, bytes(32))},
+            lambda p: "not json at all",
+        ]
+        for answer_proof in answers:
+            base, heard = self.impostor(answer_proof)
+            node = UnbrowseNode(token=TOKEN, base_url=base)
+            with self.assertRaises(AuthenticationError) as e:
+                node.whoami()
+            self.assertIn("token wasn't sent", str(e.exception))
+            with self.assertRaises(AuthenticationError):
+                node.mcp_server()
+            self.assertTrue(heard and all(auth is None for _, auth in heard), heard)
+            self.assertTrue(all(TOKEN not in path for path, _ in heard), "the token is never in an address")
+
+    def test_the_proof_is_the_nodes_own_formula(self):
+        from unbrowse._proof import node_proof, token_key
+
+        # Computed with Rust's sha3 Keccak256, as the node does (unbrowse_core::node_proof, token_key).
+        self.assertEqual(node_proof("tok", 7788, bytes(32)), "1394404167674c857f246c84149229696dc3f4e2d829f893914b4945e032bae9")
+        long = "stub-agent-token-with-a-long-tail-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789-more"
+        self.assertEqual(node_proof(long, 54321, bytes(range(32))), "be38d7653dea6c428244eba22dea9582aca1bce53455685aaa6d62239c1c41f7")
+        self.assertEqual(token_key("tok"), "0d7754b49bec69cd9f8059ca68ae6ccbe9c94d48193c7563570389509a9a4dd6")
