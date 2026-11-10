@@ -130,30 +130,56 @@ jobs:
       # can't show this. Before QA, so its verdict is out of the agent's reach. It has no shell and no file tools, and a
       # failure here doesn't stop QA: the verdict step at the end reads it. On a scratch node of its own: what its sessions
       # learn (a signed-in session teaches a sign-in route) would otherwise answer the checklist's first asks.
-      - name: Tool choice
-        id: choice
+      - name: Tool choice setup
+        id: choice-setup
         if: steps.auth.outputs.ok == 'true'
         continue-on-error: true
-        env:
-          API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           (cd .github/qa && python3 -m unittest test_tool_choice)
-          npm install --silent --prefix "$RUNNER_TEMP/claude-cli" @anthropic-ai/claude-code@2.1.318
-          if [ -n "$API_KEY" ]; then export ANTHROPIC_API_KEY="$API_KEY"; else export CLAUDE_CODE_OAUTH_TOKEN="$OAUTH_TOKEN"; fi
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
           scratch="$RUNNER_TEMP/tc"
           PORT=17820 sh test-banks/popular-sites/scratch-node.sh "$scratch"
-          trap 'kill "$(cat "$scratch/node.pid")" 2>/dev/null || true' EXIT
           echo "::add-mask::$(cat "$scratch/token")"
           printf 'SuperSecretPassword!\n' | env -i HOME="$scratch/home" UNBROWSE_HOME="$scratch/home/node" PATH=/usr/bin:/bin \
             unbrowse-node/target/debug/unbrowse-node vault add the-internet.herokuapp.com tomsmith --stored
           jq -n --arg auth "Bearer $(cat "$scratch/token")" \
             '{mcpServers: {unbrowse: {type: "http", url: "http://127.0.0.1:17820/mcp", headers: {Authorization: $auth}}}}' \
             > "$scratch/mcp.json"
-          python3 .github/qa/tool_choice.py --mcp-config "$scratch/mcp.json" --out "$RUNNER_TEMP/tool-choice" \
-            --claude "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude"
+
+      # Only the pinned CLI process receives a model credential. PR scripts, setup and scoring run in separate steps
+      # without secrets; CLI dependencies are locked in .github/tools/claude-cli and lifecycle scripts are disabled.
+      - name: Run tool choice sessions
+        if: steps.auth.outputs.ok == 'true'
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          cli="$GITHUB_WORKSPACE/.github/tools/claude-cli/node_modules/.bin/claude"
+          out="$RUNNER_TEMP/tool-choice"
+          mkdir -p "$out"
+          while IFS= read -r task; do
+            id=$(jq -r .id <<< "$task")
+            prompt=$(jq -r .prompt <<< "$task")
+            "$cli" -p "$prompt" --output-format stream-json --verbose --strict-mcp-config \
+              --mcp-config "$RUNNER_TEMP/tc/mcp.json" --setting-sources project \
+              --tools WebFetch,WebSearch --allowedTools mcp__unbrowse,WebFetch,WebSearch \
+              --max-turns 12 --max-budget-usd 0.75 --no-session-persistence \
+              > "$out/$id.jsonl" 2>/dev/null || true
+          done < <(jq -c '.tasks[]' .github/qa/tool-choice.json)
+
+      - name: Score tool choice
+        id: choice
+        if: steps.auth.outputs.ok == 'true'
+        continue-on-error: true
+        run: |
+          python3 .github/qa/tool_choice.py --score-only --mcp-config "$RUNNER_TEMP/tc/mcp.json" --out "$RUNNER_TEMP/tool-choice"
           echo "pass=$(jq -r .pass "$RUNNER_TEMP/tool-choice/tool-choice.json")" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/tool-choice/tool-choice.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop tool choice node
+        if: always()
+        run: kill "$(cat "$RUNNER_TEMP/tc/node.pid")" 2>/dev/null || true
 
       - name: QA
         if: steps.auth.outputs.ok == 'true'

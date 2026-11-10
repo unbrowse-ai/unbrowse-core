@@ -205,8 +205,15 @@ at that moment, each signed the same metadata version and npm takes one. When th
 with `other bytes`: rerun its `Sign the update metadata` job, and it signs on top of the halt. When the halt loses, its
 run goes red with the same message: run it again straight away.
 
-**Rotating the root.** Root keys never touch CI. The tested `root-rotate` command makes root 2 with a 2-of-3
-offline threshold, and separate online targets and timestamp keys. On an offline machine, with OpenSSL and Node installed,
+**Rotating the root.** Root keys never touch CI. The node now checks every successor root itself: threshold at least
+two, finite expiry, root keys disjoint from targets/timestamp and the online release key. The built-in root still has
+the release public key as its only root key until the owner generates offline keys and the next release carries their
+public keys in `OFFLINE_ROOT_KEYS` in `update.rs`. Until that release is installed, a thief of the release private key
+can still mint a conforming root 2 with their own two root keys, sign it with the stolen key and those two keys, and
+take over updates. The checks prevent a one-key root and role reuse; they do not turn the current binary's key offline.
+Release builds now fail while `OFFLINE_ROOT_KEYS` is empty, malformed, duplicated, or contains the online release key.
+
+**Owner ceremony before the next release.** On an offline machine, with OpenSSL and Node installed,
 from the reviewed checkout, generate five Ed25519 keys and public ids. Keep the PEM files and backups outside the repo:
 
 ```sh
@@ -223,7 +230,12 @@ done
 cd "$checkout"
 ```
 
-Read the `.hex` ids and run the next commands from the checkout. `release.pem` is the current root-1 private key, held
+Read the `.hex` ids. Before building a release, replace the clearly marked empty `OFFLINE_ROOT_KEYS` constant in
+`unbrowse-node/app/src/update.rs` with the three generated root public ids, as lowercase 64-character hex strings.
+Do not add private keys or invent public keys. The release build's `release_build_requires_configured_offline_root_keys`
+test fails while that constant is empty or a placeholder. Review that the built-in root has exactly those root keys
+and keeps the online key only in targets/timestamp. Then run the release build/tests. Read the ids and continue from the
+checkout. `release.pem` is the current root-1 private key, held
 offline by its owner; GitHub cannot reveal a stored secret. If the owner does not have that key offline, recover it from
 its original key holder before starting the ceremony. The new root file needs root 1's signature and signatures from two
 of its new root keys:
@@ -237,8 +249,8 @@ node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.jso
 node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json "$keydir/root-b.pem"
 ```
 
-The command rejects a threshold below two, key reuse across roles, or the built-in release key in a new role. Review the
-root JSON and signatures offline, commit only `unbrowse-node/updates/root/2.root.json`, and release it so nodes can follow
+The command and node reject a threshold below two, key reuse across roles, or the built-in release key in a new role.
+Review the root JSON and signatures offline, commit only `unbrowse-node/updates/root/2.root.json`, and release it so nodes can follow
 root 2. On a later rotation, the previous root threshold and next root threshold each sign. Do not commit private keys,
 public DER intermediates or temporary files. After root 2 is published, move `UNBROWSE_TARGETS_KEY` and
 `UNBROWSE_TIMESTAMP_KEY` (PEM values) to the protected `release` environment. Keep `UNBROWSE_RELEASE_KEY` only while
@@ -725,7 +737,16 @@ Read from the live services on 30 October 2026.
   move secrets, or configure branch protection. Confirm the live settings with the owner checklist above. The previous
   audit observed `UNBROWSE_RELEASE_KEY` as a repository secret; checked-in code cannot confirm whether it has since
   moved to the environment.
-- **No PyPI publish.** The wheels are attached to the GitHub release only, though the workflow's header says PyPI.
+- **Require the action-pin check in branch protection.** `.github/workflows/ci.yml` runs the SHA-format/composite-action
+  checker; configure its status check as required for protected branches in GitHub settings. The optional
+  `python3 .github/scripts/check-pinned-actions.py --verify-upstream` mode also checks upstream commit existence, but
+  it makes network requests and is not the default CI check.
+- **Package provenance.** The release workflow publishes npm tarballs with `--provenance`; the repo must be configured
+  on npm for trusted publishing as described in §10. Browser add-on packages embed each platform binary's SHA-256,
+  and postinstall checks that value from the npm package before running a GitHub release asset. There is no PyPI
+  publication job: wheels are attached to the GitHub release only. If a PyPI job is added, configure PyPI Trusted
+  Publishing for owner `unbrowse-ai`, repository `unbrowse-core`, workflow `release.yml`, environment `release`, and
+  grant that job `id-token: write`; no PyPI registry token should be added.
 - **v13.4.2 was never published.** Its run built every platform, then `gh release create` got HTTP 500; the latest
   release is v13.4.1.
 - **Root 2 still needs the owner ceremony.** Until root 2 (§2) is signed offline, committed and published, metadata

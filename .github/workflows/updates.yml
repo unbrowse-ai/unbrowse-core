@@ -71,9 +71,6 @@ jobs:
             unbrowse-node/app/src/update.rs
             unbrowse-node/updates
           sparse-checkout-cone-mode: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24.22.2
       - name: Sign
         env:
           ACTION: ${{ inputs.action || 'refresh' }}

@@ -49,31 +49,20 @@ const packageJson = JSON.parse(
 );
 const version = packageJson.version;
 
-// Unbrowse fork: the binary comes from this repository's own release of this version, never upstream's, and only
-// when the release's SHA256SUMS lists its hash. Upstream's releases publish no checksums, so nothing it served could
-// be checked.
+// Unbrowse fork: the binary comes from this repository's own release of this version, never upstream's, and its
+// digest is carried by this npm package rather than another asset from the same release.
 const RELEASE_REPO = 'unbrowse-ai/unbrowse-core';
 const RELEASE_URL = `https://github.com/${RELEASE_REPO}/releases/download/v${version}`;
 const DOWNLOAD_URL = `${RELEASE_URL}/${binaryName}`;
-const SUMS_URL = `${RELEASE_URL}/SHA256SUMS`;
+const PACKAGE_DIGEST = packageJson.unbrowseBrowserSha256;
 
-/**
- * Unbrowse fork: the SHA-256 that `sums` (sha256sum's output) lists for `name`, in lowercase hex, or null when it
- * lists none.
- */
-export function assertDownloadedDigest(bytes, digest) {
+/** Check downloaded bytes against the immutable digest embedded in this npm package's metadata. */
+export function assertPackageBinaryDigest(bytes, packageMetadata) {
+  const digest = packageMetadata?.unbrowseBrowserSha256;
   if (!/^[0-9a-f]{64}$/.test(digest)) throw new Error('Refused: no valid SHA-256 was provided');
   const actual = createHash('sha256').update(bytes).digest('hex');
-  if (actual !== digest) throw new Error(`Refused: its SHA-256 is ${actual}, and the release lists ${digest}`);
+  if (actual !== digest) throw new Error(`Refused: its SHA-256 is ${actual}, and the package carries ${digest}`);
   return actual;
-}
-
-function expectedDigest(sums, name) {
-  for (const line of sums.split(/\r?\n/)) {
-    const m = /^([0-9a-fA-F]{64}) [ *](.+)$/.exec(line.trim());
-    if (m && m[2] === name) return m[1].toLowerCase();
-  }
-  return null;
 }
 
 /**
@@ -122,22 +111,10 @@ function fetchResponse(url) {
   });
 }
 
-/** Unbrowse fork: a small text answer, whole (the release's SHA256SUMS). */
-async function fetchText(url) {
-  const response = await fetchResponse(url);
-  let text = '';
-  for await (const chunk of response) {
-    text += chunk;
-    if (text.length > 1_000_000) throw new Error('the answer is too long to be a checksum list');
-  }
-  return text;
-}
-
 /**
- * Unbrowse fork: the file is kept only when its SHA-256 is `digest`, the one the release lists: anything else (a
- * proxy's page, a file swapped on the way) is refused before it is ever run.
+ * Unbrowse fork: the file is kept only when its SHA-256 matches the digest carried by this npm package.
  */
-async function downloadFile(url, dest, digest) {
+async function downloadFile(url, dest) {
   const part = `${dest}.download${ext}`;
   const response = await fetchResponse(url);
 
@@ -149,7 +126,7 @@ async function downloadFile(url, dest, digest) {
     if (said && got !== said) {
       throw new Error(`Download cut short: got ${got} of ${said} bytes`);
     }
-    assertDownloadedDigest(readFileSync(part), digest);
+    assertPackageBinaryDigest(readFileSync(part), packageJson);
     if (!runs(part)) {
       throw new Error('The downloaded file does not run');
     }
@@ -210,23 +187,16 @@ async function main() {
   }
   console.log(`URL: ${DOWNLOAD_URL}`);
 
-  // The hash first: a release that lists none for this binary is skipped, and nothing unchecked is fetched.
-  let digest = null;
-  let why = '';
-  try {
-    digest = expectedDigest(await fetchText(SUMS_URL), binaryName);
-  } catch (err) {
-    why = ` (${err.message})`;
-  }
-  if (!digest) {
+  // The npm package carries the expected digest, so release assets cannot change both the binary and its checksum.
+  const digest = PACKAGE_DIGEST;
+  if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) {
     return noBinary(
-      `Skipped the native binary: release v${version} of ${RELEASE_REPO} lists no SHA-256 for ${binaryName}${why}, ` +
-        'and a download that cannot be checked is never installed.'
+      `Skipped the native binary: this package carries no valid SHA-256 for ${binaryName}, and an unchecked download is never installed.`
     );
   }
 
   try {
-    await downloadFile(DOWNLOAD_URL, binaryPath, digest);
+    await downloadFile(DOWNLOAD_URL, binaryPath);
 
     console.log(`✓ Downloaded native binary: ${binaryName} (SHA-256 checked)`);
   } catch (err) {
