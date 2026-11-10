@@ -319,7 +319,11 @@ pub fn replay_reseeded(
 /// (`search.site.example` for `www.site.example`) answers a call that says it comes from itself with nothing.
 /// Headers the route itself sets win.
 fn script_shape(step: &Step, url: &url::Url, page: Option<&str>, headers: &mut Vec<(String, String)>) {
-    if step.response_shape.is_none() {
+    // A page is asked for as a page. The learner keeps a page's shape too (to tell it from a wall put in its place),
+    // and a page taken for a script's fetch goes out saying it wants JSON as a cross-origin call — which is what a
+    // search page's own wall answers, in place of the results (aljazeera.com's `/search/<word>`, 2026-11-11: the
+    // same GET from the same transport answered the real page when it asked for one).
+    if step.reads_page || step.response_shape.is_none() {
         return;
     }
     let own = url.origin().ascii_serialization();
@@ -1918,6 +1922,17 @@ mod rekey_tests {
         script_shape(&step, &url, None, &mut own);
         assert!(own.iter().any(|(a, v)| a == "origin" && v == "https://search.video.example"));
         assert!(own.iter().any(|(a, v)| a == "sec-fetch-site" && v == "same-origin"));
+    }
+
+    /// A page is asked for as a page: the search a browser opens is a navigation, and a route that sends it as a
+    /// script's cross-origin fetch gets the site's wall instead of the results (aljazeera.com, 2026-11-11).
+    #[test]
+    fn a_page_is_asked_for_as_a_page() {
+        let step: Step = serde_json::from_value(serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://www.news.example/search/{word}", "needs_browser": false, "response_shape": {}, "reads_page": true, "fields": [] })).unwrap();
+        let url = url::Url::parse("https://www.news.example/search/gaza").unwrap();
+        let mut h = Vec::new();
+        script_shape(&step, &url, Some("https://www.news.example"), &mut h);
+        assert!(h.is_empty(), "a page carries none of a script's shape: {h:?}");
     }
 
     /// A date and a time the call sends are pieces of the date-time the caller gave: replay writes the same piece of

@@ -61,7 +61,7 @@ pancakes`) answered both times with `how: called` and `browser: false`, so they 
 | ebay.de | route kept (`GET /sch/i.html?_nkw={_nkw}`): `kaffeemaschine` answered `called`, `browser: false`, 2188 ms, value present; `antike` needed the browser | `curl` with a full navigation-shaped header set answers **403 Error Page** too: the site refuses this network, not one request shape |
 | ebay.com | route kept (`63ec23462a7652db`): `camera` answered `called` but `browser: true`; `binoculars` fell to `browse` | same 403 to `curl` |
 | ieee.org | route kept (`POST /rest/search`, input `queryText`): the replay answered **418** with the site's bot page | the same POST from `curl` with browser headers answers **200** and the search JSON: the refusal is aimed at the node's browser-shaped TLS, not at the request |
-| aljazeera.com | route kept (`GET /search/{search}`): the replay got a 57-character "search protected by reCAPTCHA" wall | the same URL from `curl` answers 200 with the real page: transport-shaped, like IEEE |
+| aljazeera.com | route kept (`GET /search/{search}`): the replay answers the page itself, a shell whose text is "Search / protected by reCAPTCHA / Loading" | its results are drawn by a `/graphql` call whose query sits in a `variables` JSON the learner keeps as a constant, so the second value cannot ride in it |
 | dailymotion.com | route kept (`POST /v1`, input `search`, the query in the body): the plain call answered **500** | the site's own API answers a plain client with its Cloudflare wall |
 | loc.gov | **Cloudflare Turnstile passed in the browser**: `look` showed "Verify you are human", one click on the checkbox let the page through to loc.gov (503 that minute); a later search learned a route | the plain replay was still refused, so the clearance did not carry to the transport |
 | hilton.com | the walk's page says "SOMETHING WENT WRONG" | the site's own error page for this network |
@@ -87,10 +87,14 @@ pancakes`) answered both times with `how: called` and `browser: false`, so they 
   in that browser learned a route. The plain replay was still refused, which is the clearance not carrying to the
   transport, not the agent failing to solve it.
 - **Three cases moved to browserless:** `www.google.com` (flights), `huawei.com`, `foodnetwork.com`.
-- **Three refusals are aimed at the node's transport, not at the request.** `ieee.org` and `aljazeera.com` answer the
-  node's call with a bot page while the same request from `curl` on the same machine answers 200 with the real
-  content; `dailymotion.com` answers its own API with a 500 to a plain client. A browser-shaped TLS fingerprint is
-  what those sites distrust, and one that imitates a browser is the one shape the node has.
+- **Three refusals are aimed at the node's transport, not at the request.** `ieee.org` answers the node's POST **418**
+  with its bot page while the same POST from `curl` on the same machine answers 200 with the search JSON — and the
+  node's two transports disagree with each other (a headerless probe: plain 418, Chrome-profiled 415), so the site's
+  edge branches on the fingerprint, not the headers. `ebay.de`/`ebay.com` refuse `curl` too.
+- **`aljazeera.com` is not a wall at all.** Its `/search/<word>` page answers 200 to the node's own transport; the page
+  is a shell whose results are drawn by a script (`text`: "Search / protected by reCAPTCHA / Loading"), and the
+  results come from a `/graphql` call whose query rides inside a `variables` JSON the learner keeps as a constant.
+  Replaying that page is answered; getting the results needs the body's query bound as an input.
 - **Four cases cannot pass as written.** `vivo.com.cn` and `chase.com` carry the bank's own note that the URL is a
   404 page; `service.gov.uk` does not resolve; `lazada.com`'s URL 404s.
 - **Two cases are network refusals.** `ebay.de`, `ebay.com`, `hbo.com`, `opentable.sg`, `reddit.com` refuse a plain
