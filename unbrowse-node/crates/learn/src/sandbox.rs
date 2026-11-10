@@ -2010,10 +2010,20 @@ fn probe(program: &str) -> Option<Confined> {
     held.ok().map(|()| c)
 }
 
-/// Whether this platform has an operating-system layer the node can put a runtime under: macOS (`sandbox-exec`) and
-/// Linux (landlock with a seccomp filter). Elsewhere there is none to show holding, and page code doesn't run.
+/// Whether this platform has an operating-system layer the node can put a runtime under.
 fn os_layer_exists() -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux")) && (!cfg!(target_os = "macos") || std::path::Path::new("/usr/bin/sandbox-exec").is_file())
+    os_layer_on(std::env::consts::OS, std::path::Path::new("/usr/bin/sandbox-exec").is_file())
+}
+
+/// The platforms with an operating-system layer: macOS (with `sandbox-exec`) and Linux (landlock with a seccomp
+/// filter). Anywhere else, Windows included, there is none to show holding, no hard CPU or memory limit either, and
+/// page code doesn't run: the step goes to the browser, however well the runtime's own model holds there.
+fn os_layer_on(platform: &str, sandbox_exec: bool) -> bool {
+    match platform {
+        "macos" => sandbox_exec,
+        "linux" => true,
+        _ => false,
+    }
 }
 
 /// The shared libraries the runtime loads, as it reports them itself (no page code runs for this): a runtime a
@@ -4010,5 +4020,19 @@ mod tests {
         }
         assert_ne!(mach_probe(&c), Mach::Allowed, "the profile alone refuses a mach service lookup");
         assert!(!home.join(".unbrowse-sandbox-probe").exists());
+    }
+
+    /// A platform with no operating-system layer runs no page code, whatever its runtime's own model says: Windows has
+    /// none (and no hard CPU or memory limit), and a macOS without `sandbox-exec` has none either.
+    #[test]
+    fn a_platform_with_no_os_layer_runs_no_page_code() {
+        assert!(!os_layer_on("windows", true));
+        assert!(!os_layer_on("freebsd", true));
+        assert!(!os_layer_on("macos", false));
+        assert!(os_layer_on("macos", true) && os_layer_on("linux", false));
+        let mut p = held_everywhere();
+        p.os_alone = None;
+        let refused = layers_hold(&p).expect_err("no operating-system layer, no page code");
+        assert!(refused.contains("no operating-system layer"), "{refused}");
     }
 }
