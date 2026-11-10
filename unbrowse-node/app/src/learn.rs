@@ -2135,10 +2135,25 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let (Some(c), false) = (view.candidates.iter().find(|c| c.index == i), noise) else { continue };
         let e = &trace.exchanges[i];
         let h = holding_of(e, &fields, query_values);
-        if h.has_shapes()
-            && (!h.covered.is_empty() || answers_goal(e, c, goal, query_values))
-            && fails_goal(e, goal, &view.url, query_values, &landed(trace), trace).is_none()
-            && shows_nothing(e, &shown, &view.site, query_values).is_none()
+        let shapes = h.has_shapes();
+        let covered = !h.covered.is_empty();
+        let answers = shapes && (covered || answers_goal(e, c, goal, query_values));
+        let fails = fails_goal(e, goal, &view.url, query_values, &landed(trace), trace);
+        let nothing = shapes.then(|| shows_nothing(e, &shown, &view.site, query_values)).flatten();
+        // Why a call the score likes never reaches the ranking: the gate's four answers, for the owner's debugging.
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() && !(answers && fails.is_none() && nothing.is_none()) {
+            eprintln!(
+                "   [held] {} {} {} score {score:.1}: shapes={shapes} covered={covered} answers={answers} fails={} nothing={}",
+                c.method,
+                c.host,
+                c.path.chars().take(60).collect::<String>(),
+                fails.as_deref().unwrap_or("-"),
+                nothing.as_deref().unwrap_or("-")
+            );
+        }
+        if answers
+            && fails.is_none()
+            && nothing.is_none()
         {
             held.push((h, score, i, reasons));
         }
