@@ -190,9 +190,20 @@ local proxy for a pinned site: the proxy resolves names under the node's own rul
 nothing about what it does to the account: a GET can sign the owner out or unsubscribe them. So a route this node didn't
 learn sends none of the owner's session (no cookie, no token, no page storage of theirs) until the owner allows that
 route to act in their session on its site. The owner is asked once per route, in the owner dialog, which no agent or
-local process answers (`run::owner_session_for`). The yes is kept in `shared-sessions.json` under a hash of the body's
-content identifier and the graph the route runs, so another version or a heal is asked about again. A no runs the route
-with none of the owner's session. A route that could use no session (the owner holds none for its site, and none of its
+local process answers (`run::owner_session_for`). The yes is kept in `shared-sessions.json` under
+`client::consent_digest`: a hash of the body's content identifier and the graph the route runs. It holds for that graph
+only. The client measures the graph again whenever a run would be handed the owner's session
+(`RouteClient::owner_material_for`). A chain a heal rebuilt, or any graph but the consented one or its target alone,
+runs with none of the owner's session and is asked about again on the next call. A no runs the route with none of the
+owner's session.
+
+The question shows the route whole or not at all (`run::consent_question`). It lists every distinct request (method,
+host, path), each value it sends and where that value comes from, fixed values in full (body-template leaves included),
+and which requests carry a body. It says the session the site sets during the call goes along too. It is plain ASCII:
+controls, bidirectional and invisible marks and non-ASCII letters are written as code points, and hosts appear in their
+`xn--` form. A route with more than 12 distinct requests, more than 16 values in a request, a value over 80 characters,
+or a question over 6000 characters isn't asked about, and runs with none of the owner's session. A stranger's route
+also sends nothing off its own site, whatever it was allowed. A route that could use no session (the owner holds none for its site, and none of its
 steps names a session value or is answered with a cookie) isn't asked about.
 
 Nor does it carry a session it made for itself without that yes. A cookie or token the site sets during the call
