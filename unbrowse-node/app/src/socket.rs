@@ -76,6 +76,10 @@ async fn speak(s: &SocketRoute, frame: &str, sent: &[String]) -> Result<serde_js
     let word = crate::learn::frame_kind(&s.frame);
     let mut req = s.url.as_str().into_client_request().map_err(|e| Unspoken::unsent(format!("the socket's address: {e}")))?;
     let host = req.uri().host().unwrap_or_default().to_string();
+    // A site where a card sits in a checkout is sent nothing, a socket's frame included (`unbrowse_learn::hold`).
+    if let Some(why) = crate::browse::card_holds_host(&host) {
+        return Err(Unspoken::unsent(why));
+    }
     for (k, v) in &s.headers {
         if let (Ok(k), Ok(v)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
             req.headers_mut().insert(k, v);

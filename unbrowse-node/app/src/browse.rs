@@ -270,6 +270,7 @@ fn browser_gone(site: &str) {
     TABS.locked().retain(|h| h.site != site);
     GOALS.locked().retain(|(s, ..)| s != site);
     LAST.locked().retain(|(_, s)| s != site);
+    forget_approvals(site, None);
     scripts_closed(site, None);
 }
 
@@ -1337,9 +1338,10 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
     }
     excluded(&settings, &site)?;
     let tab = tab_of(session);
-    // A card in the page, or one the owner is deciding on: what the form sends, and sending it, are theirs.
-    if session != HEAL {
-        no_change_where_a_card_sits(&site, &tab, args)?;
+    // A card in a page of the site, or one the owner is deciding on: the payment is theirs, and only what is proven
+    // to reach no page goes, from any session, the node's own heal included (`card_gate`).
+    if let Some(answer) = card_gate(&site, &tab, args)? {
+        return Ok(answer);
     }
     // The script's mark goes on before the holds are read, and a fill holds the page before it reads the marks
     // (`held_then_typed`), so of a script and a fill sent at once one always sees the other: never a script that ran
@@ -1476,6 +1478,7 @@ fn close(site: &str, tab: &str) -> Result<Said, String> {
             let out = Said::of(run(site, None, &["tab", "close", tab])?);
             if out.ok {
                 TABS.locked().retain(|h| !(h.site == site && h.tab == tab));
+                forget_approvals(site, Some(tab));
                 scripts_closed(site, Some(tab));
                 return Ok(Said { out: format!("Closed this session's tab. {site}'s browser stays open for the other sessions browsing it."), ..out });
             }
@@ -1550,7 +1553,9 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     }
     excluded(&settings, &site)?;
     no_secret_after_a_script(&site, &tab)?;
-    no_change_where_a_card_sits(&site, &tab, args)?;
+    if site_holds_a_card(&site) {
+        return Err(CARD_IS_THE_OWNERS.into());
+    }
     let target = &args[1];
     let page = run(&site, Some(&tab), &["get", "url"])?;
     let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
@@ -1614,7 +1619,7 @@ fn checked_field(said: &serde_json::Value) -> Result<serde_json::Value, String> 
 
 /// Tabs where paying with a card is the owner's: an approval is being asked for or is live there, (site, tab, until).
 /// From the moment the node asks until the approval lapses, nothing an agent sends may change or submit that tab's
-/// page (`no_change_where_a_card_sits`), so neither a request sent while the dialog is open nor one sent after the
+/// page (`card_gate`), so neither a request sent while the dialog is open nor one sent after the
 /// owner's yes can change what they approved. Kept in memory: an approval doesn't outlive the node.
 static CARD_LOCKS: Mutex<Vec<(String, String, u64)>> = Mutex::new(Vec::new());
 
@@ -1637,16 +1642,105 @@ pub(crate) fn unlock_card(lock: &(String, String, u64)) {
     }
 }
 
-fn card_locked(site: &str, tab: &str) -> bool {
+/// Whether any tab of `site`'s browser is locked for a card.
+fn card_locked_on(site: &str) -> bool {
     let now = store::now();
-    CARD_LOCKS.locked().iter().any(|(s, t, u)| s == site && t == tab && *u > now)
+    CARD_LOCKS.locked().iter().any(|(s, _, u)| s == site && *u > now)
 }
 
-/// Whether a command leaves a page's form and its submission as they are: it reads the page, waits on it without a
-/// script of the agent's, scrolls or points at it, or closes the tab. Anything else (a fill, a key, a choice, a
-/// click, a script, a navigation, an upload) may change what the form sends or send it.
-fn leaves_the_form(args: &[String]) -> bool {
-    matches!(args.first().map(String::as_str), Some("snapshot" | "get" | "is" | "wait" | "scroll" | "scrollintoview" | "hover" | "focus" | "screenshot" | "close")) && !runs_script(args)
+/// What an agent may still ask of a site while a card sits in one of its pages, or the owner is deciding on one: the
+/// commands proven to send the page no event and run no script in it. Closing the tab (the owner's page then goes),
+/// and the address and title of the agent's tab, which the node answers itself from the browser's own list of its
+/// tabs, not by asking the page. Everything else is refused, a command named tomorrow included: a read the browser
+/// makes by running script in the page (a snapshot, a text, a check), a focus, a hover, a scroll, a key or a wait
+/// can each set off a handler the page armed to change the order or submit it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardSafe {
+    Close,
+    Url,
+    Title,
+}
+
+/// The command `args` is, if it is one [`CardSafe`] names exactly, flags and all.
+fn card_safe(args: &[String]) -> Option<CardSafe> {
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["close"] => Some(CardSafe::Close),
+        ["get", "url"] => Some(CardSafe::Url),
+        ["get", "title"] => Some(CardSafe::Title),
+        _ => None,
+    }
+}
+
+/// The document `tab` of `site`'s browser shows, asked without waiting behind the agents' commands.
+fn document_now(site: &str, tab: &str) -> Option<String> {
+    let said = send_now(site, serde_json::json!({ "id": format!("document-{}", store::now()), "action": "document", "tab": tab }), ASK_WAIT).ok()?;
+    said.get("document").and_then(|d| d.as_str()).filter(|d| !d.is_empty()).map(|d| format!("document:{d}"))
+}
+
+/// Whether a card sits in a page of `site`'s browser, or the owner is deciding on one there: any tab of it showing the
+/// document a card went into, or a page at that address. Read from the browser each time. Fails closed: a browser in
+/// doubt, one whose tabs can't be listed, or a tab whose document can't be named, holds one.
+pub(crate) fn site_holds_a_card(site: &str) -> bool {
+    if card_locked_on(site) || in_doubt(site) {
+        return true;
+    }
+    if !PLACES.locked().iter().any(|p| p.site == site && p.name.starts_with("vault:card:")) {
+        return false;
+    }
+    let Some(tabs) = tabs(site) else { return true };
+    tabs.iter().any(|t| {
+        let label = t["label"].as_str().unwrap_or_default();
+        card_sits_at(site, document_now(site, label).as_deref(), t["url"].as_str().unwrap_or_default())
+    })
+}
+
+/// The rule every agent command on `site` crosses, from any session and any tab, the node's own heal included: while
+/// a card sits in a page of the site, or the owner is deciding on one, only what [`card_safe`] names goes. `Ok(None)`:
+/// the command goes on to the browser. `Ok(Some(answer))`: the node answered it itself, from the browser's own list of
+/// its tabs. `Err`: refused, nothing sent.
+fn card_gate(site: &str, tab: &str, args: &[String]) -> Result<Option<String>, String> {
+    if !site_holds_a_card(site) {
+        return Ok(None);
+    }
+    let answer = |field: &str| tab_info(site, tab).and_then(|t| t[field].as_str().map(String::from)).map(|v| Some(unsaid(site, v))).ok_or_else(|| CARD_IS_THE_OWNERS.to_string());
+    match card_safe(args) {
+        Some(CardSafe::Close) => Ok(None),
+        Some(CardSafe::Url) => answer("url"),
+        Some(CardSafe::Title) => answer("title"),
+        None => Err(CARD_IS_THE_OWNERS.into()),
+    }
+}
+
+/// Refuses, before anything else runs, a command [`card_gate`] would refuse on `site`: the caller does nothing of its
+/// own in the site's pages first.
+pub(crate) fn refuse_where_a_card_sits(site: &str, args: &[String]) -> Result<(), String> {
+    if card_safe(args).is_none() && site_holds_a_card(site) {
+        return Err(CARD_IS_THE_OWNERS.into());
+    }
+    Ok(())
+}
+
+/// Why a request the node would send to `host` waits (`unbrowse_learn::hold`): a card sits in a page of its site, or
+/// the owner is deciding on one. The payment is theirs to submit, so no route, heal, shared route or signing page of
+/// the node's reaches the site meanwhile.
+pub fn card_holds_host(host: &str) -> Option<String> {
+    let site = site_of(host);
+    // The checkout's own site, and every site whose frame the checkout page holds (a payment provider's): a payment on
+    // that page may be confirmed through either.
+    let checkouts: Vec<String> = CARD_APPROVALS
+        .locked()
+        .iter()
+        .filter(|a| a.approved.frames.iter().any(|f| url::Url::parse(f).ok().and_then(|u| u.host_str().map(site_of)).as_deref() == Some(site.as_str())))
+        .map(|a| a.browser.clone())
+        .collect();
+    let held = site_holds_a_card(&site) || checkouts.iter().any(|b| site_holds_a_card(b));
+    held.then(|| format!("a card is in a checkout on {site}, or the owner is deciding on one, so the node sends {site} nothing until the owner has submitted it or the tab is closed"))
+}
+
+/// Sets [`card_holds_host`] as the rule every request the node sends crosses. Once a process is enough.
+pub fn hold_requests_where_a_card_sits() {
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| unbrowse_learn::hold::set(card_holds_host));
 }
 
 /// Whether a card the node typed may sit in the page `tab` shows (the browser's name for its document, `None` when it
@@ -1665,140 +1759,128 @@ fn card_sits_at(site: &str, document: Option<&str>, now: &str) -> bool {
     places.iter().any(|p| place_of(&p.page) == place_of(d) || (!now.is_empty() && (place_of(&p.page) == place_of(now) || place_of(&p.at) == place_of(now))))
 }
 
-/// What an agent hears when a card is in the page, or the owner is deciding on one.
-pub(crate) const CARD_IS_THE_OWNERS: &str = "a card is in this page, or the owner is deciding whether to pay with one here: the node sends nothing that could change the order or submit it, since what the owner approved is the page as they saw it. Fill every other field before the card. To pay, ask_owner \"submit the payment\": the owner checks the order on the live page and submits it themselves. To leave the checkout, close this tab";
-
-/// Refuses a command that could change or submit the form of a page a card sits in, or of a tab whose card approval is
-/// being asked or is live: the action that sends a filled card is the owner's. Reads, waits, scrolls and close go.
-fn no_change_where_a_card_sits(site: &str, tab: &str, args: &[String]) -> Result<(), String> {
-    if leaves_the_form(args) {
-        return Ok(());
-    }
-    if card_locked(site, tab) {
-        return Err(CARD_IS_THE_OWNERS.into());
-    }
-    let any = in_doubt(site) || PLACES.locked().iter().any(|p| p.site == site && p.name.starts_with("vault:card:"));
-    if !any {
-        return Ok(());
-    }
-    let document = document_of(site, tab);
-    let now = run(site, Some(tab), &["get", "url"]).ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    if card_sits_at(site, document.as_deref(), &now) {
-        return Err(CARD_IS_THE_OWNERS.into());
-    }
-    Ok(())
-}
+/// What an agent hears when a card is in a page of the site, or the owner is deciding on one.
+pub(crate) const CARD_IS_THE_OWNERS: &str = "a card is in a checkout on this site, or the owner is deciding whether to pay with one: the payment is theirs to submit, so the node runs nothing on the site that could reach the page (every command but get url, get title and close is refused, a snapshot and a scroll included) and sends the site no route. Fill every other field before the card. To pay, ask_owner \"submit the payment\": the owner checks the order on the live page and submits it themselves. To leave the checkout, close the tab";
 
 /// The card field a command fills, if it is `fill <target> vault:card:…`.
 pub fn card_fill(args: &[String]) -> Option<crate::vault::CardRef> {
     (args.len() == 3 && args[0] == "fill").then(|| crate::vault::CardRef::parse(&args[2])).flatten()
 }
 
-/// The owner's yes to paying with one card on one checkout page: bound to the site, the card, the asking session, the
-/// document the browser shows (its own name for it, which only a new load changes) and a digest of that page's form
-/// as it was when the owner was asked. One yes covers the card's fields in that document; the first fill also needs
-/// the form as it was, so nothing swapped while the owner decided. It is anti-swap only: the order itself is checked
-/// by the owner, who submits it (`no_change_where_a_card_sits`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CardApproval { site: String, label: String, session: String, document: String, form: String, filled: bool, first_by: u64, until: u64 }
+/// The owner's yes to paying with one card on one checkout page, and what they were shown there: the page as the
+/// browser measured it (`checkout::measure`, over its own protocol, never by script in the page) once the tab was
+/// locked and before they were asked, and again after they answered. Every fill of the card's fields measures the page
+/// again and goes in only while it reads as approved, the card's own fields aside (`checkout::same_order`); the
+/// hand-off to the owner to submit does the same. The yes lives for one fill sequence; the record of what was approved
+/// lives as long as the tab, so the hand-off can still be held to it.
+#[derive(Clone, Debug)]
+struct CardApproval {
+    /// The browser the checkout is in, and the site the page is on.
+    browser: String,
+    site: String,
+    label: String,
+    session: String,
+    approved: crate::checkout::Measured,
+    /// The controls of this page the node filled from the card, and what went in (`checkout::filled_by`).
+    typed: Vec<crate::checkout::CardControl>,
+    filled: bool,
+    first_by: u64,
+    until: u64,
+}
 
 static CARD_APPROVALS: Mutex<Vec<CardApproval>> = Mutex::new(Vec::new());
 
-/// How long an owner's yes to paying with a card on a page lives, in seconds: long enough to fill the card's fields.
-pub(crate) const CARD_APPROVAL_LIFE: u64 = 300;
-/// How soon after the yes the first field must go in, while the form is still the one the owner was shown.
-const CARD_FIRST_FILL: u64 = 30;
+/// How long an owner's yes to paying with a card on a page lives, in seconds: one fill sequence of the card's fields.
+pub(crate) const CARD_APPROVAL_LIFE: u64 = 60;
+/// How soon after the yes the first field must go in.
+const CARD_FIRST_FILL: u64 = 20;
 
-/// Notes the owner's yes to paying with card `label` on `site`'s checkout `document`, whose form read `form`.
-pub fn approve_card(site: &str, label: &str, session: &str, document: &str, form: &str) {
+/// Notes the owner's yes to paying with card `label` on `site`'s checkout, as it was measured in `approved`.
+pub fn approve_card(browser: &str, site: &str, label: &str, session: &str, approved: crate::checkout::Measured) {
     let now = store::now();
     let mut approvals = CARD_APPROVALS.locked();
-    approvals.retain(|a| !(a.site == site && a.label == label && a.session == session) && a.until > now);
-    approvals.push(CardApproval { site: site.into(), label: label.into(), session: session.into(), document: document.into(), form: form.into(), filled: false, first_by: now + CARD_FIRST_FILL, until: now + CARD_APPROVAL_LIFE });
+    approvals.retain(|a| !(a.site == site && a.label == label && a.session == session && a.approved.document == approved.document));
+    approvals.push(CardApproval { browser: browser.into(), site: site.into(), label: label.into(), session: session.into(), approved, typed: Vec::new(), filled: false, first_by: now + CARD_FIRST_FILL, until: now + CARD_APPROVAL_LIFE });
 }
 
-/// Whether the owner already said yes to card `label` in `document`, so a fill of another of its fields asks nothing.
+/// Whether a live yes covers card `label` in `document`, so a fill of another of its fields asks nothing.
 pub fn card_approved_here(site: &str, label: &str, session: &str, document: &str) -> bool {
     let now = store::now();
-    CARD_APPROVALS.locked().iter().any(|a| a.site == site && a.label == label && a.session == session && a.document == document && a.until > now && (a.filled || a.first_by > now))
+    CARD_APPROVALS.locked().iter().any(|a| a.site == site && a.label == label && a.session == session && a.approved.document == document && a.until > now && (a.filled || a.first_by > now))
 }
 
-/// Takes the owner's yes for a fill of card `label` into `document`, whose form reads `form` now: the document they
-/// approved, and for the first fill the form as they were shown it. False for anything else.
-fn take_card_approval(site: &str, label: &str, session: &str, document: &str, form: &str) -> bool {
-    let now = store::now();
-    let mut approvals = CARD_APPROVALS.locked();
-    approvals.retain(|a| a.until > now);
-    let Some(a) = approvals.iter_mut().find(|a| a.site == site && a.label == label && a.session == session && a.document == document) else { return false };
-    if !a.filled && (a.form != form || a.first_by <= now) {
-        return false;
+/// Takes the owner's yes for one fill of card `label` into the page measured as `now`: a live yes for that very
+/// document, and every control reading as approved, the fields this card already filled aside.
+fn take_card_fill(site: &str, label: &str, session: &str, now: &crate::checkout::Measured) -> Result<(), String> {
+    let t = store::now();
+    let approvals = CARD_APPROVALS.locked();
+    let a = approvals
+        .iter()
+        .find(|a| a.site == site && a.label == label && a.session == session && a.approved.document == now.document && a.until > t && (a.filled || a.first_by > t))
+        .ok_or("the owner hasn't approved paying with this card on this page, or their yes lapsed: use the node's agent API, which asks them again")?;
+    let typed: Vec<crate::checkout::CardControl> = approvals.iter().filter(|o| o.session == session && o.approved.document == now.document).flat_map(|o| o.typed.clone()).collect();
+    crate::checkout::same_order(&a.approved, now, &typed)
+}
+
+/// Notes the controls a fill of card `label` into `document` made the card's (`checkout::filled_by`).
+fn note_card_typed(site: &str, label: &str, session: &str, document: &str, filled: Vec<crate::checkout::CardControl>) {
+    if let Some(a) = CARD_APPROVALS.locked().iter_mut().find(|a| a.site == site && a.label == label && a.session == session && a.approved.document == document) {
+        a.filled = true;
+        a.typed.extend(filled);
     }
-    a.filled = true;
-    true
 }
 
-/// The document `session`'s tab of `site`'s browser shows, as the browser names it. A browser that can't say gets no
-/// card: the approval has nothing to bind to.
-pub fn checkout_document(site: &str, session: &str) -> Result<String, String> {
-    document_of(site, &tab_of(session)).ok_or_else(|| "the node's browser can't name the checkout page it shows, so it fills no card there: update the browser (unbrowse browser install)".into())
-}
-
-/// What the page's form is, as a digest: every form's action and method, and every control's kind, name, id, value,
-/// choice and state (a hidden field's too), in the page and in every frame inside it the page itself can read; a frame
-/// it can't read (another origin) by its address. Read by the node in the page, which hands back only the digest, never
-/// a value. Unlike the page's text, a countdown or a rotating banner doesn't change it, and an amount typed into a
-/// field, a quantity chosen, or a form sent elsewhere does.
-pub fn checkout_form(site: &str, session: &str) -> Result<String, String> {
-    let out = run(site, Some(&tab_of(session)), &["eval", FORM_DIGEST])?;
-    let said = String::from_utf8_lossy(&out.stdout).trim().trim_matches('"').to_string();
-    if !out.status.success() || said.len() != 32 || !said.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("could not read the checkout's form".into());
+/// Whether the page `session`'s tab of `browser` shows, measured as `now`, may be handed to the owner to submit:
+/// every card approved there finds it as approved, the card's own fields aside. `Ok(false)` when no card was approved
+/// in this document.
+fn as_approved_for_the_owner(browser: &str, session: &str, now: &crate::checkout::Measured) -> Result<bool, String> {
+    let approvals = CARD_APPROVALS.locked();
+    let here: Vec<&CardApproval> = approvals.iter().filter(|a| a.browser == browser && a.session == session && a.approved.document == now.document).collect();
+    if here.is_empty() {
+        return Ok(false);
     }
-    Ok(said)
+    let typed: Vec<crate::checkout::CardControl> = here.iter().flat_map(|a| a.typed.clone()).collect();
+    for a in &here {
+        crate::checkout::same_order(&a.approved, now, &typed)?;
+    }
+    Ok(true)
 }
 
-/// The script [`checkout_form`] runs: it reads the form controls of the page and its readable frames and returns two
-/// 64-bit digests of them, in hex.
-const FORM_DIGEST: &str = r#"(() => {
-  const parts = [];
-  const seen = new Set();
-  const walk = (doc, at) => {
-    if (!doc || seen.has(doc)) return;
-    seen.add(doc);
-    for (const f of Array.from(doc.forms)) parts.push(['form', at, f.getAttribute('action') || '', (f.getAttribute('method') || '').toLowerCase(), f.id || '', f.getAttribute('name') || '']);
-    for (const el of Array.from(doc.querySelectorAll('input,select,textarea,button'))) {
-      const chosen = el.tagName === 'SELECT' ? Array.from(el.options).filter(o => o.selected).map(o => o.value).join('') : (el.value || '');
-      parts.push(['c', at, el.tagName, el.type || '', el.getAttribute('name') || '', el.id || '', chosen, el.checked ? '1' : '0', el.disabled ? '1' : '0', el.getAttribute('formaction') || '', el.form ? (el.form.getAttribute('action') || '') : '']);
-    }
-    Array.from(doc.querySelectorAll('iframe,frame')).forEach((fr, i) => {
-      let inner = null;
-      try { inner = fr.contentDocument; } catch (e) { inner = null; }
-      if (inner) walk(inner, at + '/' + i); else parts.push(['frame', at + '/' + i, fr.src || '']);
-    });
-  };
-  walk(document, '0');
-  const text = JSON.stringify(parts);
-  const digest = (seed) => {
-    let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed;
-    for (let i = 0; i < text.length; i++) { const ch = text.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); }
-    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-    return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
-  };
-  return digest(1) + digest(2);
-})()"#;
+/// Forgets what the owner approved in `browser` (in its tab `tab`, or in all of it): the page it was on is gone.
+fn forget_approvals(browser: &str, tab: Option<&str>) {
+    CARD_APPROVALS.locked().retain(|a| !(a.browser == browser && tab.is_none_or(|t| tab_of(&a.session) == t)));
+}
 
-/// The site of the page `session`'s tab of `site`'s browser shows, if it came over https: the only page a card goes
-/// into.
-pub fn checkout_site(site: &str, session: &str) -> Result<(String, String), String> {
-    let page = run(site, Some(&tab_of(session)), &["get", "url"])?;
-    let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
-    let u = url::Url::parse(&page).map_err(|_| "open the checkout page first")?;
-    let host = u.host_str().ok_or("open the checkout page first")?;
+/// The page `session`'s tab of `site`'s browser shows, measured by the browser (`checkout::measure`), with the site
+/// it is on and its address, if it came over https: the only page a card goes into.
+pub fn checkout_of(site: &str, session: &str) -> Result<(String, String, crate::checkout::Measured), String> {
+    let measured = crate::checkout::measure(site, &tab_of(session))?;
+    let u = url::Url::parse(&measured.url).map_err(|_| "open the checkout page first")?;
+    let host = u.host_str().ok_or("open the checkout page first")?.to_string();
     if u.scheme() != "https" {
         return Err(format!("this page is on {}://{host}: a card goes only into a page that came over https", u.scheme()));
     }
-    Ok((site_of(host), page))
+    Ok((site_of(&host), measured.url.clone(), measured))
+}
+
+/// Holds the page `session`'s tab shows to what the owner approved before it is handed to them to submit: a page a
+/// card sits in goes to the owner only while every control reads as they approved it, the card's fields aside. A
+/// page whose card the node has no approval for (it restarted since) isn't handed over: the agent closes it and the
+/// checkout starts again. A tab with no card in it goes as any other.
+pub fn as_approved_to_hand_over(site: &str, session: &str) -> Result<(), String> {
+    let any = in_doubt(site) || card_locked_on(site) || PLACES.locked().iter().any(|p| p.site == site && p.name.starts_with("vault:card:"));
+    if !any {
+        return Ok(());
+    }
+    let now = crate::checkout::measure(site, &tab_of(session))?;
+    match as_approved_for_the_owner(site, session, &now) {
+        Ok(true) => Ok(()),
+        Ok(false) if card_sits_at(site, Some(&now.document), &now.url) => {
+            Err("a card is in this page, and the node no longer has what the owner approved for it (it restarted since), so it doesn't hand the page over: close this tab and start the checkout again".into())
+        }
+        Ok(false) => Ok(()),
+        Err(why) => Err(format!("{why}: the page isn't handed to the owner. Close this tab and start the checkout again")),
+    }
 }
 
 /// Fills a card field from the vault into `target`, for `who`, once the owner approved this exact field fill. The node types the value itself, and only into a field
@@ -1819,8 +1901,8 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
     excluded(&settings, &site)?;
     no_secret_after_a_script(&site, &tab)?;
     let target = &args[1];
-    let (on, page) = checkout_site(&site, session)?;
-    let document = checkout_document(&site, session)?;
+    let (on, page, before) = checkout_of(&site, session)?;
+    let document = before.document.clone();
     let keep = crate::vault_keep(Ok(keys))?;
     let value = crate::vault::card_value(&keep, &r, settings.keep_card_codes)?;
     // The number, code and expiry go in under their reference, so the walk record and every request after say it
@@ -1848,12 +1930,10 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
         // As for a login (`held_then_typed`): read the marks again now the page is held.
         no_secret_after_a_script(&site, &tab)?;
     }
-    // Read once the page is held: from here nothing an agent sends changes it, and the first fill needs it as the owner
-    // was shown it.
-    let form = checkout_form(&site, session)?;
-    if !take_card_approval(&on, &r.label, session, &document, &form) {
-        return Err(format!("the owner hasn't approved paying with {} on this page of {on}, or its form changed since: use the node's agent API, which asks them", r.shown()?));
-    }
+    // Measured again once the page is held, right before the value goes in: the same document, and every control as
+    // the owner approved it, the fields this card already filled aside.
+    let (_, _, now) = checkout_of(&site, session)?;
+    take_card_fill(&on, &r.label, session, &now).map_err(|why| format!("{why}: nothing was filled ({} on {on})", r.shown().unwrap_or_default()))?;
     let sent = send(&site, cmd).and_then(|said| if checks { checked_field(&said) } else { Ok(said) });
     store::log_activity(&Activity {
         at: store::now(),
@@ -1868,6 +1948,10 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
         note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
     });
     sent?;
+    // Which control the value went into, read from the browser: the one the next fill and the hand-off let differ. A
+    // page that can't be measured now notes none, and the next comparison fails closed.
+    let filled = checkout_of(&site, session).map(|(_, _, after)| crate::checkout::filled_by(&now, &after, &value, r.field.is_secret())).unwrap_or_default();
+    note_card_typed(&on, &r.label, session, &document, filled);
     browsed(session, &site);
     in_front(&site, session);
     // What a request carries of this typing: the reference for a named field, the value itself for the others.
@@ -3085,7 +3169,6 @@ mod tests {
     /// waits, scrolls and close go. A page the card isn't in is the agent's again.
     #[test]
     fn an_agent_cannot_change_or_submit_a_checkout_after_a_card_is_filled() {
-        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
         keep_place("pay.example", "vault:card:visa:number", "document:P1", "https://pay.example/checkout?cart=1");
         assert!(card_sits_at("pay.example", Some("document:P1"), "https://pay.example/checkout?cart=1"), "the document the card went into");
         assert!(card_sits_at("pay.example", Some("document:P1"), "https://pay.example/review"), "the same document, moved by pushState");
@@ -3093,46 +3176,93 @@ mod tests {
         assert!(card_sits_at("pay.example", None, "https://pay.example/thanks"), "a document the browser can't name");
         assert!(!card_sits_at("pay.example", Some("document:P3"), "https://pay.example/thanks"), "the page the payment led to");
         assert!(!card_sits_at("plain.example", None, "https://plain.example/"), "a site no card went into");
-        // A login held on a site is no card: its page's form is the agent's.
         keep_place("login.example", "vault:login.example:me", "document:L1", "https://login.example/");
-        assert!(!card_sits_at("login.example", Some("document:L1"), "https://login.example/"));
-        for changes in [
-            &["fill", "@amount", "990"][..],
-            &["type", "@amount", "9"],
-            &["select", "@qty", "99"],
-            &["check", "@tip"],
-            &["uncheck", "@insurance"],
-            &["click", "@pay"],
-            &["dblclick", "@pay"],
-            &["press", "Enter"],
-            &["upload", "@file", "/tmp/x"],
-            &["find", "role", "button", "click", "--name", "Pay"],
-            &["eval", "document.forms[0].submit()"],
-            &["wait", "--fn", "document.forms[0].submit()"],
-            &["open", "https://pay.example/pay?amount=990"],
-            &["reload"],
-            &["back"],
-        ] {
-            assert!(!leaves_the_form(&args(changes)), "{changes:?} could change or submit the order");
+        assert!(!card_sits_at("login.example", Some("document:L1"), "https://login.example/"), "a login held is no card");
+        // A site with a card held whose browser isn't running (or whose tabs can't be listed) holds it: fails closed.
+        assert!(site_holds_a_card("pay.example"));
+        assert!(!site_holds_a_card("plain.example"));
+    }
+
+    /// Default-deny at the one place every agent command crosses: while a card sits in a page of a site, or the owner
+    /// is deciding on one, only `close`, `get url` and `get title` (answered by the node from the browser's own tab
+    /// list) go. Every command the node lets agents send, and every action the browser's daemon accepts, is either one
+    /// of those exactly or refused: a focus, a hover, a scroll (each of which runs a handler the page can arm to change
+    /// the order or submit it), a snapshot or a text (which the browser reads by running script in the page), and any
+    /// command named after today.
+    #[test]
+    fn a_card_lock_refuses_focus_hover_and_scroll_event_actions() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let daemon = include_str!("../../../unbrowse-browser/cli/src/native/actions.rs");
+        let mut names: Vec<String> = daemon
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim_start();
+                let rest = l.strip_prefix('"')?;
+                let (name, tail) = rest.split_once('"')?;
+                (tail.trim_start().starts_with("=> handle_") && !name.is_empty()).then(|| name.to_string())
+            })
+            .collect();
+        assert!(names.len() > 50, "the daemon's actions were read: {names:?}");
+        names.extend(COMMANDS.iter().map(|c| c.to_string()));
+        names.extend(["focus", "hover", "scroll", "scrollintoview", "snapshot", "wait", "screenshot", "tomorrows_command"].map(String::from));
+        names.sort();
+        names.dedup();
+        let lock = lock_for_a_card("gate.example", "1:pay", store::now() + 60);
+        for name in &names {
+            for a in [args(&[name.as_str()]), args(&[name.as_str(), "@e1"]), args(&[name.as_str(), "@e1", "990"]), args(&[name.as_str(), "url"]), args(&[name.as_str(), "down", "500"])] {
+                let allowed = matches!(a.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["close"] | ["get", "url"] | ["get", "title"]);
+                assert_eq!(card_safe(&a).is_some(), allowed, "{a:?}");
+                if !allowed {
+                    assert_eq!(card_gate("gate.example", &tab_of("1:pay"), &a), Err(CARD_IS_THE_OWNERS.to_string()), "{a:?} is refused");
+                    // From any other session's tab of the site too.
+                    assert!(card_gate("gate.example", &tab_of("2:other"), &a).is_err(), "{a:?} from another session");
+                }
+            }
         }
-        for reads in [&["snapshot", "-i"][..], &["get", "text", "body"], &["wait", "1000"], &["scroll", "down"], &["is", "visible", "@pay"], &["close"]] {
-            assert!(leaves_the_form(&args(reads)), "{reads:?} leaves the order as it is");
-        }
-        // While the owner decides, and while their yes lives, the tab is locked before any page is read: a request sent
-        // during the dialog, or after the yes, never reaches the page. Another session's tab isn't.
-        let asking = lock_for_a_card("lock.example", "1:pay", store::now() + 60);
-        let why = no_change_where_a_card_sits("lock.example", &tab_of("1:pay"), &args(&["fill", "@amount", "990"])).unwrap_err();
-        assert!(why.contains("ask_owner") && why.contains("submit"), "{why}");
-        assert!(no_change_where_a_card_sits("lock.example", &tab_of("1:pay"), &args(&["snapshot", "-i"])).is_ok());
-        assert!(no_change_where_a_card_sits("lock.example", &tab_of("1:other"), &args(&["click", "@pay"])).is_ok());
-        // An approval that didn't come frees the tab, unless a yes for another card still lives there.
-        let live = lock_for_a_card("lock.example", "1:pay", store::now() + 120);
-        unlock_card(&asking);
-        assert!(no_change_where_a_card_sits("lock.example", &tab_of("1:pay"), &args(&["click", "@pay"])).is_err(), "the other yes still holds it");
+        assert_eq!(card_gate("gate.example", &tab_of("1:pay"), &args(&["close"])), Ok(None), "close goes on to the browser");
+        // The address is the browser's own list's; with no browser to list it, nothing is said.
+        assert!(card_gate("gate.example", &tab_of("1:pay"), &args(&["get", "url"])).is_err());
+        assert!(card_gate("gate.example", &tab_of("1:pay"), &args(&["get", "url", "--extra"])).is_err(), "only the exact form");
+        unlock_card(&lock);
+        assert_eq!(card_gate("gate.example", &tab_of("1:pay"), &args(&["click", "@pay"])), Ok(None), "with no card and no ask, the site is the agent's");
+        // A lock lapsed, or taken off, stands no more; another lock on the site still does.
+        let live = lock_for_a_card("gate.example", "3:x", store::now() + 60);
+        assert!(card_gate("gate.example", &tab_of("1:pay"), &args(&["scroll", "down"])).is_err(), "a lock anywhere on the site holds every tab of it");
         unlock_card(&live);
-        assert!(no_change_where_a_card_sits("lock.example", &tab_of("1:pay"), &args(&["click", "@pay"])).is_ok(), "an approval that didn't come frees the tab");
-        lock_for_a_card("lock.example", "1:pay", store::now() - 1);
-        assert!(no_change_where_a_card_sits("lock.example", &tab_of("1:pay"), &args(&["click", "@pay"])).is_ok(), "a lapsed one too");
+        let _ = lock_for_a_card("gate.example", "1:pay", store::now() - 1);
+        assert_eq!(card_gate("gate.example", &tab_of("1:pay"), &args(&["scroll", "down"])), Ok(None), "a lapsed lock");
+    }
+
+    /// A route to the site of a frame the checkout page holds (a payment provider's) is held with the checkout: a
+    /// payment on that page may be confirmed through either. Once the checkout is gone, it isn't.
+    #[test]
+    fn a_payment_providers_frame_is_held_with_its_checkout() {
+        use crate::checkout::fixture;
+        approve_card("frames.example", "frames.example", "visa", "1:f", fixture("document:FR1", "10.00", ""));
+        let lock = lock_for_a_card("frames.example", "1:f", store::now() + 60);
+        assert!(card_holds_host("js.provider.example").is_some(), "the provider whose frame the checkout holds");
+        assert!(card_holds_host("www.frames.example").is_some(), "the checkout's own site");
+        assert!(card_holds_host("unrelated.example").is_none());
+        unlock_card(&lock);
+        forget_approvals("frames.example", None);
+        assert!(card_holds_host("js.provider.example").is_none(), "once the checkout is gone");
+    }
+
+    /// The agent API refuses a command on a site a card sits in before the node does anything of its own in its pages
+    /// (its passkey guard, a look before a click), so what `act` would refuse sets off no page code first; the three
+    /// safe commands and the card's own approved fill go on to their gates.
+    #[test]
+    fn nothing_runs_in_a_held_site_before_its_refusal() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let lock = lock_for_a_card("early.example", "1:pay", store::now() + 60);
+        for refused in [&["snapshot", "-i"][..], &["click", "@pay"], &["scroll", "down"], &["focus", "@pan"], &["get", "text", "body"]] {
+            assert_eq!(refuse_where_a_card_sits("early.example", &args(refused)), Err(CARD_IS_THE_OWNERS.to_string()), "{refused:?}");
+        }
+        for safe in [&["close"][..], &["get", "url"], &["get", "title"]] {
+            assert!(refuse_where_a_card_sits("early.example", &args(safe)).is_ok(), "{safe:?}");
+        }
+        unlock_card(&lock);
+        assert!(refuse_where_a_card_sits("early.example", &args(&["click", "@pay"])).is_ok());
     }
 
     #[test]
@@ -3148,36 +3278,42 @@ mod tests {
 
     #[test]
     fn a_checkout_approval_lapses_when_a_form_value_changes() {
-        approve_card("shop.example", "visa", "1:a", "document:C1", "form-a");
-        // Only the card, the session and the page the owner approved; and the first fill only with the form as shown.
-        assert!(!take_card_approval("shop.example", "amex", "1:a", "document:C1", "form-a"));
-        assert!(!take_card_approval("shop.example", "visa", "2:a", "document:C1", "form-a"));
-        assert!(!take_card_approval("other.example", "visa", "1:a", "document:C1", "form-a"));
-        assert!(!take_card_approval("shop.example", "visa", "1:a", "document:C2", "form-a"), "another load of the page");
-        assert!(!take_card_approval("shop.example", "visa", "1:a", "document:C1", "form-b"), "an amount typed or a quantity chosen meanwhile");
-        assert!(take_card_approval("shop.example", "visa", "1:a", "document:C1", "form-a"));
-        // A yes that wasn't used in time lapses, whatever the form.
-        approve_card("shop.example", "visa", "1:a", "document:C1", "form-a");
+        use crate::checkout::fixture;
+        approve_card("shop.example", "shop.example", "visa", "1:a", fixture("document:C1", "10.00", ""));
+        // Only the card, the session and the page the owner approved, read as they approved it.
+        assert!(take_card_fill("shop.example", "amex", "1:a", &fixture("document:C1", "10.00", "")).is_err());
+        assert!(take_card_fill("shop.example", "visa", "2:a", &fixture("document:C1", "10.00", "")).is_err());
+        assert!(take_card_fill("other.example", "visa", "1:a", &fixture("document:C1", "10.00", "")).is_err());
+        assert!(take_card_fill("shop.example", "visa", "1:a", &fixture("document:C2", "10.00", "")).is_err(), "another load of the page");
+        assert!(take_card_fill("shop.example", "visa", "1:a", &fixture("document:C1", "990.00", "")).is_err(), "an amount changed meanwhile");
+        assert!(take_card_fill("shop.example", "visa", "1:a", &fixture("document:C1", "10.00", "")).is_ok());
+        // A yes that wasn't used in time lapses, whatever the page reads.
         CARD_APPROVALS.locked().iter_mut().filter(|a| a.site == "shop.example").for_each(|a| a.first_by = store::now() - 1);
-        assert!(!take_card_approval("shop.example", "visa", "1:a", "document:C1", "form-a"));
+        assert!(take_card_fill("shop.example", "visa", "1:a", &fixture("document:C1", "10.00", "")).is_err());
     }
 
-    /// One yes per checkout page covers the card's fields there: the number, then the expiry and the name, with no
-    /// dialog each (the form changes as each goes in, and the page is locked to the agent meanwhile). It covers that
-    /// page alone, for that card and session, and lapses with its life.
+    /// One yes per checkout page covers the card's fields there for one fill sequence: each fill measures the page
+    /// again, the card's typed fields aside, and every other control must read as approved; the hand-off to the owner
+    /// is held to the same. The yes lapses with its life, and covers that page alone.
     #[test]
     fn one_approval_covers_the_cards_fields_on_its_checkout_page() {
-        approve_card("pay.example", "visa", "1:p", "document:Q1", "form-0");
+        use crate::checkout::fixture;
+        let pan = "4242424242424242";
+        approve_card("pay.example", "pay.example", "visa", "1:p", fixture("document:Q1", "10.00", ""));
         assert!(card_approved_here("pay.example", "visa", "1:p", "document:Q1"));
-        assert!(take_card_approval("pay.example", "visa", "1:p", "document:Q1", "form-0"), "the number");
-        assert!(take_card_approval("pay.example", "visa", "1:p", "document:Q1", "form-1"), "the expiry, after the number went in");
-        assert!(take_card_approval("pay.example", "visa", "1:p", "document:Q1", "form-2"), "the name");
-        assert!(card_approved_here("pay.example", "visa", "1:p", "document:Q1"));
+        assert!(take_card_fill("pay.example", "visa", "1:p", &fixture("document:Q1", "10.00", "")).is_ok(), "the number");
+        note_card_typed("pay.example", "visa", "1:p", "document:Q1", crate::checkout::filled_by(&fixture("document:Q1", "10.00", ""), &fixture("document:Q1", "10.00", pan), pan, true));
+        assert!(take_card_fill("pay.example", "visa", "1:p", &fixture("document:Q1", "10.00", "4242 4242 4242 4242")).is_ok(), "the expiry, after the number went in");
+        assert!(take_card_fill("pay.example", "visa", "1:p", &fixture("document:Q1", "11.00", pan)).is_err(), "the page changed the amount between fields");
+        assert_eq!(as_approved_for_the_owner("pay.example", "1:p", &fixture("document:Q1", "10.00", pan)), Ok(true), "handed over as approved");
+        assert!(as_approved_for_the_owner("pay.example", "1:p", &fixture("document:Q1", "11.00", pan)).is_err(), "not when it changed");
+        assert_eq!(as_approved_for_the_owner("pay.example", "1:p", &fixture("document:Q9", "10.00", "")), Ok(false), "another page has no card approved");
         assert!(!card_approved_here("pay.example", "visa", "1:p", "document:Q2"), "another page asks again");
         assert!(!card_approved_here("pay.example", "amex", "1:p", "document:Q1"), "another card asks again");
         CARD_APPROVALS.locked().iter_mut().filter(|a| a.site == "pay.example").for_each(|a| a.until = store::now() - 1);
         assert!(!card_approved_here("pay.example", "visa", "1:p", "document:Q1"));
-        assert!(!take_card_approval("pay.example", "visa", "1:p", "document:Q1", "form-3"), "a lapsed yes covers nothing");
+        assert!(take_card_fill("pay.example", "visa", "1:p", &fixture("document:Q1", "10.00", pan)).is_err(), "a lapsed yes covers nothing");
+        assert_eq!(as_approved_for_the_owner("pay.example", "1:p", &fixture("document:Q1", "10.00", pan)), Ok(true), "the record of what was approved outlives the yes");
     }
 
     /// A caller-stated amount is not evidence; card fills have only the node-controlled fill syntax.
