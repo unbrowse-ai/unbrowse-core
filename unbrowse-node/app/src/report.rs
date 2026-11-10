@@ -1246,12 +1246,50 @@ fn refused_for_good(status: u16) -> bool {
     (400..500).contains(&status) && !matches!(status, 408 | 425 | 429)
 }
 
-/// Sends one report to the relay.
+/// The node's report key: Ed25519, made once, kept owner-only in the node's folder. The relay files only what a node
+/// signed and limits each key's reports a day. It is its own key, never the wallet's, so a report names no one.
+fn report_key(home: &std::path::Path) -> Option<ed25519_dalek::SigningKey> {
+    let path = home.join("report.key");
+    let read = || std::fs::read(&path).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+    if let Some(seed) = read() {
+        return Some(ed25519_dalek::SigningKey::from_bytes(&seed));
+    }
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).ok()?;
+    let _ = unbrowse_files::private::dir_at(home);
+    // Another process may have made it first: whichever file is there is the key.
+    let _ = unbrowse_files::private::create_new(&path, &seed);
+    read().map(|seed| ed25519_dalek::SigningKey::from_bytes(&seed))
+}
+
+/// The headers that sign `body` with `key`, as the relay checks them: the key, and the signature over
+/// "unbrowse/report\n" and the body's exact bytes, both in hex.
+pub fn signature_headers(key: &ed25519_dalek::SigningKey, body: &[u8]) -> [(&'static str, String); 2] {
+    use ed25519_dalek::Signer;
+    let mut message = b"unbrowse/report\n".to_vec();
+    message.extend_from_slice(body);
+    [
+        ("x-unbrowse-key", hex::encode(key.verifying_key().to_bytes())),
+        ("x-unbrowse-signature", hex::encode(key.sign(&message).to_bytes())),
+    ]
+}
+
+/// Sends one report to the relay, signed with the node's report key.
 pub async fn send(cfg: &Config, report: &Value) -> Outcome {
     let Ok(client) = reqwest::Client::builder().timeout(cfg.timeout).connect_timeout(cfg.timeout).build() else {
         return Outcome::Later("couldn't make an HTTP client".into());
     };
-    let res = match client.post(&cfg.endpoint).json(report).send().await {
+    let Some(key) = report_key(&store::home()) else {
+        return Outcome::Later("the node's report key couldn't be made".into());
+    };
+    let Ok(body) = serde_json::to_vec(report) else {
+        return Outcome::Refused("the report isn't JSON".into());
+    };
+    let mut req = client.post(&cfg.endpoint).header("content-type", "application/json");
+    for (name, value) in signature_headers(&key, &body) {
+        req = req.header(name, value);
+    }
+    let res = match req.body(body).send().await {
         Ok(r) => r,
         Err(_) => return Outcome::Later("the relay didn't answer (offline?)".into()),
     };
@@ -1590,6 +1628,33 @@ pub fn start(version: &str, dev: bool, node_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The relay files only what a node signed: the headers verify over exactly the body sent, with the key they name,
+    /// and the key is the same one each time, kept for the owner alone.
+    #[test]
+    fn a_report_is_signed_by_the_nodes_own_report_key() {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let dir = std::env::temp_dir().join(format!("report-key-{}-{}", std::process::id(), store::now()));
+        let key = report_key(&dir).unwrap();
+        assert_eq!(report_key(&dir).unwrap().to_bytes(), key.to_bytes(), "made once, then kept");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join("report.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let body = br#"{"kind":"failed","summary":"x"}"#;
+        let [(kname, k), (sname, sig)] = signature_headers(&key, body);
+        assert_eq!((kname, sname), ("x-unbrowse-key", "x-unbrowse-signature"));
+        let k = VerifyingKey::from_bytes(&hex::decode(k).unwrap().try_into().unwrap()).unwrap();
+        let sig = Signature::from_slice(&hex::decode(sig).unwrap()).unwrap();
+        let mut signed = b"unbrowse/report\n".to_vec();
+        signed.extend_from_slice(body);
+        assert!(k.verify(&signed, &sig).is_ok());
+        let mut changed = b"unbrowse/report\n".to_vec();
+        changed.extend_from_slice(br#"{"kind":"failed","summary":"y"}"#);
+        assert!(k.verify(&changed, &sig).is_err(), "a changed body fails");
+    }
 
     /// An agent's report is a public issue, so a node off the network files none, whatever its owner chose for reports.
     #[test]

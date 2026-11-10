@@ -54,8 +54,15 @@ POST https://telemetry.unbrowse.ai/v1/reports
  "version": "1.4.2", "os": "macos", "source": "agent", "install_id": "<32 hex>"}
 → 201 {"issue": "https://github.com/unbrowse-ai/unbrowse/issues/12", "number": 12, "new": true, "reports": 1, "fingerprint": "…"}
 → 200 the same, "new": false, for a problem that already has its issue
-→ 400 with the reason, 413, 429 (a limit), 502 (GitHub didn't take it) or 503 (not set up, or D1 down): nothing filed
+→ 400 with the reason, 401 (not signed by a node), 413, 429 (a limit), 502 (GitHub didn't take it) or 503 (not set
+  up, or D1 down): nothing filed
 ```
+
+Every report is signed by the node that sends it, with its own report key (Ed25519, made once and kept owner-only in
+the node's folder as `report.key`, apart from its wallet, so a report names no one): `x-unbrowse-key` (the public
+key, hex) and `x-unbrowse-signature` (hex, over `unbrowse/report\n` followed by the body's exact bytes). The relay
+checks it before it reads or keeps anything, and refuses an unsigned or badly signed report with 401. While nodes
+from before signing are out, `REPORTS_ACCEPT_UNSIGNED=1` takes unsigned reports too, all under one shared limit.
 
 The fields, their lists and lengths are `reports` in [schema.json](schema.json), which the node's tests read too, with
 examples of the scrub and the fingerprint that both sides must produce (each scrub example lists what must not be
@@ -73,15 +80,16 @@ site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page
   renders). Later reports bump its count and add a "seen again" comment, at most once a day, that holds only the
   count: nothing a sender wrote. A problem whose issue was closed opens a new issue that names the old one. If D1 loses
   a new issue's number, the next day's report finds it by its fingerprint (GitHub's search) before opening another.
-- **Limits.** 20 reports an install a day, 30 new issues and 100 comments a day from everyone, so a flood can't bury
-  the repository. The install id is the sender's own word, so its limit only slows an honest node; the daily caps hold
-  whatever ids are sent, and the edge rate limit below slows one address. D1 keeps today's count under
-  `sha256(install_id:day)`, and drops earlier days' counts by an index on the day.
+- **Limits.** 20 reports and 5 new issues a signer a day, 30 new issues and 100 comments a day from everyone, so a
+  flood can't bury the repository and one node can't spend the day. A report key costs nothing to make, so the daily
+  caps still hold for everyone, and the edge rate limit below slows one address. D1 keeps today's counts under
+  `sha256(signer:<key>:day)` and `sha256(issues:<key>:day)`, and drops earlier days' counts by an index on the day.
+  The install id limits nothing.
 - **Source.** A report that says `source: "node"` is labelled as unverified in its issue: the relay can't tell a node
   from anyone else.
 - **What D1 keeps** (`report_issues`, `report_limits` in [schema.sql](schema.sql)): each fingerprint's issue, kind,
   count and days, and today's counts. Never a report's text, which lives only in the public issue; never the install
-  id itself, the caller's IP address or a header.
+  id itself, a report key, the caller's IP address or another header.
 
 ## Test
 
