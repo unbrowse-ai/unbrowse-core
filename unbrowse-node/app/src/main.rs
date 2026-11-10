@@ -15,6 +15,7 @@ mod browsers;
 mod build_config;
 mod chain;
 mod checkout;
+mod payhold;
 mod commands;
 mod bounty;
 mod erc8004;
@@ -882,6 +883,9 @@ fn shell_write(argv: &[&str]) -> Option<(&'static str, serde_json::Value)> {
         ["vault", "remove", site, account] => Some(("vault_remove", json!({ "site": site, "account": account }))),
         ["vault", "rotate", site, account] => Some(("vault_rotate", json!({ "site": site, "account": account }))),
         ["vault", "card", "remove", card] => Some(("vault_card_remove", json!({ "card": card }))),
+        ["checkout", "done", site] => Some(("checkout_release", json!({ "site": site, "how": "finished" }))),
+        ["checkout", "dismiss", "all"] => Some(("checkout_release", json!({ "site": "*", "how": "dismissed" }))),
+        ["checkout", "dismiss", site] => Some(("checkout_release", json!({ "site": site, "how": "dismissed" }))),
         // The money settings and the chain are asked about as the window's `save_settings` asks.
         ["max-fetch", usdc] => usdc.trim().parse::<f64>().ok().and_then(|m| settings(&|s| s.max_fetch_usdc = m)),
         ["chain", name] if chain::names().contains(name) => settings(&|s| s.chain = (*name).into()),
@@ -2695,6 +2699,51 @@ fn agent_user_remove(yes: bool) -> Result<String, String> {
 /// `unbrowse-node network [on|off|light|full]`: whether the node joins the peer network, or turning that on or off, or
 /// light mode on (`light`) or off (`full`). Turning it off, and either mode, take effect when the node next starts;
 /// turning it on, as soon as the running node sees it.
+/// `checkout list | done <site> | dismiss <site|all>`: the card checkouts held for the owner, and the owner's say that
+/// one is finished or dismissed. A release was asked in the node's own dialog before this runs (`shell_write`).
+fn checkout_cli(args: &[String]) -> i32 {
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] | ["list"] => match payhold::list() {
+            Ok(holds) if holds.is_empty() => {
+                println!("no checkout is held");
+                0
+            }
+            Ok(holds) => {
+                for h in holds {
+                    let hosts = if h.hosts.is_empty() { String::new() } else { format!(" (and {})", h.hosts.join(", ")) };
+                    println!("{}{hosts}: held since {}, until {} at the latest", h.site, h.since, h.until);
+                    for w in &h.warnings {
+                        println!("  warning: {w}");
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("the record of checkouts doesn't read ({e}): every site is held until `unbrowse-node checkout dismiss all`");
+                1
+            }
+        },
+        ["done", site] | ["dismiss", site] => match payhold::release(if *site == "all" { "*" } else { site }) {
+            Ok(0) => {
+                println!("{site} wasn't held");
+                0
+            }
+            Ok(_) => {
+                println!("{site}: the checkout is over, and agents may act on the site again");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        _ => {
+            eprintln!("usage: unbrowse-node checkout [list] | done <site> | dismiss <site|all>");
+            2
+        }
+    }
+}
+
 fn network_cli(args: &[String]) -> i32 {
     let _held = store::settings_held();
     let mut s = store::load_settings();
@@ -4030,6 +4079,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("terms") {
         std::process::exit(terms::cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("checkout") {
+        std::process::exit(checkout_cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("network") {
         std::process::exit(network_cli(&args[2..]));
     }
@@ -4113,6 +4165,8 @@ fn main() {
     // The browsers outlive a restart, and so do the pages that hold a secret and the tabs scripts ran in.
     browse::restore_holds();
     // While a card sits in a checkout of a site, nothing the node sends reaches that site (`unbrowse_learn::hold`).
+    // A checkout hold outlives a restart: read back before anything is sent.
+    payhold::restore();
     browse::hold_requests_where_a_card_sits();
     browse::find_browsers();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
@@ -4343,11 +4397,14 @@ mod tests {
             &["vault", "rotate", "shop.example", "me@x.example"],
             &["vault", "card", "remove", "visa"],
             &["max-fetch", "1000"],
+            &["checkout", "done", "shop.example"],
+            &["checkout", "dismiss", "shop.example"],
+            &["checkout", "dismiss", "all"],
         ] {
             assert!(asks(argv).is_some(), "{argv:?} asks the owner");
         }
         assert!(asks(&["session", "import", "shop.example", "--from", "cookies.txt"]).is_some_and(|q| q.contains("may not be you")));
-        for argv in [&["auto-stake", "off"][..], &["share", "off"], &["update", "channel", "stable"], &["network", "kept", "off"], &["passkey", "off"], &["max-fetch", "0"], &["vault", "list"], &["share"], &["update"]] {
+        for argv in [&["auto-stake", "off"][..], &["share", "off"], &["update", "channel", "stable"], &["network", "kept", "off"], &["passkey", "off"], &["max-fetch", "0"], &["vault", "list"], &["share"], &["update"], &["checkout", "list"]] {
             assert!(asks(argv).is_none(), "{argv:?} takes away or reads, and asks nothing");
         }
         // The chain is a setting, asked about as the window's own `save_settings` asks it.
