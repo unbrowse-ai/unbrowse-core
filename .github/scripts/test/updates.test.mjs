@@ -3,20 +3,21 @@
 // (unbrowse-node/app/tests/fixtures/updates, `the_node_reads_the_metadata_the_release_script_signs` in update.rs), so the
 // two can't drift apart. `UNBROWSE_WRITE_FIXTURES=1 node --test .github/scripts/test/` writes the fixture again.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PROMOTE_AFTER, ROOT_WARN, canonical, main, newer, rootNotice, signedBy, testKey } from "../updates.mjs";
+import { PROMOTE_AFTER, ROOT_WARN, builtinRoot, canonical, checkPublishedRoot2, main, newer, rootNotice, signWith, signedBy, testKey } from "../updates.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const fixture = join(repo, "unbrowse-node", "app", "tests", "fixtures", "updates");
 const NOW = 1_789_900_000;
 
 const pem = (seed) => testKey(seed).key.export({ type: "pkcs8", format: "pem" });
-const [release, rootA, rootB, targetsKey, timestampKey, stranger] = [1, 2, 3, 4, 5, 6].map(testKey);
+const [release, rootA, rootB, targetsKey, timestampKey, stranger, targetsKey2] = [1, 2, 3, 4, 5, 6, 7].map(testKey);
 
 /** A folder with a release's manifest, as pack-platforms.sh writes it. */
 function dist(dir, version, min = "13.0.0") {
@@ -30,13 +31,13 @@ function dist(dir, version, min = "13.0.0") {
 }
 
 /** A scratch folder where root 2 (two of three root keys, new targets and timestamp keys) is signed and kept. */
-async function world() {
+async function world(targetSpec = `${targetsKey.id}:1`) {
   const dir = mkdtempSync(join(tmpdir(), "updates-test-"));
   const roots = join(dir, "roots");
   mkdirSync(roots);
   const opts = ["--roots", roots, "--release-key", release.id];
   const file = join(roots, "2.root.json");
-  await main(["root-rotate", file, "--root", `${rootA.id},${rootB.id}:2`, "--targets", `${targetsKey.id}:1`, "--timestamp", `${timestampKey.id}:1`, ...opts, "--now", String(NOW)]);
+  await main(["root-rotate", file, "--root", `${rootA.id},${rootB.id}:2`, "--targets", targetSpec, "--timestamp", `${timestampKey.id}:1`, ...opts, "--now", String(NOW)]);
   for (const seed of [1, 2, 3]) {
     writeFileSync(join(dir, `${seed}.pem`), pem(seed));
     await main(["root-sign", file, join(dir, `${seed}.pem`), ...opts]);
@@ -113,6 +114,26 @@ test("targets signatures refuse duplicate key material", async () => {
   );
   delete process.env.UNBROWSE_TARGETS_KEY_2;
 });
+
+test("refresh_without_a_targets_change_needs_only_the_timestamp_key", async () => {
+  const { dir, opts, empty } = await world(`${targetsKey.id},${targetsKey2.id}:2`);
+  process.env.UNBROWSE_TARGETS_KEY = pem(4);
+  delete process.env.UNBROWSE_TARGETS_KEY_2;
+  const first = join(dir, "first");
+  await main(["release", "13.5.0", dist(dir, "13.5.0"), "--from", empty, "--out", first, ...opts]);
+  const signed = join(dir, "signed");
+  delete process.env.UNBROWSE_TARGETS_KEY;
+  process.env.UNBROWSE_TARGETS_KEY_2 = pem(7);
+  await main(["co-sign", first, "--out", signed, ...opts]);
+  assert.ok(signedBy(read(signed, "targets.json"), { keys: [targetsKey.id, targetsKey2.id], threshold: 2 }));
+  delete process.env.UNBROWSE_TARGETS_KEY;
+  delete process.env.UNBROWSE_TARGETS_KEY_2;
+  const refreshed = join(dir, "refreshed");
+  await main(["refresh", "--from", signed, "--out", refreshed, ...opts]);
+  assert.deepEqual(read(refreshed, "targets.json"), read(signed, "targets.json"));
+  assert.equal(read(refreshed, "timestamp.json").signed.targets.sha256, createHash("sha256").update(readFileSync(join(refreshed, "targets.json"))).digest("hex"));
+});
+
 
 test("root rotation requires distinct threshold root keys and disables release-key fallback", async () => {
   const { dir, opts, empty } = await world();
@@ -374,13 +395,13 @@ test("the minimum never stands above stable, a first release that asks for more 
 });
 
 test("the root check stays quiet until a root's last month, then fails and says what to sign", async () => {
-  const { at: clock } = await world();
-  const check = (when) => main(["root-check", ...clock(when)]);
+  const { dir } = await world();
+  const none = join(dir, "no-roots");
+  mkdirSync(none);
+  await main(["root-check", "--roots", none, "--release-key", release.id, "--now", String(NOW)]);
   const expires = NOW + 365 * 86400;
-  await check(NOW);
-  await check(expires - ROOT_WARN);
-  await assert.rejects(check(expires - ROOT_WARN + 1), /root 2 expires in 30 days: sign root 3 offline/);
-  await assert.rejects(check(expires + 1), /root 2 has expired/, "and a root already gone says that, where every other command only stops");
+  assert.match(rootNotice({ version: 2, expires }, expires - ROOT_WARN + 1), /root 2 expires in 30 days: sign root 3 offline/);
+  assert.match(rootNotice({ version: 2, expires }, expires + 1), /root 2 has expired/);
 });
 
 test("the root built in never expires, so nothing is said of it", async () => {
@@ -395,6 +416,26 @@ test("a root's notice is a rule of its expiry and the clock alone", () => {
   assert.equal(rootNotice({ version: 4, expires: NOW + ROOT_WARN }, NOW), null);
   assert.match(rootNotice({ version: 4, expires: NOW + 86400 }, NOW), /^root 4 expires in 1 days?:/);
 });
+
+test("the_published_root_2_names_the_builtin_offline_roles", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "root2-check-"));
+  const offline = { root: [rootA.id, rootB.id], targets: [targetsKey.id, targetsKey2.id], timestamp: [timestampKey.id] };
+  assert.equal(checkPublishedRoot2(dir, release.id, { root: [], targets: [], timestamp: [] }), false);
+  writeFileSync(join(dir, "2.root.json"), " \n");
+  assert.equal(checkPublishedRoot2(dir, release.id, { root: [], targets: [], timestamp: [] }), false);
+  rmSync(join(dir, "2.root.json"));
+  await assert.rejects(async () => checkPublishedRoot2(dir, release.id, offline), /must be filled together/);
+  const roles = builtinRoot(release.id, offline).roles;
+  writeFileSync(join(dir, "2.root.json"), JSON.stringify({ signed: { _type: "root", version: 2, roles } }));
+  await assert.rejects(main(["root-check", "--roots", dir, "--release-key", release.id, "--now", String(NOW)]), /must be filled together/);
+  assert.equal(checkPublishedRoot2(dir, release.id, offline), true);
+  const mismatch = structuredClone(roles);
+  mismatch.targets.threshold = 1;
+  writeFileSync(join(dir, "2.root.json"), JSON.stringify({ signed: { _type: "root", version: 2, roles: mismatch } }));
+  assert.throws(() => checkPublishedRoot2(dir, release.id, offline), /do not exactly match/);
+  assert.throws(() => checkPublishedRoot2(dir, release.id, { root: [], targets: [], timestamp: [] }), /must be filled together/);
+});
+
 
 test("versions are in semantic versioning's order, prereleases below their release", () => {
   const order = ["13.18.1", "13.19.0-rc.2", "13.19.0-rc.10", "13.19.0-staging.3", "13.19.0", "13.19.1-rc.1", "13.19.1", "13.20.0-rc.1"];

@@ -134,6 +134,33 @@ class WorkflowSecurityTest(unittest.TestCase):
         errors = [error for workflow in workflows for error in module.check(workflow)]
         self.assertEqual(errors, [])
 
+    def test_targets_quorum_has_a_protected_co_signing_path(self):
+        source = (ROOT / "unbrowse-node/app/src/update.rs").read_text()
+        match = re.search(r"const OFFLINE_TARGETS_KEYS: &\[&str\] = &\[(.*?)\];", source, re.S)
+        self.assertIsNotNone(match)
+        # The built-in target role is 2-of-N whenever populated; keep both release paths wired even before keys exist.
+        if re.findall(r'"([0-9a-f]{64})"', match.group(1)):
+            self.assertIn("threshold: 2", source[source.index("fn builtin_root_with_roles_and_roles"):])
+        for path, signer, packer in (
+            (ROOT / ".github/workflows/updates.yml", "sign", "package"),
+            (ROOT / ".github/workflows/release.yml", "sign-updates", "pack-updates"),
+        ):
+            workflow = yaml.safe_load(path.read_text())
+            jobs = workflow["jobs"]
+            cosign_name = "cosign" if signer == "sign" else "cosign-updates"
+            self.assertIn(cosign_name, jobs, str(path))
+            cosign = jobs[cosign_name]
+            self.assertEqual(cosign.get("environment"), "targets-cosign", str(path))
+            self.assertIn("needs." + signer + ".outputs.cosign_required == 'true'", cosign.get("if", ""), str(path))
+            body = str(cosign)
+            self.assertIn("UNBROWSE_TARGETS_KEY_2", body, str(path))
+            self.assertIn("updates.mjs co-sign", body, str(path))
+            self.assertIn("actions/download-artifact@", body, str(path))
+            self.assertIn("actions/upload-artifact@", body, str(path))
+            consumer = jobs[packer]
+            self.assertIn(cosign_name, consumer.get("needs", []), str(path))
+            self.assertIn("updates-cosigned", str(consumer), str(path))
+
     def test_claude_secret_workflows_require_trusted_authors(self):
         claude = (ROOT / ".github/workflows/claude.yml").read_text()
         review = (ROOT / ".github/workflows/claude-review.yml").read_text()

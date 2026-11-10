@@ -259,11 +259,15 @@ verified chain as metadata is kept, without stale entries or duplicates. Commit 
 together; old binaries can follow root 2, while new binaries start at that root directly. Do not commit private keys,
 public DER intermediates or temporary files. Put `UNBROWSE_TARGETS_KEY` and `UNBROWSE_TIMESTAMP_KEY` (PEM values) in
 the protected `release` environment. **Do not put `UNBROWSE_TARGETS_KEY_2` in that same environment.** Keep that
-second targets key offline for a human co-signature, or use a separately protected environment with a different
-reviewer set and a separate co-signing job. The repository cannot tell which environment supplied a GitHub secret;
-the update tool rejects duplicate private key material but cannot detect two different keys stored under one
-environment. The existing automated signing job expects the second key when a 2-of-N targets role is active, so the
-owner must add and review the separate co-signing path before activating the offline targets keys. Keep
+second targets key offline for a human co-signature, or put it in the separately protected `targets-cosign` environment
+with a different reviewer set. Both the daily update workflow and release workflow now upload the first signature as
+data; when targets change, the co-sign job adds the independent second signature and re-signs the timestamp before
+packaging. Timestamp-only refreshes skip the co-sign job and need only the timestamp key. Put
+`UNBROWSE_TARGETS_KEY_2` and `UNBROWSE_TIMESTAMP_KEY` in `targets-cosign`; never put the second key in `release`.
+The repository cannot tell which environment supplied a GitHub secret; the tool rejects duplicate private key material
+but cannot detect two different keys stored under one environment. Before the transition, create `targets-cosign`,
+require a different reviewer set, add the two secrets there, and verify both workflows' co-sign jobs can publish a
+changed target package. Keep
 `UNBROWSE_RELEASE_KEY` only while
 legacy nodes need the older `manifest.sig`; metadata tooling refuses to use it for targets or timestamp after root 2 is
 current. Remove repository-level copies after any needed secrets are in the environment. The node cannot tell whether
