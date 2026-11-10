@@ -735,8 +735,11 @@ contract Domains is ReentrancyGuard {
             Witness storage W = _witnesses[w];
             uint256 pledge = W.pledge;
             if (!W.on || W.changed > asked || at >= pledge || W.until <= epoch()) continue;
-            if (_drawn(ws, n, w) || _drawn(first, WITNESSES, w)) continue;
-            if (w == r.by || w == r.wallet || w == firstBy || _linked(w, r.by) || _linked(w, r.wallet)) continue;
+            // One controller gets one seat across wallets and active linked agent keys. Unlinked wallets remain
+            // separate identities; stake-weighted draws bound, but cannot eliminate, that Sybil surface.
+            if (_drawn(ws, n, w) || _drawn(first, WITNESSES, w) || _sameControllerDrawn(ws, n, w) || _sameControllerDrawn(first, WITNESSES, w)) continue;
+            if (w == r.by || w == r.wallet || w == firstBy || settlement.sameController(w, r.by)
+                || settlement.sameController(w, r.wallet) || settlement.sameController(w, firstBy)) continue;
             if (!_eligible(w) || _onRoutes(settlement, w) < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
             r.pledges[n] = uint128(pledge);
             ws[n++] = w;
@@ -760,6 +763,13 @@ contract Domains is ReentrancyGuard {
     function _drawn(address[WITNESSES] memory ws, uint256 n, address w) private pure returns (bool) {
         for (uint256 i; i < n; ++i) {
             if (ws[i] == w) return true;
+        }
+        return false;
+    }
+
+    function _sameControllerDrawn(address[WITNESSES] memory ws, uint256 n, address w) private view returns (bool) {
+        for (uint256 i; i < n; ++i) {
+            if (settlement.sameController(ws[i], w)) return true;
         }
         return false;
     }

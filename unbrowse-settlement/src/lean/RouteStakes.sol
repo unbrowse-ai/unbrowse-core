@@ -183,6 +183,12 @@ contract RouteStakes {
         _staked(who, route, int256(amount));
     }
 
+    /// @notice Stakes Settlement-paid earned UNB as ordinary 1:1 weight when its source is self-dealt.
+    function stakeForAtPar(address who, bytes32 route, uint256 amount) external onlySettlement {
+        _stakeAs(who, route, amount, amount, epoch());
+        _staked(who, route, int256(amount));
+    }
+
     /// @dev Stakes UNB Settlement has just taken in for `who` on `route` with its weight, clearing a record a fraud proof
     ///      left void.
     function _stakeAs(address who, bytes32 route, uint256 amount, uint256 weight, uint64 now_) private {
@@ -234,6 +240,11 @@ contract RouteStakes {
     function release(bytes32 route) external {
         _book.release(route, msg.sender, epoch());
         _staked(msg.sender, route, 0);
+    }
+
+    function forfeitCooling(bytes32 route, address who, uint256 amount) external onlySettlement {
+        _book.forfeitCooling(route, who, amount, epoch());
+        _staked(who, route, -int256(amount));
     }
 
     function _unstake(bytes32 route, address who, uint256 amount) private {

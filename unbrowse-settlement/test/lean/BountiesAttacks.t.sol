@@ -8,6 +8,24 @@ import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 /// The attacks the 2026-11-02 audit found on the bounties (B-1, B-2, B-3, S-1), each built from its PoC's walk and
 /// named for the property that now stops it under spec §84: the release is the poster's own named call.
 contract BountiesAttacksTest is BountiesBase {
+    function test_self_funded_bounty_release_never_gets_earned_weight() public {
+        uint256 amount = 10 * K;
+        uint256 id = _post(builder, amount);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        (uint256 weightBefore,,) = st.weightOf(ROUTE_A, builder);
+        (uint256 stakeBefore,,) = st.stakeOf(ROUTE_A, builder);
+
+        _release(id, rid, ENTRY_A);
+
+        (uint256 weightAfter,, uint256 multBps) = st.weightOf(ROUTE_A, builder);
+        (uint256 stakeAfter,,) = st.stakeOf(ROUTE_A, builder);
+        uint256 builderShare = amount * 40 / 100;
+        uint256 posterShare = amount / 2;
+        uint256 otherEarnedStake = stakeAfter - stakeBefore - builderShare - posterShare;
+        uint256 expectedWeight = builderShare + posterShare + otherEarnedStake * multBps / 10_000;
+        assertApproxEqAbs(weightAfter - weightBefore, expectedWeight, 4, "self-funded builder share is weighted one to one");
+    }
+
     // ─────────────────────────────────────────── B-1: a release is the poster's named call, bound to one report
 
     /// A builder reports an entry that never answered the intent and the poster declines it. The poster later pays

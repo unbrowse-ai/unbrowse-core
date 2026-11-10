@@ -154,3 +154,11 @@ half of claims, a bounty release's builder part, and top-ups the wallet signs (`
 
 ## Out of scope
 Bounties (§42). The §41.4 open items (D-fee3, D-own, bond re-pricing after a crash).
+
+## Break reports and witness identity (10 November 2026)
+
+Owner decision: voiding a false break report burns 1% of the reporter's recorded cooling exit stake
+(`Breaks.FALSE_REPORT_SLASH_BPS = 100`). Each voucher line can change standing once. Witness draws give one seat per
+controller where Settlement has an active payer/agent-key link. Wallets with no such on-chain link remain separate
+identities; the stake-weighted draw bounds, but does not eliminate, Sybil identities. The Settlement, RouteStakes,
+Domains, Bounties and Breaks runtimes changed and must be redeployed; nodes pin those runtimes and reject the old code.

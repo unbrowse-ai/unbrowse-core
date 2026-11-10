@@ -35,6 +35,9 @@ contract Breaks {
     /// @notice The least stake cooling from the route a reporter must have taken off it (`break.min_exit`, OPEN;
     ///         proposed one bounty unit, 1,000 UNB).
     uint256 public constant MIN_EXIT = 1_000e18;
+    /// @notice Fraction of cooling exit stake at risk when a break report is voided; conservative owner decision (1%).
+    uint256 public constant FALSE_REPORT_SLASH_BPS = 100;
+    uint256 private constant BPS = 10_000;
 
     struct Break {
         bytes32 entry;
@@ -42,6 +45,7 @@ contract Breaks {
         address reporter; // the entry's first prover
         uint64 at; // the epoch it was filed
         uint256 exited; // the reporter's stake cooling from the route when it filed
+        uint256 risk; // bounded part of that cooling stake forfeited if this report is voided
         bool voided;
     }
 
@@ -53,6 +57,8 @@ contract Breaks {
     mapping(bytes32 => uint256) public openOn;
     /// @notice Whether `wallet` confirmed report `id` with its own failed line while it was not void (R8.38).
     mapping(uint256 => mapping(address => bool)) public confirmedBy;
+    /// @notice A signed voucher line is consumable evidence: it may change standing only once, in either direction.
+    mapping(bytes32 => bool) public evidenceUsed;
 
     /// @notice `reporter` left `route` with `exited` UNB cooling and proved `entry` broken, as report `id` (R8.36).
     event BreakReported(uint256 indexed id, bytes32 indexed entry, bytes32 indexed route, address reporter, uint256 exited);
@@ -82,6 +88,7 @@ contract Breaks {
     error Voided();
     error WrongEntry();
     error NotStanding();
+    error EvidenceUsed();
 
     /// @param settlement_ The Settlement whose vouchers and entries the lines are read against.
     constructor(LeanSettlement settlement_) {
@@ -127,6 +134,9 @@ contract Breaks {
         if (v.payer != msg.sender) revert NotPayer();
         if (line.passed) revert NotFailed();
         bytes32 route = _shown(v, sig, line, proof);
+        bytes32 evidence = keccak256(abi.encode(v.payer, v.agent, v.epoch, settlement.lineLeaf(line)));
+        if (evidenceUsed[evidence]) revert EvidenceUsed();
+        evidenceUsed[evidence] = true;
         bytes32 entryId = line.entryId;
         if (openOn[entryId] != 0) revert OpenReport();
         RouteStakes stakes = settlement.stakes();
@@ -136,7 +146,8 @@ contract Breaks {
         (,, uint256 cool, uint64 coolUntil) = stakes.checkOf(route, msg.sender);
         if (cool < MIN_EXIT || coolUntil <= settlement.epoch()) revert NoExit();
         id = nextBreak++;
-        _breaks[id] = Break(entryId, route, msg.sender, settlement.epoch(), cool, false);
+        uint256 risk = cool * FALSE_REPORT_SLASH_BPS / BPS;
+        _breaks[id] = Break(entryId, route, msg.sender, settlement.epoch(), cool, risk, false);
         openOn[entryId] = id;
         emit BreakReported(id, entryId, route, msg.sender, cool);
     }
@@ -160,12 +171,17 @@ contract Breaks {
         if (line.entryId != b.entry) revert WrongEntry();
         if (v.epoch < b.at) revert OutsideWindow();
         _shown(v, sig, line, proof);
+        bytes32 evidence = keccak256(abi.encode(v.payer, v.agent, v.epoch, settlement.lineLeaf(line)));
+        if (evidenceUsed[evidence]) revert EvidenceUsed();
+        evidenceUsed[evidence] = true;
         openOn[b.entry] = 0;
         if (settlement.epoch() > b.at + VOID_WINDOW) {
             emit BreakLifted(id, b.entry, v.payer);
             return;
         }
         b.voided = true;
+        // State is closed before the cross-contract call; any failure rolls the whole void back.
+        if (b.risk != 0) settlement.slashFalseBreak(b.reporter, b.route, b.risk);
         emit BreakVoided(id, b.entry, v.payer);
     }
 

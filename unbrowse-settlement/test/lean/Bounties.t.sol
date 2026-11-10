@@ -1140,7 +1140,7 @@ contract BountiesTest is BountiesBase {
     function test_onlyTheBountiesFillBondsAsBounty() public {
         vm.prank(stranger);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
-        s.bounty(stranger, 1, 0, ROUTE_A, true);
+        s.bounty(stranger, 1, 0, ROUTE_A, true, true);
         vm.prank(stranger);
         vm.expectRevert(RouteStakes.NotSettlement.selector);
         st.bounty(stranger, 0, ROUTE_A, 1);

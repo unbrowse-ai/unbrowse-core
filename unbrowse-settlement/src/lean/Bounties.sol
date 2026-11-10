@@ -433,7 +433,10 @@ contract Bounties is ReentrancyGuard {
         _close(d);
         (uint256 toBuilder, uint256 burned, uint256 toPlatform, uint256 staked) = split(x);
         // The builder's whole part is staked on the reported route in its name: its bond, ordinary route stake (R8.10).
-        if (toBuilder != 0) settlement.bounty(builder, toBuilder, 0, route, true);
+        if (toBuilder != 0) {
+            bool independent = !settlement.sameController(d.poster, builder);
+            settlement.bounty(builder, toBuilder, 0, route, true, independent);
+        }
         if (toPlatform != 0) unb.safeTransfer(settlement.platform(), toPlatform);
         _burn(burned);
         // A repair bounty pays its first prover out of the poster's kept part, once (R8.39).
@@ -445,7 +448,7 @@ contract Bounties is ReentrancyGuard {
             if (cut != 0) unb.safeTransfer(prover, cut);
             emit ProverPaid(id, d.brk, prover, cut);
         }
-        if (staked != 0) settlement.bounty(d.poster, staked, 0, route, false);
+        if (staked != 0) settlement.bounty(d.poster, staked, 0, route, false, false);
         d.amount = staked;
         emit Released(id, rid, builder, route, toBuilder, burned, toPlatform, staked);
     }
@@ -479,7 +482,7 @@ contract Bounties is ReentrancyGuard {
         if (why == Failure.None) revert NotFailed();
         Bounty storage d = _bounty[id];
         _failed[id][keccak256(abi.encode(d.builder, d.route))] = true;
-        uint256 back = settlement.bounty(d.poster, 0, d.route, 0, false);
+        uint256 back = settlement.bounty(d.poster, 0, d.route, 0, false, false);
         if (settlement.stakes().bountyStakeOf(d.route, d.poster) != 0) revert Frozen();
         if (back == 0) {
             d.state = State.Withdrawn;

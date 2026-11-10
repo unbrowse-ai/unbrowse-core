@@ -126,6 +126,30 @@ contract BreaksTest is BountiesBase {
         assertTrue(k.standing(brk));
     }
 
+    function test_break_evidence_can_only_change_standing_once() public {
+        _back(stranger, EXIT);
+        _exit(stranger);
+        Paid memory failed = _fail(stranger, ENTRY_A);
+        uint256 brk = _reportWith(stranger, failed);
+        Paid memory passed = _pass(poster, ENTRY_A);
+        _void(brk, passed);
+        _back(poster, EXIT);
+        _exit(poster);
+        uint256 second = _reportWith(poster, _fail(poster, ENTRY_A));
+        vm.expectRevert(Breaks.EvidenceUsed.selector);
+        _void(second, passed);
+    }
+
+    function test_false_break_report_has_at_risk_bond() public {
+        uint256 brk = _report();
+        uint256 beforeFilled = s.filledOf(stranger);
+        uint256 risk = k.breakOf(brk).risk;
+        assertEq(risk, EXIT * k.FALSE_REPORT_SLASH_BPS() / 10_000);
+        _void(brk, _pass(poster, ENTRY_A));
+        assertEq(s.filledOf(stranger), beforeFilled - risk);
+        assertEq(st.cooling(stranger), EXIT - risk);
+    }
+
     function test_aStakerStillOnTheRouteCannotReport() public {
         _back(stranger, EXIT);
         Paid memory x = _fail(stranger, ENTRY_A);

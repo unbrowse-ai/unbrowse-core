@@ -32,6 +32,7 @@ interface IBurnable {
 interface INamesSettlement {
     function settlement() external view returns (address);
     function named(address payer, uint64 epoch, bytes32 entryId, uint256 amount, bool passed, uint256 bounty) external;
+    function breaks() external view returns (address);
 }
 
 /// @title Unbrowse Settlement, the lean design (spec §27)
@@ -304,6 +305,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         builder's part as its ordinary stake (R8.10) and the poster's rest as bounty stake (R8.27). Each claimed
     ///         line whose `bounty` field is set is told to them (`named`), which is how a named call releases a stake.
     address public immutable bounties;
+    address public immutable breakReports;
     /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
     ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
     uint256 public burnBuffer;
@@ -323,6 +325,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     mapping(address => Account) private _accounts;
     mapping(address => mapping(address => AgentKey)) private _agents;
+    /// @dev The currently active payer association of an agent address; used to treat linked keys as one controller.
+    mapping(address => address) private _keyOwner;
     /// @dev payer => agent => voucher epoch => the terms kept for it when the key was re-authorised.
     mapping(address => mapping(address => mapping(uint64 => Terms))) private _kept;
     /// @dev payer => agent => epoch => total claimed under that epoch's vouchers.
@@ -415,6 +419,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error NotAuthorized();
     error BadParam();
     error AboveFilled();
+    error NotBreakReports();
     error EntryNotLive();
     error UnknownEntry();
     error NotContributor();
@@ -422,6 +427,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error NotJoined();
     error BadSignature();
     error AgentRevokedKey();
+    error AgentAlreadyLinked();
     error AgentExpired();
     error OutsideClaimWindow();
     error BadProof();
@@ -480,6 +486,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         failures = new FailureCap(address(this));
         if (bounties_ != address(0) && INamesSettlement(bounties_).settlement() != address(this)) revert WrongStakes();
         bounties = bounties_;
+        breakReports = bounties_ == address(0) ? address(0) : INamesSettlement(bounties_).breaks();
     }
 
     // ─────────────────────────────────────────────────────────────── the pool (R9.27)
@@ -634,6 +641,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     function authorizeAgent(address agent, uint256 capPerEpoch, uint64 expiry) external {
         if (agent == address(0)) revert ZeroAddress();
         if (capPerEpoch == 0) revert BadCap();
+        address previousOwner = _keyOwner[agent];
+        if (previousOwner != address(0) && previousOwner != msg.sender && _linked(previousOwner, agent)) {
+            revert AgentAlreadyLinked();
+        }
+        _keyOwner[agent] = msg.sender;
         AgentKey storage k = _agents[msg.sender][agent];
         if (k.capPerEpoch != 0) {
             // Every voucher epoch still claimable keeps the terms its vouchers were signed under.
@@ -706,8 +718,23 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         signed a voucher of the payer's that was claimed. A grant needs nothing of the key, so a grant alone links
     ///         nobody; and a revoked or expired key is linked no more.
     function linked(address payer, address agent) external view returns (bool) {
+        return _linked(payer, agent);
+    }
+
+    function _linked(address payer, address agent) private view returns (bool) {
         AgentKey storage k = _agents[payer][agent];
         return k.used && !k.revoked && (k.expiry == 0 || k.expiry > block.number);
+    }
+
+    /// @notice The controller the chain can associate with `who`, when it is an active, used agent key.
+    function controllerOf(address who) public view returns (address) {
+        address payer = _keyOwner[who];
+        return payer != address(0) && _linked(payer, who) ? payer : who;
+    }
+
+    /// @notice Whether the addresses are the same wallet or currently linked agent identities.
+    function sameController(address a, address b) external view returns (bool) {
+        return controllerOf(a) == controllerOf(b);
     }
 
     /// @notice The first voucher epoch refused after revocation, stored as the revoking epoch + 1;
@@ -749,7 +776,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         which a backing proof spares (R8.27, R8.30). With `from` set instead, `from` failed: `who`'s bounty stake
     ///         still on it comes off, out of its bond, back to the bounties as a bounty stake again (R8.5). Returns the
     ///         stake put on `to`, or the UNB sent back.
-    function bounty(address who, uint256 amount, bytes32 from, bytes32 to, bool builder) external returns (uint256) {
+    function bounty(address who, uint256 amount, bytes32 from, bytes32 to, bool builder, bool earlyWeight)
+        external
+        returns (uint256)
+    {
         if (msg.sender != bounties) revert NotAuthorized();
         if (from != 0) {
             uint256 off = stakes.bounty(who, from, 0, 0);
@@ -762,10 +792,20 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (amount == 0 || to == 0) return 0;
         _fill(who, msg.sender, amount);
         if (builder) {
-            _stakeFor(who, to, amount);
+            if (earlyWeight) _stakeFor(who, to, amount);
+            else stakes.stakeForAtPar(who, to, amount);
             return amount;
         }
         return stakes.bounty(who, 0, to, amount);
+    }
+
+    /// @notice Break reports may forfeit only their reporter's specified cooling exit stake.
+    function slashFalseBreak(address who, bytes32 route, uint256 amount) external {
+        if (msg.sender != breakReports) revert NotBreakReports();
+        if (amount == 0 || amount > _bond[who].filled) revert AboveFilled();
+        stakes.forfeitCooling(route, who, amount);
+        _bond[who].filled -= amount;
+        _burnUnb(amount);
     }
 
     /// @notice Withdraws `amount` of the caller's own UNB that is out of its bond: stake that has finished cooling off a
