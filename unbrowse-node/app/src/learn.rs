@@ -287,7 +287,20 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     let jar = std::thread::scope(|scope| {
         scope.spawn(|| follow(&log, &id, &site_of(&host), page.as_deref(), &done, eye));
         scope.spawn(|| pictures.into_iter().for_each(|f| eye(Eye::Frame(walks.1.put(&id, f)))));
-        let jar = mint.mint(&parsed);
+        let mut jar = mint.mint(&parsed);
+        // An interactive door the engine left open in a window is the owner's to pass. The walk waits for them and
+        // resumes in that same browser: the accepted session is theirs, and the route is learned from it. A bank with
+        // no window never reaches here.
+        if let Err(e) = &jar {
+            if !crate::browsers::headless_only() {
+                if let Some(endpoint) = handoff_endpoint(&e.to_string()) {
+                    eprintln!("   [mint] the door is open in a window: pass it; the walk resumes in that browser");
+                    std::thread::sleep(HANDOFF_WAIT);
+                    mint.cdp_endpoint = Some(endpoint);
+                    jar = mint.mint(&parsed);
+                }
+            }
+        }
         mint.frames = None; // the pictures end with the walk
         done.store(true, Ordering::Relaxed);
         jar
@@ -764,6 +777,21 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     }
     drop(guard);
     save_learned(route, who)
+}
+
+/// How long a walk leaves an interactive door open for its owner: the browser is in front of them, and the walk
+/// resumes in that same browser once they have passed it. A test bank with no person waits it out and records the
+/// site's answer, as it should.
+const HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// The DevTools address a headed walk left open for its owner, from the engine's refusal: `reconnect at ws://…`.
+fn handoff_endpoint(said: &str) -> Option<String> {
+    const MARK: &str = "reconnect at ";
+    let at = said.find(MARK)? + MARK.len();
+    let rest = &said[at..];
+    let end = rest.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(rest.len());
+    let endpoint = rest[..end].trim();
+    endpoint.starts_with("ws").then(|| endpoint.to_string())
 }
 
 /// Every cookie a later step derived from an earlier response, but that the walk's own later call already sent, is the
