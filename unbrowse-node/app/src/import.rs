@@ -232,6 +232,9 @@ fn read_cookies(exe: &str, work: &Path) -> Result<Vec<Cookie>, String> {
         headless: true,
         executable_path: Some(exe.to_string()),
         profile: Some(work.join("profile").display().to_string()),
+        // It loads no page, but it is a browser on the owner's profile all the same: it runs inside the egress rule
+        // like every browser the node launches, or not at all.
+        args: unbrowse_learn::proxy::switches()?,
         ..Default::default()
     };
     let mut chrome = agent_browser_core::cdp::chrome::launch_chrome(&options).map_err(|e| format!("the node's browser didn't open: {e}"))?;
@@ -455,6 +458,8 @@ fn into_closed_profile(rt: &tokio::runtime::Runtime, exe: &str, profile: &Path, 
         headless: true,
         executable_path: Some(exe.to_string()),
         profile: Some(profile.display().to_string()),
+        // Inside the egress rule like every browser the node launches, or not at all.
+        args: unbrowse_learn::proxy::switches()?,
         ..Default::default()
     };
     let mut chrome = agent_browser_core::cdp::chrome::launch_chrome(&options)

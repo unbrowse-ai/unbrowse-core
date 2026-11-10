@@ -55,6 +55,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::REPORTS, at: "reports.json", round: round::<crate::report::Saved>, found: |v| v["on"] == false },
         Check { format: &f::REPORTS_STATE, at: "reports-state.json", round: round::<crate::report::State>, found: |v| v["agent"] == 2 && v["sent"]["a-problem"]["day"] == 19699 },
         Check { format: &f::REPORTS_QUEUE, at: "reports-queue.json", round: round::<Vec<crate::report::Queued>>, found: |v| v[0]["report"]["what"] == "a call failed" },
+        Check { format: &f::REPORTS_WAITING, at: "reports-waiting.json", round: round::<Vec<crate::report::Waiting>>, found: |v| v[0]["report"]["what"] == "a call failed" && v[0]["scrubbed"]["email"] == 1 },
         Check { format: &f::AUTOLIST, at: "autolist.json", round: round::<crate::autolist::Today>, found: |v| v["listed"] == 3 },
         Check { format: &f::LISTINGS, at: "listings-31337-0x3333333333333333333333333333333333333333.json", round: round::<crate::listing::Book>, found: |v| v["listings"][0]["listing"]["route_id"] == "route-items" && v["roots"][0]["block"] == 12 },
         Check { format: &f::KNOWN_LISTINGS, at: "known-listings-31337-0x3333333333333333333333333333333333333333.json", round: round::<std::collections::BTreeMap<String, crate::listing::Proven>>, found: |v| v.as_object().is_some_and(|m| m.is_empty()) },

@@ -502,7 +502,8 @@ pub async fn stop_serving_own(node: &Node, route_id: &str) {
 
 /// The entries this node serves the body `content_id` under, each with its site and whose it is: every version of a
 /// route it lists that names the body (a version never changes, R2.6, so an older one is still that entry's body), and,
-/// unless the owner keeps the node in light mode, every entry whose body it fetched and paid for and keeps (R7.18).
+/// when the owner chose to serve kept routes (`seeds_kept_body`), every entry whose body it fetched and paid for and
+/// keeps (R7.18).
 /// Entries that list byte-identical bodies share one content id, so a body may serve several; the body is held once,
 /// by its content id, and each entry is paid for as itself.
 fn held(chain: &chain::Chain, content_id: &str) -> Vec<(FixedBytes<32>, String, Whose)> {
@@ -514,7 +515,7 @@ fn held(chain: &chain::Chain, content_id: &str) -> Vec<(FixedBytes<32>, String, 
             out.push((entry, k.listing.site, Whose::Own));
         }
     }
-    if !store::load_settings().light {
+    if seeds_kept_body(&store::load_settings()) {
         for r in store::load_routes() {
             let Some(f) = r.fetched.filter(|f| f.content_id == content_id) else { continue };
             let Ok(entry) = f.entry_id.parse::<FixedBytes<32>>() else { continue };
@@ -536,9 +537,9 @@ enum Whose {
 }
 
 /// `entry`, when this node seeds the body `content_id` and the signed listing it read for `entry` names that body and
-/// still checks against the chain (its signer's, live, under a posted root). Never in light mode.
+/// still checks against the chain (its signer's, live, under a posted root). Only when the owner serves kept routes.
 async fn seen_under(node: &Node, content_id: &str, entry: FixedBytes<32>) -> Option<(FixedBytes<32>, String, Whose)> {
-    if store::load_settings().light {
+    if !seeds_kept_body(&store::load_settings()) {
         return None;
     }
     let p = node.share.known(entry).filter(|p| p.listing.content_id == content_id)?;
@@ -623,7 +624,7 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
 /// epoch until the node stops, or lets the body go (`trim`).
 pub async fn provide(node: &Node, content_id: &str, own: bool) {
     let Some(net) = node.net.get() else { return };
-    if !own && store::load_settings().light {
+    if !own && !seeds_kept_body(&store::load_settings()) {
         return;
     }
     if node.share.refused(content_id).is_some() || crate::leak::taken_down(content_id) {
@@ -632,6 +633,13 @@ pub async fn provide(node: &Node, content_id: &str, own: bool) {
     if let Err(e) = net.provide_body(content_id).await {
         eprintln!("peers: couldn't announce a body: {e}");
     }
+}
+
+/// Whether a body this node fetched and keeps is seeded (announced by its content id): only when the owner chose to
+/// serve kept routes (`peers::announces_kept`). A body of a route the node lists itself is its contributor's to serve,
+/// and always is.
+pub fn seeds_kept_body(settings: &store::Settings) -> bool {
+    crate::peers::announces_kept(settings)
 }
 
 /// Every body this node serves, announced as it joins: the current version of each route it lists live, and each body
@@ -996,12 +1004,13 @@ pub async fn keep(node: &Node, route: &store::Route, body: &[u8]) -> Result<(), 
     store::save_route(route)?;
     provide(node, &f.content_id, false).await;
     trim(node).await;
-    // A route kept is found here too while its contributor is offline (spec §103). `provide` also watches the site, and
-    // a copy kept is a route whose delist this node must hear of.
-    if store::load_settings().light {
-        watch(node).await;
-    } else {
+    // A route kept is found here too while its contributor is offline (spec §103), when the owner chose to serve kept
+    // routes; otherwise using it says nothing to the network. `provide` also watches the site, and a copy kept is a
+    // route whose delist this node must hear of, so it is watched either way.
+    if peers::announces_kept(&store::load_settings()) {
         peers::provide(node, &route.site).await;
+    } else {
+        watch(node).await;
     }
     Ok(())
 }
@@ -1793,6 +1802,8 @@ mod tests {
     #[tokio::test]
     async fn a_full_store_lets_go_of_the_least_recently_used_unpinned_body_and_stops_providing_it() {
         let _home = store::scratch_home("body-store");
+        // This owner serves the routes it keeps for others (`serve_kept`, off by default).
+        store::save_settings(&store::Settings { serve_kept: true, ..store::load_settings() }).unwrap();
         let n = store_node();
         let (now, day) = (store::now(), 86_400);
         let own = body_kept("own", 60 * day, false, now);
@@ -1878,6 +1889,8 @@ mod tests {
     #[tokio::test]
     async fn a_node_announces_only_bodies_it_would_serve() {
         let _home = store::scratch_home("body-store-announce");
+        // This owner serves the routes it keeps for others (`serve_kept`, off by default).
+        store::save_settings(&store::Settings { serve_kept: true, ..store::load_settings() }).unwrap();
         let n = store_node();
         let now = store::now();
         let held = body_kept("held", 60, true, now);

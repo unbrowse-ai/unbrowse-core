@@ -210,6 +210,12 @@ after its page was walked again.
 Reports are off until you turn them on (`unbrowse-node reports on`), since each becomes a public issue. Once on, they
 follow telemetry: off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever telemetry is.
 
+**An agent's report waits for you.** An agent writes its own words into a report, and a page it read can steer what it
+writes, so nothing an agent reports leaves until you have read it, scrubbed, in your window and sent it
+(`reports_waiting`, then `report_send`, which the node asks you about in its own dialog with the report's text shown,
+or `report_discard`). The agent is told its report waits (`waiting_for_owner`). Reports the node makes itself carry no
+words from a site, and are sent as before.
+
 ```bash
 unbrowse-node reports on         # opt in; `reports off` turns them off again
 unbrowse-node reports off        # kept in ~/.unbrowse/reports.json, and a running node stops at once; `unbrowse-node reports` shows the state

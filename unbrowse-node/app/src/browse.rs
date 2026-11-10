@@ -1849,22 +1849,24 @@ fn closed(sockets: &Path, site: &str) {
 /// running relaunches it, and the page it had open is gone. Always in the site's own profile, from `profiles`: the
 /// one its first page opened in, else the site's own before any page has (a browser with no profile named would be
 /// the one every other profile-less browser on this machine shares).
-fn launch(sockets: &Path, profiles: &Path, site: &str) -> Vec<String> {
-    let profile = match std::fs::read_to_string(profile_file(sockets, site)) {
-        Ok(profile) if !profile.trim().is_empty() => profile.trim().to_string(),
-        _ => profiles.join(site).to_string_lossy().into_owned(),
-    };
+fn launch(sockets: &Path, profiles: &Path, site: &str) -> Result<Vec<String>, String> {
     let mut switches: Vec<String> = vec!["--disable-blink-features=AutomationControlled".into()];
-    // The browser's own page loads resolve through the node's egress rule too (`unbrowse_learn::proxy`), so a page an
-    // agent opens can't point a public name at the owner's loopback, intranet or the metadata address. The tunnel
-    // carries the browser's own TLS, so a site still reads the browser's handshake.
-    match unbrowse_learn::proxy::flags() {
-        Some(flags) => switches.extend(flags),
-        None => eprintln!("browser: the egress proxy didn't start: pages resolve in the browser"),
-    }
+    // Every connection the browser makes goes through the node's egress rule (`unbrowse_learn::proxy`), so a page an
+    // agent opens, a redirect or a script can't take it to this machine, the owner's network or a metadata address.
+    // The tunnel carries the browser's own TLS, so a site still reads the browser's handshake. No proxy, no browser:
+    // the command is refused rather than launched outside the rule.
+    switches.extend(unbrowse_learn::proxy::switches()?);
     // The CLI takes one value after `--args`, its switches separated by commas: a second argument after it is read as
     // the command, and every command fails ("Unknown command: --proxy-server=…", 13.16.0).
-    vec!["--profile".into(), profile, "--args".into(), switches.join(",")]
+    Ok(vec!["--profile".into(), profile_of(sockets, profiles, site), "--args".into(), switches.join(",")])
+}
+
+/// The profile a site's browser runs in: the one its first page opened in, else the site's own.
+fn profile_of(sockets: &Path, profiles: &Path, site: &str) -> String {
+    match std::fs::read_to_string(profile_file(sockets, site)) {
+        Ok(profile) if !profile.trim().is_empty() => profile.trim().to_string(),
+        _ => profiles.join(site).to_string_lossy().into_owned(),
+    }
 }
 
 /// The browser CLI for a site's session. Every command the node gives goes through this, with capture on: the
@@ -1882,7 +1884,7 @@ fn cli(site: &str, tab: Option<&str>) -> Result<Command, String> {
     unbrowse_learn::mint::on_its_own(&mut cmd, &store::home())?;
     cmd.env("UNBROWSE_CAPTURE_DIR", &dir).env("AGENT_BROWSER_SOCKET_DIR", &sockets).env("AGENT_BROWSER_EXECUTABLE_PATH", chromium);
     in_tab(&mut cmd, tab);
-    cmd.args(["--session", &session_of(site)]).args(launch(&sockets, &store::profiles_dir(), site));
+    cmd.args(["--session", &session_of(site)]).args(launch(&sockets, &store::profiles_dir(), site)?);
     Ok(cmd)
 }
 
@@ -1945,7 +1947,7 @@ fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> 
 
 /// The profile `site`'s browser runs in, or starts in.
 fn launch_profile(site: &str) -> PathBuf {
-    PathBuf::from(&launch(&sockets(), &store::profiles_dir(), site)[1])
+    PathBuf::from(profile_of(&sockets(), &store::profiles_dir(), site))
 }
 
 /// The profiles held now by a browser launched in them (`hold_profile`).
@@ -2697,11 +2699,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sockets);
         let profiles = Path::new("/p");
         runs_in(&sockets, "shop.example", Path::new("/p/www.shop.example"));
-        let first = launch(&sockets, profiles, "shop.example");
+        let first = launch(&sockets, profiles, "shop.example").unwrap();
         assert_eq!(first[..2], ["--profile".to_string(), "/p/www.shop.example".to_string()]);
         // A page of another host of the site opens in the browser that is open, and the next command says the same.
         runs_in(&sockets, "shop.example", Path::new("/p/help.shop.example"));
-        assert_eq!(launch(&sockets, profiles, "shop.example"), first);
+        assert_eq!(launch(&sockets, profiles, "shop.example").unwrap(), first);
         let _ = std::fs::remove_dir_all(&sockets);
     }
 
@@ -2712,16 +2714,14 @@ mod tests {
     fn the_browsers_switches_ride_in_one_args_value() {
         let sockets = std::env::temp_dir().join(format!("unbrowse-launch-args-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&sockets);
-        let l = launch(&sockets, Path::new("/p"), "shop.example");
+        let l = launch(&sockets, Path::new("/p"), "shop.example").expect("the egress proxy starts");
         assert_eq!(l.len(), 4, "flag and value pairs only, nothing the CLI would read as a command: {l:?}");
         assert_eq!((l[0].as_str(), l[2].as_str()), ("--profile", "--args"), "{l:?}");
         let switches: Vec<&str> = l[3].split(',').collect();
         assert!(switches.iter().all(|s| s.starts_with("--")), "every switch whole, none split by a comma: {switches:?}");
         assert!(switches.contains(&"--disable-blink-features=AutomationControlled"), "{switches:?}");
-        if let Some(proxy) = unbrowse_learn::proxy::flags() {
-            for f in &proxy {
-                assert!(switches.contains(&f.as_str()), "the egress proxy's {f} goes in --args: {switches:?}");
-            }
+        for f in &unbrowse_learn::proxy::switches().expect("the egress proxy starts") {
+            assert!(switches.contains(&f.as_str()), "the egress proxy's {f} goes in --args: {switches:?}");
         }
         let _ = std::fs::remove_dir_all(&sockets);
     }
@@ -2733,7 +2733,7 @@ mod tests {
         let sockets = std::env::temp_dir().join(format!("unbrowse-own-profile-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&sockets);
         let profiles = Path::new("/p");
-        let own = |site: &str| launch(&sockets, profiles, site)[..2].to_vec();
+        let own = |site: &str| launch(&sockets, profiles, site).unwrap()[..2].to_vec();
         assert_eq!(own("shop.example"), ["--profile", "/p/shop.example"]);
         runs_in(&sockets, "shop.example", Path::new("/p/www.shop.example"));
         assert_eq!(own("shop.example"), ["--profile", "/p/www.shop.example"]);
