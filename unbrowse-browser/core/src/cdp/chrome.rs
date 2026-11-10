@@ -869,6 +869,43 @@ fn write_runtime_pid(dir: &Path, pid: u32) {
 pub fn remember_chrome(dir: &Path, pid: u32, headless: bool) {
     let mode = if headless { "headless" } else { "headed" };
     write_chrome_record(dir, &format!("{pid}\n{mode}\n"));
+    record_browser(dir, pid);
+}
+
+/// Beside a profile: which process its browser is, as `<pid> <start>` ([`crate::process::started`]), written by whoever
+/// launched it, readable by the owner only. A number and its start name one process for as long as it lives.
+const BROWSER_IDENTITY_FILE: &str = "agent-browser-chrome.identity";
+
+/// Records the browser `pid` (a process this one launched and still holds) as the profile's at `dir`. A system that
+/// can't say when it started records nothing, and the browser is then never reused.
+pub fn record_browser(dir: &Path, pid: u32) {
+    let Some(started) = crate::process::started(pid) else {
+        let _ = std::fs::remove_file(dir.join(BROWSER_IDENTITY_FILE));
+        return;
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(dir.join(BROWSER_IDENTITY_FILE)) {
+        use std::io::Write as _;
+        let _ = file.write_all(format!("{pid} {started}\n").as_bytes());
+    }
+}
+
+/// The browser the profile at `dir` records ([`record_browser`]): its number and start. None with no such record, or
+/// one that isn't a plain file of the profile's own.
+fn recorded_browser(dir: &Path) -> Option<(u32, u64)> {
+    let path = dir.join(BROWSER_IDENTITY_FILE);
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let (pid, started) = text.trim().split_once(' ')?;
+    Some((pid.parse().ok().filter(|p: &u32| *p > 1)?, started.parse().ok()?))
 }
 
 fn write_chrome_record(dir: &Path, record: &str) {
@@ -1035,37 +1072,32 @@ async fn reattach_runtime_dir(dir: &Path, timeout: Duration) -> Option<(String, 
 }
 
 /// The DevTools address of the browser that holds the Chrome profile at `dir` right now, or None. A profile's
-/// `DevToolsActivePort` outlives its browser, and the port it names can come to be anyone's; and what answers there
-/// says what it likes about itself. So the address is the profile's only on what the system says, not the endpoint:
-/// the process holding the profile's lock (`SingletonLock`, Chrome's `<host>-<pid>`) is alive, started before the
-/// port file was written (the browser that wrote it), and is itself the process listening on that loopback port. Only
-/// then is the endpoint asked, and its own report of its process must agree. A platform that can't say who listens on a
-/// port never reuses: the walk launches its own browser.
+/// `DevToolsActivePort` outlives its browser, the port it names can come to be anyone's, and what answers there says
+/// what it likes about itself. So the address is the profile's only on what was recorded and what the system says: the
+/// profile records the browser launched in it ([`record_browser`]: its number and the moment it started); the process
+/// holding the profile's lock (`SingletonLock`, Chrome's `<host>-<pid>`) is that number, and the live process with it
+/// started at exactly that moment, so it is that browser and not a later one given its number; and the system says that
+/// process is the one listening on the loopback port. Only then is the endpoint asked, and its own report must agree. A
+/// profile with no record, or a platform that can't say who listens on a port, is never reused: the walk launches its
+/// own browser.
 pub async fn proven_profile_endpoint(dir: &Path, timeout: Duration) -> Option<String> {
-    let port_file = dir.join("DevToolsActivePort");
-    let content = std::fs::read_to_string(&port_file).ok()?;
+    let content = std::fs::read_to_string(dir.join("DevToolsActivePort")).ok()?;
     let mut lines = content.lines();
     let port: u16 = lines.next()?.trim().parse().ok()?;
     let ws_path = lines.next().unwrap_or("").trim();
     if !ws_path.starts_with('/') {
         return None;
     }
-    let holder = profile_holder(dir)?;
-    if !runtime_pid_alive(holder) {
+    let (browser, started) = recorded_browser(dir)?;
+    if profile_holder(dir)? != browser || !crate::process::is_still(browser, Some(started)) {
         return None;
     }
-    // The browser that wrote the port file was running when it wrote it: a holder started later is a number reused.
-    let written = std::fs::metadata(&port_file).and_then(|m| m.modified()).ok()?;
-    let began = crate::process::started_at(holder)?;
-    if began > written + Duration::from_secs(1) {
-        return None;
-    }
-    // The port is the holder's own, as the system tells it: an endpoint can claim any process, never own its socket.
-    if !crate::process::listens_on_loopback(holder, port) {
+    // The port is the browser's own, as the system tells it: an endpoint can claim any process, never own its socket.
+    if !crate::process::listens_on_loopback(browser, port) {
         return None;
     }
     let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
-    (ws_browser_pid(&ws_url, timeout).await? == holder).then_some(ws_url)
+    (ws_browser_pid(&ws_url, timeout).await? == browser).then_some(ws_url)
 }
 
 /// The process that holds a Chrome profile, from its `SingletonLock` link (`<host>-<pid>`); None where there is none.
@@ -1383,6 +1415,9 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     if options.profile.is_none() {
         write_runtime_pid(&user_data_dir, child.id());
     }
+    // Which process this browser is, beside its profile: the child is ours and unreaped, so its number and start are
+    // its own. Only a browser with this record, alive as this same process, is ever reused (`proven_profile_endpoint`).
+    record_browser(&user_data_dir, child.id());
 
     let relay = match super::pipe::Relay::start(to_browser, from_browser) {
         Ok(relay) => relay,
@@ -2444,13 +2479,13 @@ mod reattach_tests {
         assert!(ended, "the browser this proved is ended with its group");
     }
 
-    /// A profile's DevTools address is used only while the system says the profile's holder is the process listening
-    /// there: an endpoint that answers as the holder (a live process with the lock's number) but whose socket is
-    /// another process's is refused, as are a lock with no holder and a holder that has gone. The one accepted is the
-    /// holder's own listener.
+    /// A profile's DevTools address is used only for the browser the profile recorded at its launch, alive as that same
+    /// process (same number, same start), holding the profile's lock, and owning the port as the system says. A profile
+    /// with no record, a record of another start, a lock naming another process, an endpoint that only claims to be the
+    /// browser, and a browser that has gone are all refused.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_profiles_devtools_address_is_used_only_when_its_holder_owns_the_port() {
+    async fn a_profiles_devtools_address_is_used_only_for_the_browser_it_recorded() {
         static ANSWERS_AS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         // The endpoint is this test process's own socket.
         let port = fake_endpoint(|id| {
@@ -2460,33 +2495,38 @@ mod reattach_tests {
         .await;
         let timeout = Duration::from_secs(2);
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("DevToolsActivePort"), format!("{port}\n/devtools/browser/x\n")).unwrap();
         let lock = |pid: u32| {
             let _ = std::fs::remove_file(dir.path().join("SingletonLock"));
             std::os::unix::fs::symlink(format!("host-{pid}"), dir.path().join("SingletonLock")).unwrap();
         };
-        // A live process that has nothing to do with the port, started before the port file is written.
-        let mut unrelated = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        std::fs::write(dir.path().join("DevToolsActivePort"), format!("{port}\n/devtools/browser/x\n")).unwrap();
-        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "no lock: nobody holds the profile");
-        // The lock names the unrelated process, and the endpoint claims to be it: its claim is all that matches.
-        lock(unrelated.id());
-        ANSWERS_AS.store(unrelated.id(), std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "an endpoint that only says it is the holder is refused");
-        // The holder is the process listening on the port, and the endpoint agrees: the one address reused.
         let me = std::process::id();
+        let answers = |pid: u32| ANSWERS_AS.store(pid, std::sync::atomic::Ordering::Relaxed);
         lock(me);
-        ANSWERS_AS.store(me, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, Some(format!("ws://127.0.0.1:{port}/devtools/browser/x")));
-        // ...but not when the endpoint names another process than the one that owns its socket.
-        ANSWERS_AS.store(unrelated.id(), std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "the endpoint's own word disagrees");
+        answers(me);
+        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "a profile with no record of its browser is never reused");
+        record_browser(dir.path(), me);
+        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, Some(format!("ws://127.0.0.1:{port}/devtools/browser/x")), "the recorded browser, alive and on its port");
+        let started = crate::process::started(me).unwrap();
+        std::fs::write(dir.path().join(BROWSER_IDENTITY_FILE), format!("{me} {}\n", started + 1)).unwrap();
+        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "the number with another start is another process");
+        // A live process that has nothing to do with the port, recorded and holding the lock, which the endpoint claims.
+        let mut unrelated = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        record_browser(dir.path(), unrelated.id());
+        lock(unrelated.id());
+        answers(unrelated.id());
+        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "an endpoint that only says it is the browser is refused");
+        // The record and the lock disagree.
+        record_browser(dir.path(), me);
+        answers(me);
+        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "the lock names another process than the record");
         let gone = unrelated.id();
         unrelated.kill().unwrap();
         unrelated.wait().unwrap();
+        record_browser(dir.path(), gone);
         lock(gone);
-        ANSWERS_AS.store(gone, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "the lock names a process that has gone");
+        answers(gone);
+        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "a browser that has gone");
     }
 
     #[tokio::test]
