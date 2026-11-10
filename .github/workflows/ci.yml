@@ -28,6 +28,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I .github/scripts/check-pinned-actions.py --verify-upstream
+      - name: Check update root transition metadata
+        run: node .github/scripts/updates.mjs root-check
       - run: python3 -I .github/scripts/test/test_pinned_actions.py
       - run: python3 -I .github/scripts/test/test_artifact_hashes.py
       - run: python3 -I .github/scripts/test/test_workflow_security.py
