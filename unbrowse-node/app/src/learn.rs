@@ -1023,9 +1023,9 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
     }
     let env = environment_of(&route.graph, walked, root);
     unbrowse_learn::signing::discover(&mut route.graph, walked, probes, &env, history);
-    // The page itself, for the bridge: a bundle that reads a `<meta>` or a config `<script>` when it signs finds what
-    // this walk saw. Only a route the bridge runs carries it.
-    if !route.graph.scripts.is_empty() {
+    // The page itself: a bundle that reads a `<meta>` or a config `<script>` when it signs finds what this walk saw,
+    // and a step that reads the page answers from it. A route with neither carries no page.
+    if !route.graph.scripts.is_empty() || route.graph.steps.iter().any(|s| s.reads_page) {
         let site = target.url.host_str().unwrap_or_default();
         // The data the page read, before the page it painted: a bundle's start-up asks its own config, and the walk
         // already holds the answer. The markup stays as the fallback for a script that reads the DOM.

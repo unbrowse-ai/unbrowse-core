@@ -1481,7 +1481,9 @@ fn rebuilt(old: &Graph, trace: crate::trace::Trace, method: &str, frag: &str, or
     g.page_origin = old.page_origin.clone().or_else(|| origin.map(|o| o.to_string()));
     g.page = old.page.clone().or(seen);
     crate::signing::discover(&mut g, &trace, &[], &crate::generated::Environment::default(), &[]);
-    if !g.scripts.is_empty() {
+    // A route that reads the page carries it whether or not a script signs: its next step takes a value from the
+    // page's own answer (a meta, a config blob), and a route without the page fetches it live or asks for a browser.
+    if !g.scripts.is_empty() || g.steps.iter().any(|s| s.reads_page) {
         // The data the fresh walk's page read, as the walk that learned the route kept it.
         crate::signing::record(&mut g, &trace, &site);
         g.page_html = crate::trace::page_html_of(&trace, &site);

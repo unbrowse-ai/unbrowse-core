@@ -590,6 +590,9 @@ pub fn replay_ledgered(
         // values read and what a signing bridge boots; re-fetching it buys nothing and can meet a wall the walk never
         // did. It is fetched live only when a later step reads its live headers, it set a cookie, or it is the target.
         let carried = carried_page(graph, step, n);
+        // A page the route carries is the walk's own markup, not the site's current answer: it cannot be the site
+        // checking a caller, and a client-rendered shell (a short static text, no links, its app's scripts) is a page.
+        let from_markup = carried.is_some();
         let ex = match carried {
             Some(html) => crate::trace::Exchange {
                 method: req.method.clone(),
@@ -639,7 +642,7 @@ pub fn replay_ledgered(
         // 2xx) holds none of what the walk read there: the call fails at that step, saying what the site sent, rather
         // than at the next for a value that was never going to be there.
         let body = ex.response_body.as_deref().unwrap_or_default();
-        if n < graph.steps.len() && body.trim_start().starts_with('<') && crate::page::a_door(ex.status, body, &req.url) {
+        if n < graph.steps.len() && !from_markup && body.trim_start().starts_with('<') && crate::page::a_door(ex.status, body, &req.url) {
             if let Some(door) = graph.door.clone().or_else(|| crate::graph::Door::answered(&ex)) {
                 return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door });
             }
@@ -1622,6 +1625,40 @@ mod signing_tests {
         }
         let mut pages = Pages { seen: RefCell::new(vec![]) };
         replay(&graph, &HashMap::new(), &mut pages).unwrap();
+        assert_eq!(&*pages.seen.borrow(), &["/api/items"], "only the target is fetched");
+    }
+
+    /// A page the route carries is the walk's own markup, not the site's answer: a client-rendered shell (a title, a
+    /// short static text, its app's scripts, no links) has the shape of a check, and treating it as one fails the call
+    /// at the page even though the walk had it. The carried page is never a door.
+    #[test]
+    fn a_carried_page_that_looks_like_a_check_is_still_the_page() {
+        let shell = r#"<html><head><title>Search</title><meta name="build" content="7"><script src="/app.js"></script></head><body><p>Loading your results…</p></body></html>"#;
+        assert!(crate::page::a_door(200, shell, &"https://shop.example/search".parse().unwrap()), "the fixture has the shape this test is about");
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page_html": shell,
+            "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/search", "reads_page": true, "needs_browser": false, "fields": [] },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "header", "key": "x-build" }, "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example/search", "at": { "from": "text", "before": "content=\"", "after": "\"", "nth": 0 } } }] }
+            ]
+        }))
+        .unwrap();
+        struct Pages { seen: RefCell<Vec<String>> }
+        impl Fetch for Pages {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(req.url.path().to_string());
+                Ok(Exchange {
+                    method: "GET".into(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(r#"{"items":[]}"#.into()), response_mime: "application/json".into(),
+                    resource_type: None, main_frame: None,
+                })
+            }
+        }
+        let mut pages = Pages { seen: RefCell::new(vec![]) };
+        replay(&graph, &HashMap::new(), &mut pages).expect("the carried page is the walk's, not a door");
         assert_eq!(&*pages.seen.borrow(), &["/api/items"], "only the target is fetched");
     }
 

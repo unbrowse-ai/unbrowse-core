@@ -42,6 +42,7 @@ MAX_BATCH = 5  # sites a run takes at once
 MAX_CALLS_PER_SITE = 14  # a site's first pass, retries included
 MAX_JUDGMENTS = 3  # after this a site is what it is: no judging a site until it passes
 SHORT = 60  # characters kept of a title
+ERROR_SHORT = 300  # characters kept of an error: enough for the step and what it needed
 SAMPLE_CHARS = 1500  # characters of an answer's own lines kept in the private samples
 
 SITE_OUTCOMES = (
@@ -184,7 +185,10 @@ def shorten(text):
 
 
 def shorten_error(text):
-    return shorten(str(text).replace(str(Path.home()), "~"))
+    flat = " ".join("".join(c if c.isprintable() else " " for c in str(text)).split())
+    for pattern, stand_in in SCRUB:
+        flat = pattern.sub(stand_in, flat)
+    return flat.replace(str(Path.home()), "~")[:ERROR_SHORT]
 
 
 def keyed_title(record, depth=3):
@@ -361,6 +365,10 @@ def error_category(status, reply):
         return "rate_limited"
     if status == 0 or "timed out" in words or "timeout" in words:
         return "timeout"
+    # A call that needs the page's own code, or a value the page computes, is a route that needs hands: the site is
+    # reachable, and the call is the part that isn't browserless. It is not a door, and never a challenge.
+    if any(w in words for w in ("needs a browser", "needs hands", "page computes a value")):
+        return "needs_hands"
     if any(w in words for w in ("mint unresolved", "challenge", "kept challenging", "verification", "antispider", "captcha")):
         return "challenge"
     if any(w in words for w in (" 403", "refused", "forbidden", "denied", "blocked")):
