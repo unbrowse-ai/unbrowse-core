@@ -346,6 +346,25 @@ fn spent_with(spent: &mut Vec<Spent>, v: &BodyVoucher, seen: Option<u64>, room: 
     Ok(())
 }
 
+/// Whether a body voucher for epoch `voucher` may be served: in its window by the one RPC's epoch `primary`, and not
+/// past it by any epoch a witness stood behind, read now (`seen`) or kept as the floor (`floor`, `chain::epoch_floor`),
+/// whatever the one RPC says. With a witness named (`witness_named`) a reading of it is required: one that can't be had
+/// now refuses. A spent voucher is forgotten only once the floor is past its window (`spent_with`), and from then on
+/// the floor refuses it here, so the two together leave no voucher a second body (R8-CHAIN-2).
+pub(crate) fn voucher_open(voucher: u64, primary: u64, seen: Option<u64>, floor: u64, witness_named: bool) -> Result<(), String> {
+    let witnessed = seen.unwrap_or(0).max(floor);
+    if voucher.saturating_add(1) < witnessed {
+        return Err("the voucher's epoch is over".into());
+    }
+    if witness_named && seen.is_none() {
+        return Err("no epoch a witness stands behind can be read now, so no voucher is served; try again".into());
+    }
+    if !claimable(voucher, primary) {
+        return Err("the voucher's epoch is over".into());
+    }
+    Ok(())
+}
+
 /// Marks a voucher spent (`spent_with`), before the body goes out. A record that can't be read or kept refuses the body:
 /// the caller loses a try, and the other way the same voucher could buy again after a restart.
 fn spend(v: &BodyVoucher, seen: Option<u64>, room: U256) -> Result<(), String> {
@@ -383,10 +402,10 @@ pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id
         return Err(format!("this server doesn't serve {:#x}: {why}", v.payer));
     }
     chain::check_agent(chain, v.payer, v.agent).await?;
-    let epoch = chain::current_epoch(chain).await?;
-    if !claimable(v.epoch, epoch) {
-        return Err("the voucher's epoch is over".into());
-    }
+    // The voucher's window, against the one RPC's epoch and, whatever it says, against every epoch a witness stood
+    // behind (R8-CHAIN-2): read now (a contradiction refuses), and the floor kept across restarts.
+    let seen = chain::witness_epoch(chain).await?;
+    voucher_open(v.epoch, chain::current_epoch(chain).await?, seen, chain::epoch_floor()?, crate::rpc::witnessed()?)?;
     let room = chain::agent_room(chain, v.payer, v.agent, v.epoch).await?;
     // A deposit pays lines in the order they are claimed, so it must cover the stream's whole signed total and what
     // the payer's other streams owe this server, not this fee alone (issue #181).
@@ -1036,6 +1055,37 @@ mod tests {
         assert_eq!(all.len(), 1, "still running at a witnessed epoch");
         prune_refusals(&mut all, Some(10));
         assert!(all.is_empty(), "ended at a witnessed epoch");
+    }
+
+    /// R8-CHAIN-2: a voucher whose window a witness has seen close is never served again, whatever the one RPC says
+    /// the epoch is, after its spent entry was let go and after a restart; a named witness that can't be read refuses.
+    #[test]
+    fn an_expired_voucher_is_never_served_again_whatever_the_rpc_says() {
+        let _home = crate::store::scratch_home("voucher-floor");
+        let d = domain(5042, Address::repeat_byte(1));
+        let v = signed(&d);
+        std::fs::create_dir_all(chain::dir()).unwrap();
+        assert!(voucher_open(v.epoch, v.epoch, None, 0, false).is_ok(), "one RPC, nothing witnessed: its window by that RPC");
+        spend(&v, chain::seen_epoch(), U256::MAX).unwrap();
+        // A witness reads the chain two epochs on: the floor rises and is kept; the spent entry may then go.
+        chain::note_seen_epoch(v.epoch + 2);
+        let mut spent: Vec<Spent> = store::read_json_strict(&spent_path(), &unbrowse_files::SPENT_VOUCHERS).unwrap();
+        let mut other = v.clone();
+        other.nonce = FixedBytes::repeat_byte(4);
+        spent_with(&mut spent, &other, chain::seen_epoch(), U256::MAX).unwrap();
+        assert!(!spent.iter().any(|s| s.nonce == v.nonce), "pruned once the floor passed its window");
+        // A restart: the floor comes back from disk, and a lower witnessed epoch never lowers it.
+        chain::forget_seen_in_memory();
+        chain::note_seen_epoch(v.epoch);
+        chain::forget_seen_in_memory();
+        assert_eq!(chain::epoch_floor().unwrap(), v.epoch + 2);
+        // The one RPC rolls back to the voucher's own epoch: refused by the floor.
+        assert!(voucher_open(v.epoch, v.epoch, None, chain::epoch_floor().unwrap(), false).unwrap_err().contains("over"));
+        assert!(voucher_open(v.epoch, v.epoch, Some(v.epoch + 3), 0, true).is_err(), "a witnessed epoch read now, past its window");
+        assert!(voucher_open(v.epoch, v.epoch, None, 0, true).unwrap_err().contains("witness"), "a named witness that can't be read refuses");
+        // A floor file that doesn't read serves nothing old: it is an error, never no floor.
+        std::fs::write(chain::dir().join("epoch-floor.json"), "not json").unwrap();
+        assert!(chain::epoch_floor().is_err());
     }
 
     /// A refusal ends with its epochs, and early only when it named a line and that line was paid.

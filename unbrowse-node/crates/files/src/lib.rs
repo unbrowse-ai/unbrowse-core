@@ -376,6 +376,9 @@ pub const TOWER_GAS: Format = fields("tower-gas", "<chain>/tower-gas.json");
 /// Lines this node served whose window only its one RPC says closed (or that only it reads as paid), set aside from
 /// `owed.json` and claimed or let go once a second RPC can read them (`app/src/chain/served.rs`, R5-CHAIN-1).
 pub const UNWITNESSED: Format = items("unwitnessed", "<chain>/unwitnessed.json");
+/// The highest voucher epoch a witness stood behind on this deployment, which only rises: no voucher older is served
+/// (`app/src/chain/claims.rs`, R8-CHAIN-2).
+pub const EPOCH_FLOOR: Format = fields("epoch-floor", "<chain>/epoch-floor.json");
 pub const ALLOWANCE_RESETS: Format = items("allowance-resets", "<chain>/allowance-resets.json");
 /// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
 pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
@@ -453,6 +456,7 @@ pub const ALL: &[&Format] = &[
     &TOWER_GAS,
     &HEADER_CHAIN,
     &UNWITNESSED,
+    &EPOCH_FLOOR,
     &WITNESS,
     &BOUNTY_AUTO,
     &HANDED,
