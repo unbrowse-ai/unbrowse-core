@@ -18,7 +18,8 @@
 //!          GET  /v1/whoami, GET /v1/logins
 //!          POST /v1/report               {"kind": "wrong_data", "summary": "…", "expected": "…", "got": "…"}
 //!          POST /v1/routes/{id}/judge    {"verdict": "wrong", "url": "…", "why": "no listings: the page opened on another tab"}
-//!          GET  /v1/node/proof?challenge=…  the node proving it is itself, before a client sends it a token
+//!          GET  /v1/node/proof?challenge=…&key=…  the node proving it is itself to the key a client names, before the
+//!                                       client sends it a token
 //!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_do, unbrowse_browse, unbrowse_search,
 //!          unbrowse_call, unbrowse_judge, unbrowse_report
 
@@ -675,7 +676,19 @@ pub(crate) fn manifest() -> Value {
     json!({
         "about": "The node's API, written from PRIMITIVES in app/src/api.rs (the agent API), OWNER_COMMANDS in app/src/commands.rs (the owner's) and the types in app/src/apischema.rs: rewrite it with UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current. The tests of unb and of both SDKs read it, so a primitive added there fails them until each has it.",
         "version": 2,
-        "local": { "default_port": crate::store::DEFAULT_API_PORT, "call_wait_secs": CALL_WAIT_SECS, "bounty_unit_unb": crate::chain::BOUNTY_UNIT },
+        "local": { "default_port": crate::store::DEFAULT_API_PORT, "call_wait_secs": CALL_WAIT_SECS, "bounty_unit_unb": crate::chain::BOUNTY_UNIT,
+            // How a client checks the node is the node before it sends a token (`api::peers::node_proof`).
+            "node_proof": {
+                "method": "GET", "path": "/v1/node/proof", "auth": "none",
+                "query": { "challenge": "32 random bytes the client draws, hex", "key": "the key the client holds: an agent's or the owner's token's key, hex(keccak256(\"unbrowse/node-key\\n\" || token)); or the owner's address, for another node" },
+                "returns": { "type": "object", "properties": {
+                    "owner": { "type": "string", "description": "only when the owner token's key was named: hex(keccak256(\"unbrowse/node-proof\\n\" || owner token || \"\\n\" || port || challenge))" },
+                    "agents": { "type": "array", "items": { "type": "string" }, "description": "at most one: hex(keccak256(\"unbrowse/node-proof\\n\" || token || \"\\n\" || port, 2 bytes big-endian || challenge)) for the token whose key was named; empty for any other key" },
+                    "address": { "type": "string", "description": "only when the owner's address was the key named" },
+                    "signature": { "type": "string", "description": "only with address: the owner key's signature over keccak256(\"unbrowse/endpoint\\n\" || port || challenge)" } },
+                    "required": ["agents"] },
+                "check": "send the token only if agents holds the proof the client computes for its own token, the port it dialled and its challenge"
+            } },
         "errors": ERRORS.iter().map(|(code, status, class, means)| json!({ "code": code, "status": status, "class": class, "means": means })).collect::<Vec<_>>(),
         "types": crate::apischema::types(),
         "primitives": PRIMITIVES.iter().map(|p| {
@@ -753,6 +766,8 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/owner/events", get(owner_events))
         .route("/owner/frame", get(owner_frame))
         .route("/owner/{cmd}", post(owner_command).layer(axum::middleware::from_fn(counted)))
+        // Needs no token, but answers for the owner's token too, so it is served beside the owner's routes.
+        .route("/v1/node/proof", get(node_proof))
         .with_state(door);
     // Every agent primitive's route, made from the one list the MCP tools are made from.
     let mut app = Router::new();
@@ -767,7 +782,6 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/v1/remote/receipt", post(serve_remote_receipt))
         .route("/v1/remote/reserve/leaf", post(reserve_leaf))
         .route("/v1/remote/reserve/roots", get(reserve_roots))
-        .route("/v1/node/proof", get(node_proof))
         .route("/mcp", post(mcp))
         .layer(axum::middleware::from_fn(counted))
         // A probe, asked often: never a call a restart waits for.
