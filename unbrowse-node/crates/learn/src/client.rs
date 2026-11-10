@@ -1381,8 +1381,9 @@ impl Fetch for Runner {
             let targets = self.signing_targets.clone();
             let foreign = self.egress == crate::egress::Egress::Foreign;
             let mut page_net = crate::http::ChromeFetch::held_to(crate::egress::Egress::Foreign).ok().map(|t| t.with_client_hints(crate::http::ClientHints::of(&fingerprint)));
-            let mut bridge = |r: &Request| -> Result<Exchange, String> {
+            let mut bridge = |r: &Request, until: std::time::Instant| -> Result<Exchange, String> {
                 let Some(transport) = page_net.as_mut() else { return Err("no transport for the page's own calls".to_string()) };
+                transport.until(Some(until));
                 let with = self.with_session_cookies(r);
                 if foreign && !self.on_the_routes_site(with.url.as_str()) {
                     return Err("the sandbox asked for a host off the route's site".to_string());
