@@ -202,7 +202,9 @@ The question shows the route whole or not at all (`run::consent_question`). It s
 - every request, in the order it is sent, a repeat listed again;
 - its method and full address: scheme, host, any port, path, and the query the call builds;
 - every query, header, cookie and body value, and where it comes from (fixed values in full, an input's default
-  included);
+  included). A value read from an earlier answer is shown with its exact selector: a JSON pointer (and where the
+  caller's value takes a segment's place), a header, a cookie the answer sets, or the text between two marks and
+  which occurrence. Any text sent around it is shown, and the question says the value read is sent on;
 - each body as it is templated;
 - the exact origins the session goes to, and that no other host gets it, another host of the same site included;
 - the start page, and whether it is fetched with the session;
@@ -215,7 +217,9 @@ hosts appear in their `xn--` form.
 What the question can't describe is never asked about, and the route runs with none of the owner's session
 (`run::describable`). That covers a page the route boots, its scripts or markup, the answers the page read, a step the
 page's code signs or a browser runs, a producer or any other value made by page code, a value held inside another, a
-multipart or opaque body, and any part added to the graph later. The check is default-deny over the serialized graph.
+multipart or opaque body, an address (a step's or the start page's) with a user name or password in it, and any part
+added to the graph later. A user name or password in an address would go out as the request's credentials. A
+stranger's route never sends one, in any request or redirect hop (`Egress::request`). The check is default-deny over the serialized graph.
 A route over the bounds isn't asked about either: more than 12 requests, more than 16 values in a request, a value over
 80 characters, a body over 400 characters, or a question over 6000 characters.
 
