@@ -40,6 +40,9 @@ jobs:
     if: github.ref == 'refs/heads/staging'
     runs-on: ubuntu-24.04
     environment: release
+    outputs:
+      targets_changed: ${{ steps.sign.outputs.targets_changed }}
+      cosign_required: ${{ steps.sign.outputs.cosign_required }}
     permissions:
       contents: read
     steps:
@@ -51,7 +54,8 @@ jobs:
             unbrowse-node/app/src/update.rs
             unbrowse-node/updates
           sparse-checkout-cone-mode: false
-      - name: Sign
+      - id: sign
+        name: Sign
         env:
           ACTION: ${{ inputs.action || 'refresh' }}
           VALUE: ${{ inputs.value }}
@@ -60,13 +64,46 @@ jobs:
           UNBROWSE_TIMESTAMP_KEY: ${{ secrets.UNBROWSE_TIMESTAMP_KEY }}
         run: |
           case $ACTION in
-            refresh | resume) node .github/scripts/updates.mjs "$ACTION" --out "$RUNNER_TEMP/updates" ;;
-            promote | share | halt) node .github/scripts/updates.mjs "$ACTION" "$VALUE" --out "$RUNNER_TEMP/updates" ;;
+            refresh | resume) node .github/scripts/updates.mjs "$ACTION" --out "$RUNNER_TEMP/updates" --github-output "$GITHUB_OUTPUT" ;;
+            promote | share | halt) node .github/scripts/updates.mjs "$ACTION" "$VALUE" --out "$RUNNER_TEMP/updates" --github-output "$GITHUB_OUTPUT" ;;
             *) echo "::error::no action $ACTION"; exit 1 ;;
           esac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: updates-dir
+          path: ${{ runner.temp }}/updates/**
+          if-no-files-found: error
+
+  # Timestamp-only refreshes skip this separately protected quorum step.
+  cosign:
+    name: Co-sign changed targets
+    needs: sign
+    if: needs.sign.outputs.cosign_required == 'true'
+    runs-on: ubuntu-24.04
+    environment: targets-cosign
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/updates.mjs
+            unbrowse-node/app/src/update.rs
+            unbrowse-node/updates
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: updates-dir
+          path: ${{ runner.temp }}/partial
+      - name: Add the independent targets signature
+        env:
+          UNBROWSE_TARGETS_KEY_2: ${{ secrets.UNBROWSE_TARGETS_KEY_2 }}
+          UNBROWSE_TIMESTAMP_KEY: ${{ secrets.UNBROWSE_TIMESTAMP_KEY }}
+        run: node .github/scripts/updates.mjs co-sign "$RUNNER_TEMP/partial" --out "$RUNNER_TEMP/updates"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: updates-cosigned
           path: ${{ runner.temp }}/updates/**
           if-no-files-found: error
 
@@ -95,8 +132,8 @@ jobs:
 
   package:
     name: Package signed update metadata
-    needs: sign
-    if: github.ref == 'refs/heads/staging'
+    needs: [sign, cosign]
+    if: always() && needs.sign.result == 'success' && (needs.cosign.result == 'success' || needs.cosign.result == 'skipped') && github.ref == 'refs/heads/staging'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -114,7 +151,7 @@ jobs:
         run: npm ci --ignore-scripts --prefix .github/tools/npm
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: updates-dir
+          name: ${{ needs.sign.outputs.cosign_required == 'true' && 'updates-cosigned' || 'updates-dir' }}
           path: ${{ runner.temp }}/updates
       - name: Pack with the lockfile-pinned npm CLI
         run: |

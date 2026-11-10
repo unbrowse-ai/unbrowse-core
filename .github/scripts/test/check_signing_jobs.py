@@ -2,7 +2,8 @@
 2026-11-04).
 
 - release.yml has no trigger a pull request can fire.
-- Every job, in any workflow, that names a signing key runs in the `release` environment, installs nothing (no action
+- Every job, in any workflow, that names a signing key runs in the `release` environment, except the targets quorum
+  co-signer which runs in `targets-cosign`; signing jobs install nothing (no action
   but checkout and the artifact actions; no `npm install`/`npm ci`/`pip install`/`setup-*`; no script but the signing
   scripts), and only release.yml and updates.yml have such jobs.
 
@@ -15,7 +16,7 @@ import sys
 
 import yaml
 
-KEYS = ("UNBROWSE_RELEASE_KEY", "UNBROWSE_TARGETS_KEY", "UNBROWSE_TIMESTAMP_KEY")
+KEYS = ("UNBROWSE_RELEASE_KEY", "UNBROWSE_TARGETS_KEY", "UNBROWSE_TARGETS_KEY_2", "UNBROWSE_TIMESTAMP_KEY")
 ALLOWED_ACTIONS = ("actions/checkout@", "actions/download-artifact@", "actions/upload-artifact@")
 INSTALLS = re.compile(r"\b(npm\s+(install|ci|i|exec)\b|npx\b|bunx\b|bun\s+(install|x)\b|pnpm\s+(install|dlx)\b|yarn(\s+install)?\b|pip3?\s+install|pipx\b|uvx?\b|python3?\s+-m\s+pip|cargo\s+install|apt(-get)?\s+install|brew\s+install|make\b|curl\b|wget\b)")
 SIGNERS = {"release.yml", "updates.yml"}
@@ -60,8 +61,12 @@ def problems(folder: pathlib.Path) -> list[str]:
                 bad.append(f"{where} names a signing key in the job's env, which every step reads: name it on the signing step")
             if wf.name not in SIGNERS:
                 bad.append(f"{where} names a signing key: only the release and update metadata jobs may")
-            if job.get("environment") != "release":
-                bad.append(f"{where} reads a signing key outside the release environment")
+            contains_cosign_key = "UNBROWSE_TARGETS_KEY_2" in text
+            expected_environment = "targets-cosign" if contains_cosign_key else "release"
+            if job.get("environment") != expected_environment:
+                bad.append(f"{where} reads a signing key outside the {expected_environment} environment")
+            if contains_cosign_key and any(k in text for k in ("UNBROWSE_RELEASE_KEY", "UNBROWSE_TARGETS_KEY:")):
+                bad.append(f"{where} exposes a key 1 or release key in the co-signing environment")
             for step in job.get("steps", []):
                 uses = step.get("uses")
                 if uses and not uses.startswith(ALLOWED_ACTIONS):
