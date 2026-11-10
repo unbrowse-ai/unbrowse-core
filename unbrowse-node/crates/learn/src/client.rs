@@ -775,7 +775,10 @@ impl RouteClient {
                 let page = crate::page::read(h, &run.target.url);
                 page["links"].as_array().map_or(0, Vec::len) > 0 || page["text"].as_str().map_or(0, str::len) > 200
             });
-            if let Some(why) = read.then(|| crate::page::a_check_not_the_page(&answer, &asked)).flatten().filter(|_| !walked_said) {
+            // ...and only a reply that says *something* is that answer: a reply with no title and no text at all is a
+            // stub the site served instead of a page (amazon.co.jp's client gets an empty body), not "nothing found".
+            let said_something = answer["title"].as_str().is_some_and(|t| !t.trim().is_empty()) || answer["text"].as_str().is_some_and(|t| !t.trim().is_empty());
+            if let Some(why) = read.then(|| crate::page::a_check_not_the_page(&answer, &asked)).flatten().filter(|_| !(walked_said && said_something)) {
                 return (Err(ReplayError::NotAnAnswer { status: run.target.status, why, challenge: true }), ledger);
             }
             // A page served as 404 that said back what was asked (`answer::found_nothing`) says so beside what it shows.
