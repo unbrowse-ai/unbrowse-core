@@ -324,7 +324,8 @@ pub async fn leaks_since(chain: &Chain, from: u64) -> Result<(Vec<LeakEvent>, u6
             .event_signature(vec![FraudCourt::Leaked::SIGNATURE_HASH, FraudCourt::SkillCallsSite::SIGNATURE_HASH])
             .from_block(a)
             .to_block(b);
-        for l in p.get_logs(&f).await.map_err(|e| e.to_string())? {
+        // Each answer bounded in bytes and logs (`window_logs`, R11-CHAIN-2).
+        for l in window_logs(&url(), &f, a, b).await? {
             let block = l.block_number.unwrap_or(b);
             if let Ok(ev) = FraudCourt::Leaked::decode_log(&l.inner) {
                 out.push(LeakEvent {
