@@ -257,7 +257,14 @@ fn set(f: impl FnOnce(&mut Status)) {
 
 /// Whether this build is one the release made, which alone updates itself.
 pub fn released() -> bool {
-    option_env!("UNBROWSE_RELEASE").is_some()
+    release_build_enabled(option_env!("UNBROWSE_RELEASE"))
+}
+
+const fn release_build_enabled(value: Option<&str>) -> bool {
+    match value {
+        Some(value) => str_eq(value, "1"),
+        None => false,
+    }
 }
 
 /// Whether this node updates itself: a released build whose owner hasn't turned updates off.
@@ -484,10 +491,7 @@ const fn offline_roles_empty() -> bool {
         && OFFLINE_TIMESTAMP_KEYS.is_empty()
 }
 const _: () = {
-    let is_release = match option_env!("UNBROWSE_RELEASE_BUILD") {
-        Some(value) => str_eq(value, "1"),
-        None => false,
-    };
+    let is_release = release_build_enabled(option_env!("UNBROWSE_RELEASE"));
     if is_release && !release_offline_keys_valid() {
         if !offline_roles_empty() {
             panic!("release blocked: offline update role keys are partial, malformed, duplicated, or overlapping");
@@ -666,16 +670,7 @@ fn unhex(h: &Option<String>) -> Option<Vec<u8>> {
 /// forgets what that key signed.
 fn trusted_in(builtin: &Root, dir: &Path) -> Trusted {
     let k: Kept = store::read_json(&dir.join(TRUST), &unbrowse_files::TRUST);
-    let mut root = builtin.clone();
-    for encoded in &k.roots {
-        let Some(bytes) = hex::decode(encoded).ok() else {
-            break;
-        };
-        match next_root(&root, &bytes) {
-            Ok(next) => root = next,
-            Err(_) => break,
-        }
-    }
+    let (root, _) = verified_kept_roots(builtin, &k.roots);
     let timestamp = unhex(&k.timestamp).and_then(|f| {
         let (s, t): (Signed, Timestamp) = read_signed(&f, "timestamp").ok()?;
         signed_by(&s, &root.roles.timestamp, "kept timestamp")
@@ -695,7 +690,31 @@ fn trusted_in(builtin: &Root, dir: &Path) -> Trusted {
     }
 }
 
+/// Return the longest verifiable chain in the persisted root list, trying candidates in version order and dropping
+/// stale, malformed, duplicate and non-chaining entries so an old root cannot hide a later valid root.
+fn verified_kept_roots(builtin: &Root, encoded_roots: &[String]) -> (Root, Vec<String>) {
+    let mut root = builtin.clone();
+    let mut verified = Vec::new();
+    let mut candidates: Vec<(u64, Vec<u8>)> = encoded_roots
+        .iter()
+        .filter_map(|encoded| {
+            let bytes = hex::decode(encoded).ok()?;
+            let (_, candidate): (Signed, Root) = read_signed(&bytes, "root").ok()?;
+            Some((candidate.version, bytes))
+        })
+        .collect();
+    candidates.sort_by_key(|(version, _)| *version);
+    for (_, bytes) in candidates {
+        if let Ok(next) = next_root(&root, &bytes) {
+            root = next;
+            verified.push(hex::encode(bytes));
+        }
+    }
+    (root, verified)
+}
+
 fn keep_files(
+    builtin: &Root,
     dir: &Path,
     root: Option<&[u8]>,
     timestamp: Option<&[u8]>,
@@ -706,6 +725,8 @@ fn keep_files(
         k.roots.push(hex::encode(f));
         k.root = Some(hex::encode(f));
     }
+    let (_, verified) = verified_kept_roots(builtin, &k.roots);
+    k.roots = verified;
     if let Some(f) = timestamp {
         k.timestamp = Some(hex::encode(f));
     }
@@ -747,8 +768,13 @@ fn kept_manifest(key: &str, dir: &Path) -> Option<Manifest> {
 /// The oldest version the network takes, as `dir`'s newest checked metadata says: the kept targets', else the higher
 /// of that and the manifest an older release kept, so moving to the metadata never lowers it.
 fn min_version_in(builtin: &Root, key: &str, dir: &Path) -> Option<String> {
-    let from_targets = trusted_in(builtin, dir).targets.map(|t| t.min_version);
-    let from_manifest = kept_manifest(key, dir).map(|m| m.min_version);
+    let trusted = trusted_in(builtin, dir);
+    let from_targets = trusted.targets.map(|t| t.min_version);
+    // The online-key manifest remains only for nodes that have not reached an offline root; after transition it
+    // cannot impose a minimum that bypasses targets signatures.
+    let from_manifest = (trusted.root.version == 1)
+        .then(|| kept_manifest(key, dir).map(|m| m.min_version))
+        .flatten();
     match (from_targets, from_manifest) {
         (Some(a), Some(b)) => Some(if newer(&b, &a) { b } else { a }),
         (a, b) => a.or(b),
@@ -762,7 +788,7 @@ pub fn min_version() -> Option<String> {
 
 /// The oldest release a released node takes from its peers. A build the release didn't make (a devnet's) takes any.
 pub fn network_minimum() -> Option<String> {
-    option_env!("UNBROWSE_RELEASE").and(min_version())
+    released().then(min_version).flatten()
 }
 
 /// This node is older than the network takes. A build the release didn't make is never held back.
@@ -1302,7 +1328,7 @@ pub fn check_metadata(
             break;
         };
         root = next_root(&root, &f)?;
-        keep_files(dir, Some(&f), None, None)?;
+        keep_files(builtin, dir, Some(&f), None, None)?;
     }
     if root.expires <= now {
         return Err(format!(
@@ -1348,7 +1374,7 @@ pub fn check_metadata(
             tg.version
         ));
     }
-    keep_files(dir, None, Some(&ts_file), Some(&tg_file))?;
+    keep_files(builtin, dir, None, Some(&ts_file), Some(&tg_file))?;
     Ok(tg)
 }
 
@@ -1456,6 +1482,10 @@ pub fn browser_tarball(
     versions: &Path,
     now: u64,
 ) -> Result<Vec<u8>, String> {
+    // Legacy manifests are signed by the online release key. Permit that path only before the built-in or held root
+    // has transitioned away from online root 1; a metadata outage must never restore that key's browser authority.
+    let allow_legacy_manifest =
+        builtin.version == 1 && trusted_in(builtin, versions).root.version == 1;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()
@@ -1499,7 +1529,17 @@ pub fn browser_tarball(
     };
     let p = match from_metadata() {
         Ok(Some(p)) => p,
-        Ok(None) | Err(_) => from_manifest()?,
+        Ok(None) | Err(_) if allow_legacy_manifest => from_manifest()?,
+        Ok(None) => {
+            return Err(
+                "offline update root requires browser metadata signed by its targets role".into(),
+            )
+        }
+        Err(error) => {
+            return Err(format!(
+                "offline update root requires valid browser metadata signed by its targets role: {error}"
+            ));
+        }
     };
     tarball(&client, reg, &p.name, version, Some(&p.integrity))
 }
@@ -2375,6 +2415,64 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_online_era_root_does_not_hide_a_later_offline_rotation() {
+        let (online, _online_pub) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[5]);
+        let (offline_a, offline_a_pub) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[0]);
+        let (offline_b, offline_b_pub) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[1]);
+        let (_, targets_a) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[2]);
+        let (_, targets_b) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[3]);
+        let (_, timestamp) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[4]);
+        let builtin = builtin_root_with_roles_and_roles(
+            &[&offline_a_pub, &offline_b_pub],
+            &[&targets_a, &targets_b],
+            &[&timestamp],
+        );
+
+        let (old_a, old_a_pub) = test_key(51);
+        let (old_b, old_b_pub) = test_key(52);
+        let (_, old_targets) = test_key(53);
+        let (_, old_timestamp) = test_key(54);
+        let online_era_root2 = root_json(
+            2,
+            role(&[&old_a_pub, &old_b_pub], 2),
+            role(&[&old_targets], 1),
+            role(&[&old_timestamp], 1),
+        );
+        let online_era_root2 = sign(&online_era_root2, &[&online, &old_a, &old_b]);
+
+        let (next_a, next_a_pub) = test_key(55);
+        let (next_b, next_b_pub) = test_key(56);
+        let (_, next_targets) = test_key(57);
+        let (_, next_timestamp) = test_key(58);
+        let offline_root3 = root_json(
+            3,
+            role(&[&next_a_pub, &next_b_pub], 2),
+            role(&[&next_targets], 1),
+            role(&[&next_timestamp], 1),
+        );
+        let offline_root3 = sign(&offline_root3, &[&offline_a, &offline_b, &next_a, &next_b]);
+
+        let home = scratch("transition-root-chain");
+        std::fs::create_dir_all(&home).unwrap();
+        let kept = Kept {
+            roots: vec![hex::encode(&offline_root3), hex::encode(&online_era_root2)],
+            root: None,
+            timestamp: None,
+            targets: None,
+        };
+        std::fs::write(home.join(TRUST), serde_json::to_vec(&kept).unwrap()).unwrap();
+
+        assert_eq!(trusted_in(&builtin, &home).root.version, 3);
+        for _ in 0..3 {
+            keep_files(&builtin, &home, None, None, None).unwrap();
+        }
+        let normalized: Kept = store::read_json(&home.join(TRUST), &unbrowse_files::TRUST);
+        assert_eq!(normalized.roots, vec![hex::encode(&offline_root3)]);
+        assert_eq!(trusted_in(&builtin, &home).root.version, 3);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn a_root_without_the_offline_threshold_is_refused_after_transition() {
         let (offline_a, pub_a) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[0]);
         let (offline_b, pub_b) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[1]);
@@ -3025,6 +3123,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    #[test]
+    fn after_the_transition_a_browser_is_installed_only_from_signed_targets() {
+        let (release, release_pub) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[5]);
+        let (_root_a, root_a_pub) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[0]);
+        let (_, root_b_pub) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[1]);
+        let (_, targets_a) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[2]);
+        let (_, targets_b) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[3]);
+        let (_, timestamp) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[4]);
+        let offline_builtin = builtin_root_with_roles_and_roles(
+            &[&root_a_pub, &root_b_pub],
+            &[&targets_a, &targets_b],
+            &[&timestamp],
+        );
+        assert_ne!(offline_builtin.version, 1);
+
+        let browser = tgz(&[("package/bin/agent-browser", b"browser", 0o755)]);
+        let manifest = serde_json::to_vec(&json!({
+            "version": "13.1.0", "min_version": "13.0.0", "platforms": {},
+            "browsers": { "linux-x64": { "name": "@unbrowse/browser-linux-x64", "integrity": integrity(&browser) } }
+        })).unwrap();
+        let signature = hex::encode(release.sign(&manifest).to_bytes());
+        let package = tgz(&[
+            ("package/manifest.json", manifest.as_slice(), 0o644),
+            ("package/manifest.sig", signature.as_bytes(), 0o644),
+        ]);
+        let reg = serve(vec![
+            ("unbrowse", "13.1.0", package),
+            ("@unbrowse/browser-linux-x64", "13.1.0", browser),
+        ]);
+        let home = scratch("offline-browser-no-manifest-fallback");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("manifest.json"), &manifest).unwrap();
+        std::fs::write(home.join("manifest.sig"), &signature).unwrap();
+        assert_eq!(min_version_in(&offline_builtin, &release_pub, &home), None);
+        assert_eq!(
+            min_version_in(&builtin_root_of(&release_pub), &release_pub, &home).as_deref(),
+            Some("13.0.0"),
+            "legacy minimum metadata remains available only before root transition"
+        );
+        let result = browser_tarball(
+            &reg,
+            &offline_builtin,
+            &release_pub,
+            "13.1.0",
+            "linux-x64",
+            &home,
+            NOW,
+        );
+        assert!(
+            result.unwrap_err().contains("offline update root requires"),
+            "an online-key manifest must not supply a browser after the offline root transition"
+        );
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     /// An install with the browser keeps it across an update into a release that carries none beside its node: the
     /// new release's browser package when the targets name one, else a copy of the program it had. One without the
     /// browser gets none.
@@ -3145,5 +3298,13 @@ mod tests {
             }
         });
         base
+    }
+
+    #[test]
+    fn a_self_updating_build_is_exactly_the_guarded_build() {
+        assert!(release_build_enabled(Some("1")));
+        assert!(!release_build_enabled(Some("0")));
+        assert!(!release_build_enabled(Some("true")));
+        assert!(!release_build_enabled(None));
     }
 }
