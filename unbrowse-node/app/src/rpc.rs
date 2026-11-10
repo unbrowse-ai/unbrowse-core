@@ -413,7 +413,7 @@ pub enum Signs {
 }
 
 /// What is held back while a chain reached over the network has no second RPC named, as the owner is told it.
-pub const HELD_BACK: &str = "With only one RPC on a chain reached over the network, the node holds back every write that must not go twice (deposits, stakes, bounty posts, its registration and USDC sends) and gives back no gas it set aside for a write; other writes go on, each checked against that one RPC. Name a second, independent RPC of the same chain, run by another operator (check_rpc in Settings), to let them through.";
+pub const HELD_BACK: &str = "With only one RPC on a chain reached over the network, the node holds back every write that must not go twice (deposits, stakes, bounty posts, its registration and USDC sends) and gives back no gas it set aside for a write; other writes go on, each checked against that one RPC, but nothing they settle is taken as settled on its word: lines claimed stay owed and are claimed again (shown in the activity log as unwitnessed), and allowance resets and revokes stay owed until a second RPC confirms them. Name a second, independent RPC of the same chain, run by another operator (check_rpc in Settings), to let them through.";
 
 /// Where the node stands on a second RPC, for the owner to see (health, chain status): "not needed" on a chain on
 /// this machine, "named", "missing" or "misnamed" on one reached over the network, with what is held back meanwhile.
@@ -629,6 +629,35 @@ pub async fn read_agreed<P: Provider>(p: &P, to: Address, data: alloy::primitive
         second_agrees(&format!("a read of {to:#x}"), at, &ours, &theirs)?;
     }
     Ok(ours)
+}
+
+/// Whether more than the node's one RPC can stand behind what it reads of the chain now: the chain runs on this
+/// machine (its RPC is the owner's own), or the owner named a second RPC. Without that, a reading may be acted on for
+/// one pass, but nothing the node would then forget (a line owed it, an allowance to take back, a revoke owed) is let
+/// go on it: the node's books keep it until a witness can read it (R5-CHAIN-1).
+pub fn witnessed() -> Result<bool, String> {
+    Ok(witnessed_of(chain_is_here(), second_url()?.is_some()))
+}
+
+/// The rule, on plain values: `here` whether the chain is on this machine, `second` whether a second RPC is named.
+pub fn witnessed_of(here: bool, second: bool) -> bool {
+    here || second
+}
+
+/// What the read `data` of `to` gives at the chain's final block, when more than one RPC's word stands behind it
+/// (`witnessed`): read there and, with a second RPC named, agreed by it (`read_agreed`). `None` when it can't be
+/// witnessed now: there is only the one RPC, or the second hasn't answered for that block yet. A second RPC that
+/// answers otherwise stops every write (`halt`) and is an error.
+pub async fn read_witnessed<P: Provider>(p: &P, to: Address, data: alloy::primitives::Bytes) -> Result<Option<alloy::primitives::Bytes>, String> {
+    if !witnessed()? {
+        return Ok(None);
+    }
+    match read_agreed(p, to, data).await {
+        Ok(got) => Ok(Some(got)),
+        Err(e) if halted().is_some() => Err(e),
+        // Not answered for that block yet (or the first has no final block): unwitnessed this time, looked at again.
+        Err(_) => Ok(None),
+    }
 }
 
 /// Whether the second RPC, when the owner named one, says what the first said of `what` at final block `at`: `ours`,

@@ -504,6 +504,41 @@ Arc's gas. Nobody is sent USDC to spend.
     allowances: each harmless made again, or capped by its contract) still go, each proven against the chain the node
     follows through that one RPC: no weaker than before the node proved anything, when it took that RPC's receipts on
     its word. A chain on this machine (the devnet, a node of the owner's own) needs no second RPC.
+  - **Nothing is forgotten on one RPC's word.** An ordinary write may go on one RPC, but what its proof or a reading
+    says is never written into the node's books as settled unless more than that RPC's word stands behind it: a
+    second RPC agreeing at the final block, or a chain on this machine (`rpc::witnessed`, `rpc::read_witnessed`).
+    Each place a one-RPC answer used to change durable state, and what a lying RPC can now make the node forget:
+    - *Its own claims* (`chain::claim`, receipts): a line the claim's receipt, or the contract's `spentLine`, says is
+      paid is marked claimed only when a witness reads it spent; otherwise it is kept *unwitnessed*: still owed against
+      the deposit, picked by the next claim pass (sent again whenever it reads unspent; the contract refuses a second
+      payment, so that is safe), handed to towers, and the owner told in the activity log. A stream whose window
+      closed is recorded paid or lapsed only on a witnessed `claimedOf`. Nothing.
+    - *Lines it served* (`chain::claim_owed`, `owed.json`): let go only when a witness reads them spent or past their
+      window. A line only the one RPC says is paid stays owed and isn't sent again while it reads so; one only the
+      one RPC says is past its window is set aside in `unwitnessed.json` (so `owed.json` stays as small as the open
+      windows), never dropped, and put back among the owed on the first pass a witness can read it. A payer is
+      refused for a skipped backstop only on witnessed readings. Nothing.
+    - *Lines it holds as a watchtower* (`watching.json`): a line the one RPC says is spent is kept and not sent until
+      a witness reads it spent. Lines the one RPC says are past their window still go, as every line past it does
+      from the tower's bounded store: they are other nodes' lines, which their payer's node still holds. A lying RPC
+      can make the tower drop lines it watches for others early; never a line owed to this node.
+    - *Allowance resets* (`allowance-resets.json`): cleared only when a witness reads the allowance as nothing. On one
+      RPC's reading of nothing the reset is kept, read again before every approval, and the owner told; nothing
+      waits on it. Nothing.
+    - *Revokes owed* (agent keys): let go only when a witness reads the grant revoked; on one RPC's word it stays
+      owed and is sent again whenever that RPC reads the key paid. A lying RPC can still make the node revoke one of
+      its own keys locally by reading it revoked on the chain (a denial: the owner makes a new key), never keep a
+      revoked key paying. A grant's recorded transaction is only shown; whether a key is granted is read again each
+      pass. Nothing.
+    - *Withdrawals* (`paid-out.json`): a withdrawal with no linked wallet adds what it withdrew to the sum paid out
+      at the node's address. A fabricated withdrawal receipt can make that sum too high, so `top_up` leaves more of
+      the address alone than is there; the earnings themselves stay in the contract (`vestedOf` is read again before
+      the next withdrawal), and a USDC send waits for a second RPC. A wrong number shown, never earnings forgotten.
+    - *Gas counts and the tower's gas book* (`gas-spent.json`, `tower-gas.json`): a write's cost is given back only on
+      an agreed proof, and the tower counts each claim at its signed most. Nothing.
+    - *A domain witness's answer deposit*: an allowance for it is set only where the commit that spends it may be
+      signed (`rpc::once_allowed`, before the approval, as for a stake or a bounty); with one RPC on a chain over the
+      network none is set and no commit goes, while reveals, settles and releases (which only give back) go on.
   - **Two RPCs that lie together.** Two RPCs run by one party, or both taken over, from the node's first look on, can
     show the node a chain of their own making. On it they can make a once-only write look landed (the node then sends
     nothing more for it: a delay, never a loss), or look reverted, and the node would sign it again while they hold the
@@ -512,6 +547,19 @@ Arc's gas. Nobody is sent USDC to spend.
     address the owner named. They can also make a write look cheaper than it was, so the day's gas count runs under
     what was spent, by at most the fee cap on each write. Naming two endpoints of independent operators is what
     stands against this; the node can't verify consensus itself.
+  - **The limits that remain, accepted.** Three, and only these:
+    1. *A fabricated initial checkpoint on first look with one RPC.* A node's first look at a chain (a new chain
+       folder, or a new run after a gap longer than `anchor::MAX_LINK`) takes the finalized head its RPC shows; with
+       no second RPC named nothing can tell a self-consistent chain of that RPC's own making from the real one. On it
+       the RPC can deny service and lie on reads, and make an ordinary write look landed; it can no longer make the
+       node forget a line, a reset or a revoke (above), and every once-only write waits for a second RPC.
+    2. *Two colluding RPCs.* Two RPCs run by one party, or both taken over, can agree on headers, receipts and
+       readings of their own making (below). Endpoint checks refuse a shared registrable domain or a shared resolved
+       address, but can't see common ownership behind distinct ones; the headers are checked for integrity, not
+       verified as a light client would.
+    3. *The DNS cache window.* Whether the two RPCs share an address is read from DNS and kept for ten minutes
+       (`rpc::independent`): a name that moves onto the first RPC's address within that window passes until the
+       check runs again.
   - **An RPC that withholds.** One that stops answering, or answers late, delays every write and every proof. A gap in
     the finalized chain longer than the node can link (`anchor::MAX_LINK`, about an hour of Arc's blocks, as after a
     node that was off) starts a new run of checkpoints, and a write that landed in the gap can never be proven: it

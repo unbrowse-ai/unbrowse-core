@@ -273,6 +273,77 @@ pub fn owe(line: PaidLine, admit: impl FnOnce() -> bool) -> Result<(), String> {
     store::write_json(&owed_path(), &unbrowse_files::OWED, &all)
 }
 
+fn unwitnessed_path() -> PathBuf {
+    dir().join("unwitnessed.json")
+}
+
+/// The lines this node served that only its one RPC says can't be claimed any more (their window closed, or they were
+/// paid), set aside from `owed.json` so that it stays as small as the open windows: kept, never forgotten, and claimed
+/// or let go once more than one RPC's word can read them (`claim_owed`, R5-CHAIN-1).
+pub fn unwitnessed_owed() -> Result<Vec<PaidLine>, String> {
+    store::read_json_strict(&unwitnessed_path(), &unbrowse_files::UNWITNESSED)
+}
+
+/// Moves `lines` from `owed.json` to the lines set aside unwitnessed (`unwitnessed_owed`), once each.
+fn set_aside_owed(lines: &[PaidLine]) -> Result<(), String> {
+    let _one = ledger()?;
+    let mut aside = unwitnessed_owed()?;
+    for l in lines {
+        if !aside.iter().any(|a| owed_key(a) == owed_key(l)) {
+            aside.push(l.clone());
+        }
+    }
+    store::write_json(&unwitnessed_path(), &unbrowse_files::UNWITNESSED, &aside)?;
+    let keys: Vec<_> = lines.iter().map(owed_key).collect();
+    let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    all.retain(|o| !keys.contains(&owed_key(o)));
+    store::write_json(&owed_path(), &unbrowse_files::OWED, &all)
+}
+
+/// Puts every line set aside unwitnessed back among the owed, for a pass that can witness them to claim or let go.
+fn bring_back_owed() -> Result<(), String> {
+    let _one = ledger()?;
+    let aside = unwitnessed_owed()?;
+    if aside.is_empty() {
+        return Ok(());
+    }
+    let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    for l in aside {
+        if !all.iter().any(|o| owed_key(o) == owed_key(&l)) {
+            all.push(l);
+        }
+    }
+    store::write_json(&owed_path(), &unbrowse_files::OWED, &all)?;
+    store::write_json(&unwitnessed_path(), &unbrowse_files::UNWITNESSED, &Vec::<PaidLine>::new())
+}
+
+/// Where a line of voucher epoch `epoch` stands for a claim pass: `now` the epoch by the node's one RPC, `seen` the
+/// epoch by more than its word (`epoch_witnessed`, `None` when that can't be read now), `witnessed` whether a witness
+/// can stand behind a reading at all (`rpc::witnessed`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Window {
+    /// In its window by the one RPC: claimed as any line.
+    Open,
+    /// Outside its window by more than one RPC's word (at that epoch): let go.
+    Gone(u64),
+    /// Outside it by the one RPC's word alone, with no witness to ask: set aside, never let go (R5-CHAIN-1).
+    SetAside,
+    /// Outside it by the one RPC, and a witness hasn't read that far yet: looked at again on a later pass.
+    Wait,
+}
+
+pub(crate) fn window_of(epoch: u64, now: u64, seen: Option<u64>, witnessed: bool) -> Window {
+    let outside = |at: u64| at > epoch.saturating_add(1) || epoch > at;
+    if !outside(now) {
+        return Window::Open;
+    }
+    match seen {
+        Some(w) if outside(w) => Window::Gone(w),
+        None if !witnessed => Window::SetAside,
+        _ => Window::Wait,
+    }
+}
+
 /// Lets go of owed lines that were claimed or can't be any more, leaving every other line, kept since or not.
 pub(super) fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
     let _one = ledger()?;
@@ -294,6 +365,10 @@ pub(super) fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), 
 /// has less to spare than it owes this server is claimed at once, whatever the gas (`claim_early`, issue #181).
 pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: ClaimWhen) -> Result<Option<String>, String> {
     let _claiming = CLAIMING.lock().await;
+    // Lines set aside on one RPC's word come back once a second RPC (or a chain on this machine) can read them.
+    if crate::rpc::witnessed()? {
+        bring_back_owed()?;
+    }
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     if all.is_empty() {
         return Ok(None);
@@ -325,7 +400,14 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
         }
     }
     let paid = claim_paid(chain, keys, all, "claiming served calls", true).await?;
-    forget_owed(&paid.gone.iter().copied().chain(paid.claimed.iter().map(owed_key)).collect::<Vec<_>>())?;
+    forget_owed(&paid.gone.iter().chain(&paid.settled).copied().collect::<Vec<_>>())?;
+    if !paid.set_aside.is_empty() {
+        set_aside_owed(&paid.set_aside)?;
+    }
+    let told = paid.unwitnessed + paid.set_aside.len();
+    if told > 0 {
+        tell_unwitnessed(&format!("{told} served call{}", if told == 1 { "" } else { "s" }));
+    }
     if let (None, Some(e)) = (&paid.tx, paid.failed) {
         return Err(e);
     }
@@ -364,11 +446,17 @@ pub async fn claim_for_others(chain: &Chain, keys: &(dyn KeyStore + Sync), lines
 pub struct Paid {
     /// The last transaction sent, if any was.
     pub tx: Option<String>,
-    /// The lines it paid.
+    /// The lines it paid, by the receipts of its claims.
     pub claimed: Vec<PaidLine>,
-    /// The lines no claim can pay any more: already spent (their payer, or someone else, claimed them), or outside
-    /// their window.
+    /// Of those, the ones more than one RPC's word reads spent (`spent_witnessed`): settled, and let go. The others
+    /// (`unwitnessed` of them) are kept owed (R5-CHAIN-1).
+    pub settled: Vec<(Address, Address, u64, U256)>,
+    pub unwitnessed: usize,
+    /// The lines no claim can pay any more, by more than one RPC's word: already spent (their payer, or someone else,
+    /// claimed them), or outside their window.
     pub gone: Vec<(Address, Address, u64, U256)>,
+    /// The lines only the node's one RPC says are outside their window: set aside, not let go (`set_aside_owed`).
+    pub set_aside: Vec<PaidLine>,
     /// The first failure, if one stopped a batch.
     pub failed: Option<String>,
 }
@@ -385,7 +473,9 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     let me = p.default_signer_address();
     let s = LeanSettlement::new(d.settlement, &p);
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
-    let (mut todo, mut gone) = (Vec::new(), Vec::new());
+    // The epoch by more than one RPC's word, when it can be read so: a line is let go as past its window only on it.
+    let (witnessed, seen_now) = (crate::rpc::witnessed()?, epoch_witnessed(&p, d.settlement).await?);
+    let (mut todo, mut gone, mut set_aside) = (Vec::new(), Vec::new(), Vec::new());
     // Failed lines each voucher may still charge, read the first time one of its failed lines comes up: a failed line
     // within the payer's free-failure cap pays nobody (R4.20), so it is sent only to show a failure the payer's counts
     // left out (`network::shows`). The chain answers for a voucher's own stream and counts
@@ -397,14 +487,22 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     for o in all {
         let (v, l) = (o.voucher(), o.line());
         let key = spent_key(&v, line_leaf(&l));
-        if now > o.epoch.saturating_add(1) || o.epoch > now {
-            // A served line whose window closed unclaimed: its payer skipped its backstop (R3.22), and this server stops
-            // serving it (spec §76.2 item 9).
-            if served && now > o.epoch.saturating_add(1) && l.passed && !s.spentLine(key).call().await.map_err(|e| e.to_string())? {
-                crate::network::refuse(o.payer, "its backstop claim never came: a line it signed went unclaimed past its window", now);
+        match window_of(o.epoch, now, seen_now, witnessed) {
+            Window::Open => {}
+            Window::Gone(w) => {
+                // A served line whose window closed unclaimed: its payer skipped its backstop (R3.22), and this server
+                // stops serving it (spec §76.2 item 9). Both on more than one RPC's word.
+                if served && w > o.epoch.saturating_add(1) && l.passed && spent_witnessed(&p, d.settlement, key).await? == Some(false) {
+                    crate::network::refuse(o.payer, "its backstop claim never came: a line it signed went unclaimed past its window", w);
+                }
+                gone.push(owed_key(&o));
+                continue;
             }
-            gone.push(owed_key(&o));
-            continue;
+            Window::SetAside => {
+                set_aside.push(o);
+                continue;
+            }
+            Window::Wait => continue,
         }
         if !l.passed {
             let stream = (o.payer, o.agent, o.epoch, o.lines, o.passed_lines);
@@ -423,8 +521,9 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
             }
         }
         if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
-            // Let go of once the claim that spent it is final; until then it is kept, and not sent again.
-            if s.spentLine(key).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
+            // Let go of once the claim that spent it is final, by more than one RPC's word; until then it is kept, and
+            // not sent again. On the one RPC's word alone it stays owed, and is claimed on any pass that reads it unspent.
+            if spent_witnessed(&p, d.settlement, key).await? == Some(true) {
                 gone.push(owed_key(&o));
             }
             continue;
@@ -479,7 +578,15 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
             }
         }
     }
-    Ok(Paid { tx, claimed, gone, failed })
+    // A claim's receipt is the one RPC's word: a line it paid is settled once more than that reads it spent.
+    let mut settled = Vec::new();
+    for o in &claimed {
+        if spent_witnessed(&p, d.settlement, spent_key(&o.voucher(), line_leaf(&o.line()))).await? == Some(true) {
+            settled.push(owed_key(o));
+        }
+    }
+    let unwitnessed = claimed.len() - settled.len();
+    Ok(Paid { tx, claimed, settled, unwitnessed, gone, set_aside, failed })
 }
 
 /// Withdraws every earning that has vested (§33: earnings vest before they can be drawn), paying it out in USDC.

@@ -369,7 +369,12 @@ pub(crate) async fn take_back_allowance(p: &(impl Provider + WalletProvider<Wall
     .await;
     let after = allowance_settled(p, spender, token, me).await.ok();
     if reset_done(sent.is_ok(), after) {
-        return clear_pending_reset(spender, token);
+        // Let go of only on more than one RPC's word (R5-CHAIN-1). On the one RPC's alone it is kept as still to take
+        // back, read again before every approval, and the owner told; nothing waits on it meanwhile.
+        if crate::rpc::witnessed()? {
+            return clear_pending_reset(spender, token);
+        }
+        return note_pending_reset(spender, token, "only the node's one RPC reads it as nothing; name a second RPC to have it confirmed");
     }
     let why = match (&sent, after) {
         (Err(e), _) => e.clone(),

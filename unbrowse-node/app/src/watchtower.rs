@@ -253,7 +253,12 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
         let mut claimed = Vec::new();
         for o in &due {
             if spent(&d, o).await? {
-                claimed.push(chain::owed_key(o));
+                // Let go only once more than the one RPC's word reads it spent (R5-CHAIN-1); until then it is kept, not
+                // sent, and read again on the next pass.
+                let p = ProviderBuilder::new().connect_http(chain::url());
+                if chain::spent_witnessed(&p, d.settlement, chain::spent_key(&o.voucher(), chain::line_leaf(&o.line()))).await? == Some(true) {
+                    claimed.push(chain::owed_key(o));
+                }
             } else {
                 unclaimed.push(o.clone());
             }
@@ -294,7 +299,10 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
 
 /// Lets go of what a tower's claim settled, and logs it: its transaction, if it sent one.
 fn finish(d: &chain::Deployment, paid: chain::Paid) -> Result<Option<String>, String> {
-    forget(&paid.gone.iter().copied().chain(paid.claimed.iter().map(chain::owed_key)).collect::<Vec<_>>())?;
+    // What a claim's receipt alone says it paid is kept until more than that one RPC reads it spent (`Paid::settled`). A
+    // line only the one RPC says is past its window goes, as every line past it does from a tower's bounded store: the
+    // lines are another node's, and their payer's node still holds them.
+    forget(&paid.gone.iter().chain(&paid.settled).copied().chain(paid.set_aside.iter().map(chain::owed_key)).collect::<Vec<_>>())?;
     if let (None, Some(e)) = (&paid.tx, paid.failed) {
         return Err(e);
     }

@@ -433,12 +433,19 @@ pub async fn keep_granted(node: &std::sync::Arc<crate::Node>) {
         let due = to_revoke(&all, &chain, store::now());
         let owed = revokes_owed();
         for index in owed.iter().copied().chain(due.iter().copied().filter(|i| !owed.contains(i))) {
+            // A revoke owed is let go of only on more than one RPC's word (R5-CHAIN-1): on the one RPC's alone it stays
+            // owed, isn't sent again while that RPC reads the key paying nothing, and is sent again if it ever reads
+            // the key paid.
+            let witnessed = crate::rpc::witnessed().unwrap_or(false);
             if !due.contains(&index) && grants.contains_key(&index) {
-                revoke_paid(index);
+                if witnessed {
+                    revoke_paid(index);
+                }
                 continue;
             }
             match crate::chain::revoke(&node.chain, keys, index).await {
-                Ok(_) => revoke_paid(index),
+                Ok(_) if witnessed => revoke_paid(index),
+                Ok(_) => owe_revoke(index),
                 Err(e) => eprintln!("agent keys: revoking key {index} on the chain: {e}"),
             }
         }
