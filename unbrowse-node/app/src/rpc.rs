@@ -388,33 +388,51 @@ pub fn halted() -> Option<String> {
     HALTED.reading().clone()
 }
 
-/// The second RPC the owner named to check the first against (`check_rpc`), if any.
-pub fn second() -> Option<impl Provider + Clone> {
-    let url: reqwest::Url = crate::store::load_settings().check_rpc?.trim().parse().ok()?;
-    Some(ProviderBuilder::new().connect_http(url))
+/// The URL of the second RPC the owner named to check the first against (`check_rpc`), if any. A value that isn't an
+/// http(s) URL, or names the node's own RPC, is an error, never taken as no second RPC: a second check the owner
+/// asked for is never quietly dropped.
+pub fn second_url() -> Result<Option<reqwest::Url>, String> {
+    let Some(named) = crate::store::load_settings().check_rpc.filter(|v| !v.trim().is_empty()) else { return Ok(None) };
+    let url: reqwest::Url = named.trim().parse().map_err(|e| format!("the second RPC named in check_rpc, {named:?}, isn't a URL ({e}): no write goes out until it is one"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("the second RPC named in check_rpc, {named:?}, isn't http or https: no write goes out until it is"));
+    }
+    let own = crate::chain::url();
+    if url.host_str() == own.host_str() && url.port_or_known_default() == own.port_or_known_default() {
+        return Err(format!("the second RPC named in check_rpc, {named:?}, is the node's own RPC: name another endpoint, or no write goes out"));
+    }
+    Ok(Some(url))
+}
+
+/// The second RPC the owner named, as a provider (`second_url`).
+pub fn second() -> Result<Option<impl Provider + Clone>, String> {
+    Ok(second_url()?.map(|url| ProviderBuilder::new().connect_http(url)))
 }
 
 /// Whether the second RPC, when the owner named one, has block `number` at `hash`: one that has another is a
 /// contradiction, and stops every write (`halt`); one that hasn't reached it yet is an error that says so, and the
 /// caller waits.
 pub async fn second_agrees_on_block(number: u64, hash: alloy::primitives::B256) -> Result<(), String> {
-    let Some(s) = second() else { return Ok(()) };
-    match s.get_block_by_number(number.into()).await {
-        Ok(Some(b)) if b.header.hash == hash => Ok(()),
-        Ok(Some(b)) => {
-            let why = format!("the second RPC has block {number} at {:#x}, the first at {hash:#x}", b.header.hash);
+    let Some(url) = second_url()? else { return Ok(()) };
+    let theirs = match crate::proof::fetch(&url, "eth_getBlockByNumber", serde_json::json!([format!("{number:#x}"), false]), crate::proof::MAX_HEADER_BYTES).await {
+        Ok(crate::proof::Answer::Value(v)) => v.get("hash").and_then(|h| h.as_str()).and_then(|h| h.parse::<alloy::primitives::B256>().ok()),
+        Ok(crate::proof::Answer::Null) => return Err(format!("the second RPC hasn't reached block {number} yet")),
+        Ok(crate::proof::Answer::Refused(e)) | Err(e) => return Err(format!("the second RPC didn't answer: {e}")),
+    };
+    match theirs {
+        Some(h) if h == hash => Ok(()),
+        other => {
+            let why = format!("the second RPC has block {number} at {other:?}, the first at {hash:#x}");
             halt(&why);
             Err(why)
         }
-        Ok(None) => Err(format!("the second RPC hasn't reached block {number} yet")),
-        Err(e) => Err(format!("the second RPC didn't answer: {e}")),
     }
 }
 
 /// The first RPC's final block, and what the second, when the owner named one, says the balance of `who` is there: the
 /// two must agree, or every write stops (`second_agrees`). Nothing to check with no second RPC.
 pub async fn second_agrees_on_balance<P: Provider>(p: &P, who: Address) -> Result<(), String> {
-    let Some(q) = second() else { return Ok(()) };
+    let Some(q) = second()? else { return Ok(()) };
     let at = p.get_block_number_by_id(SETTLED).await.map_err(|e| e.to_string())?.ok_or("the RPC has no final block")?;
     let ours = p.get_balance(who).number(at).await.map_err(|e| e.to_string())?;
     let theirs = q.get_balance(who).number(at).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
@@ -427,7 +445,7 @@ pub async fn read_agreed<P: Provider>(p: &P, to: Address, data: alloy::primitive
     let at = p.get_block_number_by_id(SETTLED).await.map_err(|e| e.to_string())?.ok_or("the RPC has no final block")?;
     let req = alloy::rpc::types::TransactionRequest::default().to(to).input(data.into());
     let ours = p.call(req.clone()).block(at.into()).await.map_err(|e| e.to_string())?;
-    if let Some(q) = second() {
+    if let Some(q) = second()? {
         let theirs = q.call(req).block(at.into()).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
         second_agrees(&format!("a read of {to:#x}"), at, &ours, &theirs)?;
     }
@@ -688,7 +706,7 @@ pub fn signing_chain() -> Option<u64> {
 /// `pinned` is the chain the signing wallet names (`NodeWallet::chain`): the node's own on its own chain's RPC.
 pub async fn same_chain<P: Provider>(p: &P, pinned: Option<u64>) -> Result<u64, String> {
     let said = p.get_chain_id().await.map_err(|e| format!("asking the RPC which chain it is: {e}"))?;
-    if let (Some(s), Some(want)) = (second(), pinned) {
+    if let (Some(s), Some(want)) = (second()?, pinned) {
         let theirs = s.get_chain_id().await.map_err(|e| format!("asking the second RPC which chain it is: {e}"))?;
         if theirs != want {
             let why = format!("the second RPC says it is chain {theirs}, not {want}");
@@ -982,6 +1000,24 @@ pub(crate) mod tests {
         unhalt();
         let e = second_agrees_on_block(9, ours).await.unwrap_err();
         assert!(e.contains("hasn't reached") && halted().is_none(), "a second RPC behind only makes the caller wait: {e}");
+    }
+
+    /// A second RPC the owner named and that can't be used (not a URL, not http, the node's own RPC again) is an error
+    /// every caller meets, never taken as no second RPC.
+    #[test]
+    fn a_second_rpc_named_wrong_is_an_error_never_none() {
+        let _home = crate::store::scratch_home("second-rpc-named");
+        let named = |v: &str| crate::store::save_settings(&crate::store::Settings { check_rpc: Some(v.into()), ..crate::store::Settings::default() }).unwrap();
+        named("not a url");
+        assert!(second_url().is_err());
+        named("ftp://elsewhere.example/");
+        assert!(second_url().is_err());
+        named(crate::chain::url().as_str());
+        assert!(second_url().is_err_and(|e| e.contains("node's own RPC")));
+        named("https://elsewhere.example/");
+        assert!(second_url().unwrap().is_some());
+        named("");
+        assert!(second_url().unwrap().is_none(), "nothing named is no second RPC");
     }
 
     /// A day's writes cost at most the owner's budget: one that could take the day past it isn't sent.
