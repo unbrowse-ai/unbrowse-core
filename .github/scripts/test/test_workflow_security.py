@@ -18,6 +18,8 @@ class WorkflowSecurityTest(unittest.TestCase):
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
         self.assertIn("branches: [staging]", qa)
         self.assertNotIn("pull_request:", qa)
+        polish = (ROOT / ".github/workflows/sdk-polish.yml").read_text()
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/staging'", polish)
 
     def test_no_step_with_a_model_secret_runs_pull_request_scripts_or_unlocked_installs(self):
         workflows = [
