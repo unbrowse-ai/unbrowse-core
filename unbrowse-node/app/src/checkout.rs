@@ -10,7 +10,9 @@
 //! is taken here, in the node.
 //!
 //! What is compared ([`same_order`]) is the order as the owner approved it: every control but the card's own fields
-//! must read exactly as it did, and a field may change only from empty to a value the node itself typed from the card.
+//! must read exactly as it did. A card's field is a control the node itself filled from the card ([`filled_by`]): one
+//! the browser let only a card input take (number, expiry, code), or one the page marks as a card's own
+//! (`autocomplete="cc-…"`), that went from empty to the value typed. Any other control that changed fails.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -89,7 +91,7 @@ pub fn card_mark(value: &str) -> [u8; 32] {
 
 /// The attributes kept of a control: those that decide what its form sends, and where.
 const KEPT: &[&str] = &[
-    "type", "name", "id", "form", "action", "method", "enctype", "target", "formaction", "formmethod", "formenctype", "formtarget", "hidden",
+    "autocomplete", "type", "name", "id", "form", "action", "method", "enctype", "target", "formaction", "formmethod", "formenctype", "formtarget", "hidden",
     "disabled", "readonly", "required", "multiple", "inert",
 ];
 
@@ -144,14 +146,14 @@ pub fn controls_of(snapshot: &Value) -> Vec<Control> {
 /// document, the same controls in the same frames with the same attributes, choices and values. A field may differ
 /// only by going from empty to a value whose mark is in `card` (one the node typed from the card the owner approved).
 /// Says what changed, never a value.
-pub fn same_order(approved: &Measured, now: &Measured, card: &[[u8; 32]]) -> Result<(), String> {
+pub fn same_order(approved: &Measured, now: &Measured, card: &[CardControl]) -> Result<(), String> {
     if approved.document != now.document || approved.frame != now.frame {
         return Err("the checkout loaded again since the owner approved the card".into());
     }
     if approved.controls.len() != now.controls.len() {
         return Err("the checkout's form gained or lost fields since the owner approved the card".into());
     }
-    let card: HashSet<&[u8; 32]> = card.iter().collect();
+    let card: HashSet<(usize, &[u8; 32])> = card.iter().map(|c| (c.index, &c.mark)).collect();
     for (n, (a, b)) in approved.controls.iter().zip(&now.controls).enumerate() {
         if a.frame != b.frame || a.tag != b.tag || a.attrs != b.attrs {
             return Err(format!("field {} of the checkout ({}) is another field than the owner was shown", n + 1, b.tag.to_ascii_lowercase()));
@@ -159,11 +161,39 @@ pub fn same_order(approved: &Measured, now: &Measured, card: &[[u8; 32]]) -> Res
         if a.checked != b.checked || a.selected != b.selected {
             return Err(format!("a choice on the checkout (field {}) changed since the owner approved the card", n + 1));
         }
-        if a.value != b.value && !(a.empty && card.contains(&b.value_norm)) {
+        if a.value != b.value && !(a.empty && card.contains(&(n, &b.value_norm))) {
             return Err(format!("a value on the checkout (field {}) changed since the owner approved the card", n + 1));
         }
     }
     Ok(())
+}
+
+/// A control the node filled from a card: its place among the page's controls, and the mark of what went in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardControl {
+    pub index: usize,
+    pub mark: [u8; 32],
+}
+
+/// The controls one fill of `value` made a card's field, read from the page measured `before` and `after` it: each
+/// control that went from empty to `value` and is one a card's value may sit in, because the browser took the fill
+/// only into an input made for a card (`made_for_a_card`, the number, expiry and code) or because the page marks it a
+/// card's own (`autocomplete="cc-…"`). Another control that changed is no card's field, and the next comparison fails
+/// on it.
+pub fn filled_by(before: &Measured, after: &Measured, value: &str, made_for_a_card: bool) -> Vec<CardControl> {
+    if before.document != after.document || before.controls.len() != after.controls.len() {
+        return Vec::new();
+    }
+    let mark = card_mark(value);
+    before
+        .controls
+        .iter()
+        .zip(&after.controls)
+        .enumerate()
+        .filter(|(_, (b, a))| b.value != a.value && b.empty && a.value_norm == mark)
+        .filter(|(_, (_, a))| made_for_a_card || a.attrs.iter().any(|(k, v)| k == "autocomplete" && v.split_whitespace().any(|t| t.to_ascii_lowercase().starts_with("cc-"))))
+        .map(|(index, _)| CardControl { index, mark })
+        .collect()
 }
 
 /// How long the node waits for the browser to attach the frames that run in processes of their own.
@@ -319,7 +349,7 @@ mod tests {
     #[test]
     fn checkout_digest_ignores_page_overrides_and_detects_form_swap() {
         let approved = page("10.00", "", "/pay");
-        let typed = [card_mark("4242424242424242")];
+        let typed = [CardControl { index: 2, mark: card_mark("4242424242424242") }];
         assert_eq!(same_order(&approved, &page("10.00", "", "/pay"), &[]), Ok(()));
         assert_eq!(same_order(&approved, &page("10.00", "4242 4242 4242 4242", "/pay"), &typed), Ok(()), "the card typed, as the page formats it");
         assert!(same_order(&approved, &page("990.00", "4242424242424242", "/pay"), &typed).is_err(), "the amount changed");
@@ -334,6 +364,12 @@ mod tests {
         // An amount that was set can't become "the card": only an empty field takes the card.
         let filled_amount = page(&"4242424242424242".to_string(), "", "/pay");
         assert!(same_order(&page("10.00", "", "/pay"), &filled_amount, &typed).is_err());
+        // A card's value in a field the node didn't fill it into (an empty tip box given the card's year) is no card.
+        let mut empty_amount = page("", "", "/pay");
+        assert_eq!(same_order(&empty_amount.clone(), &empty_amount, &[]), Ok(()));
+        empty_amount.controls[1].value = mark("4242424242424242");
+        empty_amount.controls[1].value_norm = card_mark("4242424242424242");
+        assert!(same_order(&page("", "", "/pay"), &empty_amount, &typed).is_err(), "the card's value in another field");
         // What comes back says which field, never what it held.
         let why = same_order(&approved, &page("990.00", "", "/pay"), &[]).unwrap_err();
         assert!(!why.contains("990") && !why.contains("10.00"), "{why}");
@@ -345,8 +381,20 @@ mod tests {
     fn card_approval_rejects_non_card_form_mutation_between_fields() {
         let approved = page("10.00", "", "/pay");
         let after_number = page("10.00", "4242424242424242", "/pay");
-        let typed = [card_mark("4242424242424242")];
+        let typed = filled_by(&approved, &after_number, "4242424242424242", true);
+        assert_eq!(typed.len(), 1, "the number went into its one field");
         assert_eq!(same_order(&approved, &after_number, &typed), Ok(()));
+        // A value the page doesn't mark as a card's, filled where the browser didn't hold it to a card input: no card.
+        assert!(filled_by(&page("10.00", "", "/pay"), &page("10.00", "2028", "/pay"), "2028", false).is_empty() == false, "the field marks itself cc-number");
+        let mut tip_before = page("10.00", "", "/pay");
+        let mut tip_after = page("10.00", "", "/pay");
+        for m in [&mut tip_before, &mut tip_after] {
+            m.controls[2].attrs.retain(|(k, _)| k != "autocomplete");
+        }
+        tip_after.controls[2].value = mark("2028");
+        tip_after.controls[2].value_norm = card_mark("2028");
+        assert!(filled_by(&tip_before, &tip_after, "2028", false).is_empty(), "a year typed into a box the page doesn't call a card's");
+        assert!(same_order(&tip_before, &tip_after, &filled_by(&tip_before, &tip_after, "2028", false)).is_err());
         let script_changed_it = page("12.00", "4242424242424242", "/pay");
         assert!(same_order(&approved, &script_changed_it, &typed).is_err());
     }
@@ -459,7 +507,8 @@ mod tests {
             assert_ne!(eval(page.clone(), "window.fired").await?, fired_before, "a focus runs the page's handler");
             cdp.send_command("Input.insertText", Some(json!({ "text": "4242 4242 4242 4242" })), Some(&page)).await?;
             let typed = measure_at(&ws, &target).await?;
-            let mark = [card_mark("4242424242424242")];
+            let pan_at = approved.controls.iter().position(|c| c.attrs.iter().any(|(k, v)| k == "name" && v == "pan")).unwrap();
+            let mark = [CardControl { index: pan_at, mark: card_mark("4242424242424242") }];
             assert!(same_order(&approved, &typed, &mark).is_err(), "the focus handler's amount change is caught beside the card");
             // A value inside the other origin's frame, changed by that frame's own script: caught.
             let targets = cdp.send_command("Target.getTargets", None, None).await?;

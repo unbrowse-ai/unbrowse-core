@@ -1772,8 +1772,8 @@ struct CardApproval {
     label: String,
     session: String,
     approved: crate::checkout::Measured,
-    /// The marks of the card's values the node has typed into this page (`checkout::card_mark`).
-    typed: Vec<[u8; 32]>,
+    /// The controls of this page the node filled from the card, and what went in (`checkout::filled_by`).
+    typed: Vec<crate::checkout::CardControl>,
     filled: bool,
     first_by: u64,
     until: u64,
@@ -1809,15 +1809,15 @@ fn take_card_fill(site: &str, label: &str, session: &str, now: &crate::checkout:
         .iter()
         .find(|a| a.site == site && a.label == label && a.session == session && a.approved.document == now.document && a.until > t && (a.filled || a.first_by > t))
         .ok_or("the owner hasn't approved paying with this card on this page, or their yes lapsed: use the node's agent API, which asks them again")?;
-    let typed: Vec<[u8; 32]> = approvals.iter().filter(|o| o.session == session && o.approved.document == now.document).flat_map(|o| o.typed.clone()).collect();
+    let typed: Vec<crate::checkout::CardControl> = approvals.iter().filter(|o| o.session == session && o.approved.document == now.document).flat_map(|o| o.typed.clone()).collect();
     crate::checkout::same_order(&a.approved, now, &typed)
 }
 
-/// Notes that the node typed `value`, of card `label`, into `document`.
-fn note_card_typed(site: &str, label: &str, session: &str, document: &str, value: &str) {
+/// Notes the controls a fill of card `label` into `document` made the card's (`checkout::filled_by`).
+fn note_card_typed(site: &str, label: &str, session: &str, document: &str, filled: Vec<crate::checkout::CardControl>) {
     if let Some(a) = CARD_APPROVALS.locked().iter_mut().find(|a| a.site == site && a.label == label && a.session == session && a.approved.document == document) {
         a.filled = true;
-        a.typed.push(crate::checkout::card_mark(value));
+        a.typed.extend(filled);
     }
 }
 
@@ -1830,7 +1830,7 @@ fn as_approved_for_the_owner(browser: &str, session: &str, now: &crate::checkout
     if here.is_empty() {
         return Ok(false);
     }
-    let typed: Vec<[u8; 32]> = here.iter().flat_map(|a| a.typed.clone()).collect();
+    let typed: Vec<crate::checkout::CardControl> = here.iter().flat_map(|a| a.typed.clone()).collect();
     for a in &here {
         crate::checkout::same_order(&a.approved, now, &typed)?;
     }
@@ -1939,7 +1939,10 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
         note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
     });
     sent?;
-    note_card_typed(&on, &r.label, session, &document, &value);
+    // Which control the value went into, read from the browser: the one the next fill and the hand-off let differ. A
+    // page that can't be measured now notes none, and the next comparison fails closed.
+    let filled = checkout_of(&site, session).map(|(_, _, after)| crate::checkout::filled_by(&now, &after, &value, r.field.is_secret())).unwrap_or_default();
+    note_card_typed(&on, &r.label, session, &document, filled);
     browsed(session, &site);
     in_front(&site, session);
     // What a request carries of this typing: the reference for a named field, the value itself for the others.
@@ -3275,7 +3278,7 @@ mod tests {
         approve_card("pay.example", "pay.example", "visa", "1:p", fixture("document:Q1", "10.00", ""));
         assert!(card_approved_here("pay.example", "visa", "1:p", "document:Q1"));
         assert!(take_card_fill("pay.example", "visa", "1:p", &fixture("document:Q1", "10.00", "")).is_ok(), "the number");
-        note_card_typed("pay.example", "visa", "1:p", "document:Q1", pan);
+        note_card_typed("pay.example", "visa", "1:p", "document:Q1", crate::checkout::filled_by(&fixture("document:Q1", "10.00", ""), &fixture("document:Q1", "10.00", pan), pan, true));
         assert!(take_card_fill("pay.example", "visa", "1:p", &fixture("document:Q1", "10.00", "4242 4242 4242 4242")).is_ok(), "the expiry, after the number went in");
         assert!(take_card_fill("pay.example", "visa", "1:p", &fixture("document:Q1", "11.00", pan)).is_err(), "the page changed the amount between fields");
         assert_eq!(as_approved_for_the_owner("pay.example", "1:p", &fixture("document:Q1", "10.00", pan)), Ok(true), "handed over as approved");
