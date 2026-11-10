@@ -5,6 +5,20 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class WorkflowSecurityTest(unittest.TestCase):
+    def test_model_secrets_are_unavailable_to_pull_request_controlled_workflow_code(self):
+        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]
+        secret_markers = ("secrets.ANTHROPIC_API_KEY", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.MACOS_CERTIFICATE", "secrets.NPM_TOKEN", "secrets.PYPI_TOKEN")
+        for workflow in workflows:
+            text = workflow.read_text()
+            if not any(marker in text for marker in secret_markers):
+                continue
+            # Secret-bearing automation is restricted to trusted branch/manual events; no PR ref or PR checkout is allowed.
+            self.assertNotIn("pull_request:", text, f"{workflow} has secrets and a PR trigger")
+            self.assertNotRegex(text, r"(?i)pull_request\.head|refs/pull/|github\.event\.pull_request\.head")
+        qa = (ROOT / ".github/workflows/qa.yml").read_text()
+        self.assertIn("branches: [staging]", qa)
+        self.assertNotIn("pull_request:", qa)
+
     def test_no_step_with_a_model_secret_runs_pull_request_scripts_or_unlocked_installs(self):
         workflows = [
             *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
@@ -60,8 +74,8 @@ class WorkflowSecurityTest(unittest.TestCase):
 
     def test_qa_does_not_run_secret_bearing_pr_code_from_untrusted_forks(self):
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
-        self.assertIn("github.event.pull_request.author_association", qa)
-        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/staging'", qa)
+        self.assertNotIn("github.event.pull_request.author_association", qa)
+        self.assertIn("github.ref == 'refs/heads/staging'", qa)
 
     def test_release_builds_do_not_restore_shared_caches(self):
         release_workflows = [
