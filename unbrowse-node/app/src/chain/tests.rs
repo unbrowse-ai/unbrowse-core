@@ -3182,3 +3182,28 @@ async fn forged_logs_from_the_first_rpc_never_reach_the_ranking() {
     super::reputation::unhalt_ranking();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// R11-CHAIN-2: an `eth_getLogs` answer over the byte cap is never read: the window is halved and asked again, and
+/// at the narrowest window the read gives up, so the caller keeps what it had. An answer within the caps on the halves
+/// is read.
+#[tokio::test]
+async fn an_oversized_log_answer_is_never_read() {
+    use crate::rpc::tests::scripted_rpc;
+    let big = (200, format!(r#"{{"jsonrpc":"2.0","id":1,"result":["{}"]}}"#, "x".repeat(gas::MAX_LOG_BYTES + 1)));
+    let none = (200, r#"{"jsonrpc":"2.0","id":1,"result":[]}"#.to_string());
+    let filter = alloy::rpc::types::Filter::new().address(Address::repeat_byte(1));
+    // Over the cap at 32 blocks, and again at 16, the narrowest window: given up, after two asks.
+    let (url, asked) = scripted_rpc(vec![big.clone(), big.clone(), none.clone()]).await;
+    let e = gas::window_logs(&url, &filter, 0, 31).await.unwrap_err();
+    assert!(e.starts_with(gas::LOGS_OVER_CAP), "{e}");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // Over the cap at 32 blocks, within it on each half: read.
+    let (url, asked) = scripted_rpc(vec![big, none.clone(), none]).await;
+    assert!(gas::window_logs(&url, &filter, 0, 31).await.unwrap().is_empty());
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3, "the window halved and each half asked");
+    // Too many logs in one window counts as over the cap too.
+    let log = serde_json::json!({"address": Address::repeat_byte(1), "topics": [], "data": "0x", "blockNumber": "0x1", "blockHash": FixedBytes::<32>::ZERO, "transactionHash": FixedBytes::<32>::ZERO, "transactionIndex": "0x0", "logIndex": "0x0", "removed": false});
+    let many = (200, serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": vec![log; gas::MAX_LOGS_PER_WINDOW + 1]}).to_string());
+    let (url, _) = scripted_rpc(vec![many]).await;
+    assert!(gas::window_logs(&url, &filter, 0, 15).await.unwrap_err().starts_with(gas::LOGS_OVER_CAP));
+}
