@@ -129,9 +129,19 @@ something about the identity; one that never answers has said nothing (`erc8004:
 Hellos take turns at the registry. At most 8 reads run at once (`REGISTRY_LOOKUPS`), one per peer, and a freed place
 goes to the hello that has waited longest, so peers whose reads hang until the timeout take their turn and give it up,
 and a peer that came while they held every place is next (`Lookups`). Up to 256 hellos wait (`LOOKUPS_WAITING`); past
-that a hello is left unjudged and asked again, as above. What remains: peer keys cost nothing, so many keys whose reads
-all hang can slow admission to one turn in the queue's length, at most 256 / 8 × 30 s; they can't keep a peer out
-for good, and a peer already admitted is not read again until its admission runs out.
+that a hello is left unjudged and asked again, as above, and the peer is remembered as next in line: the first 64 so
+refused (`NEXT_IN_LINE`), while they stay connected. When a remembered peer's hello comes back it waits at the front,
+ahead of every hello not remembered, even past the 256, so peers that keep arriving can't refuse it again on every
+retry. A remembered peer that leaves, or doesn't answer when asked again, gives its place up.
+
+What remains, accepted: peer keys cost nothing and the node sets no limit on connections, so an attacker can keep every
+read, every waiting place and every next-in-line place filled with its own peers. A new honest peer refused while all
+64 next-in-line places are taken isn't remembered, and its retries (5 s, doubling to 300 s) can keep finding them taken.
+Holding them costs the attacker a stream of fresh keys and live connections: each place frees as its peer is asked
+again (it comes back and moves to the front, or fails and leaves), and the attacker must have another refused peer ready
+at that moment, and peers answering their hellos, for as long as it keeps it up. The effect is delay in admitting new
+peers only: a peer already admitted is not read again until its admission runs out, and nothing here reaches the node's
+local API, which peers never touch.
 
 > **Changing with `harness-defects`:** a peer the registry doesn't list *yet* is still refused for the full 600 s
 > today. The fix being built retries it on a short backoff instead.

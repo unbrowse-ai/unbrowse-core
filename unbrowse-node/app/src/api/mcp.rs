@@ -49,6 +49,17 @@ pub(super) async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(
     answer.into_response()
 }
 
+/// The picture a tool's reply carries, as bytes for an MCP image block: only the reply of the tool that takes pictures
+/// (`unbrowse_challenge`, whose `image` is the file it just wrote for this agent's own session), and only a file that
+/// tool took (`challenge::picture`). Any other reply carries none, whatever its `image` says: a field a site's answer
+/// or a listing could fill never reads a file, another agent's picture included, into this agent's answer.
+fn picture_of(tool: &str, v: &Value) -> Option<Vec<u8>> {
+    if tool != "unbrowse_challenge" {
+        return None;
+    }
+    v.get("image").and_then(|i| i.as_str()).and_then(crate::challenge::picture)
+}
+
 pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value) -> (StatusCode, Json<Value>) {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or_default();
@@ -59,10 +70,8 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
     let text = |v: Value, is_error: bool| json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }], "isError": is_error });
     // The reply, with the page's picture as an image content block when it carries one (`image`, a path the node
     // wrote): the agent's own model sees the page as a picture, beside the JSON that names it.
-    let shot = |v: Value| {
-        // Only a picture the node's challenge tool took: a reply's `image` naming any other file reads nothing.
-        let bytes = v.get("image").and_then(|i| i.as_str()).and_then(crate::challenge::picture);
-        let Some(bytes) = bytes else { return text(v, false) };
+    let shot = |tool: &str, v: Value| {
+        let Some(bytes) = picture_of(tool, &v) else { return text(v, false) };
         let mime = v.get("mime").and_then(|m| m.as_str()).unwrap_or("image/png").to_string();
         let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
         json!({ "content": [
@@ -95,10 +104,31 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
             match r {
                 // A reply that carries a picture of a page is given to the agent as an MCP image content block beside
                 // its text: the agent's own model looks at it (`unbrowse_challenge`).
-                Ok(v) => ok(shot(v)),
+                Ok(v) => ok(shot(p.tool, v)),
                 Err((s, m)) => ok(text(answer_of(s, &m).1, true)),
             }
         }
         other => err(-32601, format!("method not found: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture goes into an answer only from the reply of the tool that took it: the same `image`, naming a real
+    /// picture the challenge tool took, in any other tool's reply reads nothing.
+    #[test]
+    fn only_the_challenge_reply_carries_its_picture() {
+        let _home = crate::store::scratch_home("mcp-picture");
+        let dir = crate::store::home().join("shots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("challenge-1-a-1.png");
+        std::fs::write(&shot, b"png").unwrap();
+        let reply = json!({ "image": shot.to_string_lossy(), "mime": "image/png" });
+        assert_eq!(picture_of("unbrowse_challenge", &reply).as_deref(), Some(&b"png"[..]));
+        for tool in PRIMITIVES.iter().map(|p| p.tool).filter(|t| *t != "unbrowse_challenge") {
+            assert!(picture_of(tool, &reply).is_none(), "{tool} carried a picture");
+        }
     }
 }
