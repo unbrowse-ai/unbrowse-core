@@ -506,27 +506,35 @@ Arc's gas. Nobody is sent USDC to spend.
     its word. A chain on this machine (the devnet, a node of the owner's own) needs no second RPC.
   - **Nothing is forgotten on one RPC's word.** An ordinary write may go on one RPC, but what its proof or a reading
     says is never written into the node's books as settled unless more than that RPC's word stands behind it: a
-    second RPC agreeing at the final block, or a chain on this machine (`rpc::witnessed`, `rpc::read_witnessed`).
+    second RPC agreeing at the final block, or a chain on this machine. A record is cleared only by a value that was
+    itself read with a witness (`rpc::read_witnessed`); that a second RPC is named (`rpc::witnessed`) never stands in
+    for that reading.
     Each place a one-RPC answer used to change durable state, and what a lying RPC can now make the node forget:
     - *Its own claims* (`chain::claim`, receipts): a line the claim's receipt, or the contract's `spentLine`, says is
       paid is marked claimed only when a witness reads it spent; otherwise it is kept *unwitnessed*: still owed against
       the deposit, picked by the next claim pass (sent again whenever it reads unspent; the contract refuses a second
       payment, so that is safe), handed to towers, and the owner told in the activity log. A stream whose window
-      closed is recorded paid or lapsed only on a witnessed `claimedOf`. Nothing.
+      closed is recorded paid or lapsed only on a witnessed `claimedOf`; with none, its lines are marked neither, kept
+      unwitnessed, and read again an epoch later (`settle_lapsed`). Nothing.
     - *Lines it served* (`chain::claim_owed`, `owed.json`): let go only when a witness reads them spent or past their
       window. A line only the one RPC says is paid stays owed and isn't sent again while it reads so; one only the
       one RPC says is past its window is set aside in `unwitnessed.json` (so `owed.json` stays as small as the open
-      windows), never dropped, and put back among the owed on the first pass a witness can read it. A payer is
-      refused for a skipped backstop only on witnessed readings. Nothing.
+      windows), never dropped, and put back among the owed on the first pass a witness can read it (by key, in time
+      linear in the lines). A payer is refused for a skipped backstop only on witnessed readings. Nothing. The books
+      are bounded by taking on no more, never by dropping a line: with one RPC on a chain over the network, a node
+      holding `MAX_HELD_LINES` (10,000) served lines, owed and set aside together, releases no more bodies against
+      payment (`may_take_paid_lines`) and tells the owner to name a second RPC, which settles the lines it holds.
     - *Lines it holds as a watchtower* (`watching.json`): a line the one RPC says is spent is kept and not sent until
       a witness reads it spent. Lines the one RPC says are past their window still go, as every line past it does
       from the tower's bounded store: they are other nodes' lines, which their payer's node still holds. A lying RPC
       can make the tower drop lines it watches for others early; never a line owed to this node.
-    - *Allowance resets* (`allowance-resets.json`): cleared only when a witness reads the allowance as nothing. On one
+    - *Allowance resets* (`allowance-resets.json`): cleared only when the allowance, read with a witness, is nothing. On one
       RPC's reading of nothing the reset is kept, read again before every approval, and the owner told; nothing
       waits on it. Nothing.
-    - *Revokes owed* (agent keys): let go only when a witness reads the grant revoked; on one RPC's word it stays
-      owed and is sent again whenever that RPC reads the key paid. A lying RPC can still make the node revoke one of
+    - *Revokes owed* (agent keys): let go only when the key's grant (`agentOf`), read with a witness at the final
+      block, pays nothing (`chain::grant_pays_witnessed`); a first RPC that says revoked while a named second reads it
+      paid stops every write and leaves the revoke owed. Without such a reading it stays owed, and it is sent again
+      whenever the key reads paid. A lying RPC can still make the node revoke one of
       its own keys locally by reading it revoked on the chain (a denial: the owner makes a new key), never keep a
       revoked key paying. A grant's recorded transaction is only shown; whether a key is granted is read again each
       pass. Nothing.
