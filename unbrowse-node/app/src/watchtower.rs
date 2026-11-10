@@ -259,8 +259,9 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
         let mut claimed = Vec::new();
         // One head for the pass's witnessed readings (`rpc::Head`).
         let p = ProviderBuilder::new().connect_http(chain::url());
-        let head = crate::rpc::Head::follow(&p).await?;
+        let mut head = crate::rpc::Head::follow(&p).await?;
         for o in &due {
+            head.renew(&p).await?;
             if spent(&d, o).await? {
                 // Let go only once more than the one RPC's word reads it spent (R5-CHAIN-1); until then it is kept, not
                 // sent, and read again on the next pass.
