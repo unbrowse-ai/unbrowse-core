@@ -108,6 +108,21 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
     let number = |k: &str| a.get(k).map(Value::to_string).unwrap_or_else(|| "?".into()).chars().take(40).collect::<String>();
     let only = "Allow it only if you asked for this yourself just now.";
     match cmd {
+        // Forgetting a kept write: one that may still land can then be signed again, and paid twice.
+        "chain_kept_release" => {
+            let key = said("key");
+            let kept = crate::inflight::all().ok().and_then(|all| all.into_iter().find(|w| w.key == key));
+            Some(match kept {
+                Some(w) => format!(
+                    "Something on this computer is asking Unbrowse to forget a write it signed and can't prove the fate of: {} ({:#x}, nonce {}, signed {} minutes ago). If that write may still land, the node can sign the same again and you pay twice. {only} Allow it only once you have checked on the chain that it never landed.",
+                    crate::owner_dialog::plain(&w.what),
+                    w.tx,
+                    w.nonce,
+                    crate::store::now().saturating_sub(w.at) / 60
+                ),
+                None => format!("Something on this computer is asking Unbrowse to forget a write it signed, \"{key}\", which it doesn't keep. {only}"),
+            })
+        }
         "wallet_phrase" => Some(format!("Something on this computer is asking Unbrowse for this node's recovery phrase, which opens its wallet. {only}")),
         "wallet_export" => Some(format!("Something on this computer is asking Unbrowse for a backup of this node's key, which opens its wallet. {only}")),
         "vault_reveal" => Some(format!("Something on this computer is asking Unbrowse to show the saved password for {} on {}. {only}", said("account"), said("site"))),
@@ -841,6 +856,27 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, _| Box::pin(async move { out(withdraw(node).await?) }),
     },
     OwnerCommand {
+        name: "chain_kept",
+        description: "The writes the node signed that must not go twice (a deposit, a stake, a bounty post, a registration, a USDC send) whose fate it can't prove yet, each with whether what it would change reads otherwise than before, as the node's RPC reads it (a hint, never a proof). Each stays until its block proves it landed or didn't, or you let it go with chain_kept_release.",
+        input: none,
+        returns: || json!({ "type": "array", "items": { "type": "object" } }),
+        sdk_ts: "chainKept",
+        sdk_py: "chain_kept",
+        run: |_, _| Box::pin(async move {
+            let p = crate::rpc::ProviderBuilder::new().connect_http(crate::chain::url());
+            out(crate::inflight::kept_views(&p).await?)
+        }),
+    },
+    OwnerCommand {
+        name: "chain_kept_release",
+        description: "Forgets one kept write (by its key, from chain_kept) after you have checked on the chain that it never landed, so the node may send it again. Always asked in your own dialog: a write let go that may still land can be paid twice.",
+        input: || args(json!({ "key": s() }), &["key"]),
+        returns: || json!({ "type": "object" }),
+        sdk_ts: "chainKeptRelease",
+        sdk_py: "chain_kept_release",
+        run: |_, a| Box::pin(async move { out(crate::inflight::let_go_by_owner(&arg::<String>(a, "key")?)?) }),
+    },
+    OwnerCommand {
         name: "withdraw_vested",
         description: "Withdraws every vested earning to the wallet, answering the transaction, or an empty string when nothing had vested.",
         input: none,
@@ -1461,7 +1497,7 @@ mod tests {
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
-            "agent_create", "agent_set_cap", "bounty_decline", "bounty_verify", "card_limit", "import_session", "link_wallet", "passkey_remove", "report_send",
+            "agent_create", "agent_set_cap", "bounty_decline", "bounty_verify", "card_limit", "chain_kept_release", "import_session", "link_wallet", "passkey_remove", "report_send",
             "save_settings", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
         assert_eq!(asked, want, "the commands the node asks the owner about");
@@ -1588,6 +1624,8 @@ mod tests {
             ("deposit", "writes to the chain"),
             ("request_withdraw", "writes to the chain"),
             ("withdraw", "writes to the chain"),
+            ("chain_kept", "reads the chain for each kept write: a_kept_write_is_let_go_only_on_the_owners_yes keeps one"),
+            ("chain_kept_release", "asks the owner: a_kept_write_is_let_go_only_on_the_owners_yes"),
             ("withdraw_vested", "writes to the chain"),
             ("wallet_send", "asks the owner, then writes to the chain"),
             ("unbond", "writes to the chain"),
@@ -1928,6 +1966,38 @@ mod tests {
         assert!(rt.block_on(owner(&node, "agent_create", tries[0].1.clone())).is_ok());
         assert!(rt.block_on(owner(&node, "link_wallet", tries[4].1.clone())).is_ok());
         assert!(link::signed_in(&node).is_some_and(|l| link::is_sealed(node.key().unwrap(), &l)), "a link the owner allowed is sealed by the node");
+    }
+
+    /// A kept write the node can't prove the fate of goes only on the owner's own yes in their dialog: the token alone,
+    /// no dialog, or a no leaves it kept; a yes lets it go. Nothing else lets it go but a proof (`inflight::settle`).
+    #[test]
+    fn a_kept_write_is_let_go_only_on_the_owners_yes() {
+        let home = store::scratch_home("owner-kept");
+        let (rt, node) = scratch_node(&home);
+        let kept = crate::inflight::Sending {
+            key: "deposit".into(),
+            what: "the deposit".into(),
+            signer: alloy::primitives::Address::ZERO,
+            nonce: 7,
+            tx: alloy::primitives::B256::repeat_byte(1),
+            raw: alloy::primitives::Bytes::new(),
+            at: crate::store::now(),
+            amount: 5.0,
+            book: None,
+            others: Vec::new(),
+            told: false,
+            watch: None,
+        };
+        crate::inflight::keep_for_test(kept);
+        for answer in [None, Some(false)] {
+            crate::owner_dialog::answer_in_test(answer);
+            assert!(rt.block_on(owner(&node, "chain_kept_release", json!({ "key": "deposit" }))).is_err(), "{answer:?}");
+            assert_eq!(crate::inflight::all().unwrap().len(), 1, "still kept after {answer:?}");
+        }
+        assert!(crate::owner_dialog::asked_in_test().iter().any(|q| q.contains("pay twice") && q.contains("nonce 7")), "the dialog names the write and the risk");
+        crate::owner_dialog::answer_in_test(Some(true));
+        assert!(rt.block_on(owner(&node, "chain_kept_release", json!({ "key": "deposit" }))).is_ok());
+        assert!(crate::inflight::all().unwrap().is_empty(), "let go on the owner's yes");
     }
 
     /// External security review round 3, 2026-11-04. Releasing the owner's bounty stake to a builder, or declining a

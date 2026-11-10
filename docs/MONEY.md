@@ -474,10 +474,12 @@ Arc's gas. Nobody is sent USDC to spend.
   answered when the node proved it its own), never the RPC's answer, and no write goes out while the RPC says it is
   another chain. The deposit's EIP-3009 domain is computed for that chain and must match USDC's own. The root key signs
   no hash an RPC hands it: the payer digest of a check is made by the node.
-- **Once-only writes.** A deposit, stake, bounty post, registration or USDC send kept as out is let go only on a proven
-  receipt of a transaction the node signed: its own, proven to have reverted, or another of the node's at its nonce. If
-  the chain says another transaction took its nonce and nothing proves which (the key used elsewhere), the node never
-  signs it again for a day, tells the owner, and lets it go then only if what it would have changed reads as it was.
+- **Once-only writes.** A deposit, stake, bounty post, registration or USDC send kept as out lands, or is let go, only
+  on a proven receipt (`inflight::verdict`): its own, proven to have run or reverted, or another of the node's at its
+  nonce. A receipt the block can't be shown to hold, whatever it says, leaves it waiting; no length of time and no
+  RPC's word that its nonce is used lets it go. The owner, having looked at the chain, may let one go
+  (`unbrowse-node chain kept`, then `chain kept release <key>`, asked in their own dialog, which says that a write
+  let go that may still land can be paid twice).
 - **What one lying RPC can still do.** The node proves every receipt it acts on against its block (`proof`): the
   block's header must rehash to the block the receipt names, its transactions must hash to the header's transactions
   root and hold the very bytes the node signed, and its receipts must hash to the receipts root, from which the node

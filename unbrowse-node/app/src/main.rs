@@ -3073,6 +3073,9 @@ fn sign_in_cli(args: &[String]) -> i32 {
 ///
 ///   unbrowse-node chain                 the chain, its RPC, and whether its Settlement is deployed
 ///   unbrowse-node chain <name>          devnet (the node's own Anvil), arc-testnet or arc-mainnet, from the next start
+///   unbrowse-node chain kept           the writes that must not go twice whose fate the node can't prove yet
+///   unbrowse-node chain kept release <key>
+///                                       forgets one after you checked the chain (asked in your own dialog)
 ///   unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share>
 ///                                       deploys UNB, Settlement and the account delegate to the live chain, signed by
 ///                                       the owner's key, and writes ~/.unbrowse/networks/<name>.json. The four values
@@ -3087,6 +3090,12 @@ fn chain_cli(args: &[String]) -> i32 {
     let done = match args.first().map(String::as_str) {
         None => chain_show(),
         Some("deploy") => deploy_args(&args[1..]).and_then(|(seed, open)| chain_deploy(seed, &open)),
+        // Through the running node, which keeps them: letting one go asks in the owner's dialog.
+        Some("kept") => match &args[1..] {
+            [] => owner_call("chain_kept", serde_json::json!({})).map(|v| println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default())),
+            [r, key] if r == "release" => owner_call("chain_kept_release", serde_json::json!({ "key": key })).map(|_| println!("let go: the node sends {key} again if it is still wanted")),
+            _ => Err("unbrowse-node chain kept [release <key>]".into()),
+        },
         Some(name) if args.len() == 1 && chain::names().contains(&name) => {
             let _held = store::settings_held();
             let mut s = store::load_settings();

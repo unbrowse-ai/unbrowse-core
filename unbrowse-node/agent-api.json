@@ -6710,6 +6710,47 @@
       }
     },
     {
+      "command": "chain_kept",
+      "description": "The writes the node signed that must not go twice (a deposit, a stake, a bounty post, a registration, a USDC send) whose fate it can't prove yet, each with whether what it would change reads otherwise than before, as the node's RPC reads it (a hint, never a proof). Each stays until its block proves it landed or didn't, or you let it go with chain_kept_release.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "sdk": {
+        "ts": "chainKept",
+        "py": "chain_kept"
+      }
+    },
+    {
+      "command": "chain_kept_release",
+      "description": "Forgets one kept write (by its key, from chain_kept) after you have checked on the chain that it never landed, so the node may send it again. Always asked in your own dialog: a write let go that may still land can be paid twice.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ]
+      },
+      "returns": {
+        "type": "object"
+      },
+      "sdk": {
+        "ts": "chainKeptRelease",
+        "py": "chain_kept_release"
+      }
+    },
+    {
       "command": "chain_status",
       "description": "Whether the chain is up, the network the node runs on, and the contracts it uses there.",
       "input": {
