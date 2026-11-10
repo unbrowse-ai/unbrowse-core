@@ -18,9 +18,10 @@ commands. With the window open there's nothing to start.
 
 ## Connect (once)
 
-In Codex, the Unbrowse plugin (or `integrations/codex/install.sh`) adds the node's MCP server as `unbrowse`, at
-`http://127.0.0.1:7788/mcp`. Codex reads your key's token from `UNBROWSE_AGENT_TOKEN` and sends it as the bearer
-token, so it must be set where Codex starts. `unbrowse agent token` prints the token of the key the node made on its
+In Codex, the Unbrowse plugin (or `integrations/codex/install.sh`) adds the node's MCP server as `unbrowse`: the
+`unbrowse mcp` command (`npm install -g unbrowse`), which reaches the node at `UNBROWSE_NODE` (default
+`http://127.0.0.1:7788`). It reads your key's token from `UNBROWSE_AGENT_TOKEN` and sends it only to a node that has
+just proved it holds it, so the token must be set where Codex starts. `unbrowse agent token` prints the token of the key the node made on its
 first run; the owner makes another with `unbrowse agent new <name>` or in the app (Money, Add agent):
 
 ```sh

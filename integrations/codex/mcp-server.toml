@@ -1,8 +1,11 @@
 # The Unbrowse node's MCP server, for ~/.codex/config.toml.
-# The token is read from UNBROWSE_AGENT_TOKEN when Codex starts; it is never written here.
+# `unbrowse mcp` relays Codex's MCP messages to the node, and sends the token only to a node that has just proved it
+# holds it. The token is read from UNBROWSE_AGENT_TOKEN when Codex starts; it is never written here.
 [mcp_servers.unbrowse]
-url = "http://127.0.0.1:7788/mcp"
-bearer_token_env_var = "UNBROWSE_AGENT_TOKEN"
+command = "unbrowse"
+args = ["mcp"]
+env_vars = ["UNBROWSE_AGENT_TOKEN"]
+env = { UNBROWSE_NODE = "http://127.0.0.1:7788" }
 startup_timeout_sec = 20
 # unbrowse_do can walk a page in the node's browser, which takes minutes. The SDKs wait 330 s.
 tool_timeout_sec = 330

@@ -54,8 +54,8 @@ and Codex says so. The Codex app started from the Dock doesn't read your shell p
 
 Use one route, not both: the plugin and `install.sh` each bring the skills, so Codex would list them twice.
 
-`codex mcp add unbrowse --url http://127.0.0.1:7788/mcp --bearer-token-env-var UNBROWSE_AGENT_TOKEN` adds the server
-alone, but leaves the tool timeout at Codex's 60 seconds. Add `tool_timeout_sec = 330` to the table it writes.
+`codex mcp add unbrowse -- unbrowse mcp` adds the server alone, but passes it no token and leaves the tool timeout at
+Codex's 60 seconds. Add `env_vars = ["UNBROWSE_AGENT_TOKEN"]` and `tool_timeout_sec = 330` to the table it writes.
 
 ## Configure
 
@@ -63,8 +63,9 @@ The server's settings:
 
 | Key | Value | Why |
 |---|---|---|
-| `url` | `http://127.0.0.1:7788/mcp` | Where the node listens |
-| `bearer_token_env_var` | `UNBROWSE_AGENT_TOKEN` | Sent as `Authorization: Bearer <token>` |
+| `command`, `args` | `unbrowse`, `["mcp"]` | `unbrowse mcp` (from `npm install -g unbrowse`) relays Codex's MCP messages to the node, and sends the token only to a node that has just proved it holds it. Codex never sends the token itself, so a process that took the node's port while it was away never sees it |
+| `env_vars` | `["UNBROWSE_AGENT_TOKEN"]` | The token, passed from Codex's environment to `unbrowse mcp` |
+| `env` | `{ UNBROWSE_NODE = "http://127.0.0.1:7788" }` | Where the node listens |
 | `startup_timeout_sec` | `20` | Codex's default is 10 |
 | `tool_timeout_sec` | `330` | `unbrowse_do` can walk a page in the node's browser, which takes minutes. The SDKs wait 330 s |
 

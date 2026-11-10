@@ -51,7 +51,17 @@ class Install(unittest.TestCase):
                 self.assertFalse(config.exists() and "evil" in config.read_text())
         r = self.run_install("http://127.0.0.1:9000/")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('"http://127.0.0.1:9000/mcp"', (self.codex / "config.toml").read_text())
+        config = (self.codex / "config.toml").read_text()
+        self.assertIn('UNBROWSE_NODE = "http://127.0.0.1:9000"', config)
+
+    def test_codex_starts_the_proving_bridge_never_hands_the_token_to_its_own_transport(self):
+        r = self.run_install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        config = (self.codex / "config.toml").read_text()
+        self.assertIn('command = "unbrowse"', config)
+        self.assertIn('args = ["mcp"]', config)
+        self.assertNotIn("bearer_token_env_var", config)
+        self.assertNotIn("url =", config)
 
 
 if __name__ == "__main__":
