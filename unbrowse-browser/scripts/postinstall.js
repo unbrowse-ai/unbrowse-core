@@ -61,6 +61,13 @@ const SUMS_URL = `${RELEASE_URL}/SHA256SUMS`;
  * Unbrowse fork: the SHA-256 that `sums` (sha256sum's output) lists for `name`, in lowercase hex, or null when it
  * lists none.
  */
+export function assertDownloadedDigest(bytes, digest) {
+  if (!/^[0-9a-f]{64}$/.test(digest)) throw new Error('Refused: no valid SHA-256 was provided');
+  const actual = createHash('sha256').update(bytes).digest('hex');
+  if (actual !== digest) throw new Error(`Refused: its SHA-256 is ${actual}, and the release lists ${digest}`);
+  return actual;
+}
+
 function expectedDigest(sums, name) {
   for (const line of sums.split(/\r?\n/)) {
     const m = /^([0-9a-fA-F]{64}) [ *](.+)$/.exec(line.trim());
@@ -142,10 +149,7 @@ async function downloadFile(url, dest, digest) {
     if (said && got !== said) {
       throw new Error(`Download cut short: got ${got} of ${said} bytes`);
     }
-    const sha = createHash('sha256').update(readFileSync(part)).digest('hex');
-    if (sha !== digest) {
-      throw new Error(`Refused: its SHA-256 is ${sha}, and the release lists ${digest}`);
-    }
+    assertDownloadedDigest(readFileSync(part), digest);
     if (!runs(part)) {
       throw new Error('The downloaded file does not run');
     }
@@ -423,4 +427,6 @@ async function fixWindowsShims() {
   }
 }
 
-main().catch(console.error);
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(console.error);
+}
