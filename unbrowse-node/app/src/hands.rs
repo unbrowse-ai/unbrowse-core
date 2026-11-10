@@ -64,9 +64,9 @@ pub struct Ask {
     pub tab: Option<String>,
 }
 
-/// A payment with a card from the vault, as the owner is asked to approve it. The node can't read what a checkout
-/// costs, so the owner reads the amount where it is: on the page, which the window shows live, or, for a route call
-/// with no page, in the values the call sends.
+/// A payment with a card from the vault, as the owner is asked to approve it. The owner reads the checkout live for
+/// page fills. Route calls include their non-secret sent values; when the graph does not bind a charge amount and
+/// currency to those values, the owner must decide each time.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Pay {
     /// The card, as the owner knows it: its label and last four digits.

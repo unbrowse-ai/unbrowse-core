@@ -3190,8 +3190,7 @@ fn vault_cli(args: &[String]) -> i32 {
 
 /// `vault card add <label>`: a card from stdin, one line each: the number, the expiry (MM/YY), the security code (only
 /// while the vault keeps them, `vault card codes on`) and the name on the card. Never from a command line, where it would sit in the shell's history and the process list.
-/// `vault card limit <card> <site> <per payment> [per day]`. An agent can reach a shell, so this asks as the window does:
-/// a limit lets agents spend without asking.
+/// `vault card limit <card> <site> <per payment> [per day]`. An agent can reach a shell, so this asks as the window does.
 fn card_limit_cli(card: &str, site: &str, per_payment: &str, per_day: Option<&str>) -> Result<(), String> {
     let n = |v: &str| v.trim().parse::<f64>().map_err(|_| format!("{v} isn't an amount"));
     let (one, day) = (n(per_payment)?, per_day.map(n).transpose()?);
@@ -3202,8 +3201,8 @@ fn card_limit_cli(card: &str, site: &str, per_payment: &str, per_day: Option<&st
         shell_owner_yes(keys.as_ref(), root_in_file(), &question)?;
     }
     match vault::set_card_limit(&cli_vault_keep()?, card, site, one, day, "You")? {
-        Some(l) => println!("agents may pay up to {} a payment and {} a day with {} on {} without asking; past that they ask", l.per_payment, l.per_day, l.card, l.site),
-        None => println!("every payment with {card} on {site} asks again"),
+        Some(l) => println!("saved per-payment {} and per-day {} limits for {} on {}; card use still asks while charge amounts are unbound", l.per_payment, l.per_day, l.card, l.site),
+        None => println!("removed the stored limit for {card} on {site}"),
     }
     Ok(())
 }

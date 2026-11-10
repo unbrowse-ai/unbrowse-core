@@ -1531,7 +1531,8 @@ fn only_a_payer_within_its_free_failures_explores() {
     assert!(!goal::explores(true, true), "a write");
 }
 
-/// An agent's call of a route that pays with a card from the vault waits for the owner unless it fits their limit: the
+/// An agent's call of a route that pays with a card from the vault always waits for the owner because the route graph
+/// does not bind a charge amount and currency to the request sent: the
 /// window is asked, showing the card, the site and what the route does, and a refusal comes back as the call's error with
 /// nothing filled or sent. Any agent key can name a card; only the owner can let it go.
 #[test]
@@ -1583,7 +1584,7 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
     assert!(why.contains("declined") && !why.contains("4242424242424242"), "{why}");
 
-    // The owner sets a limit (spec §103): only what is more than expected asks.
+    // Caller-supplied amount metadata never skips the owner or counts against a limit.
     let on = unbrowse_learn::identity::site_of(&route.site);
     vault::set_card_limit(&keep, "visa", &on, 20.0, 30.0, "You").unwrap();
     let asks = |amount: Option<&str>| -> Option<crate::hands::Pay> {
@@ -1609,16 +1610,13 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
             panic!("the call neither asked nor ended");
         })
     };
-    assert!(asks(Some("12.50")).is_none(), "within the limit, nothing asks");
-    assert_eq!(vault::card_limits(&keep)[0].spent, 12.5, "and what went out is counted");
-    assert!(store::read_activity(50).iter().any(|x| x.what.contains("within your limit")), "and the owner can read that it went");
-    let over = asks(Some("20.01")).expect("past the limit asks");
-    assert!(over.over.as_deref().is_some_and(|w| w.contains("a payment")), "{over:?}");
-    let unsaid = asks(None).expect("no amount stated asks");
-    assert!(unsaid.over.as_deref().is_some_and(|w| w.contains("didn't say")), "{unsaid:?}");
-    let day = asks(Some("18")).expect("past the day's limit asks");
-    assert!(day.over.as_deref().is_some_and(|w| w.contains("a day")), "{day:?}");
-    assert_eq!(vault::card_limits(&keep)[0].spent, 12.5, "what asked wasn't counted");
+    for amount in [Some("0.01"), Some("12.50"), Some("999999"), None] {
+        let pay = asks(amount).expect("every card route asks the owner");
+        assert!(pay.over.as_deref().is_some_and(|w| w.contains("does not bind a charge amount and currency")), "{pay:?}");
+        assert!(pay.inputs.iter().all(|i| !i.starts_with("card_amount:")), "caller amount metadata is not a sent input: {pay:?}");
+        assert_eq!(vault::card_limits(&keep)[0].spent, 0.0, "no caller-stated amount is counted");
+    }
+    assert!(!store::read_activity(50).iter().any(|x| x.what.contains("within your limit")));
     drop(rt);
     let _ = std::fs::remove_dir_all(&home);
 }
