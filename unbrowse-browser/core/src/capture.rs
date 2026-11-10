@@ -83,6 +83,8 @@ impl CaptureLog {
         // one it replaced. A log settled once keeps its count of names beside it, and isn't read again.
         let count = dir.join(format!("{name}.named"));
         let (mut secrets, mut named) = match std::fs::read_to_string(&count).ok().and_then(|n| n.trim().parse().ok()) {
+            Some(n) if !log_has_unrecoverable_secret_names(&path) => (Vec::new(), n),
+            Some(_) if sealer.is_none() => return None,
             Some(n) => (Vec::new(), n),
             None => {
                 let (secrets, n, settled) = settle_past(&path);
@@ -96,12 +98,19 @@ impl CaptureLog {
         };
         let kept = dir.join(format!("{name}.secrets"));
         if let Some(sealer) = sealer.as_deref() {
-            for (value, name) in read_kept(&kept, sealer) {
+            let Some(kept_secrets) = read_kept(&kept, sealer) else { return None };
+            if kept_secrets.is_empty() && log_has_unrecoverable_secret_names(&path) {
+                return None;
+            }
+            for (value, name) in kept_secrets {
                 named = named.max(used_names(&name));
                 if !secrets.iter().any(|(v, _)| *v == value) {
                     secrets.push((value, name));
                 }
             }
+        } else if kept.exists() || log_has_unrecoverable_secret_names(&path) {
+            // A missing or unavailable key must never turn an already-redacted session into a new unredacted capture.
+            return None;
         }
         let file = open.open(&path).ok()?;
         // A log made before logs were this user's alone becomes so.
@@ -142,7 +151,7 @@ impl CaptureLog {
         if self.secrets.is_empty() {
             return;
         }
-        let mut all = read_kept(&self.kept, sealer);
+        let Some(mut all) = read_kept(&self.kept, sealer) else { return };
         for pair in &self.secrets {
             if !all.iter().any(|(v, _)| *v == pair.0) {
                 all.push(pair.clone());
@@ -277,13 +286,30 @@ fn settle_past(path: &Path) -> (Vec<(String, String)>, usize, bool) {
     (secrets, named, settled)
 }
 
-/// The secrets sealed at `kept`, each with its name. Nothing there, or nothing this sealer opens, is an empty list.
-fn read_kept(kept: &Path, sealer: &dyn Sealer) -> Vec<(String, String)> {
-    std::fs::read(kept)
-        .ok()
-        .and_then(|sealed| sealer.open(&sealed))
-        .and_then(|plain| serde_json::from_slice::<Vec<(String, String)>>(&plain).ok())
-        .unwrap_or_default()
+/// The secrets sealed at `kept`, each with its name. Missing files mean an empty list; unreadable or unopenable files
+/// are errors so a caller cannot resume without the redaction names.
+fn read_kept(kept: &Path, sealer: &dyn Sealer) -> Option<Vec<(String, String)>> {
+    let sealed = match std::fs::read(kept) {
+        Ok(sealed) => sealed,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let plain = sealer.open(&sealed)?;
+    serde_json::from_slice::<Vec<(String, String)>>(&plain).ok()
+}
+
+/// True when an earlier pass already replaced a secret value with its name, leaving no source value to reconstruct if
+/// the sealed secret list cannot be opened.
+fn log_has_unrecoverable_secret_names(path: &Path) -> bool {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = File::open(path) else { return false };
+    BufReader::new(file).lines().map_while(Result::ok).any(|line| {
+        if !line.contains("\"type\":\"action\"") || !line.contains("\"secret\":true") {
+            return false;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&line) else { return false };
+        value.get("value").and_then(Value::as_str).is_some_and(|v| v.starts_with("secret:") || v.starts_with("vault:"))
+    })
 }
 
 /// A file only this user can read from its first byte: what is written to it is a copy of the log.
@@ -636,12 +662,20 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         assert!(Keyed(0x11).open(&kept).is_none(), "another key opens nothing");
-        let other = CaptureLog::open_in_sealed(dir.path(), "s", Some(Box::new(Keyed(0x11)))).unwrap();
-        assert!(other.secrets.is_empty(), "a list another key sealed is not read");
-        drop(other);
-        let unsealed = CaptureLog::open_in(dir.path(), "s").unwrap();
-        assert!(unsealed.secrets.is_empty(), "with no sealer the list is memory only");
+        assert!(CaptureLog::open_in_sealed(dir.path(), "s", Some(Box::new(Keyed(0x11)))).is_none(), "a wrong key cannot start a capture without its redaction list");
+        assert!(CaptureLog::open_in(dir.path(), "s").is_none(), "a capture with prior secrets cannot resume without a sealer");
         assert!(!dir.path().join("s.secrets.sealing").exists());
+    }
+
+    #[test]
+    fn a_capture_refuses_to_resume_when_its_sealed_redaction_list_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut before = sealed(dir.path());
+        before.keep_secret("hunter2-missing", None);
+        before.write(serde_json::json!({ "type": "action", "action": "fill", "value": "secret:1", "secret": true }));
+        drop(before);
+        std::fs::remove_file(dir.path().join("s.secrets")).unwrap();
+        assert!(CaptureLog::open_in_sealed(dir.path(), "s", Some(Box::new(Keyed(0x5a)))).is_none());
     }
 
     /// The session ending wipes the kept list, and a later open of its log starts with none.

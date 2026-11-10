@@ -394,9 +394,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let cards = vault::cards_in(&route, &inputs);
     if !cards.is_empty() {
         vault::check_cards(&route, &inputs, store::load_settings().keep_card_codes).map_err(|e| (StatusCode::FORBIDDEN, e))?;
-        // A call that pays with a card waits for the owner unless it fits their limit (spec §103); no approval carries
-        // over to the next call.
-        approve_route_payment(node, a, &route, &inputs, &cards, &keep).await?;
+        // A card route always waits for the owner: the generic route graph does not bind a charge amount and currency
+        // to the outgoing request, and no approval carries over to the next call.
+        approve_route_payment(node, a, &route, &inputs, &cards).await?;
     }
     // The vault's passwords for the route's site, so an answer that shows one says its name (`run::call_with`).
     crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), keys).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
@@ -554,26 +554,10 @@ pub fn heal_frames(node: &Arc<Node>, route: &str) -> unbrowse_learn::screencast:
     node.walks.1.follow(&walk, move |note| events.emit("frame", note))
 }
 
-/// The input a call names what a card payment costs by (spec §103). A route that sends one of its own sends that.
-const CARD_AMOUNT: &str = "card_amount";
-
-/// A route call that pays with a card waits for the owner unless it pays with one card, states what it costs in
-/// `card_amount`, and that fits the owner's limit on that card and site. Otherwise the window shows the card, the site,
-/// what the route does and the other values the call sends. No approval carries over to the next call.
-async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: &HashMap<String, String>, cards: &[vault::CardRef], keep: &vault::Keep) -> Result<(), Fail> {
+/// A route's generic graph does not bind a charge amount and currency to the request it will send. Therefore every card
+/// route call asks the owner; a separate caller-supplied amount can never authorize it through a limit.
+async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: &HashMap<String, String>, cards: &[vault::CardRef]) -> Result<(), Fail> {
     let shown = cards.iter().map(|c| c.shown()).collect::<Result<Vec<_>, _>>().map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    let on = unbrowse_learn::identity::site_of(&route.site);
-    let amount = inputs.get(CARD_AMOUNT).and_then(|v| v.trim().parse::<f64>().ok());
-    let over = match cards {
-        [card] => match vault::take_from_limit(keep, &card.label, &on, amount, store::now()) {
-            Ok(()) => {
-                super::browse::paid_within_limit(node, a, &shown[0], &on, amount);
-                return Ok(());
-            }
-            Err(why) => why,
-        },
-        _ => None,
-    };
     let mut sent: Vec<String> = route
         .inputs
         .iter()
@@ -581,7 +565,7 @@ async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route
         .filter_map(|i| inputs.get(&i.name).or(i.default.as_ref()).map(|v| format!("{}: {}", i.name, listed_text(v, 80))))
         .collect();
     sent.sort();
-    let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent, over };
+    let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent, over: Some("the route graph does not bind a charge amount and currency to the request sent".into()) };
     super::browse::ask_to_pay(node, a, &route.site, None, pay).await
 }
 

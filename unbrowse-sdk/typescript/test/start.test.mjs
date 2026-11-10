@@ -42,6 +42,24 @@ test("start runs the node with no browser, waits for it, reads its token, and cl
   await node.close();
 });
 
+test("an environment-selected home uses that node's key instead of a foreign agent token", async () => {
+  const port = await freePort();
+  const h = home("environment-home");
+  const names = ["UNBROWSE_HOME", "UNBROWSE_PORT", "UNBROWSE_AGENT_TOKEN", "STUB_TOKEN"];
+  const old = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  try {
+    Object.assign(process.env, { UNBROWSE_HOME: h, UNBROWSE_PORT: String(port), UNBROWSE_AGENT_TOKEN: "foreign-token", STUB_TOKEN: TOKEN });
+    const node = await Unbrowse.start({ program });
+    assert.equal((await node.whoami()).node, "stub");
+    await node.close();
+  } finally {
+    for (const name of names) {
+      if (old[name] === undefined) delete process.env[name];
+      else process.env[name] = old[name];
+    }
+  }
+});
+
 test("start uses a node that is running already, and close leaves it running", async () => {
   const port = await freePort();
   const h = home("running");

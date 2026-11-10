@@ -152,24 +152,24 @@ test("search, call and whoami reach the node's paths", async () => {
   assert.equal(me.details.agent, "openclaw");
 });
 
-test("the node and token come from the environment when the config leaves them out", async () => {
+test("a process-wide token cannot substitute for this agent's configured key", async () => {
   process.env.UNBROWSE_NODE = base;
   process.env.UNBROWSE_AGENT_TOKEN = TOKEN;
   try {
+    const before = seen.length;
     const r = await load({}).get("unbrowse_whoami").tool.execute("1", {});
-    assert.equal(r.details.agent, "openclaw");
-    assert.equal(last().headers.authorization, `Bearer ${TOKEN}`);
+    assert.equal(r.details.code, "unauthorized");
+    assert.equal(seen.length, before, "no request borrowed the process-wide key");
   } finally {
     delete process.env.UNBROWSE_NODE;
     delete process.env.UNBROWSE_AGENT_TOKEN;
   }
 });
 
-test("without a token nothing is sent, and the reply says so", async () => {
+test("without this agent's token the plugin sends no authorization header", async () => {
   const before = seen.length;
   const r = await load({ node: base }).get("unbrowse_whoami").tool.execute("1", {});
   assert.equal(r.details.code, "unauthorized");
-  assert.match(r.details.error, /UNBROWSE_AGENT_TOKEN/);
   assert.equal(seen.length, before);
 });
 
@@ -184,16 +184,13 @@ test("the manifest's config schema takes the node and token, and nothing else", 
   assert.equal(manifest.uiHints.agentToken.sensitive, true);
 });
 
-test("the skill ships with the plugin, gated on the agent token", () => {
+test("the skill ships with the plugin and directs the owner to configure an agent key", () => {
   const [dir] = manifest.skills;
   const skill = readFileSync(join(root, dir, "unbrowse", "SKILL.md"), "utf8");
   const front = skill.match(/^---\n([\s\S]*?)\n---\n/)[1];
   assert.match(front, /^name: unbrowse$/m);
   assert.match(front, /^description: .{80,}$/m);
-  // metadata is JSON5 in the frontmatter: trailing commas aside, it is JSON.
-  const meta = JSON.parse(front.slice(front.indexOf("metadata:") + 9).replace(/,(\s*[}\]])/g, "$1"));
-  assert.deepEqual(meta.openclaw.requires.env, ["UNBROWSE_AGENT_TOKEN"]);
-  assert.equal(meta.openclaw.primaryEnv, "UNBROWSE_AGENT_TOKEN");
+  assert.doesNotMatch(front, /UNBROWSE_AGENT_TOKEN/, "the skill does not advertise a process-wide token fallback");
   assert.doesNotMatch(skill, /signs? in to (Unbrowse|the node)|Wallet, New agent key/);
 });
 
