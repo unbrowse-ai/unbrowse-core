@@ -670,7 +670,10 @@
    "market": "GLOBAL",
    "url_source": "previous_run",
    "retest": true,
-   "classification_2026_11_02": "pass_after_judge"
+   "classification_2026_11_02": "pass_after_judge",
+   "expect": [
+    "price"
+   ]
   },
   {
    "site": "booking.com",
@@ -687,7 +690,10 @@
    "vary": {
     "group_adults": "1"
    },
-   "url_note": "route shape from the Eden report of 2026-11-06; group_adults varies on the replay ask, which a route that wrote the one-digit value in as a constant cannot answer (that report's finding 4)"
+   "url_note": "route shape from the Eden report of 2026-11-06; group_adults varies on the replay ask, which a route that wrote the one-digit value in as a constant cannot answer (that report's finding 4)",
+   "expect": [
+    "price"
+   ]
   },
   {
    "site": "airbnb.com",
@@ -704,7 +710,10 @@
    "vary": {
     "adults": "1"
    },
-   "url_note": "route shape from the Eden report of 2026-11-06; adults varies on the replay ask for the same reason as booking.com's group_adults"
+   "url_note": "route shape from the Eden report of 2026-11-06; adults varies on the replay ask for the same reason as booking.com's group_adults",
+   "expect": [
+    "price"
+   ]
   },
   {
    "site": "google.com",
@@ -733,6 +742,10 @@
    "market": "GLOBAL",
    "url_source": "known",
    "url_note": "route shape from the Eden report of 2026-11-06: its flight list arrives as text/event-stream, which the candidate filter left out, so the answers here must hold flights and not the page's state; values are IATA city codes and ddate is fixed, refresh it when it passes",
+   "expect": [
+    "price"
+   ],
+   "value_not_shown": true,
    "aliases": {
     "bjs": [
      "beijing"
@@ -758,7 +771,28 @@
    "category": "commerce_marketplace",
    "market": "SG",
    "url_source": "known",
-   "url_note": "the walked page of the Eden report of 2026-11-06: the model picked its ajax call but the stored route lost that parameter and answered with the page's header and footer; the answers here must hold products for every value"
+   "url_note": "the walked page of the Eden report of 2026-11-06: the model picked its ajax call but the stored route lost that parameter and answered with the page's header and footer; the answers here must hold products for every value",
+   "expect": [
+    "price"
+   ]
+  },
+  {
+   "site": "lazada.sg",
+   "goal": "search Lazada products",
+   "url": "https://www.lazada.sg/tag/{q}/?q={q}",
+   "values": [
+    "airpods",
+    "rice cooker",
+    "running shoes"
+   ],
+   "category": "commerce_marketplace",
+   "market": "SG",
+   "url_source": "known",
+   "expect": [
+    "price"
+   ],
+   "url_note": "from the Eden report of 2026-11-06, on the host its Singapore traffic reached: the model picked the ajax call but the stored route lost that parameter and answered with the page's header and footer; www.lazada.com/tag/ answered 404 on 2026-11-07; its tag addresses join words with a hyphen (canonical /tag/rice-cooker/, 200, 2026-11-09), and /tag/rice%20cooker/ answers 404",
+   "space": "-"
   },
   {
    "site": "www.google.com",
@@ -772,7 +806,11 @@
    "category": "travel_transport",
    "market": "SG",
    "url_source": "previous_run",
-   "url_note": "from the Eden report of 2026-11-06, rerun 2026-11-07: the q value is a sentence the site breaks into parts, so the page's text never says it back whole; its server-rendered text holds the fares"
+   "url_note": "from the Eden report of 2026-11-06, rerun 2026-11-07: the q value is a sentence the site breaks into parts, so the page's text never says it back whole; its server-rendered text holds the fares",
+   "expect": [
+    "price"
+   ],
+   "registrable": "google.com"
   },
   {
    "site": "carousell.sg",
@@ -786,7 +824,10 @@
    "category": "commerce_marketplace",
    "market": "SG",
    "url_source": "previous_run",
-   "url_note": "from the Eden report of 2026-11-06, rerun 2026-11-07: the walk's only search POST was the next-page call, and its cursor carried the first search into every later one with ok:true"
+   "url_note": "from the Eden report of 2026-11-06, rerun 2026-11-07: the walk's only search POST was the next-page call, and its cursor carried the first search into every later one with ok:true",
+   "expect": [
+    "price"
+   ]
   },
   {
    "site": "amazon.com",
@@ -800,7 +841,10 @@
    "category": "commerce_marketplace",
    "market": "GLOBAL",
    "url_source": "previous_run",
-   "url_note": "from the Eden report of 2026-11-06, rerun 2026-11-07: two GET /s candidates with one key; one answered only its own search parameters with ok:true"
+   "url_note": "from the Eden report of 2026-11-06, rerun 2026-11-07: two GET /s candidates with one key; one answered only its own search parameters with ok:true",
+   "expect": [
+    "price"
+   ]
   },
   {
    "site": "opentable.sg",
@@ -815,6 +859,20 @@
    "market": "SG",
    "url_source": "previous_run",
    "url_note": "from the Eden report of 2026-11-06, rerun 2026-11-07: Akamai refuses the headless walk and the plain request (403): an honest refusal is the passing answer"
+  },
+  {
+   "site": "opentable.com",
+   "goal": "search OpenTable restaurants",
+   "url": "https://www.opentable.com/s?term={q}",
+   "values": [
+    "sushi",
+    "steakhouse",
+    "italian"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "url_note": "from the Eden report of 2026-11-06, one of its ten sites; all three of its values fell back to browse"
   }
  ]
 }

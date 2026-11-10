@@ -106,6 +106,7 @@ the wallet's stake on routes (§3, spec §85).
 | Deposit | `depositWithAuthorization(from, to, amount, validBefore, salt, sig)`, one call under the key's EIP-3009 authorisation; `deposit(amount)`, which needs an approval, is the other way in | not yet measured; `deposit` is 83,130 first, 48,930 after | about 0.002 | the amount, Settlement USDC | Owner (window Wallet, `deposit`); the node, by itself, up to `deposit_floor_usdc` (`chain::deposit`, `chain::top_up`, §5) |
 | Ask to withdraw | `requestWithdraw` | 70,363 | 0.0018 | | Owner; it waits 2 epochs (`WITHDRAW_DELAY`) |
 | Withdraw | `withdraw`, then `USDC.transfer` to the linked wallet if one is linked, in one batch (`chain::withdraw_to`) | 47,131 for `withdraw` | 0.0012 | the amount, to the owner's wallet | Owner, 2 epochs later |
+| Send USDC on | `USDC.transfer` from the node's address to one the owner names (`chain::send_usdc`) | not yet measured | | what was paid to the node with no linked wallet, or any of its USDC | Owner (`wallet_send`), on the owner's yes |
 | Authorise an agent key | `authorizeAgent(key, cap, expiry)` | 70,072 new; up to 125,891 re-authorising | 0.0018 | | Node, by itself, from when it goes on the network: every live key, and its own first key renewed before it runs out (`agents::keep_granted`); a key made by hand after sign-in at once (`agent_create`) |
 | Revoke an agent key | `revokeAgent` | 31,466 | 0.0008 | | Owner (`agent_revoke`) |
 | Claim one line, the first ever for its contributor and server | `claimBatch` of one | 733,963 | 0.018 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once |
@@ -346,7 +347,7 @@ route clears it, since the void weight comes out of what its own stake earns (`c
 | Another contributor's fee for a route body | `max_fetch_usdc`, 0.05 USDC a fetch by default; a dearer route is passed over. A body already paid for is reused with no new payment | Settings, or `unbrowse-node max-fetch <usdc>` (0 pays for nothing) |
 | An agent's fees in an epoch, for fetches of other contributors' bodies (the node's own routes count nothing) | the key's cap (`capPerEpoch`), and its expiry | When making the key: the node's own key, the window and `agent new <name> [cap] [days]` start at 5 USDC an epoch (`agent.key_cap`) and 30 days; the owner raises it with `agent cap <index> <usdc>` |
 
-**What a wallet earned, by source** (`earnings`, `app/src/earnings.rs`; both windows' Wallet, Earnings; `unbrowse-node
+**What a wallet earned, by source** (`earnings`, `app/src/earnings.rs`; the window's Money, Earnings; `unbrowse-node
 earnings`). Settlement vests each earner's take of a claim once, so the node splits it back out from the chain's own
 events: from your routes, the contributor share of each `Claimed` line on the wallet's entries, `amount × 55 / 100`
 less that line's `Pooled`, or a skill author's 90%; from serving, the rest of a claim's take; from verifying, each
@@ -448,7 +449,7 @@ Arc's gas. Nobody is sent USDC to spend.
   from its wallet by itself while it is below `deposit_floor_usdc` (`chain::top_up`), never moving USDC it doesn't
   have and always keeping `gas_reserve_usdc` for gas. A deposit is one call with no approval first: the key signs
   USDC's EIP-3009 authorisation for Settlement to pull it (`depositWithAuthorization`). `funding` says how much to send
-  (`fund_usdc`). Withdrawals and vested earnings go to the linked wallet, if one is linked, else stay in the node's own. Only a test USDC, on a devnet,
+  (`fund_usdc`). Withdrawals and vested earnings go to the linked wallet, if one is linked, else stay in the node's own: there the top-up never moves them back into the deposit (`chain::to_deposit`, `<chain>/paid-out.json`), and `wallet_send` sends them on to an address the owner names, on the owner's yes (`chain::send_usdc`). Only a test USDC, on a devnet,
   is minted by its deployer (`chain::faucet`).
 - **Not given at all:** the bond. It fills from withheld claims by itself, and listing needs none up front.
 
@@ -537,6 +538,16 @@ Found while measuring.
   - *Left open:* a server sees a stream only as far as the latest voucher it holds. Lines the payer signs after it,
     on that key or on another, can still be claimed first, so a server can lose the lines it holds, bounded by what it
     served since the vouchers it checked. Issue #181 stays open for that.
+- **A fee raised between signing and claiming turns a paid named call into nothing** (audit CHAIN-10 hazard 3). A line
+  counts (R4.33) only when it pays at least its contributor's fee, and the chain reads that fee when the line is
+  claimed, not when it was signed (`feeOf` in `LeanSettlement._claim`). A line signed at the old fee and claimed after
+  a raise is still paid, but it is no use of the route: `Bounties.named` returns without releasing the stake, the
+  report stays live and the poster's stake can burn on silence if the poster doesn't notice. The same line credits no
+  listing (`Listings.creditPaid`), renews no stake and counts for no payer. The contracts stay as they are: fixing it
+  needs the fee as it stood at the voucher's epoch, or a rule that a line that doesn't count still answers a report,
+  and R8.26 and R8.28 say otherwise. So a contributor should raise its fee only with notice, and a poster waiting on a
+  named call should claim it before a raise lands. Auto pricing raises the fee by up to a tenth an epoch with no notice
+  (`main.rs` `reprice`), so a route that a bounty names is better priced by hand until its call is claimed.
 
 ---
 

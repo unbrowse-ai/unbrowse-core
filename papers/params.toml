@@ -48,8 +48,8 @@ website     = { v = 0.30, unit = "share", status = "constant", since = "2026-10-
 server      = { v = 0.05, unit = "share", status = "constant", since = "2026-10-28", src = "§47.2, §51.1 item 2", lean = ["UnbLaunch.free_failure_costs_nothing"], desc = "detail fee: the node that served a passed line (often the contributor); nobody is paid on a failed line within the free-failure cap" }
 burn        = { v = 0.05, unit = "share", status = "constant", since = "2026-10-24", src = "§47.2", desc = "detail fee: swapped for UNB and burned; takes the rounding remainder" }
 platform    = { v = 0.05, unit = "share", status = "constant", since = "2026-10-24", src = "§47.2", desc = "detail fee: platform" }
-skill_author = { v = 0.90, unit = "share", status = "constant", since = "2026-10-24", src = "§33", calc = "fees.skill_split_author", desc = "skill call and execute price: author or site" }
-skill_burn  = { v = 0.05, unit = "share", status = "constant", since = "2026-10-24", src = "§33", desc = "skill call and execute price: burn" }
+skill_author = { v = 0.90, unit = "share", status = "constant", since = "2026-10-24", src = "§33", calc = "fees.skill_split_author", lean = ["Unb.call_split_conserves"], desc = "skill call and execute price: author or site" }
+skill_burn  = { v = 0.05, unit = "share", status = "constant", since = "2026-10-24", src = "§33", lean = ["Unb.call_burn_at_least_twentieth"], desc = "skill call and execute price: burn" }
 skill_platform = { v = 0.05, unit = "share", status = "constant", since = "2026-10-24", src = "§33", desc = "skill call and execute price: platform" }
 smallest_unit = { v = 0.000001, unit = "USDC", status = "constant", since = "2026-10-27", src = "§41, §84 item D", lean = ["Unb.bounty_dust_line_never_counts"], desc = "USDC's smallest unit; the only price floor" }
 suggested_detail = { v = "not set", unit = "text", status = "open", since = "2026-11-01", src = "§77", desc = "the price a node lists an entry at when its owner has set none; the client suggests no price (R3.33); old value 0.01 USDC (§41), which core uses until the owner decides" }
@@ -90,6 +90,8 @@ per_wallet  = { v = 1, unit = "count", status = "constant", since = "2026-10-24"
 
 [route_pool]
 entry_share = { v = 0.70, unit = "share", status = "proposed", since = "2026-10-31", src = "§71.1 item 3", lean = ["UnbPool.pool_split_conserves", "UnbPool.entry_share_at_least"], desc = "share of a claimed passed line's contributor share paid to the serving entry's wallet; the rest goes to the route's pool (R6.25)" }
+early_multiplier = { v = 12, unit = "ratio", status = "launch", since = "2026-11-05", src = "§93 item 2", lean = ["UnbPool.early_mult_bounds", "UnbPool.early_flat_is_pro_rata"], desc = "pool weight per UNB of earned stake (withheld claims, a builder's bounty part) staked on a route with no paid use yet, fading with the route's paid use (R6.38)" }
+early_halflife = { v = 693, unit = "USDC", status = "launch", since = "2026-11-05", src = "§93 item 2", lean = ["UnbPool.early_mult_antitone", "UnbPool.early_weight_split"], desc = "route paid use over which the early weight's excess halves (R6.38); 693 USDC halves like e^(-U/1,000 USDC)" }
 
 [claims]
 vest        = { v = 14, unit = "epochs", status = "proposed", since = "2026-10-24", src = "§33.2", calc = "capacity.vest_epochs", desc = "claims vest after this many epochs; vested earnings are never clawed back" }
@@ -149,17 +151,17 @@ detector = { v = "not set", unit = "text", status = "open", since = "2026-10-31"
 proof_system = { v = "not set", unit = "text", status = "open", since = "2026-10-31", src = "§73.7 item 4", desc = "the zero-knowledge proof system whose verifier contract checks a leak proof without the credential being revealed (R6.15(b))" }
 
 [pool]
-fee         = { v = 0.04, unit = "share", status = "launch", since = "2026-10-24", src = "§33", calc = "fees.pool_fee", desc = "the public UNB–USDC pool's own fee per trade, not set by the protocol (R9.28, §72.2)" }
+fee         = { v = 0.04, unit = "share", status = "launch", since = "2026-10-24", src = "§33", calc = "fees.pool_fee", desc = "the public UNB–USDC pool's own fee per trade, not set by the protocol; it is the trade tax (trade_tax), so a swap pays it once (R9.28, §72.2, §97)" }
 seed_lock = { v = "not set", unit = "text", status = "open", since = "2026-10-28", src = "§49.1a, §65.5, §68.4", desc = "how long the public launch pool's LP position stays locked; the launchpad's term, not yet written down" }
 seeding = { v = "existing public pool", unit = "text", status = "launch", since = "2026-10-31", src = "§68.2 item 5, §70.1 items 1 and 7", desc = "where the public launch pool (allocation.public_pool) trades: UNB's existing public UNB–USDC pool on Arc, named in Settlement by setPool; a deploy seeds none of its own" }
 own_lp = { v = "not set", unit = "text", status = "open", since = "2026-10-29", src = "§68.2 item 5, §68.4", desc = "Unbrowse adds its own liquidity pool after launch; when, and how large" }
-trade_tax = { v = 0.04, unit = "share", status = "proposed", since = "2026-10-29", src = "§68.2 item 6", calc = "fees.company_flat_fee", calc_note = "calc still models the 24 Oct flat 3% company fee (D-fee3); §68.2 item 6 proposes 4%, and whether it is the pool fee or on top of it is OPEN (§68.4), so calc is not changed", desc = "trade tax on every UNB trade (a launch term); goes to Unbrowse (trade_tax_to); whether it is the pool fee above or on top of it is OPEN (§68.4)" }
+trade_tax = { v = 0.04, unit = "share", status = "launch", since = "2026-11-05", src = "§68.2 item 6, §97", calc = "fees.pool_fee", desc = "trade tax on every UNB trade; goes to Unbrowse (trade_tax_to); it is the pool's own fee (pool.fee above), not a charge on top (§97)" }
 trade_tax_to = { v = "Unbrowse", unit = "text", status = "launch", since = "2026-10-29", src = "§68.2 item 6", desc = "where the trade tax goes: to Unbrowse, to fund the company (owner, 29 Oct 2026 21:33 SGT)" }
 
 [agent]
 max_fetch = { v = 0.05, unit = "USDC", status = "client", since = "2026-10-30", src = "§72 item 2", desc = "the owner's maximum for one route fee, skill call or execute price, paid without asking" }
 auto_stake = { v = 0, unit = "UNB", status = "client", since = "2026-10-31", src = "§74.1 item 1", desc = "bond the node assigns across the routes its agent paid for, weighted by paid passed uses (R6.35); 0 turns it off, the default until the owner decides (§74.2)" }
-check_budget = { v = 0.10, unit = "USDC", status = "client", since = "2026-10-31", src = "§74.1 item 5", desc = "most the node spends an epoch on check fetches for routes its agent picked to verify but doesn't use (R6.35)" }
+check_budget = { v = 0.10, unit = "USDC", status = "client", since = "2026-10-31", src = "§74.1 item 5, §91", desc = "most the node spends an epoch on one-time initial checks of routes its agent picks to stake on (R6.35); never on scheduled refresh fetches, which spec §91 retired" }
 key_cap = { v = 5, unit = "USDC", status = "client", since = "2026-11-01", src = "§76.1 item 2", desc = "cap per epoch on the agent key the app creates for its node as it joins (R1.20): 100 fetches at agent.max_fetch; the owner can raise it" }
 
 [launch]

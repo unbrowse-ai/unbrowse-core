@@ -330,6 +330,9 @@ pub const NETWORK: Format = fields("network", "networks/<network>.json");
 pub const DEPLOYING: Format = fields("deploying", "networks/<network>.deploying.json");
 pub const RECEIPTS: Format = items("receipts", "<chain>/receipts/<agent>-<epoch>.json");
 pub const OWED: Format = items("owed", "<chain>/owed.json");
+/// What was paid out to the node's own address with no linked wallet, kept from the top-up until it is sent on
+/// (`app/src/chain/wallet.rs`).
+pub const PAID_OUT: Format = fields("paid-out", "<chain>/paid-out.json");
 pub const COURT: Format = fields("court", "<chain>/court.json");
 /// The bodies a server released and has no line for yet (`app/src/network.rs`).
 pub const SERVED: Format = items("served", "<chain>/served.json");
@@ -403,6 +406,7 @@ pub const ALL: &[&Format] = &[
     &DEPLOYING,
     &RECEIPTS,
     &OWED,
+    &PAID_OUT,
     &COURT,
     &SERVED,
     &REFUSED_PAYERS,

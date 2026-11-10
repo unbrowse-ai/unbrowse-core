@@ -180,6 +180,44 @@ fn ensure_encryption_key() -> Result<Vec<u8>, String> {
     Ok(key.to_vec())
 }
 
+/// Seals the capture log's list of secrets with the engine's at-rest key, the one saved logins are sealed with, as
+/// AES-256-GCM: a fresh 12-byte nonce, then the ciphertext and its tag (ENGINE-10.2).
+pub(crate) struct KeySealer(Aes256Gcm);
+
+impl agent_browser_core::capture::Sealer for KeySealer {
+    fn seal(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        let mut nonce = [0u8; 12];
+        getrandom::getrandom(&mut nonce).ok()?;
+        let mut out = nonce.to_vec();
+        out.extend(self.0.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain).ok()?);
+        Some(out)
+    }
+
+    fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        if sealed.len() < 12 {
+            return None;
+        }
+        let (nonce, body) = sealed.split_at(12);
+        self.0.decrypt(aes_gcm::Nonce::from_slice(nonce), body).ok()
+    }
+}
+
+pub(crate) fn key_sealer(key: &[u8]) -> Option<KeySealer> {
+    Aes256Gcm::new_from_slice(key).ok().map(KeySealer)
+}
+
+/// The capture log's sealer, from the engine's key, made when there is none yet as a saved login makes it. A key that
+/// is there but can't be used is left alone, and the list is then kept in memory only, as it was before.
+pub fn capture_sealer() -> Option<Box<dyn agent_browser_core::capture::Sealer>> {
+    match ensure_encryption_key() {
+        Ok(key) => key_sealer(&key).map(|s| Box::new(s) as Box<dyn agent_browser_core::capture::Sealer>),
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "[capture] the secrets this log names are kept in memory only: {e}");
+            None
+        }
+    }
+}
+
 /// Encrypt a profile to the JSON+base64 format compatible with Node.js.
 fn encrypt_profile(profile: &AuthProfile) -> Result<String, String> {
     let key = ensure_encryption_key()?;
@@ -515,6 +553,21 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    /// The capture log's kept secrets are sealed with the engine's key: the bytes hold none of the list, and only
+    /// that key opens them.
+    #[test]
+    fn the_capture_sealer_holds_no_plaintext_and_opens_only_with_its_key() {
+        use agent_browser_core::capture::Sealer;
+        let sealer = key_sealer(&[7u8; 32]).unwrap();
+        let plain = br#"[["hunter2-kept","secret:1"]]"#;
+        let sealed = sealer.seal(plain).unwrap();
+        assert!(!String::from_utf8_lossy(&sealed).contains("hunter2"));
+        assert_ne!(sealer.seal(plain).unwrap(), sealed, "each seal has its own nonce");
+        assert_eq!(sealer.open(&sealed).as_deref(), Some(&plain[..]));
+        assert!(key_sealer(&[8u8; 32]).unwrap().open(&sealed).is_none(), "another key opens nothing");
+        assert!(sealer.open(&sealed[..8]).is_none(), "a cut file opens nothing");
     }
 
     #[test]

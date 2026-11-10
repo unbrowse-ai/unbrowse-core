@@ -1,5 +1,6 @@
-//! Agent access (Access.tsx): the agents that can reach this node, and how
-//! an agent connects. No call waits on the owner: the node pays a route's fee
+//! Agent access: the agents that can reach this node, each key's daily
+//! limit and what it spent today (add one, revoke one), and how an agent
+//! connects. No call waits on the owner: the node pays a route's fee
 //! itself, up to the owner's per-fetch maximum (Settings).
 const std = @import("std");
 const nanoui = @import("nanoui");
@@ -7,9 +8,9 @@ const ui = nanoui.ui;
 const look = @import("../look.zig");
 const fmt = @import("../fmt.zig");
 const App = @import("../app.zig").App;
+const wallet = @import("wallet.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
-    const fa = c.alloc();
     {
         const max = if (a.store.get(.settings)) |s| s.max_fetch_usdc else 0.05;
         const pays = if (max > 0) c.print("up to ${d} a fetch", .{max}) else "nothing (free routes only)";
@@ -26,37 +27,30 @@ pub fn view(a: *App, c: *ui.Context) void {
         \\unb do search Hacker News stories q=tauri
         \\unb search hn stories
     , .{port});
-    const r = ui.div(c).row().wFull().gap(16).itemsStart();
-    defer r.end();
-    {
-        const col = ui.div(c).column().w(340);
-        defer col.end();
-        var live: std.ArrayList(@import("../types.zig").Agent) = .empty;
-        for (a.store.list(.agents_list)) |ag| if (!ag.revoked and ag.expires > a.now) live.append(fa, ag) catch {};
-        const p = look.panel(c, "Agents that can reach this node", c.print("{d}", .{live.items.len}));
-        defer p.end();
-        look.panelBody(c);
-        if (live.items.len == 0) look.empty(c, "No agents yet. Add one on Money; it comes with the setup an agent needs.");
-        for (live.items, 0..) |ag, i| {
-            if (i > 0) look.rule(c);
-            const it = look.item(c, c.print("agent-{d}", .{ag.index}), ag.name, c.print("Daily limit ${s}, key expires {s}", .{ fmt.usdcd(fa, ag.cap_usdc, 2), fmt.date(fa, ag.expires) }));
-            it.right();
-            it.end();
-        }
+    // The keys themselves, with what each spent today: add one, or revoke one.
+    wallet.keys(a, c);
+    const p = look.panel(c, "How an agent connects", c.print("127.0.0.1:{d}", .{port}));
+    defer p.end();
+    look.panelBody(c);
+    const b = look.pad(c);
+    defer b.end();
+    look.body(c, "The node listens on this machine only. An agent searches for a route, has the node learn one when none fits, and calls it; a listed route's fee goes on the agent's voucher only if the call passes.");
+    look.well(c, typed(a, c, example));
+    if (look.secondary(c, "Copy example requests", .{})) {
+        c.clipboard.write(c.clipboard.ctx, example);
+        a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
+        a.cheer();
     }
-    {
-        const col = ui.div(c).column().grow().minW(0);
-        defer col.end();
-        const p = look.panel(c, "How an agent connects", c.print("127.0.0.1:{d}", .{port}));
-        defer p.end();
-        look.panelBody(c);
-        const b = look.pad(c);
-        defer b.end();
-        look.body(c, "The node listens on this machine only. An agent searches for a route, has the node learn one when none fits, and calls it; a listed route's fee goes on the agent's voucher only if the call passes.");
-        look.well(c, example);
-        if (look.secondary(c, "Copy example requests", .{})) {
-            c.clipboard.write(c.clipboard.ctx, example);
-            a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
-        }
-    }
+}
+
+/// The example requests typing themselves out once the screen opens, 120 characters a second with a block caret, as
+/// the landing's code does; whole at once with reduced motion. What is copied is always the whole of it.
+fn typed(a: *App, c: *ui.Context, text: []const u8) []const u8 {
+    if (c.reduced_motion or a.io == null) return text;
+    const n: usize = @intFromFloat(@max(0, (a.now_ms - a.typed_from_ms) / 1000 * 120));
+    if (n >= text.len) return text;
+    c.frameIn(1.0 / 30.0);
+    var end = n;
+    while (end > 0 and text[end] & 0xC0 == 0x80) end -= 1;
+    return c.print("{s}\u{2588}", .{text[0..end]});
 }
