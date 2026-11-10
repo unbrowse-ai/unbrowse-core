@@ -36,7 +36,7 @@ pub(crate) struct SignedBy {
 }
 
 /// What a client that sends its token as a bearer token hears while the owner hasn't allowed it.
-pub(crate) const BEARER_OFF: &str = "this node takes signed requests only, never a bearer token: a client of this release signs each request with its token (the SDKs, `unb`, the window, `unb mcp` for an MCP client). To let an older client send its token, the owner runs `unbrowse agent bearer on`.";
+pub(crate) const BEARER_OFF: &str = "this node takes signed requests only, never a bearer token, which whatever answers at its address could keep. An MCP client set up with an Authorization header (Claude Code from an earlier setup): run `unbrowse connect` on this machine to set it up again, or give it `unb mcp` to start, with UNBROWSE_AGENT_TOKEN in its environment. A script: use the Unbrowse SDK or `unb`, which sign each request. Only if a client can't be changed, the owner can let bearer tokens in with `unbrowse agent bearer on` (asked first).";
 
 /// The nonces a node's home has taken, each with when it may be forgotten, and how many lines its journal holds.
 #[derive(Default)]
@@ -351,7 +351,8 @@ mod tests {
         let bearer = || vec![("authorization", format!("Bearer {token}"))];
         let refused = send(port, reqwest::Method::GET, "/v1/whoami", &bearer(), vec![]).await;
         assert_eq!(refused.status(), 401);
-        assert!(refused.text().await.unwrap().contains("signed requests only"));
+        let said = refused.text().await.unwrap();
+        assert!(said.contains("signed requests only") && said.contains("unbrowse connect") && said.contains("unb mcp"), "an old client hears what to do: {said}");
         store::save_settings(&store::Settings { accept_bearer: true, ..store::load_settings() }).unwrap();
         assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &bearer(), vec![]).await.status(), 200);
         // The owner's command, signed with the owner's token.
