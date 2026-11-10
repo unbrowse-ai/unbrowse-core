@@ -329,8 +329,9 @@ interface ICoinBounties {
     /// @notice `coin.bounty-confirm`: the poster releases bounty `id` to `entryId` once its own paid call on it has
     ///         been claimed as a counting line after posting. Launches the coin or buys at market up to the limit, at
     ///         once (`coin.bounty-no-slicing`); half the coins staked for the credited contributor, half for the poster
-    ///         (`route_coin.bounty_lister_share`), both checked.
-    function confirm(uint256 id, bytes32 entryId) external;
+    ///         (`route_coin.bounty_lister_share`), both checked. `deadline` bounds when the buy may run (CL-03); the
+    ///         limit is its least.
+    function confirm(uint256 id, bytes32 entryId, uint256 deadline) external;
 
     /// @notice `coin.bounty-by-use`, R4.33: Settlement reports a counting line on `entryId`, paid by `payer`, of `usdc`.
     ///         Only lines whose payer is another identity than the entry's contributor (`controllerOf`) count.

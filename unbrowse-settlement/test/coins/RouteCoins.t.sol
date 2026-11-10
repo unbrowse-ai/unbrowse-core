@@ -470,7 +470,7 @@ contract RouteCoinsTest is CoinsBase {
         (uint256 q,) = rc.quoteSell(coin, coins);
         vm.expectRevert(abi.encodeWithSelector(RouteCoins.Slippage.selector, q, q + 1));
         rc.sell(coin, coins, q + 1, _now(), lister);
-        vm.expectRevert(abi.encodeWithSelector(RouteCoins.Slippage.selector, 0, 0)); // dust pays nothing
+        vm.expectRevert(RouteCoins.NothingSold.selector); // dust pays nothing
         rc.sell(coin, 1, 0, _now(), lister);
         vm.expectRevert(abi.encodeWithSelector(RouteCoins.WrongState.selector, CoinState.None));
         rc.sell(address(unb), coins, 0, _now(), lister);

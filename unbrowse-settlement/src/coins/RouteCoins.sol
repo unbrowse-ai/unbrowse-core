@@ -91,6 +91,7 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     error AlreadyLaunched();
     error WrongState(CoinState state);
     error NothingBought();
+    error NothingSold();
     error Slippage(uint256 got, uint256 least);
     error UnbNotReceived(uint256 expected, uint256 received);
     error LowGas();
@@ -172,7 +173,8 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         Curve storage c = _trading(coin);
         (uint256 out, uint256 fee, uint256 gross) =
             CoinMath.quoteSell(c.unb + VIRTUAL_UNB, c.coins + VIRTUAL_COINS, c.unb, coinsIn, TRADE_FEE_BPS);
-        if (out == 0 || out < minUnbOut) revert Slippage(out, minUnbOut);
+        if (out == 0) revert NothingSold();
+        if (out < minUnbOut) revert Slippage(out, minUnbOut);
         _observe(c);
         c.unb -= gross;
         c.coins += coinsIn;
