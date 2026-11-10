@@ -1292,6 +1292,15 @@
         },
         "payments": {
           "type": "string"
+        },
+        "second_rpc": {
+          "type": "string"
+        },
+        "held_back": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1301,7 +1310,9 @@
         "network",
         "deployment",
         "settlement_missing",
-        "payments"
+        "payments",
+        "second_rpc",
+        "held_back"
       ],
       "additionalProperties": false
     },

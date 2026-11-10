@@ -33,6 +33,28 @@ pub const MAX_CHECKPOINTS: usize = 8_192;
 pub struct Anchored {
     pub chain_id: u64,
     pub runs: Vec<Vec<(u64, B256)>>,
+    /// The checkpoints a witness other than the node's one RPC stood behind (`Witness::agrees`): a second RPC that had
+    /// the same block there, or a chain on this machine. A proof anchored only through others rests on one RPC's word.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agreed: Vec<u64>,
+}
+
+/// Who stands behind a finalized head the node takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Witness {
+    /// The owner's second RPC has the same block at that height, asked just now.
+    Second,
+    /// The chain runs on this machine: its RPC is the owner's own.
+    Here,
+    /// Only the node's one RPC, with no second named.
+    One,
+}
+
+impl Witness {
+    /// Whether a checkpoint it stands behind rests on more than one RPC's word.
+    pub fn agrees(self) -> bool {
+        matches!(self, Witness::Second | Witness::Here)
+    }
 }
 
 impl Anchored {
@@ -50,6 +72,14 @@ impl Anchored {
             if first.is_empty() {
                 self.runs.remove(0);
             }
+        }
+        let oldest = self.runs.first().and_then(|r| r.first()).map(|(n, _)| *n).unwrap_or(0);
+        self.agreed.retain(|n| *n >= oldest);
+    }
+
+    fn mark(&mut self, number: u64, witness: Witness) {
+        if witness.agrees() && !self.agreed.contains(&number) {
+            self.agreed.push(number);
         }
     }
 }
@@ -86,12 +116,10 @@ pub async fn walk_down<H: Headers>(src: &H, hash: B256, number: u64, to: u64) ->
 }
 
 /// Takes the finalized head (`number`, `hash`) as the next checkpoint when the links from it reach the last one; one
-/// too far to link starts a new run. `agreed` says whether a second RPC, when one must be asked, has the same block at
-/// that height; a head it doesn't agree on is never taken. Whether the head was taken.
-pub async fn extend<H: Headers>(chain: &mut Anchored, number: u64, hash: B256, agreed: bool, src: &H) -> Result<bool, String> {
-    if !agreed {
-        return Ok(false);
-    }
+/// too far to link starts a new run. `witness` is who stands behind it now: none (a second RPC named but behind or not
+/// answering) and it is never taken. Whether the head was taken.
+pub async fn extend<H: Headers>(chain: &mut Anchored, number: u64, hash: B256, witness: Option<Witness>, src: &H) -> Result<bool, String> {
+    let Some(witness) = witness else { return Ok(false) };
     match chain.head() {
         None => chain.runs.push(vec![(number, hash)]),
         Some((m, _)) if number <= m => return Ok(false),
@@ -107,6 +135,7 @@ pub async fn extend<H: Headers>(chain: &mut Anchored, number: u64, hash: B256, a
             chain.runs.last_mut().expect("a head has a run").push((number, hash));
         }
     }
+    chain.mark(number, witness);
     chain.prune();
     Ok(true)
 }
@@ -114,16 +143,32 @@ pub async fn extend<H: Headers>(chain: &mut Anchored, number: u64, hash: B256, a
 /// Whether block `number` at `hash` is on the finalized chain the node has followed: the walk down from the lowest
 /// checkpoint at or above it, in the same run, arrives at `hash` at that height. False for a block below every run,
 /// above every checkpoint, or in a gap between runs.
+#[cfg(test)]
 pub async fn anchored<H: Headers>(chain: &Anchored, number: u64, hash: B256, src: &H) -> Result<bool, String> {
+    Ok(anchored_at(chain, number, hash, src).await?.is_some())
+}
+
+/// `anchored`, and whether the checkpoint it walked down from was one a witness other than the one RPC stood behind
+/// (`Witness::agrees`): `None` when the block isn't on the followed chain.
+pub async fn anchored_at<H: Headers>(chain: &Anchored, number: u64, hash: B256, src: &H) -> Result<Option<bool>, String> {
     for run in &chain.runs {
         let Some(&(start, _)) = run.first() else { continue };
         if number < start {
             continue;
         }
         let Some(&(c, hc)) = run.iter().find(|(n, _)| *n >= number) else { continue };
-        return Ok(walk_down(src, hc, c, number).await? == hash);
+        return Ok((walk_down(src, hc, c, number).await? == hash).then(|| chain.agreed.contains(&c)));
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// What `advance` came to: the chain as followed, whether it was followed to the chain's finalized head on this very
+/// call (`current`: a second RPC named had that block there just now, or there is none to ask), and who stood behind it.
+#[derive(Clone, Debug)]
+pub struct Followed {
+    pub anchored: Anchored,
+    pub current: bool,
+    pub witness: Option<Witness>,
 }
 
 /// Headers as the node's RPC (or the second) serves them, each answer read within its bound (`proof::fetch`).
@@ -146,19 +191,21 @@ fn path() -> std::path::PathBuf {
 /// One change to the checkpoints at a time in this process; `node.lock` keeps other processes off the folder.
 static ADVANCING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Takes the chain's finalized head as a checkpoint, if it links (`extend`): on a chain reached over the network, only
-/// with a second RPC named that has the same block there (`rpc::second_url`). A head that doesn't descend from the last
-/// checkpoint, or whose header doesn't rehash, stops every write (`rpc::halt`).
-pub async fn advance(chain_id: u64) -> Result<Anchored, String> {
+/// Takes the chain's finalized head as a checkpoint, if it links (`extend`), and says whether the node follows the chain
+/// now (`Followed::current`): only when the head was taken, or is the last checkpoint already, on this call. With a
+/// second RPC named, only once it has the same block there now: one behind, or not answering, leaves the chain
+/// unfollowed, and the node waits. A primary with no finalized head leaves it unfollowed too. A head that doesn't
+/// descend from the last checkpoint, or whose header doesn't rehash, stops every write (`rpc::halt`).
+pub async fn advance(chain_id: u64) -> Result<Followed, String> {
     let _one = ADVANCING.lock().await;
     let url = crate::chain::url();
     let mut kept: Anchored = crate::store::read_json_strict(&path(), &unbrowse_files::HEADER_CHAIN)?;
     if kept.chain_id != chain_id {
-        kept = Anchored { chain_id, runs: Vec::new() };
+        kept = Anchored { chain_id, ..Default::default() };
     }
     let head = match crate::proof::fetch(&url, "eth_getBlockByNumber", serde_json::json!(["finalized", false]), crate::proof::MAX_HEADER_BYTES).await? {
         crate::proof::Answer::Value(v) => serde_json::from_value::<alloy::rpc::types::Block>(v).map_err(|e| format!("the finalized header doesn't read: {e}"))?,
-        _ => return Ok(kept),
+        _ => return Ok(Followed { anchored: kept, current: false, witness: None }),
     };
     let (number, hash) = (head.header.inner.number, head.header.inner.hash_slow());
     if hash != head.header.hash {
@@ -166,27 +213,38 @@ pub async fn advance(chain_id: u64) -> Result<Anchored, String> {
         crate::rpc::halt(&why);
         return Err(why);
     }
-    let agreed = match crate::rpc::second_url()? {
+    let witness = match crate::rpc::second_url()? {
         Some(_) => match crate::rpc::second_agrees_on_block(number, hash).await {
-            Ok(()) => true,
-            // A second RPC behind waits; one that disagrees has stopped every write.
-            Err(e) if e.contains("hasn't reached") || e.contains("didn't answer") => false,
+            Ok(()) => Some(Witness::Second),
+            // A second RPC behind, or not answering, is no witness: the node doesn't follow the chain on the first's
+            // word alone while a second is named. One that disagrees has stopped every write.
+            Err(e) if e.contains("hasn't reached") || e.contains("didn't answer") => None,
             Err(e) => return Err(e),
         },
-        None => crate::rpc::chain_is_here(),
+        None if crate::rpc::chain_is_here() => Some(Witness::Here),
+        None => Some(Witness::One),
     };
-    match extend(&mut kept, number, hash, agreed, &FromRpc(url)).await {
-        Ok(true) => {
-            let _file = crate::store::hold_money_file(&path(), crate::store::MONEY_LOCK_WAIT)?;
-            crate::store::write_json(&path(), &unbrowse_files::HEADER_CHAIN, &kept)?;
-        }
-        Ok(false) => {}
+    let last = kept.head();
+    let current = match extend(&mut kept, number, hash, witness, &FromRpc(url)).await {
+        Ok(true) => true,
+        // No new head: followed now only if the head is the last checkpoint, and someone stands behind it now.
+        Ok(false) => match witness {
+            Some(w) if last == Some((number, hash)) => {
+                kept.mark(number, w);
+                true
+            }
+            _ => false,
+        },
         Err(e) => {
             crate::rpc::halt(&e);
             return Err(e);
         }
+    };
+    if current {
+        let _file = crate::store::hold_money_file(&path(), crate::store::MONEY_LOCK_WAIT)?;
+        crate::store::write_json(&path(), &unbrowse_files::HEADER_CHAIN, &kept)?;
     }
-    Ok(kept)
+    Ok(Followed { anchored: kept, current, witness })
 }
 
 #[cfg(test)]
@@ -223,15 +281,18 @@ mod tests {
         let mut src: HashMap<B256, alloy::consensus::Header> = real.iter().map(|h| (h.hash_slow(), h.clone())).collect();
         src.extend(forged.iter().map(|h| (h.hash_slow(), h.clone())));
         let src = Mem(src);
-        let mut a = Anchored { chain_id: 1, runs: Vec::new() };
-        assert!(extend(&mut a, 10, real[10].hash_slow(), true, &src).await.unwrap(), "the first head, on first look");
-        assert!(extend(&mut a, 30, real[30].hash_slow(), true, &src).await.unwrap(), "a head that descends from it");
+        let mut a = Anchored { chain_id: 1, ..Default::default() };
+        assert!(extend(&mut a, 10, real[10].hash_slow(), Some(Witness::Second), &src).await.unwrap(), "the first head, on first look");
+        assert!(extend(&mut a, 30, real[30].hash_slow(), Some(Witness::One), &src).await.unwrap(), "a head that descends from it");
         assert!(anchored(&a, 20, real[20].hash_slow(), &src).await.unwrap(), "a real block between them");
         assert!(!anchored(&a, 20, forged[20].hash_slow(), &src).await.unwrap(), "a forged block at the same height");
         assert!(!anchored(&a, 5, real[5].hash_slow(), &src).await.unwrap(), "a block before the node looked");
         assert!(!anchored(&a, 35, real[35].hash_slow(), &src).await.unwrap(), "a block past the last checkpoint");
-        assert!(!extend(&mut a, 39, real[39].hash_slow(), false, &src).await.unwrap(), "a head the second RPC doesn't agree on");
-        assert!(extend(&mut a, 39, forged[39].hash_slow(), true, &src).await.is_err(), "a head that doesn't descend from the last checkpoint");
+        assert!(!extend(&mut a, 39, real[39].hash_slow(), None, &src).await.unwrap(), "a head the second RPC doesn't agree on");
+        assert!(extend(&mut a, 39, forged[39].hash_slow(), Some(Witness::Second), &src).await.is_err(), "a head that doesn't descend from the last checkpoint");
         assert_eq!(a.head(), Some((30, real[30].hash_slow())), "and nothing of it was taken");
+        // What a proof walks from says who stood behind it: block 20 walks from checkpoint 30, taken on one RPC's word.
+        assert_eq!(anchored_at(&a, 20, real[20].hash_slow(), &src).await.unwrap(), Some(false), "anchored on one RPC's word");
+        assert_eq!(anchored_at(&a, 10, real[10].hash_slow(), &src).await.unwrap(), Some(true), "anchored where a second RPC agreed");
     }
 }

@@ -358,6 +358,8 @@ class ChainStatus(TypedDict):
     deployment: Optional[Deployment]
     settlement_missing: bool
     payments: str
+    second_rpc: str
+    held_back: Optional[str]
 
 
 class Checked(TypedDict):

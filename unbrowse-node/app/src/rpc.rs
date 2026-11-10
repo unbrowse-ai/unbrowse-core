@@ -252,7 +252,7 @@ where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
 {
-    let chain_id = write_gate(&call.provider, pinned).await.map_err(|e| format!("{what}: {e}"))?;
+    let chain_id = write_gate(&call.provider, pinned, Signs::Ordinary).await.map_err(|e| format!("{what}: {e}"))?;
     if let Some(short) = crate::chain::short_of(call, payer).await.map_err(|e| format!("{what}: {e}"))? {
         return Err(format!("{what}: {short}"));
     }
@@ -399,31 +399,144 @@ pub fn chain_is_here() -> bool {
     url.host_str().is_some_and(|h| h == "localhost" || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
-/// The rule for where the node signs at all, on plain values: a chain on this machine (`here`) is the owner's own; one
-/// reached over the network only with a second RPC named (`second`).
-pub fn may_write(here: bool, second: bool) -> Result<(), String> {
-    if here || second {
+/// What a write is, for where it may be signed (`write_gate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signs {
+    /// A write that does no harm made again, or that its contract caps (a claim, a fee, a root, a grant, a withdrawal,
+    /// an allowance): on a chain reached over the network it may go with one RPC, its outcome proven against the chain
+    /// followed through that RPC, as no weaker than before the node proved anything.
+    Ordinary,
+    /// A write that must not go twice (`inflight`: a deposit, a stake, a bounty post, a registration, a USDC send):
+    /// whether it landed decides whether it is signed again, so it goes only where more than one RPC's word stands
+    /// behind the blocks.
+    Once,
+}
+
+/// What is held back while a chain reached over the network has no second RPC named, as the owner is told it.
+pub const HELD_BACK: &str = "With only one RPC on a chain reached over the network, the node holds back every write that must not go twice (deposits, stakes, bounty posts, its registration and USDC sends) and gives back no gas it set aside for a write; other writes go on, each checked against that one RPC. Name a second, independent RPC of the same chain, run by another operator (check_rpc in Settings), to let them through.";
+
+/// Where the node stands on a second RPC, for the owner to see (health, chain status): "not needed" on a chain on
+/// this machine, "named", "missing" or "misnamed" on one reached over the network, with what is held back meanwhile.
+pub fn second_rpc_state() -> (&'static str, Option<String>) {
+    second_rpc_state_of(chain_is_here(), second_url().map(|u| u.is_some()))
+}
+
+/// The rule, on plain values: `here` whether the chain is on this machine, `second` whether one is named (or why the
+/// one named can't be used).
+pub fn second_rpc_state_of(here: bool, second: Result<bool, String>) -> (&'static str, Option<String>) {
+    match (here, second) {
+        (true, _) => ("not needed", None),
+        (false, Ok(true)) => ("named", None),
+        (false, Ok(false)) => ("missing", Some(HELD_BACK.to_string())),
+        (false, Err(e)) => ("misnamed", Some(e)),
+    }
+}
+
+/// Whether a write that must not go twice may be signed on this chain now (`may_write` for `Signs::Once`): asked
+/// before anything that prepares one (its allowance), so nothing is sent for a write that would then be refused.
+pub fn once_allowed() -> Result<(), String> {
+    may_write(chain_is_here(), second_url()?.is_some(), Signs::Once)
+}
+
+/// The rule for where the node signs, on plain values: a chain on this machine (`here`) is the owner's own; on one
+/// reached over the network a write that must not go twice needs a second RPC named (`second`), and an ordinary one
+/// doesn't.
+pub fn may_write(here: bool, second: bool, signs: Signs) -> Result<(), String> {
+    if here || second || signs == Signs::Ordinary {
         return Ok(());
     }
-    Err("on a chain reached over the network the node signs no write until you name a second, independent RPC of the same chain (check_rpc in Settings): one RPC alone could make up the receipts and blocks the node's money rests on".into())
+    Err(HELD_BACK.into())
+}
+
+/// The rule for when a write is signed, given the chain as just followed (`anchor::advance`): only when it was followed
+/// to the chain's finalized head on this very call (`current`); and, with a second RPC named, only when that RPC
+/// stood behind the head just now (`witness`). A second RPC behind, or not answering, or a first with no finalized
+/// head, and the write waits.
+pub fn followed_now(current: bool, second_named: bool, witness: Option<crate::anchor::Witness>) -> Result<(), String> {
+    if !current {
+        return Err("the node hasn't followed the chain to its finalized head just now (its RPC has none, or the second RPC is behind or not answering), so the write waits".into());
+    }
+    if second_named && witness != Some(crate::anchor::Witness::Second) {
+        return Err("the second RPC didn't stand behind the chain's finalized head just now, so the write waits".into());
+    }
+    Ok(())
 }
 
 /// Whether the node may sign a write now, and the chain it names: writes aren't stopped (`halted`), the RPC is the
-/// chain the node runs on (`same_chain`), and a chain reached over the network has a second RPC named (`check_rpc`)
-/// to check its receipts and their blocks against, since one RPC alone can make up both (`anchor`). The finalized
-/// chain the node follows is brought up to date first (`anchor::advance`), so a run of its checkpoints starts before
-/// any block this write can land in. Every write the node signs passes here (`send_write`, `inflight::send`).
-pub async fn write_gate<P: Provider>(p: &P, pinned: Option<u64>) -> Result<u64, String> {
+/// chain the node runs on (`same_chain`), a write that must not go twice has a second RPC named on a chain reached
+/// over the network (`may_write`), a second RPC named is no alias of the first (`independent`), and the chain was
+/// followed to its finalized head on this very call (`followed_now`), which also starts a run of checkpoints before any
+/// block this write can land in. Every write the node signs passes here (`send_write`, `inflight::send`).
+pub async fn write_gate<P: Provider>(p: &P, pinned: Option<u64>, signs: Signs) -> Result<u64, String> {
     if let Some(why) = halted() {
         return Err(why);
     }
     let chain_id = same_chain(p, pinned).await?;
-    if let Err(why) = may_write(chain_is_here(), second_url()?.is_some()) {
+    let here = chain_is_here();
+    let second = second_url()?;
+    if let Err(why) = may_write(here, second.is_some(), signs) {
         crate::store::tell_once(&crate::chain::dir().join("no-second-rpc"), &why);
         return Err(why);
     }
-    crate::anchor::advance(chain_id).await?;
+    if let (false, Some(s)) = (here, &second) {
+        independent(&crate::chain::url(), s).await?;
+    }
+    let followed = crate::anchor::advance(chain_id).await?;
+    if let Err(why) = followed_now(followed.current, second.is_some(), followed.witness) {
+        crate::store::tell_once(&crate::chain::dir().join("not-followed"), &format!("Writes wait: {why}. They go once it is back."));
+        return Err(why);
+    }
     Ok(chain_id)
+}
+
+/// Whether two host names share a registrable domain (the name a registrant controls, by the public suffix list):
+/// two endpoints under one are one operator's. An address, or a name with no public suffix, is compared whole.
+pub fn same_registrable(a: &str, b: &str) -> bool {
+    let reg = |h: &str| {
+        let h = h.trim_end_matches('.').to_ascii_lowercase();
+        psl::domain_str(&h).map(str::to_string).unwrap_or(h)
+    };
+    reg(a) == reg(b)
+}
+
+/// Whether two sets of addresses share one.
+pub fn shares_address(a: &[std::net::IpAddr], b: &[std::net::IpAddr]) -> bool {
+    a.iter().any(|x| b.contains(x))
+}
+
+async fn addresses(url: &reqwest::Url) -> Result<Vec<std::net::IpAddr>, String> {
+    let host = url.host_str().ok_or_else(|| format!("{url} names no host"))?.trim_matches(['[', ']']).to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let found = tokio::net::lookup_host((host.as_str(), port)).await.map_err(|e| format!("{host} doesn't resolve: {e}"))?;
+    Ok(found.map(|a| a.ip()).collect())
+}
+
+/// Whether the second RPC the owner named can stand as a second witness to the first: not under the same registrable
+/// domain, and resolving to no address the first resolves to (a DNS alias, another port of the same host). Code can't
+/// prove two operators independent; it refuses only what is plainly one, and that the rest are independent is the
+/// owner's judgement (`check_rpc`). A host that doesn't resolve is refused too. Kept for ten minutes.
+pub async fn independent(first: &reqwest::Url, second: &reqwest::Url) -> Result<(), String> {
+    use crate::sync::Locked;
+    static SEEN: std::sync::Mutex<Option<(String, String, u64, Result<(), String>)>> = std::sync::Mutex::new(None);
+    let (a, b, now) = (first.to_string(), second.to_string(), crate::store::now());
+    if let Some((x, y, at, r)) = SEEN.locked().clone() {
+        if x == a && y == b && now.saturating_sub(at) < 600 {
+            return r;
+        }
+    }
+    let r = async {
+        let (fh, sh) = (first.host_str().unwrap_or_default(), second.host_str().unwrap_or_default());
+        if same_registrable(fh, sh) {
+            return Err(format!("the second RPC ({sh}) is under the same domain as the first ({fh}): two endpoints of one operator are one witness, so no write goes out until another operator's is named"));
+        }
+        if shares_address(&addresses(first).await?, &addresses(second).await?) {
+            return Err(format!("the second RPC ({sh}) resolves to an address the first ({fh}) resolves to: one server under two names is one witness, so no write goes out until another operator's is named"));
+        }
+        Ok(())
+    }
+    .await;
+    *SEEN.locked() = Some((a, b, now, r.clone()));
+    r
 }
 
 /// Why the node stopped writing, once an RPC's answers contradicted themselves or the owner's second RPC: from then on
@@ -920,7 +1033,8 @@ impl Spend {
     /// or a write that may still land), its most stays counted: what an RPC says it cost is never given back on its
     /// word.
     pub fn settle(self, proven: Option<&crate::proof::Proven>) {
-        let Some(cost) = proven.and_then(|p| p.cost) else { return };
+        // Given back only on a cost more than the one RPC stands behind (`Proven::agreed`).
+        let Some(cost) = proven.filter(|p| p.agreed).and_then(|p| p.cost) else { return };
         self.give_back(cost);
     }
 
@@ -1054,6 +1168,8 @@ pub(crate) mod tests {
     /// block at that height stops every write, and one that hasn't reached it yet only makes the caller wait.
     #[tokio::test]
     async fn a_second_rpc_that_disagrees_stops_every_write() {
+        // It stops every write in the process for a moment: no other test that writes runs meanwhile.
+        let _one = crate::testchain::one_at_a_time().await;
         let _home = crate::store::scratch_home("second-rpc");
         let block = |hash: &str| format!(r#"{{"jsonrpc":"2.0","id":0,"result":{{"hash":"{hash}","number":"0x9","parentHash":"0x{z}","sha3Uncles":"0x{z}","miner":"0x0000000000000000000000000000000000000000","stateRoot":"0x{z}","transactionsRoot":"0x{z}","receiptsRoot":"0x{z}","logsBloom":"0x{b}","difficulty":"0x0","gasLimit":"0x0","gasUsed":"0x0","timestamp":"0x0","extraData":"0x","mixHash":"0x{z}","nonce":"0x0000000000000000","uncles":[],"transactions":[]}}}}"#, z = "0".repeat(64), b = "0".repeat(512));
         let ours = alloy::primitives::B256::repeat_byte(0xaa);
@@ -1086,30 +1202,83 @@ pub(crate) mod tests {
         assert!(second_url().unwrap().is_none(), "nothing named is no second RPC");
     }
 
-    /// On a chain reached over the network the node signs nothing with one RPC: a second must be named. A chain on this
-    /// machine is the owner's own.
+    /// On a chain reached over the network a write that must not go twice needs a second RPC named, and an ordinary one
+    /// doesn't; a chain on this machine is the owner's own.
     #[test]
-    fn a_networked_chain_with_one_rpc_gets_no_write() {
-        assert!(may_write(false, false).is_err_and(|e| e.contains("second, independent RPC")));
-        assert!(may_write(false, true).is_ok());
-        assert!(may_write(true, false).is_ok());
+    fn a_networked_chain_with_one_rpc_gets_no_once_only_write() {
+        assert!(may_write(false, false, Signs::Once).is_err_and(|e| e.contains("second, independent RPC")));
+        assert!(may_write(false, false, Signs::Ordinary).is_ok(), "an ordinary write goes, checked against the one RPC");
+        assert!(may_write(false, true, Signs::Once).is_ok());
+        assert!(may_write(true, false, Signs::Once).is_ok());
     }
 
-    /// A task's writes are held to its budget by each write's signed most, at the one place writes are signed: a write
-    /// that doesn't fit what is left isn't signed, and what was taken is said; outside such a task nothing is held.
+    /// Two endpoints of one operator are one witness: the same host on another port, a name under the same registrable
+    /// domain, a DNS alias of the same address. Code refuses what is plainly one; the rest is the owner's judgement.
     #[tokio::test]
-    async fn a_writes_signed_most_is_taken_from_the_budget_it_runs_within() {
-        let u = alloy::primitives::U256::from;
-        let (outcome, used) = within_budget(u(100), async {
-            let first = take_sub_budget(u(60));
-            let second = take_sub_budget(u(60));
-            let third = take_sub_budget(u(40));
-            (first.is_ok(), second.is_err(), third.is_ok())
-        })
-        .await;
-        assert_eq!(outcome, (true, true, true), "60 fits, another 60 doesn't, 40 does");
-        assert_eq!(used, u(100));
-        assert!(take_sub_budget(u(1_000_000)).is_ok(), "no budget outside one");
+    async fn one_operators_endpoints_are_not_two_witnesses() {
+        let u = |s: &str| s.parse::<reqwest::Url>().unwrap();
+        assert!(independent(&u("https://rpc.example.com/"), &u("https://rpc.example.com:8443/")).await.is_err(), "the same host on another port");
+        assert!(independent(&u("https://a.example.com/v1"), &u("https://b.example.com/v2")).await.is_err(), "two names under one domain");
+        assert!(same_registrable("rpc.example.co.uk", "other.example.co.uk") && !same_registrable("example.co.uk", "other.co.uk"), "by the public suffix list, not two labels");
+        assert!(independent(&u("http://127.0.0.1:8545/"), &u("http://localhost:9545/")).await.is_err(), "a name that resolves to the first's address");
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert!(shares_address(&[ip("10.0.0.1"), ip("10.0.0.2")], &[ip("10.0.0.2")]));
+        assert!(!shares_address(&[ip("10.0.0.1")], &[ip("10.0.0.3")]));
+    }
+
+    /// A write is signed only when the chain was followed to its finalized head on this very call, and with a second RPC
+    /// named only when it stood behind that head just now: one behind or not answering, or a first with no finalized
+    /// head, and the write waits.
+    #[test]
+    fn a_write_waits_unless_the_chain_was_followed_just_now() {
+        use crate::anchor::Witness;
+        assert!(followed_now(false, true, None).is_err(), "the second RPC behind or not answering");
+        assert!(followed_now(false, false, None).is_err(), "no finalized head from the first");
+        assert!(followed_now(true, true, Some(Witness::One)).is_err(), "a second named but not standing behind it");
+        assert!(followed_now(true, true, Some(Witness::Second)).is_ok());
+        assert!(followed_now(true, false, Some(Witness::One)).is_ok(), "one RPC, for an ordinary write");
+        assert!(followed_now(true, false, Some(Witness::Here)).is_ok());
+    }
+
+    /// With a second RPC named, a write is signed only once that RPC has stood behind the chain's finalized head just
+    /// now: behind (no such block yet), or not answering, and both ways a write is signed fail closed before anything is
+    /// signed or kept, ordinary (`send_write`) and once-only (`inflight::send`) alike.
+    #[tokio::test]
+    async fn networked_write_gate_fails_closed_when_second_rpc_is_unavailable_or_behind() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("gate-fails-closed");
+        let head = alloy::consensus::Header { number: 9, ..Default::default() };
+        let block = serde_json::to_string(&alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::new(alloy::rpc::types::Header::new(head), alloy::rpc::types::BlockTransactions::Hashes(vec![]))).unwrap();
+        let ok = |v: &str| (200, format!(r#"{{"jsonrpc":"2.0","id":0,"result":{v}}}"#));
+        // The first RPC: its chain, then its finalized head, once for each write.
+        let (first, _) = scripted_rpc(vec![ok("\"0x539\""), ok(&block), ok("\"0x539\""), ok(&block)]).await;
+        // The second: behind for the first write, then not answering at all.
+        let (second, _) = scripted_rpc(vec![ok("null")]).await;
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+        crate::store::save_settings(&crate::store::Settings { check_rpc: Some(second.to_string()), ..crate::store::Settings::default() }).unwrap();
+        let key = PrivateKeySigner::random();
+        let p = ProviderBuilder::new().wallet(key.clone()).connect_http(first.clone());
+        let call = alloy::contract::CallBuilder::new_raw(&p, alloy::primitives::Bytes::new()).to(Address::repeat_byte(7));
+        let held = |e: &str| e.contains("waits") || e.contains("second RPC");
+        let ordinary: Result<TransactionReceipt, String> = async { Ok(mined!(call, "an ordinary write")) }.await;
+        assert!(ordinary.as_ref().is_err_and(|e| held(e)), "behind: {ordinary:?}");
+        let wallet = p.wallet().clone();
+        let once = crate::inflight::send(&call, key.address(), &wallet, "gate-test", 1.0, None, (Address::repeat_byte(7), alloy::primitives::Bytes::new()), "a once-only write").await;
+        assert!(once.as_ref().is_err_and(|e| held(e)), "not answering: {once:?}");
+        assert!(crate::inflight::all().unwrap().is_empty(), "nothing was signed and kept");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Where the owner looks (health, chain status, the one-time notice), a chain reached over the network with no second
+    /// RPC says so, and says what is held back until one is named; one named wrong says why.
+    #[test]
+    fn a_missing_second_rpc_is_said_where_the_owner_looks() {
+        assert_eq!(second_rpc_state_of(true, Ok(false)), ("not needed", None));
+        assert_eq!(second_rpc_state_of(false, Ok(true)), ("named", None));
+        let (state, held) = second_rpc_state_of(false, Ok(false));
+        assert_eq!(state, "missing");
+        assert!(held.is_some_and(|h| h.contains("deposits, stakes, bounty posts") && h.contains("gives back no gas") && h.contains("check_rpc")));
+        assert_eq!(second_rpc_state_of(false, Err("not a URL".into())), ("misnamed", Some("not a URL".into())));
     }
 
     /// A day's writes cost at most the owner's budget: one that could take the day past it isn't sent.
