@@ -4,10 +4,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=UNBROWSE_RELEASE");
     println!("cargo:rerun-if-changed=src/update.rs");
     let release = std::env::var("UNBROWSE_RELEASE").as_deref() == Ok("1");
-    println!(
-        "cargo:rustc-env=UNBROWSE_RELEASE_BUILD={}",
-        if release { "1" } else { "0" }
-    );
     if !release {
         return;
     }

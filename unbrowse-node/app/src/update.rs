@@ -257,7 +257,14 @@ fn set(f: impl FnOnce(&mut Status)) {
 
 /// Whether this build is one the release made, which alone updates itself.
 pub fn released() -> bool {
-    option_env!("UNBROWSE_RELEASE").is_some()
+    release_build_enabled(option_env!("UNBROWSE_RELEASE"))
+}
+
+const fn release_build_enabled(value: Option<&str>) -> bool {
+    match value {
+        Some(value) => str_eq(value, "1"),
+        None => false,
+    }
 }
 
 /// Whether this node updates itself: a released build whose owner hasn't turned updates off.
@@ -484,10 +491,7 @@ const fn offline_roles_empty() -> bool {
         && OFFLINE_TIMESTAMP_KEYS.is_empty()
 }
 const _: () = {
-    let is_release = match option_env!("UNBROWSE_RELEASE_BUILD") {
-        Some(value) => str_eq(value, "1"),
-        None => false,
-    };
+    let is_release = release_build_enabled(option_env!("UNBROWSE_RELEASE"));
     if is_release && !release_offline_keys_valid() {
         if !offline_roles_empty() {
             panic!("release blocked: offline update role keys are partial, malformed, duplicated, or overlapping");
@@ -784,7 +788,7 @@ pub fn min_version() -> Option<String> {
 
 /// The oldest release a released node takes from its peers. A build the release didn't make (a devnet's) takes any.
 pub fn network_minimum() -> Option<String> {
-    option_env!("UNBROWSE_RELEASE").and(min_version())
+    released().then(min_version).flatten()
 }
 
 /// This node is older than the network takes. A build the release didn't make is never held back.
@@ -3294,5 +3298,13 @@ mod tests {
             }
         });
         base
+    }
+
+    #[test]
+    fn a_self_updating_build_is_exactly_the_guarded_build() {
+        assert!(release_build_enabled(Some("1")));
+        assert!(!release_build_enabled(Some("0")));
+        assert!(!release_build_enabled(Some("true")));
+        assert!(!release_build_enabled(None));
     }
 }
