@@ -53,7 +53,10 @@ async fn the_chain_shows_each_use_key_and_send_reputation_reads() {
             let p = as_signer(payer).await.unwrap();
             let s = LeanSettlement::new(d.settlement, &p);
             async {
-                let _ = crate::rpc::mined!(s.claimBatch(vec![v], vec![Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]), "claiming");
+                // Sent as the node sends a claim: the estimate and room for the pool's first change in its block.
+                let c = s.claimBatch(vec![v], vec![Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]);
+                let c = match crate::chain::gas::swap_limit(&c).await { Some(g) => c.gas(g), None => c };
+                let _ = crate::rpc::mined!(c, "claiming");
                 Ok::<(), String>(())
             }
             .await

@@ -285,3 +285,10 @@ its burn batch can't swap and the adapter's last sighting is more than a twenty-
   pass stakes it (`stakeHeld`) once they do. An attacker that keeps conversion stalled must keep pushing at every
   sample, a round trip's fees each, and once it stops the stall ends within that bound. `UnbPool` is unchanged: it
   sees every block's opening price.
+- **A claim's withholding swap gets all of POOL_GAS or the claim reverts (`LowGas`).** With the price window, the pool's
+  first change in a block writes its block-start reserves and price sum; an estimate made against the block before
+  doesn't see that, so a claim sent at its estimate (the node's, or any third party's) could run out of gas once mined.
+  `_tryBuy` now checks `gasleft() >= POOL_GAS + POOL_GAS / 32` first, as the bounty hook does: an estimate always leaves
+  the swap its whole allowance, which the pool's extra writes fit inside, and nobody can starve the swap into a held half.
+  A claim's gas limit is now at least about 1.03M plus the rest of the claim; the gas it uses is unchanged. The node also
+  sends claims and `stakeHeld` with `FIRST_IN_BLOCK_GAS` over the estimate (`chain::gas::swap_limit`).

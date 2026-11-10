@@ -536,6 +536,8 @@ pub async fn check_lines(
         if call.call().await.is_err() {
             continue;
         }
+        // The check claims the line, which may swap its withheld half through the pool (`gas::swap_limit`).
+        let call = match crate::chain::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
         tx = Some(send!(call, "checking the route"));
         done.push(i);
     }

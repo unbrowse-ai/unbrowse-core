@@ -552,6 +552,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @dev Runs `poolBuy` so that its failure is an answer, not a revert: (0, 0, why) when no swap was made.
     function _tryBuy(uint256 usdcMax) private returns (uint256 usdcIn, uint256 unbOut, bool ok, NoSwap why) {
+        // The swap gets all of POOL_GAS or the claim reverts whole (`LowGas`), as a named call's release does: a claim
+        // sent with less can't have its swap starved into a held half, and an estimate, which finds the least gas
+        // that succeeds, always leaves the swap its allowance. The pool's first change in a block (its block-start
+        // reserves and price window, which an estimate against the block before doesn't see) fits inside it.
+        if (gasleft() < POOL_GAS + POOL_GAS / 32) revert LowGas();
         try this.poolBuy{gas: POOL_GAS}(usdcMax, false) returns (uint256 i, uint256 o) {
             return (i, o, true, NoSwap.NoPool);
         } catch (bytes memory reason) {

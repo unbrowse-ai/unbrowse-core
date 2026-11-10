@@ -953,7 +953,7 @@ mod network;
 mod conform;
 mod amounts;
 mod deploy;
-mod gas;
+pub(crate) mod gas;
 mod wallet;
 mod stake;
 mod court;
