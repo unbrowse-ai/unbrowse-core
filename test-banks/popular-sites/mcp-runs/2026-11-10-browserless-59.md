@@ -5,7 +5,7 @@ The bank's `search-cases.json` run by hand against a scratch node (127.0.0.1:779
 keeps a route), then with a second value. The second ask is the test: `how: called` and `browser: false` mean the
 route answered over plain HTTP, with no browser.
 
-**33 of the 59 cases answered browserlessly.** The second ask is listed with its milliseconds and whether the second
+**36 of the 59 cases answered browserlessly.** The second ask is listed with its milliseconds and whether the second
 value is in the answer (the value is searched in the whole reply, so a site that echoes it back counts).
 
 | Site | 1st ask | 2nd ask | ms | browser | 2nd value in answer |
@@ -43,22 +43,58 @@ value is in the answer (the value is searched in the whole reply, so a site that
 | amazon.co.jp | learned | called | 1471 | false | no |
 | makemytrip.com | learned | called | 241 | false | no |
 | google.com | learned | called | 471 | false | yes |
+| www.google.com (flights) | learned | called | 1217 | false | yes (Tokyo fares) |
+| huawei.com | learned | called | 322 | false | yes (`router`) |
+| foodnetwork.com | learned | called | 1805 | false | yes (`pasta`) |
 
 ## The rest, and what stopped each
 
+A second pass took the eight `browse` cases and the two unrun ones through `unbrowse_walk`: the walk's candidate list
+was read, the call that answers the search was picked, kept as a route, and called again with a new value.
+`huawei.com` (keyword `router`, then `solar inverter maintenance`) and `foodnetwork.com` (`pasta`, then `gluten free
+pancakes`) answered both times with `how: called` and `browser: false`, so they moved to the table's 36.
+
 | Sites | Outcome | Why |
 |---|---|---|
-| ebay.de, ieee.org, loc.gov, hilton.com, dailymotion.com, opentable.sg, ebay.com, sogou.com | `how: browse` | the search needs clicks in the page; no route to replay |
-| vivo.com.cn, chase.com, lazada.com, hbo.com | 502 | the node's walk failed against the site |
-| sberbank.ru, service.gov.uk | 422 | the site refused the walk |
+| www.google.com (flights) | **passed** (`learned` -> `called`, 1217 ms, `browser: false`, Tokyo fares for the second sentence) | moved up to the table |
+| huawei.com, foodnetwork.com | **passed** (`called`, `browser: false`, 322 ms / 1805 ms, value present) | moved up to the table |
+| ebay.de | route kept (`GET /sch/i.html?_nkw={_nkw}`): `kaffeemaschine` answered `called`, `browser: false`, 2188 ms, value present; `antike` needed the browser | `curl` with a full navigation-shaped header set answers **403 Error Page** too: the site refuses this network, not one request shape |
+| ebay.com | route kept (`63ec23462a7652db`): `camera` answered `called` but `browser: true`; `binoculars` fell to `browse` | same 403 to `curl` |
+| ieee.org | route kept (`POST /rest/search`, input `queryText`): the replay answered **418** with the site's bot page | the same POST from `curl` with browser headers answers **200** and the search JSON: the refusal is aimed at the node's browser-shaped TLS, not at the request |
+| aljazeera.com | route kept (`GET /search/{search}`): the replay got a 57-character "search protected by reCAPTCHA" wall | the same URL from `curl` answers 200 with the real page: transport-shaped, like IEEE |
+| dailymotion.com | route kept (`POST /v1`, input `search`, the query in the body): the plain call answered **500** | the site's own API answers a plain client with its Cloudflare wall |
+| loc.gov | **Cloudflare Turnstile passed in the browser**: `look` showed "Verify you are human", one click on the checkbox let the page through to loc.gov (503 that minute); a later search learned a route | the plain replay was still refused, so the clearance did not carry to the transport |
+| hilton.com | the walk's page says "SOMETHING WENT WRONG" | the site's own error page for this network |
+| opentable.sg | the walk's page says "Access Denied" (Akamai, with a reference number) | the site's edge refuses this network |
+| sogou.com | `how: browse` | its search page is interactive-only even after the captcha was passed; the clearance does not carry to a new tab |
+| bild.de | `learned` once | the case URL has no query placeholder (its search hands the query to an AI chat on hey.bild.de), so there is no second value to replay |
+| vivo.com.cn, chase.com | the walk fails, and the bank's own `url_note` says the URL is a 404 page | no search URL was ever observed for these sites |
+| service.gov.uk | the name does not resolve (`curl`: 000) | the case's URL is not a site |
+| lazada.com | the case's URL answers 404 to a plain client too | the case's URL |
+| hbo.com | 403 to a plain client too | the site refuses this network |
 | youku.com | gate | the search answers "请验证后继续" with a QR to complete in the Youku app |
 | reddit.com | gate | "You've been blocked by network security" |
 | bestbuy.com | gate | a country chooser |
 | pinterest.com | login wall | "Welcome to Pinterest — log in" |
-| aljazeera.com, foodnetwork.com, huawei.com, mysql.com | learned twice | the second ask relearned the page in the browser |
+| mysql.com | not chased | its search is `POST search-api.oracle.com/api/latest/qsearch`, a body-only query the first pass learned as a page |
 | etsy.com, trip.com | learned, called | `browser: true` on the second ask: the route needed the page again |
-| bild.de | not run | the case URL carries no query placeholder |
-| www.google.com | not run | the flights case is a JS interface; `google.com` (map) passed instead |
+
+## What the second pass found
+
+- **A real captcha was met and passed in the browser, on a bank site.** `loc.gov` answered Cloudflare's
+  "Performing security verification"; `look` showed the spinner, then "Verify you are human" in the Turnstile frame;
+  one `click` on the checkbox let the page through to `www.loc.gov` (which answered 503 that minute). A later search
+  in that browser learned a route. The plain replay was still refused, which is the clearance not carrying to the
+  transport, not the agent failing to solve it.
+- **Three cases moved to browserless:** `www.google.com` (flights), `huawei.com`, `foodnetwork.com`.
+- **Three refusals are aimed at the node's transport, not at the request.** `ieee.org` and `aljazeera.com` answer the
+  node's call with a bot page while the same request from `curl` on the same machine answers 200 with the real
+  content; `dailymotion.com` answers its own API with a 500 to a plain client. A browser-shaped TLS fingerprint is
+  what those sites distrust, and one that imitates a browser is the one shape the node has.
+- **Four cases cannot pass as written.** `vivo.com.cn` and `chase.com` carry the bank's own note that the URL is a
+  404 page; `service.gov.uk` does not resolve; `lazada.com`'s URL 404s.
+- **Two cases are network refusals.** `ebay.de`, `ebay.com`, `hbo.com`, `opentable.sg`, `reddit.com` refuse a plain
+  `curl` from this machine too, and `hilton.com` answers "SOMETHING WENT WRONG".
 
 ## What the bank's gates actually were
 
