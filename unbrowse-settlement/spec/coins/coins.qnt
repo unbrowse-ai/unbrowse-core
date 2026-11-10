@@ -102,7 +102,7 @@ module coins {
   pure val route_coin_platform_cut = 0   // superseded by `decide.one-part-to-stake`
   /// `param.route_coin.bounty_lister_share` (0.5), in bps.
   pure val route_coin_bounty_lister_share = 5000
-  /// `param.rank.price_window` (72 hours), in minutes.
+  /// `param.rank.price_window` (72 hours), in minutes. `coins_current` runs `RANK_WINDOW = 1440` (one day) in its place.
   pure val rank_price_window = 4320
   /// `param.rank.stake_age` (72 hours), in minutes.
   pure val rank_stake_age = 4320
@@ -1405,7 +1405,7 @@ module coins {
   })
 
   /// `rank.security`: splitting stake across identities never raises an entry's security above what the same stake and
-  /// weight score in one identity. Expected to fail, by design: R8.1's concentration term (Lewis, 9 Nov 2026) rewards
+  /// weight score in one identity. Holds since the weight was dropped (10 Nov 2026). Under the 9 Nov rank it was expected to fail: R8.1's concentration term rewarded
   /// stake spread across identities, and each identity's share of that bonus costs a paid record near the network mean
   /// (an identity with no weight adds nothing: its term is zero). Sampling doesn't reach two weighted attacker
   /// identities staked on one entry; the scenario `splitting_across_two_paid_identities_raises_rank` does.
@@ -2028,7 +2028,7 @@ module coins {
   }
   def fixRank(n: int): int = nRank(fixFetched(n), "b1n")
   def brokenRank(n: int): int = nRank(fixFetched(n), "b1")
-  /// The fix overtakes the broken route: below it after four fetches, above it after eight (the seventh crosses),
+  /// The fix overtakes the broken route: below it after four fetches, above it after eight (the sixth crosses on the 65/30/5 split),
   /// and the same with the fetches a day apart.
   run n_the_fix_overtakes_the_broken_route = init.expect(
     (NO_WEIGHT and FETCH_STAKES) implies (fixRank(4) < brokenRank(4) and fixRank(8) > brokenRank(8)
@@ -2119,7 +2119,7 @@ module coins {
       and whale_report.whaleEarned == 0 and whale_report.exitValue < whale_report.cost))
 
   // ───────── fifth round: the pick (`rank.pick`), and buying rank on a working copy
-  // (scenarios only: the pick is a client rule, so no random action takes it)
+  // (scenarios here; the random runs take the pick through `pickPay`)
 
   /// A wallet's worth: USDC held and owed, UNB, and what its coins of b1 and b1n would sell for now, at the swap pool's price.
   def worth(w: World, x: str): int =
@@ -2162,8 +2162,8 @@ module coins {
   }
   pure val PICK_DESIGN = NO_WEIGHT and FETCH_PAYS and FETCH_STAKES
   /// With the lister's stake or three times it, backing the original pays its backer more than copying the route
-  /// does, and the lister gains from the backer where it loses to the copier. With a tenth of it the copier comes out
-  /// ahead only by what it earns serving its own lines (the server's share, 5 a line). Worth is read against A1 doing
+  /// does, and the lister gains from the backer where it loses to the copier. With a tenth of it backing still pays more, once
+  /// the copier's serving income is set aside (the server's share, zero on the 65/30/5 split). Worth is read against A1 doing
   /// nothing, since the UNB it holds gains as use lifts UNB's price.
   run n_backing_a_working_route_pays_more_than_copying_it = init.expect(
     PICK_DESIGN implies (pick_report.back300.a1 > pick_report.copy300.a1 and pick_report.back1000.a1 > pick_report.copy1000.a1
