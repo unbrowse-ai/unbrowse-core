@@ -76,8 +76,39 @@ What this accepts, and what is still open:
   of a UNB unit for a stake, and five UNB units of collateral for a sale (the market cap never rises on a sale). The
   random runs found rises above one unit and none at five; that this is all rounding is not proven.
 
-`all_invariants` is eighteen invariants. There are 32 scenario tests: the 21 of the first round on `coins_before`, and
-11 (`n_`) on `coins_current`, `coins_small_net`, `coins_weighted` and `coins_bounty_dev_buy`.
+`all_invariants` is eighteen invariants. There are 34 scenario tests: the 21 of the first round on `coins_before`, and
+13 (`n_`) on `coins_current`, `coins_small_net`, `coins_weighted`, `coins_bounty_dev_buy` and `coins_pays`.
+
+### The fix overtakes the broken route
+
+`n_the_fix_overtakes_the_broken_route`: b1 is backed by its lister's 300 and four users, and breaks. The users' calls
+fail and nobody sells. A fix launches with 30 and is fetched by the four users in turn (with no identity weight a fifth
+user's fetch counts as the first user's second does, so four wallets stand for any number).
+
+| Fetches of the fix | 0 | 4 | 5 | 6 | 7 | 8 | 16 |
+|---|---|---|---|---|---|---|---|
+| Fix's rank as a share of the broken route's | 0% | 79% | 89% | 98% | 108% | 117% | 188% |
+
+The seventh fetch crosses, and it crosses the same with the fetches a day apart. The count is this scenario's: it moves
+with how much the stayer holds against the size of a fetch.
+
+### Proposed, not decided: a fetch pays the stake before it, then buys (`FETCH_PAYS`, `coins_pays`)
+
+Lewis asked on 10 November for a clean way to pay stakers in USDC and buy the coin. The switch `FETCH_PAYS` models one,
+and `coins_pays` is `coins_current` with it on. Every coin of the fixed supply earns the same part of the contributor
+share of a paid line. Staked, checked coins that were staked before this epoch are paid their part in USDC. The part of
+every other coin (unsold on the curve, held unstaked, staked too recently) buys the coin for the payer, staked as
+before. No lister cut and no platform cut of the share: the lister earns as a staker of its own coin.
+
+| Fetches so far, one a day | 1 | 4 | 16 | 48 |
+|---|---|---|---|---|
+| Supply staked | 2% | 8% | 22% | 42% |
+| Of the next fetch's share of 55: paid to stakers in USDC | 1 | 4 | 12 | 23 |
+| Coins the next fetch buys (with all 55 buying) | 17,866 (18,198) | 15,297 (16,440) | 9,415 (11,454) | 4,111 (5,517) |
+
+It sets no new number: the split is the staked part of the supply. All 13 `n_` tests pass on `coins_pays`, and
+`all_invariants` holds on it at 2,000 runs of 20 steps on three seeds. It changes the fee split, so it needs Lewis's
+word and then steefpls's.
 
 ## Files
 

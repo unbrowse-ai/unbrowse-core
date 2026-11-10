@@ -73,6 +73,11 @@ module coins {
   const FETCH_STAKES: bool
   /// The rank without the identity weight: Q is the last-out value of the counted stake, whoever holds it.
   const NO_WEIGHT: bool
+  /// FETCH_BUYS, proposed 10 Nov 2026 (not decided): a fetch pays the stake that was there before it, then buys with
+  /// the rest. Every coin of the fixed supply earns the same part of the contributor share. Counted, earning stake is
+  /// paid its coins' part in USDC; the part of every other coin (unsold on the curve, unstaked, or staked by a holder
+  /// whose own call failed) buys the coin for the payer. False is all of it buying.
+  const FETCH_PAYS: bool
 
   // ───────────────────────────────────────────── parameters (protocol/params.toml, values as proposed)
 
@@ -524,9 +529,11 @@ module coins {
   /// coins ÷ circulating coins), pro rata to earning stake through a running sum (rounding dust stays in the stakes
   /// contract); the lister keeps the rest. A coin earns its holders R ÷ circulating per staked coin, however few stake.
   /// With nothing earning, `none`, and the caller pays the lister all of it.
-  def distribute(w: World, k: str, amount: int): Dist = {
+  def distribute(w: World, k: str, amount: int): Dist = distributeOver(w, k, amount, circulating(w.coins.get(k)))
+  /// The same over a chosen count of coins: the circulating coins, or the whole fixed supply (FETCH_PAYS).
+  def distributeOver(w: World, k: str, amount: int, over: int): Dist = {
     val e = earningTotal(w, k)
-    val circ = max(e, circulating(w.coins.get(k)))
+    val circ = max(e, over)
     val toHolders = if (circ == 0) 0 else amount * e / circ
     if (e == 0 or toHolders == 0) { w: w, paid: Set(), none: true, toHolders: 0 }
     else {
@@ -565,19 +572,25 @@ module coins {
       // FETCH_BUYS: the contributor share goes to UNB's pool for UNB, which buys the entry's coin for the payer. A
       // coin that isn't launched, is sold out and not yet graduated, or a share too small to buy, falls back to the split.
       val coin0 = w.coins.get(k)
-      val unbIn = n * c / UNB_PRICE
-      val wSwap = { ...w, usdc: w.usdc.setBy(payer, x => x - n * p).setBy("website", x => x + n * site)
-        .setBy(server, x => x + n * h).setBy("platform", x => x + n * q).setBy("burnBuffer", x => x + n * burn)
-        .setBy("swap", x => x + n * c) }
+      val wPre = { ...w, usdc: w.usdc.setBy(payer, x => x - n * p).setBy("website", x => x + n * site)
+        .setBy(server, x => x + n * h).setBy("platform", x => x + n * q).setBy("burnBuffer", x => x + n * burn) }
+      // FETCH_PAYS: the stake that was there before this fetch is paid first, over the whole supply; the rest buys.
+      val NONE: Dist = { w: wPre, paid: Set(), none: true, toHolders: 0 }
+      val pay = if (FETCH_PAYS and coin0.launched) distributeOver(wPre, k, n * c, route_coin_supply) else NONE
+      val toBuy = n * c - pay.toHolders
+      val unbIn = toBuy / UNB_PRICE
+      val wSwap = { ...pay.w, usdc: pay.w.usdc.setBy("swap", x => x + toBuy) }
       val cbuy = curveBuy(wSwap, "swap", payer, k, unbIn, snipeTax(coin0, w.time))
       val pbuy = poolBuy(wSwap, "swap", payer, k, unbIn)
       val bought = FETCH_BUYS and coin0.launched and not(isReady(coin0)) and unbIn > 0
         and (if (coin0.graduated) pbuy.out > 0 else quoteOk(cbuy.q, unbIn))
-      val d = if (bought) { w: w1, paid: Set(), none: true, toHolders: 0 }
+      val amt = if (bought) n * c else n * r
+      val d = if (bought) pay
               else if (w1.coins.get(k).launched) distribute(w1, k, n * r) else { w: w1, paid: Set(), none: true, toHolders: 0 }
       // The lister keeps what the holders don't get (all of it with no earning stake, R6.9).
       val keep = n * r - d.toHolders
-      val wBought = if (coin0.graduated) pbuy.w else cbuy.w
+      val wBought0 = if (coin0.graduated) pbuy.w else cbuy.w
+      val wBought = if (pay.toHolders > 0) { ...wBought0, holderPaid: wBought0.holderPaid.setBy(e, l => l.append({ t: w.time, usdc: pay.toHolders })) } else wBought0
       val w2 = if (bought) (if (FETCH_STAKES) stakeFromD(wBought, k, payer, payer, if (coin0.graduated) pbuy.out else cbuy.q.out, route_coin_unstake_delay) else wBought)
                else if (d.none) { ...d.w, usdc: d.w.usdc.setBy(lister, x => x + n * r) }
                else { ...d.w, usdc: d.w.usdc.setBy(lister, x => x + keep),
@@ -590,7 +603,7 @@ module coins {
         lastCountedAt: if (counts) w.time else st.lastCountedAt }))
       val std2 = if (listerNew) std1.setBy(e, m => m.setBy(lister, x => { ...x, checked: true })) else std1
       val recs = if (counts) w2.records.setBy(payer, l => l.append({ t: w.time, route: routeOf(e), entry: e, n: n, usdc: n * p, lister: lister })) else w2.records
-      val dustMoved = d.w.dustUsdc - w1.dustUsdc
+      val dustMoved = d.w.dustUsdc - w.dustUsdc
       val toAttacker =
         (if (ATTACKERS.contains(lister) and not(bought)) n * kc + (if (d.none) n * r else keep) else 0)
         + (if (ATTACKERS.contains(server)) n * h else 0)
@@ -598,13 +611,13 @@ module coins {
       { w: { ...w2, standing: std2, records: recs },
         g: { ...s.g,
           splitOff: s.g.splitOff or c + site + h + q + burn != p or kc + u + r != c or burn < 1
-            or (not(d.none) and (d.paid.fold(0, (a, t) => a + t._2) + dustMoved != d.toHolders or keep + d.toHolders != n * r)),
+            or (not(d.none) and (d.paid.fold(0, (a, t) => a + t._2) + dustMoved != d.toHolders or (not(bought) and keep + d.toHolders != n * r))),
           paidUnchecked: s.g.paidUnchecked or d.paid.exists(t => not(checkedFor(w1, t._1, k)) or earningOf(w1, t._1, k) == 0),
-          dustPot: s.g.dustPot or d.paid.exists(t => t._1 != lister and 2 * t._2 >= n * r
+          dustPot: s.g.dustPot or d.paid.exists(t => t._1 != lister and 2 * t._2 >= amt
             and sellValue(w1.coins.get(k), earningOf(w1, t._1, k)) <= DUST_UNB),
           // F6's fix: no holder is paid more than its share of circulating supply (plus one unit of rounding).
           paidAboveSize: s.g.paidAboveSize or d.paid.exists(t =>
-            t._2 > n * r * earningOf(w1, t._1, k) / max(1, circulating(w1.coins.get(k))) + 1),
+            t._2 > amt * earningOf(w1, t._1, k) / max(1, circulating(w1.coins.get(k))) + 1),
           selfCheck: s.g.selfCheck or (payerNew and controller(server) == controller(payer))
             or (listerNew and controller(lister) == controller(payer)),
           honestTraded: s.g.honestTraded or (bought and HONEST.contains(payer)),
@@ -1905,6 +1918,36 @@ module coins {
       fix0: nRank(wFix, "b1n"), fix1: nRank(f1, "b1n"), fix2: nRank(f2, "b1n"), fix3: nRank(f3, "b1n"), fix4: nRank(f4, "b1n"),
       brokenThen: nRank(f4, "b1"), userStake: staked(posOf(w3, "b1", "P")), listerStake: staked(posOf(w3, "b1", "L")) }
   }
+  /// The same broken b1 and its fix b1n at launch, then the fix fetched `n` times by the four users in turn. With no
+  /// identity weight a fifth user's fetch counts as the first user's second does, so four wallets stand for any number.
+  val selFixW: World = {
+    val w3 = scPay(scTick(scPay(scTick(scPay(scTick(nBase, 10), "P", "b1", "L"), 10), "S", "b1", "L"), 10), "A3", "b1", "L")
+    val wb = scBreak(scTick(w3, RANK_WINDOW), "b1")
+    val wSeen = scPay(scPay(scPay(scPay(wb, "U", "b1", "L"), "P", "b1", "L"), "S", "b1", "L"), "A3", "b1", "L")
+    nStakeAll(scLaunch(scList(scTick(wSeen, 10), "b1n", "A1"), "b1n", "A1", 30), "A1", "b1n", route_coin_unstake_delay)
+  }
+  def fixFetchedEvery(n: int, dt: int): World =
+    range(0, n).foldl(selFixW, (x, i) => scPay(scTick(x, dt), List("U", "P", "S", "A3")[i % 4], "b1n", "A1"))
+  def fixFetched(n: int): World = fixFetchedEvery(n, 10)
+  /// What the fetch after `n` fetches (one an epoch) does with its contributor share: USDC to stakers, coins to the payer.
+  def nextFetch(n: int): { toStakers: int, share: int, coins: int, staked: int } = {
+    val w = scTick(fixFetchedEvery(n, EPOCH), EPOCH)
+    val w1 = scPay(w, "U", "b1n", "A1")
+    { toStakers: holderPaidOf(w1, "b1n") - holderPaidOf(w, "b1n"), share: w.entries.get("b1n").price * fees_contributor / BPS,
+      coins: coinsOf(w1, "b1n", "U") - coinsOf(w, "b1n", "U"), staked: totalStaked(w, "b1n") * 100 / route_coin_supply }
+  }
+  def fixRank(n: int): int = nRank(fixFetched(n), "b1n")
+  def brokenRank(n: int): int = nRank(fixFetched(n), "b1")
+  /// The fix overtakes the broken route: below it after four fetches, above it after eight (the seventh crosses),
+  /// and the same with the fetches a day apart.
+  run n_the_fix_overtakes_the_broken_route = init.expect(
+    (NO_WEIGHT and FETCH_STAKES) implies (fixRank(4) < brokenRank(4) and fixRank(8) > brokenRank(8)
+      and nRank(fixFetchedEvery(8, EPOCH), "b1n") > nRank(fixFetchedEvery(8, EPOCH), "b1")))
+  /// FETCH_PAYS: the more of the supply is staked, the more of a fetch is paid out in USDC and the less of it buys.
+  run n_a_fetch_pays_the_stake_before_it_and_buys_with_the_rest = init.expect(
+    FETCH_PAYS implies (nextFetch(1).toStakers > 0 and nextFetch(16).toStakers > nextFetch(1).toStakers
+      and nextFetch(48).toStakers > nextFetch(16).toStakers and nextFetch(48).toStakers < nextFetch(48).share
+      and nextFetch(48).coins > 0 and nextFetch(48).coins < nextFetch(1).coins))
   /// With the users staked, their failed calls take their stake out of the broken route's rank with nobody selling.
   run n_users_failed_calls_lower_a_broken_route = init.expect(
     FETCH_STAKES implies (selection_report.usersSawIt < selection_report.stayerOnly and selection_report.userStake > 0))
@@ -1930,58 +1973,58 @@ module coins {
 /// no default dev buy, no fraud proofs. The traces under test/coins/fixtures/quint come from this module.
 module coins_current {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = false).*
 }
 
 /// The fork's §102 item 1: the curve is the permanent market; no holdback, no pool.
 module coins_no_graduation {
   import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = false).*
 }
 
 /// `open.coin-key`: a coin per route hash, shared by every entry for the route.
 module coins_route_key {
   import coins(GRADUATION = true, KEY_BY_ROUTE = true, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = false).*
 }
 
 /// `open.coin-dev-buy-default`: listing launches the coin with 1% of the lister's UNB.
 module coins_dev_buy {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = true, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = false).*
 }
 
 /// `open.coin-fraud`: a proof of equivocation ends the listing.
 module coins_fraud_proofs {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
-    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = false).*
 }
 
 /// PROPOSAL (Lewis, 9 Nov 2026): the bounty is the dev buy.
 module coins_bounty_dev_buy {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = true, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
+    BOUNTY_DEV_BUY = true, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = false).*
 }
 
 /// A small network (ten other entries and wallets) and none at all.
 module coins_small_net {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
+    BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = false).*
 }
 module coins_alone {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 0, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
+    BOUNTY_DEV_BUY = false, NET = 0, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = false).*
 }
 
 /// The release candidate before the three decisions above: the 9 Nov split, the opt-in, the fixed unstake delay and
 /// stake age, the 72-hour price average. The first 21 scenario tests are stated for it.
 module coins_before {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = false, BOUNTY_LIMIT = false, CHOSEN_EXIT = false, RANK_WINDOW = 4320, FETCH_STAKES = false, NO_WEIGHT = false).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = false, BOUNTY_LIMIT = false, CHOSEN_EXIT = false, RANK_WINDOW = 4320, FETCH_STAKES = false, NO_WEIGHT = false, FETCH_PAYS = false).*
 }
 module coins_before_small {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = false, BOUNTY_LIMIT = false, CHOSEN_EXIT = false, RANK_WINDOW = 4320, FETCH_STAKES = false, NO_WEIGHT = false).*
+    BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = false, BOUNTY_LIMIT = false, CHOSEN_EXIT = false, RANK_WINDOW = 4320, FETCH_STAKES = false, NO_WEIGHT = false, FETCH_PAYS = false).*
 }
 
 /// The current design with the identity weight of 9 Nov still on (w/(w + m) on each share), in a network of 1,000 and
@@ -1989,16 +2032,24 @@ module coins_before_small {
 module coins_weighted {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
-    FETCH_STAKES = true, NO_WEIGHT = false).*
+    FETCH_STAKES = true, NO_WEIGHT = false, FETCH_PAYS = false).*
 }
 module coins_weighted_small {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
-    FETCH_STAKES = true, NO_WEIGHT = false).*
+    FETCH_STAKES = true, NO_WEIGHT = false, FETCH_PAYS = false).*
 }
 /// The second round alone: a fetch buys coins the payer holds unstaked.
 module coins_fetch_unstaked {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
-    FETCH_STAKES = false, NO_WEIGHT = true).*
+    FETCH_STAKES = false, NO_WEIGHT = true, FETCH_PAYS = false).*
+}
+
+/// Proposed 10 Nov 2026, not decided: the chosen design with FETCH_PAYS, a fetch paying the stake that was there
+/// before it in USDC and buying with the rest.
+module coins_pays {
+  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
+    FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true).*
 }
