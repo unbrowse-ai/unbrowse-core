@@ -12,10 +12,9 @@
 # launch without `--headless`, and the node runs with windows allowed (`UNBROWSE_HEADLESS=0`). Use it to check a site
 # whose door refuses a headless browser; the default run stays headless, as CI's does.
 #
-# UNBROWSE_DOM_MODULE points the signing sandbox at a real DOM (a module exporting `Window`, such as happy-dom). A
-# framework page (Etsy's jQuery/polyfills) does not boot on the hand-built shim: install it where the variable points,
-# e.g. `npm --prefix /tmp/dom-test install happy-dom`, and pass `/tmp/dom-test/node_modules/happy-dom`. The sandbox now
-# says when the configured module cannot be loaded instead of silently using the shim.
+# The signing sandbox has no real-DOM mode any more (`UNBROWSE_DOM_MODULE` is ignored): a DOM module runs as the
+# runtime's own code, and the page's realm holds nothing of the runtime's. A framework page that needs a real DOM goes
+# to the browser.
 set -eu
 
 dir=${1:?usage: scratch-node.sh <folder>}
@@ -37,7 +36,7 @@ log=$dir/guard.log
 in_scratch() {
   env -i HOME="$dir/home" UNBROWSE_HOME="$home" TMPDIR="$dir/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
     UNBROWSE_BROWSER="$dir/guard-browser" UNBROWSE_DEVNET_PORT=$((port + 1)) UNBROWSE_DEVNET_FORK=none \
-    SIGNING_PROGRAM="${SIGNING_PROGRAM:-}" UNBROWSE_TELEMETRY=0 UNBROWSE_REPLAY_DEBUG=1 UNBROWSE_SIGN_DEBUG=1 UNBROWSE_SIGN_SETTLE_MS="${UNBROWSE_SIGN_SETTLE_MS:-}" UNBROWSE_SIGN_PROBE="${UNBROWSE_SIGN_PROBE:-}" UNBROWSE_GENERATE_PROGRAM="${UNBROWSE_GENERATE_PROGRAM:-}" UNBROWSE_GENERATE_MS="${UNBROWSE_GENERATE_MS:-}" UNBROWSE_DOM_MODULE="${UNBROWSE_DOM_MODULE:-}" UNBROWSE_PROXY="${UNBROWSE_PROXY:-}" UNBROWSE_CDP="${UNBROWSE_CDP:-}" UNBROWSE_REPORTS=0 ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} "$@"
+    SIGNING_PROGRAM="${SIGNING_PROGRAM:-}" UNBROWSE_TELEMETRY=0 UNBROWSE_REPLAY_DEBUG=1 UNBROWSE_SIGN_DEBUG=1 UNBROWSE_SIGN_SETTLE_MS="${UNBROWSE_SIGN_SETTLE_MS:-}" UNBROWSE_SIGN_PROBE="${UNBROWSE_SIGN_PROBE:-}" UNBROWSE_GENERATE_PROGRAM="${UNBROWSE_GENERATE_PROGRAM:-}" UNBROWSE_GENERATE_MS="${UNBROWSE_GENERATE_MS:-}" UNBROWSE_PROXY="${UNBROWSE_PROXY:-}" UNBROWSE_CDP="${UNBROWSE_CDP:-}" UNBROWSE_REPORTS=0 ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} "$@"
 }
 
 settings() {
