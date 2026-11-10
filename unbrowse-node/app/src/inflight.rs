@@ -195,7 +195,7 @@ pub async fn pass<P: Provider>(p: &P) {
 
 /// `call` as a signed transaction of `me`'s, filled as the node's provider fills every write: the next nonce by the
 /// RPC's pending count, its own gas estimate and its fee estimate.
-async fn signed<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address, wallet: &NodeWallet) -> Result<TxEnvelope, String>
+async fn signed<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address, wallet: &NodeWallet) -> Result<(TxEnvelope, rpc::Priced), String>
 where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
@@ -203,13 +203,16 @@ where
     let p = &call.provider;
     let mut tx: TransactionRequest = call.as_ref().clone();
     tx.from = Some(me);
-    tx.chain_id = Some(p.get_chain_id().await.map_err(|e| e.to_string())?);
+    // The chain the node runs on, which the RPC must agree it is (`rpc::same_chain`), never only its word.
+    tx.chain_id = Some(rpc::same_chain(p).await?);
     tx.nonce = Some(p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?);
-    tx.gas = Some(p.estimate_gas(tx.clone()).await.map_err(|e| e.to_string())?);
-    let fees = p.estimate_eip1559_fees().await.map_err(|e| e.to_string())?;
-    tx.max_fee_per_gas = Some(fees.max_fee_per_gas);
-    tx.max_priority_fee_per_gas = Some(fees.max_priority_fee_per_gas);
-    <TransactionRequest as TransactionBuilder<Ethereum>>::build(tx, wallet).await.map_err(|e| e.to_string())
+    let gas = p.estimate_gas(tx.clone()).await.map_err(|e| e.to_string())?;
+    let priced = rpc::priced(p, gas).await?;
+    tx.gas = Some(priced.gas);
+    tx.max_fee_per_gas = Some(priced.max_fee);
+    tx.max_priority_fee_per_gas = Some(priced.tip);
+    let signed = <TransactionRequest as TransactionBuilder<Ethereum>>::build(tx, wallet).await.map_err(|e| e.to_string())?;
+    Ok((signed, priced))
 }
 
 /// What `once!` does on the node's turn to write: signs `call`, keeps it, then sends it and waits, a bounded time, for
@@ -223,15 +226,21 @@ where
     if let Some(short) = crate::chain::short_of(call, me).await.map_err(|e| format!("{what}: {e}"))? {
         return Err(format!("{what}: {short}"));
     }
-    let signed = signed(call, me, wallet).await.map_err(|e| format!("{what}: {e}"))?;
+    let (signed, priced) = signed(call, me, wallet).await.map_err(|e| format!("{what}: {e}"))?;
+    let spend = rpc::Spend::reserve(&priced).map_err(|e| format!("{what}: {e}"))?;
     let tx = *signed.tx_hash();
     let raw: Bytes = signed.encoded_2718().into();
     let nonce = alloy::consensus::Transaction::nonce(&signed);
     keep(Sending { key: key.into(), what: what.into(), signer: me, nonce, tx, raw: raw.clone(), at: store::now(), amount, book })?;
     match call.provider.send_raw_transaction(&raw).await {
-        Ok(pending) => pending.with_timeout(Some(rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| rpc::unsettled_error(what, e)),
+        Ok(pending) => {
+            let receipt = pending.with_timeout(Some(rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| rpc::unsettled_error(what, e));
+            spend.settle(receipt.as_ref().ok());
+            receipt
+        }
         Err(e) => match e.as_error_resp() {
             Some(r) if !holds_nonce(&r.message) => {
+                spend.release();
                 done(key)?;
                 Err(format!("{what}: {}", r.message))
             }
