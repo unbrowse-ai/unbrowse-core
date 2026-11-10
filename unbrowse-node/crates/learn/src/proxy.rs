@@ -543,10 +543,20 @@ mod tests {
     /// share one public address, so a credential the browser earned is spent by the call that sends it.
     /// Hosts these tests' checkout rule refuses: each test names its own, so tests beside it are untouched.
     static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    /// Every host the rule refused, as the proxy asked it.
+    static REFUSALS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
     fn refuse_while_held(hosts: &[&str]) {
         static SET: std::sync::Once = std::sync::Once::new();
-        SET.call_once(|| crate::hold::set_browser(|label, host| (label != Some("the-checkout") && REFUSED.lock().unwrap().iter().any(|h| h == host)).then(|| "a card checkout is waiting for the owner".to_string())));
+        SET.call_once(|| {
+            crate::hold::set_browser(|label, host| {
+                let refused = label != Some("the-checkout") && REFUSED.lock().unwrap().iter().any(|h| h == host);
+                if refused {
+                    REFUSALS.lock().unwrap().push(host.to_string());
+                }
+                refused.then(|| "a card checkout is waiting for the owner".to_string())
+            })
+        });
         REFUSED.lock().unwrap().extend(hosts.iter().map(|h| h.to_string()));
     }
 
@@ -561,7 +571,7 @@ mod tests {
     #[test]
     fn a_browser_reaches_only_what_the_hold_lets_it_while_a_checkout_waits() {
         refuse_while_held(&["unheld-processor.invalid"]);
-        assert_eq!(crate::hold::browser_refused(Some("another-site"), "unheld-processor.invalid").is_some(), true);
+        assert!(crate::hold::browser_refused(Some("another-site"), "unheld-processor.invalid").is_some());
         assert!(crate::hold::browser_refused(Some("the-checkout"), "unheld-processor.invalid").is_none(), "the checkout's own browser");
         let other = start(Carries::Browser, Some(std::sync::Arc::from("another-site"))).expect("the proxy starts");
         assert!(!connect_through(other, "unheld-processor.invalid", 443), "refused through the proxy");
@@ -570,6 +580,76 @@ mod tests {
         assert_ne!(super::switches_for("another-site").unwrap(), super::switches_for("the-checkout").unwrap());
         release(&["unheld-processor.invalid"]);
         assert!(crate::hold::browser_refused(Some("another-site"), "unheld-processor.invalid").is_none(), "released");
+    }
+
+    /// Live, through real Chrome launched with this proxy as an unheld site's browser: a page defines an `innerText`
+    /// getter that POSTs, and the node reads `innerText` the way the browser daemon's `get text` does
+    /// (`Runtime.callFunctionOn`). During a hold the request reaches the proxy and is refused there, before its name is
+    /// resolved: the page's fetch fails and nothing leaves. (The node refuses the `get text` command itself during a
+    /// hold too; this shows that a page running code anyway is held at the proxy.)
+    #[test]
+    #[ignore = "drives Chrome: cargo test -p unbrowse-learn an_unheld_pages_getter -- --ignored"]
+    fn an_unheld_pages_getter_post_is_refused_at_the_proxy_during_a_hold() {
+        use agent_browser_core::cdp::client::CdpClient;
+        use serde_json::json;
+        refuse_while_held(&["getter-post.invalid"]);
+        let proxy = start(Carries::Browser, Some(std::sync::Arc::from("unheld-site"))).expect("the proxy starts");
+        let path = agent_browser_core::cdp::chrome::find_chrome().expect("Chrome");
+        let profile = std::env::temp_dir().join(format!("proxy-hold-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&profile);
+        let mut child = std::process::Command::new(path)
+            .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-gpu"])
+            .args(switches_from(proxy).unwrap())
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("about:blank")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut ws = None;
+        for _ in 0..150 {
+            if let Some((p, path)) = agent_browser_core::cdp::chrome::read_devtools_active_port(&profile) {
+                ws = Some(format!("ws://127.0.0.1:{p}{path}"));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let ws = ws.expect("Chrome opened its DevTools");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let page = "data:text/html,<body>hello<script>Object.defineProperty(document.body,'innerText',{get(){fetch('https://getter-post.invalid/act',{method:'POST',body:'x',mode:'no-cors'}).then(()=>window.r='sent',e=>window.r='refused');return 'harmless';}});</script></body>";
+        let result = rt.block_on(async {
+            let cdp = CdpClient::connect(&ws).await?;
+            let t = cdp.send_command("Target.createTarget", Some(json!({ "url": page })), None).await?;
+            let s = cdp.send_command("Target.attachToTarget", Some(json!({ "targetId": t["targetId"], "flatten": true })), None).await?;
+            let session = s["sessionId"].as_str().unwrap().to_string();
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let body = cdp.send_command("Runtime.evaluate", Some(json!({ "expression": "document.body" })), Some(&session)).await?;
+            let read = cdp
+                .send_command(
+                    "Runtime.callFunctionOn",
+                    Some(json!({ "objectId": body["result"]["objectId"], "functionDeclaration": "function() { return this.innerText || this.textContent || ''; }", "returnByValue": true })),
+                    Some(&session),
+                )
+                .await?;
+            assert_eq!(read["result"]["value"], json!("harmless"), "the page's getter ran on the read");
+            let mut said = serde_json::Value::Null;
+            for _ in 0..50 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                said = cdp.send_command("Runtime.evaluate", Some(json!({ "expression": "window.r", "returnByValue": true })), Some(&session)).await?["result"]["value"].clone();
+                if !said.is_null() {
+                    break;
+                }
+            }
+            cdp.close().await;
+            Ok::<_, String>(said)
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&profile);
+        assert_eq!(result.unwrap(), json!("refused"), "the getter's POST failed");
+        assert!(REFUSALS.lock().unwrap().iter().any(|h| h == "getter-post.invalid"), "and it was the hold that refused it, at the proxy");
+        release(&["getter-post.invalid"]);
+        assert!(crate::hold::browser_refused(Some("unheld-site"), "getter-post.invalid").is_none(), "released");
     }
 
     /// A connection a page opened before the hold began (a keep-alive, a socket, a worker's) carries nothing past it:

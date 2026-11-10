@@ -123,7 +123,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         let ws = ws.expect("Chrome opened its DevTools");
-        let result = (|| {
+        // Chrome is let go of whatever an assertion says.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             std::thread::sleep(Duration::from_millis(1500));
             let (a, b) = (ticks.load(Ordering::SeqCst), worker_ticks.load(Ordering::SeqCst));
             assert!(a > 3 && b > 3, "the page and its worker send before the hold: {a} {b}");
@@ -141,10 +142,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(4000));
             let (a2, b2) = (ticks.load(Ordering::SeqCst), worker_ticks.load(Ordering::SeqCst));
             assert!(a2 >= a1 + 2 && b2 > b1 + 10, "made active, both send again: {a1}->{a2} {b1}->{b2}");
-        })();
+        }));
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&profile);
-        result
+        if let Err(failed) = result {
+            std::panic::resume_unwind(failed);
+        }
     }
 }
