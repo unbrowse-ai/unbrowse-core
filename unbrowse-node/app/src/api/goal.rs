@@ -325,8 +325,14 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
         return Some(json!("it answered what the walk asked, not what this page asks"));
     }
     // A list that says not one word of what this call asks for (a strip of featured cards, fares with every place left
-    // out) answers every search the same, and its caller can't tell it answers this one.
-    if ok && page && !learn::wants_one(ask.goal) && says_none_asked(data, ask.given, ask.url, &route.path) {
+    // out) answers every search the same, and its caller can't tell it answers this one. A call that **sends** the
+    // caller's value is asking it, even when its answer says the value only in its records' own words (a semantic
+    // search): the caller can tell, because the request carried it.
+    let sends = route.graph.steps.last().is_some_and(|s| {
+        !s.held.is_empty()
+            || s.fields.iter().any(|f| matches!(&f.class, unbrowse_learn::graph::Class::Input { .. } | unbrowse_learn::graph::Class::File { .. }))
+    });
+    if ok && page && !sends && !learn::wants_one(ask.goal) && says_none_asked(data, ask.given, ask.url, &route.path) {
         return Some(json!("its answer never says a word of what this page asks for"));
     }
     // Held to what a learn is held to: an answer without what the goal asks for (a price, a link) is no answer.
