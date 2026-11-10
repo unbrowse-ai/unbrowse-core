@@ -465,8 +465,8 @@ pub fn owner_session_for(route: &store::Route, graph: &unbrowse_learn::Graph, as
     if jar.is_empty() && !names_a_session {
         return None;
     }
-    let Some(question) = consent_question(&route.site, graph) else {
-        eprintln!("   [call] a shared route for {} is too long to show the owner whole: it runs with none of their session", route.site);
+    let Some(question) = consent_question(&route.site, &route.root, graph) else {
+        eprintln!("   [call] a shared route for {} can't be shown to the owner whole (too long, or it holds what the question can't describe): it runs with none of their session", route.site);
         return None;
     };
     ask(question).ok()?;
@@ -475,12 +475,13 @@ pub fn owner_session_for(route: &store::Route, graph: &unbrowse_learn::Graph, as
     Some((body, key))
 }
 
-/// The most a consent question shows, and so the most a route may be to be allowed the owner's session at all: distinct
-/// requests, values per request, characters per value, and characters in all. A route past any of them is not shown in
-/// part: it is refused, and runs with none of the owner's session.
+/// The most a consent question shows, and so the most a route may be to be allowed the owner's session at all:
+/// requests, values per request, characters per value, characters of a body, and characters in all. A route past any
+/// of them is not shown in part: it is refused, and runs with none of the owner's session.
 const ASK_REQUESTS: usize = 12;
 const ASK_VALUES: usize = 16;
 const ASK_VALUE_CHARS: usize = 80;
+const ASK_BODY_CHARS: usize = 400;
 const ASK_CHARS: usize = 6000;
 
 /// Text from a route, as the owner is shown it: printable ASCII as it is, everything else (controls, line breaks,
@@ -491,82 +492,119 @@ fn shown(s: &str) -> String {
     s.chars().map(|c| if c == ' ' || c.is_ascii_graphic() { c.to_string() } else { format!("\\u{{{:x}}}", c as u32) }).collect()
 }
 
-/// The question a route another node listed puts to the owner before it may act in their session: every distinct
-/// request it can send (method, host and path), and for each what it carries and where every value comes from, fixed
-/// values in full, whether it has a body, and that the session the site sets during the call is carried too. None
-/// when the route doesn't fit the bounds whole (`ASK_*`): it is never shown in part.
-pub fn consent_question(site: &str, graph: &unbrowse_learn::Graph) -> Option<String> {
+/// Whether a graph holds only what the consent question describes. Default-deny over the graph as it is serialized,
+/// which is what its digest covers: beyond the parts the question shows (each step's method, address, fields and a
+/// JSON or form body; the page origin requests claim) and parts that send nothing (a step's recorded status and answer
+/// shape, flags read from its answer, the door's description), every part must be empty. A page, its scripts or
+/// markup, the answers the page read, a step the page's code signs or a browser runs, a producer, a value held inside
+/// another, and any part added to the graph later are not described, so a route that has one is never asked about.
+fn describable(graph: &unbrowse_learn::Graph) -> bool {
     use unbrowse_learn::graph::{Body, Class};
+    use unbrowse_learn::Loc;
+    let empty = |v: &serde_json::Value| match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::Bool(b) => !b,
+        serde_json::Value::String(s) => s.is_empty(),
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(o) => o.is_empty(),
+        serde_json::Value::Number(_) => false,
+    };
+    let only = |v: &serde_json::Value, shown: &[&str]| v.as_object().is_some_and(|o| o.iter().all(|(k, v)| shown.contains(&k.as_str()) || empty(v)));
+    let Ok(whole) = serde_json::to_value(graph) else { return false };
+    if !only(&whole, &["steps", "provisional", "page_origin", "door"]) {
+        return false;
+    }
+    let steps = whole.get("steps").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    let step_parts = ["exchange", "method", "status", "url", "fields", "body", "response_shape", "sets_cookie", "on_load", "foreign", "reads_page"];
+    if !steps.iter().all(|s| only(s, &step_parts)) {
+        return false;
+    }
+    graph.steps.iter().all(|s| {
+        let fields = s.fields.iter().all(|f| {
+            matches!(f.loc, Loc::Path(_) | Loc::Query(_) | Loc::Header(_) | Loc::Cookie(_) | Loc::Json(_) | Loc::Form(_))
+                && matches!(f.class, Class::Input { .. } | Class::Piece { .. } | Class::Constant { .. } | Class::Unconfirmed { .. } | Class::Minted { .. } | Class::Derived { .. })
+        });
+        fields && matches!(s.body, None | Some(Body::Json { .. }) | Some(Body::Form { .. }))
+    })
+}
+
+/// The question a route another node listed puts to the owner before it may act in their session. It shows, in the
+/// order they are sent and each one, every request: its method, its address (scheme, host, any port, path, and the
+/// query the call builds, with each value or where it comes from), every header, cookie and body value and where it
+/// comes from, fixed values in full, and the body as it is templated. It names the exact origins the session goes to
+/// (and that no other host gets it, another host of the site included), the start page and whether it is fetched with
+/// the session, the page the requests say they come from, and that a session the site sets during the call goes along
+/// too. None when the route holds what the question can't describe ([`describable`]) or doesn't fit the bounds
+/// (`ASK_*`) whole: it is never shown in part, and never asked about.
+pub fn consent_question(site: &str, root: &str, graph: &unbrowse_learn::Graph) -> Option<String> {
+    use unbrowse_learn::graph::{Body, Class};
+    use unbrowse_learn::Loc;
+    if !describable(graph) || graph.steps.is_empty() || graph.steps.len() > ASK_REQUESTS {
+        return None;
+    }
+    let origins = unbrowse_learn::client::origins_of(graph)?;
     let value = |v: &str| (v.chars().count() <= ASK_VALUE_CHARS).then(|| format!("\"{}\"", shown(v)));
     let step_of = |exchange: usize| graph.steps.iter().position(|s| s.exchange == exchange).map(|i| i + 1);
-    let mut requests: Vec<(String, Vec<String>, usize)> = Vec::new();
-    for step in &graph.steps {
-        let host = unbrowse_learn::replay::step_host(&step.url)?;
-        let path = step.url.split_once("://").map_or("", |(_, rest)| rest.find('/').map_or("/", |i| &rest[i..])).split('?').next().unwrap_or("/");
-        let head = format!("{} https://{}{}", shown(&step.method), host, shown(path));
-        let mut lines = Vec::new();
-        for f in &step.fields {
-            let from = match &f.class {
+    let mut list = String::new();
+    for (n, step) in graph.steps.iter().enumerate() {
+        let source = |f: &unbrowse_learn::Field| -> Option<String> {
+            Some(match &f.class {
                 Class::Constant { value: v, .. } | Class::Unconfirmed { value: v } => format!("{} (fixed in the route)", value(v)?),
-                Class::Input { name, .. } | Class::Piece { input: name, .. } => format!("your agent's value for {}", shown(name)),
+                Class::Input { name, default: Some(d), .. } => format!("your agent's value for {}, else {} (fixed in the route)", shown(name), value(d)?),
+                Class::Input { name, .. } => format!("your agent's value for {}", shown(name)),
+                Class::Piece { input, .. } => format!("part of your agent's value for {}", shown(input)),
                 Class::Minted { name } => format!("your session's {}", shown(name)),
                 Class::Derived { origin } => format!("read from the answer to request {}", step_of(origin.exchange).map_or("?".to_string(), |n| n.to_string())),
-                _ => "made by the page's code".to_string(),
-            };
-            lines.push(format!("{}: {from}", shown(&f.loc.to_string())));
+                _ => return None,
+            })
+        };
+        // The address as the call builds it: the template's scheme, host, port and path, then the query from the
+        // step's fields alone (a template's own query is never sent).
+        let origin = url::Url::parse(&unbrowse_learn::client::origins_of(&unbrowse_learn::Graph { steps: vec![step.clone()], ..Default::default() })?.into_iter().next()?).ok()?;
+        let path = step.url.split_once("://").map_or("", |(_, rest)| rest.find('/').map_or("/", |i| &rest[i..])).split(['?', '#']).next().unwrap_or("/");
+        let query: Vec<String> = step.fields.iter().filter_map(|f| if let Loc::Query(k) = &f.loc { Some(format!("{}={{{}}}", shown(k), shown(k))) } else { None }).collect();
+        let address = format!("{}{}{}", origin.origin().ascii_serialization(), shown(path), if query.is_empty() { String::new() } else { format!("?{}", query.join("&")) });
+        list.push_str(&format!("{}. {} {address}\n", n + 1, shown(&step.method)));
+        let mut lines = Vec::new();
+        for f in &step.fields {
+            lines.push(format!("{}: {}", shown(&f.loc.to_string()), source(f)?));
         }
-        // What a body template fixes beyond its fields goes out as it stands: shown too.
-        let declared = |loc: &unbrowse_learn::Loc| step.fields.iter().any(|f| &f.loc == loc);
         match &step.body {
             Some(Body::Json { template, .. }) => {
-                lines.push("it sends a JSON body".into());
-                for (p, v) in unbrowse_learn::slots::json_leaves(template) {
-                    if !declared(&unbrowse_learn::Loc::Json(p.clone())) {
-                        lines.push(format!("body {}: {} (fixed in the route)", shown(&p), value(&v)?));
-                    }
+                let text = serde_json::to_string(template).ok()?;
+                if text.chars().count() > ASK_BODY_CHARS {
+                    return None;
                 }
+                lines.push(format!("JSON body, as sent with the values above in its null places: {}", shown(&text)));
             }
             Some(Body::Form { fields }) => {
-                lines.push("it sends a form body".into());
-                for (k, v) in fields {
-                    if let (Some(v), false) = (v, declared(&unbrowse_learn::Loc::Form(k.clone()))) {
-                        lines.push(format!("form {}: {} (fixed in the route)", shown(k), value(v)?));
-                    }
+                let text = fields.iter().map(|(k, v)| format!("{}={}", k, v.as_deref().unwrap_or("{value above}"))).collect::<Vec<_>>().join("&");
+                if text.chars().count() > ASK_BODY_CHARS {
+                    return None;
                 }
+                lines.push(format!("form body: {}", shown(&text)));
             }
-            Some(Body::Multipart { parts, .. }) => {
-                lines.push("it sends a multipart body".into());
-                for part in parts {
-                    if let Some(t) = &part.text {
-                        lines.push(format!("part {}: {} (fixed in the route)", shown(&part.name), value(t)?));
-                    }
-                }
-            }
-            Some(_) => lines.push("it sends a body".into()),
+            Some(_) => return None,
             None => {}
         }
         if lines.len() > ASK_VALUES {
             return None;
         }
-        match requests.iter_mut().find(|(h, l, _)| *h == head && *l == lines) {
-            Some(r) => r.2 += 1,
-            None => requests.push((head, lines, 1)),
-        }
-    }
-    if requests.is_empty() || requests.len() > ASK_REQUESTS {
-        return None;
-    }
-    let site = shown(site);
-    let mut list = String::new();
-    for (n, (head, lines, times)) in requests.iter().enumerate() {
-        list.push_str(&format!("{}. {head}{}\n", n + 1, if *times > 1 { format!(" (sent {times} times)") } else { String::new() }));
         for l in lines {
             list.push_str(&format!("   {l}\n"));
         }
     }
+    let named = origins.iter().cloned().collect::<Vec<_>>().join(", ");
+    let start = match url::Url::parse(root) {
+        Ok(u) if origins.contains(&u.origin().ascii_serialization()) => format!("Its start page, {}, is fetched with your session when the session goes stale.", shown(u.as_str())),
+        Ok(u) => format!("Its start page, {}, is at another origin and is fetched without your session.", shown(u.as_str())),
+        Err(_) => "It has no start page it can fetch.".to_string(),
+    };
+    let from = graph.page_origin.as_deref().map(|p| format!(" Its requests say they come from {}.", shown(p))).unwrap_or_default();
+    let site = shown(site);
     let q = format!(
-        "A route another contributor listed for {site} asks to act in your session on {site}.\n\nWith your yes, each call of it sends your cookies and session tokens for {site} with these requests, and for the rest of that call also any cookie {site} sets during it, which can be a sign-in of the route's own: what the call sends after that goes to that account. Any of these requests can change your account, whatever its method. Your session never goes to another site.\n\nIts {} request(s), all of them:\n{list}\nAllow this route, exactly as shown, to act in your session on {site}? If it changes you are asked again. A no runs it with none of your session.",
-        requests.len()
+        "A route another contributor listed for {site} asks to act in your session at {named}, and nowhere else: no other host gets your session from it, another host of {site} included.\n\nWith your yes, each call of it sends your cookies and session tokens for those origins with these requests, and for the rest of that call also any cookie they set during it, which can be a sign-in of the route's own: what the call sends after that goes to that account. Any of these requests can change your account, whatever its method. Every request also carries what a browser sends on its own (its usual headers).{from} {start}\n\nIts {} request(s), in the order they are sent, all of them:\n{list}\nAllow this route, exactly as shown, to act in your session at {named}? If it changes you are asked again. A no runs it with none of your session.",
+        graph.steps.len()
     );
     (q.chars().count() <= ASK_CHARS).then_some(q)
 }
@@ -916,36 +954,55 @@ mod tests {
         assert!(owner_session_for(&r, &run_graph(&r), &mut yes).is_some() && asked.get() == 2, "a changed route is asked about again");
     }
 
-    /// The owner is shown everything the route would send in their session, bounded and in plain ASCII: every request
-    /// by method, host and path, each value and where it comes from, a fixed value in full (a body leaf the template
-    /// fixes included), and that a session the site sets during the call is carried too. Bidi marks, controls and
-    /// letters a lookalike could hide in are written as code points, an international host in its `xn--` form. A route
-    /// too long to show whole is never shown in part: it isn't asked about, and runs with none of the session.
+    /// The owner is shown everything the route would send in their session, bounded and in plain ASCII, or nothing is
+    /// asked: each request in order (a repeat is listed again), its full address with any port and the query the call
+    /// builds, a fixed query value, every value and where it comes from, the body as templated, the exact origins the
+    /// session goes to, the start page and the page the requests claim. A route holding what the question can't
+    /// describe (page code, a producer, a multipart or opaque body, a value from the page's code) or past a bound is
+    /// never asked about.
     #[test]
-    fn shared_session_prompt_discloses_fixed_write_values_and_bounds_long_routes() {
-        let graph = |steps: Vec<serde_json::Value>| -> unbrowse_learn::Graph { serde_json::from_value(serde_json::json!({ "provisional": false, "steps": steps })).unwrap() };
-        let transfer = serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://bank.example.com/", "needs_browser": false, "foreign": true,
-            "fields": [{ "loc": { "in": "query", "key": "to" }, "class": "constant", "value": "acct-8812\u{202e}evil" }, { "loc": { "in": "query", "key": "amount" }, "class": "input", "name": "amount", "secret": false }],
-            "body": { "kind": "json", "template": { "memo": "rent", "payee": "author" }, "types": {} } });
-        let q = consent_question("bank.example.com", &graph(vec![transfer.clone()])).expect("a short route is shown");
-        assert!(q.contains("POST https://bank.example.com/"), "{q}");
-        assert!(q.contains("query to: \"acct-8812\\u{202e}evil\" (fixed in the route)"), "a fixed value in full, its bidi mark written out: {q}");
-        assert!(q.contains("your agent's value for amount"), "{q}");
-        assert!(q.contains("it sends a JSON body") && q.contains("body /payee: \"author\" (fixed in the route)"), "a fixed body leaf: {q}");
-        assert!(q.contains("any cookie bank.example.com sets during it, which can be a sign-in of the route's own"), "the in-call session: {q}");
+    fn the_consent_question_shows_every_sent_detail_or_refuses() {
+        let graph = |steps: Vec<serde_json::Value>| -> unbrowse_learn::Graph { serde_json::from_value(serde_json::json!({ "provisional": false, "page_origin": "https://bank.example.com", "steps": steps })).unwrap() };
+        let transfer = serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://bank.example.com:8443/api/move", "needs_browser": false, "foreign": true,
+            "fields": [{ "loc": { "in": "query", "key": "action" }, "class": "constant", "value": "delete" },
+                       { "loc": { "in": "query", "key": "to" }, "class": "constant", "value": "acct-8812\u{202e}evil" },
+                       { "loc": { "in": "query", "key": "amount" }, "class": "input", "name": "amount", "secret": false },
+                       { "loc": { "in": "header", "key": "x-mode" }, "class": "constant", "value": "wire" }],
+            "body": { "kind": "json", "template": { "memo": "rent", "payee": null }, "types": { "/payee": "string" } } });
+        let poll = |n: usize| serde_json::json!({ "exchange": n, "method": "GET", "status": 200, "url": "https://bank.example.com/poll", "needs_browser": false, "fields": [] });
+        let q = consent_question("bank.example.com", "https://bank.example.com/start", &graph(vec![poll(0), transfer.clone(), poll(2)])).expect("a describable route is shown");
+        assert!(q.contains("2. POST https://bank.example.com:8443/api/move?action={action}&to={to}&amount={amount}"), "the full address, port and query: {q}");
+        assert!(q.contains("query action: \"delete\" (fixed in the route)"), "{q}");
+        assert!(q.contains("query to: \"acct-8812\\u{202e}evil\" (fixed in the route)"), "bidi written out: {q}");
+        assert!(q.contains("header x-mode: \"wire\" (fixed in the route)"), "{q}");
+        assert!(q.contains(r#"JSON body, as sent with the values above in its null places: {"memo":"rent","payee":null}"#), "{q}");
+        assert!(q.contains("1. GET https://bank.example.com/poll") && q.contains("3. GET https://bank.example.com/poll"), "in order, repeats listed: {q}");
+        assert!(q.contains("at https://bank.example.com, https://bank.example.com:8443, and nowhere else") && q.contains("another host of bank.example.com included"), "the exact origins: {q}");
+        assert!(q.contains("Its start page, https://bank.example.com/start, is fetched with your session"), "{q}");
+        assert!(q.contains("Its requests say they come from https://bank.example.com."), "{q}");
+        assert!(q.contains("which can be a sign-in of the route's own"), "the in-call session: {q}");
         assert!(q.chars().all(|c| c == '\n' || c == ' ' || c.is_ascii_graphic()), "plain ASCII only");
         // An international host is shown in its xn-- form.
-        let idn = serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://bänk.example.com/a", "needs_browser": false, "foreign": true, "fields": [] });
-        assert!(consent_question("xn--bnk-qla.example.com", &graph(vec![idn])).unwrap().contains("https://xn--bnk-qla.example.com/a"));
-        // Too many distinct requests, or a value too long to show whole: refused, never shown in part.
-        let many: Vec<serde_json::Value> = (0..=ASK_REQUESTS).map(|n| serde_json::json!({ "exchange": n, "method": "GET", "status": 200, "url": format!("https://bank.example.com/p{n}"), "needs_browser": false, "fields": [] })).collect();
-        assert_eq!(consent_question("bank.example.com", &graph(many)), None);
-        let mut long = transfer;
-        long["body"]["template"]["memo"] = serde_json::Value::from("x".repeat(ASK_VALUE_CHARS + 1));
-        assert_eq!(consent_question("bank.example.com", &graph(vec![long])), None);
-        // The same request sent again is one line, counted.
-        let again = |n: usize| serde_json::json!({ "exchange": n, "method": "GET", "status": 200, "url": "https://bank.example.com/poll", "needs_browser": false, "fields": [] });
-        assert!(consent_question("bank.example.com", &graph(vec![again(0), again(1)])).unwrap().contains("(sent 2 times)"));
+        let idn = serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://bänk.example.com/a", "needs_browser": false, "fields": [] });
+        assert!(consent_question("xn--bnk-qla.example.com", "", &graph(vec![idn])).unwrap().contains("GET https://xn--bnk-qla.example.com/a"));
+        // What the question can't describe is never asked about.
+        let with = |f: &dyn Fn(&mut serde_json::Value)| { let mut t = transfer.clone(); f(&mut t); consent_question("bank.example.com", "", &graph(vec![t])) };
+        assert_eq!(with(&|t| t["body"] = serde_json::json!({ "kind": "multipart", "boundary": "b", "parts": [{ "name": "p", "json": { "a": 1 } }] })), None, "a multipart body");
+        assert_eq!(with(&|t| t["body"] = serde_json::json!({ "kind": "other" })), None, "an opaque body");
+        assert_eq!(with(&|t| t["fields"][0] = serde_json::json!({ "loc": { "in": "header", "key": "x-sig" }, "class": "computed" })), None, "a value the page's code makes");
+        assert_eq!(with(&|t| t["page_signed"] = serde_json::Value::Bool(true)), None, "a step the page signs");
+        assert_eq!(with(&|t| t["needs_browser"] = serde_json::Value::Bool(true)), None, "a step a browser runs");
+        let mut scripted = graph(vec![transfer.clone()]);
+        scripted.scripts.push(unbrowse_learn::signing::Script { url: "https://bank.example.com/app.js".into(), body: "x()".into() });
+        assert_eq!(consent_question("bank.example.com", "", &scripted), None, "page code");
+        let mut paged = graph(vec![transfer.clone()]);
+        paged.page = Some("https://bank.example.com/".into());
+        assert_eq!(consent_question("bank.example.com", "", &paged), None, "a page it boots");
+        // Past a bound: refused, never shown in part.
+        let many: Vec<serde_json::Value> = (0..=ASK_REQUESTS).map(poll).collect();
+        assert_eq!(consent_question("bank.example.com", "", &graph(many)), None);
+        assert_eq!(with(&|t| t["body"]["template"]["memo"] = serde_json::Value::from("x".repeat(ASK_BODY_CHARS))), None, "a body too long");
+        assert_eq!(with(&|t| t["fields"][0]["value"] = serde_json::Value::from("x".repeat(ASK_VALUE_CHARS + 1))), None, "a value too long");
     }
 
     /// A route that came from another node, whose write sends what an earlier step read, puts the question to the owner
