@@ -108,7 +108,11 @@ pub async fn agent_room(chain: &Chain, payer: Address, agent: Address, epoch: u6
     let s = LeanSettlement::new(d.settlement, &p);
     let cap = s.termsFor(payer, agent, epoch).call().await.map_err(|e| format!("reading the agent's cap: {e}"))?.capPerEpoch;
     let paid = s.claimedOf(payer, agent, epoch).call().await.map_err(|e| format!("reading what the agent's epoch has paid: {e}"))?;
-    Ok(cap.saturating_sub(paid))
+    // And at the finalized head the node just followed, agreed by the second RPC when one is named (R9-CHAIN-1): the
+    // room is the less of the two, so the first RPC alone can only shrink it.
+    let cap_final = crate::rpc::call_agreed(&p, d.settlement, &LeanSettlement::termsForCall { payer, agent, epoch_: epoch }).await?.capPerEpoch;
+    let paid_final = crate::rpc::call_agreed(&p, d.settlement, &LeanSettlement::claimedOfCall { payer, agent, epoch_: epoch }).await?;
+    Ok(cap.min(cap_final).saturating_sub(paid.max(paid_final)))
 }
 
 /// Why the chain's claim refuses a voucher of `epoch` by this key, as `LeanSettlement._verify` judges it: it was never
