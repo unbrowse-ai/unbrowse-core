@@ -259,6 +259,7 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
         chain::take_back_allowance(&p, d.domains, d.unb, me).await?;
     }
     let _one = DUTY.lock().await;
+    let _file = store::hold_money_file(&duty_path(me), store::MONEY_LOCK_WAIT)?;
     let mut duty = load(me);
     let total = dm.rounds().call().await.map_err(e)?;
     // A node that starts watching late doesn't read the whole history: rounds older than a pass's worth are others'.
@@ -432,6 +433,9 @@ pub async fn request(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), domain
     // What the request didn't pull goes back once its fate is known.
     if !deposit.is_zero() && sent.as_ref().err().is_none_or(|e| !crate::rpc::unsettled(e)) {
         chain::take_back_allowance(&p, d.domains, d.usdc, me).await?;
+    } else if !deposit.is_zero() {
+        // The request may still land and pull it; the allowance is owed back all the same, before the next.
+        chain::note_pending_reset(d.domains, d.usdc, "the request it was for may still land")?;
     }
     let r = sent?;
     if !r.status() {
@@ -440,6 +444,7 @@ pub async fn request(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), domain
     let tx = format!("{:#x}", r.transaction_hash);
     let id = dm.openOf(keccak256(domain.as_bytes())).call().await.map_err(|e| e.to_string())?;
     let _one = DUTY.lock().await;
+    let _file = store::hold_money_file(&duty_path(me), store::MONEY_LOCK_WAIT)?;
     let mut duty = load(me);
     duty.own.push(id);
     duty.open.push(id);

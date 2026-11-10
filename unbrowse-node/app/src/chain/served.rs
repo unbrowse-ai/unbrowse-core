@@ -261,7 +261,7 @@ pub fn owed_key(o: &PaidLine) -> (Address, Address, u64, U256) {
 
 /// Keeps a line to claim, once. A line not kept yet is kept only if `admit` says so.
 pub fn owe(line: PaidLine, admit: impl FnOnce() -> bool) -> Result<(), String> {
-    let _one = ledger();
+    let _one = ledger()?;
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     if all.iter().any(|o| owed_key(o) == owed_key(&line)) {
         return Ok(());
@@ -275,7 +275,7 @@ pub fn owe(line: PaidLine, admit: impl FnOnce() -> bool) -> Result<(), String> {
 
 /// Lets go of owed lines that were claimed or can't be any more, leaving every other line, kept since or not.
 pub(super) fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
-    let _one = ledger();
+    let _one = ledger()?;
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     all.retain(|o| !gone.contains(&owed_key(o)));
     store::write_json(&owed_path(), &unbrowse_files::OWED, &all)
@@ -550,7 +550,10 @@ pub async fn spendable(chain: &Chain, payer: Address) -> Result<U256, String> {
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
     let head = s.spendable(payer).call().await.map_err(|e| e.to_string())?;
-    let settled = s.spendable(payer).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())?;
+    // At the final block, and the same block of the owner's second RPC when there is one.
+    let call = s.spendable(payer);
+    let settled = crate::rpc::read_agreed(&p, d.settlement, call.calldata().clone()).await?;
+    let settled = <LeanSettlement::spendableCall as alloy::sol_types::SolCall>::abi_decode_returns(&settled).map_err(|e| e.to_string())?;
     Ok(head.min(settled))
 }
 

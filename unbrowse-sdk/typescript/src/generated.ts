@@ -683,6 +683,7 @@ export type Settings = {
   gas_reserve_usdc: number;
   max_gas_price_gwei: number;
   gas_budget_usdc_per_day: number;
+  check_rpc?: string | null;
   claim_gas_share: number;
   witness: boolean;
   bounty_auto: boolean;
@@ -727,6 +728,7 @@ export type UpdateStatus = {
   error: string | null;
   channel: string | null;
   halted: string | null;
+  update_root_warning: string | null;
 };
 export type VaultImport = { added: number; codes: number; known: number; skipped: { why: string; count: number }[] };
 export type VaultLogin = {
@@ -1411,6 +1413,7 @@ export interface OwnerCommandTypes {
         gas_reserve_usdc?: number;
         max_gas_price_gwei?: number;
         gas_budget_usdc_per_day?: number;
+        check_rpc?: string | null;
         claim_gas_share?: number;
         witness?: boolean;
         bounty_auto?: boolean;

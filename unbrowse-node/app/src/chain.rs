@@ -363,7 +363,9 @@ pub(crate) fn dir() -> PathBuf {
 /// by nonce and hash, whatever contract the write was for. Named this way round so that state added later starts out
 /// the deployment's, where a stale reading can't act on the new contracts.
 fn outlasts_a_deployment(name: &str) -> bool {
-    matches!(name, "deployer.key" | "mark.key" | "deployment.json" | "network.json" | "state.json" | "sending.json") || name.starts_with("before-")
+    // The locks too: a lock moved aside while held is no lock, since the next process to ask makes a new file in its
+    // place and takes that.
+    matches!(name, "deployer.key" | "mark.key" | "deployment.json" | "network.json" | "state.json" | "sending.json") || name.starts_with("before-") || name.ends_with(".lock")
 }
 
 /// Makes `d` the deployment `dir()` holds the state of, recording it in `deployment.json`, on the devnet and on a live
@@ -769,6 +771,9 @@ impl Chain {
         // Named before the RPC is asked: a node waiting on its network's RPC is still on that network, so `dir` and `url`
         // must never answer with the devnet's folder and port meanwhile, however long the wait.
         set_live(Some(l.clone()));
+        // One process signs from a chain's folder: a second, reading the same nonces, kept writes and gas count, would
+        // sign beside it.
+        store::hold_for_process(&dir())?;
         check_rpc(&l).await?;
         let file = network_file(l.net)?;
         *self.live.locked() = Some(l.clone());
@@ -814,6 +819,7 @@ impl Chain {
     async fn start_devnet(&self) -> Result<Deployment, String> {
         set_live(None);
         std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+        store::hold_for_process(&dir())?;
         let probe = ProviderBuilder::new().connect_http(url());
         let mut started = false;
         if probe.get_chain_id().await.is_err() {

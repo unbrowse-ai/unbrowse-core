@@ -4297,6 +4297,12 @@
         "gas_budget_usdc_per_day": {
           "type": "number"
         },
+        "check_rpc": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "claim_gas_share": {
           "type": "number"
         },
@@ -4847,6 +4853,12 @@
             "string",
             "null"
           ]
+        },
+        "update_root_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -4859,7 +4871,8 @@
         "ready",
         "error",
         "channel",
-        "halted"
+        "halted",
+        "update_root_warning"
       ],
       "additionalProperties": false
     },
@@ -8222,6 +8235,12 @@
               },
               "gas_budget_usdc_per_day": {
                 "type": "number"
+              },
+              "check_rpc": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "claim_gas_share": {
                 "type": "number"

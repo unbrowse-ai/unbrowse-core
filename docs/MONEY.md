@@ -459,7 +459,10 @@ Arc's gas. Nobody is sent USDC to spend.
   its domain proofs, its bounties), at the addresses the deployment check verified when the node took the deployment
   (`conform::check`), never at an address an RPC names later. It is for exactly what the one write pulls (a stake, a
   bounty post, a domain request's deposit), an older unlimited one brought down to it, and whatever the write didn't
-  pull is taken back once the chain has said what became of it (`chain::approve`, `chain::take_back_allowance`). A
+  pull is taken back once the chain has said what became of it (`chain::approve`, `chain::take_back_allowance`).
+  Each is confirmed at the chain's final block: an approval that doesn't read back as its amount sends nothing that
+  needs it, and a take-back that doesn't read as nothing is kept as owed (`<chain>/allowance-resets.json`), said to the
+  owner, and taken back before any other approval is made. A
   domain witness keeps one answer deposit allowed while it is on the list, and none off it.
 - **Fees.** Every write's gas and fee are set by the node (`rpc::price`): twice the chain's base fee plus a tip,
   never more than `max_gas_price_gwei` (default 500 gwei, 25 times Arc's floor) a unit of gas, and no write takes more
@@ -471,10 +474,30 @@ Arc's gas. Nobody is sent USDC to spend.
   answered when the node proved it its own), never the RPC's answer, and no write goes out while the RPC says it is
   another chain. The deposit's EIP-3009 domain is computed for that chain and must match USDC's own. The root key signs
   no hash an RPC hands it: the payer digest of a check is made by the node.
-- **Once-only writes.** A deposit, stake or bounty post kept as out is let go only on a final receipt of a transaction
-  the node signed: its own, or another of the node's at its nonce. If the chain says another transaction took its
-  nonce and none of the node's did (the key used elsewhere), the node never signs it again and tells the owner, who
-  removes its entry from `<chain>/sending.json` once they have checked it never landed.
+- **Once-only writes.** A deposit, stake, bounty post, registration or USDC send kept as out is let go only on a proven
+  receipt of a transaction the node signed: its own, proven to have reverted, or another of the node's at its nonce. If
+  the chain says another transaction took its nonce and nothing proves which (the key used elsewhere), the node never
+  signs it again for a day, tells the owner, and lets it go then only if what it would have changed reads as it was.
+- **What one lying RPC can still do.** The node proves every receipt it acts on against its block (`proof`): the
+  block's header must rehash to the block the receipt names, its transactions must hash to the header's transactions
+  root and hold the very bytes the node signed, and its receipts must hash to the receipts root, from which the node
+  reads whether the write ran and what gas it took. What a write cost is the node's own sum (that gas at the fee it
+  signed, against the header's base fee); until it is proven, the day's gas count keeps the write's most. A once-only
+  write (a deposit, stake, bounty post, registration, USDC send) is let go only on a proven receipt, its own or that of
+  another of the node's transactions at its nonce (the node takes a nonce nothing took with a no-op of its own). Where
+  nothing can be proven (a chain whose headers this build can't rehash, an RPC that serves no block receipts), it waits
+  a day and needs its nonce used and the chain state it would change read back unchanged at the final block. An owner
+  may name a second RPC (`check_rpc`): the chain ID, every proven block's hash, and the balances the node judges its
+  writes by are read there too, and any disagreement stops every write until the node restarts. So one RPC that lies
+  consistently can delay the node's writes, make it spend gas within the daily budget on writes that do nothing, and
+  hold back what it earns; to make it pay twice or pay a third party it would have to forge a chain of headers, which a
+  second RPC refutes. It can't move funds anywhere the node didn't sign them to.
+- **One signer a chain folder.** A node takes its chain's folder (`<chain>/node.lock`) for its whole life, and a second
+  process on it is refused at start; `chain deploy` and the shell's `agent create` take it too, and leave signing to a
+  running node. Every money file (the day's gas count, `sending.json`, receipts and owed lines, the paid-out sum, the
+  watchtower's store and allowance, the stake book, the bounty memory, the witness duty) is changed only under its own
+  lock across processes (`store::hold_money_file`), held from the read to the write; a lock that can't be had within
+  ten seconds refuses the change.
 - **Settings.** Any change that lets the node spend more, sooner, or on another chain (`store::SPENDING`: every
   cap, budget, floor and reserve above, the gas cap and budget, the routes listed a day, the chain) is asked in the
   owner's own dialog.

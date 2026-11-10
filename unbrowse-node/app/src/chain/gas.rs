@@ -70,6 +70,7 @@ where
     // (`rpc::priced`), never a price held from before, which can be far from the one the write is signed at.
     let need = crate::rpc::priced(p, gas.max(call.as_ref().gas.unwrap_or(0))).await?.most();
     let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
+    crate::rpc::second_agrees_on_balance(p, me).await?;
     Ok((have < need).then(|| needs_gas(l.net, me, have, need)))
 }
 
