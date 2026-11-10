@@ -1034,6 +1034,33 @@ async fn reattach_runtime_dir(dir: &Path, timeout: Duration) -> Option<(String, 
     (ws_browser_pid(&ws_url, timeout).await? == pid).then_some((ws_url, pid))
 }
 
+/// The DevTools address of the browser that holds the Chrome profile at `dir` right now, or None. A profile's
+/// `DevToolsActivePort` outlives its browser, and the port it names can come to be anyone's: the address is the
+/// profile's only when the browser answering there reports, as its own process, the process that holds the profile's
+/// lock (`SingletonLock`, Chrome's `<host>-<pid>`), and that process is alive. Anything else answering on the port is
+/// never handed a walk or a session.
+pub async fn proven_profile_endpoint(dir: &Path, timeout: Duration) -> Option<String> {
+    let content = std::fs::read_to_string(dir.join("DevToolsActivePort")).ok()?;
+    let mut lines = content.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let ws_path = lines.next().unwrap_or("").trim();
+    if !ws_path.starts_with('/') {
+        return None;
+    }
+    let holder = profile_holder(dir)?;
+    if !runtime_pid_alive(holder) {
+        return None;
+    }
+    let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
+    (ws_browser_pid(&ws_url, timeout).await? == holder).then_some(ws_url)
+}
+
+/// The process that holds a Chrome profile, from its `SingletonLock` link (`<host>-<pid>`); None where there is none.
+fn profile_holder(dir: &Path) -> Option<u32> {
+    let target = std::fs::read_link(dir.join("SingletonLock")).ok()?;
+    target.to_string_lossy().rsplit_once('-')?.1.parse().ok().filter(|pid| *pid > 1)
+}
+
 /// The process id the endpoint reports for its browser process
 /// (`SystemInfo.getProcessInfo`), if it answers as a browser.
 async fn ws_browser_pid(ws_url: &str, timeout: Duration) -> Option<u32> {
@@ -2402,6 +2429,38 @@ mod reattach_tests {
             leader.try_wait().unwrap().is_some()
         });
         assert!(ended, "the browser this proved is ended with its group");
+    }
+
+    /// A profile's DevTools address is used only while the browser answering there is the profile's holder, alive: a
+    /// stale address, a port another program answers on, or a lock naming a gone process never gets the walk.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_profiles_devtools_address_is_used_only_when_its_holder_answers_there() {
+        static ANSWERS_AS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let port = fake_endpoint(|id| {
+            let pid = ANSWERS_AS.load(std::sync::atomic::Ordering::Relaxed);
+            serde_json::json!({ "id": id, "result": { "processInfo": [{ "type": "browser", "id": pid }] } })
+        })
+        .await;
+        let timeout = Duration::from_secs(2);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("DevToolsActivePort"), format!("{port}\n/devtools/browser/x\n")).unwrap();
+        let mut holder = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let lock = |pid: u32| {
+            let _ = std::fs::remove_file(dir.path().join("SingletonLock"));
+            std::os::unix::fs::symlink(format!("host-{pid}"), dir.path().join("SingletonLock")).unwrap();
+        };
+        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "no lock: nobody holds the profile");
+        lock(holder.id());
+        ANSWERS_AS.store(holder.id() + 1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "the port answers as another process");
+        ANSWERS_AS.store(holder.id(), std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, Some(format!("ws://127.0.0.1:{port}/devtools/browser/x")));
+        let gone = holder.id();
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        lock(gone);
+        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "the lock names a process that has gone");
     }
 
     #[tokio::test]
