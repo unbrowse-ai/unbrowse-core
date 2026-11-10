@@ -1,32 +1,53 @@
-//! Quieting the agent's other pages while a card checkout waits for the owner.
+//! Quieting the agent's other pages while a card checkout waits for the owner: belt and braces.
 //!
-//! When a hold begins, every page of the node's browsers but the checkout's own tab is frozen through the browser's
-//! own protocol (`Page.setWebLifecycleState {state: "frozen"}`, after `Page.stopLoading`): its timers, its tasks and
-//! its dedicated workers stop, so a page an agent left open sends nothing on its own while the owner pays. The
-//! browsers' egress proxy holds as well (`browse::browser_may_connect`), so what a frozen page might still try is
-//! refused there. When the last hold is released every page is made active again.
+//! What holds is the browsers' egress proxy (`browse::browser_may_connect`): while a hold is active, only the checkout's
+//! own browser makes any connection. On top of that, when a hold begins, every page of the node's browsers but the
+//! checkout's own tab is frozen through the browser's own protocol (`Page.setWebLifecycleState {state: "frozen"}`,
+//! after `Page.stopLoading`): its timers, its tasks and its dedicated workers stop. A service worker or a shared worker
+//! has no frozen state, so it is closed (`Target.closeTarget`); the site starts it again when it is next needed. When
+//! the last hold is released every page is made active again. What couldn't be enumerated or frozen is said to the
+//! owner at the hand-off; the proxy refuses it all the same.
 
 use serde_json::{json, Value};
 use unbrowse_learn::cdp::client::CdpClient;
 
-/// Sets every page target of the browser at `ws` but `keep` to `state` (`frozen` or `active`). Returns how many.
-pub async fn set_pages(ws: &str, keep: Option<&str>, state: &str) -> Result<usize, String> {
+/// What a pass over one browser did: how many targets it froze or closed, and what it couldn't.
+#[derive(Debug, Default)]
+pub struct Quieted {
+    pub done: usize,
+    pub failed: Vec<String>,
+}
+
+/// Sets every page target of the browser at `ws` but `keep` to `state` (`frozen` or `active`); when freezing, also
+/// closes every service worker and shared worker. Says each target it couldn't.
+pub async fn set_pages(ws: &str, keep: Option<&str>, state: &str) -> Result<Quieted, String> {
     let cdp = CdpClient::connect(ws).await.map_err(|e| format!("couldn't reach the browser's DevTools: {e}"))?;
     let targets = cdp.send_command("Target.getTargets", None, None).await;
-    let mut n = 0;
-    if let Ok(targets) = targets {
-        for t in targets["targetInfos"].as_array().into_iter().flatten() {
-            let id = t["targetId"].as_str().unwrap_or_default();
-            if t["type"] != "page" || Some(id) == keep {
-                continue;
+    let out = match targets {
+        Err(e) => Err(format!("couldn't list the browser's pages and workers: {e}")),
+        Ok(targets) => {
+            let mut q = Quieted::default();
+            for t in targets["targetInfos"].as_array().into_iter().flatten() {
+                let id = t["targetId"].as_str().unwrap_or_default();
+                let kind = t["type"].as_str().unwrap_or_default();
+                if Some(id) == keep {
+                    continue;
+                }
+                let done = match kind {
+                    "page" => set_page(&cdp, id, state).await.map(|_| ()),
+                    "service_worker" | "shared_worker" if state == "frozen" => cdp.send_command("Target.closeTarget", Some(json!({ "targetId": id })), None).await.map(|_| ()),
+                    _ => continue,
+                };
+                match done {
+                    Ok(()) => q.done += 1,
+                    Err(e) => q.failed.push(format!("{kind} at {}: {e}", t["url"].as_str().unwrap_or_default())),
+                }
             }
-            if set_page(&cdp, id, state).await.is_ok() {
-                n += 1;
-            }
+            Ok(q)
         }
-    }
+    };
     cdp.close().await;
-    Ok(n)
+    out
 }
 
 async fn set_page(cdp: &CdpClient, target: &str, state: &str) -> Result<Value, String> {
@@ -40,14 +61,18 @@ async fn set_page(cdp: &CdpClient, target: &str, state: &str) -> Result<Value, S
     set
 }
 
-/// Freezes every page of every browser the node runs but `keep` (the checkout's own tab), on the node's start of a
-/// hold. Blocking. A browser that can't be reached is said in the log; the proxy holds it all the same.
-pub fn quiet(keep: Option<&str>) {
+/// Freezes every page, and closes every service and shared worker, of every browser the node runs but `keep` (the
+/// checkout's own tab): when a hold begins, and again at the hand-off, so a target created during the hold is caught
+/// then. Blocking. Says what it couldn't; the proxy holds those all the same.
+pub fn quiet(keep: Option<&str>) -> Vec<String> {
+    let mut failed = Vec::new();
     for ws in crate::browse::devtools_of_running_browsers() {
-        if let Err(e) = run(set_pages(&ws, keep, "frozen")) {
-            eprintln!("couldn't pause the pages of a browser while a checkout waits ({e}); its connections are held all the same");
+        match run(set_pages(&ws, keep, "frozen")) {
+            Ok(q) => failed.extend(q.failed),
+            Err(e) => failed.push(e),
         }
     }
+    failed
 }
 
 /// Makes every page of every browser the node runs active again, once no hold remains. Blocking.
@@ -129,7 +154,7 @@ mod tests {
             let (a, b) = (ticks.load(Ordering::SeqCst), worker_ticks.load(Ordering::SeqCst));
             assert!(a > 3 && b > 3, "the page and its worker send before the hold: {a} {b}");
             let frozen = run(set_pages(&ws, None, "frozen")).unwrap();
-            assert!(frozen >= 1, "a page was frozen");
+            assert!(frozen.done >= 1 && frozen.failed.is_empty(), "a page was frozen: {frozen:?}");
             std::thread::sleep(Duration::from_millis(400));
             let (a0, b0) = (ticks.load(Ordering::SeqCst), worker_ticks.load(Ordering::SeqCst));
             std::thread::sleep(Duration::from_millis(1500));
