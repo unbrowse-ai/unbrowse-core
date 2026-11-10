@@ -879,13 +879,10 @@ impl RouteClient {
                 return (Err(ReplayError::Refused(why)), ledger);
             }
         }
-        // While a checkout waits for the owner, a route the write rules or its own judgement class as a write sends
-        // nothing anywhere: a request it reads with may still commit what it writes (`hold`). Read on the graph about to
-        // be sent, a heal's included.
-        if self.judged_write || route_writes(graph) {
-            if let Some(why) = crate::hold::waiting() {
-                return (Err(ReplayError::Refused(why)), ledger);
-            }
+        // While a checkout waits for the owner, no route sends anything anywhere, whatever its methods and however it is
+        // judged: a GET can commit an order (`hold`). Read on the graph about to be sent, a heal's included.
+        if let Some(why) = crate::hold::waiting() {
+            return (Err(ReplayError::Refused(why)), ledger);
         }
         let proxy = self.local_proxy();
         let transport: Box<dyn Fetch> = match self.chrome {
@@ -3808,24 +3805,28 @@ mod strangers_tests {
         assert!(SEEN.lock().unwrap().is_empty(), "nothing of a moved chain was sent: {:?}", SEEN.lock().unwrap());
     }
 
-    /// While a checkout waits for the owner, a route the write rules class as a write sends nothing, to any host: not
-    /// even its reading steps go. A read route goes on.
+    /// While a checkout waits for the owner, no route sends anything, to any host: a write route, and a route of GETs
+    /// to a host no hold names (a processor's `/confirm?order=…` commits on a GET), the node's own or another
+    /// contributor's. Released, they go.
     #[test]
-    fn while_a_checkout_waits_a_write_route_sends_nothing_anywhere() {
+    fn while_a_checkout_waits_no_route_sends_anything_anywhere() {
         static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
         let mut post = step(0, "/api/order", false);
         post.method = "POST".into();
         let write = Graph { steps: vec![step(1, "/api/cart", false), post], provisional: false, page_origin: None, ..Graph::default() };
+        let get = |foreign: bool| Graph { steps: vec![step(0, "/confirm", foreign)], provisional: false, page_origin: None, ..Graph::default() };
         crate::hold::wait_here(true);
-        let mut client = RouteClient::new(write.clone());
-        client.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) }));
-        let e = client.call(&HashMap::new()).unwrap_err();
-        assert!(matches!(&e, ReplayError::Refused(why) if why.contains("waiting")), "{e:?}");
-        assert!(SEEN.lock().unwrap().is_empty(), "nothing of the write route was sent: {:?}", SEEN.lock().unwrap());
-        let mut read = RouteClient::new(Graph { steps: vec![step(0, "/api/me", false)], provisional: false, page_origin: None, ..Graph::default() });
-        read.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) }));
-        assert!(read.call(&HashMap::new()).is_ok(), "a read route goes on");
+        for graph in [write, get(false), get(true)] {
+            let mut client = RouteClient::new(graph);
+            client.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) }));
+            let e = client.call(&HashMap::new()).unwrap_err();
+            assert!(matches!(&e, ReplayError::Refused(why) if why.contains("waiting")), "{e:?}");
+        }
+        assert!(SEEN.lock().unwrap().is_empty(), "nothing was sent: {:?}", SEEN.lock().unwrap());
         crate::hold::wait_here(false);
+        let mut read = RouteClient::new(get(false));
+        read.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) }));
+        assert!(read.call(&HashMap::new()).is_ok(), "released, a route goes");
     }
 
     /// A route that came from another node reads the owner's session and never writes it: a cookie its answers set,
