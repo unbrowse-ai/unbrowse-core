@@ -298,17 +298,55 @@ pub(super) fn unclaimed(folder: &std::path::Path, epoch: u64, counts: impl Fn(u3
     Ok(owed)
 }
 
+/// The decimals of the USDC the deployment the node runs on counts in, as its lines are made in units of it
+/// (`line_of`): what the cap and the deposit are judged in before a line is signed. Set when the deployment is taken.
+static LINE_DECIMALS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(18);
+
+pub(crate) fn set_line_decimals(decimals: u8) {
+    LINE_DECIMALS.store(decimals, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn line_decimals() -> u8 {
+    LINE_DECIMALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the lines of every stream still claimable at `epoch` that `counts` (in `folder`) leave unclaimed, in units of a
+/// USDC of `decimals`, each line rounded as its voucher carries it (`usdc_fee_units`).
+fn unclaimed_units(folder: &std::path::Path, epoch: u64, decimals: u8, counts: impl Fn(u32, u64) -> bool) -> Result<U256, String> {
+    let files = match std::fs::read_dir(folder) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(U256::ZERO),
+        Err(e) => return Err(format!("{} doesn't read ({e})", folder.display())),
+    };
+    let mut owed = U256::ZERO;
+    for f in files {
+        let f = f.map_err(|e| format!("{} doesn't read ({e})", folder.display()))?;
+        if !file_stream(&f.file_name().to_string_lossy()).is_some_and(|(a, e)| claimable(e, epoch) && counts(a, e)) {
+            continue;
+        }
+        let lines: Vec<Receipt> = store::read_json_strict(&f.path(), &unbrowse_files::RECEIPTS)?;
+        owed = lines.iter().filter(|r| !r.claimed).fold(owed, |t, r| t.saturating_add(usdc_fee_units(r.amount, decimals)));
+    }
+    Ok(owed)
+}
+
 /// Whether the payer's deposit still covers one more line of `amount`, on top of every line its agents signed
 /// that can still be claimed (in `folder`) and every place a call in flight holds. A line past the deposit would make
-/// the claim carrying it revert.
+/// the claim carrying it revert. Judged in the token's units, each line rounded as its voucher carries it and the
+/// deposit rounded down, as the contract counts them: whole-token sums can round a line past the deposit under it.
 pub(super) fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, deposit: f64, places: &std::collections::BTreeMap<(u32, u64), f64>, counts: impl Fn(u32, u64) -> bool) -> Result<(), String> {
-    let held: f64 = places.iter().filter(|((a, e), _)| e + 1 >= epoch && counts(*a, *e)).map(|(_, h)| h).sum();
-    let owed = unclaimed(folder, epoch, counts)? + held;
-    if owed + amount > deposit + 1e-9 {
+    covered_by_in(line_decimals(), folder, epoch, amount, deposit, places, counts)
+}
+
+pub(super) fn covered_by_in(decimals: u8, folder: &std::path::Path, epoch: u64, amount: f64, deposit: f64, places: &std::collections::BTreeMap<(u32, u64), f64>, counts: impl Fn(u32, u64) -> bool) -> Result<(), String> {
+    let up = |x: f64| usdc_fee_units(x, decimals);
+    let held = places.iter().filter(|((a, e), _)| e + 1 >= epoch && counts(*a, *e)).fold(U256::ZERO, |t, (_, h)| t.saturating_add(up(*h)));
+    let owed = unclaimed_units(folder, epoch, decimals, &counts)?.saturating_add(held);
+    if owed.saturating_add(up(amount)) > usdc_units(deposit, decimals) {
         return Err(format!(
             "the balance this agent pays from (${}) doesn't cover this call on top of the ${} it already used: the owner adds funds in the Unbrowse app, under Money",
             crate::money::usdc(deposit),
-            crate::money::usdc(owed)
+            crate::money::usdc(usdc_f(owed, decimals))
         ));
     }
     Ok(())
@@ -318,10 +356,16 @@ pub(super) fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, depo
 /// counts, passed or failed, claimed or not, or the contract's `spent` plus the unclaimed ones if that is more (lines
 /// paid that this file doesn't hold). A failed line counts because past the free-failure cap it is charged like a
 /// passed one; a free one only holds room it never spends. A line past the cap is one the contract will never pay.
+/// Judged in the token's units as the contract judges it: each line as its voucher carries it, the cap rounded down.
 pub(super) fn within_cap(all: &[Receipt], spent: f64, cap: f64, extra: f64) -> Result<(), String> {
-    let signed: f64 = all.iter().map(|r| r.amount).sum();
-    let pending: f64 = all.iter().filter(|r| !r.claimed).map(|r| r.amount).sum();
-    if signed.max(spent + pending) + extra > cap + 1e-9 {
+    within_cap_in(line_decimals(), all, spent, cap, extra)
+}
+
+pub(super) fn within_cap_in(decimals: u8, all: &[Receipt], spent: f64, cap: f64, extra: f64) -> Result<(), String> {
+    let up = |x: f64| usdc_fee_units(x, decimals);
+    let signed = all.iter().fold(U256::ZERO, |t, r| t.saturating_add(up(r.amount)));
+    let pending = all.iter().filter(|r| !r.claimed).fold(U256::ZERO, |t, r| t.saturating_add(up(r.amount)));
+    if signed.max(up(spent).saturating_add(pending)).saturating_add(up(extra)) > usdc_units(cap, decimals) {
         return Err(format!("this would pass this agent's daily limit of ${}: the owner can raise it in the Unbrowse app, under Money", crate::money::usdc(cap)));
     }
     Ok(())

@@ -151,9 +151,13 @@ pub async fn agent_spend(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32
     if a.capPerEpoch.is_zero() {
         return Ok((0.0, 0.0));
     }
+    // Read at the head and at the final block, and the less room of the two taken: a line is signed against the
+    // state that will still hold once the claim's block is final, whichever the RPC answered from.
     let spent = s.claimedOf(me, agent, epoch).call().await.map_err(|e| e.to_string())?;
-    let terms = s.termsFor(me, agent, epoch).call().await.map_err(|e| e.to_string())?;
-    Ok((d.usdc_f(spent), d.usdc_f(terms.capPerEpoch)))
+    let spent_final = s.claimedOf(me, agent, epoch).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())?;
+    let cap = s.termsFor(me, agent, epoch).call().await.map_err(|e| e.to_string())?.capPerEpoch;
+    let cap_final = s.termsFor(me, agent, epoch).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())?.capPerEpoch;
+    Ok((d.usdc_f(spent.max(spent_final)), d.usdc_f(cap.min(cap_final))))
 }
 
 pub async fn advance_day(chain: &Chain) -> Result<(), String> {
