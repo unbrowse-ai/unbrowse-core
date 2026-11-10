@@ -814,13 +814,14 @@ impl ClaimGas {
 /// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above
 /// it). One contributor that lists, so each claim withholds half of its share, swaps it and stakes it on the route
 /// (R6.9, spec §85), and one server, each line counted by the free-failure cap (`FailureCap.count`, which reads both
-/// parties' controllers): 372,259 gas for 1 line, 969,603 for 10 and 3,012,349 for 40 (about 68,400 a line past the
-/// twentieth). Ten contributors and one server: 2,240,139 for 10 lines, some 141,000 for each wallet past the first two
-/// (11 November 2026, with the pool's price window, `UnbPool.WINDOW_BLOCKS`; the model sits 0.7% to 2.7% above each). An earner's very first claim writes its storage fresh and costs about 320,000
+/// parties' controllers): 377,265 gas for 1 line, 974,489 for 10 and 3,017,835 for 40 (about 68,400 a line past the
+/// twentieth). Ten contributors and one server: 2,245,025 for 10 lines, some 141,000 for each wallet past the first two
+/// (11 November 2026, with the pool's price window, `UnbPool.WINDOW_BLOCKS`, and the swap's `LowGas` check; the model
+/// sits 1.0% to 2.2% above each). An earner's very first claim writes its storage fresh and costs about 320,000
 /// more, and its next, the first to renew the stake the first withheld onto its route, about 70,000 more, once each
 /// per route; the model leaves those out, and the write's own estimate, checked as it is sent, shrinks a batch that
 /// can't pay for them (`claim`). A first claim that shows a listing (`showAndClaim`) costs more again, once a body.
-pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 22_000, line: 69_000, earner: 142_000 };
+pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 28_000, line: 69_000, earner: 142_000 };
 
 /// The most wallets the lines can pay: each entry's contributor and each server named, counted once each. An entry
 /// is counted as a wallet of its own though two may share a contributor, so this is never below the true number.
