@@ -63,12 +63,19 @@ pub(crate) fn is_browser_header(name: &str) -> bool {
 /// (`sec-ch-ua*`, including the high-entropy ones a site asked for with `Accept-CH`), its fetch metadata, its priority,
 /// and the languages it accepted. A replay presents the shape the site was shown, never a guess.
 ///
+/// The page a call was made from rides too (`referer`, and `origin` on a call that isn't a GET): a site's edge reads
+/// where its API was asked from, and a generic `https://host/` is not the page that asked. Where the page's address
+/// carries the caller's own word (`…/search?queryText=antenna`), that word is a value like any other and is swapped for
+/// what the caller sends now (`Step::held`).
+///
 /// Not carried, because they are not the client's shape: `cookie` (the session's, from the jar), the transport's own
 /// framing (`host`, `content-length`, `connection`, `accept-encoding`), and `user-agent` (the identity the transport
 /// presents, measured against the minting browser).
 pub(crate) fn is_carried_browser_header(name: &str) -> bool {
-    matches!(name, "accept" | "accept-language" | "priority" | "dnt" | "upgrade-insecure-requests" | "cache-control" | "pragma")
-        || name.starts_with("sec-ch-")
+    matches!(
+        name,
+        "accept" | "accept-language" | "priority" | "dnt" | "upgrade-insecure-requests" | "cache-control" | "pragma" | "referer" | "origin"
+    ) || name.starts_with("sec-ch-")
         || name.starts_with("sec-fetch-")
 }
 

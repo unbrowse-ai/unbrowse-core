@@ -1875,6 +1875,34 @@ mod tests {
         }
     }
 
+    /// The page a call was made from rides with it: the walked `referer` is the route's constant, and the caller's word
+    /// inside it is swapped like any other value (IEEE Xplore's `/rest/search` wants the search page's address, which
+    /// the generic `https://host/` is not).
+    #[test]
+    fn the_page_a_call_was_made_from_rides_with_it() {
+        let page = walked("GET", "https://ieeexplore.ieee.org/search/searchresult.jsp?queryText=antenna", &[], None, "<html></html>");
+        let mut call = walked(
+            "POST",
+            "https://ieeexplore.ieee.org/rest/search",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/plain, */*"),
+                ("referer", "https://ieeexplore.ieee.org/search/searchresult.jsp?queryText=antenna"),
+                ("x-security-request", "required"),
+            ],
+            None,
+            r#"{"records":[{"title":"antenna"}]}"#,
+        );
+        call.request_body = Some(r#"{"queryText":"antenna","highlight":true}"#.into());
+        let walk = Trace { exchanges: vec![page, call], inputs: vec![crate::trace::Input::new("queryText", "antenna")] };
+        let g = build(&[walk], |e| e.url.path() == "/rest/search").unwrap();
+        let step = g.steps.last().unwrap();
+        let referer = step.fields.iter().find(|f| f.loc == Loc::Header("referer".into())).expect("the page it was made from");
+        assert!(matches!(referer.class, Class::Constant { .. }), "{:?}", referer.class);
+        let held = step.held.iter().find(|h| h.loc == Loc::Header("referer".into()) && h.input == "queryText");
+        assert!(held.is_some(), "the caller's word inside the address: {:?}", step.held);
+    }
+
     /// A caller's word that the site's own call carries *inside* a longer value is the caller's too, and is written
     /// into that value for the next call: a search's word rides in a GraphQL `variables` JSON in the query string
     /// (`?operationName=SearchQuery&variables={"query":"gaza"}`), so the route keeps the JSON and swaps the word,

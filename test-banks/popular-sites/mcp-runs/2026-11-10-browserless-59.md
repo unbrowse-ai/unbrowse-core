@@ -5,7 +5,7 @@ The bank's `search-cases.json` run by hand against a scratch node (127.0.0.1:779
 keeps a route), then with a second value. The second ask is the test: `how: called` and `browser: false` mean the
 route answered over plain HTTP, with no browser.
 
-**36 of the 59 cases answered browserlessly.** The second ask is listed with its milliseconds and whether the second
+**37 of the 59 cases answered browserlessly.** The second ask is listed with its milliseconds and whether the second
 value is in the answer (the value is searched in the whole reply, so a site that echoes it back counts).
 
 | Site | 1st ask | 2nd ask | ms | browser | 2nd value in answer |
@@ -45,6 +45,7 @@ value is in the answer (the value is searched in the whole reply, so a site that
 | google.com | learned | called | 471 | false | yes |
 | www.google.com (flights) | learned | called | 1217 | false | yes (Tokyo fares) |
 | huawei.com | learned | called | 322 | false | yes (`router`) |
+| ieee.org | learned | called | 1746 | false | yes (`photonics`) |
 | foodnetwork.com | learned | called | 1805 | false | yes (`pasta`) |
 
 ## The rest, and what stopped each
@@ -60,7 +61,7 @@ pancakes`) answered both times with `how: called` and `browser: false`, so they 
 | huawei.com, foodnetwork.com | **passed** (`called`, `browser: false`, 322 ms / 1805 ms, value present) | moved up to the table |
 | ebay.de | route kept (`GET /sch/i.html?_nkw={_nkw}`): `kaffeemaschine` answered `called`, `browser: false`, 2188 ms, value present **earlier in the run**; every query now fails (`antike wanduhr`, `kaffeemaschine` both `browser: true`, ~1 s) | `curl` with a full navigation-shaped header set answers **403 Error Page** too: the site refuses this network, and it flags this one more as the run goes on |
 | ebay.com | route kept (`63ec23462a7652db`): `camera` answered `called` but `browser: true`; `binoculars` fell to `browse`; now `browser: true` in ~1 s | same 403 to `curl` |
-| ieee.org | route kept (`POST /rest/search`, input `queryText`): the replay answered **418** with the site's bot page | the same POST from `curl` with browser headers answers **200** and the search JSON: the refusal is aimed at the node's browser-shaped TLS, not at the request |
+| ieee.org | **passed** (`learned` -> `called`, 1746 ms, `browser: false`, `photonics` in the answer) | moved up to the table: the route had sent `accept`, `referer` and `content-type` **twice each** and no page referer at all — see the two fixes below |
 | aljazeera.com | its `/search/<word>` page answers **403** to this machine (its front page answers 200), so no walk lands (`mint unresolved (loading)`, six attempts); the stored route came from a walk whose picked call carried `variables={}` | the `SearchQuery` call is **page-signed**: its capture (`learn_ajw.jsonl`) shows `recaptcha-token: 0cAFcWeA…`, `wp-site: aje` and `original-domain` headers, and the graphql answers `Access Denied` to that token now. A caller's word inside the `variables` JSON *is* bound (`graph::tests::a_word_inside_a_json_in_a_query_is_the_callers_word`), so the missing piece is a fresh reCAPTCHA v3 token per call, not the binder |
 | dailymotion.com | route kept (`POST /v1`, **input `search`, the query in the body**): the plain call answered **500** | the site's own API answers a plain client with its Cloudflare wall |
 | loc.gov | **Cloudflare Turnstile passed in the browser**: `look` showed "Verify you are human", one click on the checkbox let the page through to loc.gov (503 that minute); a later search learned a route | the plain replay was still refused, so the clearance did not carry to the transport |
@@ -86,11 +87,21 @@ pancakes`) answered both times with `how: called` and `browser: false`, so they 
   one `click` on the checkbox let the page through to `www.loc.gov` (which answered 503 that minute). A later search
   in that browser learned a route. The plain replay was still refused, which is the clearance not carrying to the
   transport, not the agent failing to solve it.
-- **Three cases moved to browserless:** `www.google.com` (flights), `huawei.com`, `foodnetwork.com`.
-- **Three refusals are aimed at the node's transport, not at the request.** `ieee.org` answers the node's POST **418**
-  with its bot page while the same POST from `curl` on the same machine answers 200 with the search JSON — and the
-  node's two transports disagree with each other (a headerless probe: plain 418, Chrome-profiled 415), so the site's
-  edge branches on the fingerprint, not the headers. `ebay.de`/`ebay.com` refuse `curl` too.
+- **Four cases moved to browserless:** `www.google.com` (flights), `huawei.com`, `foodnetwork.com`, `ieee.org`.
+- **IEEE Xplore's 418 was two shape bugs, not its edge.** The walk's capture carries every request twice over — once
+  as `requestWillBeSent` and once as its `requestExtra` — and the HAR merged them **case-sensitively**, so a header
+  Chrome sent once (`Accept`, `Referer`, `Content-Type`) became two (`Accept` + `accept`), and the route sent each
+  twice. Fixed in `walk_har` (one entry per name, as a browser sends) with a test. The route also dropped the page it
+  was made from: `referer` and `origin` were treated as the transport's own and replaced with a generic
+  `https://host/`; both are now carried as the walk's own words, and a caller's word inside the referer
+  (`…/searchresult.jsp?queryText=antenna`) is swapped like any other (`Step::held`). With both fixed the same route
+  answers `called`, `browser: false`, 1746 ms, `photonics` in the payload.
+- **The transport's shape, measured jaw to jaw.** The minting Chrome (a walk of `https://tls.peet.ws/api/all`):
+  `ja4=t13d1518h2_8daaf6152771_4980c97edce0`, 20 extensions, h2 `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`.
+  `ChromeFetch`: `ja4=t13d1518h2_8daaf6152771_f9a770a73cc2`, same ciphers, same extension ids in the same order, same
+  h2 settings and frame order. The one difference is three signature algorithms at the front of Chrome 155's list
+  (`0904,0905,0906`, RSA-PSS-PSS): this TLS library has no value for them (`SSL_SIGN_*` stops at `RSA_PSS_RSAE`,
+  `0x0806`) and rejects the name, so the ClientHello cannot be made identical here.
 - **`aljazeera.com` is not a wall, and not a learner gap either.** Its `/search/<word>` page answered 200 to the
   node's own transport, a shell whose results come from its own `SearchQuery` call. The engine already binds a
   caller's word that sits *inside* a longer value — a `variables` JSON in a query, a JSON body — and a unit test now
