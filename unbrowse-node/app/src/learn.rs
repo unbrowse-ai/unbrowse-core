@@ -464,7 +464,13 @@ fn goal_words_of(goal: &str, site: &str) -> Vec<String> {
 fn answer_of(e: &Exchange) -> std::borrow::Cow<'_, str> {
     let body = e.response_body.as_deref().unwrap_or_default();
     if e.resource_type.as_deref() == Some("Document") || e.response_mime.contains("html") {
-        return unbrowse_learn::trace::embedded_json(body).map(Into::into).unwrap_or_default();
+        // A page's answer is the state it embeds, or — when it embeds none — what it renders: its title, text and links.
+        // A server-rendered search has no state at all, and read as empty it lost to a suggestion call beside it
+        // (itch.io's `/autocomplete` over `/search?q=`, whose results are all in its HTML).
+        return match unbrowse_learn::trace::embedded_json(body) {
+            Some(state) if !state.trim().is_empty() => state.into(),
+            _ => unbrowse_learn::page::read(body, &e.url).to_string().into(),
+        };
     }
     body.into()
 }
@@ -2168,6 +2174,18 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         if held.iter().any(|(_, _, i, _)| holds_a_list(*i)) {
             held.retain(|(_, _, i, _)| shape(*i) != "words");
         }
+    }
+    // A search box's suggestion call is a hint, never the answer, when a call beside it answers with results: its path
+    // or its own keys say what it is (`autocomplete`, `suggest`, `typeahead`), and its records are the words it offers
+    // back, not what the reader came for (itch.io's `/autocomplete` beat `/search`; roblox's `get-suggestion`, its list).
+    let suggests = |i: usize| {
+        let found = view.candidates.iter().find(|c| c.index == i);
+        let path = found.map(|c| c.path.to_lowercase()).unwrap_or_default();
+        let keys: Vec<String> = found.map(|c| c.keys.iter().map(|k| k.to_lowercase()).collect()).unwrap_or_default();
+        ["autocomplete", "suggest", "typeahead"].iter().any(|w| path.contains(w) || keys.iter().any(|k| k.contains(w)))
+    };
+    if held.iter().any(|(_, _, i, _)| !suggests(*i)) {
+        held.retain(|(_, _, i, _)| !suggests(*i));
     }
     // Another site's call is never this page's answer while the site's own page or a call of its own is held. An ad
     // exchange or a recommendation strip carries a copy of the value and answers with something else entirely
@@ -4653,6 +4671,16 @@ mod tests {
         let picked = trace.exchanges[1].clone();
         let (target, _) = first_of_repeats(&trace, &picked);
         assert!(target.url.query_pairs().any(|(k, v)| k == "page" && v == "0"), "the first page is the route: {}", target.url);
+    }
+
+    /// A search box's suggestion call is a hint: `autocomplete`/`suggest`/`typeahead` say so, and a call beside it that
+    /// answers with results is the answer (itch.io, roblox).
+    #[test]
+    fn a_suggestion_call_never_beats_the_results() {
+        let url = "https://games.example/search?q=platformer";
+        let page = walked("GET", url, "<html><body><h1>platformer</h1><a href='/g/1'>Platformer One</a><a href='/g/2'>Platformer Two</a><a href='/g/3'>Platformer Three</a></body></html>", true);
+        let suggest = walked("GET", "https://games.example/autocomplete?query=platformer", r#"{"tags":[{"id":1,"name":"platformer"},{"id":2,"name":"platform"},{"id":3,"name":"pixel"}],"query":"platformer"}"#, false);
+        assert_eq!(picked(url, "search games", vec![page, suggest]).unwrap(), "GET /search", "the page's results, not the suggestion call");
     }
 
     /// The site's own name is not a goal word: "search MySQL site" asks for the search, and a path that spells the name
