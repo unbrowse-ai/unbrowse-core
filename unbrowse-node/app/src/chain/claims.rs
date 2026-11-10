@@ -126,6 +126,12 @@ pub struct Receipt {
     /// Its window closed with the line unpaid, and the owner was told (`tell_lapsed`): nothing can claim it now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lapsed: bool,
+    /// Claimed, by the node's one RPC's word only (its receipt of the claim, or its reading of the line as spent), with
+    /// nothing more standing behind it: not `claimed`, so it stays owed and is claimed again while its window is open,
+    /// until a second RPC (or a chain on this machine) reads it spent (`spent_witnessed`), and the owner is told
+    /// (R5-CHAIN-1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unwitnessed: bool,
 }
 
 pub(super) fn receipts_path(agent: u32, epoch: u64) -> PathBuf {
@@ -438,6 +444,7 @@ pub(super) fn write_line(
         holders: Some(holders),
         bounty,
         lapsed: false,
+        unwitnessed: false,
     };
     all.push(r.clone());
     // A line is written only within the cap as it stands now (an owner may have lowered the cap under lines signed
@@ -679,6 +686,23 @@ pub fn payer_digest(chain_id: u64, stakes: Address, staker: Address, payer: Addr
 pub fn spent_key(v: &LeanSettlement::Voucher, leaf: FixedBytes<32>) -> FixedBytes<32> {
     use alloy::sol_types::SolValue;
     keccak256((v.payer, v.agent, v.epoch, leaf).abi_encode_params())
+}
+
+/// Whether the contract has line `key` spent at the chain's final block, by more than one RPC's word (`rpc::read_witnessed`):
+/// `None` when that can't be witnessed now. A line is recorded claimed, or let go, only on `Some(true)`: one RPC that
+/// says a line is paid, by a receipt it serves or a reading, never makes the node forget a line (R5-CHAIN-1).
+pub(crate) async fn spent_witnessed(p: &impl Provider, settlement: Address, key: FixedBytes<32>) -> Result<Option<bool>, String> {
+    use alloy::sol_types::SolCall;
+    let Some(got) = crate::rpc::read_witnessed(p, settlement, LeanSettlement::spentLineCall::new((key,)).abi_encode().into()).await? else { return Ok(None) };
+    LeanSettlement::spentLineCall::abi_decode_returns(&got).map(Some).map_err(|e| e.to_string())
+}
+
+/// The voucher epoch the contract is in at the chain's final block, by more than one RPC's word (`rpc::read_witnessed`):
+/// `None` when that can't be witnessed now. A line is let go as past its window only on a witnessed epoch.
+pub(crate) async fn epoch_witnessed(p: &impl Provider, settlement: Address) -> Result<Option<u64>, String> {
+    use alloy::sol_types::SolCall;
+    let Some(got) = crate::rpc::read_witnessed(p, settlement, LeanSettlement::epochCall {}.abi_encode().into()).await? else { return Ok(None) };
+    LeanSettlement::epochCall::abi_decode_returns(&got).map(Some).map_err(|e| e.to_string())
 }
 
 /// Whether `proof` takes `leaf` to `root` in a sorted-pair tree, as OpenZeppelin's `MerkleProof` checks it.
@@ -976,7 +1000,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let s = LeanSettlement::new(d.settlement, &p);
-    let (mut todo, mut spent, mut refused, mut unlisted) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut todo, mut spent, mut refused, mut unlisted, mut one_rpc) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let picked: std::collections::BTreeSet<u64> = open.iter().map(|r| r.index).collect();
     // Passed lines first, then the failed ones past the cap: a batch takes the voucher's counts on its first line.
     let mut open: Vec<usize> = (0..lines.len()).filter(|&i| !lines[i].claimed && picked.contains(&lines[i].index)).collect();
@@ -991,11 +1015,18 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         let l = &run.lines[i];
         let key = spent_key(v, line_leaf(l));
         if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
-            // Marked claimed only once the claim that spent it is final. One in a block that isn't final yet (a claim
-            // given up on before its block was) is neither marked nor sent again: a later pass marks it, or claims it
-            // again if a reorg drops that block.
-            if s.spentLine(key).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
-                spent.push(i);
+            // Marked claimed only once the claim that spent it is final, and more than one RPC's word says so. One in a
+            // block that isn't final yet (a claim given up on before its block was) is neither marked nor sent again: a
+            // later pass marks it, or claims it again if a reorg drops that block. One only the node's one RPC reads as
+            // spent is kept owed, as unwitnessed: claimed again on any pass that reads it unspent.
+            match spent_witnessed(&p, d.settlement, key).await? {
+                Some(true) => spent.push(i),
+                Some(false) => {}
+                None => {
+                    if s.spentLine(key).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
+                        one_rpc.push(i);
+                    }
+                }
             }
         } else if l.amount > room {
             // The deposit may grow again before the window closes: left for a later try.
@@ -1011,18 +1042,18 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         }
         // A failed line the chain no longer charges (another claim took the payer's excess first) is free: left alone.
     }
-    // Only the lines this pass settled change, in the file as it stands now.
-    let mark = |settled: &[usize]| {
+    // Only the lines this pass settled change, in the file as it stands now: claimed where more than one RPC's word
+    // reads them spent, unwitnessed (and still owed) where only the one RPC does.
+    let mark = |settled: &[usize], witnessed: bool| {
         edit_receipts(agent, epoch, |all| {
-            for &i in settled {
-                if let Some(r) = all.get_mut(i) {
-                    r.claimed = true;
-                }
-            }
+            mark_lines(all, settled, witnessed);
             Ok(())
         })
     };
-    mark(&spent)?;
+    mark(&spent, true)?;
+    mark(&one_rpc, false)?;
+    // Told of lines newly unwitnessed, not again on every pass that still reads them so.
+    let mut unwitnessed = one_rpc.iter().filter(|&&i| !lines[i].unwitnessed).count();
     tell_unpayable(agent, epoch, &refused.iter().map(|&i| &lines[i]).collect::<Vec<_>>(), PAST_THE_CAP);
     tell_unpayable(agent, epoch, &unlisted.iter().map(|&i| &lines[i]).collect::<Vec<_>>(), NO_LISTING);
     let (mut tx, mut claimed, mut total, mut failed) = (None, 0usize, 0.0, None);
@@ -1056,7 +1087,16 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
             let sent = c.send(&p, &d, if part.len() == 1 { "claiming a line" } else { "claiming" }).await;
             match sent {
                 Ok(t) => {
-                    mark(&part)?;
+                    // The claim's receipt is the one RPC's word: each line is claimed once the contract reads it spent
+                    // by more than that, and unwitnessed until then.
+                    let (mut seen, mut unseen) = (Vec::new(), Vec::new());
+                    for &i in &part {
+                        let key = spent_key(v, line_leaf(&run.lines[i]));
+                        if spent_witnessed(&p, d.settlement, key).await? == Some(true) { seen.push(i) } else { unseen.push(i) }
+                    }
+                    mark(&seen, true)?;
+                    mark(&unseen, false)?;
+                    unwitnessed += unseen.iter().filter(|&&i| !lines[i].unwitnessed).count();
                     claimed += part.len();
                     total += part.iter().map(|&i| lines[i].amount).sum::<f64>();
                     tx = Some(t);
@@ -1086,10 +1126,44 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
             note: Some(format!("Split on chain (USDC): {}", SPLIT.said())),
         });
     }
+    if unwitnessed > 0 {
+        tell_unwitnessed(&format!("{unwitnessed} receipt line{} of agent {agent}, epoch {epoch}", if unwitnessed == 1 { "" } else { "s" }));
+    }
     match (tx, failed) {
         (None, Some(e)) => Err(e),
         (tx, _) => Ok(tx),
     }
+}
+
+/// Records the lines `settled` (by place) as a claim pass found them paid: claimed where more than one RPC's word reads
+/// them spent (`witnessed`), and otherwise unwitnessed, which leaves them owed: counted against the deposit, picked by
+/// the next claim pass and handed to towers like any unclaimed line (R5-CHAIN-1). A line claimed stays claimed.
+pub(crate) fn mark_lines(all: &mut [Receipt], settled: &[usize], witnessed: bool) {
+    for &i in settled {
+        if let Some(r) = all.get_mut(i) {
+            r.claimed |= witnessed;
+            r.unwitnessed = !r.claimed;
+        }
+    }
+}
+
+/// What the owner is told of lines claimed on the node's one RPC's word (`what` names them).
+pub(crate) const UNWITNESSED: &str = "only this node's one RPC says they are paid, so they are kept as owed and claimed again while their window is open, and nothing forgets them. Name a second RPC run by another operator (check_rpc in Settings) to have them read and settled";
+
+/// Tells the owner that `what` was newly claimed on one RPC's word only (`UNWITNESSED`).
+pub(crate) fn tell_unwitnessed(what: &str) {
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "Node".into(),
+        site: "Settlement".into(),
+        what: format!("Claimed {what}, unwitnessed"),
+        kind: "claim".into(),
+        result: "unwitnessed".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(format!("{}: {UNWITNESSED}", what)),
+    });
 }
 
 /// What the owner is told of a line the chain refuses alone.
@@ -1135,19 +1209,29 @@ pub async fn tell_lapsed(chain: &Chain, keys: &(dyn KeyStore + Sync), now: u64) 
     for f in files.flatten() {
         let Some((agent, epoch)) = file_stream(&f.file_name().to_string_lossy()).filter(|(_, e)| window_closed(*e, now)) else { continue };
         let lines = receipts(agent, epoch)?;
+        // Lines kept unwitnessed are read again: a second RPC named since settles them.
         if !lines.iter().any(|r| r.passed && !r.claimed && !r.lapsed) {
             continue;
         }
         let Some(key) = agents.iter().find(|a| a.index == agent).and_then(|a| a.address.parse::<Address>().ok()) else { continue };
         let payer = payer_of(keys, agent, epoch)?;
-        let paid = d.usdc_f(s.claimedOf(payer, key, epoch).call().await.map_err(|e| e.to_string())?);
-        let unpaid = left_unpaid(&lines, paid);
+        // What the chain paid under the stream decides it, by more than one RPC's word: on one RPC's alone, lines it says
+        // were all paid are kept unwitnessed (not claimed) and read again an epoch later (R5-CHAIN-1).
+        let call = LeanSettlement::claimedOfCall { payer, agent: key, epoch_: epoch };
+        let (paid, witnessed) = match crate::rpc::read_witnessed(&p, d.settlement, alloy::sol_types::SolCall::abi_encode(&call).into()).await? {
+            Some(got) => (<LeanSettlement::claimedOfCall as alloy::sol_types::SolCall>::abi_decode_returns(&got).map_err(|e| e.to_string())?, true),
+            None => (s.claimedOf(payer, key, epoch).call().await.map_err(|e| e.to_string())?, false),
+        };
+        let unpaid = left_unpaid(&lines, d.usdc_f(paid));
         edit_receipts(agent, epoch, |all| {
             for r in all.iter_mut().filter(|r| r.passed && !r.claimed) {
-                if unpaid <= 1e-12 {
-                    r.claimed = true;
-                } else {
+                if unpaid > 1e-12 {
                     r.lapsed = true;
+                } else if witnessed {
+                    r.claimed = true;
+                    r.unwitnessed = false;
+                } else {
+                    r.unwitnessed = true;
                 }
             }
             Ok(())

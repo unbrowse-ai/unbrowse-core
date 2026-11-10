@@ -373,6 +373,9 @@ pub const GAS_SPENT: Format = fields("gas-spent", "<chain>/gas-spent.json");
 /// The finalized heads the node has linked itself, header by header (`app/src/anchor.rs`).
 pub const HEADER_CHAIN: Format = fields("header-chain", "<chain>/headers.json");
 pub const TOWER_GAS: Format = fields("tower-gas", "<chain>/tower-gas.json");
+/// Lines this node served whose window only its one RPC says closed (or that only it reads as paid), set aside from
+/// `owed.json` and claimed or let go once a second RPC can read them (`app/src/chain/served.rs`, R5-CHAIN-1).
+pub const UNWITNESSED: Format = items("unwitnessed", "<chain>/unwitnessed.json");
 pub const ALLOWANCE_RESETS: Format = items("allowance-resets", "<chain>/allowance-resets.json");
 /// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
 pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
@@ -449,6 +452,7 @@ pub const ALL: &[&Format] = &[
     &ALLOWANCE_RESETS,
     &TOWER_GAS,
     &HEADER_CHAIN,
+    &UNWITNESSED,
     &WITNESS,
     &BOUNTY_AUTO,
     &HANDED,
