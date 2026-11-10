@@ -146,7 +146,7 @@ export async function bring(opts: StartOptions = {}): Promise<{ baseUrl: string;
     }
   }
   // A node this started, or one in a home named here, gives its own token: a token in the environment may be another node's.
-  const own = started !== null || opts.home !== undefined;
+  const own = started !== null || opts.home !== undefined || opts.env?.UNBROWSE_HOME !== undefined || process.env.UNBROWSE_HOME !== undefined;
   let token = opts.token ?? (own ? undefined : env("UNBROWSE_AGENT_TOKEN"));
   if (!token && program) {
     try {

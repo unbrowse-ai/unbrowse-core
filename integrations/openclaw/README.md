@@ -37,26 +37,31 @@ openclaw plugins inspect unbrowse --runtime
 ## Connect
 
 The node makes its first agent key itself on its first run, and `unbrowse agent token` prints that key's token. For
-a key of OpenClaw's own, `unbrowse agent new openclaw` (or the window's Money, Add agent) makes one and prints its
-setup once, with the node's address and the token. Give the token to OpenClaw one of two ways:
+an OpenClaw-specific key, `unbrowse agent new openclaw` (or the window's Money, Add agent) makes one and prints its
+setup once. Set that key in this plugin's `agentToken` configuration for this agent. The plugin never reads a
+process-wide `UNBROWSE_AGENT_TOKEN`, which could belong to another agent.
 
-```bash
-# In the gateway's environment:
-export UNBROWSE_AGENT_TOKEN=<token>
-
-# Or in OpenClaw's config, which puts it in the environment for each agent run:
-openclaw config set skills.entries.unbrowse.apiKey <token>
+```json5
+{
+  plugins: {
+    entries: {
+      unbrowse: {
+        config: {
+          node: "http://127.0.0.1:7788",
+          agentToken: "<this agent's token>"
+        }
+      }
+    }
+  }
+}
 ```
-
-Either way, the `unbrowse` skill shows to the agent only once `UNBROWSE_AGENT_TOKEN` is set
-(`openclaw skills info unbrowse` says if it's ready).
 
 The plugin's own config, `plugins.entries.unbrowse.config`, takes two keys:
 
 | Key | Default | What it is |
 |---|---|---|
 | `node` | `UNBROWSE_NODE`, then `http://127.0.0.1:7788` | The node's address. |
-| `agentToken` | `UNBROWSE_AGENT_TOKEN` | The agent token. The tools use it, but the skill still waits for the env var. |
+| `agentToken` | required | This agent's token. A missing value fails closed; the plugin never borrows a process-wide token. |
 
 ```bash
 openclaw config set plugins.entries.unbrowse.config.node http://127.0.0.1:7788

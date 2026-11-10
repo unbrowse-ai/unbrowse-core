@@ -41,17 +41,10 @@ setup once. Two values:
 
 | Setting | Required | What it is |
 |---|---|---|
-| `UNBROWSE_AGENT_TOKEN` | yes | The agent token. Keep it secret. |
+| `UNBROWSE_AGENT_TOKEN` | yes | This character/runtime's agent token. Keep it secret. Process environment variables are not used as token fallbacks. |
 | `UNBROWSE_NODE` | no | The node's address. Defaults to `http://127.0.0.1:7788`. |
 
-Put them in the project's `.env`:
-
-```bash
-UNBROWSE_NODE=http://127.0.0.1:7788
-UNBROWSE_AGENT_TOKEN=<token>
-```
-
-Or in the character, which wins over the environment:
+Set the key in the character's secret settings:
 
 ```ts
 export const character: Character = {
@@ -64,8 +57,9 @@ export const character: Character = {
 };
 ```
 
-Without a token the plugin loads, logs a warning, and keeps its actions off until one is set: settings are read each
-time they are needed, so a token that changes takes effect without a restart.
+Without a character/runtime token the plugin loads, logs a warning, and keeps its actions off. A process-wide token
+never fills in a missing character key; settings are read each time they are needed, so a character token change takes
+effect without a restart.
 
 ## What it adds
 

@@ -151,7 +151,7 @@ def bring(
             started.stop()
             started = None
     # A node this started, or one in a home named here, gives its own token: a token in the environment may be another node's.
-    own = started is not None or home is not None
+    own = started is not None or home is not None or (env or {}).get("UNBROWSE_HOME") is not None or os.environ.get("UNBROWSE_HOME") is not None
     tok: Optional[str] = token or (None if own else os.environ.get("UNBROWSE_AGENT_TOKEN"))
     if not tok and found is not None:
         try:
