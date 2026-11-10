@@ -380,8 +380,19 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
             }
         }
         if !page_producers.is_empty() || step.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed)) {
-            step.page_signed = true;
-            step.page_producers = page_producers;
+            // The page's code is needed only for a value it makes with no source the walk shows (a script or a computed
+            // value). A producer whose header, body or query value is already a text/meta/JSON read from the page is
+            // evidence, not a reason to boot the page: the carried page answers it, and the site's answer verifies it.
+            // Only a field the route actually sends and cannot source needs the page. A producer whose loc has no field
+            // (the walk's request did not carry that header) is evidence of the page's code, not a value to produce.
+            let unsourced = step.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed));
+            if unsourced {
+                step.page_signed = true;
+                step.page_producers = page_producers;
+            } else {
+                step.page_signed = false;
+                step.page_producers = Vec::new();
+            }
             step.fields.retain(|f| !matches!(f.class, Class::Script { .. } | Class::Computed));
         }
         // A page-signed step is one no plain HTTP call can make; the page's producer is what makes it.

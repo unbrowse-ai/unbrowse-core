@@ -250,6 +250,18 @@ const moduleCache = new Map();
 const loadModule = async (abs, src) => {
   noteUsed(abs);
   if (moduleCache.has(abs)) return moduleCache.get(abs);
+  // A module graph's side-effect import of a chunk that declares no import or export is a classic script: a bundler's
+  // shared vendor chunk keeps its bindings as globals, and running it with a module's own scope leaves them undefined
+  // (Etsy's jQuery read its document alias as `p` where the chunk expected the shared global). A real module — one
+  // with a static import or export — keeps its own scope.
+  const realModule = /(^|[;}])\s*(import\s*[\{\(]|import\s+[A-Za-z_$]|export\s*[\{\(]|export\s+[A-Za-z_$])/.test(String(src));
+  if (!realModule) {
+    vm.runInContext(String(src), g, { filename: abs, timeout: spec.scriptMs });
+    const seen = { namespace: {} };
+    moduleCache.set(abs, seen);
+    arm();
+    return seen;
+  }
   if (settleTimer) clearTimeout(settleTimer);
   if (typeof vm.SourceTextModule !== 'function') throw new Error('import: this runtime has no module support');
   const mod = new vm.SourceTextModule(src, {
