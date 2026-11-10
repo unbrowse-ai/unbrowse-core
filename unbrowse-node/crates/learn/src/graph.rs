@@ -980,6 +980,12 @@ fn handed_over(a: &Trace, i: usize) -> Option<Origin> {
     })
 }
 
+/// Whether the walk's browser held a cookie of this name with this value by exchange `i`: the session's own value, which
+/// the jar carries from the walk and a call sends, rather than one the page's code makes.
+fn held_under(a: &Trace, i: usize, name: &str, value: &str) -> bool {
+    a.exchanges.iter().take(i + 1).rev().any(|e| e.cookies().iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value))
+}
+
 fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>, walk: &Walk) -> Vec<Field> {
     let b_slots: Option<Vec<Slot>> = b.map(|b| j.map(|j| slots(&b.exchanges[j])).unwrap_or_default());
     let all = slots(&a.exchanges[i]);
@@ -1013,6 +1019,17 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
                 Class::Constant { value: slot.value.clone(), origin: None }
             } else {
                 classify_value(a, i, &slot.value, other, host)
+            };
+            // A value the walk's own browser held under this same name — a cookie `x-detected-locale` for the header
+            // of that name — is the session's. The jar carries the walk's cookies, so replay sends it from there: one
+            // sighting with no source is no signature when the session already holds that exact value. This is the
+            // header that made Etsy's search route need the page's code, for a locale the browser sent all along.
+            let class = match (&slot.loc, &class) {
+                (loc, Class::Unconfirmed { .. }) => match key_of(loc).filter(|k| held_under(a, i, k, &slot.value)) {
+                    Some(name) => Class::Minted { name },
+                    None => class,
+                },
+                _ => class,
             };
             // A URL path segment traced to page text is an address component,
             // not page data: the segment spells the route ("sistic", "api"),
@@ -1251,9 +1268,30 @@ pub fn unsourced(a: &Trace, i: usize, host: Option<&str>) -> Vec<Loc> {
             h.starts_with(':') || crate::slots::is_browser_header(&h) || crate::slots::is_carried_browser_header(&h)
         }))
         .filter(|s| !a.inputs.iter().any(|inp| inp.value == s.value && !by_key_only(inp)))
+        // The jar and the page's storage are sources too: a value one of them holds is the session's, not one the
+        // page's code has to make.
+        .filter(|s| !key_of(&s.loc).is_some_and(|k| held_under(a, i, &k, &s.value)))
         .filter(|s| matches!(classify_single(a, i, &s.value, host), Class::Computed | Class::Unconfirmed { .. }))
         .map(|s| s.loc.clone())
         .collect()
+}
+
+/// The values the page kept in its own storage under the same name a request sends: the session's, as a header the
+/// page filled from `localStorage` is. A route stores no storage (nothing at replay reads it), so the jar carries the
+/// values beside the cookies, and a call sends what the page would have read.
+pub fn session_storage(graph: &mut Graph, storage: &crate::sandbox::Storage) -> Vec<(String, String)> {
+    let look = |k: &str| storage.local.get(k).or_else(|| storage.session.get(k)).cloned();
+    let mut moved: Vec<(String, String)> = Vec::new();
+    for f in graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+        let Class::Unconfirmed { value } = &f.class else { continue };
+        let Some(name) = key_of(&f.loc) else { continue };
+        let held = value.clone();
+        if look(&name).is_some_and(|stored| stored == held) {
+            f.class = Class::Minted { name: name.clone() };
+            moved.push((name, held));
+        }
+    }
+    moved
 }
 
 /// Moves the header values seen once with no source out of the graph, for the session jar to keep. Such a value is
@@ -1336,6 +1374,63 @@ pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)
 #[cfg(test)]
 mod session_header_tests {
     use super::*;
+
+    /// A header the page fills from a cookie the browser holds under the same name is the session's: the jar carries
+    /// the walk's cookies, so replay sends it, and the route needs no page boot for it. A header of that name with a
+    /// value no cookie holds is still the page's.
+    #[test]
+    fn a_header_a_cookie_holds_is_the_sessions() {
+        let call = |held: &str| Exchange {
+            method: "POST".into(),
+            url: "https://www.example.com/api/search".parse().unwrap(),
+            request_headers: vec![("cookie".into(), "x-detected-locale=en-GB-7; other=1".into()), ("x-detected-locale".into(), held.into())],
+            request_body: Some("{}".into()),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{\"ok\":true}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        // A value of six characters or more is the only kind a source is looked for: `en-GB` is a plain setting of the
+        // call's, like `page=2`, and never needed one. The rule is about values a site's cookie actually held.
+        let graph = build(&[Trace { exchanges: vec![call("en-GB-7")], inputs: vec![] }], |e| e.url.path() == "/api/search").expect("a graph");
+        let field = graph.steps.iter().flat_map(|s| &s.fields).find(|f| matches!(&f.loc, Loc::Header(h) if h == "x-detected-locale")).expect("the header is a field");
+        assert!(matches!(field.class, Class::Minted { ref name } if name == "x-detected-locale"), "{:?}", field.class);
+
+        let graph = build(&[Trace { exchanges: vec![call("fr-FR-9")], inputs: vec![] }], |e| e.url.path() == "/api/search").expect("a graph");
+        let field = graph.steps.iter().flat_map(|s| &s.fields).find(|f| matches!(&f.loc, Loc::Header(h) if h == "x-detected-locale")).expect("the header is a field");
+        assert!(matches!(field.class, Class::Unconfirmed { .. }), "a value no cookie holds is the page's: {:?}", field.class);
+    }
+
+    /// A value the page kept in its storage under the same name a request sends is the session's too: the page read
+    /// that storage, and the jar carries what it read. A name the page did not keep is still the page's.
+    #[test]
+    fn a_value_the_page_kept_in_its_storage_is_the_sessions() {
+        let call = |recs: &str| Exchange {
+            method: "POST".into(),
+            url: "https://www.example.com/api/search".parse().unwrap(),
+            request_headers: vec![("x-recs-primary-location".into(), recs.into())],
+            request_body: Some("{}".into()),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{\"ok\":true}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        let mut graph = build(&[Trace { exchanges: vec![call("114188912")], inputs: vec![] }], |e| e.url.path() == "/api/search").expect("a graph");
+        let mut storage = crate::sandbox::Storage::default();
+        storage.local.insert("x-recs-primary-location".into(), "114188912".into());
+        assert_eq!(session_storage(&mut graph, &storage), vec![("x-recs-primary-location".to_string(), "114188912".to_string())]);
+        let field = graph.steps.iter().flat_map(|s| &s.fields).find(|f| matches!(&f.loc, Loc::Header(h) if h == "x-recs-primary-location")).expect("the header is a field");
+        assert!(matches!(field.class, Class::Minted { .. }), "{:?}", field.class);
+
+        let mut graph = build(&[Trace { exchanges: vec![call("114188912")], inputs: vec![] }], |e| e.url.path() == "/api/search").expect("a graph");
+        let mut other = crate::sandbox::Storage::default();
+        other.local.insert("x-recs-primary-location".into(), "999999999".into());
+        assert!(session_storage(&mut graph, &other).is_empty());
+    }
 
     /// A header whose value changed between the walk's requests is the page's to compute (a signature), and stays in
     /// the graph: a per-call value frozen into the jar is a stale signature. One whose value held is the session's.
