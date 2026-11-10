@@ -77,6 +77,12 @@ print(node.whoami())   # Whoami(agent=..., address=..., node=...)
 `UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeout` is in seconds (`do` may walk a page, which can take a
 minute). The client is synchronous; in async code, wrap calls in `asyncio.to_thread`.
 
+Before every request that carries a token, the client asks what listens at `base_url` to prove it is the node the token
+is for (`GET /v1/node/proof` with a fresh challenge and the token's key, never the token). A listener that can't (a
+process that took the node's port while it was away, or a node that no longer holds the token) gets nothing, and the
+request raises `AuthenticationError` saying the token wasn't sent. `UnbrowseOwner` does the same with the owner's
+token.
+
 ## Say what you want
 
 ```python
@@ -370,7 +376,7 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `judge(route_id, verdict, url=None, why=None, what=None, fields=None)` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
 | `report(kind, summary, expected, got, route_id=None, goal=None, url=None, tool=None, error=None)` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
-| `mcp_server()` | `POST /mcp` |
+| `mcp_server()` | `GET /v1/node/proof`, then `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
 ## Develop

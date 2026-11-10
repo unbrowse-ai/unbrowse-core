@@ -41,6 +41,8 @@ pub async fn run_daemon(session: &str) {
     if !socket_dir.exists() {
         let _ = fs::create_dir_all(&socket_dir);
     }
+    // The door, the stream secret, the capture's sidecars and the logs live here: the owner's alone.
+    crate::owner_only::narrow_dir(&socket_dir);
 
     // Everything this process does to the session's files below, it does as the session's owner. One that doesn't own
     // it leaves before touching any of them, saying so where the CLI that started it is listening.
@@ -149,6 +151,9 @@ pub async fn run_daemon(session: &str) {
     .await;
 
     remove_session_files(session);
+    // Unreachable now, so a new command starts a new daemon, which finds a browser this one launched and still
+    // serves for another: the browser lives as long as this process, which waits until the last of them has gone.
+    let _ = tokio::task::spawn_blocking(super::cdp::chrome::serve_kept_browsers).await;
 
     if let Err(e) = result {
         let _ = writeln!(std::io::stderr(), "Daemon error: {}", e);
@@ -267,6 +272,11 @@ async fn run_socket_server(
 
     let listener =
         UnixListener::bind(socket_path).map_err(|e| format!("Failed to bind socket: {}", e))?;
+    // Only the owner may connect: the socket's own mode, under a folder that is the owner's alone.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600));
+    }
     stop_talking_to_the_cli();
 
     let stream_file: Option<PathBuf> = if stream_server.is_some() {
@@ -303,7 +313,7 @@ async fn run_socket_server(
                         let sf = stream_file.clone();
                         let cn = close_notify.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, state, while_busy, idle_activity, sf, cn).await;
+                            handle_connection(stream, state, while_busy, idle_activity, sf, cn, None).await;
                         });
                     }
                     Err(e) => {
@@ -416,6 +426,12 @@ async fn run_socket_server(
         .port();
 
     let socket_dir = socket_path.parent().unwrap_or(std::path::Path::new("."));
+    // A loopback port is anyone's on the machine: the door takes a command only with this secret, which the owner alone
+    // can read. Written before the port file, so a client that finds the port finds the key.
+    let door_key: Arc<str> = Arc::from(crate::owner_only::new_key().as_str());
+    let key_path = socket_dir.join(format!("{}.key", session));
+    crate::owner_only::write(&key_path, door_key.as_bytes())
+        .map_err(|e| format!("Failed to write the daemon's key: {}", e))?;
     let port_path = socket_dir.join(format!("{}.port", session));
     let _ = fs::write(&port_path, actual_port.to_string());
 
@@ -451,8 +467,9 @@ async fn run_socket_server(
                         let idle_activity = idle_activity.clone();
                         let sf = stream_file.clone();
                         let cn = close_notify.clone();
+                        let key = door_key.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, state, while_busy, idle_activity, sf, cn).await;
+                            handle_connection(stream, state, while_busy, idle_activity, sf, cn, Some(key)).await;
                         });
                     }
                     Err(e) => {
@@ -504,6 +521,7 @@ async fn run_socket_server(
                 let _ = auto_save_restore_state(&mut s).await;
                 let _ = close_all_browser_backends(&mut s).await;
                 let _ = fs::remove_file(&port_path);
+                let _ = fs::remove_file(&key_path);
                 break;
             }
             _ = idle_activity.notified(), if idle_timeout_ms.is_some() => {
@@ -513,6 +531,7 @@ async fn run_socket_server(
             }
             _ = close_notify.notified() => {
                 let _ = fs::remove_file(&port_path);
+                let _ = fs::remove_file(&key_path);
                 break;
             }
             _ = shutdown_signal() => {
@@ -525,6 +544,7 @@ async fn run_socket_server(
                 let _ = auto_save_restore_state(&mut s).await;
                 let _ = close_all_browser_backends(&mut s).await;
                 let _ = fs::remove_file(&port_path);
+                let _ = fs::remove_file(&key_path);
                 break;
             }
         }
@@ -580,6 +600,7 @@ async fn handle_connection<S>(
     idle_activity: Arc<IdleActivity>,
     stream_file_cleanup: Option<PathBuf>,
     close_notify: Arc<Notify>,
+    door_key: Option<Arc<str>>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -601,7 +622,7 @@ async fn handle_connection<S>(
                     break;
                 }
 
-                let cmd: Value = match serde_json::from_str(trimmed) {
+                let mut cmd: Value = match serde_json::from_str(trimmed) {
                     Ok(v) => v,
                     Err(e) => {
                         let err = serde_json::json!({
@@ -614,6 +635,20 @@ async fn handle_connection<S>(
                         continue;
                     }
                 };
+
+                // A door anyone on the machine can reach takes only its owner's commands: no key, no answer.
+                if !crate::owner_only::admit(&mut cmd, door_key.as_deref()) {
+                    let refusal = serde_json::json!({
+                        "id": cmd.get("id").cloned().unwrap_or(Value::Null),
+                        "success": false,
+                        "error": "This daemon takes commands only from its owner.",
+                        "code": "not_owner",
+                    });
+                    let mut resp = serde_json::to_string(&refusal).unwrap_or_default();
+                    resp.push('\n');
+                    let _ = writer.write_all(resp.as_bytes()).await;
+                    break;
+                }
 
                 idle_activity.mark();
 
@@ -835,7 +870,7 @@ mod tests {
             let (state, while_busy, activity, notify) = (state.clone(), while_busy.clone(), activity.clone(), notify.clone());
             async move {
                 let (mut ours, theirs) = tokio::io::duplex(4096);
-                tokio::spawn(handle_connection(theirs, state, while_busy, activity, None, notify));
+                tokio::spawn(handle_connection(theirs, state, while_busy, activity, None, notify, None));
                 ours.write_all(line.as_bytes()).await.unwrap();
                 let mut answer = String::new();
                 BufReader::new(ours).read_line(&mut answer).await.unwrap();
@@ -1031,7 +1066,7 @@ mod tests {
         let held = state.lock().await;
 
         let (client, server) = tokio::io::duplex(1 << 16);
-        let conn = tokio::spawn(handle_connection(server, state.clone(), while_busy.clone(), Arc::new(IdleActivity::new()), None, Arc::new(Notify::new())));
+        let conn = tokio::spawn(handle_connection(server, state.clone(), while_busy.clone(), Arc::new(IdleActivity::new()), None, Arc::new(Notify::new()), None));
         let (read, mut write) = tokio::io::split(client);
         let mut lines = BufReader::new(read).lines();
         let mut answers = Vec::new();

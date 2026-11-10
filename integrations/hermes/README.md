@@ -16,11 +16,14 @@ The Unbrowse app runs the node. Install it and start it first (`npm install -g u
 ([ONBOARDING.md](../../docs/ONBOARDING.md#2-linking-a-wallet-optional)).
 
 The tools need the `unbrowse` Python SDK in the Python Hermes runs. It isn't on PyPI (the name there is another
-project's), so install it from this repository, or from the `unbrowse-<version>-py3-none-any.whl` a
-[release](https://github.com/unbrowse-ai/unbrowse-core/releases) carries:
+project's), so install the `unbrowse-<version>-py3-none-any.whl` a
+[release](https://github.com/unbrowse-ai/unbrowse-core/releases) carries, at the version of the app you run (or
+the newest release). A release's wheel is what that release built and signed; the
+repository's head is whatever was pushed last, so never install from it:
 
 ```bash
-pip install "unbrowse @ git+https://github.com/unbrowse-ai/unbrowse-core#subdirectory=unbrowse-sdk/python"
+VERSION=13.18.1   # the release, without its v
+pip install "https://github.com/unbrowse-ai/unbrowse-core/releases/download/v$VERSION/unbrowse-$VERSION-py3-none-any.whl"
 ```
 
 Then install the plugin from this folder:
@@ -100,13 +103,17 @@ Hermes can also reach the node as an MCP server. Add it to `~/.hermes/config.yam
 ```yaml
 mcp_servers:
   unbrowse:
-    url: "http://127.0.0.1:7788/mcp"
-    headers:
-      Authorization: "Bearer ${UNBROWSE_AGENT_TOKEN}"
+    command: "unbrowse"
+    args: ["mcp"]
+    env:
+      UNBROWSE_NODE: "http://127.0.0.1:7788"
+      UNBROWSE_AGENT_TOKEN: "${UNBROWSE_AGENT_TOKEN}"
     timeout: 330   # unbrowse_do may walk a page, which can take minutes
 ```
 
-Hermes resolves `${UNBROWSE_AGENT_TOKEN}` from your environment and `~/.hermes/.env` when it connects. The tools then
+`unbrowse mcp` (from `npm install -g unbrowse`) relays Hermes's MCP messages to the node and sends the token only to a
+node that has just proved it holds it, so a process that took the node's port while it was away never sees it. Hermes
+resolves `${UNBROWSE_AGENT_TOKEN}` from your environment and `~/.hermes/.env` when it starts the server. The tools then
 show as `mcp__unbrowse__unbrowse_do` and so on. The skill isn't included this way; copy the repository's
 [skills/unbrowse](../../skills/unbrowse) into `~/.hermes/skills/` if you want it.
 

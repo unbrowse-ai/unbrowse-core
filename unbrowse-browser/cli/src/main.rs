@@ -9,6 +9,7 @@ mod install;
 mod mcp;
 mod native;
 mod output;
+mod owner_only;
 mod plugins;
 mod read;
 mod skills;

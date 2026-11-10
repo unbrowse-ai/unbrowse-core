@@ -6477,27 +6477,52 @@ async fn handle_inspect(state: &mut DaemonState) -> Result<Value, String> {
     let proxy_handle = mgr.client.inspect_handle();
 
     let server = InspectServer::start(proxy_handle, target_id, chrome_hp).await?;
-    let url = server.url();
-    open_url_in_browser(&url);
+    let url = if mgr.debugger_serves_http() {
+        let url = server.url();
+        open_url_in_browser(&url);
+        url
+    } else {
+        // A browser this daemon launched keeps its debugger on a pipe, with no HTTP server to serve DevTools from:
+        // DevTools opens as a tab of that browser, from the copy it carries.
+        let url = server.frontend_in_browser();
+        mgr.client
+            .send_command("Target.createTarget", Some(json!({ "url": url })), None)
+            .await?;
+        url
+    };
 
     state.inspect_server = Some(server);
     Ok(json!({ "opened": true, "url": url }))
 }
 
+/// The program that opens `url` in the owner's browser, and its arguments: the URL is one argument, never a line a
+/// shell reads, so nothing in it (an `&`, a quote) is taken as a command. Only an http(s) URL is opened.
+fn url_opener(url: &str) -> Option<(&'static str, Vec<String>)> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let url = parsed.to_string();
+    if cfg!(target_os = "macos") {
+        Some(("open", vec![url]))
+    } else if cfg!(target_os = "windows") {
+        // `cmd /c start` splits its line at `&`; the URL protocol handler takes the URL as given.
+        Some(("rundll32.exe", vec!["url.dll,FileProtocolHandler".to_string(), url]))
+    } else if cfg!(target_os = "linux") {
+        Some(("xdg-open", vec![url]))
+    } else {
+        None
+    }
+}
+
 fn open_url_in_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(target_os = "linux")]
-    let result = std::process::Command::new("xdg-open").arg(url).spawn();
-    #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("cmd")
-        .args(["/c", "start", "", url])
-        .spawn();
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let result: Result<std::process::Child, std::io::Error> = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "unsupported platform",
-    ));
+    let result = match url_opener(url) {
+        Some((program, args)) => std::process::Command::new(program).args(args).spawn().map(drop),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "not an http(s) URL, or no opener on this platform",
+        )),
+    };
     if let Err(e) = result {
         let _ = writeln!(std::io::stderr(), "[inspect] Failed to open browser: {}", e);
     }
@@ -20699,5 +20724,24 @@ mod redirect_tests {
         assert!(drained.har_finished_requests.iter().any(|(id, _)| id == &post.request_id), "it is queued for the log");
         let landed = state.har_entries.iter().find(|e| e.url.ends_with("/secure")).unwrap();
         assert_eq!((landed.request_id.as_str(), landed.status), ("1", None), "the page it lands on carries on under the request's id");
+    }
+}
+
+#[cfg(test)]
+mod url_opener_tests {
+    use super::url_opener;
+
+    #[test]
+    fn a_url_with_ampersands_reaches_the_opener_whole() {
+        let url = "http://127.0.0.1:9/ab12?ws=127.0.0.1:9/ws/x&nonce=1&calc=1\"&x";
+        let (program, args) = url_opener(url).expect("an http URL opens");
+        assert!(!matches!(program, "cmd" | "cmd.exe" | "sh" | "bash" | "powershell"), "no shell reads it: {program}");
+        let last = args.last().unwrap();
+        assert!(last.contains("&nonce=1&calc=1"), "{last}");
+        assert_eq!(args.iter().filter(|a| a.contains("127.0.0.1")).count(), 1, "the URL is one argument: {args:?}");
+        // Nothing but a web address is handed to the opener.
+        assert!(url_opener("file:///etc/passwd").is_none());
+        assert!(url_opener("-a Calculator").is_none());
+        assert!(url_opener("javascript:alert(1)").is_none());
     }
 }

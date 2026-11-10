@@ -23,6 +23,9 @@ TOKEN = "-".join(["stub", "agent", format(int(time.time()), "x")])
 
 STUB = f"""#!{sys.executable}
 import json, os, signal, sys, threading, time
+from urllib.parse import parse_qs, urlparse
+sys.path.insert(0, {str(Path(__file__).resolve().parent.parent / "src")!r})
+from unbrowse._proof import node_proof, token_key
 from http.server import BaseHTTPRequestHandler, HTTPServer
 home = os.environ["UNBROWSE_HOME"]
 os.makedirs(home, exist_ok=True)
@@ -40,7 +43,11 @@ log("started " + os.environ.get("UNBROWSE_BROWSER", ""))
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/v1/node/proof"):
-            return self.send(200, {{"address": "0x1", "signature": "0x2", "agents": []}})
+            q = parse_qs(urlparse(self.path).query)
+            token = os.environ["STUB_TOKEN"]
+            mine = q.get("key") == [token_key(token)]
+            proof = node_proof(token, int(os.environ["UNBROWSE_PORT"]), bytes.fromhex(q["challenge"][0])) if mine else None
+            return self.send(200, {{"agents": [proof] if proof else []}})
         if self.path == "/die":
             os._exit(1)  # the node crashing
         if self.headers.get("authorization") != "Bearer " + os.environ["STUB_TOKEN"]:

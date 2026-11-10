@@ -1,4 +1,5 @@
 import { DEFAULT_PORT, ERRORS } from "./generated.js";
+import { answerHolds, hex, nodeProof, portOf, tokenKey } from "./proof.js";
 
 export const DEFAULT_NODE = `http://127.0.0.1:${DEFAULT_PORT}`;
 
@@ -113,24 +114,60 @@ export type Line = {
   fetch: typeof globalThis.fetch;
 };
 
+/** Keeps the fields that hold a token out of what a log shows of `obj` (`console.log`, `util.inspect`) and out of
+ * `JSON.stringify`: TypeScript's `private` is gone at run time. */
+export function keepOutOfLogs(obj: object, ...fields: string[]): void {
+  for (const f of fields) Object.defineProperty(obj, f, { enumerable: false, writable: true, configurable: true });
+}
+
 export function trimBase(url: string): string {
   return url.replace(/\/+$/, "");
+}
+
+/**
+ * Asks what listens at `line.baseUrl` to answer a fresh challenge with `token` before the token goes there: only the
+ * node the token is for can (`/v1/node/proof`), so a process that took the node's port while it was away never sees
+ * the token. Asked before every request that carries one, so a listener that changed between two requests is caught.
+ */
+export async function proveNode(line: Line, token: string, timeoutMs: number): Promise<void> {
+  const port = portOf(line.baseUrl);
+  // From here the token isn't accepted, as a 401 says: the listener isn't the node it is for, or the node no longer
+  // holds it (revoked, expired, an owner token from before a restart). Which, a client can't tell, and needn't.
+  const refused = (why: string) => errorFor(`${why}; the token wasn't sent`, 401, "unauthorized");
+  if (port === undefined) throw refused(`the node's address (${line.baseUrl || "this page's origin"}) names no port to prove`);
+  const challenge = globalThis.crypto.getRandomValues(new Uint8Array(32));
+  const timeout = timeoutMs > 0 ? AbortSignal.timeout(Math.min(timeoutMs, 30_000)) : AbortSignal.timeout(30_000);
+  let answer: unknown;
+  try {
+    const res = await line.fetch(`${line.baseUrl}/v1/node/proof?challenge=${hex(challenge)}&key=${tokenKey(token)}`, { signal: timeout });
+    answer = await res.json().catch(() => undefined);
+  } catch (e) {
+    if (timeout.aborted) throw errorFor(`the node didn't answer within ${timeoutMs} ms`, 0, "timeout");
+    throw errorFor(`couldn't reach the node at ${line.baseUrl}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
+  }
+  if (!answerHolds(answer, nodeProof(token, port, challenge))) {
+    throw refused(`what answers at ${line.baseUrl} couldn't prove it is the node this token is for (or the node no longer holds the token)`);
+  }
 }
 
 /**
  * One request to the node. Answers are JSON unless `raw`, which hands back the response itself. `timeoutMs` 0 waits
  * as long as the caller's signal lets it (a stream of events).
  */
-export async function send(line: Line, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number } = {}): Promise<any> {
+export async function send(line: Line, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number; headers?: Record<string, string> } = {}): Promise<any> {
   const limit = opts.timeoutMs ?? line.timeoutMs;
   const timeout = limit > 0 ? AbortSignal.timeout(limit) : undefined;
   const signals = [opts.signal, timeout].filter((s): s is AbortSignal => !!s);
+  // The token goes only to a listener that has just proved it is the node the token is for.
+  const token = line.token;
+  if (token) await proveNode(line, token, limit);
   let res: Response;
   try {
     res = await line.fetch(`${line.baseUrl}${path}`, {
       method,
       headers: {
-        ...(line.token && { authorization: `Bearer ${line.token}` }),
+        ...opts.headers,
+        ...(token && { authorization: `Bearer ${token}` }),
         ...(opts.body !== undefined && { "content-type": "application/json" }),
         ...(opts.accept && { accept: opts.accept }),
       },

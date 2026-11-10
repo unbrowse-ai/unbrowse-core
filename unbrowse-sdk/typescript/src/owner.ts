@@ -1,4 +1,4 @@
-import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, type Line } from "./http.js";
+import { DEFAULT_NODE, UnbrowseError, errorFor, env, keepOutOfLogs, send, trimBase, type Line } from "./http.js";
 import { BOUNTY_UNIT, CALL_WAIT_MS, OwnerCommands, type BountyDone } from "./generated.js";
 
 export { BOUNTY_UNIT };
@@ -186,6 +186,7 @@ export class UnbrowseOwner extends OwnerCommands {
       timeoutMs: opts.timeoutMs ?? CALL_WAIT_MS,
       fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
     };
+    keepOutOfLogs(this, "line");
   }
 
   /** Any owner command by name, with its arguments as the node takes them: `command("activity", { limit: 50 })`. */

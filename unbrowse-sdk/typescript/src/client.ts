@@ -1,7 +1,7 @@
 import { Browser, type BrowserOptions } from "./browser.js";
 import { CALL_WAIT_MS, primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
 import type * as W from "./generated.js";
-import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
+import { DEFAULT_NODE, errorFor, env, keepOutOfLogs, proveNode, send, trimBase, type Line } from "./http.js";
 import type { StartOptions } from "./start.js";
 import type { LinkPreview, BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
@@ -168,6 +168,7 @@ export class UnbrowseNode {
     const { autoStart, baseUrl, ...rest } = opts;
     const named = baseUrl ?? env("UNBROWSE_NODE");
     this.autoStart = autoStart ? { ...rest, ...(named && { baseUrl: named }), ...(typeof autoStart === "object" ? autoStart : {}) } : null;
+    keepOutOfLogs(this, "line", "autoStart");
   }
 
   /**
@@ -546,9 +547,14 @@ export class UnbrowseNode {
   /**
    * The node as an MCP server (Streamable HTTP), for agent frameworks that take one: tools `unbrowse_do`,
    * `unbrowse_browse`, `unbrowse_search`, `unbrowse_call` and `unbrowse_report`. Carries the token: keep it out of logs.
+   * The node is asked to prove itself first, so the token is handed out only for the node it is for. The framework
+   * connects later without that check: hand it the config just before it connects.
    */
-  mcpServer(): { type: "http"; url: string; headers: Record<string, string> } {
-    if (!this.line.token) throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
-    return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: `Bearer ${this.line.token}` } };
+  async mcpServer(): Promise<{ type: "http"; url: string; headers: Record<string, string> }> {
+    await this.ensureStarted();
+    const token = this.line.token;
+    if (!token) throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
+    await proveNode(this.line, token, this.line.timeoutMs);
+    return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: `Bearer ${token}` } };
   }
 }

@@ -82,6 +82,12 @@ console.log(await node.whoami()); // { agent, address, node }
 `UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeoutMs` to 330 000 (`do` may walk a page, which can take a
 minute).
 
+Before every request that carries a token, the client asks what listens at `baseUrl` to prove it is the node the token
+is for (`GET /v1/node/proof` with a fresh challenge and the token's key, never the token). A listener that can't (a
+process that took the node's port while it was away, or a node that no longer holds the token) gets nothing, and the
+request fails with `AuthenticationError` saying the token wasn't sent. The owner's client does the same with the
+owner's token.
+
 ## Say what you want
 
 ```ts
@@ -305,7 +311,7 @@ The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbr
 `unbrowse_call`. `mcpServer()` returns the config agent frameworks take:
 
 ```ts
-node.mcpServer(); // { type: "http", url: "http://127.0.0.1:7788/mcp", headers: { Authorization: "Bearer …" } }
+await node.mcpServer(); // { type: "http", url: "http://127.0.0.1:7788/mcp", headers: { Authorization: "Bearer …" } }
 ```
 
 It carries the token: keep it out of logs. For Claude Code, `unb connect` registers the node without the token ever
@@ -423,7 +429,7 @@ bodies use the API's snake case; results come back camel-cased.
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `judge({ routeId, verdict, url?, why?, what?, fields? })` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
 | `report({ kind, summary, expected, got, ... })` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
-| `mcpServer()` | `POST /mcp` |
+| `mcpServer()` | `GET /v1/node/proof`, then `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
 ## Develop

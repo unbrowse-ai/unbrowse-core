@@ -3,6 +3,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { nodeProof, tokenKey } from "unbrowse";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -19,6 +20,14 @@ delete process.env.UNBROWSE_NODE;
 delete process.env.UNBROWSE_AGENT_TOKEN;
 
 const TOKEN = "agent-token";
+
+/** The node's answer to `/v1/node/proof`: the proof for TOKEN when the asker names its key. */
+function proofAnswer(url, port) {
+  const u = new URL(url, "http://x");
+  if (u.pathname !== "/v1/node/proof") return undefined;
+  const challenge = Uint8Array.from(u.searchParams.get("challenge")?.match(/../g) ?? [], (b) => parseInt(b, 16));
+  return { agents: u.searchParams.get("key") === tokenKey(TOKEN) ? [nodeProof(TOKEN, port, challenge)] : [] };
+}
 const seen = [];
 let server;
 let base;
@@ -52,6 +61,12 @@ before(async () => {
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       const body = raw ? JSON.parse(raw) : undefined;
+      // The SDK asks the node to prove it holds the token before the token goes: not a request the plugin made.
+      const proof = proofAnswer(req.url, server.address().port);
+      if (proof) {
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify(proof));
+      }
       seen.push({ method: req.method, url: req.url, headers: req.headers, body });
       const [status, json] = answer(req, body);
       res.writeHead(status, { "content-type": "application/json" });

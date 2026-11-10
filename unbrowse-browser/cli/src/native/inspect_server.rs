@@ -86,6 +86,15 @@ impl InspectServer {
         format!("http://127.0.0.1:{}/{}", self.port, self.token)
     }
 
+    /// The DevTools frontend a browser carries, pointed at this proxy: for a browser whose debugger is on a pipe, which
+    /// serves no frontend over HTTP. Only that browser opens it.
+    pub fn frontend_in_browser(&self) -> String {
+        format!(
+            "devtools://devtools/bundled/devtools_app.html?ws=127.0.0.1:{}/ws/{}",
+            self.port, self.token
+        )
+    }
+
     pub fn shutdown(self) {
         self._handle.abort();
     }
