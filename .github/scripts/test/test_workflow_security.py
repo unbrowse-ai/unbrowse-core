@@ -14,6 +14,8 @@ class WorkflowSecurityTest(unittest.TestCase):
                 continue
             # Across all secret-bearing jobs, no checkout or command may select a PR head/ref.
             self.assertNotRegex(text, r"(?i)pull_request\.head|refs/pull/|github\.event\.pull_request\.head")
+            if "pull_request:" in text:
+                self.assertIn("github.event_name != 'pull_request'", text, f"{workflow} must keep its secret-bearing step off PR runs")
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
         self.assertIn("branches: [staging]", qa)
         self.assertNotIn("pull_request:", qa)
