@@ -2,10 +2,13 @@
 
 ## Identity
 
-In the papers a participant is a **wallet**, not a machine. One wallet owns a person's nodes, agent keys, bond and
-earnings, and registers exactly one **ERC-8004** identity on Arc. The identity's on-chain metadata names its nodes'
+In the design a participant is a **wallet**, not a machine. One wallet owns a person's nodes, agent keys, route coins
+and earnings, and registers exactly one **ERC-8004** identity on Arc. The identity's on-chain metadata names its nodes'
 peer IDs and addresses, so other nodes can find them and check who they are. There are no accounts, passwords or user
-database; any wallet will do (spec §1.2, R1.12 to R1.15).
+database; any wallet will do (spec §1.2, R1.12 to R1.15). The node joins on its own wallet, with no sign-in, and
+needs a few cents of USDC on Arc once, to register. Each passed fetch then buys and stakes the route's coin for that
+wallet; it buys, stakes or sells more only when its owner asks ([Payments and UNB](payments-and-unb.md#route-coins)).
+Rule names are those of the current spec, `protocol/spec/` in unbrowse-papers.
 
 The node's **root key** is the seed of everything else secret: agent keys, the vault key and derived passwords are all
 computed from it, so nothing per agent or per site has to be stored or backed up. It lives in the system's keystore
@@ -55,7 +58,8 @@ also serves other nodes and joins a peer network should not hold every account y
   (`app/src/erc8004.rs` `ensure`, `publish`); peers are admitted against it
   ([NETWORK.md §2](../NETWORK.md#2-who-counts-admission)).
 - Agent keys: `app/src/agents.rs`, `authorizeAgent` / `revokeAgent` on Settlement, each with a token derived from its
-  key. The key the node makes for itself is capped at 5 USDC an epoch (`agent.key_cap`, spec §76.1 item 2: 100 fetches
+  key. The contract keeps a key's expiry as a block number (`AgentKey.expiry` in `LeanSettlement.sol`), as R1.20 has
+  it; the node keeps it as a date (`Agent::expires`). The key the node makes for itself is capped at 5 USDC an epoch (`agent.key_cap`, spec §76.1 item 2: 100 fetches
   at the 0.05 maximum, so a stolen node spends at most that) for 30 days, and renewed before it runs out. The owner
   raises it under Advanced (`unbrowse-node agent cap <index> <usdc>`, the SDK's `setAgentCap` / `agent_set_cap`), and
   the node keeps the owner's cap at every renewal. A node made when the default was 100 keeps working at 100 until its
@@ -86,8 +90,13 @@ also serves other nodes and joins a peer network should not hold every account y
   Privy on Unbrowse's site, or the owner's own wallet, `app/src/link.rs`
   ([ONBOARDING.md §2](../ONBOARDING.md#2-linking-a-wallet-optional)).
 
-**Differs from the papers.**
+**Differs from the design.**
 
+- **The wallet holds a bond, not route coins.** The contracts still run the earlier economy: a wallet that lists owes
+  one UNB bond, filled by withholding half of its claims and staked on routes (`Bond.sol` `WITHHOLD_BPS`,
+  `LeanSettlement.sol` `_withhold`, `RouteStakes.sol`). Route coins are specified and modelled
+  ([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)), not built. See
+  [Payments and UNB](payments-and-unb.md#in-the-code-today).
 - **The node's key is the wallet.** The spec has the person's wallet own the identity and certify each node's peer key
   (R1.12, R1.18). In the code the node's root key is the wallet: it registers the ERC-8004 identity, holds the deposit,
   bond and earnings, and signs every write. The owner's Privy wallet only signs a link to the node, kept off chain in
@@ -105,7 +114,6 @@ also serves other nodes and joins a peer network should not hold every account y
   node's own deposit, as before.
 - **The keystore, not a passkey, unlocks the root.** The spec derives agent keys from a root the user's passkey unlocks
   (R1.23).
-- **Key expiry is in unix seconds**, not blocks (R1.20; `Agent::expires`, `AgentKey.expiry` in `LeanSettlement.sol`).
 - **The website signs in with Privy**, or the owner signs the same plain message with a wallet of their own
   (`link_wallet`), not with Sign-In with Ethereum (R1.19).
 

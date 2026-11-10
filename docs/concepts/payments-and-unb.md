@@ -1,29 +1,38 @@
 # Payments and UNB
 
-> **Status, 11 November 2026.** This page describes the contracts and node as they are built and deployed: the
-> five-way fee split, the entry bond and the route pool. A route-coin design is proposed to replace that economy
-> (unbrowse-papers PR 105; modelled in Quint in [`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)).
-> It is not adopted and nothing here implements it. `papers/` in this repository is a copy of the papers as merged, so
-> it changes only when that PR merges.
+> **Status, 11 November 2026.** The design changed on 10 November 2026 to **route coins**, and the first part of this
+> page describes them. The contracts and the node have not been rebuilt for route coins. They still run the earlier
+> economy: the five-way fee split, the entry bond and the route pool. The last section, "In the code today", says what
+> is built. Route coins are specified in unbrowse-papers PR 105 and modelled in Quint in
+> [`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md), and nothing here implements them yet.
 
 Agents pay for routes in dollars (USDC, a dollar stablecoin), never in UNB. UNB is a fixed-supply token with three jobs
-in the papers: the bond a wallet that lists routes owes, the currency bounties pay builders in, and what a share of
-every fee buys and burns. Paying for use in dollars and for growth in UNB is the subject of
-[*Two Currencies for a Commons*](../../papers/economy.md); every number below is a parameter in Annex A of
-[the protocol](../../papers/protocol.md), which wins where this page and it disagree about the design. For what runs,
-the code wins, and the last section says where they differ.
+in the design: each route's coin trades against it, bounties are posted in it, and a share of every fee buys it and
+burns it. The money is the subject of [*Paying for the Map*](../../papers/economy.md). The copy in `papers/` is the
+earlier draft, from before route coins, until unbrowse-papers PR 105 merges; rule names on this page (R4.1,
+`coin.split`) are those of the current spec, `protocol/spec/` in unbrowse-papers, which wins where this page and it
+disagree about the design. For what runs, the code wins, and the last section says where they differ.
 
 ## Who pays, and in what
 
-A fetch costs what its contributor charges, in USDC. The client suggests **$0.01** a fetch; each contributor sets its
-own price (R3.30, R3.33). Each fee splits **55%** to the contributor, **30%** to the website's escrow, **5%** to the
-node that served the body, **5%** to the platform, and **5%** buys UNB and destroys it (R4.1). Of the contributor's 55%,
-**70%** goes to the entry that served and **30%** to the pool of its route, shared among the UNB staked there; with no
-stake counting on the route, the entry gets all 55% (R6.25). Search is free, running a
-route is free, and nothing is converted on the payment path: no price feed sits on it (R3.29, R3.34).
+Nobody sets a central price. Each contributor sets the price of its own entry in USDC, and the only floor is USDC's
+smallest unit, $0.000001. The client suggests no price; entries that work equally well compete on it (R3.30, R3.33). A
+site that has proved its domain may set a floor for its own routes (R4.17). A node never pays more than its owner's
+maximum for one fetch (R3.3).
 
-The windows explain the bond and verifying where their controls are (Wallet: Your bond; Settings: Earn from routes I
-use), and show earnings by source: from your routes, from verifying and from serving ([MONEY.md](../MONEY.md)).
+A node pays **once** when it fetches a route version. It keeps the body and reuses it with no new payment while that
+version works (R3.12). Search is free, running a route is free, and no price feed sits on the payment path (R3.29,
+R3.34).
+
+Each passed fee splits three ways (R4.1):
+
+| Share | Goes to |
+|---|---|
+| **65%** | the **route**: it pays the coins already staked on the route, and buys the route's coin for the payer with the rest |
+| **30%** | the **website's** escrow, claimed by proving the domain |
+| **5%** and rounding | buys UNB and **burns** it |
+
+The node that served the body and the platform take no share of a fee. There are no skill fees and no execute prices.
 
 Payments are off chain until claimed. The owner deposits USDC and authorises each agent key with a cap per epoch and an
 expiry. Each paid fetch adds a line to the agent's running **voucher**, a message its key signs. Each payee later
@@ -33,103 +42,117 @@ is 24 hours.
 ## When a use fails
 
 The caller's client checks each answer mechanically (status, final host, answer shape) and signs the result into the
-line (R3.17). In the papers nobody is paid for a failure, but what a failure costs the caller depends on its record.
-A caller with the **refund right** (at least 20 paid uses, on 3 sites, over 2 epochs, with at most 25% marked failed)
-pays in full only for uses that passed; a failed one costs it only the serving share, which is burned. A caller without
-that record pays for what it fetched, passed or failed (R4.20 to R4.24). Each voucher carries its count of lines and
-passed lines, so every payer's failure rate is public, and servers may refuse the right to a payer whose estimated
-false-fail rate is high (R3.13, R4.27).
+line (R3.17). A failed line pays nobody and costs its payer nothing while the payer is within the **free-failure cap**:
+its failed lines over the last 30 epochs are at most 25% of its paid lines, or of 20 lines if it has fewer. So a fresh
+payer fails for free at most 5 times before its 20th paid line. Beyond the cap a failed line pays as a passed one
+(R4.20, R4.22). The contract counts paid lines from what is claimed, never from what a voucher says, so a payer can't
+buy free failures by signing a count (R4.21). Each voucher carries its count of lines and passed lines, so every
+payer's failure rate is public, and servers may refuse a payer whose estimated false-fail rate is above 10% (R3.13,
+R4.27).
 
-## The bond
+## Route coins
 
-A wallet that lists routes has **one refundable bond** in UNB, covering every key, node and entry it has. Callers bond
-nothing (R6.1).
+### One coin per entry
 
-- **It is stake, with no price.** The bond is exactly the UNB the wallet has staked on routes, all of it the wallet's own,
-  stake cooling off a route included. It starts at zero; there is no bond price, floor, join price or base price (spec §85,
-  which retired R6.4 to R6.7, R6.10 and R6.20).
-- **Filling it.** Listing needs nothing up front. The builder's part of a released bounty is staked on the bounty's
-  route; **50%** of every USDC claim of a wallet that lists is withheld, swapped for UNB through the pool and staked on
-  the routes the claim's lines came from, pro rata; top-ups the wallet signs are staked on routes it names.
-  Withholding has no target, so it applies to every claim. Withheld UNB stays the wallet's, and comes back by
-  unstaking (R6.8, R6.9, R6.24).
-- **Verifiers earn a share of a route's pool.** A wallet assigns parts of its bond to any route
-  (R6.24). Each route's pool, 30% of the contributor share of every passed line claimed on it, is paid to the stake there
-  pro rata to its weight (R6.25, R6.26): stake weighs its UNB, and stake earned while the route is new (a claim's withheld
-  half, a builder's bounty part) weighs up to 12 times as much, fading with the route's paid use (spec §93, R6.38). Stake counts once the wallet verifies the route, and keeps counting until it is taken off (spec §91): its entry served a claimed
-  line another identity paid, or it paid another identity's entry there at its price and the line was claimed (a check),
-  from the epoch close after the first (R6.27, R6.29). Stake taken off cools for 30 epochs before it is free. Unassigned
-  bond earns nothing.
-- **Stake never moves a pick.** Picks and capacity follow results, never stake (R5.21); stake decides nothing but its
-  share of the pooled fees (R10.16).
-- **Capacity.** A wallet's entries take at most $2.00 of paid fees a day plus 0.2 times its clean fees to date; past that,
-  clients skip them until the next epoch (R6.12).
-- **What forfeits it.** Only provable fraud, such as two conflicting statements signed by one key, or a published body
-  holding a credential. A forfeit burns the filled bond and every claim still vesting. Claims vest for 14 epochs and are
-  never clawed back after that; bond leaves 30 epochs after it is asked for (R6.14 to R6.17).
-- **Backers.** Anyone may supply the UNB for a top-up the wallet signs; it becomes the wallet's and the contract records
-  no backer (R6.23). There is no delegation (spec §89): a holder that wants pool earnings stakes on a route itself and checks it (R6.27). Partner bonds
-  lent by the reserve retired with spec §73.
-- **It can't be sold.** An identity that changes owner counts as having left (R6.21).
+An entry is one route body, named by its hash, and it may have one coin with a fixed supply of **1,000,000,000**. An
+exact copy is the same entry and can't launch a second coin; a changed body is a new entry with its own coin
+(`coin.per-entry`). Listing is free and launches nothing. A coin launches only with a buy: the credited lister's own,
+or a bounty's (`coin.launch`).
+
+**78%** of the supply sells on a curve against UNB, and the price rises as coins are bought, so the earliest buyers pay
+least. Each curve trade pays **1%** of its UNB to the platform. A buy in the first **5 minutes** after launch also pays
+a snipe tax that starts at **50%** and falls to nothing, and the tax is burned. When the curve sells out, anyone may
+graduate the coin into a pool whose position is locked forever; whether graduation stays is open (`coin.curve`,
+`coin.snipe-tax`, `coin.graduate`).
+
+### What a fetch does
+
+1. A passed fetch pays the route's **65%** in USDC.
+2. Every coin of the fixed supply earns the same part of it. Coins staked before this epoch, by a wallet that has
+   checked the route, are paid their part in USDC.
+3. The part of every other coin (unsold on the curve, held unstaked, or staked too recently) is swapped to UNB and buys
+   the route's coin for the payer in the same transaction. The payer never handles UNB.
+4. Those coins are staked for the payer with its client's exit delay (**24 hours** by default). The payer has just seen
+   the route work, so its stake counts in the route's rank at once and earns from the next epoch.
+
+There is no lister cut: the lister earns as a staker of its own coin, like anyone. If an entry has no coin yet, or the
+part is too small to buy, the credited lister is paid it, so nothing is stranded (`coin.fetch-pays`, `coin.split`). On a
+new route almost nothing is staked, so nearly all of a fetch buys; as more of the supply is staked, more is paid out.
+
+### Staking, checks and exit
+
+- **Stake.** Coins earn only while staked, from the epoch after they were staked. Coins held unstaked earn nothing
+  (`coin.stake`).
+- **Check.** Staked coins earn only once the wallet has checked the route: it paid the route's listed price for a
+  passed call another identity served, or its own listing served a passed call another identity paid. The check is
+  recorded once and never lapses. A call a wallet pays to its own entry is never a check (`coin.check`).
+- **Exit delay.** The staker names its exit delay when it stakes. Unstaking takes that long, earning nothing, and a
+  longer delay counts for more in rank; how much is open (`rank.exit-delay`).
+- **Claim.** Earnings are USDC claims of the wallet, taken whenever it chooses (`coin.claims`).
+- **Sell.** A holder exits by selling into the curve, or into the pool once the coin has graduated. Coins never expire
+  (`coin.no-expiry`).
+
+Beyond what a fetch buys, a node buys, stakes or sells a coin only when its owner asks.
+
+### Capacity
+
+A wallet's entries take at most $2.00 of paid fees a day plus 0.2 times its clean fees to date; past that, clients
+skip them until the next epoch (R6.12). Capacity reads no price and no stake. Whether it stays now that stake earns
+from route coins is open (R6.13).
+
+## What you can lose
+
+There is no bond, no withholding, no slashing and no fraud court, and nothing can forfeit stake (`bond.none`,
+`fraud.none`). Claims are paid whole in USDC. Whether claims still vest for 14 epochs, now that no forfeit needs it, is
+open. A holder's only risk is the route's coin losing its price and its calls. A slow site, downtime or a changed page
+costs the route picks and fees.
 
 ## Bounties
 
-A bounty is a **bounty stake**: UNB a holder locks on a route that doesn't exist yet, for an intent it wants answered
-("index facebook"). This is the one bounty kind of spec §80 (papers PR lekt9/unbrowse-papers#46, merged); the reserve bounties, launch sponsorship and USDC bounties before it are retired.
+A bounty is UNB posted by anyone who needs a route that doesn't exist yet, for a site or an intent, and held by the
+bounty contract (`coin.bounty-launch`).
 
-- **Posting.** Anyone holding UNB posts any multiple of **1,000 UNB**. No fee, no deadline; stakes on one intent stack,
-  each keeping its poster (R8.1 to R8.3). There is no reserve or founder pool: the founder posts as any holder (R8.12).
-- **Reporting.** A builder names its live entry against one bounty stake. Nobody judges it. A builder holds one live
-  report per stake (R8.4).
-- **Release.** Only the poster's named call releases its stake: a passed paid call to that entry whose signed receipt
-  line names the stake and the report. The stake is released when that line is claimed. A call that names nothing
-  releases nothing, nobody else's calls count, and a declined report is never released (R8.26, R8.31, spec §84).
-- **The split** of a stake `x` (R8.9, R8.10, R8.27): the builder's part, **50%** (`bounty.builder_share`), less
-  5% of `x` burned and 5% to the platform, is staked on the reported route in the builder's name: its bond, which leaves
-  only by unstaking and which a fraud proof forfeits (R8.10, R8.11). The other **50%** goes into the poster's bond, staked
-  on that route in its name: ordinary
-  route stake, earning from the route's pool while it checks, and taken back with `unstakeFrom`.
-- **Withdrawing** an unreleased stake waits the 30-epoch unstake period; a release due inside it still pays (R8.6).
-  Reports filed before the request still owe an answer, and one batch decline answers them all. Reports filed after it
-  neither hold the withdrawal up nor can burn the stake.
-- **A failed route** (its entry goes dark, or the builder is taken down or convicted): the poster's stake still on it
-  comes back to the bounty and moves on to the next reported route the poster verifies by use (R8.5). That is a release
-  of what remains: the next builder nets 40% of it, 5% burns, 5% to the platform, the rest stays staked on the new
-  route. A 20,000 UNB stake leaves 10,000, then 5,000, 2,500, 1,250.
-- **Fraud.** A verified builder's conviction burns none of the poster's bounty stake (R8.30, owner, 2 November 2026).
-- **Self-dealing** only moves the poster's own UNB, less the 10% burn and platform: it never profits (R8.29).
-- **Respond window** (R8.28, `bounty.respond_window` 30 epochs): a poster must verify or decline (free, public) each
-  report within 30 epochs, or its whole stake burns; anyone may call the burn.
-- **The node does these steps once the owner turns them on** (`bounty auto on`; spec §88, R8.32 to R8.35, off by default
-  since the security review of 4 November 2026, and the owner answers its own reports until then, told with 3 epochs
-  left), each judged by the owner's agent: it reports a
-  listed route the agent says does an open bounty's intent (skipping posters whose public record is mostly declines:
-  `bounty.skip_min_declines` 3, `bounty.skip_decline_share` 0.8); it releases the owner's bounty when the agent uses a
-  reported route and says it does, or declines the report when it says it doesn't; and it tells the agent when a report
-  has `bounty.answer_lead` 3 epochs left, then declines what is unanswered at the window's last epoch, so a stake never
-  burns by silence. The owner switches it off with `unbrowse-node bounty auto off` or in Settings. These are client
-  rules: nothing on chain changes.
+- **A limit order.** The poster names the most it pays per coin, fees and tax included. A release buys only what fills
+  at or under that price, and what doesn't fill stays the poster's. With no limit, it buys at market
+  (`coin.bounty-limit`).
+- **Release by confirmation.** Once the poster's own paid call on an entry has passed and been claimed, the poster may
+  confirm. The release launches the entry's coin with the bounty as its first buy, or buys on the curve if the coin
+  already trades. **50%** of the coins bought go to the entry's credited lister and the rest to the poster, both staked
+  and both checked (`coin.bounty-confirm`).
+- **Release by use.** Every counted paid call on the site after posting, from any wallet, releases a share of the
+  bounty to that entry, in proportion to the USDC it paid and at most **5%** of that USDC. That is the burn's share,
+  which a faker who owns the site and the stake never gets back (`coin.bounty-by-use`).
+- **Deadline.** A bounty that approves no entry by its deadline goes back to the poster, and the poster takes back
+  whatever nobody used.
 
-## Getting started, in the papers
+There is no judge and no reserve bounty pool. The founder posts bounties from its own UNB on the same terms as anyone,
+and its wallet may hold the coins they bought across many routes; that is disclosed (R8.12). How a bounty matches an
+entry's site is still open.
 
-There is no sponsor and no faucet (spec §76, which retired R9.17 to R9.20): every write is paid by its writer in USDC on
-Arc, and a wallet that only earns needs a few cents once, for its identity. There is no trial credit either: the owner
-removed it on 31 October 2026 (R3.35 and R9.21 to R9.23 are marked removed), so every fee is paid from a deposit and
-splits like any other.
+## Getting started, in the design
 
-## Supply and allocation, in the papers
+A node joins on its own wallet. It needs a few cents of USDC on Arc once, to register its identity, and every fee is
+paid from a deposit and splits like any other.
 
-**1,000,000,000 UNB**, minted once; burns only remove it (R9.1). At genesis: a public launch pool of 67% (proposed), a
-rewards reserve of 10% locked in the utility contract, a treasury of 5% and 10% locked 3 and 6 months, and the team's
-8% locked 3 months. No airdrop. The team intends to buy up to 7% at launch from disclosed wallets, which is insider UNB,
-not outside demand. A 4% trade tax is proposed (spec §9). The token launches on gates, not a date: 50 outside paying
-wallets in a month, audited contracts, a legal opinion and the pilot's measures (R11.8).
+## Supply and allocation, in the design
+
+**1,000,000,000 UNB**, minted once at genesis on Arc mainnet, with no minter; burns only remove it (R9.1). Genesis
+allocates: a public launch pool of 67% (proposed), a rewards reserve of 10% locked in the utility contract (it posts
+listing roots and pays no bounty), a treasury of 5% and 10% locked 3 and 6 months, and the team's 8% locked 3 months.
+No airdrop (R9.3, R9.12). The team intends to buy up to 7% at launch from disclosed wallets, which is insider UNB, not
+outside demand (R9.4a). Every UNB trade in the public pool pays its 4% fee, the trade tax, to Unbrowse (R9.28a). The
+network opens to everyone on gates, not a date: audited contracts, a legal opinion and the pilot's measures (R11.8).
 
 ## The caveats
 
-- **UNB carries no vote.** Holding it is how a wallet stakes.
-- **It can rise and it can fall.** Paid use burns UNB and supply only falls; nothing promises a price, and a thin early
-  pool moves on small swaps. A fall also cuts what a bond costs a cheater.
+- **UNB carries no vote.** Rules change only by a new deployment that users choose to move to (R10.14).
+- **Rank can be bought by locking capital.** Rank reads a coin's market and the stake behind it, so a holder with more
+  capital can outrank a better route until its own calls fail or it sells.
+- **A far larger copy can out-earn the original.** A copy of a working route launched with much more capital than its
+  lister staked is accepted as competition.
+- **A silent holder keeps a broken route ranked.** Only failed calls and sales take stake out of rank.
+- **It can rise and it can fall.** Supply only falls, but nothing promises a price, and a thin early pool moves on small
+  swaps.
 - **The burn is a buyback**, and is called one. It grows only with paid use (R4.7).
 - **USDC's issuer can freeze it.** Fees are in dollars, so that risk is real.
 
@@ -137,42 +160,80 @@ Nothing here is an offer of any token or a promise of any price or return.
 
 ## In the code today
 
-**Built.** USDC fees are real on Arc, with 6 decimals, and the split is the papers' 55/30/5/5/5
-(`unbrowse-settlement/src/lean/LeanSettlement.sol` `_claim`; [MONEY.md §3](../MONEY.md#3-where-money-flows),
-[§6](../MONEY.md#6-decimals)). Deposits, agent keys with a cap per epoch and an expiry, running vouchers and direct
-claims, a two-epoch withdrawal delay: `deposit`, `authorizeAgent`, `claim` / `claimBatch`, `requestWithdraw`. One UNB
-bond per wallet, its stake on routes from zero (`RouteStakes.sol`, spec §85); half of every claim withheld through the
-UNB/USDC pool and staked on the claim's routes (`_withhold`, `Pool.sol`); stake on routes and each route's pool, with checks,
-checks, cooling, the warm-up (`RouteStakes.sol`, `RoutePool.sol`, `collectPool`; spec §71, §73, §91); fraud
-proofs committed and revealed to `FraudCourt.sol`, with the backers' freeze, the accident vote and marks (spec §73.5);
-14-epoch vesting (`_vest`,
-`withdrawVested`); stake taken off a route cools 30 epochs and then leaves the bond, the wallet's own UNB withdrawable at
-once (`unstakeFrom`, `release`, `unbond`). A top-up is the wallet's own `stakeOn` and the contract records no backer
-(R6.23); a backer's UNB has to reach the wallet first, since the top-up takes it from the caller. Agents pay
-other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 USDC) a fetch and the key's cap
-(`api/call.rs` `call_entry`, `chain::reserve`). The node claims by itself once a claim is worth its gas
-(`chain::claim_due`, [MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)). A new owner's node pays its own way
-([ONBOARDING.md §3](../ONBOARDING.md#3-paying-your-own-way)).
+**The code runs the earlier economy, not route coins.** The deployed contracts and the node implement the design that
+came before 10 November 2026. There is no route-coin contract and no route-coin code in the node on this branch. Route
+coins are specified and modelled in Quint ([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)),
+not built. What the code has instead:
 
-**Differs from the papers**, roughly in order of how much it matters to an owner:
+- **The five-way split, 55/30/5/5/5.** Each fee pays 55% to the contributor, 30% to the website's escrow, 5% to the
+  platform, 5% to the nodes that served the body, and the remainder, at least 5%, buys UNB and burns it
+  (`unbrowse-settlement/src/lean/LeanSettlement.sol` `CONTRIB_PCT`, `SITE_PCT`, `PLATFORM_PCT`, `HOLDERS_PCT`, used in
+  `_claim`; the node's copy is `SPLIT` in `unbrowse-node/app/src/chain/wallet.rs`;
+  [MONEY.md §3](../MONEY.md#3-where-money-flows)).
+- **The route pool.** Of the contributor's 55%, 70% goes to the entry that served and 30% to the pool of its route,
+  shared among the UNB staked there; with no stake counting on the route, the entry is paid all of it (`Bond.sol`
+  `ENTRY_SHARE_BPS`, `poolPart`; `RoutePool.sol`, `RouteStakes.sol`, `collectPool`). Stake counts once the wallet checks
+  the route, and stake earned while the route is new weighs up to 12 times as much (`RouteStakes.sol`
+  `EARLY_MULTIPLIER_BPS`).
+- **The entry bond.** One UNB bond per wallet that lists, its stake on routes, from zero. Half of every claim of such a
+  wallet is withheld, swapped for UNB through the UNB/USDC pool and staked on the claim's routes (`Bond.sol`
+  `WITHHOLD_BPS`, `LeanSettlement.sol` `_withhold`, `Pool.sol`). When the swap can't be made, the half waits as USDC
+  until the wallet's `stakeHeld` swaps it (`WithholdHeld`). Stake taken off a route cools 30 epochs and then leaves the
+  bond (`unstakeFrom`, `release`, `unbond`; the node's `UNBOND` in `unbrowse-node/app/src/chain.rs`). A top-up is the
+  wallet's own `stakeOn`, and the contract records no backer.
+- **Fraud proofs and vesting.** Proofs are committed and revealed to `FraudCourt.sol`, with the backers' freeze, the
+  accident vote and marks. Claims vest 14 epochs in per-epoch buckets, so a proof can still reach them (`VEST_EPOCHS`,
+  `_vest`, `withdrawVested`). The detector version is fixed at deployment (`FraudCourt.DETECTOR`).
+- **Bounty stakes.** `Bounties.sol` holds the earlier bounty kind: stakes in multiples of 1,000 UNB (`UNIT`), released by
+  the poster's named call, 50% to the builder (`BUILDER_SHARE_BPS`) less 5% burned and 5% to the platform (`BURN_BPS`,
+  `PLATFORM_BPS`), and a 30-epoch respond window (`RESPOND_WINDOW`). The node files reports, releases and declines for
+  the owner only once the owner turns it on (`unbrowse-node bounty auto on`; off by default, `bounty_auto` in
+  `unbrowse-node/app/src/store.rs`).
 
-| | The papers | The code |
+The windows explain the bond and verifying where their controls are (Wallet: Your bond; Settings: Earn from routes I
+use), and show earnings by source: from your routes, from verifying and from serving ([MONEY.md](../MONEY.md)).
+
+**Built as the route-coin design also has it.**
+
+- USDC fees on Arc, with 6 decimals ([MONEY.md §6](../MONEY.md#6-decimals)). Deposits, agent keys with a cap per epoch
+  and an expiry, running vouchers and direct claims, and a two-epoch withdrawal delay: `deposit`, `authorizeAgent`,
+  `claim` / `claimBatch`, `requestWithdraw` (`WITHDRAW_DELAY`).
+- The free-failure cap: a failed line within the cap is recorded and pays nobody; past it, it pays as passed. The cap
+  is 25% of the larger of the payer's paid lines and 20, over 30 epochs (`unbrowse-settlement/src/lean/FailureCap.sol`
+  `FAIL_RATE_BPS`, `FAIL_MIN_LINES`, `FAIL_WINDOW`; `failures.count` in `_claim`).
+- The burn, batched: a claim adds the burn to `burnBuffer`, and `burnBatch`, once an epoch, swaps at most 0.5% of the
+  pool's USDC reserve (`BURN_BATCH_BPS`), repaying its caller a fixed 250,000 gas at the base fee plus 10% from the
+  buffer (`BATCH_GAS`, `BATCH_MARGIN_BPS`). A batch that can't swap reverts and the buffer waits. The bought UNB is
+  burned, and the node runs it from its claim loop.
+- Epochs counted in blocks (`block.number / epochBlocks`, `epoch()`), with `epochBlocks` from the network file; agent-key
+  expiry a block number.
+- Every write paid by its writer: the node pays its own gas, and only the `burnBatch` caller is repaid.
+- Agents pay other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 USDC by default,
+  `MAX_FETCH_USDC` in `unbrowse-node/app/src/store.rs`) a fetch and the key's cap (`api/call.rs` `call_entry`,
+  `chain::reserve`). The node claims by itself once a claim is worth its gas (`chain::claim_due`,
+  [MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)). A new owner's node pays its own way
+  ([ONBOARDING.md §3](../ONBOARDING.md#3-paying-your-own-way)).
+
+**Differs from the route-coin design**, roughly in order of how much it matters to an owner:
+
+| | The design | The code |
 |---|---|---|
-| The burn | paid into a buffer at claim time; `burnBatch` once an epoch swaps at most 0.5% of the pool's USDC reserve (R4.6, R4.8) | batched as specified: a claim adds it to `burnBuffer`, and `burnBatch`, once an epoch, swaps at most 0.5% of the pool's USDC reserve, repaying its caller a fixed 250,000 gas at the base fee plus 10% from the buffer; a batch that can't swap reverts and the buffer waits. The bought UNB is burned. The node runs it from its claim loop |
-| Withholding into the bond | always 50% of a claim of a wallet that lists (R6.9) | when the pool swap can't be made, still withheld: it waits as USDC until the wallet's `stakeHeld` swaps it, and a fraud proof forfeits it (`WithholdHeld`) |
-| Vesting | each claim 14 epochs after it is made (R6.14) | held in per-epoch buckets, 14 of them, so a claim vests 14 epochs after the start of the epoch it was made in (`_vest`, `withdrawVested`) |
-| Epochs | 24 hours counted in blocks, never timestamps (R0.7, R1.28); agent-key expiry in blocks (R1.20) | `block.number / epochBlocks` (`epoch()`), with `epochBlocks` from the network file (`epoch_blocks`); expiry a block number |
-| Price | each entry's schedule, possibly by payer (R3.31) | one fee per contributor for all its entries (`setFee`), auto-repriced at most once an epoch |
-| The pool | the routed default UNB/USDC pool (R9.27) | a stand-in constant-product pool with the 4% fee (`Pool.sol` `FEE_BPS`), fixed at construction: nobody can replace it (R10.3) |
-| Gas for protocol writes | every write paid by its writer; only the `burnBatch` caller is repaid, gas plus `fees.batch_margin` (spec §79) | as specified: the node pays its own gas (spec §76: no sponsor), and `burnBatch` repays its caller at `BATCH_MARGIN_BPS` (10%) |
+| The split | 65% the route, 30% the website, 5% the burn (R4.1) | 55% contributor, 30% website, 5% platform, 5% servers, 5% and rounding burned |
+| The route's share | pays staked, checked coins in USDC and buys the coin for the payer (`coin.fetch-pays`) | 70% to the serving entry, 30% to the route's pool of UNB stake |
+| Route coins | one coin per entry, a curve against UNB, staking with a chosen exit delay | none: no coin contract, curve or coin staking |
+| The bond | none, and no withholding (`bond.none`) | one UNB bond per listing wallet, filled by withholding half of its claims |
+| Fraud | no fraud court; nothing forfeits stake (`fraud.none`) | `FraudCourt.sol`: a proof forfeits the bond and every claim still vesting |
+| Vesting | open whether it stays | 14 epochs, in per-epoch buckets |
+| Bounties | limit orders that launch or buy a coin, released by confirmation or by use | bounty stakes released by the poster's named call |
+| Price | each entry's own price | one fee per contributor for all its entries (`setFee`), auto-repriced at most once an epoch |
+| The pool | UNB's existing public UNB/USDC pool on Arc (R9.27) | a stand-in constant-product pool with the 4% fee (`Pool.sol` `FEE_BPS`), fixed at construction (`pool` is immutable) |
 
 **Not built yet.**
 
+- Route coins: the coin per entry, its curve, snipe tax and graduation, staking with an exit delay, the fetch that buys
+  and stakes, and the new bounties ([`spec/coins/`](../../unbrowse-settlement/spec/coins/README.md) models them).
 - Capacity (R6.12): `Bond.capacity` exists as arithmetic, and nothing calls it.
-- A moved identity leaving (R6.21), and execute prices (§4.3). Pay on fetch (R4.30) and the relayer (R1.7) are
-  retired by spec §79, not missing.
-- `fraud.detector` and `fraud.proof_system` (the pinned leak detector and its proving system) are OPEN (owner): the
-  contract fixes them at deployment (`FraudCourt.DETECTOR`, the verifier), so the leak proof is built but unfixed.
+- A moved identity leaving.
 - The token's supply and allocation: no contract here mints UNB or holds an allocation. Devnet and testnet use a test
   UNB whose deployer can mint (`UNB.sol` `faucet`); on Arc mainnet the operator names the bond token at deploy time
   (`UNBROWSE_ARC_MAINNET_UNB`, [OPERATIONS.md §3](../OPERATIONS.md#3-deploying-a-networks-contracts)).
