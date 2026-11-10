@@ -201,36 +201,82 @@ pub async fn gas_price(p: &impl Provider) -> Result<u128, String> {
     Ok(price)
 }
 
-/// Every log `filter` matches from block `from` to `to` (the head when `None`), read in windows the RPC accepts. A
-/// window refused because the RPC hasn't caught up with the head is retried after a backoff.
+/// The most bytes one `eth_getLogs` answer is read to (R11-CHAIN-2): a larger one is never decoded (`proof::fetch`).
+pub(crate) const MAX_LOG_BYTES: usize = 8 << 20;
+/// The most logs one window's answer may hold, and one read (every window of it) in all.
+pub(crate) const MAX_LOGS_PER_WINDOW: usize = 10_000;
+pub(crate) const MAX_LOGS_PER_READ: usize = 200_000;
+/// The narrowest window an answer over the caps is split down to before the read gives up.
+pub(crate) const MIN_LOG_SPAN: u64 = 16;
+/// How an error begins when an RPC's logs are more than the node reads.
+pub(crate) const LOGS_OVER_CAP: &str = "the RPC's logs are more than the node reads at once";
+
+/// The logs `filter` matches in blocks `start..=end`, asked of the RPC at `url` and read within `MAX_LOG_BYTES` and
+/// `MAX_LOGS_PER_WINDOW` (R11-CHAIN-2): an answer over either is never kept; the window is halved and each half asked
+/// again, down to `MIN_LOG_SPAN` blocks, past which the read gives up with `LOGS_OVER_CAP`. A window refused because the
+/// RPC hasn't caught up with the head is asked again after a backoff.
+pub(crate) async fn window_logs(url: &crate::proof::Url, filter: &alloy::rpc::types::Filter, start: u64, end: u64) -> Result<Vec<alloy::rpc::types::Log>, String> {
+    let mut out = Vec::new();
+    let mut todo = vec![(start, end)];
+    while let Some((a, b)) = todo.pop() {
+        let f = filter.clone().from_block(a).to_block(b);
+        let params = serde_json::json!([f]);
+        let mut tries = 0u32;
+        let got = loop {
+            match crate::proof::fetch(url, "eth_getLogs", params.clone(), MAX_LOG_BYTES).await {
+                Ok(crate::proof::Answer::Refused(e)) if tries < 3 && e.contains("-32014") => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(250 << tries)).await;
+                }
+                Ok(crate::proof::Answer::Value(v)) => {
+                    let n = v.as_array().map_or(0, Vec::len);
+                    break if n > MAX_LOGS_PER_WINDOW { None } else { Some(serde_json::from_value::<Vec<alloy::rpc::types::Log>>(v).map_err(|e| format!("eth_getLogs: {e}"))?) };
+                }
+                Ok(crate::proof::Answer::Null) => break Some(Vec::new()),
+                Ok(crate::proof::Answer::Refused(e)) => return Err(format!("eth_getLogs: {e}")),
+                Err(e) if e.contains("more than") => break None,
+                Err(e) => return Err(e),
+            }
+        };
+        match got {
+            Some(logs) => out.extend(logs),
+            None if b - a + 1 > MIN_LOG_SPAN => {
+                let mid = a + (b - a) / 2;
+                // The later half second, so the earlier is read first.
+                todo.push((mid + 1, b));
+                todo.push((a, mid));
+            }
+            None => return Err(format!("{LOGS_OVER_CAP}: over {MAX_LOG_BYTES} bytes or {MAX_LOGS_PER_WINDOW} logs in blocks {a} to {b}")),
+        }
+        if out.len() > MAX_LOGS_PER_WINDOW {
+            return Err(format!("{LOGS_OVER_CAP}: over {MAX_LOGS_PER_WINDOW} logs in blocks {start} to {end}"));
+        }
+    }
+    Ok(out)
+}
+
+/// Every log `filter` matches from block `from` to `to` (the head when `None`), read from the node's own RPC in windows
+/// it accepts, each answer bounded (`window_logs`) and the read in all held to `MAX_LOGS_PER_READ` (R11-CHAIN-2).
 pub(crate) async fn logs(
     p: &impl Provider,
     filter: alloy::rpc::types::Filter,
     from: u64,
     to: Option<u64>,
 ) -> Result<Vec<alloy::rpc::types::Log>, String> {
-    /// What a load-balanced RPC answers when the node it reached is behind the head.
-    const BEHIND_HEAD: i64 = -32014;
     let to = match to {
         Some(t) => t,
         None => p.get_block_number().await.map_err(|e| e.to_string())?,
     };
+    logs_at(&crate::chain::url(), &filter, from, to).await
+}
+
+/// `logs` asked of the RPC at `url`.
+pub(crate) async fn logs_at(url: &crate::proof::Url, filter: &alloy::rpc::types::Filter, from: u64, to: u64) -> Result<Vec<alloy::rpc::types::Log>, String> {
     let mut out = Vec::new();
     for (start, end) in log_windows(from, to) {
-        let filter = filter.clone().from_block(start).to_block(end);
-        let mut tries = 0u32;
-        loop {
-            match p.get_logs(&filter).await {
-                Ok(logs) => {
-                    out.extend(logs);
-                    break;
-                }
-                Err(e) if tries < 3 && e.as_error_resp().is_some_and(|r| r.code == BEHIND_HEAD) => {
-                    tries += 1;
-                    tokio::time::sleep(Duration::from_millis(250 << tries)).await;
-                }
-                Err(e) => return Err(e.to_string()),
-            }
+        out.extend(window_logs(url, filter, start, end).await?);
+        if out.len() > MAX_LOGS_PER_READ {
+            return Err(format!("{LOGS_OVER_CAP}: over {MAX_LOGS_PER_READ} logs in one read"));
         }
     }
     Ok(out)
@@ -240,16 +286,25 @@ pub(crate) async fn logs(
 pub(crate) const LOGS_DISAGREE: &str = "the second RPC's logs differ from the first's";
 
 /// `logs` from `from` to `to`, checked against the owner's second RPC over the same blocks when one is named
-/// (R10-CHAIN-2): the same logs, each by its block, index, transaction, address, topics and data, or an error that
-/// begins with `LOGS_DISAGREE`. With no second RPC, the first's logs, on its word.
-pub(crate) async fn agreed_logs(p: &impl Provider, filter: alloy::rpc::types::Filter, from: u64, to: u64) -> Result<Vec<alloy::rpc::types::Log>, String> {
-    let ours = logs(p, filter.clone(), from, Some(to)).await?;
-    let Some(q) = crate::rpc::second()? else { return Ok(ours) };
-    let theirs = logs(&q, filter, from, Some(to)).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
-    if !same_logs(&ours, &theirs) {
-        return Err(format!("{LOGS_DISAGREE} over blocks {from} to {to} ({} against {})", ours.len(), theirs.len()));
+/// (R10-CHAIN-2): window by window, each answer bounded as `logs` bounds it, the same logs, each by its block, index,
+/// transaction, address, topics and data, or an error that begins with `LOGS_DISAGREE`. With no second RPC, the first's
+/// logs, on its word.
+pub(crate) async fn agreed_logs(_p: &impl Provider, filter: alloy::rpc::types::Filter, from: u64, to: u64) -> Result<Vec<alloy::rpc::types::Log>, String> {
+    let first = crate::chain::url();
+    let Some(second) = crate::rpc::second_url()? else { return logs_at(&first, &filter, from, to).await };
+    let mut out = Vec::new();
+    for (start, end) in log_windows(from, to) {
+        let ours = window_logs(&first, &filter, start, end).await?;
+        let theirs = window_logs(&second, &filter, start, end).await.map_err(|e| if e.starts_with(LOGS_OVER_CAP) { e } else { format!("the second RPC didn't answer: {e}") })?;
+        if !same_logs(&ours, &theirs) {
+            return Err(format!("{LOGS_DISAGREE} over blocks {start} to {end} ({} against {})", ours.len(), theirs.len()));
+        }
+        out.extend(ours);
+        if out.len() > MAX_LOGS_PER_READ {
+            return Err(format!("{LOGS_OVER_CAP}: over {MAX_LOGS_PER_READ} logs in one read"));
+        }
     }
-    Ok(ours)
+    Ok(out)
 }
 
 /// Whether two RPCs gave the same logs, in whatever order.

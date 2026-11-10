@@ -1126,8 +1126,10 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     let mut under_cap = cap.saturating_sub(paid);
     let mut under_voucher = v.cumulative.saturating_sub(paid);
     // One head for the screening below (`rpc::Head`): one `anchor::advance`, every witnessed reading of it there.
-    let head = crate::rpc::Head::follow(&p).await?;
+    let mut head = crate::rpc::Head::follow(&p).await?;
     for i in open {
+        // A long pass follows a new head once this one is past its life (`rpc::HEAD_LIFE`).
+        head.renew(&p).await?;
         let l = &run.lines[i];
         let key = spent_key(v, line_leaf(l));
         if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
