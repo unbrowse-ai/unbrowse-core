@@ -674,8 +674,10 @@ mod tests {
 
     /// A route with one step that sends `value` under `loc`, kept as a fixed value of the route.
     fn route_with(loc: Value, value: &str, origin: Value) -> store::Route {
+        // A value at a path segment is spelled in the address, as the learner writes it.
+        let url = if loc["in"] == "path" { format!("https://api.shop.example/v1/{}", percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC)) } else { "https://api.shop.example/v1/items".to_string() };
         let field = json!({ "loc": loc, "class": "constant", "value": value, "origin": origin });
-        let step = json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://api.shop.example/v1/items", "fields": [field],
+        let step = json!({ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [field],
                            "needs_browser": false, "response_shape": { "items": [{ "id": "number" }] } });
         let graph: unbrowse_learn::Graph = serde_json::from_value(json!({ "steps": [step], "provisional": false })).unwrap();
         store::Route::from_graph("r1".into(), "search items".into(), "https://shop.example/".into(), graph).unwrap()

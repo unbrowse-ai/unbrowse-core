@@ -636,13 +636,16 @@ fn fixed_values_admitted(r: &Recipe, detect: bool) -> Result<(), String> {
         };
         for (loc, value) in fixed_values(s, body.as_ref()) {
             let at = format!("step {} {} (fixed in its template)", n + 1, loc);
-            match s.fields.iter().find(|f| f.loc == loc).map(|f| &f.from) {
+            // A value its field says the site serves publicly gets what that field gets: the token rule here, and the
+            // detector over the bytes a listing publishes (`of_route`, `recheck`).
+            let detect = match s.fields.iter().find(|f| f.loc == loc).map(|f| &f.from) {
                 Some(Source::Constant { value: declared, .. }) if declared != &value => {
                     return Err(refuse(format!("{at} sends another value than its field declares")));
                 }
-                Some(Source::Constant { .. }) | None => {}
+                Some(Source::Constant { seen_in, .. }) => detect && seen_in.is_none(),
+                None => detect,
                 Some(_) => return Err(refuse(format!("{at} holds a fixed value where its field says the value comes from elsewhere"))),
-            }
+            };
             unsourced(&at, &loc, &value, detect)?;
         }
     }
