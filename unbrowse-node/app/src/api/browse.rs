@@ -364,7 +364,14 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
         // From the moment the owner is asked about a card for this site, the site and every host its checkout names
         // are held (`payhold`): nothing an agent sets off reaches them until the owner says the checkout is finished
         // or dismissed.
+        let begins = crate::payhold::of(&browser).is_none();
         crate::browse::hold_checkout(&browser, &measured)?;
+        // A hold that begins pauses every other page the agent has open in the node's browsers (`quiet`): their timers
+        // and workers send nothing while the owner pays. The checkout's own tab is the owner's and stays live.
+        if begins {
+            let keep = crate::browse::target_of(&browser, &crate::browse::tab_of(&session2));
+            crate::quiet::quiet(keep.as_deref());
+        }
         // The owner already said yes to this card on this very page: its other fields ask nothing.
         if crate::browse::card_approved_here(&on, &label, &session2, &measured.document) {
             return Ok(None);

@@ -382,6 +382,10 @@ pub fn shown(h: &Hold) -> String {
 pub fn release(site: &str) -> Result<usize, String> {
     let released = with(|h| h.release(site));
     unbrowse_learn::hold::changed();
+    // The last hold released: every page the hold paused runs again (`quiet::wake`).
+    if released.is_ok() && list().is_ok_and(|l| l.is_empty()) {
+        crate::quiet::wake();
+    }
     released
 }
 
