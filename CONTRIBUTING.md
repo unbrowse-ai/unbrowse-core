@@ -24,7 +24,6 @@ Each part builds and tests on its own. CI runs the same commands ([.github/workf
 | Browser dashboard | `cd unbrowse-browser/packages/dashboard && bun test src` |
 | Node | `cd unbrowse-node && sh scripts/apply-tls-patch.sh && cargo test --workspace` (macOS, Linux, Windows) |
 | Window | `cd unbrowse-node/window && zig build test` (Zig 0.17; native on macOS, Linux, Windows) |
-| Web window | `cd unbrowse-node/app/ui && bun install && bun run build` |
 | TypeScript SDK | `cd unbrowse-sdk/typescript && npm ci && npm test` |
 | Python SDK | `cd unbrowse-sdk/python && python -m unittest discover -s tests` |
 | Settlement | `cd unbrowse-settlement && forge test` |
@@ -55,7 +54,7 @@ The rules the rest of the code follows, so a change reads like the code around i
   narrate the code.
 - **Commits say what changed for the person using it.** The subject is a sentence about behaviour ("A panic in one
   request no longer breaks every later request that shares its state"), not a file list. The body says why, gives
-  the evidence (the failing test, the numbers before and after) and ends with its `Release:` trailer.
+  the evidence (the failing test, the numbers before and after).
 - **Keep the diff to the change.** Don't reformat code you didn't change (the code isn't run through `rustfmt`), don't
   bundle a refactor with a fix, and keep a pull request small enough to explain in one sentence, about 500 changed
   lines. Say in the description why a larger one couldn't be split.
@@ -97,27 +96,40 @@ Both need a Claude credential as a repository secret (`ANTHROPIC_API_KEY` or `CL
 GitHub App; `/install-github-app` in Claude Code sets up both. For a deeper review before a big merge, run
 `/code-review ultra <PR#>` from Claude Code.
 
-## Releases
+## Branches and releases
 
-Every commit on `main` that CI passes is released by [release.yml](.github/workflows/release.yml): a `vX.Y.Z` tag
-and a GitHub Release with the macOS app (the window with the node, `unb` and the browser inside it), the same four
-programs as a tarball for macOS, Linux (x64, arm64) and Windows, both SDK packages, and notes made from the pull
-requests since the last release.
+Three kinds of branch, each taking changes by squash-merged pull request alone, with CI passing:
 
-The version is semantic. Each commit since the last release asks for a bump with a `Release:` trailer beside its
-`Co-Authored-By:` lines, and the release takes the biggest; a commit without one asks for a patch:
+| Branch | Holds | Takes | Releases ([release.yml](.github/workflows/release.yml)) |
+|---|---|---|---|
+| `staging` (the default) | day-to-day work | pull requests from `feat/…`, `fix/…` branches cut from it | every commit CI passes, as `X.Y.0-staging.N` on npm's `staging` tag |
+| `release/X.Y` | a release candidate: no new features | `fix: …` pull requests, once it is cut from `staging` | every commit CI passes, as `X.Y.P-rc.N` on npm's `next` tag and on canary |
+| `main` | shipped releases only, one commit each | a pull request from `release/X.Y` alone | a `vX.Y.Z` tag on it: npm's `latest`, the GitHub release, canary then stable |
 
-| Trailer | When | 1.4.2 becomes |
-|---|---|---|
-| `Release: major` | A change that breaks the agent API, the SDKs or what the node keeps on disk | 2.0.0 |
-| `Release: minor` | Something new that nothing existing has to change for | 1.5.0 |
-| `Release: patch` | A fix (the default) | 1.4.3 |
-| `Release: none` | Docs, tests or CI alone; when every commit says so, nothing is released | |
+Nothing is branched from `main` and nothing flows back from it.
 
-To release by hand, run the Release workflow from the Actions tab and pick the bump. The rule lives in
-[next-version.sh](.github/scripts/next-version.sh); `sh .github/scripts/next-version.sh` prints what `main` would
-release now. The tag is the only place the version changes: the build stamps it into the node, `Unbrowse.app` and
-both SDK packages, and the manifests in the tree stay at `0.1.0`.
+- **Day to day.** Branch from `staging`, open a pull request into it, squash-merge it once CI passes.
+- **Cutting a release.** When `staging` is ready, push `release/X.Y` from it (the next minor: `release/13.19` after
+  `v13.18.x`). From then on it takes fixes alone.
+- **A fix during a release.** Branch from `release/X.Y` and open a pull request back into it. Once it is merged,
+  cherry-pick its commit onto `staging` in a pull request of its own, titled `fix: … (from release/X.Y)`. The release
+  isn't done until every fix is back on `staging`, or the bug comes back in the next one.
+- **Shipping.** Open a pull request from `release/X.Y` into `main` and squash-merge it; on a conflict the release
+  branch's side wins, since `main` must be what was tested, and the diff is reviewed on the release branch, not there.
+  Then tag the merge commit and push the tag: `git tag v13.19.0 origin/main && git push origin v13.19.0`. The tag is
+  what releases, and the release refuses one whose tree isn't `release/X.Y`'s. Keep the release branch.
+- **Fixing a shipped release.** Fix it on its `release/X.Y` as above, cherry-pick included, then ship it the same way,
+  tagged `vX.Y.1` and up.
+
+The version is semantic, and comes from the ref ([release-version.sh](.github/scripts/release-version.sh)): a release
+branch is `release/MAJOR.MINOR`, its first tag `vMAJOR.MINOR.0` and its fixes the patches above. Raise the major in
+the branch's name when a change breaks the agent API, the SDKs or what the node keeps on disk. The tag is the only
+place the version changes: the build stamps it into the node, `Unbrowse.app` and both SDK packages, and the manifests
+in the tree stay at `0.1.0`.
+
+[main-source-guard.yml](.github/workflows/main-source-guard.yml) fails a pull request into `main` from anything but a
+release branch, and one into a release branch not titled `fix:`. GitHub's plan for this repository can't make a check
+required or protect a branch, so the person merging keeps these rules.
 
 ## Licence
 

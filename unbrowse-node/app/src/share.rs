@@ -1083,7 +1083,10 @@ pub async fn announce_delist(node: &Node, site: &str, entry: FixedBytes<32>) {
         let domain = chain::domain(&node.chain.deployed()?);
         let site = unbrowse_net::site_of(site).ok_or("not a site")?;
         let mut c = Change::now(&site, ChangeKind::Delisted, vec![format!("{entry:#x}")]);
-        c.signed = vec![listing::sign_withdrawal(&lister.key, &domain, entry, &content, c.at)?];
+        // A withdrawal is a raw digest, which a wallet's provider won't sign, so a node under its owner's wallet says
+        // it unsigned: the chain's entry, once a claim credits it, is the wallet's to delist (`EntryStep::Wallet`).
+        let key = lister.key.ok_or("this node lists under its owner's wallet, whose key it doesn't hold")?;
+        c.signed = vec![listing::sign_withdrawal(&key, &domain, entry, &content, c.at)?];
         Ok::<_, String>(c)
     };
     match signed.await {

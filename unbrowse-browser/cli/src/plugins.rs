@@ -584,12 +584,10 @@ async fn discover_plugin_manifest(plugin: &PluginConfig) -> Result<PluginManifes
 fn derive_plugin_name(source: &PluginSource) -> String {
     let raw = match source.kind {
         PluginSourceKind::Npm => package_name_without_version(&source.reference),
-        PluginSourceKind::Github => source
-            .reference
-            .rsplit('/')
-            .next()
-            .unwrap_or(&source.reference)
-            .to_string(),
+        PluginSourceKind::Github => {
+            let repo = source.reference.rsplit('/').next().unwrap_or(&source.reference);
+            repo.split('#').next().unwrap_or(repo).to_string()
+        }
     };
     raw.strip_prefix("agent-browser-plugin-")
         .or_else(|| raw.strip_prefix("plugin-"))
@@ -609,6 +607,92 @@ fn package_name_without_version(reference: &str) -> String {
             .to_string();
     }
     reference.split('@').next().unwrap_or(reference).to_string()
+}
+
+/// The npm package a reference names, its scope kept and any version or range after it dropped.
+fn npm_package_name(reference: &str) -> &str {
+    let name_starts = if reference.starts_with('@') {
+        reference.find('/').map(|i| i + 1).unwrap_or(reference.len())
+    } else {
+        0
+    };
+    match reference[name_starts..].find('@') {
+        Some(at) => &reference[..name_starts + at],
+        None => reference,
+    }
+}
+
+/// `x.y.z`, with an optional prerelease or build part: a version npm can read only one way.
+fn is_exact_version(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or("");
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+}
+
+/// The one version `npm view <ref> version --json` printed. A range that several versions meet prints a list, oldest
+/// first, and the newest is taken, as `npm install` would take it. Anything else is not a version and is refused.
+fn npm_view_version(stdout: &str) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|_| "npm named no version for this plugin".to_string())?;
+    let version = match &value {
+        serde_json::Value::String(version) => Some(version.as_str()),
+        serde_json::Value::Array(versions) => versions.last().and_then(|v| v.as_str()),
+        _ => None,
+    }
+    .filter(|v| is_exact_version(v))
+    .ok_or_else(|| "npm named no version for this plugin".to_string())?;
+    Ok(version.to_string())
+}
+
+/// A GitHub commit as npm reads one after `#`: all 40 characters, so it can name only one commit.
+fn is_full_commit(reference: &str) -> bool {
+    reference.len() == 40 && reference.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The source pinned to one version, so the command the config runs is the package `plugin add` read the manifest
+/// from. Unpinned, `npx -y <name>` fetched whatever npm held at each run while the config kept the capabilities of
+/// the version seen at add time (ENGINE-18). An npm package is pinned to the version npm names now (`npm_view` is
+/// the lookup, passed in so a test needs no network); a GitHub repository must name its commit, since npm has no
+/// lookup for one.
+fn pin_plugin_source(
+    source: PluginSource,
+    npm_view: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<PluginSource, String> {
+    match source.kind {
+        PluginSourceKind::Npm => {
+            let version = npm_view_version(&npm_view(&source.reference)?)?;
+            let spec = format!("{}@{}", npm_package_name(&source.reference), version);
+            Ok(PluginSource {
+                install_spec: spec.clone(),
+                source: format!("npm:{}", spec),
+                ..source
+            })
+        }
+        PluginSourceKind::Github => match source.reference.split_once('#') {
+            Some((_, commit)) if is_full_commit(commit) => Ok(source),
+            _ => Err(format!(
+                "A GitHub plugin is added at one commit, so it runs the code it was added with: {}#<40-character commit>",
+                source.reference.split('#').next().unwrap_or(&source.reference)
+            )),
+        },
+    }
+}
+
+/// Asks npm which version a reference names now. `--` keeps a reference from being read as one of npm's flags.
+fn npm_view(reference: &str) -> Result<String, String> {
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let output = std::process::Command::new(npm)
+        .args(["view", "--json", "--", reference, "version"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("Could not ask npm which version of '{}' to add: {}", reference, e))?;
+    if !output.status.success() {
+        return Err(format!("npm has no version of '{}'", reference));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn validate_plugin_name(name: &str) -> Result<(), String> {
@@ -788,7 +872,7 @@ fn print_plugin_added(plugin: &PluginConfig, path: &Path, json_output: bool) {
 
 fn add_plugin_command(args: &[String], json_output: bool) -> Result<(), String> {
     let options = parse_plugin_add_args(args)?;
-    let source = parse_plugin_source(&options.reference)?;
+    let source = pin_plugin_source(parse_plugin_source(&options.reference)?, npm_view)?;
     let provisional = PluginConfig {
         name: options
             .name
@@ -1120,6 +1204,64 @@ mod tests {
             "github:vercel-labs/agent-browser-plugin-browserbox"
         );
         assert_eq!(derive_plugin_name(&github), "browserbox");
+    }
+
+    #[test]
+    fn a_plugin_added_from_npm_runs_the_version_it_was_added_at() {
+        let args = |reference: &str| {
+            ["plugin", "add", reference, "--no-manifest", "--capability", "command.run"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        };
+        let added = |reference: &str, npm_says: &str| {
+            let options = parse_plugin_add_args(&args(reference)).unwrap();
+            let asked = std::cell::RefCell::new(String::new());
+            let source = pin_plugin_source(parse_plugin_source(reference).unwrap(), |r| {
+                *asked.borrow_mut() = r.to_string();
+                Ok(npm_says.to_string())
+            })
+            .unwrap();
+            assert_eq!(*asked.borrow(), reference, "npm is asked about the reference as given");
+            build_plugin_config_from_add(&source, &options, None).unwrap()
+        };
+
+        let plain = added("agent-browser-plugin-captcha", "\"1.4.2\"\n");
+        assert_eq!(plain.args, vec!["-y", "agent-browser-plugin-captcha@1.4.2"]);
+        assert_eq!(plain.source.as_deref(), Some("npm:agent-browser-plugin-captcha@1.4.2"));
+        assert_eq!(plain.name, "captcha");
+
+        let ranged = added("@acme/agent-browser-plugin-vault@^2", r#"["2.0.0","2.3.1"]"#);
+        assert_eq!(ranged.args, vec!["-y", "@acme/agent-browser-plugin-vault@2.3.1"], "a range takes its newest");
+        assert_eq!(ranged.name, "vault");
+
+        let tagged = added("agent-browser-plugin-captcha@next", r#""2.0.0-beta.1""#);
+        assert_eq!(tagged.args, vec!["-y", "agent-browser-plugin-captcha@2.0.0-beta.1"]);
+    }
+
+    #[test]
+    fn a_plugin_npm_names_no_version_for_is_not_added() {
+        for printed in ["", "[]", "null", r#""latest""#, r#""1.2""#, r#"{"version":"1.0.0"}"#] {
+            let source = parse_plugin_source("agent-browser-plugin-captcha").unwrap();
+            assert!(pin_plugin_source(source, |_| Ok(printed.to_string())).is_err(), "{printed:?} is not a version");
+        }
+        let source = parse_plugin_source("agent-browser-plugin-captcha").unwrap();
+        assert!(pin_plugin_source(source, |_| Err("npm has no version".to_string())).is_err());
+    }
+
+    #[test]
+    fn a_github_plugin_is_added_only_at_a_named_commit() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let never_asked = |_: &str| -> Result<String, String> { panic!("npm has no lookup for a repository") };
+        let pinned = parse_plugin_source(&format!("acme/agent-browser-plugin-box#{commit}")).unwrap();
+        let pinned = pin_plugin_source(pinned, never_asked).unwrap();
+        assert_eq!(pinned.install_spec, format!("github:acme/agent-browser-plugin-box#{commit}"));
+        assert_eq!(derive_plugin_name(&pinned), "box");
+
+        for unpinned in ["acme/agent-browser-plugin-box", "acme/agent-browser-plugin-box#main", "acme/plugin#0123abc"] {
+            let source = parse_plugin_source(unpinned).unwrap();
+            assert!(pin_plugin_source(source, never_asked).is_err(), "{unpinned} names no one commit");
+        }
     }
 
     #[test]

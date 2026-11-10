@@ -11,6 +11,9 @@
 #   usage: npm-publish.sh <version> <workflow file> <tarball>…
 #
 # <version> is the release's: the version a tarball of another (the update metadata's) is published at is its own.
+# NPM_TAG is the dist-tag the release's packages go under (`latest` when unset): `staging` for a staging build, `next`
+# for a release candidate, so `npm install unbrowse` only ever gets a shipped release. The update metadata is always
+# `latest`: nodes read the newest.
 set -eu
 
 release=$1
@@ -36,11 +39,13 @@ for tgz in "$@"; do
     fi
     case $name in
       */updates) how="Another change took this number after this run signed. Rerun this workflow's Sign the update metadata job and what depends on it: it signs on top of what npm has now" ;;
-      *) how="An earlier run published this version from another build. Nothing later in this run was published: start a new run" ;;
+      *) how="An earlier run published this version from another build. Nothing later in this run was published: start a new run for a staging or release-candidate build, or tag the next patch for a release" ;;
     esac
     echo "::error::npm has $name@$version with other bytes ($held, this run has $mine), and npm never takes a version twice, so this run's were not published. $how"
     exit 1
-  elif ! npm publish "$tgz" --access public; then
+  fi
+  case $name in */updates) tag=latest ;; *) tag=${NPM_TAG:-latest} ;; esac
+  if ! npm publish "$tgz" --access public --tag "$tag"; then
     echo "::error::npm refused $name@$version (its error is above). If it couldn't authenticate (ENEEDAUTH), $name has no trusted publisher for this run: on npmjs.com give it one (GitHub Actions, $repo, workflow $workflow, environment release), then rerun this job"
     exit 1
   fi

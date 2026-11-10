@@ -336,7 +336,7 @@ The owner's token can do anything on the node, the vault included. The node writ
 `~/.unbrowse/owner.token` (mode 0600) every time it starts, so pass `ownerToken` itself, not `ownerToken()`: a token
 held as text is refused from the next start, and an event stream using one stops there, through `onError`, since no
 retry can pass. A page in a browser can't read it: serve the page beside a proxy that signs `/owner` requests and pass
-`baseUrl: ""` with no token. The node's own window does this (`unbrowse-node/app/ui`).
+`baseUrl: ""` with no token.
 
 Records come back in the node's own snake case (`map_while_browsing`), so a record goes back as it came:
 `saveSettings({ ...await owner.settings(), paused: true })`. Method arguments are camel case.

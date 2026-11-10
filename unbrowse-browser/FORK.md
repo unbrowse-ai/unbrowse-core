@@ -30,6 +30,11 @@ appears for sites whose door the headless browser clears. The swap's two renames
 are recorded first (`.<profile>.replacing`), and the next launch of that profile
 finishes one a process died in (`core/src/session.rs` `finish_replacing`).
 
+A profile under `refused/` is never removed by the engine, `doctor --fix` included: any one may hold a sign-in. The
+engine notes each `refused/` folder it uses in `~/.agent-browser/set-aside` (`paths::set_aside_index`), and `doctor`
+lists every profile kept there with its size and age (`cli/src/doctor/profiles.rs`), so the owner can remove the ones
+they don't want.
+
 ## What the fork adds
 
 | Change | Where | Why |
@@ -145,6 +150,12 @@ never signalled. The dashboard holds a claim named `dashboard`, so no session ma
 out worked; a failed one is tried again at the next open. The rewrite's copy is this user's alone from its first byte. A
 value `forget` is told is secret is replaced however short it is, where it stands on its own. Another handle on the log follows a rewrite to the new file before its next line.
 
+The secrets a daemon's log is naming are kept beside it, sealed with the engine's at-rest key (`AGENT_BROWSER_ENCRYPTION_KEY`
+or `~/.agent-browser/.encryption-key`, AES-256-GCM, as saved logins are) in `<session>.secrets`, so a daemon that restarts
+in the session reads them back and goes on naming them (`core/src/capture.rs` `Sealer`, `native/auth.rs` `capture_sealer`).
+The list is never written in the clear, and `close` wipes it. Before, a reopened log named nothing it had met before the
+restart, and a password sent again went into the log as typed. A walk the node runs in process keeps its list in memory.
+
 ## Walks that start together share one identity (`core/src/fingerprint.rs` `asked_elsewhere`, `Asking`)
 
 What a build says about itself is asked once per process, and the mark that it is being asked is process-wide. A page
@@ -174,6 +185,14 @@ A browser that dies comes back from the `launch` command it came from, with its 
 The key file is made only when no key exists anywhere. A mistyped `AGENT_BROWSER_ENCRYPTION_KEY`, or a damaged or unreadable key file, is an error, where upstream wrote a new key over the good one and left every saved login sealed with a key that was gone. A new key is written owner-only beside the file and linked into place, so it is whole from its first byte and never replaces one another process placed first.
 ## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
 A plain refusal or a page that never answered closes the walk's tab: it shows a person nothing to do.
+
+## A window left open for a person closes when they are through (`core/src/session.rs` `leave_open_for_a_person`, `run_handoff`)
+
+A headed browser left for a person is watched over a connection of its own: once the walked tab reads as the site's
+own page, the window is closed through Chrome. Closed by the person, through or not, or past `HANDOFF_TTL`, the
+throwaway profile it was opened in is removed with it. What a person finished in a throwaway is never adopted; a window
+opened in the remembered profile leaves that profile as the person left it. Before, a person finishing changed nothing:
+the window stayed until the timeout and every throwaway folder stayed for good.
 
 ## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
 
@@ -206,6 +225,13 @@ The tree is built at `.chrome-<version>.partial` and renamed into place, so a ki
 ## A plugin can be taken back out (`cli/src/plugins.rs` `remove_plugin_config`)
 
 `plugin remove <name>` takes a plugin out of the project's config, or `--global`'s. Upstream had no way but editing the JSON by hand.
+
+## A plugin runs the version it was added at (`cli/src/plugins.rs` `pin_plugin_source`)
+
+`plugin add` asks npm which version the reference names now (`npm view`, the newest a range meets) and writes
+`npx -y <name>@<x.y.z>` into the config, so the package run later is the one whose manifest gave the capabilities. A
+GitHub repository is added only at a full 40-character commit (`owner/repo#<commit>`), since npm has no lookup for one.
+Upstream wrote `npx -y <name>`, which fetched whatever npm held at each run.
 
 ## A yes is for the command it was asked about (`native/actions.rs` `PendingConfirmation`, `native/policy.rs`)
 
@@ -246,8 +272,11 @@ Upstream's postinstall read a file being there as done. A refused download left 
 one, and the next install called either ready. It also repointed the global command at the binary after a failed
 download, and into a project's `node_modules` on any project install. Now a binary is ready when `--version` runs. A
 download is written beside it and moved into place only once all of it arrived and it runs, and the global command is
-touched only by the global package, after a download that worked. The download itself is still unverified: upstream's
-releases publish no checksums, and this script fetches from upstream, not from this fork's releases.
+touched only by the global package, after a download that worked. The binary comes from this repository's release
+of the package's version (`agent-browser-<platform>`, which the Release workflow attaches), never upstream's, and is kept
+only when its SHA-256 is the one that release's `SHA256SUMS` lists. A release that lists none for the machine, or whose
+list can't be fetched, is skipped with a message and the binary is never asked for: an unchecked download is never
+installed. Upstream's releases publish no checksums.
 ## The chat's right to a session ends with that session's daemon (`native/stream/chat.rs` `chat_grant`)
 A session the chat started stays the chat's only while it is that same daemon: a grant holds the daemon's pid, so the owner's later daemon under the same name is out of reach. A call the chat's timeout gives up on is killed, and an answer the gateway cut off is said to be, with any half-written tool call dropped.
 

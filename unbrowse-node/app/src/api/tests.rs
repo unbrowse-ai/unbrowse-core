@@ -1911,6 +1911,23 @@ fn a_list_that_says_no_word_of_the_ask_is_not_its_answer() {
     assert!(goal::says_none_asked(&fares, &none, "https://air.example/flights?dcity=sin&acity=tyo&ddate=2026-12-10", "/api/certified-search"));
     assert!(!goal::says_none_asked(&fares, &none, "https://air.example/flights?ddate=2026-12-10&n=2", "/api/certified-search"), "a date has no word to say");
     assert!(!goal::says_none_asked(&json!({"items": [], "total": 0}), &given, "https://www.market.example/search/iphone%2015/", "/api/certified-search"), "an empty list says nothing");
+    // A page that repeats what it was searched for, beside a list of everything else, still says nothing of it.
+    let mac: HashMap<String, String> = [("part0".to_string(), "search".to_string()), ("part1".to_string(), "macbook air".to_string())].into();
+    let echoed = json!({"listing": {"results": []}, "events": [{"props": {"query": "macbook air"}}], "layer": [{"term": "Macbook Air"}], "sections": {"3": {"name": "Skin & Hair Care"}, "4": {"name": "Air Purifiers"}, "5": {"name": "Apple MacBook Accessories"}}, "nav": [{"title": "Computers"}]});
+    assert!(goal::says_none_asked(&echoed, &mac, "https://www.market.example/search/macbook%20air/", "/{path[0]}/{path[1]}/"), "an echo of the ask is not its answer");
+    let laptops = json!({"results": [{"title": "MacBook Air M2 13in", "price": "S$1,100"}]});
+    assert!(!goal::says_none_asked(&laptops, &mac, "https://www.market.example/search/macbook%20air/", "/{path[0]}/{path[1]}/"));
+    // A sentence is said by a page that says most of it, the code a site spells out (`TYO` as Tokyo) left out.
+    let sentence: HashMap<String, String> = [("q".to_string(), "Flights from SIN to TYO on 2026-12-10 one way".to_string())].into();
+    let page = json!({"title": "Singapore to Tokyo", "rows": [{"text": "One way from SIN, 1 stop, S$412"}]});
+    assert!(!goal::says_none_asked(&page, &sentence, "https://air.example/travel/flights?q=x", "/travel/flights?q={q}"));
+    // One record that is the ask whole, beside its id, is the answer.
+    let lamp: HashMap<String, String> = [("q".to_string(), "desk lamp".to_string())].into();
+    assert!(!goal::says_none_asked(&json!({"items": [{"id": 1, "name": "desk lamp"}], "total": 1}), &lamp, "https://shop.example/search?q=desk%20lamp", "/api/items"));
+    // Records that each carry the ask whole (every restaurant's cuisine) say it.
+    let cuisine: HashMap<String, String> = [("cuisine".to_string(), "italian".to_string())].into();
+    let places = json!({"places": [{"name": "Da Paolo", "cuisine": "Italian"}, {"name": "Lino", "cuisine": "Italian"}, {"name": "Pasta Bar", "cuisine": "Italian"}]});
+    assert!(!goal::says_none_asked(&places, &cuisine, "https://eat.example/find", "/api/find"));
 }
 
 /// Two answers that differ only in the words asked are the same answer: the route never heard the value.

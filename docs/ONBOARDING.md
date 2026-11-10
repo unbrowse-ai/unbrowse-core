@@ -14,16 +14,17 @@ an ordinary Arc wallet (§1). It joins the network with that wallet; nobody sign
    health says so and it joins as soon as it does. Its first agent key is made for it on its first run
    (`agents::ensure_first`), so `unbrowse connect` works at once: `npm i -g unbrowse && unbrowse connect`.
 2. **Local, if the owner keeps it off.** With the peer network off (`unbrowse-node network off`, or "Keep my node off
-   the network" in the window), and until the terms are acknowledged, the node learns and calls its owner's routes and nothing leaves the machine
-   (`health::LOCAL`). Routes learned while it was off stay on it for good (`Route::local`).
+   the network" in the window), and until the terms are acknowledged, the node learns and calls its owner's routes and shares nothing
+   (`health::LOCAL`). Its chain work goes on: it still claims what its agents paid, keeps its stake and does its
+   witness duties ([NETWORK.md §10](NETWORK.md#10-opting-out)). Routes learned while it was off stay on it for good (`Route::local`).
 3. **Linking a wallet, optional** (§2). An owner who wants earnings to cash out to a wallet of theirs, or one deposit
    to pay for several nodes, links it with email or Google, or with their own wallet. Joining never needs it.
 4. **Verifying, switched on.** "Earn from routes I use" (Settings, `auto_stake_unb`) is the one switch, because it
    puts part of the security hold at risk. It starts at a budget of 0: turning it on asks the owner for one, and the
    node never picks it (spec §76.1 item 3).
 
-The web window's **Welcome** takes a new owner through the start in two steps: 1. Your node is ready. 2. Add $X to
-start.
+The window opens first on the terms, with the choice to keep the node off the network; the node joins only once the
+owner presses Open my node (`window/src/screens/first_run.zig`).
 
 - [1. Install and start](#1-install-and-start)
 - [2. Linking a wallet, optional](#2-linking-a-wallet-optional)
@@ -73,10 +74,9 @@ itself. When you want it anyway:
 | Where | How |
 |---|---|
 | A shell | `unbrowse-node wallet` prints the address, your linked account, the network and what the address holds there, and how to add more when it's short. `unbrowse-node wallet address` prints the address alone, to pipe. `--copy` on either puts it on the clipboard with `pbcopy`, `wl-copy` or `xclip`, or `clip` (`main.rs` `wallet_cli`, `copy_to_clipboard`). Both read the key store, so they work with no node running, and print nothing secret |
-| The web window | Money, Advanced: the Identity panel, with your linked account (`screens/Money.tsx`). It has a copy button (`parts/Address.tsx`) |
-| The native window | the sidebar, shortened, with Copy address (`window/src/shell.zig`, `wallet.zig` `shortAddress`); Money's Identity panel (`wallet.zig` `identity`) |
+| The window | the sidebar, shortened, with Copy address (`window/src/shell.zig`, `wallet.zig` `shortAddress`); Money's Identity panel (`wallet.zig` `identity`) |
 
-Both windows read it from the `identity` owner command, not the network, so it shows while payments aren't open.
+The window reads it from the `identity` owner command, not the network, so it shows while payments aren't open.
 
 ---
 
@@ -113,14 +113,14 @@ draw on its deposit; `unbrowse-node nodes`, run before unlinking, lists them.
 - **Not the network.** The node joins with its own wallet whether or not a wallet is linked; linking changes nothing
   about what it shares (`link::on_network_since`).
 - **Cash out** sends available earnings to the linked wallet (`chain::withdraw_vested_to`); with none linked they stay
-  in the node's own wallet.
+  in the node's own wallet, out of the deposit, until `wallet_send` sends them to an address you name.
 - **Your telemetry account.** While telemetry is on, a linked node tells the site `node_started`, `owner_linked` and
   `owner_unlinked`, each signed by the node's key and carrying the owner's link, so the site counts only events a
   node really sent, under the account that owns it (`link::tell`, `{site}/t`). The account is how Unbrowse knows you,
   in place of an API key. These events name the node's address and your account's address, never a site, route or
   input. A node with no link sends none. [PRIVACY.md](../PRIVACY.md) says the same.
 
-**Where to link one.** The web window: Settings, "Linked wallet". The native window: Money, Advanced, "Link a wallet".
+**Where to link one.** The window: Money, Advanced, "Link a wallet".
 A shell: `unbrowse-node sign-in`.
 
 **Advanced: the account underneath, and bringing your own.** The account is a wallet Privy keeps for you, and the
@@ -200,7 +200,7 @@ Arc's own CCTP v2 or Gateway (`other_chains`). A write the node can't pay for is
 6. **Earn.** Another node's agent fetches your route and its use passes, and the usage is collected automatically. The
    fee splits: 55% to you as contributor, 5% to the node that served the route, which is you when you served it. Your
    share shows on Money in three parts: **On hold** for 14 days, then **Available**, which Cash out sends to your
-   account; and part of it first fills your **Security hold**, in UNB points, which stands behind the routes you list
+   account; and part of it first fills your **Security hold**, in UNB, which stands behind the routes you list
    ([MONEY.md §3](MONEY.md#3-where-money-flows)).
 
 **Advanced: the same, in the contract's terms.** The fetching node claims its receipts once a claim is worth its gas,

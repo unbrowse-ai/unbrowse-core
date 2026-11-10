@@ -451,6 +451,18 @@ export type LinkPreview = {
   next: string;
 };
 export type LinkStart = { url: string; opened: boolean };
+export type ListingSigned = { id: string; spread: boolean };
+export type ListingToSign = {
+  id: string;
+  route_id: string;
+  site: string;
+  description: string;
+  version: number;
+  price_usdc: number | null;
+  wallet: string;
+  what: string;
+  typed_data: Record<string, unknown>;
+};
 export type Login = { ref: string; site: string; code?: string };
 export type Money = {
   balance: string;
@@ -969,7 +981,7 @@ export interface AgentPrimitives {
       route: string;
       /** The entry to check through: one of the route's entries listed there. */
       entry: string;
-      /** UNB points to have staked on the route; 0 takes it off. */
+      /** UNB to have staked on the route; 0 takes it off. */
       amount: number;
     };
     result: Verified;
@@ -1317,6 +1329,14 @@ export interface OwnerCommandTypes {
     args: { id: string };
     result: KeptRoute;
   };
+  listing_sign: {
+    args: { id: string; signature: string };
+    result: ListingSigned;
+  };
+  listings_to_sign: {
+    args: Record<string, never>;
+    result: ListingToSign[];
+  };
   mark_broken: {
     args: { id: string; version: number };
     result: string;
@@ -1542,6 +1562,10 @@ export interface OwnerCommandTypes {
     args: { words: string };
     result: Restored;
   };
+  wallet_send: {
+    args: { to: string; amount: number };
+    result: string;
+  };
   withdraw: {
     args: Record<string, never>;
     result: string;
@@ -1553,9 +1577,6 @@ export interface OwnerCommandTypes {
 }
 export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["args"];
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
-
-/** The commands the web window's page may send, those the node runs only on the owner's yes in its own dialog (asked), and those it never sends. */
-export const OWNER_WEB = { accept_terms: "sent", activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "asked", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", bounty_auto: "sent", bounty_decline: "asked", bounty_list: "sent", bounty_post: "sent", bounty_report: "sent", bounty_show: "sent", bounty_verify: "asked", bounty_withdraw: "sent", browsers: "sent", call_route: "sent", card_limit: "asked", card_limits: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_earnings: "sent", collect_pool: "sent", confirm: "never", confirmations: "never", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", domain_prove_http: "sent", domain_status: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", keep_card_codes: "sent", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "asked", list_route: "sent", mark_broken: "sent", money: "sent", node_info: "sent", open_link: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", register_backers: "sent", release_route: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "asked", sessions: "sent", set_pricing: "sent", settings: "sent", share_approve: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", terms_text: "sent", unbond: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -1876,12 +1897,22 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"list_route">>("list_route", { id });
   }
 
+  /** Hands the node the owner's wallet's signature of a listing listings_to_sign names, by its id. The node takes only the wallet's own signature, never an agent key's or anyone else's, then puts the listing under a root and spreads it under the wallet's identity. Signing sends no transaction. */
+  signListing(id: string, signature: string): Promise<ListingSigned> {
+    return this.command<OwnerResult<"listing_sign">>("listing_sign", { id, signature });
+  }
+
+  /** The listings this node keeps for the owner's wallet to sign. A node linked to the owner's wallet lists under the wallet's one identity, and only the wallet's own key signs a listing, never an agent key (issue #184), so a node that doesn't hold that key asks the owner to sign each one. Each is said in plain words and given as the EIP-712 typed data the wallet signs (eth_signTypedData_v4). Empty when the node lists under its own wallet. */
+  listingsToSign(): Promise<ListingToSign[]> {
+    return this.command<OwnerResult<"listings_to_sign">>("listings_to_sign");
+  }
+
   /** Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers. */
   markBroken(id: string, version: number): Promise<string> {
     return this.command<OwnerResult<"mark_broken">>("mark_broken", { id, version });
   }
 
-  /** Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings. */
+  /** Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB), and the page that adds funds. Sums are decimal strings. */
   money(): Promise<Money> {
     return this.command<OwnerResult<"money">>("money");
   }
@@ -2109,6 +2140,11 @@ export abstract class OwnerCommands {
   /** Brings back the root key its words make, keeping the key it replaces: 12 seed words, or an older node's 24 words. */
   walletRestore(words: string): Promise<Restored> {
     return this.command<OwnerResult<"wallet_restore">>("wallet_restore", { words });
+  }
+
+  /** Sends USDC from the node's own address to an address the owner names, answering the transaction: the way on for a withdrawal or earnings paid to the node with no linked wallet, which the node otherwise keeps out of the deposit. Where USDC is the chain's gas it keeps what a full claim batch needs. */
+  walletSend(to: string, amount: number): Promise<string> {
+    return this.command<OwnerResult<"wallet_send">>("wallet_send", { to, amount });
   }
 
   /** Completes a withdrawal whose two epochs have passed, answering the transaction. */

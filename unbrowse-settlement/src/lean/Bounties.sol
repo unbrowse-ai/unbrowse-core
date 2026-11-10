@@ -390,6 +390,8 @@ contract Bounties is ReentrancyGuard {
         if (r.id != id || d.state != State.Open || d.poster != payer || r.entry != entryId || epoch_ < r.at) return;
         if (!passed || amount == 0 || _status(d, r) != Status.Live) return;
         (address builder,, uint256 fee, bool live) = settlement.entry(entryId);
+        // The fee as it is at the claim, not at signing: a raise in between makes the named call release nothing
+        // (docs/MONEY.md §7, a known gap; fees are raised only with notice).
         if (amount < fee) return;
         // A repair bounty releases only once its poster saw the break itself, and never on the broken entry (R8.38).
         // Until then its named calls answer nothing: the report stays live.

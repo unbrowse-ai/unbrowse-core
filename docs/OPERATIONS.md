@@ -86,48 +86,56 @@ unset, and the release key signs both, §2), and for a notarised Mac app `MACOS_
 
 ## 2. Cutting a release
 
-There is no tag to push. [`release.yml`](../.github/workflows/release.yml) runs by itself after CI passes on a push to
-`main`, works out the version, builds every platform, and makes the `vX.Y.Z` tag and the GitHub release itself.
+[`release.yml`](../.github/workflows/release.yml) releases three refs, each to its own place (the branches are in
+[CONTRIBUTING.md](../CONTRIBUTING.md), "Branches and releases"):
 
-**The version** ([`.github/scripts/next-version.sh`](../.github/scripts/next-version.sh)). The base is the highest
-`vX.Y.Z` tag `main` already contains. Each commit since then asks for a bump with a `Release:` trailer (`major`,
-`minor`, `patch` or `none`), and a commit without one asks for a patch. The biggest wins. When every commit says
-`none`, nothing is released. No release is below 13.0.0, because npm already has `unbrowse@12.5.0`.
+| Ref | When | Version | Goes to |
+|---|---|---|---|
+| `staging` | after CI passes on a push | `X.Y.0-staging.N`, X.Y one minor above the newest release branch or tag | npm's `staging` tag, nothing else: no node updates to it |
+| `release/X.Y` | after CI passes on a push | `X.Y.P-rc.N`, P one above the highest `vX.Y.p` tag (0 before the first) | npm's `next` tag, and canary (below) |
+| `vX.Y.Z` tag | when the tag is pushed | `X.Y.Z` | npm's `latest`, the GitHub release, and canary, then stable |
 
-So to cut a release:
+N is the release run's number ([`.github/scripts/release-version.sh`](../.github/scripts/release-version.sh)), so every
+run has a version npm hasn't seen. A tag releases only from a commit on `main` whose tree is `release/X.Y`'s, so what
+ships is what pre-production ran. No release is below 13.0.0, because npm already has `unbrowse@12.5.0`. A prerelease's
+programs (the dmgs among them) are its run's artifacts; only a tag makes a GitHub release.
+
+So to ship a release:
 
 1. Set the repository variables (§1) for the network the release is for.
-2. Raise [`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (now `13.0.0`) in the same change if older nodes
-   must leave the network: it goes into the signed manifest and, once stable runs that version, into the update
-   targets as `min_version` (below).
-3. Merge to `main` with the right `Release:` trailer on the commits. When CI on that push passes, Release runs.
-4. Or force one of `main`'s head:
+2. Raise [`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (now `13.0.0`) in a change on the release branch if
+   older nodes must leave the network: it goes into the signed manifest and, once stable runs that version, into the
+   update targets as `min_version` (below).
+3. Squash-merge the pull request from `release/X.Y` into `main`, then tag its commit and push the tag:
 
    ```sh
-   gh workflow run release.yml --repo unbrowse-ai/unbrowse-core --ref main -f bump=minor
+   git fetch origin && git tag vX.Y.Z origin/main && git push origin vX.Y.Z
    ```
 
-5. Watch it (`gh run watch`), then check the release page and `npm view unbrowse version`.
+4. Watch it (`gh run watch`), then check the release page and `npm view unbrowse version`.
+
+To release a ref again (a new run, so a new prerelease number), run it by hand on that ref:
+`gh workflow run release.yml --repo unbrowse-ai/unbrowse-core --ref release/X.Y`.
 
 A pull request that changes the release workflow or its scripts gets a dry run: everything is built and packed, and
 nothing is published.
 
 | Job | Runner | Does |
 |---|---|---|
-| `version` | `blacksmith-2vcpu-ubuntu-2404` | the next version and the commit, and that npm has every package a release publishes (`npm-preflight.mjs`), so a missing one stops the run before anything is built or tagged |
+| `version` | `blacksmith-2vcpu-ubuntu-2404` | the ref's version and channel, and that npm has every package a release publishes and not yet this version (`npm-preflight.mjs`), so a missing package or a spent version stops the run before anything is built |
 | `programs` | darwin-arm64 `blacksmith-6vcpu-macos-latest`; darwin-x64 `macos-15-intel` (GitHub's, Blacksmith has no Intel Macs); linux-x64 `blacksmith-4vcpu-ubuntu-2204`; linux-arm64 `blacksmith-4vcpu-ubuntu-2204-arm`; win32-x64 `blacksmith-4vcpu-windows-2025` | `UNBROWSE_RELEASE=1 cargo build --release --locked --bin unbrowse-node --bin unb`, the UI (`bun run build`), the window (`zig build`), the Mac app and dmg, a smoke test |
-| `sdks` | `blacksmith-2vcpu-ubuntu-2404` | signs `manifest.json` (checked against `update.rs`'s key), packs the npm packages and Python wheels, and writes and signs the update metadata (`updates.mjs release`), checked against the root nodes trust |
-| `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has with the same bytes is skipped, so a rerun finishes the job, and one it has with other bytes fails the run |
-| `release` | `blacksmith-2vcpu-ubuntu-2404` | last, once npm has everything: `gh release create v$VERSION --target $SHA --latest`, with `SHA256SUMS` and stable-named dmgs (`releases/latest/download/Unbrowse-macos-<arch>.dmg`) |
+| `sdks` | `blacksmith-2vcpu-ubuntu-2404` | signs `manifest.json` (checked against `update.rs`'s key), packs the npm packages and Python wheels (a prerelease's in PEP 440's form, `13.19.0rc7`, `13.20.0.dev9`), and but for staging writes and signs the update metadata (`updates.mjs release`), checked against the root nodes trust |
+| `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, under the ref's dist-tag, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has with the same bytes is skipped, so a rerun finishes the job, and one it has with other bytes fails the run |
+| `release` | `blacksmith-2vcpu-ubuntu-2404` | a tag's alone, last, once npm has everything: `gh release create v$VERSION --verify-tag --latest`, with `SHA256SUMS` and stable-named dmgs (`releases/latest/download/Unbrowse-macos-<arch>.dmg`) |
 
-**When a run stops part way.** The tag and the GitHub release are the last thing a run makes, so neither names a
-release npm doesn't have, and the run is red.
+**When a run stops part way.** The GitHub release is the last thing a run makes, so it never names a release npm
+doesn't have, and the run is red.
 
 | It stopped | What is left | Recover |
 |---|---|---|
-| before `npm` | nothing | nothing to do: no tag, so the next run takes the same version and these commits with it |
-| in `npm`, some packages published | those packages, no tag | rerun the failed jobs: the same bytes, so it finishes and tags. Or leave it: npm never takes a version twice, so the next run's `version` job moves to the next patch free on npm, says so in a warning, and carries these commits |
-| in `release`, after `npm` | everything on npm, nodes can take it, no tag or GitHub release | rerun the failed jobs. Or leave it: the next run moves on as above, and that version never gets a tag |
+| before `npm` | nothing | rerun it, or let the next push release |
+| in `npm`, some packages published | those packages | rerun the failed jobs: the same bytes, so it finishes. A new run of a branch takes a new number; a tag's version is spent once npm holds part of it, so tag the next patch |
+| in `release`, after `npm` | everything on npm, nodes can take it, no GitHub release | rerun the failed jobs |
 
 **When `@unbrowse/updates` was taken.** Its version is the timestamp npm had plus one, so a release that fails after
 signing and a refresh that follows sign the same number. A rerun of the release's `npm` job then says `npm has
@@ -156,11 +164,17 @@ peer network.
 else canary when a hash of its identity and the release falls within the canary share (10% to start), so the same nodes
 stay on one release's canary at every check and no server decides.
 
-Canary runs one release at a time. [`updates.yml`](../.github/workflows/updates.yml) runs daily: a fresh timestamp, and
-once canary's release has run two days unhalted it goes to stable. A release made while canary soaks doesn't restart
-that clock: it waits (`waiting` in the targets, the newest only), takes canary when stable takes the one before it, and
-starts a clock of its own. So stable moves every two or three days however often `main` releases, the releases between
-are skipped, and whatever reaches stable ran on canary for two unhalted days. Replaying the first 52 tags
+Canary runs one release at a time. [`updates.yml`](../.github/workflows/updates.yml) runs daily from `staging`: a fresh
+timestamp, and once canary's release has run two days unhalted it goes to stable. A release made while canary soaks
+doesn't restart that clock: it waits (`waiting` in the targets, the newest only), takes canary when stable takes the
+one before it, and starts a clock of its own. So stable moves at most every two days, the releases between are
+skipped, and whatever reaches stable ran on canary for two unhalted days.
+
+A release candidate (`X.Y.P-rc.N`) is pre-production: it runs on canary but never reaches stable, by the daily refresh
+or by `promote`. It holds canary only until something newer comes, which takes canary at once, since its clock counts
+toward nothing. A tagged release queues behind the releases ahead of it alone, never behind a candidate, and a
+candidate never takes a release's place in `waiting`: one made while a release waits is dropped, and the next
+candidate after it goes out. Replaying the first 52 tags
 (`.github/scripts/test/fixtures/release-tags.txt`) that way gives four promotions in nine days, where restarting the
 clock gave none. By hand:
 
@@ -459,8 +473,9 @@ jobs that can't.
 
 | Workflow | Trigger | Jobs and runners |
 |---|---|---|
-| `ci.yml` (CI) | push to `main`, pull requests, by hand | `sdk-typescript`, `sdk-python` (3.9, 3.13), `ui`, `telemetry`, `settlement` on `blacksmith-2vcpu-ubuntu-2404`; `engine` on `blacksmith-4vcpu-ubuntu-2404`; `node` and `window` on `blacksmith-6vcpu-macos-latest`; `elsewhere` on `blacksmith-4vcpu-ubuntu-2204` and `blacksmith-4vcpu-windows-2025` |
-| `release.yml` (Release) | CI passing on a push to `main`, by hand, PR dry runs | §2 |
+| `ci.yml` (CI) | push to `main`, `staging` or `release/**`, pull requests, by hand | `sdk-typescript`, `sdk-python` (3.9, 3.13), `ui`, `telemetry`, `settlement` on `blacksmith-2vcpu-ubuntu-2404`; `engine` on `blacksmith-4vcpu-ubuntu-2404`; `node` and `window` on `blacksmith-6vcpu-macos-latest`; `elsewhere` on `blacksmith-4vcpu-ubuntu-2204` and `blacksmith-4vcpu-windows-2025` |
+| `release.yml` (Release) | CI passing on a push to `staging` or `release/**`, a pushed `vX.Y.Z` tag, by hand | §2 |
+| `main-source-guard.yml` | pull requests into `main` or `release/**` | fails one into `main` from anything but `release/*`, and one into a release branch not titled `fix:` |
 | `qa.yml` | non-draft pull requests, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
 | `claude.yml`, `claude-review.yml` | `@claude` mentions, pull requests | `blacksmith-2vcpu-ubuntu-2404` |
 
@@ -681,12 +696,15 @@ Read from the live services on 30 October 2026.
   workflow for it (`.github/scripts/test/check_signing_jobs.py`). The environment itself still has no
   protection rules and `UNBROWSE_RELEASE_KEY` is still a repository secret, which any workflow on any branch can read.
   What the owner does, once, in the repository's settings:
-  1. Environments → `release` → Deployment branches and tags: **Selected branches**, `main` only.
+  1. Environments → `release` → Deployment branches and tags: **Selected branches and tags**, `staging`, `release/*`
+     and the tags `v*` (GitHub's paid plans only, for a private repository).
   2. The same environment → Required reviewers: the owner (and a second maintainer), so no release signs unseen.
   3. Move `UNBROWSE_RELEASE_KEY`, `UNBROWSE_TARGETS_KEY`, `UNBROWSE_TIMESTAMP_KEY`, `MACOS_CERTIFICATE`,
      `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` from Repository secrets to the
      `release` environment's secrets, then delete the repository copies.
-  4. Branch protection on `main`: pull requests only, CODEOWNERS review for `.github/**`.
+  4. Branch protection on `main`, `staging` and `release/*`: pull requests only, squash merges only, CI required, no
+     force pushes; on `main` also `main-source-guard` required; CODEOWNERS review for `.github/**`. GitHub's free plan
+     has none of this for a private repository.
 - **No PyPI publish.** The wheels are attached to the GitHub release only, though the workflow's header says PyPI.
 - **v13.4.2 was never published.** Its run built every platform, then `gh release create` got HTTP 500; the latest
   release is v13.4.1.

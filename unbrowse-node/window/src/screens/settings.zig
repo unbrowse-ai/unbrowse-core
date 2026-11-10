@@ -1,4 +1,4 @@
-//! Settings (Settings.tsx): two columns per section, what it is on the left
+//! Settings: two columns per section, what it is on the left
 //! and its controls on the right. Every control saves itself.
 const std = @import("std");
 const nanoui = @import("nanoui");
@@ -18,16 +18,22 @@ pub fn view(a: *App, c: *ui.Context) void {
         h.end();
     }
     const version = if (a.store.get(.node_info)) |i| i.version else "";
+    // Two groups of four, by what a switch touches: the node's part in the network, then this computer.
     {
-        const sec = section(c, "This node", c.print("{s}, version {s}. Pausing stops agents' calls through the local API until you resume.", .{ a.nodeName(), version }));
+        const sec = section(c, "Agents and the network", "What your agents may do through this node, and what it does for other nodes and earns from them.");
         defer sec.end();
         toggle(a, c, "Paused", "Agents get a clear refusal while paused", s.paused, "paused");
-        toggle(a, c, "Join the peer network", "Off, your routes stay on this computer from the node's next start. On, it joins as soon as it sees this.", s.peer_network, "peer_network");
+        toggle(a, c, "Join the peer network", "On: the node joins as soon as it sees this. Off: your routes stay on this computer, from the node's next start; claims, staking and witness duties on the chain go on.", s.peer_network, "peer_network");
+        toggle(a, c, "Serve routes for others", c.print("Keeps up to {d} GB of other nodes' routes and serves them; you earn the 5% serving share on each fetch your node serves. Your security hold backs it, and holding locks none of it.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
+        toggle(a, c, "Answer bounties for me", "The node takes the bounty steps, with your agent as the judge: it reports your routes that do an open bounty, releases a bounty of yours once your agent says a reported route works and you allow it, and declines unanswered reports before a stake can burn.", s.bounty_auto, "bounty_auto");
+    }
+    look.rule(c);
+    {
+        const sec = section(c, "This computer", c.print("{s}, version {s}: how the node runs here and what its browser keeps.", .{ a.nodeName(), version }));
+        defer sec.end();
         toggle(a, c, "Map while browsing", "Walks the node's browser makes can be kept as routes", s.map_while_browsing, "map_while_browsing");
-        toggle(a, c, "Serve routes for others", c.print("Hold and serve other nodes' routes (up to {d} GB) so you earn the 5% serving share when a seeker routes through you. Your security hold backs it; holding locks nothing.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
         toggle(a, c, "Reach private networks", "Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused.", s.private_network, "private_network");
         toggle(a, c, "Keep up to date", updates(a, c, s.auto_update), s.auto_update, "auto_update");
-        toggle(a, c, "Answer bounties for me", "Your agent judges each bounty; the node reports your routes for them, releases yours when your agent uses a reported route, says it works and you allow it, and declines unanswered reports before a stake can burn.", s.bounty_auto, "bounty_auto");
         App.seed(&a.port_field, &a.port_seen, c.print("{d}", .{s.api_port}));
         const f = kit.field(c, "Agent API port", .{ .hint = "Takes effect the next time the node starts." });
         const r = ui.div(c).row().gap(8).itemsCenter();
@@ -121,7 +127,7 @@ fn mapping(a: *App, c: *ui.Context, s: anytype) void {
     }
 }
 
-/// What each sharing mode does, in a line (the web window's SHARE_HINTS).
+/// What each sharing mode does, in a line.
 pub fn shareHint(mode: []const u8) []const u8 {
     if (std.mem.eql(u8, mode, "all")) return "Lists every route you learn, once it has run successfully.";
     if (std.mem.eql(u8, mode, "off")) return "Lists nothing by itself. What is listed stays listed until you delist it.";
@@ -198,7 +204,7 @@ fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
         look.small(c, c.print("•  Your agent may also check routes it doesn't use, spending at most ${d:.2} a day on checks.", .{check_budget}));
     }
     look.status(c, .warn, autoStakeRisk);
-    const f = kit.field(c, "Your budget: most of the security hold to stake, UNB points", .{ .hint = if (budget > 0) "On. 0 turns it off." else "Off until you give a budget above 0. It starts at 0, and the node never picks one." });
+    const f = kit.field(c, "Your budget: most of the security hold to stake, in UNB", .{ .hint = if (budget > 0) "On. 0 turns it off." else "Off until you give a budget above 0. It starts at 0, and the node never picks one." });
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();

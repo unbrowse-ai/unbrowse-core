@@ -877,6 +877,23 @@ class LinkStart(TypedDict):
     opened: bool
 
 
+class ListingSigned(TypedDict):
+    id: str
+    spread: bool
+
+
+class ListingToSign(TypedDict):
+    id: str
+    route_id: str
+    site: str
+    description: str
+    version: int
+    price_usdc: Optional[float]
+    wallet: str
+    what: str
+    typed_data: Dict[str, Any]
+
+
 class _LoginRequired(TypedDict):
     ref: str
     site: str
@@ -1562,7 +1579,7 @@ class VerifyArgs(TypedDict):
     entry: str
     """The entry to check through: one of the route's entries listed there."""
     amount: float
-    """UNB points to have staked on the route; 0 takes it off."""
+    """UNB to have staked on the route; 0 takes it off."""
 
 
 class VoteCommitted(TypedDict):
@@ -1761,121 +1778,6 @@ def primitive_request(tool: str, args: Mapping[str, Any]) -> Tuple[str, str, Opt
 
 
 # ---- the owner's commands ----
-
-# What the web window's page may do with each command: send it, send it for the node to ask the owner first (asked), or never.
-OWNER_WEB: Dict[str, str] = {
-    "accept_terms": "sent",
-    "activity": "sent",
-    "add_funds": "sent",
-    "advance_day": "sent",
-    "agent_create": "asked",
-    "agent_revoke": "sent",
-    "agent_set_cap": "asked",
-    "agents_list": "sent",
-    "agents_spend": "sent",
-    "backing": "sent",
-    "board": "sent",
-    "bounty_auto": "sent",
-    "bounty_decline": "asked",
-    "bounty_list": "sent",
-    "bounty_post": "sent",
-    "bounty_report": "sent",
-    "bounty_show": "sent",
-    "bounty_verify": "asked",
-    "bounty_withdraw": "sent",
-    "browsers": "sent",
-    "call_route": "sent",
-    "card_limit": "asked",
-    "card_limits": "sent",
-    "chain_status": "sent",
-    "check_route": "sent",
-    "choose_browser": "sent",
-    "claim_now": "sent",
-    "collect_earnings": "sent",
-    "collect_pool": "sent",
-    "confirm": "never",
-    "confirmations": "never",
-    "delete_route": "sent",
-    "delist_all": "sent",
-    "delist_route": "sent",
-    "deposit": "sent",
-    "domain_prove_http": "sent",
-    "domain_status": "sent",
-    "download_browser": "sent",
-    "earn_from_use": "sent",
-    "earnings": "sent",
-    "entries": "sent",
-    "faucet": "sent",
-    "forget_session": "sent",
-    "fraud_close": "sent",
-    "fraud_commit": "never",
-    "fraud_reveal": "never",
-    "funding": "sent",
-    "hands": "sent",
-    "hands_give_back": "sent",
-    "hands_input": "sent",
-    "hands_stop": "sent",
-    "hands_watch": "sent",
-    "hold_route": "sent",
-    "identity": "sent",
-    "import_session": "never",
-    "keep_card_codes": "sent",
-    "leave": "sent",
-    "link_message": "sent",
-    "link_start": "sent",
-    "link_status": "sent",
-    "link_wallet": "asked",
-    "list_route": "sent",
-    "mark_broken": "sent",
-    "money": "sent",
-    "node_info": "sent",
-    "open_link": "sent",
-    "owner_nodes": "sent",
-    "passkey_enrol": "never",
-    "passkey_never": "never",
-    "passkey_remove": "never",
-    "passkey_use": "never",
-    "passkeys": "never",
-    "register_backers": "sent",
-    "release_route": "sent",
-    "request_withdraw": "sent",
-    "restart": "sent",
-    "routes": "sent",
-    "routes_on_chain": "sent",
-    "save_settings": "asked",
-    "sessions": "sent",
-    "set_pricing": "sent",
-    "settings": "sent",
-    "share_approve": "sent",
-    "share_route": "sent",
-    "share_status": "sent",
-    "sites": "sent",
-    "stake_route": "sent",
-    "terms_text": "sent",
-    "unbond": "sent",
-    "unlink": "sent",
-    "unstake_route": "sent",
-    "update_now": "sent",
-    "update_status": "sent",
-    "vault_add": "sent",
-    "vault_code": "sent",
-    "vault_import": "sent",
-    "vault_list": "sent",
-    "vault_remove": "sent",
-    "vault_reveal": "asked",
-    "vault_rotate": "sent",
-    "vote_commit": "never",
-    "vote_reveal": "never",
-    "wallet": "sent",
-    "wallet_export": "asked",
-    "wallet_grant": "sent",
-    "wallet_import": "asked",
-    "wallet_phrase": "asked",
-    "wallet_renew": "sent",
-    "wallet_restore": "asked",
-    "withdraw": "sent",
-    "withdraw_vested": "sent",
-}
 
 
 def _args(given: Dict[str, Any], **optional: Any) -> Dict[str, Any]:
@@ -2140,12 +2042,20 @@ class OwnerCommands:
         """Lists a route on the network at the node's fee, so other nodes' agents can fetch it."""
         return self.command("list_route", {"id": id})
 
+    def listing_sign(self, id: str, signature: str) -> ListingSigned:
+        """Hands the node the owner's wallet's signature of a listing listings_to_sign names, by its id. The node takes only the wallet's own signature, never an agent key's or anyone else's, then puts the listing under a root and spreads it under the wallet's identity. Signing sends no transaction."""
+        return self.command("listing_sign", {"id": id, "signature": signature})
+
+    def listings_to_sign(self) -> List[ListingToSign]:
+        """The listings this node keeps for the owner's wallet to sign. A node linked to the owner's wallet lists under the wallet's one identity, and only the wallet's own key signs a listing, never an agent key (issue #184), so a node that doesn't hold that key asks the owner to sign each one. Each is said in plain words and given as the EIP-712 typed data the wallet signs (eth_signTypedData_v4). Empty when the node lists under its own wallet."""
+        return self.command("listings_to_sign")
+
     def mark_broken(self, id: str, version: float) -> str:
         """Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers."""
         return self.command("mark_broken", {"id": id, "version": version})
 
     def money(self) -> Money:
-        """Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings."""
+        """Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB), and the page that adds funds. Sums are decimal strings."""
         return self.command("money")
 
     def node_info(self) -> NodeInfo:
@@ -2327,6 +2237,10 @@ class OwnerCommands:
     def wallet_restore(self, words: str) -> Restored:
         """Brings back the root key its words make, keeping the key it replaces: 12 seed words, or an older node's 24 words."""
         return self.command("wallet_restore", {"words": words})
+
+    def wallet_send(self, to: str, amount: float) -> str:
+        """Sends USDC from the node's own address to an address the owner names, answering the transaction: the way on for a withdrawal or earnings paid to the node with no linked wallet, which the node otherwise keeps out of the deposit. Where USDC is the chain's gas it keeps what a full claim batch needs."""
+        return self.command("wallet_send", {"to": to, "amount": amount})
 
     def withdraw(self) -> str:
         """Completes a withdrawal whose two epochs have passed, answering the transaction."""

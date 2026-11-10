@@ -3,7 +3,7 @@
 The node on your machine. An agent says what it wants from a website; the node calls the route that does it, or
 learns one from the page and calls that. Routes, logins, sessions and keys stay on this machine.
 
-It runs headless. The window (native, or the web window inside it) watches, approves card checkouts, handles the money
+It runs headless. The window watches, approves card checkouts, handles the money
 and lets the owner use a page the node's browser has open (below); closing it leaves the node working for agents.
 
 This README is the node's entry point. The rest is in [`docs/`](../docs/README.md):
@@ -24,7 +24,6 @@ This README is the node's entry point. The rest is in [`docs/`](../docs/README.m
 | Path | What it is |
 |---|---|
 | [`app/`](app) | The node itself (`unbrowse-node`) and its shell client (`unb`): the agent API, browsing, the vault, running routes, the chain |
-| [`app/ui/`](app/ui) | The web window, built on the TypeScript SDK's owner client |
 | [`crates/core/`](crates/core) | Keys: the root key in the Keychain, agent keys derived from it, the vault key |
 | [`crates/learn/`](crates/learn) | The learner: walk a page, trace every value to its source, build and replay the route |
 | [`crates/net/`](crates/net) | The peer network: a Kademlia table keyed by site, who may enter it, where each node sits in it |
@@ -41,7 +40,7 @@ the Secret Service on Linux (on a Linux machine with no desktop session, `~/.unb
 alone). You need Rust and [Foundry](https://getfoundry.sh) (`~/.foundry/bin/anvil`: the node runs a local chain for
 payments). The node walks and browses in a Chromium browser (`app/src/browsers.rs`): the one the owner picked in
 Settings, else the Chrome for Testing it downloaded, else Chrome, else any Chromium browser installed here. With none,
-it downloads Chrome for Testing when it starts. The window is native everywhere; the web window (`--web`) is the Mac's.
+it downloads Chrome for Testing when it starts. The window is native everywhere.
 
 ```bash
 sh scripts/apply-tls-patch.sh            # once: vendor BoringSSL with Chrome's ClientHello extensions
