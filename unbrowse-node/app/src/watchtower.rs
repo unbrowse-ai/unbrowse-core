@@ -155,8 +155,52 @@ fn mine(lines: Vec<PaidLine>, is_mine: impl Fn(alloy::primitives::FixedBytes<32>
 /// more than this on them an epoch, however many small lines they hand it; the owner's daily gas budget bounds them all.
 pub const TOWER_GAS_PER_PAYER_USDC: f64 = 0.05;
 
-/// Gas the tower has spent by payer in the current epoch, in whole USDC: (epoch, spent by payer).
-static TOWER_SPENT: Mutex<(u64, Vec<(alloy::primitives::Address, f64)>)> = Mutex::new((0, Vec::new()));
+/// Gas the tower has spent of its own claiming each payer's lines in `epoch`, in whole USDC: kept on disk
+/// (`<chain>/tower-gas.json`), so a restart in the epoch starts from what was spent, not from nothing.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct TowerGas {
+    pub epoch: u64,
+    pub spent: Vec<(alloy::primitives::Address, f64)>,
+}
+
+fn tower_gas_path() -> std::path::PathBuf {
+    chain::dir().join("tower-gas.json")
+}
+
+/// Takes out of the tower's allowance for epoch `now` the share of a claim at `price` of each payer among `due` whose
+/// share still fits, before the claim is sent, under the file's lock across processes: the lines that fit, and each
+/// payer's share taken. A reservation that can't be kept is an error, and nothing is claimed.
+fn reserve_tower(now: u64, due: Vec<PaidLine>, price: u128) -> Result<(Vec<PaidLine>, Vec<(alloy::primitives::Address, f64)>), String> {
+    let _file = store::hold_money_file(&tower_gas_path(), store::MONEY_LOCK_WAIT)?;
+    let mut book: TowerGas = store::read_json_strict(&tower_gas_path(), &unbrowse_files::TOWER_GAS)?;
+    if book.epoch != now {
+        book = TowerGas { epoch: now, spent: Vec::new() };
+    }
+    let (kept, costs) = within_payer_budget(due, price, &book.spent, TOWER_GAS_PER_PAYER_USDC);
+    for (payer, cost) in &costs {
+        match book.spent.iter_mut().find(|(p, _)| p == payer) {
+            Some((_, c)) => *c += cost,
+            None => book.spent.push((*payer, *cost)),
+        }
+    }
+    store::write_json(&tower_gas_path(), &unbrowse_files::TOWER_GAS, &book)?;
+    Ok((kept, costs))
+}
+
+/// Gives back what a claim that sent nothing had taken (`reserve_tower`).
+fn give_back_tower(now: u64, costs: &[(alloy::primitives::Address, f64)]) -> Result<(), String> {
+    let _file = store::hold_money_file(&tower_gas_path(), store::MONEY_LOCK_WAIT)?;
+    let mut book: TowerGas = store::read_json_strict(&tower_gas_path(), &unbrowse_files::TOWER_GAS)?;
+    if book.epoch != now {
+        return Ok(());
+    }
+    for (payer, cost) in costs {
+        if let Some((_, c)) = book.spent.iter_mut().find(|(p, _)| p == payer) {
+            *c = (*c - cost).max(0.0);
+        }
+    }
+    store::write_json(&tower_gas_path(), &unbrowse_files::TOWER_GAS, &book)
+}
 
 /// The claim gas of `lines`, in whole USDC at `price` wei a unit, by the claim gas model.
 fn claim_cost(lines: &[PaidLine], price: u128) -> f64 {
@@ -255,27 +299,16 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
         }
         // What it claims by itself for any one payer is held to its gas allowance for that payer this epoch.
         let now = chain::current_epoch(&node.chain).await?;
-        let spent = {
-            let mut t = TOWER_SPENT.locked();
-            if t.0 != now {
-                *t = (now, Vec::new());
-            }
-            t.1.clone()
-        };
-        let (kept, costs) = within_payer_budget(unclaimed, price, &spent, TOWER_GAS_PER_PAYER_USDC);
+        let (kept, costs) = reserve_tower(now, unclaimed, price)?;
         if kept.is_empty() {
             return Ok(None);
         }
-        let paid = chain::claim_for_others(&node.chain, node.key()?, kept).await?;
-        if paid.tx.is_some() {
-            let mut t = TOWER_SPENT.locked();
-            for (payer, cost) in costs {
-                match t.1.iter_mut().find(|(p, _)| *p == payer) {
-                    Some((_, c)) => *c += cost,
-                    None => t.1.push((payer, cost)),
-                }
-            }
+        let paid = chain::claim_for_others(&node.chain, node.key()?, kept).await;
+        // Taken before the claim went, and given back only when it sent nothing.
+        if paid.as_ref().map_or(true, |p| p.tx.is_none()) {
+            give_back_tower(now, &costs)?;
         }
+        let paid = paid?;
         return finish(&d, paid);
     }
     let paid = chain::claim_for_others(&node.chain, node.key()?, due).await?;
@@ -704,6 +737,24 @@ mod tests {
         drop(c);
         drop(a);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// What a tower spent of its own gas on a payer this epoch is kept on disk, so a node that restarts in the epoch
+    /// starts from it: a payer whose allowance is spent stays spent until the epoch is over.
+    #[test]
+    fn watchtower_payer_epoch_budget_survives_restart() {
+        let _home = store::scratch_home("tower-gas");
+        let price = 100_000_000_000u128;
+        let line = |i: u64| PaidLine { index: U256::from(i), ..line(1, 5, i, 5) };
+        let one = claim_cost(&[line(0)], price);
+        assert!(one * 2.0 > TOWER_GAS_PER_PAYER_USDC && one <= TOWER_GAS_PER_PAYER_USDC, "one claim fits the allowance, two don't");
+        let (kept, _) = reserve_tower(7, vec![line(0)], price).unwrap();
+        assert_eq!(kept.len(), 1, "the first fits");
+        // A restart: nothing in memory, only what the file holds.
+        let (kept, _) = reserve_tower(7, vec![line(1)], price).unwrap();
+        assert!(kept.is_empty(), "the payer's allowance stays spent after a restart");
+        let (kept, _) = reserve_tower(8, vec![line(1)], price).unwrap();
+        assert_eq!(kept.len(), 1, "a new epoch, a new allowance");
     }
 
     /// A tower spends at most its allowance a payer an epoch on claims it makes by itself: lines of a payer past it
