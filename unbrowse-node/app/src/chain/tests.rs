@@ -1228,6 +1228,7 @@ fn a_line_is_never_signed_past_the_payers_deposit() {
         holders: None,
         bounty: None,
         lapsed: false,
+        unwitnessed: false,
     };
     store::write_json(&folder.join("0-9.json"), &unbrowse_files::RECEIPTS, &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
     store::write_json(&folder.join("1-10.json"), &unbrowse_files::RECEIPTS, &vec![line(3.0, true, false)]).unwrap();
@@ -1253,7 +1254,7 @@ fn a_line_is_never_signed_past_the_payers_deposit() {
 }
 
 fn line(amount: f64, passed: bool, claimed: bool) -> Receipt {
-    Receipt { index: 0, route_id: "r".into(), amount, passed, claimed, at: 0, entry: None, holders: Some(vec![]), bounty: None, lapsed: false }
+    Receipt { index: 0, route_id: "r".into(), amount, passed, claimed, at: 0, entry: None, holders: Some(vec![]), bounty: None, lapsed: false, unwitnessed: false }
 }
 
 /// A receipt file written while lines carried a trial-credit flag still reads, and makes the line it always made:
@@ -1824,7 +1825,7 @@ async fn pays_and_claims(decimals: u8) {
     let now = current_epoch(&chain).await.unwrap();
     let written = |agent: u32, n: usize, amount: f64| {
         let lines: Vec<Receipt> = (0..n)
-            .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: Some(test_entry("route-a")), holders: None, bounty: None, lapsed: false })
+            .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: Some(test_entry("route-a")), holders: None, bounty: None, lapsed: false, unwitnessed: false })
             .collect();
         store::write_json(&receipts_path(agent, now), &unbrowse_files::RECEIPTS, &lines).unwrap();
     };
@@ -2143,7 +2144,7 @@ async fn a_new_deployment_inherits_nothing_from_the_last() {
 #[test]
 fn caps_and_deposits_compare_in_token_units() {
     let _home = store::scratch_home("token-units");
-    let line = |amount: f64| Receipt { index: 0, route_id: "r".into(), amount, passed: true, claimed: false, at: 0, entry: None, holders: None, bounty: None, lapsed: false };
+    let line = |amount: f64| Receipt { index: 0, route_id: "r".into(), amount, passed: true, claimed: false, at: 0, entry: None, holders: None, bounty: None, lapsed: false, unwitnessed: false };
     let one_unit = 0.000001;
     assert!(within_cap_in(6, &[], 0.0, one_unit, 0.0000001).is_ok(), "the first line is one unit");
     assert!(within_cap_in(6, &[line(0.0000001)], 0.0, one_unit, 0.0000001).is_err(), "the second is a unit past the cap");
@@ -3006,4 +3007,39 @@ fn a_server_claims_early_when_a_payers_headroom_falls_below_what_it_is_owed() {
     assert!(claim_early(u(16), &streams), "6 to spare against 7 owed");
     assert!(claim_early(u(5), &streams), "the deposit doesn't cover them at all");
     assert!(!claim_early(u(0), &[Exposure { cumulative: u(3), claimed: u(3), owed: u(0) }]), "nothing owed, nothing to claim");
+}
+
+/// R5-CHAIN-1: a claim whose receipt, or whose line read as spent, rests on the node's one RPC alone never becomes
+/// local claim credit. The lines stay owed (counted, claimed again, handed to towers) until more than that one RPC's
+/// word reads them spent; a line already claimed stays claimed.
+#[test]
+fn a_claim_proven_on_one_rpc_is_never_taken_as_paid() {
+    assert!(!crate::rpc::witnessed_of(false, false), "one RPC on a chain over the network witnesses nothing");
+    assert!(crate::rpc::witnessed_of(true, false) && crate::rpc::witnessed_of(false, true), "a chain here, or a second RPC, does");
+    let mut lines = vec![line(4.0, true, false), line(3.0, true, false)];
+    mark_lines(&mut lines, &[0, 1], false);
+    assert!(lines.iter().all(|r| !r.claimed && r.unwitnessed), "claimed on one RPC's word: unwitnessed, not claimed");
+    let folder = std::env::temp_dir().join(format!("unbrowse-unwitnessed-test-{}", std::process::id()));
+    store::write_json(&folder.join("0-10.json"), &unbrowse_files::RECEIPTS, &lines).unwrap();
+    assert_eq!(unclaimed(&folder, 10, |_, _| true), Ok(7.0), "still owed against the deposit");
+    let again: Vec<Receipt> = store::read_json_strict(&folder.join("0-10.json"), &unbrowse_files::RECEIPTS).unwrap();
+    assert!(again.iter().all(|r| r.unwitnessed && !r.claimed), "kept on disk as unwitnessed");
+    let _ = std::fs::remove_dir_all(&folder);
+    mark_lines(&mut lines, &[0], true);
+    assert!(lines[0].claimed && !lines[0].unwitnessed, "a witness settles it");
+    assert!(!lines[1].claimed && lines[1].unwitnessed);
+    mark_lines(&mut lines, &[0], false);
+    assert!(lines[0].claimed && !lines[0].unwitnessed, "a line claimed stays claimed");
+}
+
+/// R5-CHAIN-1, served lines: a line only the node's one RPC says is past its window is set aside, never let go, and a
+/// witness that hasn't read that far yet lets go of nothing.
+#[test]
+fn a_window_closed_on_one_rpcs_word_forgets_no_line() {
+    assert_eq!(window_of(5, 6, None, false), Window::Open, "epoch 5's window is 5 and 6");
+    assert_eq!(window_of(5, 9, None, false), Window::SetAside, "one RPC alone says it closed");
+    assert_eq!(window_of(5, 9, Some(9), true), Window::Gone(9), "a witness reads it closed");
+    assert_eq!(window_of(5, 9, Some(6), true), Window::Wait, "a witness reads it still open");
+    assert_eq!(window_of(5, 9, None, true), Window::Wait, "a witness that hasn't answered yet");
+    assert_eq!(window_of(9, 5, None, false), Window::SetAside, "an epoch ahead of the RPC's");
 }
