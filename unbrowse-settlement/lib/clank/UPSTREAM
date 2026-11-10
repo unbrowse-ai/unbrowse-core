@@ -19,7 +19,24 @@ Licence:    MIT, the file's own SPDX header (line 1: "// SPDX-License-Identifier
 
 Files, each byte for byte (sha256):
   23b7667d4c0d8e36cbda8a8826d460f00227ecc3d106abc2c861cbafba4cd6c6  contracts/libraries/ClankCurveMath.sol
+  037a18687f4e662e28c80a76c81cc3b59cb0edd3b77426ee7357da19f2be99b6  contracts/libraries/ClankMigrationMath.sol
 
-Not vendored yet: ClankMigrationMath.sol (sha256 037a18687f4e662e28c80a76c81cc3b59cb0edd3b77426ee7357da19f2be99b6
-at the same commit and path, also MIT). Graduation needs its square-root price; it imports v4-core's FullMath and reads
-ClankCurveMath's fixed VIRTUAL_TOKENS, so it comes in with the graduation contracts.
+ClankMigrationMath.sol (added 11 Nov 2026 with the graduation contracts): fetched from the same commit and path,
+https://raw.githubusercontent.com/lalalune/daosfun-source/a39151699bcf1479c1a7a9e09daf522e91794831/clank/verified/target-factory/sources/contracts/libraries/ClankMigrationMath.sol
+Licence: MIT (its line 1). Its sha256 is the one the earlier note above recorded for it. It imports v4-core's
+FullMath (MIT, lib/v4-core) through the `@uniswap/v4-core/` remapping, and OpenZeppelin's Math. src/coins/CoinGraduation.sol
+calls only `sqrtPriceX96(amount0, amount1)`, fed the curve's own effective reserves; `migrationPrice` reads Clank's
+fixed VIRTUAL_TOKENS and is not used (route coins take their numbers as deployment immutables).
+
+Read but not vendored (MIT at the same commit; their ideas are rebuilt in src/coins with credit, not copied):
+  ClankGraduationGuard.sol          0996cffdab80e1998d1b8b8a699710d20cdffed2baac6b1b8eb0da0020f76bfe
+      -> CoinGraduation.preflight: non-zero full-range liquidity within v4's per-tick cap, price within bounds.
+         Not vendored: it imports v4-core's Pool.sol (BUSL-1.1) for the per-tick cap and v4-periphery.
+  ClankInitializationGuardHook.sol  f107894233eca5b5944afc955a1a899b3476f9d7daa2c57a5080ff4b545e719d
+      -> CoinInitGuardHook: beforeInitialize only, sender must be the graduation contract. Clank's is Ownable2Step
+         with a one-shot owner setter; ours names its graduation contract by deployment (no owner: build.clank).
+  ClankLaunchLocker.sol             4db639e848065eb16f22f183efad0d8787264f4fe7f9046c72fb80475b661719
+      -> not used: no position NFT. CoinGraduation owns the liquidity directly in the PoolManager and has no
+         code path that removes it (brief Part 3 item 9's simpler option).
+  ClankGraduationExecutor.sol       83393222f8a4de4b76bdf68c29428b6332e31cd63eb4bc04b228875ab52b1b39
+      -> not used: PositionManager + Permit2 + fee escrow paying a protocol recipient (CL-02's shape).
