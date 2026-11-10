@@ -211,17 +211,23 @@ impl RouteClient {
         // heal never reads another's walk as its sighting.
         static CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let own = format!("route-client-{}-{}", std::process::id(), CLIENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        self.browser = host.map(|host| BrowserMint {
+        self.browser = host.map(|host| {
+            let profile = unbrowse_files::private::home().join("profiles").join(&host).to_string_lossy().into_owned();
+            // A browser already holding the site's profile is the one to sign in: connecting to it skips the 20–30 s
+            // launch per call and keeps the page's own state (the same session that signed the last call).
+            let cdp = self.cdp.clone().or_else(|| crate::mint::live_endpoint_of(&profile));
+            BrowserMint {
             try_controls: false,
             frames: self.frames.clone(),
             seed: Vec::new(),
             browser: browser.to_string(),
-            cdp_endpoint: self.cdp.clone(),
+            cdp_endpoint: cdp,
             user_agent: Some("unbrowse-node/0.1.0".to_string()),
             capture_dir: std::env::temp_dir().join(format!("{own}-capture")),
             session: own,
-            profile: Some(unbrowse_files::private::home().join("profiles").join(&host).to_string_lossy().into_owned()),
+            profile: Some(profile),
             _host: host,
+            }
         });
         self.walk_in_the_roots_profile();
         self
