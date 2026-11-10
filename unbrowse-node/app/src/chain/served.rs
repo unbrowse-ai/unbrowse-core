@@ -541,7 +541,7 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     // The epoch by more than one RPC's word, when it can be read so: a line is let go as past its window only on it.
     // Whether a witness stands behind the chain now is this reading's result, never configuration (R9-CHAIN-1).
     // One head for the screening below (`rpc::Head`): one `anchor::advance`, every witnessed reading of it there.
-    let head = crate::rpc::Head::follow(&p).await?;
+    let mut head = crate::rpc::Head::follow(&p).await?;
     let seen_now = epoch_at(&head, &p, &d).await?;
     let witnessed = seen_now.is_some();
     let (mut todo, mut gone, mut set_aside) = (Vec::new(), Vec::new(), Vec::new());
@@ -554,6 +554,8 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     let mut charge: std::collections::BTreeMap<(Address, Address, u64, u64, u64), U256> = std::collections::BTreeMap::new();
     let held = all.clone();
     for o in all {
+        // A long pass follows a new head once this one is past its life (`rpc::HEAD_LIFE`).
+        head.renew(&p).await?;
         let (v, l) = (o.voucher(), o.line());
         let key = spent_key(&v, line_leaf(&l));
         match window_of(o.epoch, now, seen_now, witnessed) {

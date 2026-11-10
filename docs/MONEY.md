@@ -510,6 +510,13 @@ Arc's gas. Nobody is sent USDC to spend.
     configured: the epoch a voucher is held to, the floor, the reservation bounds of a release (lifted only when that
     release's own epoch reading was witnessed) and every record cleared on a reading all take it from there. A paid
     release follows one head; a claim pass one to screen and one after it sends.
+  - **A head is kept a few seconds.** A followed head is read at for `rpc::HEAD_LIFE` (5 s, well under one RPC
+    request's 30 s timeout); past it no witnessed or agreed reading is made at it, and a long pass follows a new one
+    (`Head::renew`). A release is held to `share::RELEASE_DEADLINE` (10 s) in all, its chain reads included, so one
+    reply held back can't stretch it. Right before it reserves and serves, a release reads the finalized height again
+    in one call (the second RPC's own, or the node's RPC's with none named) and refuses a voucher whose window has
+    closed at it (`network::still_open_now`): a reply held back across an epoch boundary can't have the release's
+    earlier snapshot serve a voucher the chain stopped paying (R11-CHAIN-1).
   - **Which head, when the two differ.** The second's own head may be up to `HEAD_SKEW` blocks from the one both
     stand behind. Where a stale head would help an attacker, the more advanced of the two is taken (`Head::latest`):
     the epoch an expiry is judged by is the later of the contract's epoch at the agreed head and the epoch at the
@@ -519,9 +526,17 @@ Arc's gas. Nobody is sent USDC to spend.
     named and no head it stands behind now, a paid release is refused before any work.
   - **Reputation** (route ranking for paid calls, `chain::reputation_history`): read only up to the head the node
     followed, agreed by the second when one is named (`history_head`), every log range compared with the second's
-    logs over the same blocks (`gas::agreed_logs`), into a copy kept only once all of it agrees. A disagreement stops
-    reading on (`ranking_halted`) and tells the owner; the ranking stands on what was read before, and no unverified
-    event is ranked on (R10-CHAIN-2).
+    logs over the same blocks (`gas::agreed_logs`), into a copy kept only once all of it agrees, so no unverified
+    event is ranked on (R10-CHAIN-2). A disagreement keeps the last agreed record and tells the owner (in the activity
+    log, and in health's chain line for as long as it lasts); the same blocks are read again after a backoff (30 s,
+    doubling, at most 15 minutes apart), and reading goes on once the two agree, with no restart. Past an hour of
+    continued disagreement the ranking is unavailable: routes are ordered with no reputation rather than on a record
+    that old, and the fee and payer caps still bound what a call spends (R11-CHAIN-3).
+  - **Logs are read within caps.** Every `eth_getLogs` answer, for reputation and for every other log the node reads,
+    is fetched as a stream and never decoded past `MAX_LOG_BYTES` (8 MiB) or `MAX_LOGS_PER_WINDOW` (10,000) logs
+    (`gas::window_logs`); an answer over either is dropped, its window halved and asked again down to 16 blocks, and
+    past that the read gives up and nothing it would have changed is kept. A whole read is held to 200,000 logs. Two
+    RPCs' logs are compared window by window (R11-CHAIN-2).
   - **With one RPC on a chain reached over the network**, the node holds back every write that must not go twice
     (deposits, stakes, bounty posts, its registration, USDC sends) and gives back no gas it set aside, since whether
     such a write landed decides whether it is signed again (`rpc::Signs::Once`); it says so once, in its health, and in
