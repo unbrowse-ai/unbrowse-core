@@ -259,7 +259,10 @@ pub fn owed_key(o: &PaidLine) -> (Address, Address, u64, U256) {
     (o.payer, o.agent, o.epoch, o.index)
 }
 
-/// Keeps a line to claim, once. A line not kept yet is kept only if `admit` says so.
+/// Keeps a line to claim, once. A line not kept yet is kept only if `admit` says so: for a served line, that it takes
+/// the note its body's release reserved (`network::reserve_served`). That note was counted against the books' bound,
+/// so a line kept here never adds to it, and one already served is never refused for want of room (R7-CHAIN-1). Under
+/// the ledger's lock, as the reservation was.
 pub fn owe(line: PaidLine, admit: impl FnOnce() -> bool) -> Result<(), String> {
     let _one = ledger()?;
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
@@ -301,15 +304,37 @@ pub fn ledger_has_room(held: usize, witnessed: bool) -> bool {
 /// Asked before a body is released against a payment (`share::release`), so that no line is owed that the books would
 /// then have to drop: an error, and the owner told once, when they are full (`ledger_has_room`).
 pub fn may_take_paid_lines() -> Result<(), String> {
-    if crate::rpc::witnessed()? {
+    may_take_paid_lines_with(crate::rpc::witnessed()?)
+}
+
+/// `may_take_paid_lines`, given whether a witness can read the chain.
+pub(crate) fn may_take_paid_lines_with(witnessed: bool) -> Result<(), String> {
+    if witnessed {
         return Ok(());
     }
-    let owed: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
-    if ledger_has_room(owed.len() + unwitnessed_owed()?.len(), false) {
+    if ledger_has_room(held_lines_now()?, false) {
         return Ok(());
     }
     store::tell_once(&unwitnessed_path(), &format!("The node {LEDGER_FULL}."));
     Err(LEDGER_FULL.into())
+}
+
+/// The ledger's lock, for a change elsewhere that is counted with it (`network::reserve_served_with`).
+pub(crate) fn hold_ledger() -> Result<(std::sync::MutexGuard<'static, ()>, crate::store::FileHeld), String> {
+    ledger()
+}
+
+/// Everything the bound counts now: the served lines owed and set aside, and the notes of bodies released whose lines
+/// haven't come yet (each a reserved place, `network::reserve_served`).
+pub(crate) fn held_lines_now() -> Result<usize, String> {
+    let _one = ledger()?;
+    Ok(held_lines_locked()? + crate::network::served_notes()?)
+}
+
+/// The served lines held, owed and set aside, read with the ledger's lock held by the caller.
+pub(crate) fn held_lines_locked() -> Result<usize, String> {
+    let owed: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    Ok(owed.len() + unwitnessed_owed()?.len())
 }
 
 /// Adds `lines` to `into`, each once by its key, in time linear in both (R6-CHAIN-3).
