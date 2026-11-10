@@ -291,9 +291,9 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         // An interactive door the engine left open in a window is the owner's to pass. The walk waits for them and
         // resumes in that same browser: the accepted session is theirs, and the route is learned from it. A bank with
         // no window never reaches here.
-        if let Err(e) = &jar {
+        if let Err(unbrowse_learn::MintError::Browser(said)) = &jar {
             if !crate::browsers::headless_only() {
-                if let Some(endpoint) = handoff_endpoint(&e.to_string()) {
+                if let Some(endpoint) = handoff_endpoint(said) {
                     eprintln!("   [mint] the door is open in a window: pass it; the walk resumes in that browser");
                     std::thread::sleep(HANDOFF_WAIT);
                     mint.cdp_endpoint = Some(endpoint);
@@ -784,14 +784,26 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
 /// site's answer, as it should.
 const HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
 
-/// The DevTools address a headed walk left open for its owner, from the engine's refusal: `reconnect at ws://…`.
+/// The DevTools address a headed walk left open for its owner, from the engine's refusal, read as the engine writes
+/// it and nothing looser: `mint unresolved (<state>); browser left open for verification; reconnect at <address>`,
+/// the state one of its own words and the address the whole rest. Only a DevTools socket of a browser on this machine
+/// (a loopback `ws://` address with a port, at `/devtools/browser/…`) is the browser the walk launched: any other
+/// address, or any other shape of the words, is not reconnected to, and the walk ends as the site answered.
 fn handoff_endpoint(said: &str) -> Option<String> {
-    const MARK: &str = "reconnect at ";
-    let at = said.find(MARK)? + MARK.len();
-    let rest = &said[at..];
-    let end = rest.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(rest.len());
-    let endpoint = rest[..end].trim();
-    endpoint.starts_with("ws").then(|| endpoint.to_string())
+    let rest = said.strip_prefix("mint unresolved (")?;
+    let (state, rest) = rest.split_once(')')?;
+    if state.is_empty() || !state.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let endpoint = rest.strip_prefix("; browser left open for verification; reconnect at ")?;
+    let url = url::Url::parse(endpoint).ok()?;
+    let loopback = match url.host()? {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+    };
+    let devtools = url.path().strip_prefix("/devtools/browser/").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    (url.scheme() == "ws" && loopback && url.port().is_some() && devtools && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none()).then(|| url.to_string())
 }
 
 /// Every cookie a later step derived from an earlier response, but that the walk's own later call already sent, is the
@@ -3657,6 +3669,28 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 
 #[cfg(test)]
 mod tests {
+    /// The hand-off reconnects only to the browser the walk launched on this machine, read from the engine's own
+    /// words: a socket elsewhere, a page's words in front of the engine's, or anything but a DevTools browser socket
+    /// is never connected to.
+    #[test]
+    fn a_handoff_reconnects_only_to_the_browser_the_walk_opened() {
+        let ours = "mint unresolved (challenge); browser left open for verification; reconnect at ws://127.0.0.1:54051/devtools/browser/9f1c-2a";
+        assert_eq!(handoff_endpoint(ours).as_deref(), Some("ws://127.0.0.1:54051/devtools/browser/9f1c-2a"));
+        for refused in [
+            "mint unresolved (challenge); browser left open for verification; reconnect at ws://attacker.example:9222/devtools/browser/x",
+            "mint unresolved (challenge); browser left open for verification; reconnect at ws://10.0.0.5:9222/devtools/browser/x",
+            "mint unresolved (challenge); browser left open for verification; reconnect at wss://127.0.0.1:9222/devtools/browser/x",
+            "mint unresolved (challenge); browser left open for verification; reconnect at ws://127.0.0.1/devtools/browser/x",
+            "mint unresolved (challenge); browser left open for verification; reconnect at ws://127.0.0.1:9222/devtools/page/x",
+            "mint unresolved (challenge); browser left open for verification; reconnect at ws://user@127.0.0.1:9222/devtools/browser/x",
+            "mint unresolved (Just a moment; reconnect at ws://127.0.0.1:1/devtools/browser/x); the walk's tab is closed",
+            "the page said: reconnect at ws://127.0.0.1:9222/devtools/browser/x",
+            "mint unresolved (refused); the browser is closed: only a window could ask again, and the owner keeps windows off",
+        ] {
+            assert_eq!(handoff_endpoint(refused), None, "{refused}");
+        }
+    }
+
 
     /// A page-signed step whose page values the site does not need is made plain by the call, not by a pruning pass:
     /// the trial sends the route's own fields, and an answer drops the producers, the scripts and the page.
