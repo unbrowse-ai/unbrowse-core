@@ -431,7 +431,7 @@ dialog, or on a node with no screen waits on the owner passphrase (`confirm`).
 | `request_withdraw` | `{amount}` | Asks to withdraw; it waits 2 epochs |
 | `withdraw` | | Withdraws what is due |
 | `withdraw_vested` | | Withdraws vested earnings |
-| `stake_route` | `{id, amount}` | Stakes UNB on any route: its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake (spec §85); it earns from the route's pool from the epoch after this node checks it, and keeps earning until it is taken off (spec §91). The node's verifier checks the routes it stakes on |
+| `stake_route` | `{id, amount}` | Stakes UNB on any route (the built economy; the route-coin design replaces the bond and the route pool with a coin per route and is not built, see [MONEY.md](MONEY.md)): its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake (spec §85); it earns from the route's pool from the epoch after this node checks it, and keeps earning until it is taken off (spec §91). The node's verifier checks the routes it stakes on |
 | `unstake_route` | `{id, amount}` | Takes stake off a route at once; it cools for 30 epochs, still reachable by a fraud proof about the route |
 | `release_route` | `{id}` | Frees stake that has cooled |
 | `check_route` | `{id}` | Checks a staked route now: a paid fetch of another identity's entry, claimed by this node at once |
