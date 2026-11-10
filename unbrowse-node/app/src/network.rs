@@ -123,7 +123,7 @@ pub async fn proven(endpoint: &str, owner: Address) -> Result<(), String> {
     let challenge = FixedBytes::from(c);
     let answer: serde_json::Value = reqwest::Client::new()
         .get(format!("{endpoint}/v1/node/proof"))
-        .query(&[("challenge", format!("{challenge:#x}"))])
+        .query(&[("challenge", format!("{challenge:#x}")), ("key", format!("{owner:#x}"))])
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await

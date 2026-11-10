@@ -209,7 +209,7 @@ fn proven(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(
     getrandom::fill(&mut challenge).map_err(|e| e.to_string())?;
     let answer: Value = http
         .get(format!("{base}/v1/node/proof"))
-        .query(&[("challenge", hex::encode(challenge))])
+        .query(&[("challenge", hex::encode(challenge)), ("key", hex::encode(unbrowse_core::token_key(token)))])
         .send()
         .and_then(|r| r.json())
         .map_err(|e| format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?"))?;

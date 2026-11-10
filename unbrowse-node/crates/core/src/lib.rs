@@ -14,7 +14,7 @@ pub mod vault;
 
 pub use backup::BackupError;
 pub use code::CodeKey;
-pub use derive::{node_proof, AgentKey, RootKey};
+pub use derive::{node_proof, token_key, AgentKey, RootKey};
 pub use identity::{load_or_create, Address, Identity, IdentityError};
 pub use recovery::{RecoveryError, Restored};
 pub use sealed::{SealError, Sealer};

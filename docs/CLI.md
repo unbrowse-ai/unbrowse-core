@@ -350,7 +350,7 @@ Four routes are not primitives:
 | Route | What it is |
 |---|---|
 | `GET /v1/health` | Whether the node is alive and whether it is ready: `{alive, ready, checks}`, each of `chain`, `settlement`, `keys`, `identity` and `network` with `ok` and a line saying what it is or why not (`health.rs`). Always 200 while the node answers; `ready` is every check ok. The node joins the peer network, where it announces and serves, only once its chain, Settlement and key are ready. No token needed |
-| `GET /v1/node/proof?challenge=<32 bytes, hex>` | The node proving it is the node a client means: the owner's key signs the challenge with the port, and each live agent's token answers it. No token needed |
+| `GET /v1/node/proof?challenge=<32 bytes, hex>&key=<key>` | The node proving it is the node a client means, to the key the client names and no other. An agent names its token's key, `hex(keccak256("unbrowse/node-key\n" ‖ token))`, and gets `agents: [hex(keccak256("unbrowse/node-proof\n" ‖ token ‖ "\n" ‖ port ‖ challenge))]`; another node names the owner's address from the node's ad and gets `address` and the owner key's `signature` over the challenge and port. Any other key, or none, gets `agents: []` only: no address, no count of keys. No token needed (shape: `local.node_proof` in `agent-api.json`) |
 | `POST /v1/remote/receipt` | A payer's node sends a passed line for a body this node served, to keep and claim (`network::accept_receipt`) |
 | `POST /v1/remote/call/{id}` | Retired: answers an older node with the reason. A caller fetches the body and runs it itself now |
 
