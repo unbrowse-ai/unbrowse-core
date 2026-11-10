@@ -203,6 +203,31 @@ contract CoinBountiesTest is StackBase {
         assertEq(bounties.bountyOf(id).amount, AMOUNT);
     }
 
+    /// `coin.bounty-limit` as a fuzz: the fill's average, fee and tax included, is within the limit, and a ten-
+    /// thousandth more coins would have cost more than the limit or the bounty.
+    function testFuzz_a_limited_fill_is_the_most_within_the_limit(uint256 markup, uint256 amount) public {
+        address coin = _launch(lister, E, 1_000_000 ether);
+        _warpBy(1 hours);
+        uint256 limit = rc.priceOf(coin) * bound(markup, 1001, 4000) / 1000;
+        amount = bound(amount, 1 ether, 50_000_000 ether);
+        uint256 id = _post(amount, limit);
+        _pay(E, poster, lister, 1);
+        uint256 before = _staked(coin, poster);
+        uint256 snap = vm.snapshotState();
+        vm.prank(poster);
+        try bounties.confirm(id, E, _now()) {}
+        catch {
+            return; // nothing filled: the next check is the unit test's
+        }
+        uint256 got = _staked(coin, poster) - before + _staked(coin, lister);
+        uint256 spent = amount - bounties.refundableOf(id);
+        assertLe(spent * 1e18, limit * got);
+        vm.revertToState(snap);
+        uint256 more = got + got / 10_000 + 1;
+        uint256 cost = rc.quoteUnbForCoins(coin, more);
+        assertTrue(cost > amount || cost * 1e18 > limit * more);
+    }
+
     // ─────────────────────────────────────────────────────────────── use (item 20)
 
     function test_only_settlement_reports_counting_lines_and_only_while_a_bounty_is_open() public {
