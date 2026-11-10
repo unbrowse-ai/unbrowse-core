@@ -80,6 +80,8 @@ pub async fn stake_for(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &s
             }
         }
     }
+    // A stake must not go twice: where it can't be signed, nothing is sent for it, its allowance included.
+    crate::rpc::once_allowed()?;
     approve(&p, &d, d.settlement, d.unb, me, unb_units(amount)).await?;
     let books = RouteStakes::new(st, &p);
     let call = books.stakeOn(route_key(route_id)?, unb_units(amount));
