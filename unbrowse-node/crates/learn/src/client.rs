@@ -258,6 +258,9 @@ impl RouteClient {
         // heal never reads another's walk as its sighting.
         static CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let own = format!("route-client-{}-{}", std::process::id(), CLIENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        // The walk's log is read back as the heal's sighting, so it is kept where only the owner can write: a folder
+        // someone else made first would hand the heal their walk. No such folder, no browser.
+        let Ok(scratch) = unbrowse_files::private::scratch() else { return self };
         // Someone else's route walks in an empty profile of its own, and never in a browser already running: that one is
         // the owner's, signed in.
         let foreign = self.egress == crate::egress::Egress::Foreign;
@@ -279,7 +282,7 @@ impl RouteClient {
             browser: browser.to_string(),
             cdp_endpoint: self.cdp.clone(),
             user_agent: Some("unbrowse-node/0.1.0".to_string()),
-            capture_dir: std::env::temp_dir().join(format!("{own}-capture")),
+            capture_dir: scratch.join(format!("{own}-capture")),
             session: own,
             profile: Some(profile),
             _host: host,
@@ -2606,6 +2609,20 @@ mod tests {
         assert!(!resolves_under_its_own_rule(Foreign, true), "the owner's setting on: no proxy for someone else's route");
         assert!(resolves_under_its_own_rule(Foreign, false), "off: the proxy's rule refuses what its own does");
         assert!(resolves_under_its_own_rule(Own, true) && resolves_under_its_own_rule(Own, false));
+    }
+
+    /// What the node writes and reads back as it walks (a heal's walk log, a site's capture) sits in its own scratch
+    /// folder, under its home and its owner's alone, never in the machine's shared temporary folder by a name another
+    /// local user could make first and fill with a walk of their own.
+    #[test]
+    fn a_walk_the_node_reads_back_is_kept_where_only_the_owner_writes() {
+        let scratch = unbrowse_files::private::scratch().unwrap();
+        let heal = client_on_a_page().with_browser("/bin/true");
+        let capture = &heal.browser.as_ref().unwrap().capture_dir;
+        assert!(capture.starts_with(&scratch), "{}", capture.display());
+        let site = crate::site::Site::new();
+        assert!(site.capture_root.starts_with(unbrowse_files::private::home()), "{}", site.capture_root.display());
+        assert!(!site.capture_root.starts_with(std::env::temp_dir()) || unbrowse_files::private::home().starts_with(std::env::temp_dir()));
     }
 
     /// A session that went stale is re-minted browserless: the route's page is fetched once over the call's own
