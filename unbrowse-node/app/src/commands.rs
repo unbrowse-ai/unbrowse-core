@@ -167,6 +167,12 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             to.is_none_or(|b| !b.is_finite() || b > was).then(|| format!("Something on this computer is asking Unbrowse to raise the UNB it stakes on routes by itself from {was} to {} UNB. {only}", number("budget_unb")))
         }
         "save_settings" => raised_limits(a.get("settings")?).map(|raised| format!("Something on this computer is asking Unbrowse to change what it does without asking: {raised}. {only}")),
+        // An agent's words leave as a public issue only as the owner read them, here.
+        "report_send" => Some(format!(
+            "An agent wrote this bug report. Sent, it becomes a public issue on github.com/{} that anyone can read:\n\n{}\n\nSend it only if nothing in it is yours to keep private.",
+            crate::report::REPO,
+            crate::report::waiting_text(&said("fingerprint")).unwrap_or_else(|| "(no report waits under that fingerprint)".into())
+        )),
         _ => None,
     }
 }
@@ -1127,6 +1133,35 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
             out(crate::api::do_open(node, &arg::<String>(a, "link")?, network).await.map_err(|(_, why)| why)?)
         }),
     },
+    // ---- agents' bug reports, which wait for the owner ----
+    OwnerCommand {
+        name: "reports_waiting",
+        description: "The bug reports agents wrote that wait for the owner: each with its fingerprint, when it was written, and what it would be filed with as a public issue. Nothing an agent writes is sent until the owner sends it.",
+        input: none,
+        returns: || list(json!({ "type": "object", "properties": { "fingerprint": s(), "at": { "type": "integer" }, "contents": r("ReportContents"),
+            "scrubbed": { "type": "object", "additionalProperties": { "type": "integer" } } }, "required": ["fingerprint", "at", "contents", "scrubbed"], "additionalProperties": false })),
+        sdk_ts: "reportsWaiting",
+        sdk_py: "reports_waiting",
+        run: |_, _| Box::pin(async move { out(crate::report::waiting()) }),
+    },
+    OwnerCommand {
+        name: "report_send",
+        description: "Sends an agent's waiting bug report, as it waits, to be filed as a public issue: asked in the node's own dialog, which shows the report's text.",
+        input: || args(json!({ "fingerprint": s() }), &["fingerprint"]),
+        returns: || r("ReportResult"),
+        sdk_ts: "reportSend",
+        sdk_py: "report_send",
+        run: |_, a| Box::pin(async move { out(crate::report::send_waiting(&arg::<String>(a, "fingerprint")?).await?) }),
+    },
+    OwnerCommand {
+        name: "report_discard",
+        description: "Drops an agent's waiting bug report unsent.",
+        input: || args(json!({ "fingerprint": s() }), &["fingerprint"]),
+        returns: nothing,
+        sdk_ts: "reportDiscard",
+        sdk_py: "report_discard",
+        run: |_, a| Box::pin(async move { out(crate::report::discard_waiting(&arg::<String>(a, "fingerprint")?)?) }),
+    },
     // ---- bounties (spec §80): UNB staked on a route that doesn't exist yet ----
     OwnerCommand {
         name: "bounty_post",
@@ -1405,7 +1440,7 @@ mod tests {
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
-            "agent_create", "agent_set_cap", "bounty_decline", "bounty_verify", "card_limit", "link_wallet", "save_settings", "vault_reveal",
+            "agent_create", "agent_set_cap", "bounty_decline", "bounty_verify", "card_limit", "link_wallet", "report_send", "save_settings", "vault_reveal",
             "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
         assert_eq!(asked, want, "the commands the node asks the owner about");
@@ -1517,6 +1552,8 @@ mod tests {
     fn what_each_command_answers_is_what_its_schema_says() {
         const UNEXERCISED: &[(&str, &str)] = &[
             ("card_limit", "needs a card in the vault; vault.rs tests it"),
+            ("report_send", "needs a report waiting and a relay: report.rs tests it (an_agent_report_waits_for_the_owner_before_it_is_sent)"),
+            ("report_discard", "needs a report waiting: report.rs tests it (an_agent_report_waits_for_the_owner_before_it_is_sent)"),
             ("link_start", "opens the owner's browser and waits on the website"),
             ("confirm", "answers a question the node waits on: a_node_with_no_screen_takes_the_owner_passphrase_typed_on_a_terminal"),
             ("add_funds", "opens the owner's browser; its answer on a chain is checked in chain.rs (an_empty_node_is_told_what_starts_it)"),
@@ -1620,6 +1657,7 @@ mod tests {
         let backup = rt.block_on(owner(&node, "wallet_export", json!({ "passphrase": passphrase }))).ok().unwrap()["backup"].clone();
         let exercised: Vec<(&str, Value)> = vec![
             ("open_link", json!({ "link": "unbrowse://example.com" })),
+            ("reports_waiting", json!({})),
             ("identity", json!({})),
             ("link_status", json!({})),
             ("funding", json!({})),

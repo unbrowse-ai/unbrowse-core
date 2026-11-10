@@ -312,6 +312,8 @@ pub const BROWSER: Format = fields("browser", "browser.json");
 pub const REPORTS: Format = fields("reports", "reports.json");
 pub const REPORTS_STATE: Format = fields("reports-state", "reports-state.json");
 pub const REPORTS_QUEUE: Format = items("reports-queue", "reports-queue.json");
+/// Agents' reports waiting for the owner to read and send them (`report::from_agent`).
+pub const REPORTS_WAITING: Format = items("reports-waiting", "reports-waiting.json");
 pub const AUTOLIST: Format = fields("autolist", "autolist.json");
 pub const LISTINGS: Format = fields("listings", "listings-<chain>-<settlement>.json");
 pub const KNOWN_LISTINGS: Format = items("known-listings", "known-listings-<chain>-<settlement>.json");
@@ -390,6 +392,7 @@ pub const ALL: &[&Format] = &[
     &REPORTS,
     &REPORTS_STATE,
     &REPORTS_QUEUE,
+    &REPORTS_WAITING,
     &AUTOLIST,
     &DOORS,
     &LISTINGS,

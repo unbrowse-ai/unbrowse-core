@@ -171,7 +171,7 @@ pub fn types() -> Map<String, Value> {
         (
             "ReportResult",
             obj(
-                json!({ "report": one_of(&["sent", "queued", "already_sent", "limited", "off", "refused"]), "fingerprint": s(),
+                json!({ "report": one_of(&["sent", "queued", "already_sent", "limited", "off", "refused", "waiting_for_owner"]), "fingerprint": s(),
                     "scrubbed": { "type": "object", "additionalProperties": int() }, "contents": r("ReportContents"), "public": s(), "next": s(),
                     "why": s(), "issue": s(), "new_issue": yes(), "reports": int() }),
                 &["report", "fingerprint", "scrubbed", "contents", "public", "next"],
