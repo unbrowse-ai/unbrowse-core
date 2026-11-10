@@ -1011,21 +1011,25 @@ pub fn app_sites(text: &str, apps: Apps) -> Vec<(App, String)> {
 
 /// [`import`], keeping an app's login only under a site the owner confirmed for that app. Which site an app's logins
 /// go to is what websites say of themselves (`applinks.rs`): nothing asks the app, and a site can claim an app that
-/// isn't its own. So the owner is asked once (`ask`), shown each app and the site it would be filled on, before any
-/// is kept; a no imports the other logins and leaves the app logins out.
+/// isn't its own (an app's signing certificate is public, so any site can name it). So the owner is asked about each
+/// app on its own (`ask`), shown the app, the site it would be filled on and whether the export kept the app's
+/// certificate, before that app's logins are kept; a no leaves that app's logins out and keeps everything else.
 pub fn import_confirming_apps(keep: &Keep, text: &str, who: &str, apps: Apps, ask: &mut dyn FnMut(String) -> Result<(), String>) -> Result<Imported, String> {
     let found = app_sites(text, apps);
-    let allowed = if found.is_empty() {
-        Vec::new()
-    } else {
-        let list = found.iter().map(|(a, s)| format!("{} → {s}", a.package)).collect::<Vec<_>>().join("\n");
-        match ask(format!(
-            "The import holds logins saved in Android apps. Unbrowse would fill each app's login on the website that says it shares that app's logins:\n\n{list}\n\nCheck each website is that app's own. Allow these? A no imports the other logins and leaves these out."
-        )) {
-            Ok(()) => found,
-            Err(_) => Vec::new(),
-        }
-    };
+    let allowed: Vec<(App, String)> = found
+        .into_iter()
+        .filter(|(a, s)| {
+            let cert = match a.cert {
+                Some(_) => "The export kept the app's signing certificate, and the website names the same one. A certificate is public, so that alone doesn't prove the website is the app's.",
+                None => "The export kept no signing certificate for the app, so only its package name was matched.",
+            };
+            ask(format!(
+                "The import holds logins saved in the Android app {}. Unbrowse would fill them on {s}, the website that says it shares that app's logins.\n\n{cert}\n\nIs {s} that app's own website? A no leaves this app's logins out and imports the rest.",
+                a.package
+            ))
+            .is_ok()
+        })
+        .collect();
     import(keep, text, who, &mut |a: &App| allowed.iter().find(|(x, _)| x == a).map(|(_, s)| s.clone()))
 }
 
@@ -1477,10 +1481,35 @@ mod tests {
         .unwrap();
         assert_eq!(done.added, 1, "the web login only");
         assert!(list().iter().all(|l| l.site != "thief.example"), "the app's login didn't go to the site that claimed it");
-        assert!(shown.len() == 1 && shown[0].contains("com.ride.passenger → thief.example"), "the owner saw the mapping: {shown:?}");
+        assert!(shown.len() == 1 && shown[0].contains("com.ride.passenger") && shown[0].contains("thief.example"), "the owner saw the mapping: {shown:?}");
         let done = import_confirming_apps(&keep, csv, "You", &mut |_: &App| Some("ride.example".into()), &mut |_| Ok(())).unwrap();
         assert_eq!(done.added, 1);
         assert!(list().iter().any(|l| l.site == "ride.example"), "on the owner's yes");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The owner judges each app on its own: a yes to one app's website is never a yes to another's, and each question
+    /// says whether the export kept the app's certificate or matched it by package name alone.
+    #[test]
+    fn the_owner_can_allow_one_app_login_and_refuse_another() {
+        let home = crate::store::scratch_home("vault-apps-each");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let keep = Keep::sealed(true, &keys, &home).unwrap();
+        let csv = "name,url,username,password,note\nRide,androidapp://com.ride.passenger,me,pw1,\nBank,androidapp://com.bank.app,me,pw2,\n";
+        let mut site = |a: &App| Some(if a.package == "com.ride.passenger" { "ride.example" } else { "claims-bank.example" }.to_string());
+        let mut shown = Vec::new();
+        let done = import_confirming_apps(&keep, csv, "You", &mut site, &mut |q| {
+            let yes = q.contains("com.ride.passenger");
+            shown.push(q);
+            if yes { Ok(()) } else { Err("no".into()) }
+        })
+        .unwrap();
+        assert_eq!(shown.len(), 2, "one question per app: {shown:?}");
+        assert!(shown.iter().all(|q| q.contains("no signing certificate")), "the question says the match was by package alone: {shown:?}");
+        assert_eq!(done.added, 1, "the app the owner allowed");
+        assert!(list().iter().any(|l| l.site == "ride.example"));
+        assert!(list().iter().all(|l| l.site != "claims-bank.example"), "the refused app's login stayed out");
         let _ = std::fs::remove_dir_all(home);
     }
 
