@@ -111,6 +111,23 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertNotIn("python3", model_step)
         self.assertNotIn("test-banks/", model_step)
 
+    def test_the_credential_picker_installs_nothing_and_asks_with_the_locked_cli(self):
+        # The picker runs where the tokens are: it may run only the CLI a secret-free step installed from the lockfile.
+        picker = (ROOT / ".github/scripts/claude-credential.sh").read_text()
+        code = "\n".join(line for line in picker.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotRegex(code, r"\b(?:npm|pnpm|npx|yarn|pip)\s+(?:install|i|add|exec|dlx)\b")
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            text = workflow.read_text()
+            steps = text.split("      - ")[1:]
+            for n, step in enumerate(steps):
+                if "claude-credential.sh" not in step:
+                    continue
+                self.assertIn("CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude", step, str(workflow))
+                before = steps[:n]
+                installs = [s for s in before if "npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli" in s]
+                self.assertTrue(installs, f"{workflow}: the locked CLI is installed before the picker runs")
+                self.assertTrue(all("secrets." not in s for s in installs), f"{workflow}: the CLI is installed with no secret")
+
     def test_sdk_polish_dependency_scripts_cannot_read_write_credentials(self):
         workflow = (ROOT / ".github/workflows/sdk-polish.yml").read_text()
         polish = workflow.split("  polish:\n", 1)[1]

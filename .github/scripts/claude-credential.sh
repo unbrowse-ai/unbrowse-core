@@ -11,7 +11,8 @@
 # When none answers, each one's reason is a warning on the run and the first that is set is named, so the job fails the
 # way it would have, with the reason in view. With ANTHROPIC_API_KEY set nothing is asked: the API key is what runs.
 #
-# CLAUDE_BIN is the claude program to ask with; without it the CLI is installed under $RUNNER_TEMP.
+# CLAUDE_BIN is the claude program to ask with; without it the locked CLI in .github/tools/claude-cli is, and nothing is
+# ever installed here.
 set -eu
 
 out="${GITHUB_OUTPUT:-/dev/stdout}"
@@ -31,9 +32,14 @@ for name in "$@"; do
   [ -n "$token" ] || { echo "$name: not set"; continue; }
   [ -n "$first_set" ] || first_set="$name"
 
+  # The CLI is the locked one a secret-free step installed (.github/tools/claude-cli, lifecycle scripts off): nothing is
+  # installed here, where the tokens are. Without it no token is asked, and the first that is set goes on as before.
   if [ -z "$claude" ]; then
-    npm install --silent --prefix "${RUNNER_TEMP:-$work}/claude-credential-cli" @anthropic-ai/claude-code@2.1.318
-    claude="${RUNNER_TEMP:-$work}/claude-credential-cli/node_modules/.bin/claude"
+    claude="${GITHUB_WORKSPACE:-.}/.github/tools/claude-cli/node_modules/.bin/claude"
+  fi
+  if [ ! -x "$claude" ]; then
+    echo "::warning::No locked Claude CLI to ask with (npm ci --ignore-scripts --prefix .github/tools/claude-cli first)"
+    break
   fi
 
   # From an empty directory: the question needs none of the repository's settings, tools or instructions.
