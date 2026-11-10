@@ -241,12 +241,13 @@ pub async fn exposure(chain: &Chain, payer: Address, held: &[PaidLine], also: Op
     let s = LeanSettlement::new(d.settlement, &p);
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     let mut streams = streams_of(payer, held, also, now);
-    // One snapshot, at the final block: what is claimed and what is left are read together, so neither can be taken
-    // from a block the other wasn't, and the deposit is the less of that and the head's.
+    // At the finalized head the node just followed, agreed by the second RPC when one is named (`rpc::call_agreed`),
+    // never at a block the first names alone (R9-CHAIN-1): what is claimed and what is left, and the deposit the less
+    // of that and the head's.
     for ((agent, epoch), x) in streams.iter_mut() {
-        x.claimed = s.claimedOf(payer, *agent, *epoch).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())?;
+        x.claimed = crate::rpc::call_agreed(&p, d.settlement, &LeanSettlement::claimedOfCall { payer, agent: *agent, epoch_: *epoch }).await?;
     }
-    let settled = s.spendable(payer).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())?;
+    let settled = crate::rpc::call_agreed(&p, d.settlement, &LeanSettlement::spendableCall { payer }).await?;
     let head = s.spendable(payer).call().await.map_err(|e| e.to_string())?;
     Ok((settled.min(head), streams))
 }
@@ -304,12 +305,10 @@ pub fn ledger_has_room(held: usize, witnessed: bool) -> bool {
 
 /// Asked before a body is released against a payment (`share::release`), so that no line is owed that the books would
 /// then have to drop: an error, and the owner told once, when they are full (`ledger_has_room`).
-pub fn may_take_paid_lines() -> Result<(), String> {
-    may_take_paid_lines_with(crate::rpc::witnessed()?)
-}
-
-/// `may_take_paid_lines`, given whether a witness can read the chain.
-pub(crate) fn may_take_paid_lines_with(witnessed: bool) -> Result<(), String> {
+///
+/// `witnessed`: whether a witness stood behind a fresh head in this very operation (`witness_epoch` gave an epoch),
+/// never whether one is configured (R9-CHAIN-1).
+pub fn may_take_paid_lines(witnessed: bool) -> Result<(), String> {
     if witnessed {
         return Ok(());
     }
@@ -425,8 +424,12 @@ pub(super) fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), 
 pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: ClaimWhen) -> Result<Option<String>, String> {
     let _claiming = CLAIMING.lock().await;
     // Lines set aside on one RPC's word come back once a second RPC (or a chain on this machine) can read them.
-    if crate::rpc::witnessed()? {
-        bring_back_owed()?;
+    {
+        let d = chain.deployed()?;
+        let p = ProviderBuilder::new().connect_http(url());
+        if epoch_witnessed(&p, d.settlement).await?.is_some() {
+            bring_back_owed()?;
+        }
     }
     let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     if all.is_empty() {
@@ -533,7 +536,9 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     let s = LeanSettlement::new(d.settlement, &p);
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     // The epoch by more than one RPC's word, when it can be read so: a line is let go as past its window only on it.
-    let (witnessed, seen_now) = (crate::rpc::witnessed()?, epoch_witnessed(&p, d.settlement).await?);
+    // Whether a witness stands behind the chain now is this reading's result, never configuration (R9-CHAIN-1).
+    let seen_now = epoch_witnessed(&p, d.settlement).await?;
+    let witnessed = seen_now.is_some();
     let (mut todo, mut gone, mut set_aside) = (Vec::new(), Vec::new(), Vec::new());
     // Failed lines each voucher may still charge, read the first time one of its failed lines comes up: a failed line
     // within the payer's free-failure cap pays nobody (R4.20), so it is sent only to show a failure the payer's counts

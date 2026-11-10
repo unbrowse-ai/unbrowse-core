@@ -561,9 +561,12 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     if under.is_empty() {
         return Err("this node doesn't serve that body".into());
     }
+    // One reading of the epoch a witness stands behind, for this release (R9-CHAIN-1): what lifts the books' bounds and
+    // what the voucher is held to, never whether a second RPC is merely named. A contradiction refuses the release.
+    let seen = chain::witness_epoch(&node.chain).await?;
     // A line this node couldn't keep would be dropped: with its books full, it takes on none (R6-CHAIN-3). Checked here
     // first, so a full node spends no voucher; the place itself is reserved below, as the body goes out.
-    chain::may_take_paid_lines()?;
+    chain::may_take_paid_lines(seen.is_some())?;
     if crate::leak::taken_down(content_id) {
         return Err("that body was proven to leak a credential and is taken down".into());
     }
@@ -593,12 +596,12 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     if whose == Whose::Own && !ours.contains(&e.contributor) {
         return Err("the entry is another contributor's".into());
     }
-    network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units).await?;
+    network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units, seen).await?;
     // A body callers pay for is one the store keeps longest.
     recipe::used_body(content_id, std::time::SystemTime::now());
     // The line's place in the books, reserved before the body goes out (R7-CHAIN-1): refused, nothing is released.
     // Old notes go only by a witnessed epoch (R7-CHAIN-2), read with the voucher just now (`verify_body_voucher`).
-    network::reserve_served(me, &v)?;
+    network::reserve_served(me, &v, seen.is_some())?;
     // Whether the payer's next failure would be free (R4.21, R7.5): what the server takes on if the use fails. It serves
     // either way: the cap is never a ban (R4.24), and past it a failed line pays in full.
     let free = chain::fail_free(&node.chain, v.payer, v.epoch).await.unwrap_or(true);
