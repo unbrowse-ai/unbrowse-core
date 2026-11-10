@@ -128,6 +128,21 @@ class StartTest(unittest.TestCase):
         self.assertIn("stopped", (h / "stub.log").read_text())
         node.close()
 
+    def test_environment_selected_home_uses_that_nodes_key_instead_of_a_foreign_agent_token(self):
+        port, h = free_port(), self.home("environment-home")
+        names = ("UNBROWSE_HOME", "UNBROWSE_PORT", "UNBROWSE_AGENT_TOKEN", "STUB_TOKEN")
+        old = {name: os.environ.get(name) for name in names}
+        try:
+            os.environ.update({"UNBROWSE_HOME": str(h), "UNBROWSE_PORT": str(port), "UNBROWSE_AGENT_TOKEN": "foreign-token", "STUB_TOKEN": TOKEN})
+            node = Unbrowse.start(program=self.program)
+            self.assertEqual(node.whoami().node, "stub")
+            node.close()
+        finally:
+            for name, value in old.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
     def test_start_uses_a_node_that_is_running_already_and_close_leaves_it(self):
         port, h = free_port(), self.home("running")
         first = Unbrowse.start(program=self.program, home=h, port=port, env={"STUB_TOKEN": TOKEN})

@@ -375,9 +375,8 @@ pub fn card_limits(keep: &Keep) -> Vec<CardLimit> {
     read_limits(keep).into_iter().map(|l| if l.day == day { l } else { CardLimit { day, spent: 0.0, ..l } }).collect()
 }
 
-/// Sets what `card` may pay on `site` without asking; a `per_payment` of zero takes the limit away, so every payment asks
-/// again. Only the owner sets one: it lets agents spend without asking, so it waits on their yes as a higher cap does
-/// (`commands::asks_the_owner`).
+/// Stores a limit for `card` on `site`; a `per_payment` of zero takes it away. Only the owner sets one. Card use still
+/// requires owner approval while the node cannot bind checkout amounts and currency to outgoing charges.
 pub fn set_card_limit(keep: &Keep, card: &str, site: &str, per_payment: f64, per_day: f64, who: &str) -> Result<Option<CardLimit>, String> {
     let card = clean_label(card)?;
     if !cards().iter().any(|c| c.label == card) {
@@ -405,8 +404,8 @@ pub fn set_card_limit(keep: &Keep, card: &str, site: &str, per_payment: f64, per
     all.extend(set.clone());
     write_limits(keep, &all)?;
     let what = match &set {
-        Some(l) => format!("Agents may pay up to {} a payment and {} a day with {card} on {site} without asking", l.per_payment, l.per_day),
-        None => format!("Every payment with {card} on {site} asks again"),
+        Some(l) => format!("Saved per-payment {} and per-day {} limits for {card} on {site}; card use still asks while charge amounts are unbound", l.per_payment, l.per_day),
+        None => format!("Removed the stored limit for {card} on {site}"),
     };
     store::log_activity(&Activity { at: store::now(), who: who.into(), site, what, kind: "vault".into(), result: "done".into(), ms: None, unb: None, tx: None, note: None });
     Ok(set)
@@ -414,6 +413,7 @@ pub fn set_card_limit(keep: &Keep, card: &str, site: &str, per_payment: f64, per
 
 /// Whether a payment of `amount` fits `limit` on `day`. `Ok` needs no asking. `Err(Some(why))` is more than expected, and
 /// says why to the owner; `Err(None)` is a payment with no limit set, which simply asks.
+#[cfg(test)]
 fn fits(limit: Option<&CardLimit>, amount: Option<f64>, day: u64) -> Result<(), Option<String>> {
     let Some(l) = limit else { return Err(None) };
     let Some(amount) = amount.filter(|a| a.is_finite() && *a > 0.0) else {
@@ -432,6 +432,7 @@ fn fits(limit: Option<&CardLimit>, amount: Option<f64>, day: u64) -> Result<(), 
 /// Takes a payment from `card`'s limit on `site`: `Ok` when it fits, and it is counted against the day. Otherwise the
 /// owner is asked, and `Err` says why when there is a reason to give (`fits`). A limit that can't be saved asks too, so
 /// nothing goes out uncounted.
+#[cfg(test)]
 pub fn take_from_limit(keep: &Keep, card: &str, site: &str, amount: Option<f64>, now: u64) -> Result<(), Option<String>> {
     let day = now / 86_400;
     let _held = LIMITS_HELD.locked();

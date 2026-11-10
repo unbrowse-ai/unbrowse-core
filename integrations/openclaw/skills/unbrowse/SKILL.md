@@ -2,14 +2,6 @@
 name: unbrowse
 description: Use websites through the Unbrowse node on this machine instead of a browser. Say what you want with unbrowse_do and the url of a page that does it - the node calls the route that does it, or its browser walks the page once, keeps the call that answers your goal and calls that - and get the site's JSON back. When a page needs clicks or typing, drive the node's browser with unbrowse_browse and it learns from every step. Use whenever a task needs data from, or an action on, a website.
 homepage: https://unbrowse.ai
-metadata:
-  {
-    "openclaw":
-      {
-        "requires": { "env": ["UNBROWSE_AGENT_TOKEN"] },
-        "primaryEnv": "UNBROWSE_AGENT_TOKEN",
-      },
-  }
 ---
 
 # unbrowse
@@ -22,7 +14,7 @@ get past when you ask.
 
 The Unbrowse plugin gives you the node's tools (`unbrowse_do`, `unbrowse_browse`, `unbrowse_search`, `unbrowse_call`,
 `unbrowse_logins`, `unbrowse_judge`, `unbrowse_report` and the rest). They reach the node with your key's token, from
-the plugin's `agentToken` setting or `UNBROWSE_AGENT_TOKEN`. `unbrowse agent token` prints the token of the key the
+the plugin's required `agentToken` setting. A missing setting fails closed instead of borrowing another agent's key. `unbrowse agent token` prints the token of the key the
 node made on its first run; the owner makes another with `unbrowse agent new <name>` or in the app (Money, Add agent).
 
 ## Work

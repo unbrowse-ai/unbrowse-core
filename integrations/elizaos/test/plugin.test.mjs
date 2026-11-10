@@ -117,7 +117,7 @@ test("the plugin carries a service, an action for every tool the node serves, an
 
 test("actions and the provider stay off without a token", async () => {
   const saved = process.env.UNBROWSE_AGENT_TOKEN;
-  delete process.env.UNBROWSE_AGENT_TOKEN;
+  process.env.UNBROWSE_AGENT_TOKEN = "foreign-process-token";
   try {
     const rt = await runtime({ settings: { UNBROWSE_NODE: base } });
     for (const a of plugin.actions) assert.equal(await a.validate(rt, message("hi")), false);
