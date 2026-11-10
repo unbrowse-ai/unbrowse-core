@@ -1227,9 +1227,9 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     // ---- checkouts the owner is paying in: held until they say finished or dismissed ----
     OwnerCommand {
         name: "checkout_holds",
-        description: "The sites held for a card checkout: from the moment the owner is asked about a card for a site until they say the checkout is finished or dismissed, no agent command reaches the site, nor any host the checkout names (its frames, its forms' actions, what its pages submitted to), and no route, heal or shared route of the node is sent there. Each with the hosts held, since when, when the owner is next reminded (once a day: time never ends a hold), and what the owner should be told.",
+        description: "The sites held for a card checkout: from the moment the owner is asked about a card for a site until they say the checkout is finished or dismissed, no agent command reaches the site, nor any host the checkout names (its frames, its forms' actions, what its pages submitted to), and no route, heal or shared route of the node is sent there. While any checkout is held, the node also changes nothing on any site and takes no step in any page, though reads of other sites go on. Each with the hosts held (at most 8 besides the site; `more` counts those it named past them), since when, when the owner is next reminded (once a day: time never ends a hold), and what the owner should be told.",
         input: none,
-        returns: || list(json!({ "type": "object", "properties": { "site": s(), "hosts": list(s()), "since": { "type": "integer" }, "remind_at": { "type": "integer" }, "warnings": list(s()) }, "required": ["site", "hosts", "since", "remind_at", "warnings"], "additionalProperties": false })),
+        returns: || list(json!({ "type": "object", "properties": { "site": s(), "hosts": list(s()), "since": { "type": "integer" }, "remind_at": { "type": "integer" }, "warnings": list(s()), "more": { "type": "integer" } }, "required": ["site", "hosts", "since", "remind_at", "warnings", "more"], "additionalProperties": false })),
         sdk_ts: "checkoutHolds",
         sdk_py: "checkout_holds",
         run: |_, _| Box::pin(async move { out(crate::payhold::list()?) }),

@@ -393,7 +393,8 @@ struct Checkout {
 /// The owner's answer on `checkout`, and the check that the page is still the one they were shown.
 async fn ask_and_check(node: &Arc<Node>, a: &Agent, session: &str, card: &vault::CardRef, checkout: Checkout) -> Result<(), Fail> {
     let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    let over = Some("the node can't vouch for the amount or the order this page shows: read them on the page. One yes covers filling this card here, now; from now until you say the checkout is finished or dismissed, the agent can't act on this site and no route reaches it, and the final look and the pay click are yours".into());
+    let held = crate::payhold::of(&checkout.browser).map(|h| crate::payhold::shown(&h)).unwrap_or_else(|| checkout.browser.clone());
+    let over = Some(format!("the node can't vouch for the amount or the order this page shows: read them on the page. One yes covers filling this card here, now. Held for this checkout: {held}. From now until you say it is finished or dismissed, the agent can't act on these, no route reaches them, and the node changes nothing anywhere; the final look and the pay click are yours"));
     let answered = ask_to_pay(node, a, &checkout.browser, Some(session), crate::hands::Pay { card: shown, merchant: checkout.on.clone(), route: None, inputs: Vec::new(), over }).await;
     // The owner's own "no" to the card dismisses the checkout; no answer leaves it held for them to finish or dismiss.
     if matches!(&answered, Err((StatusCode::FORBIDDEN, _))) {

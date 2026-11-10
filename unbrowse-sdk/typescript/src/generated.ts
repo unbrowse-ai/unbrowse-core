@@ -1201,7 +1201,14 @@ export interface OwnerCommandTypes {
   };
   checkout_holds: {
     args: Record<string, never>;
-    result: { site: string; hosts: string[]; since: number; remind_at: number; warnings: string[] }[];
+    result: {
+      site: string;
+      hosts: string[];
+      since: number;
+      remind_at: number;
+      warnings: string[];
+      more: number;
+    }[];
   };
   checkout_release: {
     args: { site: string; how: "finished" | "dismissed" };
@@ -1765,8 +1772,15 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"check_route">>("check_route", { id, inputs });
   }
 
-  /** The sites held for a card checkout: from the moment the owner is asked about a card for a site until they say the checkout is finished or dismissed, no agent command reaches the site, nor any host the checkout names (its frames, its forms' actions, what its pages submitted to), and no route, heal or shared route of the node is sent there. Each with the hosts held, since when, when the owner is next reminded (once a day: time never ends a hold), and what the owner should be told. */
-  checkoutHolds(): Promise<{ site: string; hosts: string[]; since: number; remind_at: number; warnings: string[] }[]> {
+  /** The sites held for a card checkout: from the moment the owner is asked about a card for a site until they say the checkout is finished or dismissed, no agent command reaches the site, nor any host the checkout names (its frames, its forms' actions, what its pages submitted to), and no route, heal or shared route of the node is sent there. While any checkout is held, the node also changes nothing on any site and takes no step in any page, though reads of other sites go on. Each with the hosts held (at most 8 besides the site; `more` counts those it named past them), since when, when the owner is next reminded (once a day: time never ends a hold), and what the owner should be told. */
+  checkoutHolds(): Promise<{
+    site: string;
+    hosts: string[];
+    since: number;
+    remind_at: number;
+    warnings: string[];
+    more: number;
+  }[]> {
     return this.command<OwnerResult<"checkout_holds">>("checkout_holds");
   }
 

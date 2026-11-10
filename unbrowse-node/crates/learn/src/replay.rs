@@ -222,7 +222,7 @@ impl Fetch for HttpFetch {
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
         self.allows(req)?;
         // A site the owner is paying on is sent nothing (`hold`). This client follows no redirect itself.
-        crate::hold::check(&req.url)?;
+        crate::hold::check_request(&req.url, &req.method)?;
         let mut r = self.client.request(req.method.parse().unwrap_or(reqwest::Method::GET), req.url.as_str());
         for (name, value) in &req.headers {
             r = r.header(name.as_str(), value.as_str());
