@@ -173,6 +173,24 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             crate::report::REPO,
             crate::report::waiting_text(&said("fingerprint")).unwrap_or_else(|| "(no report waits under that fingerprint)".into())
         )),
+        // What can't be brought back, and a session someone else chose: each asked as the window's own command is.
+        "vault_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the saved login for {} on {}: it can't be brought back. {only}", said("account"), said("site"))),
+        "vault_rotate" => Some(format!(
+            "Something on this computer is asking Unbrowse to move the login for {} on {} on to a new password: the one the site has now is gone from the vault. {only}",
+            said("account"),
+            said("site")
+        )),
+        // A shell's own command: the window removes a card through no command of its own.
+        "vault_card_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the saved card {}: it can't be brought back. {only}", said("card"))),
+        "passkey_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the passkey {}: it can't be brought back, and the site may then not let you in without another. {only}", said("id"))),
+        "import_session" => Some(match a.get("from").and_then(Value::as_str) {
+            Some(file) => format!(
+                "Something on this computer is asking Unbrowse to sign its browser in to {} with the cookies in {}: your agents would then act there as whoever those cookies sign in, which may not be you. {only}",
+                said("host"),
+                file.chars().take(120).collect::<String>()
+            ),
+            None => format!("Something on this computer is asking Unbrowse to take your session for {} from your browser: your agents would then act there as you. {only}", said("host")),
+        }),
         _ => None,
     }
 }
@@ -199,10 +217,25 @@ fn raised_limits(settings: &Value) -> Option<String> {
         ("witness", "put your stake behind its answers as a domain witness", now.witness),
         ("bounty_auto", "take bounty steps for you", now.bounty_auto),
         ("serve_kept", "tell the peer network which sites' routes you have used, by serving the copies it keeps", now.serve_kept),
+        ("passkeys", "make passkeys on the sites it signs in to, and sign in with them as you", now.passkeys),
     ] {
         if !was && settings.get(k).is_some_and(|v| v.as_bool() != Some(false) && !v.is_null()) {
             raised.push(what.to_string());
         }
+    }
+    // Sharing more of the owner's routes than now, and updating to releases before they are stable.
+    let shares = |m: &store::ShareMode| match m {
+        store::ShareMode::Off => 0,
+        store::ShareMode::Used => 1,
+        store::ShareMode::All => 2,
+    };
+    if let Some(mode) = settings.get("share_routes").and_then(Value::as_str).and_then(|m| crate::build_config::share_mode(Some(m.trim()))) {
+        if shares(&mode) > shares(&now.share_routes) {
+            raised.push("list more of your routes on the network by itself".to_string());
+        }
+    }
+    if settings.get("update_channel").and_then(Value::as_str) == Some("canary") && now.update_channel.as_deref() != Some("canary") {
+        raised.push("update to canary releases, before they are called stable".to_string());
     }
     (!raised.is_empty()).then(|| raised.join(", and "))
 }
@@ -1440,8 +1473,8 @@ mod tests {
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
-            "agent_create", "agent_set_cap", "bounty_decline", "bounty_verify", "card_limit", "link_wallet", "report_send", "save_settings", "vault_reveal",
-            "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
+            "agent_create", "agent_set_cap", "bounty_decline", "bounty_verify", "card_limit", "import_session", "link_wallet", "passkey_remove", "report_send",
+            "save_settings", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
         assert_eq!(asked, want, "the commands the node asks the owner about");
         // Turning bounty steps on, or raising the auto-stake budget, is asked about as `save_settings` asks it.
