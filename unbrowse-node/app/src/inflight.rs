@@ -250,7 +250,7 @@ where
     let mut tx: TransactionRequest = call.as_ref().clone();
     tx.from = Some(me);
     // The chain the node runs on, which the RPC must agree it is (`rpc::same_chain`), never only its word.
-    tx.chain_id = Some(rpc::same_chain(p).await?);
+    tx.chain_id = Some(rpc::same_chain(p, wallet.chain()).await?);
     tx.nonce = Some(p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?);
     let gas = p.estimate_gas(tx.clone()).await.map_err(|e| e.to_string())?;
     let priced = rpc::priced(p, gas).await?;
@@ -293,15 +293,6 @@ where
             _ => Err(rpc::unsettled_error(what, e)),
         },
     }
-}
-
-/// Makes the kept write of `key` older by `secs`, for a test that can't wait for it.
-#[cfg(test)]
-pub fn age(key: &str, secs: u64) {
-    let _one = FILE.locked();
-    let mut kept = all().unwrap();
-    kept.iter_mut().filter(|s| s.key == key).for_each(|s| s.at -= secs);
-    store::write_json(&path(), &unbrowse_files::SENDING, &kept).unwrap();
 }
 
 #[cfg(test)]

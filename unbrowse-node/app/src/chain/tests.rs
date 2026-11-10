@@ -2566,6 +2566,16 @@ async fn a_registration_that_may_still_land_is_not_made_again() {
     forget_live();
 }
 
+/// Allows `spender` exactly `amount` of UNB ahead of a write, as `approve` would just before it, so a test can hold
+/// back the write itself: an allowance is for one write and goes back after it (CHAIN-1).
+async fn allow_ahead(chain: &Chain, keys: &(dyn KeyStore + Sync), spender: Address, amount: f64) {
+    let d = chain.deployed().unwrap();
+    let signer = owner_signer(keys).unwrap();
+    let me = signer.address();
+    let p = as_signer(signer).await.unwrap();
+    approve(&p, &d, spender, d.unb, me, unb_units(amount)).await.unwrap();
+}
+
 /// A bounty stake goes on twice if the owner asks twice, as an owner whose post timed out would.
 /// `cargo test -p unbrowse-node-app a_bounty_post_that_may_still_land -- --ignored`
 #[tokio::test(flavor = "multi_thread")]
@@ -2575,8 +2585,8 @@ async fn a_bounty_post_that_may_still_land_is_not_sent_again() {
     let (home, _env, chain, keys) = payer_on_a_devnet("bounty-once", 0.01, 1).await;
     let d = chain.deployed().unwrap();
     let me = owner_address(&keys).unwrap();
-    // A first stake, so the token is approved and the write that waits is the post itself.
-    bounty_post(&chain, &keys, "a route for the weather", 1_000.0).await.unwrap();
+    // The post's allowance set ahead, so the write that waits is the post itself.
+    allow_ahead(&chain, &keys, d.bounties.unwrap(), 1_000.0).await;
     let p = ProviderBuilder::new().connect_http(url());
     let before = UNB::new(d.unb, &p).balanceOf(me).call().await.unwrap();
     stop_mining(&p).await;
@@ -2593,7 +2603,8 @@ async fn a_bounty_post_that_may_still_land_is_not_sent_again() {
 }
 
 /// A write priced under the chain's fee stops every write after it. The no-op that takes its nonce clears the way, the
-/// write it replaced can't land, and a kept one reads as gone and goes again, once.
+/// write it replaced can't land, and a kept one reads as gone, since the node's own no-op is final at its nonce, and
+/// goes again, once.
 /// `cargo test -p unbrowse-node-app a_stuck_write_gives_way -- --ignored`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
@@ -2611,9 +2622,7 @@ async fn a_stuck_write_gives_way_and_a_kept_one_goes_again_once() {
     mine_and_go_on(&p).await;
     assert_eq!(p.get_transaction_count(me).latest().await.unwrap(), nonce + 1, "the replacement took the nonce");
     assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before, "and the deposit never landed");
-    assert!(deposit(&chain, &keys, 5.0).await.is_err(), "one look isn't enough to call it gone");
-    crate::inflight::age("deposit", 600);
-    deposit(&chain, &keys, 5.0).await.expect("gone, so it goes again");
+    deposit(&chain, &keys, 5.0).await.expect("the node's own no-op took its nonce, so it is gone and goes again");
     assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before + 5.0);
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
@@ -2647,8 +2656,8 @@ async fn a_pick_that_may_still_land_is_not_staked_again() {
     n.chain.start().await.expect("chain").expect("the devnet's contracts");
     let keys = n.keys.as_ref();
     faucet(&n.chain, keys, 10_000.0).await.unwrap();
-    // A first stake elsewhere, so the token is approved and the write that waits is the stake itself.
-    stake_route(&n.chain, keys, "route-elsewhere", 1.0).await.unwrap();
+    // The stake's allowance set ahead, so the write that waits is the stake itself.
+    allow_ahead(&n.chain, keys, n.chain.deployed().unwrap().settlement, 100.0).await;
     let mut s = store::load_settings();
     s.auto_stake_unb = 1_000.0;
     s.check_budget_usdc = 0.0;
@@ -2674,8 +2683,8 @@ async fn a_pick_that_may_still_land_is_not_staked_again() {
 async fn an_owners_stake_that_may_still_land_is_not_staked_again() {
     let _one = crate::testchain::one_at_a_time().await;
     let (home, _env, chain, keys) = payer_on_a_devnet("stake-once", 0.01, 1).await;
-    // A first stake elsewhere, so the token is approved and the write that waits is the stake itself.
-    stake_route(&chain, &keys, "route-elsewhere", 1.0).await.unwrap();
+    // The stake's allowance set ahead, so the write that waits is the stake itself.
+    allow_ahead(&chain, &keys, chain.deployed().unwrap().settlement, 100.0).await;
     let p = ProviderBuilder::new().connect_http(url());
     stop_mining(&p).await;
     assert!(tokio::time::timeout(GIVES_UP, stake_route(&chain, &keys, "route-a", 100.0)).await.is_err(), "the stake waits to be mined");
