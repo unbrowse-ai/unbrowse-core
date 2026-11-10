@@ -23,6 +23,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:warning=release build date (UTC): {date}");
     if date.as_str() < "2026-12-15" {
-        println!("cargo:warning=SECURITY ACKNOWLEDGEMENT: this release may still use a single online update root; the exception expires 2026-12-15 UTC");
+        println!("cargo:warning=UPDATE ROOT TRANSITION DEADLINE: the empty-key online-root exception expires 2026-12-15 UTC");
     }
 }
