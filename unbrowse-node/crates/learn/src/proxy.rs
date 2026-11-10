@@ -11,13 +11,24 @@
 //! tunnel carries the browser's own bytes untouched — Chrome's ClientHello and HTTP/2 settings arrive as they are —
 //! while the name is resolved here. The tunnel is opaque: nothing is learned from the traffic and nothing rewritten.
 //!
-//! The rule is the node's own (`Egress::Own`): a public name must resolve to a public address, and a place addressed
-//! plainly (an IP literal, or a name no public suffix lists) goes where it says, so an intranet the owner browses still
-//! works and "Reach private networks" still applies.
+//! Two rules, one per kind of client, each on a listener of its own so a connection can't claim the other's:
+//!
+//! - **The browser** ([`switches`]): a page the node's browser loads never reaches this machine, nor a link-local
+//!   address (where a cloud's metadata service answers), whatever led the browser there: an address typed, a redirect, a
+//!   script's navigation, a name rebound between two lookups. The check is on the address the socket connects to,
+//!   resolved here, so there is no second lookup for the answer to change between. An address inside the owner's
+//!   network (a private or unique-local range) is reached only when the owner has turned on Reach private networks. The
+//!   node's own control channels are never reached through the browser, so the rule carries no exception for them.
+//! - **The node's pinned calls** ([`local_url`]): the node's own rule (`Egress::Own`): a public name must resolve to a
+//!   public address, and a place addressed plainly goes where it says, as the call's own transport would decide.
+//!
+//! A browser is never launched outside the rule: [`switches`] is the one place a launch gets its proxy, it starts the
+//! proxy when it isn't up (a few tries), and when it still can't, it says so and the launch is refused. A start that
+//! failed is not remembered: the next launch tries again.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,9 +38,21 @@ use tokio::net::{TcpListener, TcpStream};
 const HELLO: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(10);
 
-/// The proxy's port for this process, started on first ask. `None` when it couldn't start, and then the browser is
-/// launched without it, as before.
-static SOCKS: OnceLock<Option<u16>> = OnceLock::new();
+/// How many times a launch tries to start a proxy that isn't up before it is refused.
+const START_TRIES: u32 = 3;
+
+/// Whose connections a listener carries, and so which rule they meet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Carries {
+    /// The node's browser: never this machine or a link-local address; inside the network only with the owner's setting.
+    Browser,
+    /// The node's own pinned calls: the node's own rule.
+    Calls,
+}
+
+/// Each listener's port for this process, once it is up. Only a start that worked is kept.
+static BROWSER: Mutex<Option<u16>> = Mutex::new(None);
+static CALLS: Mutex<Option<u16>> = Mutex::new(None);
 
 /// Which sites leave through which upstream: a registrable site (or `*`) to a `socks5://user:pass@host:port`. A site
 /// with one sends its browser and its browserless calls through the same public address, so the client that earned a
@@ -56,40 +79,73 @@ pub fn pinned(host: &str) -> Option<String> {
         .cloned()
 }
 
-/// The local proxy's address, when it is up: a client whose site is pinned goes through it, so the pin applies to the
+/// The calls' proxy address, when it is up: a client whose site is pinned goes through it, so the pin applies to the
 /// browserless side exactly as it does to the browser's.
 pub fn local_url() -> Option<String> {
-    let port = (*SOCKS.get_or_init(start))?;
+    let port = up(&CALLS, || start(Carries::Calls)).ok()?;
     Some(format!("socks5h://127.0.0.1:{port}"))
 }
 
-/// The browser flags that send every connection through the proxy: `--proxy-server`; the bypass list that keeps
-/// Chrome from taking loopback around it (`<-loopback>` *removes* Chrome's implicit loopback bypass); and
-/// `--disable-quic`, so Chrome can't reach an origin over UDP QUIC (which a TCP proxy can't carry) and skip the check.
-/// `None` when the proxy isn't up.
-pub fn flags() -> Option<Vec<String>> {
-    let port = (*SOCKS.get_or_init(start))?;
-    Some(vec![
+/// The switches every browser the node launches runs with, so that every connection it makes meets the browser's
+/// rule: `--proxy-server`; the bypass list that keeps Chrome from taking loopback around it (`<-loopback>` *removes*
+/// Chrome's implicit loopback bypass); `--disable-quic`, so Chrome can't reach an origin over UDP QUIC (which a TCP
+/// proxy can't carry) and skip the check; and WebRTC held to the proxy, so a page can't open UDP to an address the
+/// proxy never sees. This is the one place a launch gets them.
+///
+/// An error when the proxy isn't up after [`START_TRIES`] tries: the launch is refused rather than run outside the rule.
+pub fn switches() -> Result<Vec<String>, String> {
+    switches_from(up(&BROWSER, || start(Carries::Browser))?)
+}
+
+fn switches_from(port: u16) -> Result<Vec<String>, String> {
+    Ok(vec![
         format!("--proxy-server=socks5://127.0.0.1:{port}"),
         "--proxy-bypass-list=<-loopback>".to_string(),
         "--disable-quic".to_string(),
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
     ])
 }
 
-/// Starts the proxy on a thread of its own: `None` when it couldn't bind.
-fn start() -> Option<u16> {
+/// The port `held` names, starting it with `start` when it isn't up: a few tries, a short wait between them. A start
+/// that failed leaves nothing behind, so the next ask tries again.
+fn up(held: &Mutex<Option<u16>>, start: impl Fn() -> Option<u16>) -> Result<u16, String> {
+    let mut held = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(port) = *held {
+        return Ok(port);
+    }
+    for attempt in 0..START_TRIES {
+        if let Some(port) = start() {
+            *held = Some(port);
+            return Ok(port);
+        }
+        if attempt + 1 < START_TRIES {
+            std::thread::sleep(Duration::from_millis(200 * u64::from(attempt + 1)));
+        }
+    }
+    Err(format!(
+        "the browser's egress proxy didn't start after {START_TRIES} tries, so the browser isn't launched: \
+         a browser outside it could reach this machine and the owner's network"
+    ))
+}
+
+/// Starts a proxy carrying `carries` on a thread of its own: `None` when it couldn't bind or couldn't run. Everything
+/// that can fail is done before the port is handed back, so a port handed back is one that answers.
+fn start(carries: Carries) -> Option<u16> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let port = listener.local_addr().ok()?.port();
     listener.set_nonblocking(true).ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    let listener = {
+        let _in = rt.enter();
+        TcpListener::from_std(listener).ok()?
+    };
     std::thread::Builder::new()
         .name("unbrowse-browser-proxy".into())
         .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
             rt.block_on(async move {
-                let Ok(listener) = TcpListener::from_std(listener) else { return };
                 loop {
                     let Ok((client, _)) = listener.accept().await else { continue };
-                    tokio::spawn(serve(client));
+                    tokio::spawn(serve(client, carries));
                 }
             });
         })
@@ -97,17 +153,91 @@ fn start() -> Option<u16> {
     Some(port)
 }
 
+/// Whether a connection from the node's browser may go to `ip`. The rule is a property of the address, never a list of
+/// hosts:
+///
+/// - **Never this machine**, whatever the owner's setting: loopback, unspecified, "this network" (`0.0.0.0/8`), and any
+///   address one of this machine's own interfaces holds (its LAN, VPN or public address reaches every service bound to
+///   all interfaces just as loopback does).
+/// - **Never link-local** (`169.254.0.0/16`, `fe80::/10`), whatever the setting: an address that is only meaningful on the
+///   wire next to the machine is where a host's own services answer. Every IPv4 instance-metadata service the clouds run
+///   sits there (`169.254.169.254` and its neighbours), so they fall under the property, not under a name.
+/// - **Inside the owner's network only with Reach private networks on**: private, unique-local, shared (CGNAT) and every
+///   other range that isn't public.
+/// - Anywhere public.
+///
+/// An IPv6 address that carries an IPv4 one (mapped, compatible, NAT64, 6to4, Teredo) is judged as that IPv4 address, so
+/// a wrapping can't move an address from one class to another.
+///
+/// What address alone can't tell: an instance-metadata service a cloud puts on a unique-local IPv6 address (or on
+/// shared space) looks exactly like the owner's own intranet, so it is refused while Reach private networks is off and
+/// reachable while it is on.
+pub fn browser_may_reach(ip: IpAddr) -> Result<(), String> {
+    let ip = carried(ip);
+    if is_this_machine(ip) {
+        return Err(format!("{ip} is this machine: a page the node's browser loads never reaches this machine's own services"));
+    }
+    let link_local = match ip {
+        IpAddr::V4(a) => a.is_link_local(),
+        IpAddr::V6(a) => (a.segments()[0] & 0xffc0) == 0xfe80,
+    };
+    if link_local {
+        return Err(format!(
+            "{ip} is link-local, where a machine's metadata and configuration services answer: the node's browser never goes there"
+        ));
+    }
+    if !crate::egress::is_public_ip(ip) && !crate::egress::private_allowed() {
+        return Err(format!(
+            "{ip} is inside this network: the node's browser goes there only with Reach private networks on in Settings"
+        ));
+    }
+    Ok(())
+}
+
+/// The IPv4 address an IPv6 address carries, or the address itself when it carries none: IPv4-mapped (`::ffff:a.b.c.d`),
+/// IPv4-compatible (`::a.b.c.d`), the well-known NAT64 prefix (`64:ff9b::/96`), 6to4 (`2002:aabb:ccdd::/48`) and Teredo
+/// (`2001:0::/32`, client address inverted in the last 32 bits). `::` and `::1` stay themselves.
+fn carried(ip: IpAddr) -> IpAddr {
+    let IpAddr::V6(v6) = ip else { return ip };
+    if v6.is_loopback() || v6.is_unspecified() {
+        return ip;
+    }
+    let s = v6.segments();
+    let o = v6.octets();
+    let last = std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    let mapped_or_compatible = s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0);
+    let nat64 = s[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    let v4 = if mapped_or_compatible || nat64 {
+        last
+    } else if s[0] == 0x2002 {
+        std::net::Ipv4Addr::new(o[2], o[3], o[4], o[5])
+    } else if s[0] == 0x2001 && s[1] == 0 {
+        std::net::Ipv4Addr::from(!u32::from(last))
+    } else {
+        return ip;
+    };
+    IpAddr::V4(v4)
+}
+
+/// Whether `ip` is this machine: loopback, unspecified, "this network", or an address one of its interfaces holds.
+fn is_this_machine(ip: IpAddr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || matches!(ip, IpAddr::V4(a) if a.octets()[0] == 0)
+        || if_addrs::get_if_addrs().map(|all| all.iter().any(|i| i.ip() == ip)).unwrap_or(false)
+}
+
 /// One client: greet, take its CONNECT, resolve and check the name, open the target, and tunnel.
-async fn serve(mut client: TcpStream) {
+async fn serve(mut client: TcpStream, carries: Carries) {
     let Some((host, port)) = tokio::time::timeout(HELLO, handshake(&mut client)).await.ok().flatten() else { return };
-    let Some(addrs) = resolve(&host, port).await else {
+    let Some(addrs) = resolve(&host, port, carries).await else {
         // Say so, so the client stops waiting. The rule's own words go to the node's log, never to the page.
         let _ = reply(&mut client, false).await;
         return;
     };
     // A pinned site leaves through its upstream: the address is the one resolved and checked here, while the public
     // address the site sees is the upstream's.
-    let mut target = match pinned(&host) {
+    let target = match pinned(&host) {
         Some(upstream) => match chain(&upstream, &addrs).await {
             Some(t) => Some(t),
             None => {
@@ -267,23 +397,32 @@ async fn read_reply(server: &mut TcpStream) -> Option<u8> {
     Some(head[1])
 }
 
-/// The addresses `host` may be connected to under the node's own egress rule, or `None` when the rule refuses it.
+/// The addresses `host` may be connected to under the rule `carries` meets, or `None` when the rule refuses it.
 ///
 /// A name is resolved here and checked ([`crate::egress::lookup`]), so the address checked is the address connected
-/// to: a public name that answers inside the network is refused before anything is sent. An address the client wrote
-/// itself is a place addressed plainly, and goes where it says.
-async fn resolve(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(vec![SocketAddr::new(ip, port)]);
-    }
+/// to: a public name that answers inside the network is refused before anything is sent. For the node's calls, an
+/// address the client wrote itself is a place addressed plainly, and goes where it says. For the browser, every address
+/// a connection would use, written or resolved, meets [`browser_may_reach`]; one it refuses refuses the whole answer,
+/// since a name that answers both outside and in is a name being pointed in.
+async fn resolve(host: &str, port: u16, carries: Carries) -> Option<Vec<SocketAddr>> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    match crate::egress::lookup(bare, port).await {
-        Ok(addrs) => Some(addrs),
-        Err(why) => {
+    let addrs = match bare.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => match crate::egress::lookup(bare, port).await {
+            Ok(addrs) => addrs,
+            Err(why) => {
+                eprintln!("browser proxy: {host}: {why}");
+                return None;
+            }
+        },
+    };
+    if carries == Carries::Browser {
+        if let Some(why) = addrs.iter().find_map(|a| browser_may_reach(a.ip()).err()) {
             eprintln!("browser proxy: {host}: {why}");
-            None
+            return None;
         }
     }
+    Some(addrs)
 }
 
 /// SOCKS5's answer to a CONNECT: `0x00` connected, else a general failure. BND.ADDR is all zeros, since nothing
@@ -381,7 +520,7 @@ mod tests {
             }
         });
         pin_all(std::collections::BTreeMap::from([("127.0.0.1".to_string(), format!("socks5://127.0.0.1:{upstream}"))]));
-        let proxy = start().expect("the proxy starts");
+        let proxy = start(Carries::Calls).expect("the proxy starts");
         assert!(connect_through(proxy, "127.0.0.1", at.port()), "the tunnel is open");
         assert_eq!(seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_slice(), [format!("{}:{}", at.ip(), at.port())]);
         pin_all(Default::default());
@@ -427,7 +566,7 @@ mod tests {
         inside.set_nonblocking(true).unwrap();
         let at = inside.local_addr().unwrap();
         point("rebind.example.com", vec![at]);
-        let proxy = start().expect("the proxy starts");
+        let proxy = start(Carries::Calls).expect("the proxy starts");
 
         assert!(!connect_through(proxy, "rebind.example.com", at.port()), "a public name answering loopback is refused");
         assert!(inside.accept().is_err(), "nothing reached the address inside");
@@ -446,5 +585,81 @@ mod tests {
 
         // A port nothing listens on is a refusal the client is told about, not a hang.
         assert!(!connect_through(proxy, "127.0.0.1", 1), "a closed port fails the CONNECT");
+    }
+
+    /// A launch whose proxy won't start is refused, never run outside the rule: the start is tried a few times, a
+    /// failure is not remembered (the next launch tries again), and a start that works is kept.
+    #[test]
+    fn a_browser_never_launches_without_the_egress_rule() {
+        let held = Mutex::new(None);
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        let failing = || {
+            tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        };
+        let refused = up(&held, failing).and_then(switches_from);
+        assert!(refused.is_err(), "no proxy, no switches, no launch: {refused:?}");
+        assert_eq!(tries.load(std::sync::atomic::Ordering::Relaxed), START_TRIES, "tried before refusing");
+        assert_eq!(*held.lock().unwrap(), None, "a failed start is not kept as an answer");
+        assert_eq!(up(&held, || Some(4242)), Ok(4242), "the next launch tries again, and a start that works is kept");
+        assert_eq!(up(&held, || None), Ok(4242));
+        let flags = switches().expect("the real proxy starts");
+        assert!(flags.iter().any(|f| f.starts_with("--proxy-server=socks5://127.0.0.1:")), "{flags:?}");
+        assert!(flags.contains(&"--proxy-bypass-list=<-loopback>".to_string()), "{flags:?}");
+        assert!(flags.contains(&"--disable-quic".to_string()), "{flags:?}");
+        assert!(flags.iter().any(|f| f == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"), "{flags:?}");
+    }
+
+    /// Whatever sent the browser there (an address typed, a redirect from a public page, a script's `location =`, a
+    /// name rebound to loopback), the connection reaches the proxy as a CONNECT, and a CONNECT to this machine is
+    /// refused on the address it would use, Reach private networks on or off. Nothing reaches the listener.
+    #[test]
+    fn a_redirect_or_script_never_takes_the_browser_to_this_machine() {
+        let _setting = setting();
+        let inside = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        inside.set_nonblocking(true).unwrap();
+        let at = inside.local_addr().unwrap();
+        point("rebound.example.com", vec![at]);
+        point("plain-name-inside", vec![at]);
+        let proxy = start(Carries::Browser).expect("the proxy starts");
+        for on in [false, true] {
+            crate::egress::allow_private(on);
+            for host in ["127.0.0.1", "rebound.example.com", "plain-name-inside", "::ffff:127.0.0.1", "0.0.0.0"] {
+                assert!(!connect_through(proxy, host, at.port()), "{host} (private networks {on}) is this machine");
+            }
+        }
+        crate::egress::allow_private(false);
+        assert!(inside.accept().is_err(), "nothing reached this machine's listener");
+    }
+
+    /// The browser reaches a public address; never a link-local one (where metadata services answer); and the owner's
+    /// network only with Reach private networks on. An IPv6 form of an IPv4 address is judged as that address.
+    #[test]
+    fn the_browser_reaches_the_owners_network_only_with_their_setting() {
+        let _setting = setting();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for on in [false, true] {
+            crate::egress::allow_private(on);
+            for never in ["169.254.169.254", "::ffff:169.254.169.254", "fe80::1", "::1", "127.8.0.1", "0.1.2.3"] {
+                assert!(browser_may_reach(ip(never)).is_err(), "{never} (private networks {on})");
+            }
+            // The same addresses wrapped in IPv6 (compatible, NAT64, 6to4, Teredo) are judged as what they carry.
+            for wrapped in ["::7f00:1", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "2001:0:4136:e378:8000:63bf:80ff:fffe"] {
+                assert!(browser_may_reach(ip(wrapped)).is_err(), "{wrapped} (private networks {on})");
+            }
+            // An address this machine's own interfaces hold is this machine, private or public.
+            for own in if_addrs::get_if_addrs().unwrap_or_default() {
+                assert!(browser_may_reach(own.ip()).is_err(), "{} is this machine (private networks {on})", own.ip());
+            }
+            for public in ["93.184.216.34", "2606:2800:220:1::1", "::ffff:93.184.216.34", "64:ff9b::5db8:d822"] {
+                assert!(browser_may_reach(ip(public)).is_ok(), "{public}");
+            }
+            // A unique-local or shared address can't be told from the owner's own network by address alone: a cloud's
+            // IPv6 metadata address there (fd00:ec2::254) goes with the setting, like any intranet address.
+            for private in ["10.0.0.1", "192.168.1.1", "172.16.0.5", "fd00::1", "::ffff:10.0.0.1", "fd00:ec2::254", "100.100.100.200", "64:ff9b::a00:1"] {
+                assert_eq!(browser_may_reach(ip(private)).is_ok(), on, "{private} (private networks {on})");
+            }
+        }
+        crate::egress::allow_private(false);
     }
 }
