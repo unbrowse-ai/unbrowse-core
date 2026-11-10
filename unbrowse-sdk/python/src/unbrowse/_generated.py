@@ -1860,6 +1860,14 @@ class OwnerCommands:
         """Stored per-payment and per-day limits for each card and site, and what was counted today. Unknown or unbound charge amounts are never counted as within a limit."""
         return self.command("card_limits")
 
+    def chain_kept(self) -> List[Dict[str, Any]]:
+        """The writes the node signed that must not go twice (a deposit, a stake, a bounty post, a registration, a USDC send) whose fate it can't prove yet, each with whether what it would change reads otherwise than before, as the node's RPC reads it (a hint, never a proof). Each stays until its block proves it landed or didn't, or you let it go with chain_kept_release."""
+        return self.command("chain_kept")
+
+    def chain_kept_release(self, key: str) -> Dict[str, Any]:
+        """Forgets one kept write (by its key, from chain_kept) after you have checked on the chain that it never landed, so the node may send it again. Always asked in your own dialog: a write let go that may still land can be paid twice."""
+        return self.command("chain_kept_release", {"key": key})
+
     def chain_status(self) -> ChainStatus:
         """Whether the chain is up, the network the node runs on, and the contracts it uses there."""
         return self.command("chain_status")
