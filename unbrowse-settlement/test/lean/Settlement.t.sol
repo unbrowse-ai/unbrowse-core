@@ -3843,16 +3843,18 @@ contract LeanSettlementTest is Test {
         assertTrue(http);
         assertFalse(checking);
         assertFalse(seasoned);
-        // The four that answered are paid; the one that didn't is paid nothing and loses nothing.
+        // The four that answered are paid; the one that didn't commit is paid nothing, posted nothing and leaves the list.
         for (uint256 i; i < 3; ++i) {
             assertEq(unb.balanceOf(ws[i]), WITNESS_UNB - _stake(), "named it: its deposit stays until seasoning");
             assertEq(dm.locked(ws[i]), _stake());
             assertEq(_feesOf(ws[i]), _fee(), "its fee, in USDC");
         }
-        assertEq(unb.balanceOf(ws[3]), WITNESS_UNB, "found none: its deposit back at once");
+        assertEq(unb.balanceOf(ws[3]), WITNESS_UNB - _loss(), "found none, against three: the rest of its deposit back at once");
         assertEq(_feesOf(ws[3]), _fee());
         assertEq(dm.locked(ws[3]), 0);
         assertEq(unb.balanceOf(ws[4]), WITNESS_UNB);
+        (,,,, bool on) = dm.witnessOf(ws[4]);
+        assertFalse(on, "drawn and never committed: off the list");
         assertEq(_feesOf(ws[4]), 0, "no answer, no fee");
         assertEq(dm.locked(ws[4]), 0);
         assertEq(unb.balanceOf(address(dm)), 3 * _stake(), "Domains holds the deposits still at stake, and nothing else");
@@ -3870,10 +3872,11 @@ contract LeanSettlementTest is Test {
         _answer(id, _naming(siteWallet, 2), 31);
         (address w,,) = dm.siteOf(DOMAIN);
         assertEq(w, address(0), "two of five bind nothing");
-        assertEq(usdc.balanceOf(claimant), 0, "the deposit is lost");
+        assertEq(usdc.balanceOf(claimant), 0, "three answered against it: the deposit is lost");
         assertEq(uint256(_outcome(id)), uint256(Domains.State.Done));
         for (uint256 i; i < 5; ++i) {
-            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB, "every deposit returned");
+            // The two that named it are on the losing side of three no-file answers (spec §87).
+            assertEq(unb.balanceOf(ws[i]), i < 2 ? WITNESS_UNB - _loss() : WITNESS_UNB, "every deposit returned, less a loss");
             assertEq(_feesOf(ws[i]), _fee(), "and every answer paid");
             assertEq(dm.locked(ws[i]), 0);
         }
@@ -3922,7 +3925,10 @@ contract LeanSettlementTest is Test {
         uint256 taken = 5 * _stake();
         assertEq(unb.balanceOf(challenger), _stake() + taken / 4, "the challenger's deposit back and a quarter");
         assertEq(usdc.balanceOf(challenger), 0, "its USDC paid the re-check's five fees");
-        assertEq(supply - unb.totalSupply(), taken - taken / 4, "the rest of the stake burns (R6.16)");
+        assertEq(unb.balanceOf(second[0]), WITNESS_UNB - _loss(), "the re-check's one namer of the liar is the minority");
+        assertEq(
+            supply - unb.totalSupply(), taken - taken / 4 + _loss(), "the rest of the stake burns (R6.16), and its loss"
+        );
         // Nothing is left to free: the stake is gone.
         vm.expectRevert(Domains.Closed.selector);
         dm.release(id);
@@ -3946,7 +3952,8 @@ contract LeanSettlementTest is Test {
         assertEq(usdc.balanceOf(challenger), 0, "its USDC paid the re-check's witnesses");
         uint256 each = deposit / 5;
         for (uint256 i; i < 5; ++i) {
-            assertEq(unb.balanceOf(second[i]), WITNESS_UNB);
+            // The fifth found no file against four that named the wallet: it loses its minority share (spec §87).
+            assertEq(unb.balanceOf(second[i]), i < 4 ? WITNESS_UNB : WITNESS_UNB - _loss());
             assertEq(_feesOf(second[i]), _fee());
             assertEq(unb.balanceOf(first[i]) - had[i], each, "the rest to the first witnesses");
             assertEq(dm.locked(first[i]), _stake(), "still at stake until the binding seasons");
@@ -4592,8 +4599,8 @@ contract LeanSettlementTest is Test {
         assertEq(w, siteWallet, "three reveals bind");
         assertEq(unb.balanceOf(ws[3]), WITNESS_UNB - _loss(), "named another wallet: loses its minority share");
         assertEq(dm.locked(ws[3]), 0, "and has the rest back now");
-        assertEq(unb.balanceOf(ws[4]), WITNESS_UNB, "found no file: loses nothing");
-        assertEq(supply - unb.totalSupply(), _loss(), "the loss is burned");
+        assertEq(unb.balanceOf(ws[4]), WITNESS_UNB - _loss(), "found no file: on the other side too, it loses as much");
+        assertEq(supply - unb.totalSupply(), 2 * _loss(), "the losses are burned");
         assertEq(_feesOf(ws[3]), _fee(), "it revealed, so it is paid");
         for (uint256 i; i < 3; ++i) {
             assertEq(dm.locked(ws[i]), _stake(), "the settled answer's deposits stay held until seasoning");
@@ -4635,15 +4642,36 @@ contract LeanSettlementTest is Test {
         found[3] = liar;
         uint256 supply = unb.totalSupply();
         _answer(id, found, 31);
-        for (uint256 i; i < 5; ++i) {
+        for (uint256 i; i < 2; ++i) {
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB - _loss(), "named the wallet three answered against");
+        }
+        for (uint256 i = 2; i < 5; ++i) {
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB);
+        }
+        assertEq(supply - unb.totalSupply(), 2 * _loss());
+    }
+
+    /// With answers split two and two and a fifth silent, no side has a majority: nobody who revealed loses anything.
+    function test_http_withNoMajorityOnEitherSideNoRevealLoses() public {
+        _enlist(5);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("split answers"));
+        address[5] memory ws = _witnessesOf(id);
+        address[5] memory found = _naming(siteWallet, 2);
+        found[2] = liar;
+        found[3] = liar;
+        uint256 supply = unb.totalSupply();
+        _answer(id, found, 15);
+        for (uint256 i; i < 4; ++i) {
             assertEq(unb.balanceOf(ws[i]), WITNESS_UNB);
         }
         assertEq(supply, unb.totalSupply(), "nothing burns");
     }
 
     /// A re-check's witnesses answer under the same rule: the one naming another wallet than the settled one loses its
-    /// share; one that committed and never revealed loses nothing.
-    function test_http_aRecheckMinorityLosesAndANonRevealerDoesNot() public {
+    /// share; and one that committed and never revealed loses as much: a witness that sees it is losing can't keep its
+    /// deposit by keeping quiet.
+    function test_http_a_committed_witness_that_never_reveals_loses_as_a_minority_does() public {
         _bind(DOMAIN, siteWallet);
         _enlist(5);
         uint256 rc = _recheck(DOMAIN);
@@ -4667,28 +4695,64 @@ contract LeanSettlementTest is Test {
         (address w,,) = dm.siteOf(DOMAIN);
         assertEq(w, siteWallet, "the binding stands");
         assertEq(unb.balanceOf(ws[3]), WITNESS_UNB - _loss(), "named another wallet: loses its share");
-        assertEq(unb.balanceOf(ws[4]), WITNESS_UNB, "didn't reveal: loses nothing");
+        assertEq(unb.balanceOf(ws[4]), WITNESS_UNB - _loss(), "committed and didn't reveal: loses as much");
         assertEq(_feesOf(ws[4]), 0, "and isn't paid");
         for (uint256 i; i < 3; ++i) {
             assertEq(unb.balanceOf(ws[i]), WITNESS_UNB);
         }
-        assertEq(supply - unb.totalSupply(), _loss() + (_stake() - _stake() / 5 * 5), "only the minority share burns");
+        assertEq(supply - unb.totalSupply(), 2 * _loss() + (_stake() - _stake() / 5 * 5), "the two losses burn");
     }
 
-    /// An overturn on reveals of no file has no settled answer: the re-check's witnesses who named the bound wallet
-    /// lose nothing to §87 (the first witnesses still lose theirs to the overturn, R4.15 item 5).
-    function test_http_anOverturnOnNoFileCostsTheRecheckMinorityNothing() public {
+    /// In a re-check an answer of no file found carries the same risk as a naming one: when three name the bound
+    /// wallet and the binding stands, the two that found no file lose their share; when three find no file and it is
+    /// overturned, the two that named it lose theirs (the first witnesses still lose theirs to the overturn, R4.15
+    /// item 5).
+    function test_http_an_overturning_no_file_answer_carries_the_same_risk() public {
         _bind(DOMAIN, siteWallet);
         _enlist(5);
+        uint256 snap = vm.snapshotState();
         uint256 rc = _recheck(DOMAIN);
         _draw(rc, keccak256("no file"));
         address[5] memory ws = _witnessesOf(rc);
-        _answer(rc, _naming(siteWallet, 2), 31);
+        _answer(rc, _naming(siteWallet, 3), 31);
         (address w,,) = dm.siteOf(DOMAIN);
-        assertEq(w, address(0), "three found no file: overturned");
-        for (uint256 i; i < 5; ++i) {
-            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB, "no settled answer, no minority loss");
+        assertEq(w, siteWallet, "three named it: it stands");
+        for (uint256 i = 3; i < 5; ++i) {
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB - _loss(), "no file, against the settled side: loses its share");
         }
+        vm.revertToState(snap);
+        rc = _recheck(DOMAIN);
+        _draw(rc, keccak256("no file"));
+        ws = _witnessesOf(rc);
+        _answer(rc, _naming(siteWallet, 2), 31);
+        (w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, address(0), "three found no file: overturned");
+        for (uint256 i; i < 2; ++i) {
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB - _loss(), "named the overturned wallet: loses its share");
+        }
+        for (uint256 i = 2; i < 5; ++i) {
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB);
+        }
+    }
+
+    /// A round whose witnesses stay silent doesn't burn its requester's deposit: two name the wallet, three never
+    /// answer, so no majority answered against it. The requester has its deposit back less the two fees; the three
+    /// drawn that never committed are taken off the list.
+    function test_http_a_round_its_witnesses_leave_silent_refunds_the_requester() public {
+        _enlist(5);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("silence"));
+        address[5] memory ws = _witnessesOf(id);
+        _answer(id, _naming(siteWallet, 5), 3);
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, address(0), "two reveals bind nothing");
+        assertEq(usdc.balanceOf(claimant), _deposit_() - 2 * _fee(), "the requester has the rest back");
+        for (uint256 i = 2; i < 5; ++i) {
+            (,,,, bool on) = dm.witnessOf(ws[i]);
+            assertFalse(on, "a drawn witness that never committed is off the list");
+        }
+        (,,,, bool still) = dm.witnessOf(ws[0]);
+        assertTrue(still);
     }
 
     /// `domain.minority_loss` has no default: zero, or more than the whole deposit, is refused; so are a zero witness

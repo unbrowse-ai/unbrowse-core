@@ -215,3 +215,10 @@ the owner may change, which is a new deployment.
   poster. Anyone could reopen before: a builder could delist its entry, reopen a stake its poster thought settled,
   report from a second wallet and wait out `RESPOND_WINDOW` to `burnSilent` the poster's whole stake. The node never
   called `reopen`; nothing on it changes.
+- **Every witness answer is at risk the same way (spec §87, R4.15).** `Domains._minority` reads a round's reveals
+  on two sides, naming the round's wallet or not; when `MAJORITY` are on one side, each reveal on the other loses
+  `minorityLossBps`, burned, a "no file" answer included, so a re-check's overturning answer risks what a naming one
+  does. A reveal off a value `MAJORITY` reveal loses the same, and so does every witness that committed and never
+  revealed. A drawn witness that never committed is taken off the list (`Unenlisted`). A first round that fails
+  without `MAJORITY` reveals against its wallet returns the requester's deposit less the fees (it burned before); a
+  re-check that stands without `MAJORITY` naming the wallet returns the challenger's UNB.
