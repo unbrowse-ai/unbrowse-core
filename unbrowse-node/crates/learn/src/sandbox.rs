@@ -1356,6 +1356,10 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
             .stdout(std::process::Stdio::from(stdout))
             .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { std::process::Stdio::inherit() } else { std::process::Stdio::null() })
             .stdin(std::process::Stdio::null());
+        // The unit tests exercise the hand-built shim: a DOM module in the environment (the bank's, a developer's)
+        // would change the page they were written against. The child never sees it; the bank's node is its own process.
+        #[cfg(test)]
+        cmd.env_remove("UNBROWSE_DOM_MODULE");
         let mut child = cmd.spawn().ok()?;
         let boot_started = std::time::Instant::now();
         // The clock starts when the harness says it is running: a cold or loaded runtime is not the page's silence.
