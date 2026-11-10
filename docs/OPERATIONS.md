@@ -234,11 +234,8 @@ done
 cd "$checkout"
 ```
 
-Read the `.hex` ids. Fill `OFFLINE_ROOT_KEYS`, `OFFLINE_TARGETS_KEYS`, and `OFFLINE_TIMESTAMP_KEYS` in
-`unbrowse-node/app/src/update.rs` with actual public ids. The transition root 2 must be signed by the old release key
-plus the offline root threshold and by its own root threshold. Targets/timestamp use their separate role keys. The
-compile-time release guard validates the actual constants. Then run the release build/tests. Read the ids and continue from the
-checkout. `release.pem` is the current root-1 private key, held
+Read the `.hex` ids. First, while the checkout still has empty offline key constants, create root 2 using these role
+thresholds and sign it with the current release private key plus two root keys. `release.pem` is the current root-1 private key, held
 offline by its owner; GitHub cannot reveal a stored secret. If the owner does not have that key offline, recover it from
 its original key holder before starting the ceremony. The new root file needs root 1's signature and signatures from two
 of its new root keys:
@@ -246,17 +243,19 @@ of its new root keys:
 ```sh
 node .github/scripts/updates.mjs root-rotate unbrowse-node/updates/root/2.root.json \
   --root "$(cat "$keydir/root-a.hex"),$(cat "$keydir/root-b.hex"),$(cat "$keydir/root-c.hex"):2" \
-  --targets "$(cat "$keydir/targets.hex"):1" --timestamp "$(cat "$keydir/timestamp.hex"):1" --days 365
+  --targets "$(cat "$keydir/targets-a.hex"),$(cat "$keydir/targets-b.hex"):2" \
+  --timestamp "$(cat "$keydir/timestamp.hex"):1" --days 365
 node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json "$keydir/release.pem"
 node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json "$keydir/root-a.pem"
 node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json "$keydir/root-b.pem"
 ```
 
-The command and node reject a threshold below two, key reuse across roles, or the built-in release key in a new role.
-Review the root JSON and signatures offline, commit only `unbrowse-node/updates/root/2.root.json`, and release it so nodes can follow
-root 2. On a later rotation, the previous root threshold and next root threshold each sign. Do not commit private keys,
-public DER intermediates or temporary files. After root 2 is published, move `UNBROWSE_TARGETS_KEY` and
-`UNBROWSE_TIMESTAMP_KEY` (PEM values) to the protected `release` environment. Keep `UNBROWSE_RELEASE_KEY` only while
+Review the root JSON and signatures offline. Then fill the three `OFFLINE_*_KEYS` constants with the matching public
+ids and run the release build/tests: its built-in root is now version 2, so it discards any online-signed root 2 from
+trust.json. Commit root 2 and the public constants together; old binaries can follow root 2, while new binaries start
+at that root directly. Do not commit private keys, public DER intermediates or temporary files. Put `UNBROWSE_TARGETS_KEY`
+and `UNBROWSE_TARGETS_KEY_2` plus `UNBROWSE_TIMESTAMP_KEY` (PEM values) in the protected `release` environment.
+Keep `UNBROWSE_RELEASE_KEY` only while
 legacy nodes need the older `manifest.sig`; metadata tooling refuses to use it for targets or timestamp after root 2 is
 current. Remove repository-level copies after any needed secrets are in the environment. The node cannot tell whether
 GitHub has environment reviewers or whether a secret is repository-scoped: those settings are outside the repository.
@@ -744,19 +743,20 @@ Read from the live services on 30 October 2026.
   checker; configure its status check as required for protected branches in GitHub settings. The optional
   `python3 .github/scripts/check-pinned-actions.py --verify-upstream` mode also checks upstream commit existence, but
   it makes network requests and is not the default CI check.
-- **Package provenance.** The release workflow publishes npm tarballs with `--provenance`; the repo must be configured
-  on npm for trusted publishing as described in §10. Browser add-on packages embed each platform binary's SHA-256,
-  and postinstall checks that value from the npm package before running a GitHub release asset. There is no PyPI
-  publication job: wheels are attached to the GitHub release only. If a PyPI job is added, configure PyPI Trusted
-  Publishing for owner `unbrowse-ai`, repository `unbrowse-core`, workflow `release.yml`, environment `release`, and
-  grant that job `id-token: write`; no PyPI registry token should be added.
+- **Package provenance.** The release workflow publishes npm tarballs with `--provenance`. In npm package settings,
+  enable trusted publishing for `unbrowse-ai/unbrowse-core`, workflow `.github/workflows/release.yml`, environment
+  `release`, and keep `--provenance` enabled. Browser downloads by the node are authenticated through the signed
+  targets metadata and npm tarball integrity; npm postinstall no longer downloads a GitHub release binary. There is
+  no PyPI publication job: wheels are attached to the GitHub release only. Before adding one, create a PyPI Trusted
+  Publisher with owner `unbrowse-ai`, repository `unbrowse-core`, workflow `release.yml`, environment `release`, and
+  grant that job `id-token: write`; do not add a PyPI registry token.
 - **v13.4.2 was never published.** Its run built every platform, then `gh release create` got HTTP 500; the latest
   release is v13.4.1.
 - **Root 2 still needs the owner ceremony.** Until root 2 (§2) is signed offline, committed and published, metadata
   tooling can use the release key for the initial root's online roles. After root 2 is active, it refuses that fallback.
-  The design root 2 is to have (§2, "Rotating the root"): **root** 2-of-3 Ed25519 keys made and kept offline, never in
-  CI, held by different people or places, expiring in 365 days; **targets** one key, online in the `release`
-  environment only, expiring in 365 days and re-signed at every change; **timestamp** one key, online, 7 days, signed
-  daily by `updates.yml`. The release key stops signing any role once root 2 is published: it signs only the legacy
+  Root and targets each use 2-of-N Ed25519 keys, with separate keys for every role; root keys stay offline and never
+  enter CI. Targets keys are release environment secrets (or may be offline delegated) and sign changes; timestamp has
+  one separate key, 7 days, signed daily by `updates.yml`. The release key stops signing metadata roles after root 2;
+  it remains for the legacy
   `manifest.sig` older nodes read. A stolen targets or timestamp key is revoked by signing root 3 offline; a stolen
   release key can then no longer move a node that has read root 2.
