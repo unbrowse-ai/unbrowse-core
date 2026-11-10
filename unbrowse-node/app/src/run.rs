@@ -234,6 +234,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         let mut graph = route.graph.clone();
         graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
         let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded).with_session_reads_in_writes(session_reads).with_owner_session(owner_session);
+        // A login or a card the vault filled in was checked against the route before the call; a heal rebuilds the
+        // chain after that, so the client checks again, on the graph it sends, that they go only to the route's site.
+        let client = client.with_held_inputs(filled.held.clone(), &route.site);
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
         let client = client.with_session_store(store::jars_dir()).with_shared_mint(store::load_settings().shared_mint);

@@ -48,6 +48,11 @@ The documented-examples list ships empty in version 1, so only the shape rules e
 word or a long run would match. Filling the list means hashing the examples in vendors' documentation without writing
 them down; that wasn't done for version 1, and a hash added later is a new version.
 
+**Card numbers** (`card.rs`) are not a pattern of version 1. A Luhn-valid run of 13 to 19 digits, standing on its
+own, with at most one space, dash or dot between two digits, is refused by the publishing node before it lists a body
+(`recipe::leaks`). Verifiers and the leak prover don't read it: making it a provable leak needs a new version. A long
+id that happens to pass the check digit (about one in ten random ones) is refused too, and stays unlisted.
+
 ## False-positive rates (measured 1 November 2026, before pinning)
 
 Measured with `leak::measure::measure_false_positives` (an ignored test that prints counts, pattern numbers, field names

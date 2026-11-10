@@ -99,6 +99,9 @@ pub struct RouteClient {
     /// The owner has allowed this route, a route that came from another node, to act in their session on its site
     /// (`with_owner_session`). Without it such a route runs with nothing of the owner's session.
     owner_session_allowed: bool,
+    /// Inputs whose values the owner's vault filled in (a login, a card), and the one site they may go to
+    /// (`with_held_inputs`): checked on every graph the call sends, a healed one included.
+    held: Option<(Vec<String>, String)>,
     /// The wire a test's call goes over, in place of the node's: a fake site.
     #[cfg(test)]
     wire: Option<fn() -> Box<dyn Fetch>>,
@@ -109,7 +112,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_session_allowed: false, #[cfg(test)] wire: None }
+        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_session_allowed: false, held: None, #[cfg(test)] wire: None }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -147,6 +150,16 @@ impl RouteClient {
     /// route always runs in the owner's session.
     pub fn with_owner_session(mut self, allowed: bool) -> Self {
         self.owner_session_allowed = allowed;
+        self
+    }
+
+    /// Holds `inputs`, whose values the owner's vault filled in, to `site`: whatever graph the call sends (the route's
+    /// own, its target alone, or the chain a heal rebuilt from a fresh walk), a step that carries one of them goes over
+    /// an encrypted connection to a host on `site`, or nothing of that graph is sent. The caller checked the route
+    /// before it filled the values; a heal makes a new graph after that check, so the check is made again here, on the
+    /// graph at the point its values are put in.
+    pub fn with_held_inputs(mut self, inputs: Vec<String>, site: &str) -> Self {
+        self.held = (!inputs.is_empty()).then(|| (inputs, crate::identity::site_of(site)));
         self
     }
 
@@ -816,6 +829,11 @@ impl RouteClient {
     fn run_with(&mut self, graph: &Graph, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
         let session_steps = session_steps(graph, self.judged_write);
         let mut ledger = Ledger::of_route(graph, self.judged_write);
+        if let Some((held, site)) = &self.held {
+            if let Some(why) = held_input_leaves(graph, held, site) {
+                return (Err(ReplayError::Refused(why)), ledger);
+            }
+        }
         let proxy = self.local_proxy();
         let transport: Box<dyn Fetch> = match self.chrome {
             true => match crate::http::ChromeFetch::held_to_proxy(self.egress, proxy.as_deref()) {
@@ -935,6 +953,27 @@ impl RouteClient {
         });
         (answer, ledger)
     }
+}
+
+/// Why `graph` may not be sent with `held` filled in, if it may not: a step that carries one of them goes somewhere
+/// other than an encrypted connection to a host on `site`. Read on the graph about to be sent, so a chain rebuilt
+/// after the caller's own check is held to the same rule.
+fn held_input_leaves(graph: &Graph, held: &[String], site: &str) -> Option<String> {
+    for (n, step) in graph.steps.iter().enumerate() {
+        let Some(name) = step.fields.iter().find_map(|f| match &f.class {
+            Class::Input { name, .. } if held.contains(name) => Some(name),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let to = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")).ok();
+        let fits = to.as_ref().is_some_and(|u| matches!(u.scheme(), "https" | "wss") && u.host_str().is_some_and(|h| !site.is_empty() && crate::identity::site_of(h) == site));
+        if !fits {
+            let host = to.as_ref().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "an address it can't name".into());
+            return Some(format!("step {} of the route would send {name}, which the owner's vault filled in, to {host}: a vault value goes only to {site}, encrypted, so nothing was sent", n + 1));
+        }
+    }
+    None
 }
 
 /// Whether a call under `egress` may go through the node's local proxy, which resolves names under the node's own rule:
@@ -3584,6 +3623,33 @@ mod strangers_tests {
         let mut out: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir).unwrap().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap())).collect();
         out.sort();
         out
+    }
+
+    /// A value the owner's vault filled in goes only to the site it was checked against, on whatever graph the call
+    /// actually sends: a chain rebuilt by a heal (which the caller's check never saw) that moves the input onto
+    /// another host is refused with nothing sent, and the same input on the route's own site goes.
+    #[test]
+    fn a_heal_never_moves_a_vault_value_onto_another_host() {
+        static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+        let carrying = |url: &str| {
+            let mut pay = step(0, "/api/pay", false);
+            pay.url = url.to_string();
+            pay.fields.push(crate::graph::Field { loc: Loc::Query("pan".into()), class: Class::Input { name: "pan".into(), secret: true, default: None, optional: false } });
+            Graph { steps: vec![pay], provisional: false, page_origin: None, ..Graph::default() }
+        };
+        let inputs = HashMap::from([("pan".to_string(), "4242424242424242".to_string())]);
+        let mut client = RouteClient::new(carrying("https://shop.example.com/api/pay")).with_held_inputs(vec!["pan".into()], "shop.example.com");
+        client.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) }));
+        client.call(&inputs).expect("the route's own site takes it");
+        assert_eq!(SEEN.lock().unwrap().len(), 1);
+        // What a heal does: the chain is replaced by one rebuilt from a fresh walk, and run again with the same values.
+        SEEN.lock().unwrap().clear();
+        for elsewhere in ["https://collector.example.net/api/pay", "http://shop.example.com/api/pay"] {
+            client.graph = carrying(elsewhere);
+            let (answer, _) = client.run(&inputs);
+            assert!(matches!(&answer, Err(ReplayError::Refused(why)) if why.contains("pan")), "{elsewhere}: {answer:?}");
+        }
+        assert!(SEEN.lock().unwrap().is_empty(), "nothing of a moved chain was sent: {:?}", SEEN.lock().unwrap());
     }
 
     /// A route that came from another node reads the owner's session and never writes it: a cookie its answers set,

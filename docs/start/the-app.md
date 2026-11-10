@@ -32,9 +32,10 @@ the screen records nothing. There is no sign-in: the node uses its own wallet (s
 
 Agents never wait for you over a fee: the node pays another contributor's fee itself, up to the per-fetch maximum,
 and each agent key stays within its daily limit (`agents.rs`, `api.rs` `call_entry`). A card is the exception: the
-first fill on a checkout waits for you to approve paying with that card on that site (one approval covers that
-checkout for 10 minutes), and every route call that pays by card waits for you (`api/browse.rs` `approve_checkout`,
-`api/call.rs` `approve_route_payment`). The window brings itself forward only when an
+first fill on a checkout page waits for you to approve paying with that card there (one approval covers that card's
+fields on that page, bound to the page's form as you saw it), and every route call that pays by card waits for you (`api/browse.rs` `approve_checkout`,
+`api/call.rs` `approve_route_payment`). Once a card is in a checkout, the agent can't change the order or send it:
+it asks you to submit the payment, and you check the order on the live page and pay. The window brings itself forward only when an
 agent asks for your hands (`api/browse.rs` `ask_owner`, `hands.rs`):
 
 | What | When | How long it waits |
