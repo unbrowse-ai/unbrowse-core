@@ -1,7 +1,7 @@
 # The Unbrowse node's MCP server, for ~/.codex/config.toml.
 # `unbrowse mcp --agent first` relays Codex's MCP messages to the node, each signed with the token of the node's first
-# agent key, which it reads from the node's keystore as it starts: the token is in no config, no environment and no
-# command line, and never goes over the wire. For another key, put its number in place of first.
+# agent key, which it reads from the grant the owner gave once (`unbrowse grant first`): the token is in no config, no
+# environment and no command line, and never goes over the wire. For another key, put its number in place of first.
 [mcp_servers.unbrowse]
 command = "unbrowse"
 args = ["mcp", "--agent", "first"]

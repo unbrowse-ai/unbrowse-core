@@ -24,7 +24,7 @@
     "agent": {
       "type": "string",
       "title": "Agent",
-      "description": "Which agent key Claude uses: its number (`unbrowse agent new <name>` prints it; the window shows it under Money, Agents), or first for the key the node made on its first run. Its token is read from the node's keystore as the server starts and is never kept here.",
+      "description": "Which agent key Claude uses: its number (`unbrowse agent new <name>` prints it; the window shows it under Money, Agents), or first for the key the node made on its first run. Let it in once with `unbrowse grant first` (or `unbrowse grant <number>`): the node asks you. No token is kept here.",
       "default": "first"
     },
     "node_url": {

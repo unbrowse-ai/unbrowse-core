@@ -18,7 +18,11 @@ token by its key (`x-unbrowse-key`) and carries an HMAC-SHA256 keyed by the toke
 is sent to, the path with its query, the body's SHA-256, the time and a fresh nonce. No client follows a redirect on a
 request to the node, and a request signed for one address verifies at no other. The node takes each nonce once, across
 restarts too, and never forgets one by a clock that went back: if the machine's clock is set back by more than a minute,
-signed requests are refused until it passes where it was (an owner who sets it back on purpose waits that long). The node takes each nonce once and signs its answer
+signed requests are refused until it passes where it was (an owner who sets it back on purpose waits that long). The
+nonces the node holds are shared out by key: one agent key holds at most 20,000 at once (about 166 requests a second,
+kept up), and 20,000 are only the owner's, so one agent sending as fast as it can is refused on its own and leaves the
+other agents and the owner their room. A request past its key's share is refused, never let through by forgetting a
+nonce still in its window. The node signs its answer
 (`x-unbrowse-reply`, over the status, the body's SHA-256 and the nonce), and a client uses only an answer the node
 signed. A process that took the node's address, or relays it, gets one request it can't send again and no token, and
 can't hand the client an answer of its own (`unbrowse_core::signed`, `app/src/api/signed.rs`). The SDKs, `unb`,
@@ -87,6 +91,20 @@ token is for (`GET /v1/node/proof`). That keeps what a request says from a liste
 the node; it doesn't keep the token safe by itself (a process that relays the challenge to the node passes it), which
 is why the token is never sent at all. Every request must also name the node's own host and port (`api.rs`
 `own_host_only`), so a web page in a browser can't reach it by another name.
+
+### Which agent a client acts as
+
+An MCP entry names an agent (`unb mcp --agent <n>`, or `--agent first`), never its token. The bridge reads that agent's
+grant: a file the node writes the first time the owner lets that agent's client in (`unbrowse grant <n>`, `unbrowse
+connect`, or the setup line's `agent token`). While the node's root key is in the OS keystore, that first time asks the
+owner in the node's dialog, naming the agent, and each agent is asked about apart, the node's first key too: a process
+that has one agent's grant gets no other agent's token without the owner's yes. Revoking a key removes its grant.
+
+What remains, by design: a grant is a file of this OS user's, 0600 in `~/.unbrowse/bridges`, so any program running as
+this user (an agent with a shell included) can read the grants the owner has given; it can't make a new one. A node whose
+root key is kept in a plain file (`~/.unbrowse/root.key`, a Linux machine with no keystore, or a dev build) asks nothing
+at all, since this user's programs read that key already. To keep an agent from other agents' keys entirely, run it as
+an OS user of its own ([agents-os-user.md](agents-os-user.md)).
 
 ### Bearer tokens, for an older client
 
