@@ -191,7 +191,8 @@ The reply says `owner: done | declined | no_answer`, and the page's address.
 - **Cards.** Agents fill a card's fields as `vault:card:<label>:<field>`; the node types them itself, into a page
   that came over https and a field whose frame is on that page's site. Every checkout page asks the owner first, in the window,
   showing the card and the site it goes to; one approval covers that card's fields on that page, in the asking
-  session's tab. Once a card is in the page, the agent can't change the order or send it: the owner submits it.
+  session's tab. From the moment the owner is asked until they say the checkout is finished or
+  dismissed (`unbrowse-node checkout done|dismiss`), agents can't act on that site or any host the checkout names.
   Every route call that pays with a card asks again. The owner adds a card with
   `unbrowse-node vault card add <label>` (from stdin). `cards.json` holds labels and last four digits only.
 - **Passkeys.** A website passkey's credential (its id, user handle, private key and counter) is sealed in
