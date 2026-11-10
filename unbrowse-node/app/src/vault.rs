@@ -798,13 +798,16 @@ pub struct Filled {
     pub values: std::collections::HashMap<String, String>,
     /// (the secret, the reference that named it)
     pub secrets: Vec<(String, String)>,
+    /// The inputs whose values the vault filled in: whatever graph the call ends up sending, a heal's included, sends
+    /// them only to the route's own site (`RouteClient::with_held_inputs`).
+    pub held: Vec<String>,
 }
 
 impl Filled {
     /// Values a caller sent with nothing filled from the vault.
     #[cfg(test)]
     pub fn plain(values: std::collections::HashMap<String, String>) -> Self {
-        Filled { values, secrets: Vec::new() }
+        Filled { values, secrets: Vec::new(), held: Vec::new() }
     }
 }
 
@@ -906,6 +909,7 @@ pub fn fill_inputs(
 ) -> Result<Filled, String> {
     let mut out = given.clone();
     let mut secrets = Vec::new();
+    let mut held = Vec::new();
     for (name, value) in given {
         if is_ref(value) && !route.inputs.iter().any(|i| &i.name == name) {
             return Err(format!("the route has no input {name} to fill a vault login or card into"));
@@ -921,6 +925,7 @@ pub fn fill_inputs(
             let v = card_value(keep, &c, codes)?;
             secrets.push((v.to_string(), c.name()));
             out.insert(i.name.clone(), v.to_string());
+            held.push(i.name.clone());
             continue;
         }
         let Some(r) = Ref::parse(value) else { continue };
@@ -939,8 +944,9 @@ pub fn fill_inputs(
         let secret = secret_for(keep, keys, &r)?;
         secrets.push((secret.clone(), r.name()));
         out.insert(i.name.clone(), secret);
+        held.push(i.name.clone());
     }
-    Ok(Filled { values: out, secrets })
+    Ok(Filled { values: out, secrets, held })
 }
 
 /// Why an import left a login out when the system's keystore wouldn't take its password. Over SSH a Mac's login
@@ -1648,6 +1654,8 @@ mod tests {
         let filled = fill_inputs(&Keep::keychain(true), &keys, &ok, &given("vault:example.com:me"), false, false).unwrap();
         assert_ne!(filled.values["pw"], "vault:example.com:me");
         assert_eq!(filled.secrets, [(filled.values["pw"].clone(), "vault:example.com:me".to_string())]);
+        // The input is held to the site on whatever graph the call sends, a heal's included (`with_held_inputs`).
+        assert_eq!(filled.held, ["pw"]);
         // An earlier step on another site would carry it there: refused, though the target is the login's.
         let off = route_sending_pw(&["https://auth.other.example/session", "https://example.com/api"], None);
         assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &given("vault:example.com:me"), false, false).is_err());
@@ -1776,7 +1784,9 @@ mod tests {
         let (keys, keep) = with_card_and_code();
         assert_eq!(card_value(&keep, &card_ref("vault:card:visa:cvv"), true).unwrap().as_str(), "123");
         assert!(check_cards(&route, &code, true).is_ok());
-        assert_eq!(fill_inputs(&keep, &keys, &route, &code, true, true).unwrap().values["pw"], "123");
+        let filled = fill_inputs(&keep, &keys, &route, &code, true, true).unwrap();
+        assert_eq!(filled.values["pw"], "123");
+        assert_eq!(filled.held, ["pw"], "a card's input is held to the route's site too");
     }
 
     fn card_ref(s: &str) -> CardRef {
