@@ -433,7 +433,13 @@ pub async fn check_lines(
     // check and needs none (spec §76.2 item 2): the wallet stakes, and anyone may send its check.
     let staker = v.payer;
     let staker_sig = if staker == me {
-        let digest = court.payerDigest(me, me).call().await.map_err(|e| e.to_string())?;
+        // The digest is made here, from the chain the node runs on and the route stakes the deployment check verified:
+        // the root key signs no hash an RPC hands it, which could be any other authorisation of the wallet's.
+        let chain_id = crate::rpc::signing_chain().ok_or("this node hasn't settled which chain it runs on, so nothing is signed")?;
+        let digest = payer_digest(chain_id, stakes_of(&p, &d).await?, me, me);
+        if court.payerDigest(me, me).call().await.map_err(|e| e.to_string())? != digest {
+            return Err("the fraud court's payer digest isn't the one this node makes for its chain and stakes, so nothing was signed".into());
+        }
         alloy::primitives::Bytes::from(owner_signer(keys)?.sign_hash_sync(&digest).map_err(|e| e.to_string())?.as_bytes().to_vec())
     } else {
         alloy::primitives::Bytes::new()
@@ -581,6 +587,14 @@ impl Claim {
     }
 }
 
+
+/// What a staker signs to link a payer's checks to its stake (`FraudCourt.payerDigest`): the EIP-191 hash of
+/// ("unbrowse/check-payer", chain ID, route stakes, staker, payer), made from values the node holds.
+pub fn payer_digest(chain_id: u64, stakes: Address, staker: Address, payer: Address) -> FixedBytes<32> {
+    use alloy::sol_types::SolValue;
+    let h = keccak256(("unbrowse/check-payer".to_string(), U256::from(chain_id), stakes, staker, payer).abi_encode_params());
+    alloy::primitives::eip191_hash_message(h)
+}
 
 /// The key the contract marks a claimed line spent under (`spentLine`).
 pub fn spent_key(v: &LeanSettlement::Voucher, leaf: FixedBytes<32>) -> FixedBytes<32> {

@@ -722,6 +722,16 @@ pub(crate) mod tests {
         assert_ne!(crate::chain::usdc_domain_for(testnet, usdc), crate::chain::usdc_domain_for(mainnet, usdc));
     }
 
+    /// The digest the owner's key signs to link its checks is made from values the node holds, so it names the chain
+    /// and the route stakes the node runs on, and an RPC can't hand it another hash to sign.
+    #[test]
+    fn the_root_key_signs_no_digest_an_rpc_hands_it() {
+        let (stakes, me) = (Address::repeat_byte(0x57), Address::repeat_byte(0x01));
+        let d = crate::chain::payer_digest(crate::arc::ARC_TESTNET.chain_id, stakes, me, me);
+        assert_ne!(d, crate::chain::payer_digest(crate::arc::ARC_MAINNET.chain_id, stakes, me, me), "another chain");
+        assert_ne!(d, crate::chain::payer_digest(crate::arc::ARC_TESTNET.chain_id, Address::repeat_byte(0x58), me, me), "other stakes");
+    }
+
     /// A write that left the node may still land, and says so, so nobody tells the owner the chain refused it.
     #[test]
     fn a_write_that_may_still_land_says_so() {
