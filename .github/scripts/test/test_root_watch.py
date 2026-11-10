@@ -36,19 +36,22 @@ class RootWatch(unittest.TestCase):
         ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())
         triggers = ci.get(True, ci.get("on", {}))
         self.assertIn("pull_request", triggers)
-        self.assertTrue(any("updates.mjs root-check" in step.get("run", "") for job in ci["jobs"].values() for step in job.get("steps", [])))
+        steps = ci["jobs"]["papers"]["steps"]
+        self.assertTrue(any("updates.mjs root-check" in step.get("run", "") and "--main-updates" in step.get("run", "") for step in steps))
+        self.assertTrue(any(step.get("with", {}).get("ref") == "main" and step.get("with", {}).get("path") == "trusted-main" for step in steps))
 
     def test_release_checks_root_transition_metadata_before_update_signing(self):
         release = yaml.safe_load((WORKFLOWS / "release.yml").read_text())
         steps = release["jobs"]["sign-updates"]["steps"]
         check = next(i for i, step in enumerate(steps) if "updates.mjs root-check" in step.get("run", ""))
+        self.assertIn("--main-updates", steps[check]["run"])
         sign = next(i for i, step in enumerate(steps) if "updates.mjs release" in step.get("run", ""))
         self.assertLess(check, sign)
 
     def test_release_check_runs_root_check_for_release_script_pull_requests(self):
         release_check = yaml.safe_load((WORKFLOWS / "release-check.yml").read_text())
         steps = release_check["jobs"]["scripts"]["steps"]
-        self.assertTrue(any("updates.mjs root-check" in step.get("run", "") for step in steps))
+        self.assertTrue(any("updates.mjs root-check" in step.get("run", "") and "--main-updates" in step.get("run", "") for step in steps))
 
 
 if __name__ == "__main__":
