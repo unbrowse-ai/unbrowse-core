@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -7,15 +8,13 @@ ROOT = Path(__file__).resolve().parents[3]
 class WorkflowSecurityTest(unittest.TestCase):
     def test_model_secrets_are_unavailable_to_pull_request_controlled_workflow_code(self):
         workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]
-        secret_markers = ("secrets.ANTHROPIC_API_KEY", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.MACOS_CERTIFICATE", "secrets.NPM_TOKEN", "secrets.PYPI_TOKEN")
         for workflow in workflows:
             text = workflow.read_text()
-            if not any(marker in text for marker in secret_markers):
+            if not re.search(r"\$\{\{\s*secrets\.[A-Za-z0-9_]+", text):
                 continue
-            # Across all secret-bearing jobs, no checkout or command may select a PR head/ref.
+            # Secret-bearing automation is post-merge/manual on staging; reject PR triggers and explicit PR checkouts.
+            self.assertNotRegex(text, r"(?m)^\s*pull_request(?:_[a-z_]+)?:", str(workflow))
             self.assertNotRegex(text, r"(?i)pull_request\.head|refs/pull/|github\.event\.pull_request\.head")
-            if "pull_request:" in text:
-                self.assertIn("github.event_name != 'pull_request'", text, f"{workflow} must keep its secret-bearing step off PR runs")
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
         self.assertIn("branches: [staging]", qa)
         self.assertNotIn("pull_request:", qa)
@@ -90,9 +89,8 @@ class WorkflowSecurityTest(unittest.TestCase):
 
     def test_bank_does_not_run_secret_bearing_agent_on_pull_request_code(self):
         bank = (ROOT / ".github/workflows/bank.yml").read_text()
-        writes = bank.split("      - name: Writes\n", 1)[1].split("      - name:", 1)[0]
-        self.assertIn("if: github.event_name != 'pull_request'", writes)
-        self.assertIn('if [ "$EVENT_NAME" != pull_request ]; then', bank)
+        self.assertNotIn("pull_request:", bank)
+        self.assertIn("if: github.ref == 'refs/heads/staging'", bank)
 
 
 if __name__ == "__main__":
