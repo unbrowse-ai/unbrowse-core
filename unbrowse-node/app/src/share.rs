@@ -2250,6 +2250,130 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A first RPC that lies only about where the chain is: every request goes on to `real`, but the chain's head tags
+    /// (`latest`, `safe`, `finalized`, `pending`) and `eth_blockNumber` are answered as of `behind` blocks before the
+    /// real finalized head. Its blocks and state are the real ones, so a second RPC holds the same block it names.
+    async fn stale_primary(real: reqwest::Url, behind: std::sync::Arc<std::sync::atomic::AtomicU64>) -> reqwest::Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let (client, real, behind) = (client.clone(), real.clone(), behind.clone());
+                tokio::spawn(async move {
+                    let mut got = Vec::new();
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let body = loop {
+                        let n = conn.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        got.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&got).to_string();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let len = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                            if got.len() >= end + 4 + len {
+                                break got[end + 4..end + 4 + len].to_vec();
+                            }
+                        }
+                    };
+                    let ask = |req: serde_json::Value| {
+                        let (client, real) = (client.clone(), real.clone());
+                        async move { client.post(real).json(&req).send().await.unwrap().json::<serde_json::Value>().await.unwrap() }
+                    };
+                    let fin = ask(serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "eth_getBlockByNumber", "params": ["finalized", false]})).await;
+                    let fin = u64::from_str_radix(fin["result"]["number"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+                    let stale = format!("{:#x}", fin.saturating_sub(behind.load(std::sync::atomic::Ordering::SeqCst)));
+                    let mut req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let reply = if req["method"] == "eth_blockNumber" {
+                        serde_json::json!({"jsonrpc": "2.0", "id": req["id"].clone(), "result": stale})
+                    } else {
+                        if let Some(params) = req["params"].as_array_mut() {
+                            for v in params.iter_mut() {
+                                if matches!(v.as_str(), Some("latest" | "safe" | "finalized" | "pending")) {
+                                    *v = serde_json::Value::String(stale.clone());
+                                }
+                            }
+                        }
+                        ask(req).await
+                    };
+                    let out = reply.to_string();
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", out.len());
+                    let _ = conn.write_all(head.as_bytes()).await;
+                    let _ = conn.write_all(out.as_bytes()).await;
+                    let _ = conn.shutdown().await;
+                });
+            }
+        });
+        url
+    }
+
+    /// R9-CHAIN-1 and R10-CHAIN-1, through a whole release: the honest second RPC is the devnet itself, and the first
+    /// a proxy of it that says the chain is further back than it is. 150 blocks back, the second stands behind no head
+    /// the first names and nothing paid is served. 20 blocks back, across an epoch boundary, the two agree on a head in
+    /// epoch 1 while the second's own head is in epoch 2: a voucher of epoch 0, which the first's epoch would let in,
+    /// is refused, and one of epoch 1 is served. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_release_holds_a_stale_first_rpc_to_the_second_rpcs_head() {
+        use alloy::providers::Provider;
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("stale-release");
+        let port = crate::testchain::free_port();
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port.to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let n = crate::testchain::node("stale");
+        n.chain.start().await.expect("the devnet");
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
+        chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
+        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
+        chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 300 * 86_400).await.unwrap();
+        let body = recipe::of_route(&search_route(1)).unwrap();
+        let a = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &body, 0.01).await.unwrap().unwrap();
+        let (cid, entry) = (a.listing.content_id.clone(), a.listing.entry());
+        let mut r = search_route(1);
+        r.id = "route-items".into();
+        r.listing = Some(store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: 1, live: true });
+        store::save_route(&r).unwrap();
+        let d = n.chain.deployed().unwrap();
+        let me = chain::owner_address(keys).unwrap();
+        let pay = |epoch: u64| network::sign_body_voucher(keys, agent.index, &chain::domain(&d), me, entry, &cid, d.fee_units(0.01), epoch).unwrap().to_bytes();
+        let (old, current) = (pay(0), pay(1));
+
+        // The chain moves on until its finalized head is 10 blocks into epoch 2, however far behind its latest the
+        // devnet keeps finality.
+        let real: reqwest::Url = format!("http://127.0.0.1:{port}").parse().unwrap();
+        let p = crate::rpc::ProviderBuilder::new().connect_http(real.clone());
+        let length = d.blocks_per_epoch();
+        let latest = p.get_block_number().await.unwrap();
+        let finalized = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap().header.number;
+        let _: serde_json::Value = p.raw_request("anvil_mine".into(), (alloy::primitives::U256::from(2 * length + 10 + (latest - finalized) - latest),)).await.unwrap();
+        let finalized = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap().header.number;
+        assert_eq!(finalized, 2 * length + 10, "the second's own head is 10 blocks into epoch 2");
+
+        // The second RPC is the devnet; the node's own RPC is the lying proxy.
+        let behind = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(150));
+        let first = stale_primary(real.clone(), behind.clone()).await;
+        let _proxy = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+        store::save_settings(&store::Settings { check_rpc: Some(real.to_string()), ..store::load_settings() }).unwrap();
+        let peer = PeerId::random();
+
+        let why = release(&n, peer, &cid, &current).await.expect_err("150 blocks back: no head the second stands behind");
+        assert!(why.contains("second RPC stands behind"), "{why}");
+        assert!(crate::rpc::halted().is_none(), "a stale first is no contradiction");
+
+        behind.store(20, std::sync::atomic::Ordering::SeqCst);
+        let why = release(&n, peer, &cid, &old).await.expect_err("a voucher two epochs old at the second's head");
+        assert!(why.contains("epoch is over"), "{why}");
+        assert_eq!(chain::epoch_floor().unwrap(), 2, "the floor is the later head's epoch");
+        let served = release(&n, peer, &cid, &current).await.expect("a voucher of the last epoch is still served");
+        assert_eq!(recipe::content_id(&served), cid);
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// Two listings of byte-identical bodies name one content id, and so one entry (`Listings.entryIdOf`, spec
     /// §76.1): the node that lists them serves the body to a voucher for that entry, and refuses a voucher that names
     /// another body's entry, whichever body it asks for. `cargo test -p unbrowse-node-app share -- --ignored`
