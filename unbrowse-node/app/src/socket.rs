@@ -206,11 +206,9 @@ pub fn call(route: &mut Route, values: &HashMap<String, String>, who: &str) -> S
     let Some(s) = route.socket.clone() else {
         return SocketCall { answer: Err("not a socket route".into()), possible_commit: false };
     };
-    // While a checkout waits for the owner, a socket route the write rules class as a write sends no frame anywhere.
-    if route.write {
-        if let Some(why) = unbrowse_learn::hold::waiting() {
-            return SocketCall { answer: Err(why), possible_commit: false };
-        }
+    // While a checkout waits for the owner, a socket route sends no frame anywhere, however it is judged.
+    if let Some(why) = unbrowse_learn::hold::waiting() {
+        return SocketCall { answer: Err(why), possible_commit: false };
     }
     let frame = match frame_of(&s, values) {
         Ok(f) => f,

@@ -358,7 +358,7 @@ pub fn list() -> Result<Vec<Hold>, String> {
 pub fn waiting() -> Option<String> {
     match list() {
         Err(e) => Some(format!("the node's record of card checkouts can't be trusted ({e}), so it changes nothing anywhere until the owner dismisses them all")),
-        Ok(holds) => holds.first().map(|h| format!("a card checkout on {} is waiting for the owner: until they say it is finished or dismissed, the node sends nothing that changes state to any site and takes no step in any page, though it still reads pages and calls read routes on other sites", h.site)),
+        Ok(holds) => holds.first().map(|h| format!("a card checkout on {} is waiting for the owner: until they say it is finished or dismissed, the node calls no route of any kind on any site (a GET can commit an order as well as a POST) and takes no step in any page, though you can still read pages of other sites in the browser", h.site)),
     }
 }
 
