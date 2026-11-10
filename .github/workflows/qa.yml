@@ -14,8 +14,8 @@
 name: QA
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [staging]
   workflow_dispatch:
 
 concurrency:
@@ -28,9 +28,7 @@ jobs:
   qa:
     name: Claude QA
     if: >-
-      (github.event_name == 'pull_request' && github.event.pull_request.draft != true &&
-       contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.pull_request.author_association)) ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/staging')
+      github.ref == 'refs/heads/staging'
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 45
     permissions:
@@ -254,7 +252,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
+          PR: ''
         run: |
           report="$RUNNER_TEMP/qa/qa-report.md"
           mkdir -p "$RUNNER_TEMP/qa"

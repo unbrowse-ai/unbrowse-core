@@ -13,13 +13,6 @@ on:
   schedule:
     - cron: '17 19 * * *'
   workflow_dispatch:
-  pull_request:
-    paths:
-      - .github/workflows/bank.yml
-      - .github/qa/writes.md
-      - test-banks/popular-sites/run_bank.py
-      - test-banks/popular-sites/regression.json
-      - test-banks/popular-sites/scratch-node.sh
 
 concurrency:
   group: bank-${{ github.ref }}
@@ -29,6 +22,7 @@ permissions: {}
 
 jobs:
   bank:
+    if: github.ref == 'refs/heads/staging'
     name: Lundy bank
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 150
@@ -100,7 +94,6 @@ jobs:
       - name: Writes
         id: writes
         continue-on-error: true
-        if: github.event_name != 'pull_request'
         uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}

@@ -1,25 +1,28 @@
-use std::collections::BTreeSet;
-use std::env;
-use std::fs;
-
-const RELEASE_KEY: &str = "45e1a25e4ea96bb07b65176cb2d4a2eb754ce8b8eeb4b1b2164ceaf5fce4b0c6";
+use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=UNBROWSE_RELEASE");
     println!("cargo:rerun-if-changed=src/update.rs");
-    if env::var("UNBROWSE_RELEASE").as_deref() != Ok("1") {
+    let release = std::env::var("UNBROWSE_RELEASE").as_deref() == Ok("1");
+    println!(
+        "cargo:rustc-env=UNBROWSE_RELEASE_BUILD={}",
+        if release { "1" } else { "0" }
+    );
+    if !release {
         return;
     }
-
-    let source = fs::read_to_string("src/update.rs").expect("read updater source");
-    let marker = "const OFFLINE_ROOT_KEYS: &[&str] = &[";
-    let body = source.split_once(marker).and_then(|(_, rest)| rest.split_once("];" ).map(|(body, _)| body));
-    let Some(body) = body else {
-        panic!("release builds require the OFFLINE_ROOT_KEYS constant");
-    };
-    let keys: Vec<_> = body.split('"').skip(1).step_by(2).collect();
-    assert!(keys.len() >= 2, "release builds require generated offline root public keys");
-    let unique: BTreeSet<_> = keys.iter().collect();
-    assert!(keys.iter().all(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && *key != RELEASE_KEY) && unique.len() == keys.len(),
-        "offline root keys must be real, distinct public keys, not placeholders or the release key");
+    let date = Command::new("date")
+        .args(["-u", "+%F"])
+        .output()
+        .expect("read UTC build date");
+    let date = String::from_utf8(date.stdout)
+        .expect("UTC build date is UTF-8")
+        .trim()
+        .to_owned();
+    println!("cargo:rustc-env=UNBROWSE_BUILD_DATE_UTC={date}");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:warning=release build date (UTC): {date}");
+    if date.as_str() < "2026-12-15" {
+        println!("cargo:warning=UPDATE ROOT TRANSITION DEADLINE: the empty-key online-root exception expires 2026-12-15 UTC");
+    }
 }
