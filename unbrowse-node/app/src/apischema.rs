@@ -157,8 +157,8 @@ pub fn types() -> Map<String, Value> {
         (
             "ChallengeReply",
             obj(
-                json!({ "site": s(), "url": s(), "title": s(), "text": s(), "asks": yes(), "w": num(), "h": num(), "image": s(), "mime": s(), "said": list(s()) }),
-                &["site", "url", "title", "text", "asks", "w", "h", "image", "mime", "said"],
+                json!({ "site": s(), "url": s(), "title": s(), "text": s(), "asks": yes(), "w": num(), "h": num(), "image": { "type": ["string", "null"] }, "mime": s(), "said": list(s()), "note": s() }),
+                &["site", "url", "title", "text", "asks", "image", "said"],
             ),
         ),
         // `browser` and `browser_fetch` are absent from a node older than the browser add-on.

@@ -65,15 +65,26 @@ fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>) -> Re
     crate::browse::in_the_sites_turn(&site.clone(), || shown(who, &site, session, act))
 }
 
+/// The browse commands a challenge call amounts to, for the one page policy (`browse::page_policy`) to judge: its step
+/// (a click, a drag, typed text, a key), the picture it may take, and the page's words it reads back.
+fn what_it_does(act: Option<&Act>) -> Vec<Vec<String>> {
+    let mut all = Vec::new();
+    if let Some(a) = act.filter(|a| !matches!(a, Act::Wait(_) | Act::Done)) {
+        all.push(vec![a.command().to_string()]);
+    }
+    all.push(vec!["screenshot".to_string()]);
+    all.push(vec!["get".to_string(), "text".to_string(), "body".to_string()]);
+    all
+}
+
 fn shown(_who: &str, site: &str, session: &str, act: Option<Act>) -> Result<Value, String> {
     let site = site.to_string();
-    // The step, and the picture after it, go to the page only as any agent command would: the card gate, the owner's
-    // hold on the page, the pause and the exclusions decide here as they do for `unbrowse_browse`. While a checkout
-    // waits anywhere, a step is refused on every site, and a picture only on a site the hold covers.
-    let command = act.as_ref().map_or("screenshot", Act::command);
-    crate::browse::may_drive_the_page(&site, session, &[command.to_string()])?;
-    if act.is_some() {
-        crate::browse::may_drive_the_page(&site, session, &["screenshot".to_string()])?;
+    // The step, the picture and the words read back each cross the same page policy `unbrowse_browse` does, before
+    // anything reaches the page: the tab, the owner's hand-off, the pause, the exclusions, the card hold, and the secret
+    // rules. A picture can't be scrubbed, so a page that may hold a secret the node filled or the owner typed gets no
+    // picture taken, by the same test browse's `screenshot` meets; the words are scrubbed of every secret below.
+    for args in what_it_does(act.as_ref()) {
+        crate::browse::page_policy(&site, session, &args)?;
     }
     let tab = crate::browse::tab_of(session);
     let cdp = crate::browse::cdp_of(&site).ok_or_else(|| format!("{site}'s browser isn't open: it opens when an agent browses the site"))?;
@@ -91,25 +102,35 @@ fn shown(_who: &str, site: &str, session: &str, act: Option<Act>) -> Result<Valu
     if done {
         page.settle(600);
     } else if act.is_none() {
-        // A widget that inserts itself after load (a Turnstile, a late challenge frame) is in the picture taken a moment
-        // later, so the page is given that moment before it is read: a state read first would miss what the shot shows.
+        // A widget that inserts itself after load (a Turnstile, a late challenge frame) is in the state read a moment
+        // later, so the page is given that moment before it is read.
         page.settle(500);
     }
-    let shot = page.shot()?;
     let state = page.state()?;
-    let image = save_shot(session, &shot.png)?;
-    let reply = json!({
+    // A picture only of a page the node judges to be asking for a person: the tool is for meeting a challenge, not a
+    // camera on any page. A page that doesn't ask is answered with its words alone.
+    let shot = if state.asks_a_person { Some(page.shot()?) } else { None };
+    let image = match &shot {
+        Some(shot) => Some(save_shot(session, &shot.png)?),
+        None => None,
+    };
+    let scrub = |t: String| crate::browse::scrubbed(&site, t);
+    let mut reply = json!({
         "site": site,
-        "url": state.url,
-        "title": state.title,
-        "text": state.text.chars().take(4000).collect::<String>(),
+        "url": scrub(state.url.clone()),
+        "title": scrub(state.title.clone()),
+        "text": scrub(state.text.chars().take(4000).collect::<String>()),
         "asks": state.asks_a_person,
-        "w": shot.w,
-        "h": shot.h,
         "image": image,
-        "mime": "image/png",
         "said": said(&site, session),
     });
+    if let Some(shot) = &shot {
+        reply["w"] = json!(shot.w);
+        reply["h"] = json!(shot.h);
+        reply["mime"] = json!("image/png");
+    } else {
+        reply["note"] = json!("The page doesn't ask for a person, so no picture was taken: read it with unbrowse_browse.");
+    }
     if done && !state.asks_a_person {
         forget(&site, session);
     }
@@ -146,15 +167,69 @@ pub(crate) fn picture(path: &str) -> Option<Vec<u8>> {
     ours.then(|| std::fs::read(&file).ok()).flatten()
 }
 
-/// Where a picture of the page is kept for the agent to read, under the node's home.
+/// The most pictures kept: one per session, the oldest let go beyond this. An agent that looks again and again
+/// overwrites its own picture, and many sessions can't fill the owner's disk.
+const SHOTS_MOST: usize = 16;
+
+/// Where a picture of the page is kept for the agent to read, under the node's home: one file per session, written
+/// whole and private before it takes the place of the last (a temporary file, owner-only, renamed over it), with the
+/// pictures kept bounded ([`SHOTS_MOST`]) and stray temporary files cleared.
 fn save_shot(session: &str, png: &[u8]) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
     let dir = shots_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let safe: String = session.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let path = dir.join(format!("challenge-{safe}-{stamp}.png"));
-    std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+    let _ = unbrowse_core::keystore::keep_private(&dir);
+    let name = hex::encode(&Sha256::digest(session.as_bytes())[..12]);
+    let path = dir.join(format!("challenge-{name}.png"));
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let part = dir.join(format!(".challenge-{name}-{}-{stamp}.part", std::process::id()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let written = o.open(&part).and_then(|mut f| std::io::Write::write_all(&mut f, png));
+    if let Err(e) = written.and_then(|()| std::fs::rename(&part, &path)) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    prune_shots(&dir, Some(&path));
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Keeps the pictures in `dir` to the newest [`SHOTS_MOST`] (`keep` among them), and clears temporary files a write
+/// that didn't finish left behind.
+fn prune_shots(dir: &std::path::Path, keep: Option<&std::path::Path>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut shots: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    for e in entries.flatten() {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".challenge-") && name.ends_with(".part") {
+            // Another write's, still going, is a moment old: only one a minute old is left over.
+            if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 60)) {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if name.starts_with("challenge-") && name.ends_with(".png") {
+            let at = e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+            shots.push((at, path));
+        }
+    }
+    shots.sort_by_key(|s| std::cmp::Reverse(s.0));
+    let mut kept = 0;
+    for (_, path) in shots {
+        if Some(path.as_path()) == keep || kept < SHOTS_MOST - usize::from(keep.is_some()) {
+            if Some(path.as_path()) != keep {
+                kept += 1;
+            }
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Clears what the last run of the node left of its pictures beyond the bound, at its start.
+pub fn tidy_shots() {
+    prune_shots(&shots_dir(), None);
 }
 
 /// What the page is before the first step: the tab's line, its size, and where it is.
@@ -352,6 +427,73 @@ mod gate_tests {
         let looked = look("agent", "unrelated.example", "s1", "").unwrap_err();
         assert!(!looked.contains("waiting for the owner"), "a look reads another site: {looked}");
         crate::payhold::release("checkout-waiting.example").unwrap();
+    }
+
+    /// The challenge tool crosses the one page policy `unbrowse_browse` does: an agent can't receive a picture of a page
+    /// holding a secret, whether the node filled it from the vault or the owner typed it at a hand-off that has since
+    /// ended, by a look, a step, a wait or done, and whatever the page says of itself (the refusal comes before the page
+    /// is read, so a page that doesn't ask gets no picture either). Words read back say the secret as its name.
+    #[test]
+    fn an_agent_never_receives_a_picture_or_the_text_of_a_page_holding_a_secret() {
+        crate::browse::hold_secret_for_test("vaulted.example", "Vault-Pass-77", "vault:vaulted.example:me", "document:V1", "https://vaulted.example/login");
+        crate::browse::owner_typed("typed.example", "Owner-Code-4417", "https://typed.example/verify");
+        for site in ["vaulted.example", "typed.example"] {
+            let looks: Vec<Result<Value, String>> = vec![
+                look("agent", site, "1:s", ""),
+                act("agent", site, "1:s", Act::Click(5.0, 5.0)),
+                act("agent", site, "1:s", Act::Wait(10)),
+                act("agent", site, "1:s", Act::Done),
+            ];
+            for said in looks {
+                let why = said.unwrap_err();
+                assert!(why.contains("holds a secret") && why.contains("picture"), "{site}: {why}");
+            }
+        }
+        let text = crate::browse::scrubbed("typed.example", "Your code is Owner-Code-4417, keep it".into());
+        assert!(!text.contains("Owner-Code-4417") && text.contains(crate::hands::BY_OWNER), "{text}");
+        let text = crate::browse::scrubbed("vaulted.example", "pw: Vault-Pass-77".into());
+        assert!(!text.contains("Vault-Pass-77") && text.contains("vault:vaulted.example:me"), "{text}");
+    }
+
+    /// Pictures stay bounded: a session's every look overwrites its one picture (owner-only), many sessions keep at
+    /// most the newest few, and a temporary file a write left behind is cleared.
+    #[test]
+    fn repeated_looks_keep_the_pictures_within_their_bound() {
+        let _home = crate::store::scratch_home("challenge-shots");
+        for _ in 0..50 {
+            save_shot("1:agent", b"png-bytes").unwrap();
+        }
+        let count = || std::fs::read_dir(shots_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".png")).count();
+        assert_eq!(count(), 1, "one session's looks are one picture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let only = std::fs::read_dir(shots_dir()).unwrap().flatten().next().unwrap().path();
+            assert_eq!(std::fs::metadata(&only).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for n in 0..40 {
+            save_shot(&format!("{n}:session"), b"png").unwrap();
+        }
+        assert!(count() <= SHOTS_MOST, "{} pictures", count());
+        let newest = save_shot("41:session", b"png").unwrap();
+        assert!(picture(&newest).is_some(), "the newest picture is kept and readable");
+        std::fs::write(shots_dir().join(".challenge-x-1-1.part"), b"left").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::File::options().write(true).open(shots_dir().join(".challenge-x-1-1.part")).unwrap().set_modified(old).unwrap();
+        tidy_shots();
+        assert!(!shots_dir().join(".challenge-x-1-1.part").exists(), "a write's leftover is cleared");
+        assert!(count() <= SHOTS_MOST);
+    }
+
+    /// A look asks the page policy about each thing it does: its step, its picture and the words it reads back, as
+    /// browse commands; a wait and done take no step of their own.
+    #[test]
+    fn a_challenge_call_is_judged_as_the_browse_commands_it_amounts_to() {
+        let names = |a: Option<&Act>| what_it_does(a).into_iter().map(|c| c.join(" ")).collect::<Vec<_>>();
+        assert_eq!(names(None), ["screenshot", "get text body"]);
+        assert_eq!(names(Some(&Act::Click(1.0, 1.0))), ["click", "screenshot", "get text body"]);
+        assert_eq!(names(Some(&Act::Wait(5))), ["screenshot", "get text body"]);
+        assert_eq!(names(Some(&Act::Done)), ["screenshot", "get text body"]);
     }
 
     #[test]
