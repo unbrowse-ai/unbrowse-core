@@ -31,7 +31,13 @@ import {RouteStakes} from "./RouteStakes.sol";
 ///         - **What a report risks.** `FALSE_REPORT_SLASH_BPS` of the exit cooling when the report is filed leaves the
 ///           reporter's bond at once and is held here (`Settlement.holdBreakRisk`): burned if the report is voided,
 ///           returned to the reporter once the void window has passed (`returnRisk`, or the lift that ends it). Held
-///           at filing, it can't be released first or make a void wait on it.
+///           at filing, it can't be released first or make a void wait on it. It is never zero: the constructor refuses
+///           a share of zero, and a report whose share rounds to nothing is refused.
+///         - **A void costs its caller what it burns.** The chain can't tell a payer the contributor controls from any
+///           other, so a passed line is cheap evidence for the contributor: a call to its own entry through a wallet
+///           nobody can link to it costs the line's platform and burn shares. So the caller of a void burns, of its own
+///           UNB, `VOID_MATCH_BPS` of what the void burns of the reporter's (100%): a void hurts the reporter no more than
+///           it costs whoever sent it. Past the window a lift burns nothing and costs nothing.
 ///         - **Evidence is spent once.** A line changes standing at most once, report or void, keyed as Settlement keys
 ///           a claim (payer, key, voucher epoch, leaf). A void's passed line must have been claimed: a paid use, at no
 ///           less than the entry's fee when the report was filed, so a void costs its payer a call that pays.
@@ -49,6 +55,9 @@ contract Breaks {
     /// @notice The part of the exit cooling at filing that a report puts at risk, burned if it is voided, in basis
     ///         points (`break.false_report_slash`, OPEN; the conservative default, 1%).
     uint256 public constant FALSE_REPORT_SLASH_BPS = 100;
+    /// @notice What a void's caller burns of its own UNB, in basis points of what the void burns of the reporter's
+    ///         (OPEN, owner-tunable; the conservative default 100%: a void costs at least what the reporter had at risk).
+    uint256 public constant VOID_MATCH_BPS = 10_000;
     uint256 private constant BPS = 10_000;
     address private constant BURN = 0x000000000000000000000000000000000000dEaD;
 
@@ -107,9 +116,16 @@ contract Breaks {
     error EvidenceUsed();
     error NotPaid();
     error StillAtRisk();
+    error BadParameter();
+
+    /// @notice The caller of void `id` burned `amount` UNB of its own to burn what the report had at risk.
+    event VoidMatched(uint256 indexed id, address indexed by, uint256 amount);
 
     /// @param settlement_ The Settlement whose vouchers and entries the lines are read against.
     constructor(LeanSettlement settlement_) {
+        // A report that risks nothing could be filed against every entry for free, and a void that costs nothing could
+        // burn every honest reporter's risk: neither share may be zero, nor may a report risk more than its exit.
+        if (FALSE_REPORT_SLASH_BPS == 0 || FALSE_REPORT_SLASH_BPS > BPS || VOID_MATCH_BPS < BPS) revert BadParameter();
         settlement = settlement_;
     }
 
@@ -161,8 +177,9 @@ contract Breaks {
         if (staked != 0) revert StillStaked();
         (,, uint256 cool, uint64 coolUntil) = stakes.checkOf(route, msg.sender);
         if (cool < MIN_EXIT || coolUntil <= settlement.epoch()) revert NoExit();
-        id = nextBreak++;
         uint256 risk = cool * FALSE_REPORT_SLASH_BPS / BPS;
+        if (risk == 0) revert NoExit();
+        id = nextBreak++;
         (,, uint256 fee,) = settlement.entry(entryId);
         _breaks[id] = Break(entryId, route, msg.sender, settlement.epoch(), cool, risk, fee, false);
         openOn[entryId] = id;
@@ -175,7 +192,9 @@ contract Breaks {
 
     /// @notice Voids report `id` with a passed counting line on its entry, paid by an identity other than the entry's
     ///         contributor, of a voucher epoch no earlier than the report's, within `VOID_WINDOW` epochs of it; past
-    ///         them the same line lifts it (no longer standing, not void). Anyone may submit it.
+    ///         them the same line lifts it (no longer standing, not void). Anyone may submit it. A void burns the
+    ///         report's risk and as much again of the caller's own UNB (`VOID_MATCH_BPS`), taken from the caller, which
+    ///         approves this contract first; a lift takes nothing.
     function voidBreak(
         uint256 id,
         LeanSettlement.Voucher calldata v,
@@ -202,7 +221,14 @@ contract Breaks {
         }
         b.voided = true;
         emit BreakVoided(id, b.entry, v.payer);
+        uint256 matched = b.risk * VOID_MATCH_BPS / BPS;
         _settleRisk(id, b, true);
+        if (matched != 0) {
+            IERC20 unb = settlement.unb();
+            unb.safeTransferFrom(msg.sender, address(this), matched);
+            emit VoidMatched(id, msg.sender, matched);
+            _burn(unb, matched);
+        }
     }
 
     /// @notice Returns what report `id` put at risk to its reporter once its void window has passed unvoided. Anyone may.
@@ -222,6 +248,10 @@ contract Breaks {
         IERC20 unb = settlement.unb();
         emit RiskSettled(id, b.reporter, x, burn);
         if (!burn) return unb.safeTransfer(b.reporter, x);
+        _burn(unb, x);
+    }
+
+    function _burn(IERC20 unb, uint256 x) private {
         try IBurnable(address(unb)).burn(x) {}
         catch {
             unb.safeTransfer(BURN, x);

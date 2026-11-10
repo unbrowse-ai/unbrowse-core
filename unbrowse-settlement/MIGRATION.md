@@ -193,4 +193,8 @@ the owner may change, which is a new deployment.
   release's builder part is always staked at par (`LeanSettlement.bounty` lost its `earlyWeight` argument; `Bounties`
   lost `_oneParty`). A server's withheld share and withheld USDC staked later by `stakeHeld` weigh their UNB. A bounty
   or a skill line from a wallet the chain can't link to the builder no longer buys up to ~5.9x weight for ~10%.
-
+- **A void costs its caller what it burns (spec §96, R8.37).** `Breaks.voidBreak` burns the report's risk and takes
+  `VOID_MATCH_BPS` (10,000: as much again) of the caller's own UNB and burns it; the caller approves `Breaks` first
+  (`VoidMatched`). A contributor paying its own entry from an unlinked wallet used to burn a reporter's 1% for one
+  line's platform and burn shares. A lift past the window takes nothing. The constructor refuses a zero
+  `FALSE_REPORT_SLASH_BPS`, and a report whose risk rounds to zero reverts `NoExit`.

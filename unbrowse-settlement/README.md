@@ -588,14 +588,14 @@ release on cold storage (`test_theReleaseFitsItsGas`: 512k).
 As spec §96 proposes it (lekt9/unbrowse-papers PR #91, not adopted). UNAUDITED. `Bounties`' constructor makes it
 (`breaks`), so no deploy script changes. The one token it holds is the UNB a standing report put at risk. The constants
 are the proposed values of parameters that are OPEN in spec §96.4: `VOID_WINDOW` 30 epochs (`break.void_window`),
-`MIN_EXIT` 1,000 UNB (`break.min_exit`), `FALSE_REPORT_SLASH_BPS` 100 (1% of the exit, the conservative default) and, in
+`MIN_EXIT` 1,000 UNB (`break.min_exit`), `FALSE_REPORT_SLASH_BPS` 100 (1% of the exit, the conservative default; the constructor refuses zero and a report whose risk rounds to zero is refused), `VOID_MATCH_BPS` 10,000 (a void's caller burns that share of the reporter's risk of its own) and, in
 `Bounties`, `PROVER_SHARE_BPS` 1,000 (`break.prover_share`). A line is evidence once: a report or a void spends it,
 keyed as Settlement keys a claim (`evidenceUsed`).
 
 | Function | Who | What |
 |---|---|---|
 | `reportBreak(v, sig, line, proof)` | a verifier that left the route | the caller checked the route through the entry (`RouteStakes.checkedAtOf`), has none of its stake on it (`stakeOf`) and at least `MIN_EXIT` cooling from it (`checkOf`), and shows a failed line of its own voucher on another identity's entry, at least the entry's fee, inside Settlement's claim window. One open report per entry (`openOn`). The line is checked against `voucherDigest`, the agent's grant (`termsFor`, its expiry and `revokedAt`) and `lineLeaf`; nothing is claimed or charged (R4.34, R8.36). `FALSE_REPORT_SLASH_BPS` of the exit leaves the reporter's bond at filing (`LeanSettlement.holdBreakRisk`) and is held here: so the reporter can't release it first and a void never waits on it |
-| `voidBreak(id, v, sig, line, proof)` | anyone | a passed counting line on the entry, of a voucher epoch no earlier than the report's, paid by an identity other than the entry's contributor, already claimed in Settlement (`spentLine`: a call that paid) for at least the entry's fee when the report was filed, within `VOID_WINDOW` of the report: the report is void, final, and its risk is burned (R8.37). Past the window the same line lifts it and its risk goes back to the reporter |
+| `voidBreak(id, v, sig, line, proof)` | anyone | a passed counting line on the entry, of a voucher epoch no earlier than the report's, paid by an identity other than the entry's contributor, already claimed in Settlement (`spentLine`: a call that paid) for at least the entry's fee when the report was filed, within `VOID_WINDOW` of the report: the report is void, final, and its risk is burned (R8.37), with as much again of the caller's own UNB (`VOID_MATCH_BPS` 10,000, owner-tunable: approve `Breaks` first), so a void costs its caller at least what the reporter loses. Past the window the same line lifts it, burns nothing and its risk goes back to the reporter |
 | `returnRisk(id)` | anyone | once `VOID_WINDOW` has passed with the report not void, sends what it put at risk back to its reporter |
 | `confirm(id, v, sig, line, proof)` | a poster | its own failed counting line on the entry, while the report is not void (`confirmedBy`, R8.38) |
 | `standing(id)`, `breakOf(id)`, `openOn(entry)` | anyone | what clients demote by (R5.23) |
@@ -1047,6 +1047,7 @@ deployment). [MIGRATION.md](MIGRATION.md) has the detail.
 | Finding | Rule now | Test |
 |---|---|---|
 | Unlinked-wallet early weight | earned stake weighs early only when its source added paid use: a contributor whose entry served a counting line on the route in the same transaction, and none that added no paid use; bounty builder parts, servers' shares and `stakeHeld` stake at par (`RouteStakes.stakeFor`, `_source`) | `test_a_bounty_from_a_wallet_the_chain_cannot_link_builds_at_par`, `test_earned_stake_from_a_line_that_added_no_paid_use_weighs_at_par`, `test_withheld_usdc_that_waited_is_staked_at_par` |
+| Voids cheap for the contributor | a void burns the reporter's risk only by burning as much of its caller's own UNB (`Breaks.VOID_MATCH_BPS` = 100%); `FALSE_REPORT_SLASH_BPS` = 0, or a risk that rounds to zero, is refused | `test_a_void_costs_its_caller_what_it_burns_of_the_reporter`, `test_a_report_always_puts_something_at_risk` |
 
 ### The 2026-11-02 audit fixes
 

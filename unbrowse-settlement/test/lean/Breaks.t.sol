@@ -18,6 +18,8 @@ contract BreaksTest is BountiesBase {
     function setUp() public override {
         super.setUp();
         k = b.breaks();
+        unb.faucet(address(this), 1_000_000 ether);
+        unb.approve(address(k), type(uint256).max);
     }
 
     // ─────────────────────────────────────────── helpers
@@ -72,6 +74,8 @@ contract BreaksTest is BountiesBase {
         k.reportBreak(x.v, x.sig, x.line, new bytes32[](0));
     }
 
+    /// The test contract voids, holding (from `setUp`) and approving the UNB a void burns of its caller's own
+    /// (`VOID_MATCH_BPS`).
     function _void(uint256 brk, Paid memory x) internal {
         k.voidBreak(brk, x.v, x.sig, x.line, new bytes32[](0));
     }
@@ -159,9 +163,40 @@ contract BreaksTest is BountiesBase {
         assertEq(unb.balanceOf(address(k)), risk);
         _void(brk, _pass(poster, ENTRY_A));
         assertEq(unb.balanceOf(address(k)), 0);
-        assertEq(supply - unb.totalSupply(), risk, "burned");
+        assertEq(supply - unb.totalSupply(), 2 * risk, "burned, with as much of the voider's own");
         assertEq(k.breakOf(brk).risk, 0);
         assertEq(s.filledOf(stranger), EXIT - risk);
+    }
+
+    /// A void burns what the report had at risk only by burning as much of its caller's own UNB: the contributor that
+    /// pays its own entry through a wallet the chain can't link (a cheap passed line) can't burn an honest reporter's
+    /// risk for less than the risk. Without the approval the void doesn't happen.
+    function test_a_void_costs_its_caller_what_it_burns_of_the_reporter() public {
+        uint256 brk = _report();
+        uint256 risk = k.breakOf(brk).risk;
+        Paid memory x = _pass(poster, ENTRY_A);
+        address voider = makeAddr("voider");
+        vm.prank(voider);
+        vm.expectRevert();
+        k.voidBreak(brk, x.v, x.sig, x.line, new bytes32[](0));
+        assertEq(k.openOn(ENTRY_A), brk, "still standing");
+        unb.faucet(voider, risk);
+        vm.prank(voider);
+        unb.approve(address(k), risk);
+        uint256 supply = unb.totalSupply();
+        vm.prank(voider);
+        k.voidBreak(brk, x.v, x.sig, x.line, new bytes32[](0));
+        assertTrue(k.breakOf(brk).voided);
+        assertEq(unb.balanceOf(voider), 0, "the voider burned as much as the reporter lost");
+        assertEq(supply - unb.totalSupply(), 2 * risk, "both burned");
+    }
+
+    /// A report always risks something: the share is not zero (the constructor refuses zero), and a dust exit is refused.
+    function test_a_report_always_puts_something_at_risk() public {
+        assertGt(k.FALSE_REPORT_SLASH_BPS(), 0);
+        assertGe(k.VOID_MATCH_BPS(), 10_000);
+        uint256 brk = _report();
+        assertGt(k.breakOf(brk).risk, 0);
     }
 
     /// The reporter can't take its risk back before a void: what is at risk left its cooling stake when it filed, so
