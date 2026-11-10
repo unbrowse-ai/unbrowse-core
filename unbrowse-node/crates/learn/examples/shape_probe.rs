@@ -1,56 +1,53 @@
-//! Two shapes, one site, same address: what a site answers a plain client and a Chrome-profiled one.
+//! One request, two shapes: what a site answers the Chrome-profiled transport and the plain one.
 //!
-//! The node's calls go out over the Chrome-profiled transport. A site that refuses that shape while letting a plain
-//! client through is not refusing the request — it is distrusting the fingerprint. Measured, not inferred: the same
-//! GET (and the same POST) from both transports, with the status and the first words of each answer.
+//! Both carry the same request the walk shows (method, address, headers, body); only the TLS/HTTP-2 shape under them
+//! differs. A site that refuses the emulated browser and answers a plain client is asking for a shape, not a browser —
+//! and the plain shape is one the node already has. Measured on ieeexplore.ieee.org, 2026-11-11.
+//!
+//! The third line is the same POST with the header set a route keeps from that walk, in the order the capture lists it:
+//! the walk's own client hints and `x-security-request` ride along, which is what a replay sends.
 
 use unbrowse_learn::http::ChromeFetch;
 use unbrowse_learn::replay::{Fetch, HttpFetch, Request};
 
-fn ask<F: Fetch>(label: &str, fetch: &mut F, method: &str, url: &str, body: Option<&str>) {
-    let req = Request {
-        method: method.into(),
-        url: url.parse().unwrap(),
-        headers: vec![
-            ("accept".into(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".into()),
-            ("accept-language".into(), "en-US,en;q=0.9".into()),
-            ("sec-fetch-dest".into(), "document".into()),
-            ("sec-fetch-mode".into(), "navigate".into()),
-            ("sec-fetch-site".into(), "none".into()),
-            ("upgrade-insecure-requests".into(), "1".into()),
-        ],
-        body: body.map(|b| b.as_bytes().to_vec()),
-        exchange: 0,
-    };
-    match fetch.fetch(&req) {
+fn ask<F: Fetch>(label: &str, fetch: &mut F, req: &Request) {
+    match fetch.fetch(req) {
         Ok(ex) => {
             let text = ex.response_body.as_deref().unwrap_or("");
-            let words: String = text.chars().filter(|c| !c.is_whitespace()).take(90).collect();
-            println!("{label}: {} {} bytes {} :: {}", ex.status, method, text.len(), words);
+            let words: String = text.chars().filter(|c| !c.is_whitespace()).take(60).collect();
+            println!("{label}: {} {} bytes :: {}", ex.status, text.len(), words);
         }
-        Err(e) => println!("{label}: {method} failed: {e}"),
+        Err(e) => println!("{label}: failed: {e}"),
+    }
+}
+
+fn search(headers: Vec<(&str, &str)>) -> Request {
+    let body = r#"{"queryText":"photonics","highlight":true,"returnFacets":["ALL"],"returnType":"SEARCH"}"#;
+    Request {
+        method: "POST".into(),
+        url: "https://ieeexplore.ieee.org/rest/search".parse().unwrap(),
+        headers: headers.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        body: Some(body.as_bytes().to_vec()),
+        exchange: 0,
     }
 }
 
 fn main() {
-    let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+    let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
     let mut plain = HttpFetch::new().unwrap();
     let mut chrome = ChromeFetch::new().unwrap().with_identity(ua);
-    for url in [
-        "https://www.aljazeera.com/search/gaza",
-        "https://www.loc.gov/search/?q=jazz",
-        "https://www.ebay.de/sch/i.html?_nkw=fahrrad",
-    ] {
-        println!("== {url}");
-        ask("  plain ", &mut plain, "GET", url, None);
-        ask("  chrome", &mut chrome, "GET", url, None);
-    }
-    println!("== https://ieeexplore.ieee.org/rest/search");
-    let body = r#"{"queryText":"antenna","highlight":true,"returnFacets":["ALL"],"returnType":"SEARCH","matchPubs":true,"rowsPerPage":"25"}"#;
-    for (label, f) in [("  plain ", 0), ("  chrome", 1)] {
-        match f {
-            0 => ask(label, &mut plain, "POST", "https://ieeexplore.ieee.org/rest/search", Some(body)),
-            _ => ask(label, &mut chrome, "POST", "https://ieeexplore.ieee.org/rest/search", Some(body)),
-        }
-    }
+    // The page's own call as the walk read it, in the capture's order.
+    let walked: Vec<(&str, &str)> = vec![
+        ("sec-ch-ua-platform", "\"macOS\""),
+        ("referer", "https://ieeexplore.ieee.org/search/searchresult.jsp?queryText=antenna"),
+        ("accept-language", "en-US,en;q=0.9"),
+        ("sec-ch-ua", "\"Chromium\";v=\"155\", \"Not(A:Brand\";v=\"24\""),
+        ("sec-ch-ua-mobile", "?0"),
+        ("accept", "application/json, text/plain, */*"),
+        ("x-security-request", "required"),
+        ("content-type", "application/json"),
+        ("origin", "https://ieeexplore.ieee.org"),
+    ];
+    ask("walked-chrome", &mut chrome, &search(walked.clone()));
+    ask("walked-plain ", &mut plain, &search(walked));
 }
