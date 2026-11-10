@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {BountiesBase} from "./Bounties.t.sol";
 import {Domains} from "../../src/lean/Domains.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// R4.15 item 2: a witness's own counted stake is checked again at the draw. A seat drawn for a wallet whose stake is off
 /// its routes can't be answered, and a round short of a majority burns its requester's deposit.
@@ -193,5 +194,34 @@ contract DomainWitnessesTest is BountiesBase {
             assertEq(pair, 1, "one payer's keys, one seat");
             vm.revertToState(snap);
         }
+    }
+
+    /// A witness the token won't pay (its issuer blocks the wallet) can't keep the round from ending: its fee burns and
+    /// the round settles. A transfer that reverted used to revert `settle` for good, holding the binding, the deposit
+    /// and every answer deposit with it.
+    function test_a_recipient_that_cannot_be_paid_never_wedges_a_round() public {
+        _enlist(5);
+        uint256 rid = _request();
+        (,,,, Domains.State st0,,,, address[5] memory drawn,,,,,) = d.roundOf(rid);
+        assertEq(uint8(st0), uint8(Domains.State.Drawn));
+        for (uint256 i; i < 5; ++i) {
+            uint256 j;
+            while (ws[j] != drawn[i]) ++j;
+            bytes32 c = d.commitment(rid, drawn[i], asker, bytes32(i));
+            vm.prank(drawn[i]);
+            d.commit(rid, c, _route(j));
+        }
+        for (uint256 i; i < 5; ++i) {
+            vm.prank(drawn[i]);
+            d.reveal(rid, asker, bytes32(i));
+        }
+        uint256 fee = d.witnessFee();
+        assertGt(fee, 0);
+        vm.mockCallRevert(address(usdc), abi.encodeWithSelector(IERC20.transfer.selector, drawn[0], fee), "blocked");
+        uint256 buffer = s.burnBuffer();
+        d.settle(rid);
+        (,,,, Domains.State state,,,,,,,,,) = d.roundOf(rid);
+        assertEq(uint8(state), uint8(Domains.State.Done), "the round ends");
+        assertEq(s.burnBuffer() - buffer, fee, "the fee it couldn't pay burns");
     }
 }

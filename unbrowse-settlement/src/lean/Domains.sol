@@ -956,10 +956,10 @@ contract Domains is ReentrancyGuard {
         if (!r.recheck) {
             openOf[r.domain] = 0;
             if (o == Outcome.Failed || o == Outcome.Expired) _burnUsdc(usdc, left);
-            else if (left != 0) usdc.safeTransfer(r.by, left);
+            else _payUsdc(usdc, r.by, left);
         } else {
             // The fees the challenger put up and its witnesses didn't take go back to it, whatever the outcome.
-            if (left != 0) usdc.safeTransfer(r.by, left);
+            _payUsdc(usdc, r.by, left);
             IERC20 unb = _unb();
             uint256 d = r.unbIn;
             Round storage first = _rounds[r.link];
@@ -985,7 +985,7 @@ contract Domains is ReentrancyGuard {
         if (fee == 0) return 0;
         for (uint256 i; i < WITNESSES; ++i) {
             if (r.revealed & (1 << i) == 0 || paid + fee > r.deposit) continue;
-            usdc.safeTransfer(r.witnesses[i], fee);
+            _payUsdc(usdc, r.witnesses[i], fee);
             paid += fee;
         }
     }
@@ -1016,6 +1016,13 @@ contract Domains is ReentrancyGuard {
         uint256 toChallenger = taken * REPORTER_BPS / BPS;
         if (toChallenger != 0) unb.safeTransfer(r.by, toChallenger);
         _burn(unb, taken - toChallenger);
+    }
+
+    /// @dev Pays `amount` USDC out of a round to `to`; one the token won't send there (a wallet its issuer blocks) burns
+    ///      instead. Whether a payment out of a round can be made never decides whether the round can end: a round
+    ///      that can't end holds its domain's binding, escrow and every witness's answer deposit with it.
+    function _payUsdc(IERC20 usdc, address to, uint256 amount) private {
+        if (amount != 0 && !usdc.trySafeTransfer(to, amount)) _burnUsdc(usdc, amount);
     }
 
     /// @dev Burns `amount` USDC: it joins Settlement's burn buffer, which buys UNB and burns it (R4.6).
