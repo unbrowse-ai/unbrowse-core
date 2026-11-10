@@ -35,6 +35,9 @@ pub struct Proven {
     pub cost: Option<U256>,
     pub block: u64,
     pub block_hash: B256,
+    /// Whether the checkpoint its block is anchored by was stood behind by more than the node's one RPC
+    /// (`anchor::Witness::agrees`): what a once-only write's outcome and a gas refund need. Set by `prove_on`.
+    pub agreed: bool,
 }
 
 /// The rule, on values already read: whether `header`, `txs` and `receipts`, as an RPC gave them, are the block
@@ -56,7 +59,7 @@ pub fn prove(header: &alloy::consensus::Header, claimed: B256, txs: &[TxEnvelope
     let gas_used = receipts[at].cumulative_gas_used().checked_sub(before).ok_or("the block's receipts count gas backwards")?;
     let base = u128::from(header.base_fee_per_gas.unwrap_or(0));
     let cost = signed.map(|(max_fee, tip)| U256::from(gas_used) * U256::from(max_fee.min(base.saturating_add(tip))));
-    Ok(Proven { ran: receipts[at].status(), gas_used, cost, block: header.number, block_hash: claimed })
+    Ok(Proven { ran: receipts[at].status(), gas_used, cost, block: header.number, block_hash: claimed, agreed: false })
 }
 
 /// Whether this chain's headers rehash here, by the chain the node signs on: learned from a block of the chain the first
@@ -190,10 +193,10 @@ pub async fn prove_on<P: Provider>(p: &P, ours: B256, number: u64, signed: Optio
     // A block that holds the write is not yet the chain's: it must be on the finalized chain the node has followed
     // itself, header by header (`anchor`).
     let followed = crate::anchor::advance(chain).await?;
-    if !crate::anchor::anchored(&followed, number, proven.block_hash, &crate::anchor::FromRpc(url)).await? {
+    let Some(agreed) = crate::anchor::anchored_at(&followed.anchored, number, proven.block_hash, &crate::anchor::FromRpc(url)).await? else {
         return Ok(Inclusion::Unprovable(format!("block {number} isn't on the finalized chain the node has followed (before it began, in a gap it couldn't link, or not final yet)")));
-    }
-    Ok(Inclusion::Proven(proven))
+    };
+    Ok(Inclusion::Proven(Proven { agreed, ..proven }))
 }
 
 /// The fee `tx` was signed at: its most a unit and its tip, for a write of the node's own.
