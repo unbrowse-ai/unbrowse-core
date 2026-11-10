@@ -1149,7 +1149,19 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
     }
     // A header value seen once with no source (a bearer token the page held) is the session's: the jar keeps it,
     // beside the cookies, and the route on disk only names it.
-    let held = unbrowse_learn::graph::session_headers(&mut graph, walked);
+    let mut held = unbrowse_learn::graph::session_headers(&mut graph, walked);
+    // What the page kept in its storage under the same name a call sends: the session's too. The walk's storages are
+    // beside the session, written where the browser was read; the jar takes the values (a route stores no storage).
+    let host = url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    let stored: unbrowse_learn::sandbox::Storage = store::read_json(&unbrowse_learn::client::storage_path(&store::jars_dir(), &host), &unbrowse_files::JAR);
+    if !stored.local.is_empty() || !stored.session.is_empty() {
+        held.extend(unbrowse_learn::graph::session_storage(&mut graph, &stored));
+    }
+    // What the walk saw twice, the same, needed no source: the call's own setting. What differs between the sightings
+    // is what the page computes per call, and stays for a producer.
+    if let Some(again) = repeat_of(trace, &target) {
+        settle_repeats(&mut graph, &again);
+    }
     graph.page_origin = unbrowse_learn::graph::origin_of(root);
     let jar = unbrowse_learn::client::jar_name(&graph);
     // One address can answer many operations (a GraphQL endpoint): the body's values that name the operation are part
@@ -1384,6 +1396,36 @@ fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exch
     }
     let readings = unbrowse_learn::paging::read(&first, &repeats[1..], &asked);
     (first, readings)
+}
+
+/// The walk's other sighting of this call: the same call asked again (the next page, a reload), with an address or body
+/// that differs. `None` when the walk asked it once.
+fn repeat_of(trace: &unbrowse_learn::Trace, target: &unbrowse_learn::Exchange) -> Option<unbrowse_learn::Exchange> {
+    let asked: Vec<&str> = trace.inputs.iter().map(|i| i.value.as_str()).filter(|v| !v.is_empty() && !unbrowse_learn::slots::bound_by_key(v)).collect();
+    trace
+        .exchanges
+        .iter()
+        .filter(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path())
+        .filter(|e| same_operation(e, target, &asked))
+        .filter(|e| e.url != target.url || e.request_body != target.request_body)
+        .filter(|e| e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty()))
+        .next()
+        .cloned()
+}
+
+/// A value the walk saw once with no source, and saw again the same on another page of the same call, is that call's
+/// setting — a locale, a location — not a signature: the site's own code sent it for a different page. What changes
+/// between the two sightings stays the page's to compute.
+fn settle_repeats(graph: &mut unbrowse_learn::Graph, again: &unbrowse_learn::Exchange) {
+    let there = unbrowse_learn::slots::slots(again);
+    let Some(step) = graph.steps.last_mut() else { return };
+    for f in step.fields.iter_mut() {
+        let unbrowse_learn::Class::Unconfirmed { value } = &f.class else { continue };
+        let Some(s) = there.iter().find(|s| s.loc == f.loc) else { continue };
+        if &s.value == value {
+            f.class = unbrowse_learn::Class::Constant { value: value.clone(), origin: None };
+        }
+    }
 }
 
 fn words(s: &str) -> Vec<String> {
@@ -4626,6 +4668,35 @@ mod tests {
             "the call asks for the path's value: {:?}",
             step.fields
         );
+    }
+
+    /// A value the walk saw on two pages of the same call, the same both times, is the call's setting: no producer is
+    /// needed for it. One that differs between the pages is the page's to compute per call — a signature.
+    #[test]
+    fn a_value_the_same_on_two_pages_is_the_calls_setting() {
+        let call = |page: &str, loc: &str, sig: &str| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(&format!("https://shop.example/api/search?page={page}")).unwrap(),
+            request_headers: vec![("x-loc".into(), loc.into()), ("x-sig".into(), sig.into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"results":[{"id":"1","name":"a"},{"id":"2","name":"b"}]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        let first = call("1", "en-GB-7", "aaaa1111");
+        let again = call("2", "en-GB-7", "bbbb2222");
+        let trace = Trace { exchanges: vec![first.clone()], inputs: walk_inputs("https://shop.example/search", &[]) };
+        let mut graph = unbrowse_learn::build(&[trace], |e| e.url == first.url).expect("a graph");
+        settle_repeats(&mut graph, &again);
+        let class = |name: &str| graph.steps.last().unwrap().fields.iter().find(|f| matches!(&f.loc, unbrowse_learn::slots::Loc::Header(h) if h == name)).map(|f| f.class.clone()).expect("the header");
+        assert!(matches!(class("x-loc"), unbrowse_learn::Class::Constant { .. }), "the same on both pages: {:?}", class("x-loc"));
+        assert!(matches!(class("x-sig"), unbrowse_learn::Class::Unconfirmed { .. }), "changed between pages, so the page's: {:?}", class("x-sig"));
+
+        let trace = Trace { exchanges: vec![first.clone(), again.clone()], inputs: Vec::new() };
+        assert!(repeat_of(&trace, &first).is_some(), "the walk asked the same call twice");
     }
 
     fn walked(method: &str, url: &str, body: &str, doc: bool) -> Exchange {
