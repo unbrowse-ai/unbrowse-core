@@ -78,8 +78,8 @@ What this accepts, and what is still open:
   of a UNB unit for a stake, and five UNB units of collateral for a sale (the market cap never rises on a sale). The
   random runs found rises above one unit and none at five; that this is all rounding is not proven.
 
-`all_invariants` is eighteen invariants. There are 38 scenario tests: the 21 of the first round on `coins_before`, and
-17 (`n_`) on `coins_current`, `coins_small_net`, `coins_weighted`, `coins_bounty_dev_buy` and `coins_all_buy` (the
+`all_invariants` is eighteen invariants. There are 41 scenario tests: the 21 of the first round on `coins_before`, and
+20 (`n_`) on `coins_current`, `coins_small_net`, `coins_weighted`, `coins_bounty_dev_buy` and `coins_all_buy` (the
 design with the whole share buying).
 
 ### The fix overtakes the broken route
@@ -121,6 +121,31 @@ Four scenarios state what it does:
 
 The majority holder is the accepted cost of a rank with no identity weight: rank is what is locked. What the model
 shows is that the rank is all it buys.
+
+### The pick, and buying rank on a working copy (finding F18, open)
+
+The pick (`rank.pick`) is modelled in scenarios only, as its expected value: of ten paid lines a day for the route,
+each entry gets its share by rank that day. b1 is the base case (the lister's 300 staked, one user). A1 has `x` UNB
+and either lists a working near copy b1n, launches it with `x` and stakes (one line from S checks it), or pays one line
+on b1, buys `x` of b1's coin and stakes that. After 16 days (160 lines), in USDC units of worth gained (USDC held and
+owed, UNB, coins at their sale value):
+
+| A1's `x` | A1 copying | A1 backing b1 | Lister, A1 copying | Lister, A1 backing | Copy's lines of 160 |
+|---|---|---|---|---|---|
+| nothing | | | 2,806 | 2,806 | 0 |
+| 30 (a tenth of the lister's stake) | 308 | 474 | 1,991 | 2,821 | 49 |
+| 300 | 1,196 | 1,834 | 1,684 | 2,855 | 67 |
+| 1,000 | 3,303 | 3,906 | 1,154 | 2,957 | 97 |
+| 3,000 | 6,167 | 6,166 | 667 | 3,353 | 124 |
+| 10,000 | 7,709 | 4,030 | 324 | 6,699 | 143 |
+
+Up to about three times the lister's stake, backing the original pays its backer more than copying, and the lister
+gains (`n_backing_a_working_route_pays_more_than_copying_it`). At ten times they tie, and beyond it copying wins
+(`n_open_a_copy_with_thirty_times_the_stake_beats_backing`): buying that much of the original climbs its curve, while a
+copy starts a curve of its own from the bottom. The copier's worth includes the server share it earns by serving (5 a
+line). Users are served either way and lose nothing; the loser is the first lister, who keeps an eighth of its income
+against the largest copier. A copy and a fix are the same act (a new body with its own coin), so a rule against one
+is a rule against the other. This is open: nothing in the design stops it, and no fix has been modelled.
 
 ## Files
 
