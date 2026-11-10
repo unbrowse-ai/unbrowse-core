@@ -90,9 +90,10 @@ is why the token is never sent at all. Every request must also name the node's o
 
 `unbrowse agent bearer on` lets the node take a token sent as a plain `Authorization: Bearer` header, from a client of a
 release before signed requests (an MCP client set up with that header), and `unbrowse agent bearer off` stops it; turning
-it on asks the owner first. A new install has it off. A node upgraded from a release before signed requests has it on
-(its agents were set up to send one), until the owner turns it off; `unbrowse connect` sets Claude Code up again
-without one. What still sends a bearer token: an MCP config an earlier `unbrowse connect`, `agent new` setup or the
+it on asks the owner first. Every node has it off, new or upgraded: an agent still set up to send a bearer token is
+refused with a 401 that says what to do (run `unbrowse connect` again, which sets Claude Code up with `unb mcp`; give
+another MCP client `unb mcp`; use the SDK or `unb` in a script). Turn it on only for a client that can't be changed.
+What can still send a bearer token: an MCP config an earlier `unbrowse connect`, `agent new` setup or the
 docs set up with an `Authorization` header, a script of the owner's that sends one, and this repository's own test
 harnesses (`test-banks/popular-sites/scratch-node.sh` and the Antithesis setup write the setting on for their scratch
 nodes).
