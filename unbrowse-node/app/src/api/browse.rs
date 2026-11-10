@@ -336,56 +336,75 @@ pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: O
     }
 }
 
-/// A card fill is individually approved. The browser does not expose a generic, trustworthy binding between page text
-/// and the charge sent by a later checkout action, so limits cannot authorize a fill from a caller-stated number.
+/// The owner's yes to paying with `card` on the checkout page the agent's tab shows, asked once per page: one yes
+/// covers the card's fields in that document (`browse::card_approved_here`), so a checkout asks once, not once a field.
+/// The yes is bound to the document and to a digest of its form (`browse::checkout_form`), read before the owner is
+/// asked and again after: a page that loaded again, or whose fields changed while they decided, asks again. From
+/// before the form is read until the yes lapses, the tab is locked to the agent (`browse::lock_for_a_card`), and once
+/// the card is in, the page is the owner's to submit.
 async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, card: &vault::CardRef) -> Result<(), Fail> {
-    let (named, args2, session2) = (site.trim().to_string(), args.to_vec(), session.to_string());
+    let (named, args2, session2, label) = (site.trim().to_string(), args.to_vec(), session.to_string(), card.label.clone());
     let locked = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let locked2 = locked.clone();
-    let asked = tokio::task::spawn_blocking(move || -> Result<(String, String, String, String), String> {
+    let asked = tokio::task::spawn_blocking(move || -> Result<Option<Checkout>, String> {
         let browser = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
-        // From before the page is read until the approval lapses, nothing an agent sends changes or submits this tab's
+        let (on, page) = crate::browse::checkout_site(&browser, &session2)?;
+        let document = crate::browse::checkout_document(&browser, &session2)?;
+        // The owner already said yes to this card on this very page: its other fields ask nothing.
+        if crate::browse::card_approved_here(&on, &label, &session2, &document) {
+            return Ok(None);
+        }
+        // From before the form is read until the yes lapses, nothing an agent sends changes or submits this tab's
         // page: a request sent while the owner decides can't change what they are shown, nor one sent after.
         crate::browse::lock_for_a_card(&browser, &session2, store::now() + crate::hands::ASK_WAIT + 60);
         *locked2.lock().unwrap_or_else(|e| e.into_inner()) = Some(browser.clone());
-        let (on, page) = crate::browse::checkout_site(&browser, &session2)?;
-        let checkout = crate::browse::checkout_fingerprint(&browser, &session2)?;
+        let form = crate::browse::checkout_form(&browser, &session2)?;
         // The owner's window shows the checkout of the session asking.
         crate::browse::to_front(&browser, &session2);
-        Ok((browser, on, page, checkout))
+        Ok(Some(Checkout { browser, on, page, document, form }))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
     .and_then(|r| r.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e)));
     let held = locked.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let approved = match asked {
-        Ok(asked) => ask_and_check(node, a, args, session, card, asked).await,
+        Ok(None) => return Ok(()),
+        Ok(Some(checkout)) => ask_and_check(node, a, session, card, checkout).await,
         Err(e) => Err(e),
     };
-    // No approval: the tab is the agent's again. An approval keeps it locked for as long as it lives.
+    // No yes: the tab is the agent's again. A yes keeps it locked for as long as it lives.
     if let (Err(_), Some(browser)) = (&approved, held) {
         crate::browse::unlock_card(&browser, session);
     }
     approved
 }
 
-/// The owner's answer on the checkout `asked` read, and the check that the page is still the one they were shown.
-async fn ask_and_check(node: &Arc<Node>, a: &Agent, args: &[String], session: &str, card: &vault::CardRef, asked: (String, String, String, String)) -> Result<(), Fail> {
-    let (browser, on, page, checkout) = asked;
+/// The checkout page a card approval is asked for, as it read before the owner was asked.
+struct Checkout {
+    browser: String,
+    on: String,
+    page: String,
+    document: String,
+    form: String,
+}
+
+/// The owner's answer on `checkout`, and the check that the page is still the one they were shown.
+async fn ask_and_check(node: &Arc<Node>, a: &Agent, session: &str, card: &vault::CardRef, checkout: Checkout) -> Result<(), Fail> {
     let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    let over = Some("the amount and currency are not bound to the charge sent by the page; check the live checkout".into());
-    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new(), over }).await?;
-    let (browser2, session2) = (browser.clone(), session.to_string());
+    let over = Some("one yes covers this card's fields on this page; once it is in, the agent can't change the order or send it, and the page is yours to check and submit".into());
+    ask_to_pay(node, a, &checkout.browser, Some(session), crate::hands::Pay { card: shown, merchant: checkout.on.clone(), route: None, inputs: Vec::new(), over }).await?;
+    let (browser2, session2) = (checkout.browser.clone(), session.to_string());
     let after = tokio::task::spawn_blocking(move || {
         let (on_after, page_after) = crate::browse::checkout_site(&browser2, &session2)?;
-        let fingerprint = crate::browse::checkout_fingerprint(&browser2, &session2)?;
-        Ok::<_, String>((on_after, page_after, fingerprint))
+        let document = crate::browse::checkout_document(&browser2, &session2)?;
+        let form = crate::browse::checkout_form(&browser2, &session2)?;
+        Ok::<_, String>((on_after, page_after, document, form))
     }).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(|e| (StatusCode::CONFLICT, e))?;
-    if after.0 != on || after.1 != page || after.2 != checkout {
-        return Err((StatusCode::CONFLICT, "checkout changed while approval was pending; ask the owner again".into()));
+    if after != (checkout.on.clone(), checkout.page.clone(), checkout.document.clone(), checkout.form.clone()) {
+        return Err((StatusCode::CONFLICT, "the checkout changed while the owner decided (it loaded again, or a field changed): ask them again".into()));
     }
-    crate::browse::approve_card_fill(&on, &card.label, session, &page, &checkout, &args[1], card.field);
-    crate::browse::lock_for_a_card(&browser, session, store::now() + crate::browse::CARD_APPROVAL_LIFE);
+    crate::browse::approve_card(&checkout.on, &card.label, session, &checkout.document, &checkout.form);
+    crate::browse::lock_for_a_card(&checkout.browser, session, store::now() + crate::browse::CARD_APPROVAL_LIFE);
     Ok(())
 }
 
