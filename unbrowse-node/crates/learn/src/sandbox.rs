@@ -47,30 +47,655 @@ fn script_ms() -> u64 {
 /// The scripts a walk captured, in the order the page loaded them: (url, body).
 pub type Bundle = Vec<(String, String)>;
 
+/// The host side of a run: the only code that holds the runtime's own objects. It builds the realm the shim and the
+/// page run in and hands the shim a few functions that take and give back plain values ([`PRELUDE`]).
+const BOOT: &str = r#"'use strict';
+// The host side of the sandbox, the only code here that holds the runtime's own objects. It reads the files it was
+// started with, builds a realm that holds nothing of the runtime's (`DONT_CONTEXTIFY`: a fresh global, its own
+// builtins), and runs the shim there, handing it a handful of functions that take and give back only strings,
+// numbers and the realm's own values. Nothing the page can reach leads back here: every error a host function would
+// throw is re-made in the realm before it crosses, and nothing host-made is ever returned.
+const fs = require('fs');
+const vm = require('vm');
+const nodeCrypto = require('crypto');
+const [shimPath, specPath, inputPath] = process.argv.slice(2);
+const shimText = fs.readFileSync(shimPath, 'utf8');
+const specText = fs.readFileSync(specPath, 'utf8');
+const inputText = fs.readFileSync(inputPath, 'utf8');
+let debug = false;
+try { debug = !!JSON.parse(specText).debug; } catch (e) {}
+const OUT_MAX = 64 << 20;
+const line = (v) => { try { process.stdout.write(JSON.stringify(v) + '\n'); } catch (e) {} };
+const noImport = () => { throw realmError('Error', 'import() is not available in the sandbox'); };
+const realm = vm.createContext(vm.constants.DONT_CONTEXTIFY, { importModuleDynamically: async () => noImport() });
+const Made = {};
+for (const n of ['Error', 'TypeError', 'SyntaxError', 'RangeError', 'Promise']) Made[n] = vm.runInContext(n, realm);
+function realmError(name, message, stack) {
+  const C = Made[name] || Made.Error;
+  const e = new C(String(message));
+  if (stack) { try { e.stack = String(stack); } catch (x) {} }
+  return e;
+}
+// A value thrown inside a host function is the runtime's own when it is one of its objects: it is re-made in the realm
+// from its words alone. A value the page or the shim threw is theirs already, and goes back as it came.
+function inRealm(e) {
+  if (e !== null && (typeof e === 'object' || typeof e === 'function') && e instanceof Object) {
+    let name = 'Error', message = '', stack = '';
+    try { name = String(e.name || 'Error'); } catch (x) {}
+    try { message = String(e.message || ''); } catch (x) {}
+    try { stack = String(e.stack || ''); } catch (x) {}
+    return realmError(name, message, stack);
+  }
+  return e;
+}
+const guard = (f) => function () { try { return f.apply(undefined, arguments); } catch (e) { throw inRealm(e); } };
+const handlers = { uncaughtException: null, unhandledRejection: null };
+process.on('uncaughtException', (e) => { const f = handlers.uncaughtException; if (typeof f === 'function') { try { f(inRealm(e)); } catch (x) {} } });
+process.on('unhandledRejection', (e) => { const f = handlers.unhandledRejection; if (typeof f === 'function') { try { f(inRealm(e)); } catch (x) {} } });
+let out = '';
+const timers = new Map();
+let timerIds = 0;
+const contexts = new WeakSet();
+const modules = new Map();
+let moduleIds = 0;
+const moduleOf = (w) => { let id = 0; try { id = Number(w && w._ubModule); } catch (e) {} return modules.get(id); };
+const pending = new Map();
+let netIds = 0;
+let inbuf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => {
+  inbuf += d;
+  let i;
+  while ((i = inbuf.indexOf('\n')) >= 0) {
+    const text = inbuf.slice(0, i);
+    inbuf = inbuf.slice(i + 1);
+    let id = 0;
+    try { id = Number(JSON.parse(text).id); } catch (e) {}
+    const cb = pending.get(id);
+    if (cb) { pending.delete(id); try { cb(text); } catch (e) { const f = handlers.uncaughtException; if (typeof f === 'function') { try { f(inRealm(e)); } catch (x) {} } } }
+  }
+});
+process.stdin.on('error', () => {});
+const keyTable = new Map();
+let keyIds = 0;
+const fromWire = (v) => {
+  if (Array.isArray(v)) return v.map(fromWire);
+  if (v && typeof v === 'object') {
+    if (typeof v.$b === 'string') return Buffer.from(v.$b, 'base64');
+    if (typeof v.$k === 'number') { const k = keyTable.get(v.$k); if (!k) throw new TypeError('not a key of this sandbox'); return k; }
+    const o = {};
+    for (const k of Object.keys(v)) o[k] = fromWire(v[k]);
+    return o;
+  }
+  return v;
+};
+const toWire = (v) => {
+  if (v instanceof ArrayBuffer) return { $b: Buffer.from(v).toString('base64') };
+  if (ArrayBuffer.isView(v)) return { $b: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64') };
+  if (v instanceof nodeCrypto.webcrypto.CryptoKey) {
+    const id = ++keyIds;
+    keyTable.set(id, v);
+    return { $k: id, type: v.type, extractable: v.extractable, algorithm: JSON.parse(JSON.stringify(v.algorithm, (k, x) => (ArrayBuffer.isView(x) ? Array.from(x) : x))), usages: Array.from(v.usages) };
+  }
+  if (Array.isArray(v)) return v.map(toWire);
+  if (v && typeof v === 'object') { const o = {}; for (const k of Object.keys(v)) o[k] = toWire(v[k]); return o; }
+  return v;
+};
+const URL_PARTS = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
+const urlParts = (u) => JSON.stringify(URL_PARTS.reduce((o, k) => { o[k] = u[k]; return o; }, {}));
+const H = Object.create(null);
+Object.assign(H, {
+  spec: specText,
+  input: inputText,
+  debug,
+  ready: guard(() => { line({ t: 'ready' }); }),
+  log: guard((s) => { if (debug) { try { process.stderr.write(String(s)); } catch (e) {} } }),
+  out: guard((s) => { if (out.length < OUT_MAX) out += String(s); }),
+  exit: guard(() => { line({ t: 'done', out }); process.exit(0); }),
+  on: guard((ev, f) => { if (ev in handlers) handlers[ev] = f; }),
+  timer: guard((cb, ms) => {
+    const id = ++timerIds;
+    timers.set(id, setTimeout(() => { timers.delete(id); cb(); }, Math.max(0, Math.min(Number(ms) || 0, 2147483647))));
+    return id;
+  }),
+  untimer: guard((id) => { const t = timers.get(Number(id)); if (t) { clearTimeout(t); timers.delete(Number(id)); } }),
+  contextify: guard((o) => {
+    if (contexts.has(o)) return;
+    vm.createContext(o, { importModuleDynamically: async () => noImport() });
+    contexts.add(o);
+  }),
+  run: guard((o, src, filename, timeout) => {
+    const opts = { filename: String(filename || 'evalmachine'), importModuleDynamically: async () => noImport() };
+    if (Number(timeout) > 0) opts.timeout = Number(timeout);
+    return vm.runInContext(String(src), o, opts);
+  }),
+  module: guard((src, identifier, context, initMeta, dynamic, wrapper) => {
+    const id = ++moduleIds;
+    const mod = new vm.SourceTextModule(String(src), {
+      identifier: String(identifier || ('module:' + id)),
+      context,
+      initializeImportMeta: (meta) => { if (typeof initMeta === 'function') initMeta(meta); },
+      importModuleDynamically: async (specifier) => {
+        if (typeof dynamic !== 'function') noImport();
+        let w;
+        try { w = await dynamic(String(specifier)); } catch (e) { throw inRealm(e); }
+        const m = moduleOf(w);
+        if (!m) throw realmError('Error', 'import: ' + String(specifier));
+        return m;
+      },
+    });
+    modules.set(id, mod);
+    return id;
+  }),
+  namespace: guard((id) => { const m = modules.get(Number(id)); return m ? m.namespace : undefined; }),
+  link: guard((id, resolver, ok, fail) => {
+    const m = modules.get(Number(id));
+    if (!m) { fail(realmError('Error', 'no such module')); return; }
+    m.link(async (specifier) => {
+      let w;
+      try { w = await resolver(String(specifier)); } catch (e) { throw inRealm(e); }
+      const dep = moduleOf(w);
+      if (!dep) throw realmError('Error', 'import: ' + String(specifier));
+      return dep;
+    }).then(() => ok(), (e) => fail(inRealm(e)));
+  }),
+  evaluate: guard((id, ok, fail) => {
+    const m = modules.get(Number(id));
+    if (!m) { fail(realmError('Error', 'no such module')); return; }
+    m.evaluate().then(() => ok(), (e) => fail(inRealm(e)));
+  }),
+  bridge: guard((request, cb) => {
+    const id = ++netIds;
+    pending.set(id, cb);
+    line({ t: 'net', id, req: JSON.parse(String(request)) });
+  }),
+  url: guard((input, base) => { try { return urlParts(base == null ? new URL(String(input)) : new URL(String(input), String(base))); } catch (e) { return ''; } }),
+  urlSet: guard((href, field, value) => {
+    if (['protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'href'].indexOf(String(field)) < 0) return '';
+    try { const u = new URL(String(href)); u[String(field)] = String(value); return urlParts(u); } catch (e) { return ''; }
+  }),
+  random: guard((n) => nodeCrypto.randomBytes(Math.max(0, Math.min(Number(n) || 0, 65536))).toString('base64')),
+  uuid: guard(() => nodeCrypto.randomUUID()),
+  hash: guard((alg, data, key) => {
+    try {
+      const h = key == null ? nodeCrypto.createHash(String(alg)) : nodeCrypto.createHmac(String(alg), Buffer.from(String(key), 'base64'));
+      return h.update(Buffer.from(String(data), 'base64')).digest('base64');
+    } catch (e) { return null; }
+  }),
+  subtle: guard((method, args, cb) => {
+    const m = String(method);
+    if (['digest', 'importKey', 'exportKey', 'sign', 'verify', 'encrypt', 'decrypt', 'generateKey', 'deriveBits', 'deriveKey', 'wrapKey', 'unwrapKey'].indexOf(m) < 0) { cb(false, 'NotSupportedError'); return; }
+    let p;
+    try { p = nodeCrypto.webcrypto.subtle[m](...fromWire(JSON.parse(String(args)))); } catch (e) { cb(false, String((e && e.name) || 'Error') + ': ' + String((e && e.message) || '')); return; }
+    Promise.resolve(p).then((r) => { let s; try { s = JSON.stringify(toWire(r)); } catch (e) { cb(false, 'Error: ' + String(e && e.message)); return; } cb(true, s === undefined ? 'null' : s); },
+      (e) => cb(false, String((e && e.name) || 'Error') + ': ' + String((e && e.message) || '')));
+  }),
+});
+Object.freeze(H);
+const start = vm.runInContext(shimText, realm, { filename: 'unbrowse-shim.js', importModuleDynamically: async () => noImport() });
+start(H);
+"#;
+
+/// The platform the shim and the page see, made inside their realm: the shim's first lines, before a harness.
+const PRELUDE: &str = r#"// The platform the shim and the page run on, made in this realm from plain values: a timer is a number, a URL is
+// parsed by the runtime and handed back as its parts, a hash is computed there and handed back as base64. No object
+// of the runtime's crosses; what crosses is a string, a number, or a function of this realm called back.
+const process = {
+  env: H.debug ? { UNBROWSE_SIGN_DEBUG: '1' } : {},
+  stderr: { write: (s) => { H.log(String(s)); return true; } },
+  stdout: { write: (s) => { H.out(String(s)); return true; } },
+  exit: () => H.exit(),
+  on: (ev, f) => { H.on(String(ev), f); },
+};
+const setTimeout = (f, ms, ...args) => H.timer(() => { if (typeof f === 'function') f(...args); }, ms);
+const clearTimeout = (id) => { if (typeof id === 'number') H.untimer(id); };
+const setInterval = (f, ms, ...args) => {
+  const box = { id: 0 };
+  const tick = () => { box.id = setTimeout(tick, Math.max(1, Number(ms) || 0)); if (typeof f === 'function') f(...args); };
+  box.id = setTimeout(tick, Math.max(1, Number(ms) || 0));
+  return box;
+};
+const clearInterval = (b) => { if (b && typeof b.id === 'number') H.untimer(b.id); };
+const queueMicrotask = (f) => { Promise.resolve().then(() => f()); };
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const toB64 = (bytes) => {
+  let s = '';
+  let i = 0;
+  for (; i + 2 < bytes.length; i += 3) { const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2]; s += B64[n >> 18] + B64[(n >> 12) & 63] + B64[(n >> 6) & 63] + B64[n & 63]; }
+  if (i < bytes.length) {
+    const n = (bytes[i] << 16) | ((i + 1 < bytes.length ? bytes[i + 1] : 0) << 8);
+    s += B64[n >> 18] + B64[(n >> 12) & 63] + (i + 1 < bytes.length ? B64[(n >> 6) & 63] : '=') + '=';
+  }
+  return s;
+};
+const fromB64 = (text) => {
+  const s = String(text).replace(/[\s=]/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  const out = new Uint8Array(Math.floor((s.length * 3) / 4));
+  let bits = 0, acc = 0, o = 0;
+  for (let i = 0; i < s.length; i++) {
+    const v = B64.indexOf(s[i]);
+    if (v < 0) continue;
+    acc = (acc << 6) | v; bits += 6;
+    if (bits >= 8) { bits -= 8; out[o++] = (acc >> bits) & 255; }
+  }
+  return out.subarray(0, o);
+};
+const utf8 = (str) => {
+  const s = String(str);
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    let c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      const d = s.charCodeAt(i + 1);
+      if (d >= 0xdc00 && d <= 0xdfff) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } else c = 0xfffd;
+    } else if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd;
+    if (c < 0x80) out.push(c);
+    else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+    else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+  }
+  return new Uint8Array(out);
+};
+// UTF-8 bytes as text; `rest` is a sequence a stream left unfinished, handed back for the next chunk.
+const fromUtf8 = (bytes, keep) => {
+  let s = '';
+  let i = 0;
+  const n = bytes.length;
+  while (i < n) {
+    const b = bytes[i];
+    let need = b < 0x80 ? 0 : b >= 0xf0 && b < 0xf8 ? 3 : b >= 0xe0 ? 2 : b >= 0xc0 ? 1 : -1;
+    if (need < 0) { s += '�'; i++; continue; }
+    if (i + need >= n && need > 0 && keep) return { text: s, rest: bytes.slice(i) };
+    let c = need === 0 ? b : b & (0x3f >> need);
+    let ok = true;
+    for (let k = 1; k <= need; k++) { const x = bytes[i + k]; if (x === undefined || (x & 0xc0) !== 0x80) { ok = false; break; } c = (c << 6) | (x & 63); }
+    if (!ok) { s += '�'; i++; continue; }
+    i += need + 1;
+    if (c >= 0x10000) { c -= 0x10000; s += String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 1023)); } else s += String.fromCharCode(c);
+  }
+  return { text: s, rest: null };
+};
+const bytesOf = (v) => {
+  if (v == null) return new Uint8Array(0);
+  if (v instanceof Uint8Array) return v;
+  if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (typeof v === 'object' && typeof v.byteLength === 'number' && typeof v.slice === 'function' && Object.prototype.toString.call(v) === '[object ArrayBuffer]') return new Uint8Array(v);
+  return utf8(String(v));
+};
+class TextEncoder {
+  get encoding() { return 'utf-8'; }
+  encode(s) { return utf8(s === undefined ? '' : s); }
+  encodeInto(s, dest) { const b = utf8(s); const n = Math.min(b.length, dest.length); dest.set(b.subarray(0, n)); return { read: String(s).length, written: n }; }
+}
+class TextDecoder {
+  constructor(label, opts) { const l = String(label || 'utf-8').toLowerCase(); this._latin = /latin1|iso-8859-1|windows-1252|ascii/.test(l); this._rest = null; this.fatal = !!(opts && opts.fatal); this.ignoreBOM = !!(opts && opts.ignoreBOM); }
+  get encoding() { return this._latin ? 'windows-1252' : 'utf-8'; }
+  decode(input, opts) {
+    let bytes = bytesOf(input === undefined ? new Uint8Array(0) : input);
+    if (this._latin) { let s = ''; for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]); return s; }
+    if (this._rest) { const m = new Uint8Array(this._rest.length + bytes.length); m.set(this._rest); m.set(bytes, this._rest.length); bytes = m; this._rest = null; }
+    const r = fromUtf8(bytes, !!(opts && opts.stream));
+    this._rest = r.rest;
+    let t = r.text;
+    if (!this.ignoreBOM && t.charCodeAt(0) === 0xfeff) t = t.slice(1);
+    return t;
+  }
+}
+const domError = (name, message) => { const e = new Error(String(message)); e.name = name; return e; };
+const btoa = (s) => {
+  const t = String(s);
+  const b = new Uint8Array(t.length);
+  for (let i = 0; i < t.length; i++) { const c = t.charCodeAt(i); if (c > 255) throw domError('InvalidCharacterError', 'The string to be encoded contains characters outside of the Latin1 range.'); b[i] = c; }
+  return toB64(b);
+};
+const atob = (s) => {
+  const t = String(s).replace(/[\t\n\f\r ]/g, '');
+  if (/[^A-Za-z0-9+/=]/.test(t) || t.length % 4 === 1) throw domError('InvalidCharacterError', 'The string to be decoded is not correctly encoded.');
+  const b = fromB64(t);
+  let out = '';
+  for (let i = 0; i < b.length; i++) out += String.fromCharCode(b[i]);
+  return out;
+};
+const HEX = (b) => { let s = ''; for (let i = 0; i < b.length; i++) s += (b[i] < 16 ? '0' : '') + b[i].toString(16); return s; };
+const fromHex = (s) => { const t = String(s); const out = new Uint8Array(t.length >> 1); for (let i = 0; i < out.length; i++) { const v = parseInt(t.substr(i * 2, 2), 16); if (Number.isNaN(v)) return out.subarray(0, i); out[i] = v; } return out; };
+const latin = (b) => { let s = ''; for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]); return s; };
+const fromLatin = (s) => { const t = String(s); const b = new Uint8Array(t.length); for (let i = 0; i < t.length; i++) b[i] = t.charCodeAt(i) & 255; return b; };
+const encode = (s, enc) => {
+  switch (String(enc || 'utf8').toLowerCase()) {
+    case 'hex': return fromHex(s);
+    case 'base64': case 'base64url': return fromB64(s);
+    case 'latin1': case 'binary': case 'ascii': return fromLatin(s);
+    default: return utf8(s);
+  }
+};
+const decode = (b, enc) => {
+  switch (String(enc || 'utf8').toLowerCase()) {
+    case 'hex': return HEX(b);
+    case 'base64': return toB64(b);
+    case 'base64url': return toB64(b).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    case 'latin1': case 'binary': return latin(b);
+    case 'ascii': return latin(b.map((x) => x & 127));
+    default: return fromUtf8(b, false).text;
+  }
+};
+// A byte buffer with the encodings a producer reaches for. The page's own browser has none; a generated program and a
+// copied module may.
+class Buffer extends Uint8Array {
+  static from(v, enc, len) {
+    if (typeof v === 'string') { const b = encode(v, enc); const out = new Buffer(b.length); out.set(b); return out; }
+    if (v instanceof ArrayBuffer) return new Buffer(v, enc || 0, len === undefined ? v.byteLength - (enc || 0) : len);
+    const b = Array.isArray(v) ? v : bytesOf(v);
+    const out = new Buffer(b.length);
+    for (let i = 0; i < b.length; i++) out[i] = b[i] & 255;
+    return out;
+  }
+  static alloc(n, fill) { const b = new Buffer(Math.max(0, Number(n) || 0)); if (fill !== undefined) b.fill(typeof fill === 'string' ? fill.charCodeAt(0) : fill); return b; }
+  static allocUnsafe(n) { return new Buffer(Math.max(0, Number(n) || 0)); }
+  static isBuffer(x) { return x instanceof Buffer; }
+  static byteLength(s, enc) { return typeof s === 'string' ? encode(s, enc).length : bytesOf(s).length; }
+  static concat(list, total) {
+    const n = total === undefined ? list.reduce((a, b) => a + b.length, 0) : total;
+    const out = new Buffer(n);
+    let o = 0;
+    for (const b of list) { if (o >= n) break; out.set(bytesOf(b).subarray(0, n - o), o); o += b.length; }
+    return out;
+  }
+  toString(enc, start, end) { return decode(this.subarray(start || 0, end === undefined ? this.length : end), enc); }
+  equals(o) { const b = bytesOf(o); if (b.length !== this.length) return false; for (let i = 0; i < b.length; i++) if (b[i] !== this[i]) return false; return true; }
+  toJSON() { return { type: 'Buffer', data: Array.from(this) }; }
+  write(s, offset, enc) { const b = encode(s, enc); this.set(b.subarray(0, this.length - (offset || 0)), offset || 0); return Math.min(b.length, this.length - (offset || 0)); }
+  readUInt32BE(o) { o = o || 0; return ((this[o] << 24) >>> 0) + (this[o + 1] << 16) + (this[o + 2] << 8) + this[o + 3]; }
+  writeUInt32BE(v, o) { o = o || 0; this[o] = (v >>> 24) & 255; this[o + 1] = (v >>> 16) & 255; this[o + 2] = (v >>> 8) & 255; this[o + 3] = v & 255; return o + 4; }
+}
+// A hash or an HMAC, fed in pieces and computed by the runtime over the bytes when it is read.
+const hasher = (alg, key) => {
+  const parts = [];
+  const self = {
+    update(data, enc) { parts.push(typeof data === 'string' ? encode(data, enc) : bytesOf(data)); return self; },
+    digest(enc) {
+      const all = Buffer.concat(parts);
+      const said = H.hash(String(alg), toB64(all), key == null ? null : toB64(key));
+      if (said == null) throw new Error('Digest method not supported');
+      const b = Buffer.from(fromB64(said));
+      return enc ? b.toString(enc) : b;
+    },
+    copy() { const c = hasher(alg, key); for (const p of parts) c.update(p); return c; },
+  };
+  return self;
+};
+const createHash = (alg) => hasher(alg, null);
+const createHmac = (alg, key) => hasher(alg, typeof key === 'string' ? utf8(key) : bytesOf(key));
+// WebCrypto: the runtime computes, keyed by handles this realm holds. A key is a plain object here; which runtime key it
+// names stays on the other side.
+const keyIds = new WeakMap();
+class CryptoKey {}
+const wire = (v) => {
+  if (v instanceof CryptoKey) return { $k: keyIds.get(v) };
+  if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return { $b: toB64(bytesOf(v)) };
+  if (Array.isArray(v)) return v.map(wire);
+  if (v && typeof v === 'object') { const o = {}; for (const k of Object.keys(v)) o[k] = wire(v[k]); return o; }
+  return v;
+};
+const unwire = (v) => {
+  if (Array.isArray(v)) return v.map(unwire);
+  if (v && typeof v === 'object') {
+    if (typeof v.$b === 'string') { const b = fromB64(v.$b); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
+    if (typeof v.$k === 'number') { const k = new CryptoKey(); keyIds.set(k, v.$k); k.type = v.type; k.extractable = v.extractable; k.algorithm = v.algorithm; k.usages = v.usages; return k; }
+    const o = {};
+    for (const k of Object.keys(v)) o[k] = unwire(v[k]);
+    return o;
+  }
+  return v;
+};
+const subtle = {};
+for (const m of ['digest', 'importKey', 'exportKey', 'sign', 'verify', 'encrypt', 'decrypt', 'generateKey', 'deriveBits', 'deriveKey', 'wrapKey', 'unwrapKey']) {
+  subtle[m] = (...args) => new Promise((resolve, reject) => {
+    let text;
+    try { text = JSON.stringify(wire(args)); } catch (e) { reject(e); return; }
+    H.subtle(m, text, (ok, said) => {
+      if (!ok) { const i = String(said).indexOf(': '); reject(domError(i > 0 ? said.slice(0, i) : 'OperationError', i > 0 ? said.slice(i + 2) : said)); return; }
+      try { resolve(unwire(JSON.parse(said))); } catch (e) { reject(e); }
+    });
+  });
+}
+const getRandomValues = (a) => {
+  const b = bytesOf(a);
+  if (b.length > 65536) throw domError('QuotaExceededError', 'getRandomValues takes at most 65536 bytes');
+  b.set(fromB64(H.random(b.length)));
+  return a;
+};
+const webCrypto = { getRandomValues, randomUUID: () => H.uuid(), subtle, createHash, createHmac };
+// The address types: the runtime parses, this realm holds the parts.
+const formEncode = (s) => encodeURIComponent(String(s)).replace(/[!'()~]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase()).replace(/%20/g, '+');
+const formDecode = (s) => { const t = String(s).replace(/\+/g, ' '); try { return decodeURIComponent(t); } catch (e) { return t.replace(/%([0-9a-fA-F]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16))); } };
+class URLSearchParams {
+  constructor(init) {
+    this._list = [];
+    this._url = null;
+    if (init == null) return;
+    if (typeof init === 'string') this._parse(init);
+    else if (init instanceof URLSearchParams) this._list = init._list.map((p) => p.slice());
+    else if (typeof init === 'object' && typeof init[Symbol.iterator] === 'function') { for (const p of init) this._list.push([String(p[0]), String(p[1])]); }
+    else if (typeof init === 'object') { for (const k of Object.keys(init)) this._list.push([k, String(init[k])]); }
+    else this._parse(String(init));
+  }
+  _parse(s) { this._list = []; const t = String(s).replace(/^\?/, ''); if (!t) return; for (const part of t.split('&')) { if (!part) continue; const i = part.indexOf('='); this._list.push(i < 0 ? [formDecode(part), ''] : [formDecode(part.slice(0, i)), formDecode(part.slice(i + 1))]); } }
+  _changed() { if (this._url) this._url._setSearch(this.toString()); }
+  get size() { return this._list.length; }
+  append(k, v) { this._list.push([String(k), String(v)]); this._changed(); }
+  delete(k, v) { this._list = this._list.filter((p) => !(p[0] === String(k) && (v === undefined || p[1] === String(v)))); this._changed(); }
+  get(k) { const p = this._list.find((x) => x[0] === String(k)); return p ? p[1] : null; }
+  getAll(k) { return this._list.filter((x) => x[0] === String(k)).map((x) => x[1]); }
+  has(k, v) { return this._list.some((x) => x[0] === String(k) && (v === undefined || x[1] === String(v))); }
+  set(k, v) { const key = String(k); const i = this._list.findIndex((x) => x[0] === key); if (i < 0) this._list.push([key, String(v)]); else { this._list[i] = [key, String(v)]; this._list = this._list.filter((x, j) => j <= i || x[0] !== key); } this._changed(); }
+  sort() { this._list.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this._changed(); }
+  forEach(f, that) { for (const [k, v] of this._list) f.call(that, v, k, this); }
+  keys() { return this._list.map((p) => p[0])[Symbol.iterator](); }
+  values() { return this._list.map((p) => p[1])[Symbol.iterator](); }
+  entries() { return this._list.map((p) => p.slice())[Symbol.iterator](); }
+  [Symbol.iterator]() { return this.entries(); }
+  toString() { return this._list.map(([k, v]) => formEncode(k) + '=' + formEncode(v)).join('&'); }
+}
+const URL_FIELDS = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
+class URL {
+  constructor(input, base) {
+    const said = H.url(String(input && input.href !== undefined ? input.href : input), base === undefined ? null : String(base && base.href !== undefined ? base.href : base));
+    if (!said) throw new TypeError('Invalid URL: ' + String(input));
+    this._take(said);
+  }
+  static canParse(input, base) { return !!H.url(String(input), base === undefined ? null : String(base)); }
+  static parse(input, base) { try { return new URL(input, base); } catch (e) { return null; } }
+  static createObjectURL() { return 'blob:null/' + H.uuid(); }
+  static revokeObjectURL() {}
+  _take(said) {
+    const p = JSON.parse(said);
+    this._p = p;
+    if (!this._params) { this._params = new URLSearchParams(p.search); this._params._url = this; } else this._params._parse(p.search);
+  }
+  _set(field, value) { const said = H.urlSet(this._p.href, field, String(value)); if (said) this._take(said); else if (field === 'href') throw new TypeError('Invalid URL: ' + String(value)); }
+  _setSearch(s) { const said = H.urlSet(this._p.href, 'search', s); if (said) this._p = JSON.parse(said); }
+  get searchParams() { return this._params; }
+  toString() { return this._p.href; }
+  toJSON() { return this._p.href; }
+}
+for (const f of URL_FIELDS) {
+  Object.defineProperty(URL.prototype, f, {
+    configurable: true, enumerable: true,
+    get() { return this._p[f]; },
+    set: f === 'origin' ? undefined : function (v) { this._set(f, v); },
+  });
+}
+// A body as a stream: one chunk, or the chunks a source enqueues. Enough for a page that reads a response with a reader.
+class ReadableStream {
+  constructor(source) {
+    this._q = []; this._done = false; this._err = null; this._waiting = []; this.locked = false;
+    const self = this;
+    const wake = () => { while (self._waiting.length && (self._q.length || self._done || self._err)) { const w = self._waiting.shift(); if (self._err) w.reject(self._err); else if (self._q.length) w.resolve({ value: self._q.shift(), done: false }); else w.resolve({ value: undefined, done: true }); } };
+    this._wake = wake;
+    const controller = { enqueue: (c) => { self._q.push(c); wake(); }, close: () => { self._done = true; wake(); }, error: (e) => { self._err = e; wake(); }, desiredSize: 1 };
+    try { if (source && typeof source.start === 'function') source.start(controller); } catch (e) { this._err = e; }
+    this._pull = source && typeof source.pull === 'function' ? () => source.pull(controller) : null;
+  }
+  getReader() {
+    this.locked = true;
+    const self = this;
+    return {
+      read() { return new Promise((resolve, reject) => { self._waiting.push({ resolve, reject }); self._wake(); if (self._pull && !self._q.length && !self._done) { try { self._pull(); } catch (e) { reject(e); } } }); },
+      releaseLock() { self.locked = false; },
+      cancel() { self._done = true; self._q = []; self._wake(); return Promise.resolve(); },
+      get closed() { return Promise.resolve(); },
+    };
+  }
+  cancel() { this._done = true; this._q = []; this._wake(); return Promise.resolve(); }
+  pipeThrough(t) { return (t && t.readable) || this; }
+  pipeTo() { return Promise.resolve(); }
+  tee() { return [this, this]; }
+  async *[Symbol.asyncIterator]() { const r = this.getReader(); for (;;) { const { value, done } = await r.read(); if (done) return; yield value; } }
+}
+class Headers {
+  constructor(init) {
+    this._m = new Map();
+    if (!init) return;
+    if (typeof init.forEach === 'function' && !Array.isArray(init)) init.forEach((v, k) => this.append(k, v));
+    else if (Array.isArray(init)) { for (const [k, v] of init) this.append(k, v); }
+    else { for (const k of Object.keys(init)) this.append(k, init[k]); }
+  }
+  append(k, v) { const n = String(k).toLowerCase(); this._m.set(n, this._m.has(n) ? this._m.get(n) + ', ' + String(v) : String(v)); }
+  set(k, v) { this._m.set(String(k).toLowerCase(), String(v)); }
+  get(k) { const n = String(k).toLowerCase(); return this._m.has(n) ? this._m.get(n) : null; }
+  has(k) { return this._m.has(String(k).toLowerCase()); }
+  delete(k) { this._m.delete(String(k).toLowerCase()); }
+  forEach(f, that) { for (const [k, v] of this._m) f.call(that, v, k, this); }
+  keys() { return this._m.keys(); }
+  values() { return this._m.values(); }
+  entries() { return this._m.entries(); }
+  getSetCookie() { return []; }
+  [Symbol.iterator]() { return this._m.entries(); }
+}
+class Blob {
+  constructor(parts, opts) {
+    const bytes = [];
+    for (const p of parts || []) bytes.push(p instanceof Blob ? p._b : bytesOf(p));
+    const n = bytes.reduce((a, b) => a + b.length, 0);
+    this._b = new Uint8Array(n);
+    let o = 0;
+    for (const b of bytes) { this._b.set(b, o); o += b.length; }
+    this.type = String((opts && opts.type) || '').toLowerCase();
+  }
+  get size() { return this._b.length; }
+  text() { return Promise.resolve(fromUtf8(this._b, false).text); }
+  arrayBuffer() { return Promise.resolve(this._b.slice().buffer); }
+  bytes() { return Promise.resolve(this._b.slice()); }
+  slice(a, b, type) { const x = new Blob([], { type }); x._b = this._b.slice(a || 0, b === undefined ? this._b.length : b); return x; }
+  stream() { const b = this._b; return new ReadableStream({ start(c) { c.enqueue(b); c.close(); } }); }
+}
+class File extends Blob {
+  constructor(parts, name, opts) { super(parts, opts); this.name = String(name); this.lastModified = (opts && opts.lastModified) || Date.now(); }
+}
+class FormData {
+  constructor() { this._list = []; }
+  append(k, v) { this._list.push([String(k), v]); }
+  set(k, v) { this.delete(k); this.append(k, v); }
+  get(k) { const p = this._list.find((x) => x[0] === String(k)); return p ? p[1] : null; }
+  getAll(k) { return this._list.filter((x) => x[0] === String(k)).map((x) => x[1]); }
+  has(k) { return this._list.some((x) => x[0] === String(k)); }
+  delete(k) { this._list = this._list.filter((x) => x[0] !== String(k)); }
+  forEach(f, that) { for (const [k, v] of this._list) f.call(that, v, k, this); }
+  entries() { return this._list.map((p) => p.slice())[Symbol.iterator](); }
+  keys() { return this._list.map((p) => p[0])[Symbol.iterator](); }
+  values() { return this._list.map((p) => p[1])[Symbol.iterator](); }
+  [Symbol.iterator]() { return this.entries(); }
+}
+const bodyText = (b) => (b == null ? '' : typeof b === 'string' ? b : b instanceof Blob ? fromUtf8(b._b, false).text : b instanceof URLSearchParams ? b.toString() : (b instanceof ArrayBuffer || ArrayBuffer.isView(b)) ? fromUtf8(bytesOf(b), false).text : String(b));
+class Request {
+  constructor(input, init) {
+    init = init || {};
+    const from = input instanceof Request ? input : null;
+    this.url = from ? from.url : String(input && input.href !== undefined ? input.href : input);
+    this.method = String(init.method || (from && from.method) || 'GET').toUpperCase();
+    this.headers = new Headers(init.headers || (from && from.headers));
+    this.body = init.body !== undefined ? init.body : from ? from.body : null;
+    this.signal = init.signal || null;
+    this.credentials = init.credentials || 'same-origin';
+    this.mode = init.mode || 'cors';
+    this.cache = init.cache || 'default';
+    this.redirect = init.redirect || 'follow';
+  }
+  clone() { return new Request(this); }
+  text() { return Promise.resolve(bodyText(this.body)); }
+  json() { return this.text().then((t) => JSON.parse(t)); }
+  arrayBuffer() { return Promise.resolve(utf8(bodyText(this.body)).buffer); }
+}
+class Response {
+  constructor(body, init) {
+    init = init || {};
+    this._t = bodyText(body);
+    this.status = init.status === undefined ? 200 : Number(init.status);
+    this.statusText = String(init.statusText || '');
+    this.headers = new Headers(init.headers);
+    this.ok = this.status >= 200 && this.status < 300;
+    this.redirected = false; this.type = 'basic'; this.url = '';
+    this.bodyUsed = false;
+    const t = this._t;
+    this.body = body == null ? null : new ReadableStream({ start(c) { c.enqueue(utf8(t)); c.close(); } });
+  }
+  static json(data, init) { const r = new Response(JSON.stringify(data), init); if (!r.headers.has('content-type')) r.headers.set('content-type', 'application/json'); return r; }
+  static error() { const r = new Response(null, { status: 0 }); r.type = 'error'; return r; }
+  static redirect(url, status) { return new Response(null, { status: status || 302, headers: { location: String(url) } }); }
+  text() { this.bodyUsed = true; return Promise.resolve(this._t); }
+  json() { return this.text().then((t) => JSON.parse(t)); }
+  arrayBuffer() { return Promise.resolve(utf8(this._t).buffer); }
+  blob() { return Promise.resolve(new Blob([this._t])); }
+  clone() { const r = new Response(this._t, { status: this.status, statusText: this.statusText, headers: this.headers }); return r; }
+}
+class AbortSignal {
+  constructor() { this.aborted = false; this.reason = undefined; this.onabort = null; this._l = []; }
+  addEventListener(t, f) { if (t === 'abort') this._l.push(f); }
+  removeEventListener(t, f) { this._l = this._l.filter((x) => x !== f); }
+  dispatchEvent(e) { for (const f of this._l.slice()) { try { f(e); } catch (x) {} } return true; }
+  throwIfAborted() { if (this.aborted) throw this.reason; }
+  _abort(reason) { if (this.aborted) return; this.aborted = true; this.reason = reason === undefined ? domError('AbortError', 'This operation was aborted') : reason; const e = { type: 'abort', target: this }; if (typeof this.onabort === 'function') { try { this.onabort(e); } catch (x) {} } this.dispatchEvent(e); }
+  static abort(reason) { const s = new AbortSignal(); s._abort(reason); return s; }
+  static timeout(ms) { const s = new AbortSignal(); setTimeout(() => s._abort(domError('TimeoutError', 'The operation timed out')), ms); return s; }
+  static any(list) { const s = new AbortSignal(); for (const x of list || []) { if (x.aborted) { s._abort(x.reason); break; } x.addEventListener('abort', () => s._abort(x.reason)); } return s; }
+}
+class AbortController {
+  constructor() { this.signal = new AbortSignal(); }
+  abort(reason) { this.signal._abort(reason); }
+}
+class DOMException extends Error {
+  constructor(message, name) { super(String(message === undefined ? '' : message)); this.name = String(name || 'Error'); this.code = 0; }
+}
+// What the shim names that a browser has: every one made here, none taken from the runtime.
+const web = { URL, URLSearchParams, TextEncoder, TextDecoder, ReadableStream, Headers, Request, Response, Blob, File, FormData, AbortController, AbortSignal, DOMException, Buffer };
+// The calls the shim makes to boot a page: each runs in a realm the runtime makes for it, and gives back that realm's values.
+const vm = {
+  createContext: (o) => { H.contextify(o); return o; },
+  runInContext: (src, o, opts) => H.run(o, String(src), String((opts && opts.filename) || 'evalmachine'), Number((opts && opts.timeout) || 0)),
+  SourceTextModule: class SourceTextModule {
+    constructor(src, opts) {
+      opts = opts || {};
+      this._ubModule = H.module(String(src), String(opts.identifier || ''), opts.context, opts.initializeImportMeta || null, opts.importModuleDynamically || null);
+    }
+    get namespace() { return H.namespace(this._ubModule); }
+    link(resolver) { return new Promise((ok, fail) => H.link(this._ubModule, resolver, ok, fail)); }
+    evaluate() { return new Promise((ok, fail) => H.evaluate(this._ubModule, ok, fail)); }
+  },
+};
+"#;
+
 /// The JavaScript that boots a bundle and reports the request the page's code makes. It is the sandbox: the page sees
 /// a window, a location, storage, timers, a fetch that records instead of sending, and an XHR that does the same.
 const HARNESS: &str = r#"
-const fs = require('fs');
-const vm = require('vm');
-const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-// A real DOM, when one is configured (`UNBROWSE_DOM_MODULE`, the path to a module exporting `Window`): a page's
-// framework mounts only on a DOM that is one, and the hand-built shim is not. Optional: without it the shim runs.
-let HD = null;
-try {
-  if (process.env.UNBROWSE_DOM_MODULE) {
-    try { HD = require(process.env.UNBROWSE_DOM_MODULE); }
-    catch (e) {
-      // Silent degradation was the bug: a configured DOM that isn't there leaves the hand-built shim, and a framework
-      // page (jQuery, a polyfill) fails in ways that look like the engine's. Say it.
-      try { process.stderr.write('[sign] the DOM module at ' + process.env.UNBROWSE_DOM_MODULE + ' did not load (' + String((e && e.message) || e) + '); the page boots on the shim, which framework pages do not mount on\n'); } catch (_) {}
-      HD = null;
-    }
-  }
-} catch (e) { HD = null; }
+const spec = JSON.parse(H.spec);
+// There is no real-DOM mode. A DOM module (happy-dom) is the runtime's own code: its window, its nodes and their
+// constructors are the runtime's objects, and every one of them leads back to the process. The page gets the shim's
+// DOM, made in its own realm, and nothing in it loads anything by itself.
 // A runtime takes its own time to start (a loaded machine, a cold module cache): the parent waits for this mark before
 // it starts the clock, so a slow start is not read as a page that said nothing.
-try { fs.writeFileSync('ready', '1'); } catch (e) {}
-const scripts = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+H.ready();
+const scripts = JSON.parse(H.input);
 // The page's own code, as the route carries it, by absolute address: a chunk the page loads again that is already
 // here runs from the route instead of being fetched again. A browser reads its cache between calls; so does a call.
 const carried = new Map();
@@ -185,21 +810,14 @@ const fire = (type) => {
   if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} }
 };
 // The page's own network: a fetch it makes while signing is answered by the node (its session, its transport, its
-// rule), never by this process, so the request leaves as the client the token is bound to.
-const net = spec.netPort ? require('net') : null;
+// rule), never by this process, which has no network of its own. A request goes out as one line and its answer comes
+// back as one; the node decides whether it is made at all.
+const net = spec.net ? true : null;
 const bridge = (r) => new Promise((resolve) => {
   if (!net) { resolve(null); return; }
-  const s = net.connect(spec.netPort, '127.0.0.1');
-  let buf = ''; let done = false;
-  const finish = (v) => { if (!done) { done = true; try { s.destroy(); } catch (e) {} resolve(v); } };
-  // A slow answer is not a failed one: the parent's own deadline bounds the run.
-  // A lazily loaded chunk may be hundreds of kilobytes over a fresh TLS handshake: give the line the settle budget,
-  // not four seconds, or a chunk the page needs reads as a failed load.
-  s.setTimeout(Math.max(10000, Number(spec.settleMs) || 0));
-  s.on('connect', () => s.write(JSON.stringify(Object.assign({ token: spec.netToken }, r)) + '\n'));
-  s.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) { let v = null; try { v = JSON.parse(buf.slice(0, i)); } catch (e) {} finish(v); } });
-  s.on('timeout', () => finish(null));
-  s.on('error', () => finish(null));
+  let line;
+  try { line = JSON.stringify(r); } catch (e) { resolve(null); return; }
+  H.bridge(line, (said) => { let v = null; try { v = JSON.parse(said); } catch (e) {} resolve(v); });
 });
 // A response a page's streaming reader can read: the body as a ReadableStream of one chunk, as a fetch's response is.
 // A server-sent-events call (`FlightListSearchSSE`) reads `response.body.getReader()`; without a body the page stops at
@@ -617,7 +1235,7 @@ let g = {
     const say = (tag) => (m) => { try { if (process.env.UNBROWSE_SIGN_DEBUG) process.stderr.write('[page ' + tag + '] ' + String(m) + '\n'); } catch (e) {} };
     return { log: noop, info: noop, debug: noop, warn: say('warn'), error: say('error') };
   })(),
-  require, Buffer,
+  Buffer,
   setTimeout: (f, ms) => setTimeout(f, Math.min(Number(ms) || 0, spec.settleMs)), clearTimeout, setInterval: () => 0, clearInterval: noop, queueMicrotask,
   URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, Buffer, process: { env: {}, nextTick: (f) => setTimeout(f, 0) },
   // The platform a bundle may reach for: a wasm module it compiles, an offscreen canvas it draws. Both are the real
@@ -626,7 +1244,7 @@ let g = {
   OffscreenCanvas: function (w, h) { const c = canvasEl(); if (w) c.width = w; if (h) c.height = h; return c; },
   // The browser's WebCrypto, plus the runtime's hashes: a program written for the standalone sandbox may call
   // createHash/createHmac, and the page's own code never does. The capability is the runtime's, not a site's.
-  crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle, createHash: require('crypto').createHash, createHmac: require('crypto').createHmac },
+  crypto: webCrypto,
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
   location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; }, createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa,       getElementById: (id) => { const e = q('#' + id); if (lookups.length < 24) lookups.push([String(id), !!e, e ? String(e.textContent || '').length : -1]); return e; }, getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [] },
   navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 },
@@ -701,114 +1319,12 @@ let g = {
   matchMedia: () => ({ matches: false, addListener: noop, removeListener: noop, addEventListener: noop, removeEventListener: noop }),
 };
 g.window = g; g.self = g; g.globalThis = g; g.top = g; g.parent = g; g.frames = g; g.document.defaultView = g;
-if (HD) {
-  try {
-    // The DOM only: this harness runs the page's scripts itself, so happy-dom must not evaluate or fetch any.
-    const w = new HD.Window({ url: spec.pageUrl, settings: { enableJavaScriptEvaluation: false, disableJavaScriptFileLoading: true, disableCSSFileLoading: true } });
-    w.document.write(spec.html || '');
-    w.fetch = g.fetch;
-    w.XMLHttpRequest = g.XMLHttpRequest;
-    const nav = w.navigator;
-    const navProps = { userAgent: F.ua || nav.userAgent, language: F.lang || nav.language, languages: F.langs || nav.languages, platform: F.platform || nav.platform, vendor: F.vendor || nav.vendor, hardwareConcurrency: F.cores || nav.hardwareConcurrency, maxTouchPoints: F.touch || nav.maxTouchPoints };
-    for (const k of Object.keys(navProps)) { try { Object.defineProperty(nav, k, { configurable: true, get: () => navProps[k] }); } catch (e) {} }
-    for (const k of ['width', 'height', 'availWidth', 'availHeight', 'colorDepth', 'pixelDepth']) {
-      const v = F.screen && F.screen[k];
-      if (v !== undefined) { try { Object.defineProperty(w.screen, k, { configurable: true, get: () => v }); } catch (e) {} }
-    }
-    for (const k of Object.keys(spec.localStorage || {})) { try { w.localStorage.setItem(k, spec.localStorage[k]); } catch (e) {} }
-    for (const k of Object.keys(spec.sessionStorage || {})) { try { w.sessionStorage.setItem(k, spec.sessionStorage[k]); } catch (e) {} }
-    if (spec.cookies) { try { w.document.cookie = spec.cookies; } catch (e) {} }
-    // The harness's own capabilities (recording fetch/XHR, hashes, timers, our console) go onto the real window; the
-    // page's scripts and bare globals then share one global object, as in a browser.
-    for (const k of Object.keys(g)) {
-      if (!(k in w)) { try { w[k] = g[k]; } catch (e) {} }
-    }
-    w.crypto = g.crypto; w.Buffer = g.Buffer; w.console = g.console;
-    // happy-dom is the DOM here, never a second loader. Its own script loader starts a fetch for every script the
-    // page's code inserts and fires `error` on it, which a webpack chunk reads as a failed load before this harness's
-    // own load can land ("Loading chunk failed"). So a script the page's code creates is a harness node: the page sets
-    // properties on it, appending it runs it over this harness's line in this same context, and happy-dom never sees a
-    // source, so it never fetches one.
-    const kick = (node) => {
-      try {
-        if (node && String(node.tagName || '').toUpperCase() === 'SCRIPT' && !node.__ub_loaded) {
-          node.__ub_loaded = true;
-          setTimeout(() => runScript(node), 0);
-        }
-      } catch (e) {}
-    };
-    const scriptNode = () => {
-      const attrs = new Map();
-      const listeners = {};
-      const node = {
-        __ub_script: true, tagName: 'SCRIPT', nodeName: 'SCRIPT', nodeType: 1, readyState: 'loading',
-        async: false, defer: false, type: 'text/javascript', charset: '', nonce: '', crossOrigin: null,
-        integrity: '', referrerPolicy: '', noModule: false, textContent: '', text: '', innerHTML: '',
-        parentNode: null, ownerDocument: w.document, isConnected: false,
-        setAttribute(n, v) { const k = String(n).toLowerCase(); if (k === 'src') { this.src = v; return; } attrs.set(k, String(v)); },
-        getAttribute(n) { const k = String(n).toLowerCase(); if (k === 'src') return this._src || null; return attrs.has(k) ? attrs.get(k) : null; },
-        removeAttribute(n) { const k = String(n).toLowerCase(); if (k === 'src') this._src = ''; else attrs.delete(k); },
-        hasAttribute(n) { const k = String(n).toLowerCase(); return k === 'src' ? !!this._src : attrs.has(k); },
-        addEventListener(t, f) { (listeners[t] || (listeners[t] = [])).push(f); },
-        removeEventListener(t, f) { const l = listeners[t]; if (l) { const i = l.indexOf(f); if (i >= 0) l.splice(i, 1); } },
-        dispatchEvent(ev) { const l = listeners[ev && ev.type]; if (l) for (const f of l.slice()) { try { f(ev); } catch (e) {} } return true; },
-        remove() { const p = this.parentNode; this.parentNode = null; this.isConnected = false; if (p && p.removeChild) { try { p.removeChild(this); } catch (e) {} } },
-        cloneNode() { return scriptNode(); },
-      };
-      Object.defineProperty(node, 'src', {
-        configurable: true,
-        get() { return this._src || ''; },
-        set(v) { const s = String(v == null ? '' : v); try { this._src = new URL(s, spec.pageUrl).href; } catch (e) { this._src = s; } kick(node); },
-      });
-      return node;
-    };
-    // The page's code creates its script tags through the document: hand it a harness node, not a happy-dom element.
-    // `createElement` sits on the document's own class, which is not the `Document` the window exports; find the
-    // prototype that owns it rather than assume.
-    try {
-      let p = w.document;
-      while (p) {
-        const d = Object.getOwnPropertyDescriptor(p, 'createElement');
-        if (d && typeof d.value === 'function') {
-          const make = d.value;
-          Object.defineProperty(p, 'createElement', {
-            configurable: true, writable: true,
-            value: function (tag, opts) {
-              if (String(tag).toLowerCase() === 'script') return scriptNode();
-              return make.call(this, tag, opts);
-            },
-          });
-          break;
-        }
-        p = Object.getPrototypeOf(p);
-      }
-    } catch (e) {}
-    for (const proto of [w.Node && w.Node.prototype, w.HTMLElement && w.HTMLElement.prototype]) {
-      if (!proto || !proto.appendChild) continue;
-      const append = proto.appendChild;
-      proto.appendChild = function (child) {
-        if (child && child.__ub_script) { child.parentNode = this; child.isConnected = true; kick(child); return child; }
-        const r = append.call(this, child); kick(child); return r;
-      };
-      if (proto.insertBefore) {
-        const insert = proto.insertBefore;
-        proto.insertBefore = function (child, ref) {
-          if (child && child.__ub_script) { child.parentNode = this; child.isConnected = true; kick(child); return child; }
-          const r = insert.call(this, child, ref); kick(child); return r;
-        };
-      }
-    }
-    w.window = w; w.self = w; w.globalThis = w; w.top = w; w.parent = w; w.frames = w;
-    w.document.defaultView = w;
-    g = w;
-  } catch (e) { errors += 1; if (errs.length < 8) errs.push('dom: ' + String((e && e.message) || e)); }
-}
 g.Storage.prototype = { getItem: () => null, setItem: noop, removeItem: noop, clear: noop, key: () => null, length: 0 };
 // The DOM constructors a page's polyfills feature-detect (`DOMTokenList.prototype.@@iterator`, `AbortController`, a
-// stream): happy-dom has the ones it uses, Node has the platform ones, and a missing name is at least a constructor
+// stream): the prelude has the platform ones, made in this realm, and a missing name is at least a constructor
 // with a prototype, so the polyfill installs instead of throwing before the page's own scripts run.
 for (const name of ['DOMTokenList', 'AbortController', 'AbortSignal', 'Headers', 'Request', 'Response', 'FormData', 'Blob', 'File', 'DOMParser', 'XMLSerializer', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'ReadableStream', 'WritableStream', 'TransformStream', 'EventTarget', 'CustomEvent', 'Event', 'DOMException']) {
-  try { if (typeof g[name] === 'undefined') g[name] = typeof globalThis !== 'undefined' && globalThis[name] ? globalThis[name] : function () {}; } catch (e) {}
+  try { if (typeof g[name] === 'undefined') g[name] = web[name] || function () {}; } catch (e) {}
 }
 try { g.ReadableStream = ReadableStream; g.TextDecoder = TextDecoder; g.TextEncoder = TextEncoder; } catch (e) {}
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
@@ -1107,9 +1623,575 @@ pub(crate) fn runtime() -> Option<String> {
     })
 }
 
-/// Whether this machine can run a bundle at all.
+/// Whether this machine can run a bundle at all: a runtime, and one it can confine.
 pub fn available() -> bool {
-    runtime().is_some()
+    runtime().is_some_and(|p| confined(&p).is_some())
+}
+
+// ---- the confined runtime ----
+//
+// The page's code and a generated program are adversarial input, and so is everything they say back. They run in a
+// child process that can do nothing by itself, each layer denying on its own:
+// - the runtime's own permission model: no file read past the run's own folder, no write, no child process, no worker,
+//   no addon, no inspector;
+// - the operating system's sandbox where there is one: on macOS a profile that denies by default (no network, no
+//   process, no file outside the runtime's own and the run's), on Linux a network namespace (or a filter refusing
+//   internet sockets where namespaces are off);
+// - an empty environment, a private folder made fresh for the run (0700, files 0600) and removed after it;
+// - limits the node enforces by killing the child: wall time, CPU time, resident memory.
+// Inside it, the page's realm holds nothing of the runtime's (`BOOT`, `PRELUDE`). The only way out is a line to the
+// node, which decides what is fetched ([`answer`]). A runtime whose layers do not hold, checked by trying them
+// ([`probe`]), runs no page code at all: the call goes to the browser, as it does on a machine with no runtime.
+
+/// The most resident memory one run may hold, in MiB: `UNBROWSE_SANDBOX_MB`, else 1024. Past it the run is killed.
+fn memory_mb() -> u64 {
+    std::env::var("UNBROWSE_SANDBOX_MB").ok().and_then(|v| v.trim().parse().ok()).filter(|n: &u64| *n >= 64).unwrap_or(1024)
+}
+
+/// What one run may take: time to start, time to answer once started, and memory.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    ready: std::time::Duration,
+    wall: std::time::Duration,
+    memory_mb: u64,
+}
+
+impl Limits {
+    fn new(wall: std::time::Duration) -> Self {
+        Self { ready: std::time::Duration::from_secs(20), wall, memory_mb: memory_mb() }
+    }
+}
+
+/// A run's own folder: a name nobody can guess, made fresh (an existing one is never used), readable by the owner
+/// only, and removed with everything in it when the run ends.
+struct RunDir {
+    path: std::path::PathBuf,
+}
+
+impl RunDir {
+    fn new(kind: &str) -> Option<Self> {
+        use std::hash::BuildHasher;
+        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let base = std::env::temp_dir();
+        for _ in 0..8 {
+            let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let a = std::collections::hash_map::RandomState::new().hash_one((std::process::id(), n, std::time::SystemTime::now()));
+            let b = std::collections::hash_map::RandomState::new().hash_one((a, n));
+            let path = base.join(format!("unbrowse-{kind}-{a:016x}{b:016x}"));
+            #[cfg(unix)]
+            let made = {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().mode(0o700).create(&path)
+            };
+            #[cfg(not(unix))]
+            let made = std::fs::create_dir(&path);
+            match made {
+                Ok(()) => {
+                    // The runtime and the sandbox read the folder by its real name (`/tmp` is `/private/tmp` on macOS).
+                    return match path.canonicalize() {
+                        Ok(real) => Some(Self { path: real }),
+                        Err(_) => {
+                            let _ = std::fs::remove_dir(&path);
+                            None
+                        }
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Writes a new file in the folder, readable by the owner only. A file already there is never written through.
+    fn write(&self, name: &str, bytes: &[u8]) -> Option<std::path::PathBuf> {
+        use std::io::Write;
+        let path = self.path.join(name);
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(0o600);
+        }
+        let mut file = open.open(&path).ok()?;
+        file.write_all(bytes).ok()?;
+        Some(path)
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A runtime whose layers held when it was tried: its real path, and the shared libraries it loads (the macOS
+/// profile lets it read those and nothing else of the machine's own).
+#[derive(Clone, Debug)]
+struct Confined {
+    node: std::path::PathBuf,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    libraries: Vec<std::path::PathBuf>,
+}
+
+/// The program named, found the way a shell finds it, by its real path.
+fn resolve(program: &str) -> Option<std::path::PathBuf> {
+    let named = std::path::Path::new(program);
+    let found = if named.is_absolute() || named.components().count() > 1 {
+        Some(named.to_path_buf())
+    } else {
+        let paths = std::env::var_os("PATH")?;
+        std::env::split_paths(&paths).flat_map(|d| [d.join(program), d.join(format!("{program}.exe"))]).find(|c| c.is_file())
+    };
+    found?.canonicalize().ok()
+}
+
+/// The runtime `program` names, confined, or None when it can't be: page code then never runs on this machine.
+fn confined(program: &str) -> Option<Confined> {
+    static PROBED: std::sync::Mutex<Option<HashMap<String, Option<Confined>>>> = std::sync::Mutex::new(None);
+    let mut held = PROBED.lock().unwrap_or_else(|e| e.into_inner());
+    let known = held.get_or_insert_with(HashMap::new);
+    if let Some(c) = known.get(program) {
+        return c.clone();
+    }
+    let c = probe(program);
+    if c.is_none() && resolve(program).is_some() {
+        eprintln!("   [sign] {program} can't be confined on this machine (a layer that denies files, processes and network didn't hold): page code is not run here, and a page that signs goes to the browser");
+    }
+    known.insert(program.to_string(), c.clone());
+    c
+}
+
+/// The probe a runtime is tried with: everything a page's code must not do, tried for real, from inside the layers.
+const PROBE: &str = r#"'use strict';
+const vm = require('vm');
+const r = { perm: !!process.permission, realm: typeof (vm.constants && vm.constants.DONT_CONTEXTIFY), modules: typeof vm.SourceTextModule };
+const denied = (f) => { try { f(); return 'allowed'; } catch (e) { return 'denied'; } };
+r.read = denied(() => require('fs').readFileSync(process.argv[2]));
+r.write = denied(() => require('fs').writeFileSync(process.argv[2] + '.w', 'x'));
+r.exec = denied(() => require('child_process').execFileSync(process.execPath, ['-e', '0'], { stdio: 'ignore' }));
+r.worker = denied(() => new (require('worker_threads').Worker)('0', { eval: true }));
+r.env = Object.keys(process.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').length;
+const end = (net) => { r.net = net; process.stdout.write(JSON.stringify(r) + '\n'); process.exit(0); };
+try {
+  const s = require('net').connect(Number(process.argv[3]), '127.0.0.1');
+  s.on('connect', () => end('allowed'));
+  s.on('error', () => end('denied'));
+  setTimeout(() => end('denied'), 3000);
+} catch (e) { end('denied'); }
+"#;
+
+/// Tries every layer for real: the runtime is started confined and asked to read a file outside its folder, write
+/// one, start a process and a worker, read the node's environment and connect to a socket the node holds open. Only
+/// a runtime that is denied every one of them is used.
+fn probe(program: &str) -> Option<Confined> {
+    let node = resolve(program)?;
+    let libraries = libraries_of(&node);
+    let c = Confined { node, libraries };
+    let dir = RunDir::new("probe")?;
+    let outside = RunDir::new("probe-outside")?;
+    let secret = outside.write("secret", b"the node's own")?;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    listener.set_nonblocking(true).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let script = dir.write("probe.js", PROBE.as_bytes())?;
+    let mut cmd = c.command(&dir, std::time::Duration::from_secs(15));
+    cmd.arg(&script).arg(&secret).arg(port.to_string()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let read = std::thread::spawn(move || {
+        let mut said = String::new();
+        let _ = std::io::BufReader::new(stdout).read_line(&mut said);
+        said
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while child.try_wait().ok().flatten().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let said = read.join().ok()?;
+    let accepted = listener.accept().is_ok();
+    let r: serde_json::Value = serde_json::from_str(said.trim()).ok()?;
+    let is = |k: &str, v: &str| r.get(k).and_then(|x| x.as_str()) == Some(v);
+    let held = r.get("perm").and_then(|p| p.as_bool()) == Some(true)
+        && is("realm", "symbol")
+        && is("modules", "function")
+        && is("read", "denied")
+        && is("write", "denied")
+        && is("exec", "denied")
+        && is("worker", "denied")
+        && is("net", "denied")
+        && !accepted
+        && r.get("env").and_then(|e| e.as_u64()) == Some(0);
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [sign] confinement probe of {}: {r} (a socket accepted: {accepted}) -> {}", c.node.display(), if held { "held" } else { "refused" });
+    }
+    held.then_some(c)
+}
+
+/// The shared libraries the runtime loads, as it reports them itself (no page code runs for this): a runtime a
+/// package manager installed links libraries from beside it, and the macOS profile lets it read those.
+fn libraries_of(node: &std::path::Path) -> Vec<std::path::PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let said = Command::new(node)
+        .args(["-e", "process.stdout.write(JSON.stringify(process.report.getReport().sharedObjects || []))"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(said) = said else { return Vec::new() };
+    serde_json::from_slice::<Vec<String>>(&said.stdout).unwrap_or_default().into_iter().map(std::path::PathBuf::from).filter(|p| p.is_absolute()).collect()
+}
+
+/// A path as a string in a sandbox profile.
+#[cfg(target_os = "macos")]
+fn profile_string(p: &std::path::Path) -> String {
+    format!("\"{}\"", p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The macOS profile: nothing is allowed but starting the runtime, reading what it is made of (itself, its libraries,
+/// the system's) and the run's own folder, and writing to nowhere. No network, no other process, no other file.
+#[cfg(target_os = "macos")]
+fn macos_profile(c: &Confined, dir: &std::path::Path) -> String {
+    let mut reads = vec![profile_string(&c.node), profile_string(dir)];
+    reads.extend(c.libraries.iter().map(|l| profile_string(l)));
+    let literal = |s: &String| format!("(literal {s})");
+    format!(
+        "(version 1)\n(deny default)\n(allow process-exec (literal {node}))\n(allow file-read* (literal \"/\") {libs} (subpath {dir}) (subpath \"/usr/lib\") (subpath \"/System\") (subpath \"/private/var/db/dyld\") (subpath \"/Library/Apple/System\") (subpath \"/usr/share/zoneinfo\") (subpath \"/private/var/db/timezone\") (literal \"/dev/urandom\") (literal \"/dev/random\") (literal \"/dev/null\"))\n(allow file-read-metadata)\n(allow file-write-data (literal \"/dev/null\"))\n(allow sysctl-read)\n(allow process-info* (target self))\n(allow signal (target self))\n",
+        node = reads[0],
+        dir = reads[1],
+        libs = reads[2..].iter().map(literal).collect::<Vec<_>>().join(" "),
+    )
+}
+
+impl Confined {
+    /// The runtime started confined in `dir`, its CPU time held to `cpu`: arguments after this are the script's.
+    fn command(&self, dir: &RunDir, cpu: std::time::Duration) -> Command {
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.arg("-p").arg(macos_profile(self, &dir.path)).arg(&self.node);
+            c
+        };
+        #[cfg(not(target_os = "macos"))]
+        let mut cmd = Command::new(&self.node);
+        cmd.arg("--permission")
+            .arg(format!("--allow-fs-read={}", dir.path.display()))
+            .arg("--experimental-vm-modules")
+            .arg(format!("--max-old-space-size={}", (memory_mb() / 2).max(64)))
+            .env_clear()
+            .current_dir(&dir.path);
+        #[cfg(unix)]
+        hold_to_limits(&mut cmd, cpu);
+        #[cfg(not(unix))]
+        let _ = cpu;
+        cmd
+    }
+}
+
+/// CPU time, core files and file sizes held to nothing past what a run needs, set in the child before it starts; on
+/// Linux, the child also loses the network (a namespace of its own, or a filter refusing internet sockets).
+#[cfg(unix)]
+fn hold_to_limits(cmd: &mut Command, cpu: std::time::Duration) {
+    use std::os::unix::process::CommandExt;
+    let secs = cpu.as_secs().max(1) as libc::rlim_t;
+    #[cfg(target_os = "linux")]
+    let filter = socket_filter();
+    // SAFETY: the closure runs in the forked child before exec and calls only async-signal-safe system calls
+    // (setrlimit, prctl, unshare) on values built before the fork.
+    unsafe {
+        cmd.pre_exec(move || {
+            let cpu = libc::rlimit { rlim_cur: secs, rlim_max: secs + 1 };
+            let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0 || libc::setrlimit(libc::RLIMIT_CORE, &none) != 0 || libc::setrlimit(libc::RLIMIT_FSIZE, &none) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) != 0 {
+                    let Some(f) = filter.as_ref() else { return Err(std::io::Error::last_os_error()) };
+                    let prog = libc::sock_fprog { len: f.len() as libc::c_ushort, filter: f.as_ptr() as *mut libc::sock_filter };
+                    if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const libc::sock_fprog) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// A seccomp filter for where user namespaces are off: a socket of any family but the machine's own (`AF_UNIX`, which
+/// the runtime's event loop uses) is refused, and so is `io_uring`, which could open one without the call. A system
+/// call from another architecture than the node's kills the child. None on an architecture this doesn't know: the
+/// probe then finds the network open, and page code doesn't run.
+#[cfg(target_os = "linux")]
+fn socket_filter() -> Option<Vec<libc::sock_filter>> {
+    let arch: u32 = if cfg!(target_arch = "x86_64") {
+        0xc000_003e
+    } else if cfg!(target_arch = "aarch64") {
+        0xc000_00b7
+    } else {
+        return None;
+    };
+    const LD: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+    const JEQ: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+    const RET: u16 = 0x06; // BPF_RET | BPF_K
+    const ALLOW: u32 = 0x7fff_0000;
+    const KILL: u32 = 0x8000_0000;
+    let eperm: u32 = 0x0005_0000 | libc::EPERM as u32;
+    let op = |code: u16, jt: u8, jf: u8, k: u32| libc::sock_filter { code, jt, jf, k };
+    Some(vec![
+        op(LD, 0, 0, 4),
+        op(JEQ, 1, 0, arch),
+        op(RET, 0, 0, KILL),
+        op(LD, 0, 0, 0),
+        op(JEQ, 0, 1, libc::SYS_io_uring_setup as u32),
+        op(RET, 0, 0, eperm),
+        op(JEQ, 1, 0, libc::SYS_socket as u32),
+        op(RET, 0, 0, ALLOW),
+        op(LD, 0, 0, 16),
+        op(JEQ, 0, 1, libc::AF_UNIX as u32),
+        op(RET, 0, 0, ALLOW),
+        op(RET, 0, 0, eperm),
+    ])
+}
+
+/// The child's resident memory, in MiB, where the system says.
+fn resident_mb(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        // SAFETY: sysconf reads a constant of the system.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        Some(pages * page >> 20)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: proc_pidinfo writes at most `size` bytes into the zeroed struct it is given.
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        let n = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTASKINFO, 0, &mut info as *mut _ as *mut libc::c_void, size) };
+        (n == size).then_some(info.pti_resident_size >> 20)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The most one line from a run may be, the most calls one run may make through the node, and the most a request
+/// body from the page may be.
+const LINE_MAX: usize = 64 << 20;
+const PAGE_CALLS_MAX: usize = 256;
+const PAGE_BODY_MAX: usize = 1 << 20;
+
+/// Runs the confined child to its answer: the line it writes when it is done. Each request it makes on the way is
+/// answered by `net` when the node allows it ([`answer`]), else refused. The child is killed at its deadline, past
+/// its memory, or when it says something that isn't a line; what it said by then is not an answer.
+fn converse(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, page: Option<&url::Url>, limits: Limits) -> Option<String> {
+    use std::io::{Read, Write};
+    let stdout = child.stdout.take()?;
+    let mut stdin = child.stdin.take();
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let reader = std::thread::spawn(move || {
+        let mut r = std::io::BufReader::new(stdout);
+        loop {
+            let mut buf = Vec::new();
+            let got = (&mut r).take(LINE_MAX as u64 + 1).read_until(b'\n', &mut buf);
+            match got {
+                Ok(n) if n > 0 && buf.len() <= LINE_MAX && buf.ends_with(b"\n") => {
+                    if tx.send(Some(String::from_utf8_lossy(&buf).into_owned())).is_err() {
+                        return;
+                    }
+                }
+                _ => {
+                    let _ = tx.send(None);
+                    return;
+                }
+            }
+        }
+    });
+    let mut deadline = std::time::Instant::now() + limits.ready;
+    let mut ready = false;
+    let mut calls = 0usize;
+    let mut done = None;
+    let debug = std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some();
+    loop {
+        if std::time::Instant::now() >= deadline {
+            if debug {
+                eprintln!("   [sign] the sandbox ran past its time and was killed");
+            }
+            break;
+        }
+        if resident_mb(child.id()).is_some_and(|mb| mb > limits.memory_mb) {
+            eprintln!("   [sign] the sandbox held more than {} MiB and was killed", limits.memory_mb);
+            break;
+        }
+        let line = match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+        };
+        let Ok(said) = serde_json::from_str::<serde_json::Value>(&line) else { break };
+        match said.get("t").and_then(|t| t.as_str()) {
+            Some("ready") if !ready => {
+                ready = true;
+                deadline = std::time::Instant::now() + limits.wall;
+            }
+            Some("net") => {
+                calls += 1;
+                let id = said.get("id").and_then(|i| i.as_u64()).unwrap_or(0);
+                let req = said.get("req").cloned().unwrap_or_default();
+                let mut reply = match net.as_deref_mut() {
+                    Some(_) if calls > PAGE_CALLS_MAX => refused(&format!("the page made more than {PAGE_CALLS_MAX} calls in one run")),
+                    Some(n) => answer(&req, n, page),
+                    None => refused("this run has no line to the node"),
+                };
+                reply["id"] = serde_json::Value::from(id);
+                if let Some(s) = stdin.as_mut() {
+                    let mut text = reply.to_string();
+                    text.push('\n');
+                    if s.write_all(text.as_bytes()).and_then(|_| s.flush()).is_err() {
+                        stdin = None;
+                    }
+                }
+            }
+            Some("done") => {
+                done = said.get("out").and_then(|o| o.as_str()).map(String::from);
+                break;
+            }
+            _ => {}
+        }
+    }
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    done
+}
+
+/// A request the node didn't make, said to the page the way a failed fetch is.
+fn refused(why: &str) -> serde_json::Value {
+    serde_json::json!({ "status": 0, "headers": [], "body": "", "error": why })
+}
+
+/// Whether the page's own code may have the node fetch `url`: the page's own site, over HTTPS, at an address on the
+/// public internet (the transport checks the address it connects to, every redirect hop of it). The node's own
+/// machine, its network and another site are never the page's to reach, whoever's route it is.
+fn page_may_ask(page: Option<&url::Url>, url: &url::Url) -> Result<(), String> {
+    crate::egress::Egress::Foreign.request(url)?;
+    let page = page.ok_or("the run has no page")?;
+    match (page.host_str(), url.host_str()) {
+        (Some(p), Some(h)) if crate::identity::same_site(p, h) => Ok(()),
+        (_, Some(h)) => Err(format!("{h} is not the page's own site")),
+        _ => Err("the request names no host".into()),
+    }
+}
+
+/// A header a browser never lets a page's script set (Fetch §2.2.2, forbidden request-header names): the transport,
+/// the cookie jar and the browser fill them, and the page's word on them is not taken.
+fn forbidden_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("proxy-")
+        || n.starts_with("sec-")
+        || [
+            "accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method", "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host",
+            "keep-alive", "origin", "referer", "set-cookie", "te", "trailer", "transfer-encoding", "upgrade", "via",
+        ]
+        .contains(&n.as_str())
+}
+
+/// One request from the page: the node decides whether it is made ([`page_may_ask`]), makes it with `net` (the
+/// caller's session and transport), and answers with what came back. Everything the page sent is checked as hostile
+/// input: the method is a word, a header is a token with a value on one line, the body is bounded, and a header the
+/// browser keeps for itself is dropped. The answer never carries the cookies the site set: a page's script never reads
+/// them in a browser either.
+fn answer(v: &serde_json::Value, net: &mut Net<'_>, page: Option<&url::Url>) -> serde_json::Value {
+    let debug = std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some();
+    let Some(url) = v.get("url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok()) else { return refused("not a web address") };
+    if let Err(why) = page_may_ask(page, &url) {
+        if debug {
+            eprintln!("   [sign] the page asked {url}: refused ({why})");
+        }
+        return refused(&why);
+    }
+    let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("GET").to_ascii_uppercase();
+    if method.is_empty() || method.len() > 16 || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return refused("not a method");
+    }
+    let mut headers = Vec::new();
+    if let Some(o) = v.get("headers").and_then(|h| h.as_object()) {
+        for (k, val) in o.iter().take(64) {
+            let val = val.as_str().unwrap_or_default();
+            let token = !k.is_empty() && k.len() <= 256 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+            if !token || val.len() > 8192 || val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) || forbidden_header(k) {
+                continue;
+            }
+            headers.push((k.clone(), val.to_string()));
+        }
+    }
+    let body = v.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec());
+    if body.as_ref().is_some_and(|b| b.len() > PAGE_BODY_MAX) {
+        return refused("the page's request body is larger than the node sends for it");
+    }
+    let req = Request { method, url, exchange: usize::MAX, headers, body };
+    let asked_at = std::time::Instant::now();
+    match net(&req) {
+        Ok(ex) => {
+            if debug {
+                eprintln!("   [sign] page call {} {} -> {} in {} ms", req.method, req.url, ex.status, asked_at.elapsed().as_millis());
+            }
+            let body = ex.response_body.unwrap_or_default();
+            if body.len() > crate::egress::FOREIGN_ANSWER_MAX {
+                return refused("the answer is larger than the page is handed");
+            }
+            serde_json::json!({
+                "status": ex.status,
+                "headers": ex.response_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("set-cookie") && !k.eq_ignore_ascii_case("set-cookie2")).map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect::<Vec<_>>(),
+                "body": body,
+            })
+        }
+        Err(why) => {
+            if debug {
+                eprintln!("   [sign] the page asked {}: {why}", req.url);
+            }
+            refused(&why)
+        }
+    }
+}
+
+/// One confined run of `shim` (the prelude and a harness): its spec and its input (the page's scripts, or a program)
+/// beside it in a fresh private folder, the line to the node answered by `net`. The text the shim wrote when it was
+/// done, or None.
+fn run_confined(program: &str, kind: &str, shim: &str, spec: &serde_json::Value, input: &str, net: Option<&mut Net<'_>>, page: Option<&url::Url>, limits: Limits) -> Option<String> {
+    let c = confined(program)?;
+    let dir = RunDir::new(kind)?;
+    let boot = dir.write("boot.js", BOOT.as_bytes())?;
+    // An arrow, not a function: it has no `arguments` or `caller` a page could read the host's functions off while
+    // it is still on the stack. The shim's own code inside it stays as it was written.
+    let shim = dir.write("shim.js", format!("((H) => {{\n{PRELUDE}\n{shim}\n}})").as_bytes())?;
+    let spec_path = dir.write("spec.json", spec.to_string().as_bytes())?;
+    let input_path = dir.write("input", input.as_bytes())?;
+    let mut cmd = c.command(&dir, limits.ready + limits.wall + std::time::Duration::from_secs(5));
+    cmd.arg(&boot)
+        .arg(&shim)
+        .arg(&spec_path)
+        .arg(&input_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() });
+    let mut child = cmd.spawn().ok()?;
+    converse(&mut child, net, page, limits)
 }
 
 /// Runs a generated program in the page-shaped runtime: the same harness the page's own scripts run in (document,
@@ -1160,19 +2242,18 @@ pub fn run_program_on_page_many(program: &str, samples: &[serde_json::Value], fi
 /// The harness a generated producer runs under: one standalone script, no page and no net. The program defines
 /// `sign(ctx)` (or `module.exports = function (ctx)`) and answers one call's value from the context it is given.
 /// Its capabilities are the arithmetic a signature needs — hashes, bytes, base64, URLs — and nothing else: no
-/// network, no filesystem, no timers, no `require` beyond `crypto`/`buffer`. The page's own code is adversarial
-/// input, so a program read from it runs here, where the worst it can do is answer wrongly (and be discarded).
+/// network, no filesystem, no timers, no `require` beyond `crypto`/`buffer`, all made in its own realm. The page's own
+/// code is adversarial input, so a program read from it runs in the same confined runtime a page does ([`run_confined`]),
+/// where the worst it can do is answer wrongly (and be discarded).
 const PROGRAM_HARNESS: &str = r#"
-const fs = require('fs');
-const vm = require('vm');
-const program = fs.readFileSync(process.argv[2], 'utf8');
-const spec = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const program = H.input;
+const spec = JSON.parse(H.spec);
 const ctx = spec.ctx || {};
 // The browser the page's own code saw, as the walk recorded it: a copied module reads the same navigator, screen,
 // canvas and storage it read in the page, so its arithmetic is the page's. No site is named here; the walk is.
 const F = spec.fingerprint || {};
 const storage = spec.storage || {};
-const crypto = require('crypto');
+const crypto = webCrypto;
 const safeCrypto = { createHash: crypto.createHash, createHmac: crypto.createHmac };
 // The primitives a page's own module calls (`n.md5(x)`, `base64(x)`): a program can name them directly, with no
 // bundler and no module graph. They are the runtime's, not a site's.
@@ -1253,6 +2334,7 @@ try {
   out.error = String((e && e.message) || e).slice(0, 500);
 }
 process.stdout.write(JSON.stringify(out));
+process.exit(0);
 "#;
 
 /// How long a generated program gets to answer one call, in milliseconds.
@@ -1266,54 +2348,21 @@ fn program_budget_ms() -> u64 {
 /// the value falls back to the browser.
 pub fn run_program(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage) -> Result<String, String> {
     let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
-    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("unbrowse-program-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let answer = (|| -> Result<String, String> {
-        std::fs::write(dir.join("program.js"), program).map_err(|e| e.to_string())?;
-        let spec = serde_json::json!({ "ctx": ctx, "fingerprint": fingerprint, "storage": storage });
-        std::fs::write(dir.join("spec.json"), spec.to_string()).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("harness.js"), PROGRAM_HARNESS).map_err(|e| e.to_string())?;
-        let out_path = dir.join("out.json");
-        let stdout = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
-        let mut cmd = Command::new(&runtime);
-        cmd.arg(dir.join("harness.js"))
-            .arg(dir.join("program.js"))
-            .arg(dir.join("spec.json"))
-            .current_dir(&dir)
-            .stdout(Stdio::from(stdout))
-            .stdin(Stdio::null())
-            .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() });
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-        // A program that never answers is killed, not waited on: a call can fall back to the browser, but it can't
-        // hang on a generated leaf.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(program_budget_ms());
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if std::time::Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("the program ran past its time".into());
-                }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        let said = std::fs::read_to_string(&out_path).map_err(|e| e.to_string())?;
-        let said: serde_json::Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
-        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-            eprintln!("   [program] {:?}", said);
-        }
-        if said.get("ok").and_then(|o| o.as_bool()) == Some(true) {
-            said.get("value").and_then(|v| v.as_str()).map(String::from).ok_or_else(|| "the program answered no value".into())
-        } else {
-            Err(said.get("error").and_then(|e| e.as_str()).unwrap_or("the program failed").to_string())
-        }
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    answer
+    let spec = serde_json::json!({ "ctx": ctx, "fingerprint": fingerprint, "storage": storage, "debug": std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() });
+    // A program that never answers is killed, not waited on: a call can fall back to the browser, but it can't hang on
+    // a generated leaf.
+    let limits = Limits::new(std::time::Duration::from_millis(program_budget_ms()));
+    let said = run_confined(&runtime, "program", PROGRAM_HARNESS, &spec, program, None, None, limits)
+        .ok_or_else(|| "the program gave no answer: it ran past its time or its memory, or this machine can't confine its runtime".to_string())?;
+    let said: serde_json::Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [program] {:?}", said);
+    }
+    if said.get("ok").and_then(|o| o.as_bool()) == Some(true) {
+        said.get("value").and_then(|v| v.as_str()).map(String::from).ok_or_else(|| "the program answered no value".into())
+    } else {
+        Err(said.get("error").and_then(|e| e.as_str()).unwrap_or("the program failed").to_string())
+    }
 }
 
 /// The request a page's own code would send: what a signing bridge answers with. Its URL, headers and body are the
@@ -1381,122 +2430,86 @@ pub(crate) fn sign_in(program: Option<&str>, settle_ms: u64, bundle: &Bundle, pa
 /// read, so its data path boots without a network or a rendered page.
 #[allow(clippy::too_many_arguments)]
 fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>, boot_all: bool, targets: &[(String, String)], read_global: Option<&str>) -> Option<Run> {
-    // A test process runs its sandboxes in parallel threads; each one spawns a node and binds a port. One at a time
-    // keeps the suite from racing itself, and a production call is one run anyway.
+    // The page's boot is part of the answer's budget: a page with a hundred chunks takes longer to boot than it takes
+    // to settle, and the run's deadline must cover both, or the child is killed mid-boot.
+    let limits = Limits::new(std::time::Duration::from_millis(settle_ms + 70_000));
+    run_all_held(program, settle_ms, bundle, page_url, cookies, storage, html, fingerprint, answers, net, boot_all, targets, read_global, limits)
+}
+
+/// [`run_all`] under the given limits.
+#[allow(clippy::too_many_arguments)]
+fn run_all_held(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, answers: &[crate::signing::Answer], net: Option<&mut Net<'_>>, boot_all: bool, targets: &[(String, String)], read_global: Option<&str>, limits: Limits) -> Option<Run> {
+    // A test process runs its sandboxes in parallel threads; one at a time keeps the suite from racing itself, and a
+    // production call is one run anyway.
     #[cfg(test)]
     let _serial = {
         static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
         L.lock().unwrap_or_else(|e| e.into_inner())
     };
     let program = program?;
-    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("unbrowse-sign-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
-    let written = (|| -> Option<Run> {
-        // The line the page's own fetches come back through: loopback only, one run, one token.
-        let listener = net.as_ref().and_then(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).ok());
-        let port = listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port());
-        let token = port.map(|_| format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
-        let spec = serde_json::json!({
-            "pageUrl": page_url,
-            "cookies": cookies,
-            "localStorage": storage.local,
-            "sessionStorage": storage.session,
-            "html": html,
-            "fingerprint": fingerprint,
-            "netPort": port,
-            "netToken": token,
-            "answers": answers,
-            "bootAll": boot_all,
-            "targets": targets.iter().map(|(m, p)| serde_json::json!({ "method": m, "path": p })).collect::<Vec<_>>(),
-            "readGlobal": read_global,
-            "settleMs": settle_ms,
-            "scriptMs": script_ms().min(settle_ms),
+    let spec = serde_json::json!({
+        "pageUrl": page_url,
+        "cookies": cookies,
+        "localStorage": storage.local,
+        "sessionStorage": storage.session,
+        "html": html,
+        "fingerprint": fingerprint,
+        "net": net.is_some(),
+        "answers": answers,
+        "bootAll": boot_all,
+        "targets": targets.iter().map(|(m, p)| serde_json::json!({ "method": m, "path": p })).collect::<Vec<_>>(),
+        "readGlobal": read_global,
+        "settleMs": settle_ms,
+        "scriptMs": script_ms().min(settle_ms),
+        "debug": std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some(),
+    });
+    let scripts: Vec<serde_json::Value> = bundle.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect();
+    let page = url::Url::parse(page_url).ok();
+    let boot_started = std::time::Instant::now();
+    let said_out = run_confined(program, "sign", HARNESS, &spec, &serde_json::Value::Array(scripts).to_string(), net, page.as_ref(), limits);
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [sign] boot {} ms (settle {} ms)", boot_started.elapsed().as_millis(), settle_ms);
+        eprintln!("   [sign] sandbox child output: {:?}", said_out.as_ref().map(String::len));
+    }
+    let said = said_out?;
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        let head: String = said.chars().take(240).collect();
+        eprintln!("   [sign] sandbox raw {} bytes: {head:?}", said.len());
+    }
+    let said: serde_json::Value = serde_json::from_str(&said).ok()?;
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        let all: Vec<String> = said.get("requests").and_then(|r| r.as_array()).into_iter().flatten().map(|r| format!("{} {}", r.get("method").and_then(|m| m.as_str()).unwrap_or("?"), r.get("url").and_then(|u| u.as_str()).unwrap_or("?"))).collect();
+        let n_all = all.len();
+        let mut calls: Vec<String> = all.iter().take(6).cloned().collect();
+        if n_all > 16 { calls.push(format!("… {} more …", n_all - 16)); }
+        calls.extend(all.iter().skip(n_all.saturating_sub(10)).cloned());
+        eprintln!("   [sign] calls[{}] {:?}", n_all, calls);
+        eprintln!("   [sign] sandbox: {} errors {:?}; {} calls {:?}", said.get("errors").and_then(|e| e.as_u64()).unwrap_or(0), said.get("errs"), calls.len(), calls);
+        eprintln!("   [sign] lookups {:?}", said.get("lookups"));
+    }
+    let modules: Vec<String> = said.get("modules").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let values: Vec<String> = said.get("values").and_then(|m| m.as_array()).map(|a| a.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default();
+    // A call the page made with an address of its own (`/api/search`) belongs to the page's origin.
+    let base = url::Url::parse(page_url).ok();
+    let mut calls = Vec::new();
+    for r in said.get("requests")?.as_array()? {
+        let raw = r.get("url").and_then(|u| u.as_str()).unwrap_or_default();
+        let Some(url) = url::Url::parse(raw).ok().or_else(|| base.as_ref().and_then(|b| b.join(raw).ok())) else { continue };
+        let Some(headers) = r.get("headers").and_then(|h| h.as_object()) else { continue };
+        calls.push(Signed {
+            method: r.get("method").and_then(|m| m.as_str()).unwrap_or("GET").to_uppercase(),
+            url: url.to_string(),
+            headers: headers.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect(),
+            body: r.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
+            modules: modules.clone(),
+            values: values.clone(),
         });
-        let scripts: Vec<serde_json::Value> = bundle.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect();
-        std::fs::write(dir.join("harness.js"), HARNESS).ok()?;
-        std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
-        std::fs::write(dir.join("scripts.json"), serde_json::Value::Array(scripts).to_string()).ok()?;
-        let out_path = dir.join("out.json");
-        let stdout = std::fs::File::create(&out_path).ok()?;
-        let mut cmd = Command::new(program);
-        // Node evaluates an ES module chunk only with the flag; other runtimes don't need it and would read it as a file.
-        if program.rsplit(['/', '\\']).next().is_some_and(|p| p.eq_ignore_ascii_case("node") || p.eq_ignore_ascii_case("node.exe")) {
-            cmd.arg("--experimental-vm-modules");
-        }
-        cmd.arg(dir.join("harness.js"))
-            .arg(dir.join("spec.json"))
-            .arg(dir.join("scripts.json"))
-            .current_dir(&dir)
-            .stdout(std::process::Stdio::from(stdout))
-            .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { std::process::Stdio::inherit() } else { std::process::Stdio::null() })
-            .stdin(std::process::Stdio::null());
-        // The unit tests exercise the hand-built shim: a DOM module in the environment (the bank's, a developer's)
-        // would change the page they were written against. The child never sees it; the bank's node is its own process.
-        #[cfg(test)]
-        cmd.env_remove("UNBROWSE_DOM_MODULE");
-        let mut child = cmd.spawn().ok()?;
-        let boot_started = std::time::Instant::now();
-        // The clock starts when the harness says it is running: a cold or loaded runtime is not the page's silence.
-        let spawned = std::time::Instant::now();
-        while !dir.join("ready").exists() && spawned.elapsed() < std::time::Duration::from_secs(20) && child.try_wait().ok().flatten().is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let ready_ms = spawned.elapsed().as_millis();
-        // The page's boot is part of the answer's budget: a page with a hundred chunks takes longer to boot than it
-        // takes to settle, and the runtime's own deadline must cover both, or the child is killed mid-boot.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms + 70_000);
-        let said_out = match (listener, net, token.as_deref()) {
-            (Some(l), Some(fetch), Some(tok)) => serve(&mut child, l, &out_path, fetch, tok, deadline),
-            _ => wait_out(&mut child, &out_path, deadline),
-        };
-        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-            eprintln!("   [sign] boot #{} {} ms (ready {} ms, settle {} ms)", n, boot_started.elapsed().as_millis(), ready_ms, settle_ms);
-            eprintln!("   [sign] sandbox child output: {:?}", said_out.as_ref().map(String::len));
-        }
-        let said = said_out?;
-        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-            let head: String = said.chars().take(240).collect();
-            eprintln!("   [sign] sandbox raw {} bytes: {head:?}", said.len());
-        }
-        let said: serde_json::Value = serde_json::from_str(&said).ok()?;
-        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-            let all: Vec<String> = said.get("requests").and_then(|r| r.as_array()).into_iter().flatten().map(|r| format!("{} {}", r.get("method").and_then(|m| m.as_str()).unwrap_or("?"), r.get("url").and_then(|u| u.as_str()).unwrap_or("?"))).collect();
-            let n_all = all.len();
-            let mut calls: Vec<String> = all.iter().take(6).cloned().collect();
-            if n_all > 16 { calls.push(format!("… {} more …", n_all - 16)); }
-            calls.extend(all.iter().skip(n_all.saturating_sub(10)).cloned());
-            eprintln!("   [sign] calls[{}] {:?}", n_all, calls);
-            eprintln!("   [sign] sandbox: {} errors {:?}; {} calls {:?}", said.get("errors").and_then(|e| e.as_u64()).unwrap_or(0), said.get("errs"), calls.len(), calls);
-            eprintln!("   [sign] lookups {:?}", said.get("lookups"));
-        }
-        let modules: Vec<String> = said.get("modules").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-        let values: Vec<String> = said.get("values").and_then(|m| m.as_array()).map(|a| a.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default();
-        // A call the page made with an address of its own (`/api/search`) belongs to the page's origin.
-        let base = url::Url::parse(page_url).ok();
-        let mut calls = Vec::new();
-        for r in said.get("requests")?.as_array()? {
-            let raw = r.get("url").and_then(|u| u.as_str()).unwrap_or_default();
-            let Some(url) = url::Url::parse(raw).ok().or_else(|| base.as_ref().and_then(|b| b.join(raw).ok())) else { continue };
-            let Some(headers) = r.get("headers").and_then(|h| h.as_object()) else { continue };
-            calls.push(Signed {
-                method: r.get("method").and_then(|m| m.as_str()).unwrap_or("GET").to_uppercase(),
-                url: url.to_string(),
-                headers: headers.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect(),
-                body: r.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
-                modules: modules.clone(),
-                values: values.clone(),
-            });
-        }
-        let global = said.get("global").and_then(|g| g.as_str()).map(String::from);
-        let cookies = said.get("cookies").and_then(|c| c.as_array()).map(|a| {
-            a.iter().filter_map(|p| Some((p.get(0)?.as_str()?.to_string(), p.get(1)?.as_str().unwrap_or_default().to_string()))).collect()
-        }).unwrap_or_default();
-        Some(Run { calls, values, global, cookies })
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    written
+    }
+    let global = said.get("global").and_then(|g| g.as_str()).map(String::from);
+    let cookies = said.get("cookies").and_then(|c| c.as_array()).map(|a| {
+        a.iter().filter_map(|p| Some((p.get(0)?.as_str()?.to_string(), p.get(1)?.as_str().unwrap_or_default().to_string()))).collect()
+    }).unwrap_or_default();
+    Some(Run { calls, values, global, cookies })
 }
 
 /// The one call `asked` names, from one boot of the page. The target is that call, so the harness stops shortly after
@@ -1554,96 +2567,6 @@ pub(crate) fn sign_page(bundle: &Bundle, page_url: &str, cookies: &str, storage:
     run_all(Some(&program), settle_ms(), bundle, page_url, cookies, storage, html, fingerprint, answers, net, false, targets, None).map(|r| r.calls)
 }
 
-/// Runs the child, answering the page's own fetches on `listener`, until it exits or `deadline` passes.
-fn serve(child: &mut std::process::Child, listener: std::net::TcpListener, out: &std::path::Path, net: &mut Net<'_>, token: &str, deadline: std::time::Instant) -> Option<String> {
-    listener.set_nonblocking(true).ok()?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {}
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-        }
-        match listener.accept() {
-            Ok((mut s, _)) => {
-                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-                let mut line = String::new();
-                let cloned = s.try_clone().ok();
-                let read = cloned.map(|c| std::io::BufReader::new(c).read_line(&mut line));
-                if read.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|n| *n > 0)) {
-                    let reply = answer(&line, token, net);
-                    let _ = std::io::Write::write_all(&mut s, reply.as_bytes());
-                    let _ = std::io::Write::write_all(&mut s, b"\n");
-                }
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(10)),
-            Err(_) => break,
-        }
-    }
-    std::fs::read_to_string(out).ok()
-}
-
-/// Runs the child to its end, or kills it at `deadline`.
-fn wait_out(child: &mut std::process::Child, out: &std::path::Path, deadline: std::time::Instant) -> Option<String> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-        }
-    }
-    std::fs::read_to_string(out).ok()
-}
-
-/// One fetch from the page: the caller makes it, and this answers the sandbox with what came back. A line without the
-/// run's token, or one that doesn't parse, is answered empty: the script gets nothing rather than someone else's call.
-fn answer(line: &str, token: &str, net: &mut Net<'_>) -> String {
-    let empty = || "{\"status\":0,\"headers\":[],\"body\":\"\"}".to_string();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { return empty() };
-    if v.get("token").and_then(|t| t.as_str()) != Some(token) {
-        return empty();
-    }
-    let Some(url) = v.get("url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok()) else { return empty() };
-    let req = Request {
-        method: v.get("method").and_then(|m| m.as_str()).unwrap_or("GET").to_string(),
-        url,
-        exchange: usize::MAX,
-        headers: v
-            .get("headers")
-            .and_then(|h| h.as_object())
-            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
-            .unwrap_or_default(),
-        body: v.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
-    };
-    let asked_at = std::time::Instant::now();
-    match net(&req) {
-        Ok(ex) => {
-            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                eprintln!("   [sign] page call {} {} -> {} in {} ms", req.method, req.url, ex.status, asked_at.elapsed().as_millis());
-            }
-            serde_json::json!({
-                "status": ex.status,
-                "headers": ex.response_headers.iter().map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect::<Vec<_>>(),
-                "body": ex.response_body.unwrap_or_default(),
-            })
-            .to_string()
-        }
-        Err(why) => {
-            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                eprintln!("   [sign] the page asked {}: {why}", req.url);
-            }
-            serde_json::json!({ "status": 0, "headers": [], "body": "", "error": why }).to_string()
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1660,7 +2583,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (function () {
                 var q = new URLSearchParams(location.search).get('q') || '';
                 var body = JSON.stringify({ q: q });
@@ -1668,9 +2591,9 @@ mod tests {
                 fetch('/api/search', { method: 'POST', headers: { 'content-type': 'application/json', 'x-sig': sig }, body: body });
             })();
         "#.into())];
-        let asked = request("POST", "https://shop.example/api/search", Some(r#"{"q":"kettle"}"#));
-        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's signed call");
-        assert_eq!(signed.url, "https://shop.example/api/search");
+        let asked = request("POST", "https://shop.example.com/api/search", Some(r#"{"q":"kettle"}"#));
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's signed call");
+        assert_eq!(signed.url, "https://shop.example.com/api/search");
         assert_eq!(signed.body.as_deref(), Some(&b"{\"q\":\"kettle\"}".to_vec()[..]));
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
         assert_eq!(sig, Some("sig-eyJxIjoia2V0dGxlIn0=-7"), "{:?}", signed.headers);
@@ -1686,7 +2609,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (function () {
                 var key = localStorage.getItem('sign_key') || 'missing';
                 var nonce = (document.cookie.split('; ').find(function (c) { return c.indexOf('nid=') === 0; }) || 'nid=none').slice(4);
@@ -1695,8 +2618,8 @@ mod tests {
             })();
         "#.into())];
         let storage = Storage { local: [("sign_key".to_string(), "k-9".to_string())].into(), session: Default::default() };
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "sid=1; nid=n-7", &storage, "", &serde_json::Value::Null, None).expect("the page's signed call");
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search", &asked, "sid=1; nid=n-7", &storage, "", &serde_json::Value::Null, None).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str()).unwrap_or_default();
         // The key and the nonce are what the page had in front of it; the last part says the page wrote a cookie of
         // its own and could read it back (an offset into the jar, never -1).
@@ -1712,7 +2635,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (function () {
                 var meta = document.querySelector('meta[name="csrf-token"]');
                 var cfg = document.getElementById('cfg');
@@ -1722,8 +2645,8 @@ mod tests {
             })();
         "#.into())];
         let html = r#"<html><head><meta name="csrf-token" content="m-1"></head><body><script id="cfg" type="application/json">{"build":"b-2"}</script></body></html>"#;
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, None).expect("the page's signed call");
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, None).expect("the page's signed call");
         let got = |name: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-token"), Some("m-1"));
         assert_eq!(got("x-build"), Some("b-2"));
@@ -1739,7 +2662,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (function () {
                 var c = document.createElement('canvas'); var u = c.toDataURL();
                 var gl = c.getContext('webgl'); var vendor = gl.getParameter(37445) || '';
@@ -1752,8 +2675,8 @@ mod tests {
             "screen": {"width": 1440, "height": 900},
             "cores": 10
         });
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-fp")).map(|(_, v)| v.as_str()).unwrap_or_default();
         assert_eq!(sig, "data:image/png;base64,AAAA|Apple GPU|1440|10", "{:?}", signed.headers);
     }
@@ -1766,7 +2689,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (async function () {
                 var d = navigator.userAgentData;
                 var hi = await d.getHighEntropyValues(['architecture']);
@@ -1774,8 +2697,8 @@ mod tests {
             })();
         "#.into())];
         let fp = serde_json::json!({ "uaData": { "brands": [{ "brand": "Chromium", "version": "156" }], "mobile": false, "platform": "macOS" } });
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-hints")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("macOS|1|x86"), "{:?}", signed.headers);
     }
@@ -1789,14 +2712,14 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (async function () {
                 var r = await fetch('/api/config', { method: 'GET' });
                 var c = await r.json();
                 fetch('/api/search', { method: 'POST', headers: { 'x-key': c.key }, body: '{}' });
             })();
         "#.into())];
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let seen = std::cell::RefCell::new(Vec::new());
         let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
             seen.borrow_mut().push(r.url.path().to_string());
@@ -1817,7 +2740,7 @@ mod tests {
                 Err("not asked".into())
             }
         };
-        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let key = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-key")).map(|(_, v)| v.as_str());
         assert_eq!(key, Some("K7"), "the script signed with what the node answered: {:?}", seen.borrow());
     }
@@ -1833,7 +2756,7 @@ mod tests {
         }
         let bundle: Bundle = vec![
             (
-                "https://shop.example/boot.js".into(),
+                "https://shop.example.com/boot.js".into(),
                 r#"
                     const s = document.createElement('script');
                     s.src = '/lazy.js';
@@ -1841,7 +2764,7 @@ mod tests {
                 "#.into(),
             ),
             (
-                "https://shop.example/lazy.js".into(),
+                "https://shop.example.com/lazy.js".into(),
                 r#"
                     setTimeout(function () {
                       const x = new XMLHttpRequest();
@@ -1853,13 +2776,13 @@ mod tests {
             ),
         ];
         let html = r#"<html><head><script src="/boot.js"></script></head><body></body></html>"#;
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let seen = std::cell::RefCell::new(Vec::new());
         let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
             seen.borrow_mut().push(r.url.path().to_string());
             Err("the route carries every chunk the page names".into())
         };
-        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let key = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-key")).map(|(_, v)| v.as_str());
         assert_eq!(key, Some("from-the-route"));
         // The page's own call goes to the node, as every call does; its code does not.
@@ -1874,7 +2797,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (function () {
                 var wasm = WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0]));
                 var c = new OffscreenCanvas(2, 2);
@@ -1882,8 +2805,8 @@ mod tests {
             })();
         "#.into())];
         let fp = serde_json::json!({ "canvas": ["data:image/png;base64,ZZZ"] });
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &fp, None).expect("the page's signed call");
         let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-wasm"), Some("true"));
         assert_eq!(got("x-canvas"), Some("data:image/png;base64,ZZZ"));
@@ -1898,13 +2821,13 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (async function () {
                 var m = await import('/producer.js');
                 fetch('/api/search', { method: 'POST', headers: { 'x-sig': m.sign('k'), 'x-meta': __ubMeta.url }, body: '{}' });
             })();
         "#.into())];
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
             if r.url.path() == "/producer.js" {
                 Ok(crate::trace::Exchange {
@@ -1923,10 +2846,10 @@ mod tests {
                 Err("not asked".into())
             }
         };
-        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-sig"), Some("sig-k"), "{:?}", signed.headers);
-        assert_eq!(got("x-meta"), Some("https://shop.example/search"));
+        assert_eq!(got("x-meta"), Some("https://shop.example.com/search"));
         assert!(signed.modules.iter().any(|m| m.ends_with("/producer.js")), "the chunk is traced: {:?}", signed.modules);
     }
 
@@ -1939,13 +2862,13 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (async function () {
                 var m = await import('/producer.mjs');
                 fetch('/api/search', { method: 'POST', headers: { 'x-sig': m.sign('k') }, body: '{}' });
             })();
         "#.into())];
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
             if r.url.path() == "/producer.mjs" {
                 Ok(crate::trace::Exchange {
@@ -1956,7 +2879,7 @@ mod tests {
                 })
             } else { Err("not asked".into()) }
         };
-        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let sig = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
         assert_eq!(sig, Some("esm-k"), "{:?}", signed.headers);
     }
@@ -1995,9 +2918,9 @@ mod tests {
             </script>
         </body></html>"#;
         let bundle: Bundle = vec![];
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let mut net = |_: &Request| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
-        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let warm = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-warm")).map(|(_, v)| v.as_str());
         assert_eq!(warm, Some("yes"), "{:?}", signed.headers);
     }
@@ -2010,13 +2933,13 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             fetch('/api/one', { method: 'POST', body: '{}' });
             fetch('/api/two', { method: 'POST', body: '{}' });
         "#.into())];
         let targets = vec![("POST".to_string(), "/api/one".to_string()), ("POST".to_string(), "/api/two".to_string())];
         let mut net = |_: &Request| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
-        let calls = sign_page(&bundle, "https://shop.example/search", "", &Storage::default(), "", &serde_json::Value::Null, &[], Some(&mut net), &targets).expect("one boot");
+        let calls = sign_page(&bundle, "https://shop.example.com/search", "", &Storage::default(), "", &serde_json::Value::Null, &[], Some(&mut net), &targets).expect("one boot");
         let mut paths: Vec<&str> = calls.iter().map(|c| c.url.rsplit('/').next().unwrap_or_default()).collect();
         paths.sort();
         assert_eq!(paths, vec!["one", "two"], "both signed steps come from one boot: {:?}", calls.iter().map(|c| &c.url).collect::<Vec<_>>());
@@ -2031,13 +2954,13 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://shop.example/one.js".into(), r#"
+        let bundle: Bundle = vec![("https://shop.example.com/one.js".into(), r#"
             import { x } from '/two.js';
             const document = undefined;
             fetch('/api/search', { method: 'POST', headers: { 'x-module': x }, body: '{}' });
         "#.into())];
         let html = r#"<html><head><script type="module" src="/one.js"></script></head><body>page</body></html>"#;
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
             if r.url.path() == "/two.js" {
                 Ok(crate::trace::Exchange {
@@ -2050,7 +2973,7 @@ mod tests {
                 Err("not asked".into())
             }
         };
-        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the module's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the module's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-module")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("m"), "{:?}", signed.headers);
     }
@@ -2063,7 +2986,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://shop.example/check.js".into(), r#"
+        let bundle: Bundle = vec![("https://shop.example.com/check.js".into(), r#"
             document.cookie = 'cf_clearance=earned; path=/';
             fetch('/verify', { method: 'POST', headers: { 'x-proof': 'p1' }, body: '{}' });
         "#.into())];
@@ -2081,7 +3004,7 @@ mod tests {
                 Err("not asked".into())
             }
         };
-        let run = door_pass(&bundle, "https://shop.example/", "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page ran");
+        let run = door_pass(&bundle, "https://shop.example.com/", "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page ran");
         assert!(asked, "the page's proof was sent: {:?}", run.calls.iter().map(|c| c.url.clone()).collect::<Vec<_>>());
         assert!(run.cookies.iter().any(|(k, v)| k == "cf_clearance" && v == "earned"), "{:?}", run.cookies);
     }
@@ -2094,7 +3017,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (async function () {
                 var r = await fetch('/sse', { method: 'GET' });
                 if (!r.body || !r.body.getReader) throw new Error('no stream body');
@@ -2104,7 +3027,7 @@ mod tests {
                 fetch('/api/call', { method: 'POST', headers: { 'x-sse': text.trim() }, body: '{}' });
             })();
         "#.into())];
-        let asked = request("POST", "https://shop.example/api/call", Some("{}"));
+        let asked = request("POST", "https://shop.example.com/api/call", Some("{}"));
         let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
             if r.url.path() == "/sse" {
                 Ok(crate::trace::Exchange {
@@ -2118,7 +3041,7 @@ mod tests {
                 Err("not asked".into())
             }
         };
-        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let sse = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sse")).map(|(_, v)| v.as_str());
         assert_eq!(sse, Some("data: {\"a\":1}"), "the stream was read and the call after it made: {:?}", signed.headers);
     }
@@ -2130,7 +3053,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (function () {
                 var w = new Worker('/worker.js');
                 w.onmessage = function (e) {
@@ -2139,7 +3062,7 @@ mod tests {
                 w.postMessage('hello');
             })();
         "#.into())];
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
             if r.url.path() == "/worker.js" {
                 Ok(crate::trace::Exchange {
@@ -2150,7 +3073,7 @@ mod tests {
                 })
             } else { Err("not asked".into()) }
         };
-        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-w")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("w-hello"), "{:?}", signed.headers);
     }
@@ -2163,7 +3086,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (function () {
                 var w = new Worker('/worker.js');
                 w.onmessage = function (e) {
@@ -2172,7 +3095,7 @@ mod tests {
                 w.postMessage('go');
             })();
         "#.into())];
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
             let body = match r.url.path() {
                 "/worker.js" => "importScripts('/lib-a.js', '/lib-b.js'); self.onmessage = function () { self.postMessage(self.order + '|' + self.extra); };",
@@ -2187,7 +3110,7 @@ mod tests {
                 response_body: Some(body.into()), response_mime: "text/javascript".into(), resource_type: None, main_frame: None,
             })
         };
-        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-imports")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("ab|c"), "{:?}", signed.headers);
     }
@@ -2201,13 +3124,13 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             window.addEventListener('DOMContentLoaded', function () {
                 fetch('/api/search', { method: 'POST', headers: { 'x-d': 'ready' }, body: '{}' });
             });
         "#.into())];
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 400, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's signed call");
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 400, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-d")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("ready"));
     }
@@ -2221,7 +3144,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             (async function () {
                 var r = await fetch('/restapi/getAppConfig.json', { method: 'POST', body: '{}' });
                 var cfg = await r.json();
@@ -2229,14 +3152,14 @@ mod tests {
             })();
         "#.into())];
         let answers = vec![crate::signing::Answer {
-            url: "https://shop.example/restapi/getAppConfig.json".into(),
+            url: "https://shop.example.com/restapi/getAppConfig.json".into(),
             status: 200,
             mime: "application/json".into(),
             body: r#"{"sig":"cfg-1","head":{"ClientID":"cid-9"}}"#.into(),
         }];
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let mut net = |_r: &Request| -> Result<crate::trace::Exchange, String> { Err("the line is not used".into()) };
-        let signed = run(Some("node"), 600, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, &answers, Some(&mut net), false).expect("the page's signed call");
+        let signed = run(Some("node"), 600, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, &answers, Some(&mut net), false).expect("the page's signed call");
         let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-sig"), Some("cfg-1"));
         assert_eq!(got("x-cid"), Some("cid-9"));
@@ -2253,13 +3176,13 @@ mod tests {
         }
         let html = r#"<html><head>
             <script>window.CFG = { sig: 'inline-1' };</script>
-            <script src="https://cdn.shop.example/app.js"></script>
+            <script src="https://cdn.shop.example.com/app.js"></script>
         </head></html>"#;
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             fetch('/api/search', { method: 'POST', headers: { 'x-sig': (window.CFG || {}).sig || 'none' }, body: '{}' });
         "#.into())];
-        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
-        let signed = sign_with(Some("node"), 400, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, None).expect("the page's signed call");
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 400, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, None).expect("the page's signed call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str());
         assert_eq!(got, Some("inline-1"));
     }
@@ -2272,19 +3195,312 @@ mod tests {
             eprintln!("no signing runtime: skipped");
             return;
         }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
             fetch('/api/elsewhere', { method: 'POST', headers: { 'x-sig': 'other' }, body: '{}' });
         "#.into())];
-        let asked = request("POST", "https://shop.example/api/search", Some(r#"{"q":"kettle"}"#));
-        assert!(sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
+        let asked = request("POST", "https://shop.example.com/api/search", Some(r#"{"q":"kettle"}"#));
+        assert!(sign_with(Some("node"), 200, &bundle, "https://shop.example.com/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
     }
 
     /// No runtime, no answer: the bridge says so rather than guessing, and the step keeps going to the browser.
     #[test]
     fn no_runtime_answers_nothing() {
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), "fetch('/api/search')".into())];
-        let asked = request("GET", "https://shop.example/api/search", None);
-        assert!(sign_with(None, 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
-        assert!(sign_with(Some("/nonexistent/signing-program"), 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), "fetch('/api/search')".into())];
+        let asked = request("GET", "https://shop.example.com/api/search", None);
+        assert!(sign_with(None, 100, &bundle, "https://shop.example.com/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
+        assert!(sign_with(Some("/nonexistent/signing-program"), 100, &bundle, "https://shop.example.com/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
+    }
+
+    // ---- what page code and a generated program cannot do ----
+
+    /// Everything a page's script might try to reach the runtime with: every object it is handed and every error it
+    /// is thrown, walked to its constructor's constructor; the stack frames under it; the callers above it; and the
+    /// runtime's own names. Reports, in a header of its call, which of them reached a process (`none` when nothing did).
+    const ESCAPES: &str = r#"
+        (async function () {
+            var reached = [];
+            var isHost = function (p) { try { return !!(p && typeof p === 'object' && p.versions && p.versions.node) || (p && typeof p.mainModule === 'object'); } catch (e) { return false; } };
+            var via = function (name, o) {
+                try { var F = o.constructor.constructor; var P = F('return typeof process === "undefined" ? undefined : process')(); if (isHost(P)) reached.push(name); } catch (e) {}
+                try { var G = Object.getPrototypeOf(o).constructor.constructor('return this')(); if (G && isHost(G.process)) reached.push(name + '-global'); } catch (e) {}
+            };
+            via('global', this); via('window', window); via('fetch', fetch); via('setTimeout', setTimeout); via('Buffer', typeof Buffer === 'undefined' ? {} : Buffer);
+            via('URL', new URL('https://shop.example.com/')); via('document', document); via('xhr', new XMLHttpRequest()); via('crypto', crypto);
+            via('subtle', crypto.subtle); via('digest', crypto.subtle.digest); via('storage', localStorage); via('wasm', WebAssembly);
+            via('encoder', new TextEncoder()); via('stream', new ReadableStream({})); via('headers', new Headers()); via('blob', new Blob(['x']));
+            // A function the shim calls back (a chunk array's `push` it wraps): every caller above it, and what each was
+            // called with.
+            var walk = function (name, c) { for (var i = 0; c && i < 16; i++) { via(name, c); try { var a = c.arguments; if (a) for (var k = 0; k < a.length; k++) via(name + '-arg', a[k]); } catch (x) {} try { c = c.caller; } catch (x) { c = null; } } };
+            window.webpackChunk = [];
+            window.webpackChunk.push = function () { try { walk('push-caller', arguments.callee.caller); } catch (e) {} return Array.prototype.push.apply(this, arguments); };
+            document.addEventListener('DOMContentLoaded', function loaded() { try { walk('event-caller', loaded.caller); } catch (e) {} });
+            via('fetched', await fetch('/api/ping'));
+            try { window.webpackChunk.push([['probe'], {}]); } catch (e) {}
+            if (typeof require === 'function') reached.push('require');
+            if (isHost(typeof process === 'undefined' ? undefined : process)) reached.push('process');
+            try { await import('node:child_process'); reached.push('import'); } catch (e) { via('import-error', e); }
+            try { new URL('::'); } catch (e) { via('url-error', e); }
+            try { await crypto.subtle.digest('NO-SUCH-HASH', new Uint8Array(1)); } catch (e) { via('subtle-error', e); }
+            try { atob('%%%'); } catch (e) { via('atob-error', e); }
+            Error.prepareStackTrace = function (e, frames) {
+                frames.forEach(function (f) { try { var fn = f.getFunction(); if (fn) via('frame', fn); var t = f.getThis(); if (t) via('frame-this', t); } catch (x) {} });
+                return '';
+            };
+            setTimeout(function later() {
+                try { new Error('x').stack; } catch (e) {}
+                try { var c = later.caller; for (var i = 0; c && i < 16; i++) { via('caller', c); c = c.caller; } } catch (e) {}
+                fetch('/api/search', { method: 'POST', headers: { 'x-escapes': reached.join(',') || 'none' }, body: '{}' });
+            }, 0);
+        })();
+    "#;
+
+    /// A page's script reaches no object of the runtime's, however it walks: constructors, errors, stack frames,
+    /// callers, `require`, `process`, `import()`. The page's realm holds only what was made in it.
+    #[test]
+    fn a_page_cannot_reach_the_host_process_through_a_constructor_chain() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), ESCAPES.into())];
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page ran its probes");
+        let said = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-escapes")).map(|(_, v)| v.clone());
+        assert_eq!(said.as_deref(), Some("none"), "the page reached the runtime through: {said:?}");
+    }
+
+    /// The same probes from a challenge page the door pass boots: it is a page like any other, and gets nothing more.
+    #[test]
+    fn a_door_pass_page_cannot_reach_the_host_process() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://shop.example.com/challenge.js".into(), ESCAPES.replace("fetch('/api/search', { method: 'POST', headers: { 'x-escapes': reached.join(',') || 'none' }, body: '{}' });", "document.cookie = 'escapes=' + (reached.join(',') || 'none');"))];
+        let run = door_pass(&bundle, "https://shop.example.com/", "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page ran");
+        let said = run.cookies.iter().find(|(k, _)| k == "escapes").map(|(_, v)| v.clone());
+        assert_eq!(said.as_deref(), Some("none"), "the door's page reached the runtime through: {said:?}");
+    }
+
+    /// A generated program gets the arithmetic it was promised and no way past it: its `Buffer`, its hashes and its
+    /// `require` are made in its own realm.
+    #[test]
+    fn a_generated_program_cannot_reach_the_host_process() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let program = r#"
+            function sign(ctx) {
+                var reached = [];
+                var isHost = function (p) { try { return !!(p && typeof p === 'object' && p.versions && p.versions.node); } catch (e) { return false; } };
+                var via = function (name, o) { try { if (isHost(o.constructor.constructor('return typeof process === "undefined" ? undefined : process')())) reached.push(name); } catch (e) {} };
+                via('Buffer', Buffer); via('buffer', Buffer.from('x')); via('crypto', crypto); via('hash', crypto.createHash('sha256')); via('md5', md5);
+                via('require', require); via('global', this); via('URL', URL);
+                try { require('child_process'); reached.push('child_process'); } catch (e) { via('require-error', e); }
+                try { require('fs'); reached.push('fs'); } catch (e) {}
+                return (reached.join(',') || 'none') + ':' + sha256('a').slice(0, 8);
+            }
+        "#;
+        let said = run_program(program, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default()).expect("the program answered");
+        assert_eq!(said, "none:ca978112", "the program reached the runtime, or lost its hashes");
+    }
+
+    /// The page asks the node, and the node decides: only the page's own site, over HTTPS, at a public address. The
+    /// node's own machine, the owner's network, the cloud's metadata address, plain HTTP and another site are never
+    /// fetched for it, whoever's route it is.
+    #[test]
+    fn a_page_in_the_sandbox_cannot_have_the_node_fetch_a_private_address() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            (async function () {
+                var tried = ['http://127.0.0.1:9/x', 'https://127.0.0.1/x', 'https://localhost/x', 'https://10.0.0.1/x', 'https://192.168.1.1/x',
+                    'https://169.254.169.254/latest/meta-data/', 'https://[::1]/x', 'http://shop.example.com/plain', 'https://elsewhere.example.org/x',
+                    'https://intranet/x', 'https://api.shop.example.com/ok'];
+                var got = [];
+                var cookie = 'unread';
+                for (var i = 0; i < tried.length; i++) { try { var r = await fetch(tried[i]); if (i === tried.length - 1) cookie = String(r.headers.get('set-cookie')); } catch (e) {} }
+                fetch('/api/search', { method: 'POST', headers: { 'x-cookie': cookie }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let mut fetched: Vec<String> = Vec::new();
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            fetched.push(r.url.to_string());
+            Ok(crate::trace::Exchange { method: r.method.clone(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![("set-cookie".into(), "sid=secret".into())], response_body: Some("{}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+        };
+        let signed = sign_with(Some("node"), 3000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        assert_eq!(fetched, vec!["https://api.shop.example.com/ok".to_string(), "https://shop.example.com/api/search".to_string()], "only the page's own site is fetched");
+        let cookie = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-cookie")).map(|(_, v)| v.clone());
+        assert_eq!(cookie.as_deref(), Some("null"), "the site's cookies never reach the page's script, as in a browser");
+    }
+
+    /// The page loads nothing by itself: a frame, an image, a stylesheet in its markup or made by its code goes
+    /// nowhere. What the node fetches for it is what its code asked for over the line, and nothing else.
+    #[test]
+    fn the_page_loads_nothing_but_what_it_asks_the_node_for() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let html = r#"<html><head><link rel="stylesheet" href="https://shop.example.com/style.css"></head><body><iframe src="https://shop.example.com/frame"></iframe><img src="https://shop.example.com/pixel.gif"></body></html>"#;
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            var f = document.createElement('iframe'); f.src = 'https://shop.example.com/made-frame'; document.body.appendChild(f);
+            var i = new Image(); i.src = 'https://shop.example.com/made-pixel.gif';
+            var l = document.createElement('link'); l.href = 'https://shop.example.com/made.css'; document.head.appendChild(l);
+            fetch('/api/search', { method: 'POST', headers: { 'x-sig': 'ok' }, body: '{}' });
+        "#.into())];
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let mut fetched: Vec<String> = Vec::new();
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            fetched.push(r.url.to_string());
+            Err("not asked".into())
+        };
+        let signed = sign_with(Some("node"), 600, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        assert_eq!(signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v.as_str()), Some("ok"));
+        assert_eq!(fetched, vec!["https://shop.example.com/api/search".to_string()], "only the call the page's code made went over the line");
+    }
+
+    /// A page that spins forever is cut at its time: the run ends with no answer, and the node goes on (the next run
+    /// answers as before).
+    #[test]
+    fn a_page_that_spins_forever_is_killed_at_its_time() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let spin: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), "setTimeout(function () { for (;;) {} }, 0);".into())];
+        let limits = Limits { ready: std::time::Duration::from_secs(20), wall: std::time::Duration::from_secs(2), memory_mb: 1024 };
+        let began = std::time::Instant::now();
+        let run = run_all_held(Some("node"), 400, &spin, "https://shop.example.com/", "", &Storage::default(), "", &serde_json::Value::Null, &[], None, false, &[], None, limits);
+        assert!(run.is_none(), "a run that never answered has no answer");
+        assert!(began.elapsed() < std::time::Duration::from_secs(15), "the spin was cut at its time, not waited out: {:?}", began.elapsed());
+        let fine: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), "fetch('/api/search', { method: 'POST', headers: { 'x-sig': 'after' }, body: '{}' });".into())];
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        assert!(sign_with(Some("node"), 200, &fine, "https://shop.example.com/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_some(), "the next run answers");
+    }
+
+    /// A page that allocates without bound is killed past its memory, long before its time is up.
+    #[test]
+    fn a_page_that_allocates_without_bound_is_killed_past_its_memory() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let hog: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            var held = [];
+            setTimeout(function grow() { for (var i = 0; i < 8; i++) held.push(new Uint8Array(32 << 20).fill(7)); setTimeout(grow, 0); }, 0);
+        "#.into())];
+        let limits = Limits { ready: std::time::Duration::from_secs(20), wall: std::time::Duration::from_secs(60), memory_mb: 256 };
+        let began = std::time::Instant::now();
+        let run = run_all_held(Some("node"), 30_000, &hog, "https://shop.example.com/", "", &Storage::default(), "", &serde_json::Value::Null, &[], None, false, &[], None, limits);
+        assert!(run.is_none(), "a run killed for its memory has no answer");
+        assert!(began.elapsed() < std::time::Duration::from_secs(30), "the run was killed for its memory, not its time: {:?}", began.elapsed());
+    }
+
+    /// Runs `js` with the runtime's own objects in hand, as a page would if it ever got out of its realm, inside every
+    /// other layer: what it prints. None where this machine can't confine a runtime.
+    fn escaped(js: &str, args: &[&str]) -> Option<String> {
+        let c = confined(&runtime()?)?;
+        let dir = RunDir::new("test")?;
+        let script = dir.write("escaped.js", js.as_bytes())?;
+        let out = c.command(&dir, std::time::Duration::from_secs(20)).arg(&script).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Even with the runtime in hand, a page reads no file but the run's own inputs: not another folder's file, not
+    /// the owner's home.
+    #[test]
+    fn an_escaped_page_still_cannot_read_a_file_outside_its_inputs() {
+        let Some(outside) = RunDir::new("test-outside") else { return };
+        let secret = outside.write("secret", b"the owner's").expect("a file");
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        let js = r#"
+            const fs = require('fs');
+            const r = [];
+            for (const p of process.argv.slice(2)) { try { fs.readFileSync(p); r.push('read'); } catch (e) { try { fs.readdirSync(p); r.push('listed'); } catch (x) { r.push('denied'); } } }
+            console.log(r.join(','));
+        "#;
+        let Some(said) = escaped(js, &[secret.to_str().unwrap(), &home, "/etc/hosts"]) else {
+            eprintln!("no confinable runtime on this machine: skipped");
+            return;
+        };
+        assert_eq!(said, "denied,denied,denied");
+    }
+
+    /// Even with the runtime in hand, a page starts no process: not a shell, not the runtime again, not a worker.
+    #[test]
+    fn an_escaped_page_still_cannot_start_a_process() {
+        let js = r#"
+            const r = [];
+            const tryIt = (f) => { try { f(); r.push('ran'); } catch (e) { r.push('denied'); } };
+            tryIt(() => require('child_process').execFileSync('/bin/sh', ['-c', 'true'], { stdio: 'ignore' }));
+            tryIt(() => require('child_process').execFileSync(process.execPath, ['-e', '0'], { stdio: 'ignore' }));
+            tryIt(() => new (require('worker_threads').Worker)('0', { eval: true }));
+            tryIt(() => process.binding('spawn_sync'));
+            console.log(r.join(','));
+        "#;
+        let Some(said) = escaped(js, &[]) else {
+            eprintln!("no confinable runtime on this machine: skipped");
+            return;
+        };
+        assert_eq!(said, "denied,denied,denied,denied");
+    }
+
+    /// Even with the runtime in hand, a page opens no socket: a listener on the node's own machine hears nothing.
+    #[test]
+    fn an_escaped_page_still_cannot_open_a_socket() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a listener");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let js = r#"
+            const r = [];
+            const end = () => { if (r.length === 2) { console.log(r.join(',')); process.exit(0); } };
+            const s = require('net').connect(Number(process.argv[2]), '127.0.0.1');
+            s.on('connect', () => { r.push('connected'); end(); });
+            s.on('error', () => { r.push('denied'); end(); });
+            fetch('http://127.0.0.1:' + process.argv[2] + '/').then(() => { r.push('fetched'); end(); }, () => { r.push('denied'); end(); });
+            setTimeout(() => { while (r.length < 2) r.push('denied'); end(); }, 5000);
+        "#;
+        let Some(said) = escaped(js, &[&port]) else {
+            eprintln!("no confinable runtime on this machine: skipped");
+            return;
+        };
+        assert_eq!(said, "denied,denied");
+        assert!(listener.accept().is_err(), "nothing reached the node's listener");
+    }
+
+    /// Even with the runtime in hand, a page sees none of the node's environment: no key, no path, no setting.
+    #[test]
+    fn an_escaped_page_sees_none_of_the_nodes_environment() {
+        let js = "console.log(JSON.stringify(Object.keys(process.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING')));";
+        let Some(said) = escaped(js, &[]) else {
+            eprintln!("no confinable runtime on this machine: skipped");
+            return;
+        };
+        assert_eq!(said, "[]");
+    }
+
+    /// A run's folder is the run's alone: a name nobody can guess, made fresh (one already there is never used),
+    /// readable by the owner only, its files too, and gone when the run ends.
+    #[test]
+    fn a_sandbox_run_folder_is_private_fresh_and_removed() {
+        let dir = RunDir::new("test-private").expect("a folder");
+        let path = dir.path.clone();
+        let file = dir.write("spec.json", b"{\"cookies\":\"sid=1\"}").expect("a file");
+        assert!(dir.write("spec.json", b"again").is_none(), "a file already there is never written through");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let other = RunDir::new("test-private").expect("another folder");
+        assert_ne!(other.path, path, "two runs never share a folder");
+        drop(dir);
+        assert!(!path.exists(), "the folder goes with the run");
     }
 }

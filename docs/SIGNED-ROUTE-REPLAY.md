@@ -116,6 +116,21 @@ replay has to keep — not a set of headers to copy.
      (default: `node` on the path); a machine without one answers `None` and the step
      goes to the browser as before. It answers the page's **whole request** (URL,
      headers, body), because a signature is bound to the body the page made it for.
+     The page's code is the site's, and adversarial: it runs **confined**, each layer
+     denying on its own. The child process runs under the runtime's permission model
+     (no file past the run's own folder, no write, no process, no worker), under the
+     OS sandbox where there is one (a deny-by-default profile on macOS; a network
+     namespace, or a filter refusing internet sockets, on Linux), with an empty
+     environment, a fresh private folder (0700, files 0600, removed after the run),
+     and wall-time, CPU and memory limits the node enforces by killing it. A runtime
+     whose layers don't hold, tried for real once, runs no page code: the step goes
+     to the browser. Inside it the page's realm holds no object of the runtime's
+     (the shim and the platform it offers are made in that realm), so no
+     constructor, error or stack frame leads back to the process. Its only way out
+     is a line to the node, which fetches for it only the page's own site, over
+     HTTPS, at a public address checked where it connects; never the owner's
+     machine or network. There is no real-DOM mode: a DOM module is the runtime's
+     own code, and every object of it leads back to the process.
    - **`BrowserMint::signed_page`** is the warm-page bridge for bundles that render
      through a real DOM (a framework app makes no calls in a shim): the page is
      opened in the browser the node already has for the site, at the route's page
