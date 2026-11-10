@@ -252,10 +252,7 @@ where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
 {
-    if let Some(why) = halted() {
-        return Err(format!("{what}: {why}"));
-    }
-    let chain_id = same_chain(&call.provider, pinned).await.map_err(|e| format!("{what}: {e}"))?;
+    let chain_id = write_gate(&call.provider, pinned).await.map_err(|e| format!("{what}: {e}"))?;
     if let Some(short) = crate::chain::short_of(call, payer).await.map_err(|e| format!("{what}: {e}"))? {
         return Err(format!("{what}: {short}"));
     }
@@ -358,6 +355,40 @@ pub async fn settle_proven<P: Provider>(p: &P, spend: Spend, tx: alloy::primitiv
             Err(e)
         }
     }
+}
+
+/// Whether the chain the node runs on answers on this machine (an Anvil on loopback, the node's devnet, or a node of
+/// the owner's own): its RPC is the owner's, not a stranger's on the network.
+pub fn chain_is_here() -> bool {
+    let url = crate::chain::url();
+    url.host_str().is_some_and(|h| h == "localhost" || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+}
+
+/// The rule for where the node signs at all, on plain values: a chain on this machine (`here`) is the owner's own; one
+/// reached over the network only with a second RPC named (`second`).
+pub fn may_write(here: bool, second: bool) -> Result<(), String> {
+    if here || second {
+        return Ok(());
+    }
+    Err("on a chain reached over the network the node signs no write until you name a second, independent RPC of the same chain (check_rpc in Settings): one RPC alone could make up the receipts and blocks the node's money rests on".into())
+}
+
+/// Whether the node may sign a write now, and the chain it names: writes aren't stopped (`halted`), the RPC is the
+/// chain the node runs on (`same_chain`), and a chain reached over the network has a second RPC named (`check_rpc`)
+/// to check its receipts and their blocks against, since one RPC alone can make up both (`anchor`). The finalized
+/// chain the node follows is brought up to date first (`anchor::advance`), so a run of its checkpoints starts before
+/// any block this write can land in. Every write the node signs passes here (`send_write`, `inflight::send`).
+pub async fn write_gate<P: Provider>(p: &P, pinned: Option<u64>) -> Result<u64, String> {
+    if let Some(why) = halted() {
+        return Err(why);
+    }
+    let chain_id = same_chain(p, pinned).await?;
+    if let Err(why) = may_write(chain_is_here(), second_url()?.is_some()) {
+        crate::store::tell_once(&crate::chain::dir().join("no-second-rpc"), &why);
+        return Err(why);
+    }
+    crate::anchor::advance(chain_id).await?;
+    Ok(chain_id)
 }
 
 /// Why the node stopped writing, once an RPC's answers contradicted themselves or the owner's second RPC: from then on
@@ -1018,6 +1049,15 @@ pub(crate) mod tests {
         assert!(second_url().unwrap().is_some());
         named("");
         assert!(second_url().unwrap().is_none(), "nothing named is no second RPC");
+    }
+
+    /// On a chain reached over the network the node signs nothing with one RPC: a second must be named. A chain on this
+    /// machine is the owner's own.
+    #[test]
+    fn a_networked_chain_with_one_rpc_gets_no_write() {
+        assert!(may_write(false, false).is_err_and(|e| e.contains("second, independent RPC")));
+        assert!(may_write(false, true).is_ok());
+        assert!(may_write(true, false).is_ok());
     }
 
     /// A day's writes cost at most the owner's budget: one that could take the day past it isn't sent.

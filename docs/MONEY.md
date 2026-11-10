@@ -480,20 +480,33 @@ Arc's gas. Nobody is sent USDC to spend.
   RPC's word that its nonce is used lets it go. The owner, having looked at the chain, may let one go
   (`unbrowse-node chain kept`, then `chain kept release <key>`, asked in their own dialog, which says that a write
   let go that may still land can be paid twice).
-- **What one lying RPC can still do.** The node proves every receipt it acts on against its block (`proof`): the
-  block's header must rehash to the block the receipt names, its transactions must hash to the header's transactions
-  root and hold the very bytes the node signed, and its receipts must hash to the receipts root, from which the node
-  reads whether the write ran and what gas it took. What a write cost is the node's own sum (that gas at the fee it
-  signed, against the header's base fee); until it is proven, the day's gas count keeps the write's most. A once-only
-  write (a deposit, stake, bounty post, registration, USDC send) is let go only on a proven receipt, its own or that of
-  another of the node's transactions at its nonce (the node takes a nonce nothing took with a no-op of its own). Where
-  nothing can be proven (a chain whose headers this build can't rehash, an RPC that serves no block receipts), it waits
-  a day and needs its nonce used and the chain state it would change read back unchanged at the final block. An owner
-  may name a second RPC (`check_rpc`): the chain ID, every proven block's hash, and the balances the node judges its
-  writes by are read there too, and any disagreement stops every write until the node restarts. So one RPC that lies
-  consistently can delay the node's writes, make it spend gas within the daily budget on writes that do nothing, and
-  hold back what it earns; to make it pay twice or pay a third party it would have to forge a chain of headers, which a
-  second RPC refutes. It can't move funds anywhere the node didn't sign them to.
+- **What the node's RPCs can still do.** The node takes nothing about its own writes on an RPC's word. A receipt
+  counts only when it is proven against its block (`proof`): the header rehashes to the block the receipt names, the
+  block's transactions hash to its transactions root and hold the very bytes the node signed, and its receipts hash to
+  its receipts root, from which the node reads whether the write ran and the gas it took. The block must also be on
+  the finalized chain the node has followed itself (`anchor`): from its first look it keeps finalized heads, each
+  linked to the one before by every header between them, rehashed here, and a proven block must be on the walk down
+  from one of them. Nothing lands, nothing is let go and no gas is given back without both; a write whose fate can't be
+  proven stays kept until a proof comes or the owner lets it go in their own dialog. Every answer a proof reads is
+  bounded in size before it is decoded.
+  - **One RPC on a chain reached over the network signs nothing.** Until the owner names a second, independent RPC of
+    the same chain (`check_rpc`), the node signs no write there (`rpc::may_write`) and says so once; a chain on this
+    machine (the devnet, a node of the owner's own) needs none. With a second RPC, the chain ID, every finalized head
+    the node takes, every proven block's hash, and the balances and allowances its writes are judged by are read there
+    too, and any disagreement stops every write until the node restarts.
+  - **Two RPCs that lie together.** Two RPCs run by one party, or both taken over, from the node's first look on, can
+    show the node a chain of their own making. On it they can make a once-only write look landed (the node then sends
+    nothing more for it: a delay, never a loss), or look reverted, and the node would sign it again while they hold the
+    first: two deposits or two stakes (both the owner's, in the owner's own accounts), two bounty posts (both held in
+    the owner's name, and each burnable if its reports go unanswered), or, for a USDC send, a second payment to the
+    address the owner named. They can also make a write look cheaper than it was, so the day's gas count runs under
+    what was spent, by at most the fee cap on each write. Naming two endpoints of independent operators is what
+    stands against this; the node can't verify consensus itself.
+  - **An RPC that withholds.** One that stops answering, or answers late, delays every write and every proof. A gap in
+    the finalized chain longer than the node can link (`anchor::MAX_LINK`, about an hour of Arc's blocks, as after a
+    node that was off) starts a new run of checkpoints, and a write that landed in the gap can never be proven: it
+    stays kept until the owner, having looked at the chain, lets it go. Letting go a write that did land, or later
+    lands, is the owner's own risk of paying it twice, and their dialog says so.
 - **One signer a chain folder.** A node takes its chain's folder (`<chain>/node.lock`) for its whole life, and a second
   process on it is refused at start; `chain deploy` and the shell's `agent create` take it too, and leave signing to a
   running node. Every money file (the day's gas count, `sending.json`, receipts and owed lines, the paid-out sum, the

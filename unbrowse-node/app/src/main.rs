@@ -42,6 +42,7 @@ mod recipe;
 mod report;
 mod reserve;
 mod routelink;
+mod anchor;
 mod proof;
 mod rpc;
 mod run;
@@ -3886,6 +3887,10 @@ async fn claim_loop(n: &Arc<Node>) {
         autostake::pass(n).await;
         // What became of the writes that must not go twice, after the stake pass has taken the ones it counts, and of a
         // write holding back every one after it.
+        // The finalized chain is followed each pass, so the checkpoints a proof walks from stay close together.
+        if let Ok(id) = n.chain.chain_id() {
+            let _ = crate::anchor::advance(id).await;
+        }
         inflight::pass(&rpc::ProviderBuilder::new().connect_http(chain::url())).await;
         if let Ok(keys) = n.key() {
             if let Err(e) = chain::unstick(keys).await {

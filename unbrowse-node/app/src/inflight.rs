@@ -364,9 +364,7 @@ where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
 {
-    if let Some(why) = rpc::halted() {
-        return Err(format!("{what}: {why}"));
-    }
+    rpc::write_gate(&call.provider, wallet.chain()).await.map_err(|e| format!("{what}: {e}"))?;
     if let Some(short) = crate::chain::short_of(call, me).await.map_err(|e| format!("{what}: {e}"))? {
         return Err(format!("{what}: {short}"));
     }
