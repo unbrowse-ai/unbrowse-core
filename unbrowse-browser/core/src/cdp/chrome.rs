@@ -1035,12 +1035,15 @@ async fn reattach_runtime_dir(dir: &Path, timeout: Duration) -> Option<(String, 
 }
 
 /// The DevTools address of the browser that holds the Chrome profile at `dir` right now, or None. A profile's
-/// `DevToolsActivePort` outlives its browser, and the port it names can come to be anyone's: the address is the
-/// profile's only when the browser answering there reports, as its own process, the process that holds the profile's
-/// lock (`SingletonLock`, Chrome's `<host>-<pid>`), and that process is alive. Anything else answering on the port is
-/// never handed a walk or a session.
+/// `DevToolsActivePort` outlives its browser, and the port it names can come to be anyone's; and what answers there
+/// says what it likes about itself. So the address is the profile's only on what the system says, not the endpoint:
+/// the process holding the profile's lock (`SingletonLock`, Chrome's `<host>-<pid>`) is alive, started before the
+/// port file was written (the browser that wrote it), and is itself the process listening on that loopback port. Only
+/// then is the endpoint asked, and its own report of its process must agree. A platform that can't say who listens on a
+/// port never reuses: the walk launches its own browser.
 pub async fn proven_profile_endpoint(dir: &Path, timeout: Duration) -> Option<String> {
-    let content = std::fs::read_to_string(dir.join("DevToolsActivePort")).ok()?;
+    let port_file = dir.join("DevToolsActivePort");
+    let content = std::fs::read_to_string(&port_file).ok()?;
     let mut lines = content.lines();
     let port: u16 = lines.next()?.trim().parse().ok()?;
     let ws_path = lines.next().unwrap_or("").trim();
@@ -1049,6 +1052,16 @@ pub async fn proven_profile_endpoint(dir: &Path, timeout: Duration) -> Option<St
     }
     let holder = profile_holder(dir)?;
     if !runtime_pid_alive(holder) {
+        return None;
+    }
+    // The browser that wrote the port file was running when it wrote it: a holder started later is a number reused.
+    let written = std::fs::metadata(&port_file).and_then(|m| m.modified()).ok()?;
+    let began = crate::process::started_at(holder)?;
+    if began > written + Duration::from_secs(1) {
+        return None;
+    }
+    // The port is the holder's own, as the system tells it: an endpoint can claim any process, never own its socket.
+    if !crate::process::listens_on_loopback(holder, port) {
         return None;
     }
     let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
@@ -2431,12 +2444,15 @@ mod reattach_tests {
         assert!(ended, "the browser this proved is ended with its group");
     }
 
-    /// A profile's DevTools address is used only while the browser answering there is the profile's holder, alive: a
-    /// stale address, a port another program answers on, or a lock naming a gone process never gets the walk.
+    /// A profile's DevTools address is used only while the system says the profile's holder is the process listening
+    /// there: an endpoint that answers as the holder (a live process with the lock's number) but whose socket is
+    /// another process's is refused, as are a lock with no holder and a holder that has gone. The one accepted is the
+    /// holder's own listener.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_profiles_devtools_address_is_used_only_when_its_holder_answers_there() {
+    async fn a_profiles_devtools_address_is_used_only_when_its_holder_owns_the_port() {
         static ANSWERS_AS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        // The endpoint is this test process's own socket.
         let port = fake_endpoint(|id| {
             let pid = ANSWERS_AS.load(std::sync::atomic::Ordering::Relaxed);
             serde_json::json!({ "id": id, "result": { "processInfo": [{ "type": "browser", "id": pid }] } })
@@ -2444,22 +2460,32 @@ mod reattach_tests {
         .await;
         let timeout = Duration::from_secs(2);
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("DevToolsActivePort"), format!("{port}\n/devtools/browser/x\n")).unwrap();
-        let mut holder = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         let lock = |pid: u32| {
             let _ = std::fs::remove_file(dir.path().join("SingletonLock"));
             std::os::unix::fs::symlink(format!("host-{pid}"), dir.path().join("SingletonLock")).unwrap();
         };
+        // A live process that has nothing to do with the port, started before the port file is written.
+        let mut unrelated = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(dir.path().join("DevToolsActivePort"), format!("{port}\n/devtools/browser/x\n")).unwrap();
         assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "no lock: nobody holds the profile");
-        lock(holder.id());
-        ANSWERS_AS.store(holder.id() + 1, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "the port answers as another process");
-        ANSWERS_AS.store(holder.id(), std::sync::atomic::Ordering::Relaxed);
+        // The lock names the unrelated process, and the endpoint claims to be it: its claim is all that matches.
+        lock(unrelated.id());
+        ANSWERS_AS.store(unrelated.id(), std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "an endpoint that only says it is the holder is refused");
+        // The holder is the process listening on the port, and the endpoint agrees: the one address reused.
+        let me = std::process::id();
+        lock(me);
+        ANSWERS_AS.store(me, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, Some(format!("ws://127.0.0.1:{port}/devtools/browser/x")));
-        let gone = holder.id();
-        holder.kill().unwrap();
-        holder.wait().unwrap();
+        // ...but not when the endpoint names another process than the one that owns its socket.
+        ANSWERS_AS.store(unrelated.id(), std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "the endpoint's own word disagrees");
+        let gone = unrelated.id();
+        unrelated.kill().unwrap();
+        unrelated.wait().unwrap();
         lock(gone);
+        ANSWERS_AS.store(gone, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(proven_profile_endpoint(dir.path(), timeout).await, None, "the lock names a process that has gone");
     }
 
