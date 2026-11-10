@@ -1208,12 +1208,12 @@ mod tests {
         }))
         .unwrap();
         store::save_route(&r).unwrap();
-        let lock = crate::browse::lock_for_a_card("127.0.0.1", "1:pay", store::now() + 60);
+        crate::payhold::begin("127.0.0.1", &[]);
         let held = call("confirm", &HashMap::new(), "an agent");
         let why = match &held { Ok(c) => c.error.clone().unwrap_or_default(), Err(e) => e.clone() };
         assert!(held.as_ref().map(|c| !c.ok).unwrap_or(true) && why.contains("card"), "{why}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the site");
-        crate::browse::unlock_card(&lock);
+        crate::payhold::release("127.0.0.1").unwrap();
         let after = call("confirm", &HashMap::new(), "an agent").unwrap();
         assert!(after.ok, "{:?}", after.error);
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);

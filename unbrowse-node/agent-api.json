@@ -6757,6 +6757,86 @@
       }
     },
     {
+      "command": "checkout_holds",
+      "description": "The sites held for a card checkout: from the moment the owner is asked about a card for a site until they say the checkout is finished or dismissed, no agent command reaches the site, nor any host the checkout names (its frames, its forms' actions, what its pages submitted to), and no route, heal or shared route of the node is sent there. Each with the hosts held, since when, until when (a day's safety expiry), and what the owner should be told.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "site": {
+              "type": "string"
+            },
+            "hosts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "since": {
+              "type": "integer"
+            },
+            "until": {
+              "type": "integer"
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "site",
+            "hosts",
+            "since",
+            "until",
+            "warnings"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "sdk": {
+        "ts": "checkoutHolds",
+        "py": "checkout_holds"
+      }
+    },
+    {
+      "command": "checkout_release",
+      "description": "The owner says a held checkout is finished or dismissed (site `*`: every one), and agents may act on the site again. Only the owner ends a hold: asked in the node's own dialog, never by an agent.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "how": {
+            "type": "string",
+            "enum": [
+              "finished",
+              "dismissed"
+            ]
+          }
+        },
+        "required": [
+          "site",
+          "how"
+        ]
+      },
+      "returns": {
+        "type": "integer"
+      },
+      "sdk": {
+        "ts": "checkoutRelease",
+        "py": "checkout_release"
+      }
+    },
+    {
       "command": "choose_browser",
       "description": "Uses one of the browsers found, by its path, or with null lets the node pick again.",
       "input": {
