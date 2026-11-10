@@ -52,6 +52,9 @@ enum Carries {
 
 /// Each listener's port for this process, once it is up. Only a start that worked is kept.
 static BROWSER: Mutex<Option<u16>> = Mutex::new(None);
+/// A site's own browser's listener, by the site: a connection on it is that browser's, so the checkout hold can tell
+/// the checkout's own browser from every other (`hold::browser_refused`).
+static LABELLED: Mutex<BTreeMap<String, u16>> = Mutex::new(BTreeMap::new());
 static CALLS: Mutex<Option<u16>> = Mutex::new(None);
 
 /// Which sites leave through which upstream: a registrable site (or `*`) to a `socks5://user:pass@host:port`. A site
@@ -82,7 +85,7 @@ pub fn pinned(host: &str) -> Option<String> {
 /// The calls' proxy address, when it is up: a client whose site is pinned goes through it, so the pin applies to the
 /// browserless side exactly as it does to the browser's.
 pub fn local_url() -> Option<String> {
-    let port = up(&CALLS, || start(Carries::Calls)).ok()?;
+    let port = up(&CALLS, || start(Carries::Calls, None)).ok()?;
     Some(format!("socks5h://127.0.0.1:{port}"))
 }
 
@@ -94,7 +97,21 @@ pub fn local_url() -> Option<String> {
 ///
 /// An error when the proxy isn't up after [`START_TRIES`] tries: the launch is refused rather than run outside the rule.
 pub fn switches() -> Result<Vec<String>, String> {
-    switches_from(up(&BROWSER, || start(Carries::Browser))?)
+    switches_from(up(&BROWSER, || start(Carries::Browser, None))?)
+}
+
+/// [`switches`], for `label`'s own browser (a site's): the same rule, on a listener of its own, so the connections it
+/// carries are known to be that browser's.
+pub fn switches_for(label: &str) -> Result<Vec<String>, String> {
+    let mut all = LABELLED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(port) = all.get(label) {
+        return switches_from(*port);
+    }
+    let held = Mutex::new(None);
+    let named: std::sync::Arc<str> = std::sync::Arc::from(label);
+    let port = up(&held, || start(Carries::Browser, Some(named.clone())))?;
+    all.insert(label.to_string(), port);
+    switches_from(port)
 }
 
 fn switches_from(port: u16) -> Result<Vec<String>, String> {
@@ -130,7 +147,7 @@ fn up(held: &Mutex<Option<u16>>, start: impl Fn() -> Option<u16>) -> Result<u16,
 
 /// Starts a proxy carrying `carries` on a thread of its own: `None` when it couldn't bind or couldn't run. Everything
 /// that can fail is done before the port is handed back, so a port handed back is one that answers.
-fn start(carries: Carries) -> Option<u16> {
+fn start(carries: Carries, label: Option<std::sync::Arc<str>>) -> Option<u16> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let port = listener.local_addr().ok()?.port();
     listener.set_nonblocking(true).ok()?;
@@ -145,7 +162,7 @@ fn start(carries: Carries) -> Option<u16> {
             rt.block_on(async move {
                 loop {
                     let Ok((client, _)) = listener.accept().await else { continue };
-                    tokio::spawn(serve(client, carries));
+                    tokio::spawn(serve(client, carries, label.clone()));
                 }
             });
         })
@@ -212,8 +229,17 @@ fn is_this_machine(ip: IpAddr) -> bool {
 }
 
 /// One client: greet, take its CONNECT, resolve and check the name, open the target, and tunnel.
-async fn serve(mut client: TcpStream, carries: Carries) {
+async fn serve(mut client: TcpStream, carries: Carries, label: Option<std::sync::Arc<str>>) {
     let Some((host, port)) = tokio::time::timeout(HELLO, handshake(&mut client)).await.ok().flatten() else { return };
+    // While a card checkout waits for the owner, the browsers reach only what the hold lets them (`hold`): checked
+    // before the name is even resolved.
+    if carries == Carries::Browser {
+        if let Some(why) = crate::hold::browser_refused(label.as_deref(), &host) {
+            eprintln!("browser proxy: {host}: {why}");
+            let _ = reply(&mut client, false).await;
+            return;
+        }
+    }
     let Some(addrs) = resolve(&host, port, carries).await else {
         // Say so, so the client stops waiting. The rule's own words go to the node's log, never to the page.
         let _ = reply(&mut client, false).await;
@@ -248,7 +274,35 @@ async fn serve(mut client: TcpStream, carries: Carries) {
     if reply(&mut client, true).await.is_err() {
         return;
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+    if carries == Carries::Browser {
+        carry_while_allowed(client, target, label, host).await;
+    } else {
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+    }
+}
+
+/// Carries a browser's connection to `host` until it ends, or until the checkout hold changes so that it is refused
+/// (`hold::changed`): then it is closed, both ways. A keep-alive connection opened before a hold began carries nothing
+/// past it.
+async fn carry_while_allowed<A, B>(mut client: A, mut target: B, label: Option<std::sync::Arc<str>>, host: String)
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut changes = crate::hold::watch();
+    let copy = tokio::io::copy_bidirectional(&mut client, &mut target);
+    tokio::pin!(copy);
+    loop {
+        tokio::select! {
+            _ = &mut copy => return,
+            heard = changes.changed() => {
+                if heard.is_err() || crate::hold::browser_refused(label.as_deref(), &host).is_some() {
+                    eprintln!("browser proxy: {host}: closed, a card checkout is waiting for the owner");
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// The name and port a SOCKS5 client asked to reach. `None` for a client that isn't speaking SOCKS5, or asks for BIND
@@ -487,6 +541,62 @@ mod tests {
 
     /// A pinned site leaves through its upstream, with the address this proxy resolved: the browser and the calls
     /// share one public address, so a credential the browser earned is spent by the call that sends it.
+    /// Hosts these tests' checkout rule refuses: each test names its own, so tests beside it are untouched.
+    static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    fn refuse_while_held(hosts: &[&str]) {
+        static SET: std::sync::Once = std::sync::Once::new();
+        SET.call_once(|| crate::hold::set_browser(|label, host| (label != Some("the-checkout") && REFUSED.lock().unwrap().iter().any(|h| h == host)).then(|| "a card checkout is waiting for the owner".to_string())));
+        REFUSED.lock().unwrap().extend(hosts.iter().map(|h| h.to_string()));
+    }
+
+    fn release(hosts: &[&str]) {
+        REFUSED.lock().unwrap().retain(|h| !hosts.contains(&h.as_str()));
+        crate::hold::changed();
+    }
+
+    /// While a card checkout waits, a browser's new connection to a host the hold doesn't let it reach is refused
+    /// before its name is even resolved, whatever the page or tab that asked; the checkout's own browser, on a listener
+    /// of its own, is let through. Released, the host is reached again.
+    #[test]
+    fn a_browser_reaches_only_what_the_hold_lets_it_while_a_checkout_waits() {
+        refuse_while_held(&["unheld-processor.invalid"]);
+        assert_eq!(crate::hold::browser_refused(Some("another-site"), "unheld-processor.invalid").is_some(), true);
+        assert!(crate::hold::browser_refused(Some("the-checkout"), "unheld-processor.invalid").is_none(), "the checkout's own browser");
+        let other = start(Carries::Browser, Some(std::sync::Arc::from("another-site"))).expect("the proxy starts");
+        assert!(!connect_through(other, "unheld-processor.invalid", 443), "refused through the proxy");
+        assert!(super::switches_for("another-site").unwrap()[0].starts_with("--proxy-server=socks5://127.0.0.1:"));
+        assert_eq!(super::switches_for("another-site").unwrap(), super::switches_for("another-site").unwrap(), "one listener per browser");
+        assert_ne!(super::switches_for("another-site").unwrap(), super::switches_for("the-checkout").unwrap());
+        release(&["unheld-processor.invalid"]);
+        assert!(crate::hold::browser_refused(Some("another-site"), "unheld-processor.invalid").is_none(), "released");
+    }
+
+    /// A connection a page opened before the hold began (a keep-alive, a socket, a worker's) carries nothing past it:
+    /// when the hold changes, every carried connection meets the rule again, and one it refuses is closed both ways.
+    #[test]
+    fn an_open_browser_connection_is_closed_when_a_hold_begins() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (mut page, page_end) = tokio::io::duplex(1024);
+            let (site_end, mut site) = tokio::io::duplex(1024);
+            let carried = tokio::spawn(carry_while_allowed(page_end, site_end, Some(std::sync::Arc::from("another-site")), "long-poll.invalid".to_string()));
+            page.write_all(b"before").await.unwrap();
+            let mut got = [0u8; 6];
+            site.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"before", "carried while nothing is held");
+            refuse_while_held(&["long-poll.invalid"]);
+            crate::hold::changed();
+            tokio::time::timeout(Duration::from_secs(5), carried).await.expect("closed at once").unwrap();
+            let _ = page.write_all(b"after").await;
+            let mut rest = Vec::new();
+            let n = tokio::time::timeout(Duration::from_secs(5), site.read_to_end(&mut rest)).await.expect("the site's end closes").unwrap_or(0);
+            assert_eq!(n, 0, "nothing reached the site after the hold began: {rest:?}");
+        });
+        release(&["long-poll.invalid"]);
+    }
+
     #[test]
     fn a_pinned_site_leaves_through_its_upstream() {
         let _setting = setting();
@@ -504,7 +614,7 @@ mod tests {
             }
         });
         pin_all(std::collections::BTreeMap::from([("127.0.0.1".to_string(), format!("socks5://127.0.0.1:{upstream}"))]));
-        let proxy = start(Carries::Calls).expect("the proxy starts");
+        let proxy = start(Carries::Calls, None).expect("the proxy starts");
         assert!(connect_through(proxy, "127.0.0.1", at.port()), "the tunnel is open");
         assert_eq!(seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_slice(), [format!("{}:{}", at.ip(), at.port())]);
         pin_all(Default::default());
@@ -550,7 +660,7 @@ mod tests {
         inside.set_nonblocking(true).unwrap();
         let at = inside.local_addr().unwrap();
         point("rebind.example.com", vec![at]);
-        let proxy = start(Carries::Calls).expect("the proxy starts");
+        let proxy = start(Carries::Calls, None).expect("the proxy starts");
 
         assert!(!connect_through(proxy, "rebind.example.com", at.port()), "a public name answering loopback is refused");
         assert!(inside.accept().is_err(), "nothing reached the address inside");
@@ -605,7 +715,7 @@ mod tests {
         let at = inside.local_addr().unwrap();
         point("rebound.example.com", vec![at]);
         point("plain-name-inside", vec![at]);
-        let proxy = start(Carries::Browser).expect("the proxy starts");
+        let proxy = start(Carries::Browser, None).expect("the proxy starts");
         for on in [false, true] {
             crate::egress::allow_private(on);
             for host in ["127.0.0.1", "rebound.example.com", "plain-name-inside", "::ffff:127.0.0.1", "0.0.0.0"] {

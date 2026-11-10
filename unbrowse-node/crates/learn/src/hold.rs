@@ -42,6 +42,38 @@ pub fn waiting() -> Option<String> {
 }
 
 
+type BrowserRule = dyn Fn(Option<&str>, &str) -> Option<String> + Send + Sync;
+
+static BROWSER_RULE: RwLock<Option<Arc<BrowserRule>>> = RwLock::new(None);
+
+/// Sets the rule the browsers' egress proxy meets (`proxy`): for a connection from the browser labelled `label` (a
+/// site's own browser) to `host`, why it may not be made now, or `None` when it may.
+pub fn set_browser(rule: impl Fn(Option<&str>, &str) -> Option<String> + Send + Sync + 'static) {
+    *BROWSER_RULE.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(rule));
+}
+
+/// Why a connection from the browser labelled `label` to `host` may not be made now, if it may not.
+pub fn browser_refused(label: Option<&str>, host: &str) -> Option<String> {
+    let rule = BROWSER_RULE.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+    rule(label, host)
+}
+
+fn changes() -> &'static tokio::sync::watch::Sender<u64> {
+    static CHANGES: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    CHANGES.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+/// Says the hold changed (begun, grown, released): every connection the browsers' proxy carries meets the rule again,
+/// and one it now refuses is closed.
+pub fn changed() {
+    changes().send_modify(|n| *n += 1);
+}
+
+/// What a carried connection listens on to hear that the hold changed.
+pub fn watch() -> tokio::sync::watch::Receiver<u64> {
+    changes().subscribe()
+}
+
 /// Why a request to `url` may not be sent now, if it may not.
 pub fn refused(url: &url::Url) -> Option<String> {
     let rule = RULE.read().unwrap_or_else(|e| e.into_inner()).clone()?;
