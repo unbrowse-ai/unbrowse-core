@@ -498,6 +498,10 @@ const elementOf = (el) => {
   out.textContent = close < 0 ? '' : src.slice(el.end, close).replace(/<[^>]*>/g, '');
   out.innerText = out.textContent;
   out.innerHTML = close < 0 ? '' : src.slice(el.end, close);
+  // A tag script inserts its own script beside the first one of its kind (`n.parentNode.insertBefore`): a parsed
+  // element has a parent that can take it, as a browser's document does. The inserted script is the page's own; the
+  // harness's loader runs it when it is a harness node, and a third-party tag's no-op keeps the boot going.
+  out.parentNode = out.parentNode || { insertBefore: (n) => n, appendChild: (n) => n, removeChild: (n) => n, replaceChild: (n) => n, childNodes: [], removeChildNode: noop };
   return Object.assign(out, dom(), out);
 };
 const q = (sel) => { const el = tags.find((t) => matches(t, sel)); return el ? elementOf(el) : null; };
@@ -782,6 +786,12 @@ if (HD) {
   } catch (e) { errors += 1; if (errs.length < 8) errs.push('dom: ' + String((e && e.message) || e)); }
 }
 g.Storage.prototype = { getItem: () => null, setItem: noop, removeItem: noop, clear: noop, key: () => null, length: 0 };
+// The DOM constructors a page's polyfills feature-detect (`DOMTokenList.prototype.@@iterator`, `AbortController`, a
+// stream): happy-dom has the ones it uses, Node has the platform ones, and a missing name is at least a constructor
+// with a prototype, so the polyfill installs instead of throwing before the page's own scripts run.
+for (const name of ['DOMTokenList', 'AbortController', 'AbortSignal', 'Headers', 'Request', 'Response', 'FormData', 'Blob', 'File', 'DOMParser', 'XMLSerializer', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'ReadableStream', 'WritableStream', 'TransformStream', 'EventTarget', 'CustomEvent', 'Event', 'DOMException']) {
+  try { if (typeof g[name] === 'undefined') g[name] = typeof globalThis !== 'undefined' && globalThis[name] ? globalThis[name] : function () {}; } catch (e) {}
+}
 try { g.ReadableStream = ReadableStream; g.TextDecoder = TextDecoder; g.TextEncoder = TextEncoder; } catch (e) {}
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;
