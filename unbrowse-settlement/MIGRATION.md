@@ -157,8 +157,25 @@ Bounties (§42). The §41.4 open items (D-fee3, D-own, bond re-pricing after a c
 
 ## Break reports and witness identity (10 November 2026)
 
-Owner decision: voiding a false break report burns 1% of the reporter's recorded cooling exit stake
-(`Breaks.FALSE_REPORT_SLASH_BPS = 100`). Each voucher line can change standing once. Witness draws give one seat per
-controller where Settlement has an active payer/agent-key link. Wallets with no such on-chain link remain separate
-identities; the stake-weighted draw bounds, but does not eliminate, Sybil identities. The Settlement, RouteStakes,
-Domains, Bounties and Breaks runtimes changed and must be redeployed; nodes pin those runtimes and reject the old code.
+- **A break report risks 1% of its exit.** `Breaks.FALSE_REPORT_SLASH_BPS = 100` is the conservative default for an
+  amount spec §96.4 leaves OPEN; the owner confirms or changes it. The risk leaves the reporter's bond when it files
+  (`LeanSettlement.holdBreakRisk`) and is held by `Breaks`: burned on a void, returned on a lift or by `returnRisk` once
+  `VOID_WINDOW` has passed. Charging it at the void instead let a reporter release the cooled stake first, after which
+  every void reverted and the report stood unvoidable.
+- **A line is evidence once, and a void is a paid call.** Report and void spend the line under Settlement's claim key
+  (payer, agent key, voucher epoch, leaf). A void's passed line must already be claimed (`spentLine`) and pay at least
+  the entry's fee as it was when the report was filed, so the contributor can't cut its fee to void cheaply.
+- **One controller, one party.** `LeanSettlement.controllerOf(w)` is the first payer `w` signed a claimed voucher for
+  as its agent key, else `w`; revoking or expiring the key later doesn't undo it. A witness draw seats one wallet per
+  controller and none of the requester's or claimed wallet's controller; a bounty builder of the poster's controller
+  stakes its part at par (`RouteStakes.stakeForAtPar`), never at the early multiplier. `sameController` is gone. Wallets
+  the chain can't link remain separate parties: see the open items in `README.md` §2c and the audit notes.
+- **A bounty stake belongs to its wallet generation.** `RouteStakes` keeps a wallet's bounty stake with the generation it
+  was staked in, so after a fraud proof it shelters nothing the wallet stakes later.
+- **A fraud case's reporter is the earliest commitment made before the case opened.** A commitment made after an
+  uncommitted reveal names nobody and doesn't move the case's `since`.
+
+The Settlement, RouteStakes, Domains, Bounties (and the Breaks it makes) and FraudCourt (made by RouteStakes) runtimes
+changed: the owner redeploys the whole set (`unbrowse-node chain deploy`, docs/OPERATIONS.md §3) and ships the new
+network file with a node release; nodes pin the new runtimes (`unbrowse-node/app/contracts/runtime.json`) and refuse
+the old ones.
