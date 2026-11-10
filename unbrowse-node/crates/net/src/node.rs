@@ -39,7 +39,7 @@
 //! and DCUtR turns a relayed connection into a direct one by punching through both routers at once. A node others
 //! reach serves the table and relays for others; one they can't only asks, and holds a reservation on a relay.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -460,6 +460,8 @@ enum Inner {
     Enough(QueryId),
     /// The registry couldn't be read for this peer's identity, in time or at all.
     Unread(PeerId),
+    /// The registry read for this peer's hello has ended, however it ended: its place goes to the next peer waiting.
+    LookupDone(PeerId),
     /// Time to ask a peer whose identity couldn't be read again.
     AskAgain(PeerId),
     /// A listings answer, or none when it couldn't be made in time: the asker then hears nothing.
@@ -1136,12 +1138,97 @@ fn save_table(path: &std::path::Path, table: &[(PeerId, Vec<Multiaddr>)]) {
 
 /// How many registry reads, each judging one peer's hello, the node runs at once. Every peer with a key of its own can
 /// say hello, and keys cost nothing: without a bound, as many reads as peers could connect at once would run against the
-/// registry. Past it a peer waits, unjudged and unadmitted, and is asked again (`UNREAD_RETRY`).
+/// registry.
 const REGISTRY_LOOKUPS: usize = 8;
 
-/// A place among the registry reads running now, if one is free.
-fn lookup_permit(lookups: &std::sync::Arc<tokio::sync::Semaphore>) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    lookups.clone().try_acquire_owned().ok()
+/// How many hellos may wait for a registry read. Past it a hello is left unjudged and asked again later (`unread`).
+const LOOKUPS_WAITING: usize = 256;
+
+/// The registry reads for hellos: those running and those waiting, in the order they came. A peer has at most one read
+/// running or waiting, each read ends by `registry_timeout`, and a freed place goes to the peer that has waited longest,
+/// never to whoever says hello again first. So peers that hold their reads as long as they can (a registry slow for
+/// their identity) take their turn and give it up, and a peer that came while they held every place is next, not
+/// refused for as long as they keep coming back.
+#[derive(Default)]
+struct Lookups {
+    running: HashSet<PeerId>,
+    waiting: VecDeque<(PeerId, Claim)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Offer {
+    Waiting,
+    /// The peer has a read running or waiting already: this hello is that one's, and starts nothing.
+    AlreadyAsked,
+    /// `LOOKUPS_WAITING` hellos are waiting.
+    Full,
+}
+
+impl Lookups {
+    fn offer(&mut self, peer: PeerId, claim: Claim) -> Offer {
+        if self.running.contains(&peer) || self.waiting.iter().any(|(p, _)| *p == peer) {
+            return Offer::AlreadyAsked;
+        }
+        if self.waiting.len() >= LOOKUPS_WAITING {
+            return Offer::Full;
+        }
+        self.waiting.push_back((peer, claim));
+        Offer::Waiting
+    }
+
+    /// The hello that has waited longest, if a place is free, now counted as running.
+    fn next(&mut self) -> Option<(PeerId, Claim)> {
+        if self.running.len() >= REGISTRY_LOOKUPS {
+            return None;
+        }
+        let (peer, claim) = self.waiting.pop_front()?;
+        self.running.insert(peer);
+        Some((peer, claim))
+    }
+
+    fn done(&mut self, peer: PeerId) {
+        self.running.remove(&peer);
+    }
+}
+
+/// Says the read for `peer` has ended when dropped, so a read that panics gives its place back too.
+struct LookupEnds(mpsc::UnboundedSender<Inner>, PeerId);
+
+impl Drop for LookupEnds {
+    fn drop(&mut self) {
+        let _ = self.0.send(Inner::LookupDone(self.1));
+    }
+}
+
+/// Starts the registry reads for the hellos waiting, oldest first, while places are free. A peer gone while its hello
+/// waited is passed over.
+fn start_lookups<R: Registry>(swarm: &Swarm<Behaviour>, st: &mut State, registry: &Arc<R>, itx: &mpsc::UnboundedSender<Inner>) {
+    while let Some((peer, claim)) = st.lookups.next() {
+        if !swarm.is_connected(&peer) {
+            st.lookups.done(peer);
+            continue;
+        }
+        let (registry, itx, rules, wait) = (registry.clone(), itx.clone(), st.rules, st.registry_timeout);
+        tokio::spawn(async move {
+            let _ends = LookupEnds(itx.clone(), peer);
+            match tokio::time::timeout(wait, registry.identity(&claim.identity)).await {
+                Ok(Ok(identity)) => {
+                    let verdict = admission::admit(&peer, &claim, identity.as_ref(), rules);
+                    // A peer counts under the identity as the registry names it, never as the peer spelled it:
+                    // "5" and "0x5" are one identity, and count once.
+                    let claim = match (&verdict, &identity) {
+                        (Ok(()), Some(i)) => Claim { identity: i.id.clone(), ..claim },
+                        _ => claim,
+                    };
+                    let _ = itx.send(Inner::Judged(peer, claim, verdict));
+                }
+                Ok(Err(_)) | Err(_) => {
+                    sut_reachable!("a peer was left unjudged because its registry read failed or timed out", &serde_json::json!({ "peer": peer.to_string() }));
+                    let _ = itx.send(Inner::Unread(peer));
+                }
+            }
+        });
+    }
 }
 
 struct State {
@@ -1152,8 +1239,8 @@ struct State {
     admission_ttl: Duration,
     refusal_ttl: Duration,
     registry_timeout: Duration,
-    /// The registry reads hellos may run at once, across every peer (`REGISTRY_LOOKUPS`).
-    lookups: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The registry reads for hellos, running and waiting (`Lookups`).
+    lookups: Lookups,
     announce_listen: bool,
     announce: Vec<Multiaddr>,
     serve: Serve,
@@ -1245,7 +1332,7 @@ impl State {
             admission_ttl: cfg.admission_ttl,
             refusal_ttl: cfg.refusal_ttl,
             registry_timeout: cfg.registry_timeout,
-            lookups: std::sync::Arc::new(tokio::sync::Semaphore::new(REGISTRY_LOOKUPS)),
+            lookups: Lookups::default(),
             announce_listen: cfg.announce_listen,
             announce: cfg.announce.clone(),
             serve: cfg.serve,
@@ -1486,6 +1573,10 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
                     }
                 }
                 Inner::Unread(peer) => unread(&mut st, &itx, peer),
+                Inner::LookupDone(peer) => {
+                    st.lookups.done(peer);
+                    start_lookups(&swarm, &mut st, &registry, &itx);
+                }
                 Inner::Enough(id) => {
                     if let Some((found, reply)) = st.finding.remove(&id) {
                         let _ = reply.send(found);
@@ -2242,32 +2333,14 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
             // The registry read is bounded: one that hangs, or fails, leaves the peer unjudged (`unread`), never stuck
             // as being asked nor refused as unregistered.
             request_response::Message::Response { response: claim, .. } => {
-                let (registry, itx, rules, wait) = (registry.clone(), itx.clone(), st.rules, st.registry_timeout);
-                // At most REGISTRY_LOOKUPS reads at once, however many peers say hello: one past them is left unjudged,
-                // never admitted, and asked again later, as one whose read failed is.
-                let Some(permit) = lookup_permit(&st.lookups) else {
+                // At most REGISTRY_LOOKUPS reads at once, however many peers say hello, and one per peer: a hello waits
+                // its turn in the order it came (`Lookups`). Past LOOKUPS_WAITING waiting it is left unjudged, never
+                // admitted, and asked again later, as one whose read failed is.
+                if st.lookups.offer(peer, claim) == Offer::Full {
                     let _ = itx.send(Inner::Unread(peer));
                     return;
-                };
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    match tokio::time::timeout(wait, registry.identity(&claim.identity)).await {
-                        Ok(Ok(identity)) => {
-                            let verdict = admission::admit(&peer, &claim, identity.as_ref(), rules);
-                            // A peer counts under the identity as the registry names it, never as the peer spelled it:
-                            // "5" and "0x5" are one identity, and count once.
-                            let claim = match (&verdict, &identity) {
-                                (Ok(()), Some(i)) => Claim { identity: i.id.clone(), ..claim },
-                                _ => claim,
-                            };
-                            let _ = itx.send(Inner::Judged(peer, claim, verdict));
-                        }
-                        Ok(Err(_)) | Err(_) => {
-                            sut_reachable!("a peer was left unjudged because its registry read failed or timed out", &serde_json::json!({ "peer": peer.to_string() }));
-                            let _ = itx.send(Inner::Unread(peer));
-                        }
-                    }
-                });
+                }
+                start_lookups(swarm, st, registry, itx);
             }
         },
         SwarmEvent::Behaviour(BehaviourEvent::Hello(request_response::Event::OutboundFailure { peer, .. })) => {
@@ -2438,15 +2511,32 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::Unbounded
 mod tests {
     use super::*;
 
-    /// Peers saying hello all at once start at most REGISTRY_LOOKUPS registry reads: the next waits, unjudged, until one
-    /// ends, however many keys say hello.
+    /// Peers holding every registry read can't keep a peer that came meanwhile out: at most REGISTRY_LOOKUPS run, one
+    /// per peer, and a freed place goes to the peer that has waited longest, ahead of the holders saying hello again.
     #[test]
-    fn registry_reads_for_hellos_are_capped_across_peers() {
-        let lookups = std::sync::Arc::new(tokio::sync::Semaphore::new(REGISTRY_LOOKUPS));
-        let held: Vec<_> = (0..REGISTRY_LOOKUPS).map(|_| lookup_permit(&lookups).expect("a place")).collect();
-        assert!(lookup_permit(&lookups).is_none(), "one past the cap waits");
-        drop(held);
-        assert!(lookup_permit(&lookups).is_some(), "a place frees as a read ends");
+    fn hello_registry_slots_cannot_starve_waiting_peer() {
+        let claim = || Claim { identity: "7".into(), index: 0 };
+        let mut lookups = Lookups::default();
+        let holders: Vec<PeerId> = (0..REGISTRY_LOOKUPS).map(|_| PeerId::random()).collect();
+        for p in &holders {
+            assert_eq!(lookups.offer(*p, claim()), Offer::Waiting);
+            assert_eq!(lookups.next().map(|(q, _)| q), Some(*p));
+        }
+        assert_eq!(lookups.offer(holders[0], claim()), Offer::AlreadyAsked, "one read per peer");
+        let honest = PeerId::random();
+        assert_eq!(lookups.offer(honest, claim()), Offer::Waiting);
+        assert!(lookups.next().is_none(), "every place is held");
+        // A holder's read ends, and it says hello again at once, with a fresh key too: the honest peer goes first.
+        lookups.done(holders[0]);
+        assert_eq!(lookups.offer(holders[0], claim()), Offer::Waiting);
+        assert_eq!(lookups.offer(PeerId::random(), claim()), Offer::Waiting);
+        assert_eq!(lookups.next().map(|(q, _)| q), Some(honest), "the longest waiting goes first");
+        assert!(lookups.next().is_none(), "never past the cap");
+        // The queue has a bound: past it a hello is refused a place, not kept.
+        while lookups.waiting.len() < LOOKUPS_WAITING {
+            assert_eq!(lookups.offer(PeerId::random(), claim()), Offer::Waiting);
+        }
+        assert_eq!(lookups.offer(PeerId::random(), claim()), Offer::Full);
     }
 
     /// A node nobody can dial holds reservations, and AutoNAT losing its answer doesn't end them. Only a node reachable
