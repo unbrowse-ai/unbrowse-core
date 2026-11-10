@@ -1,8 +1,9 @@
 //! Requests signed with a token, never carrying it.
 //!
 //! A client holding an agent's or the owner's token never sends the token. It names the token by its key
-//! ([`crate::token_key`]) and signs each request with an HMAC-SHA256 keyed by the token over the method, the request
-//! target (path and query, as sent), a SHA-256 of the body, the time and a fresh nonce. The node finds the token by its
+//! ([`crate::token_key`]) and signs each request with an HMAC-SHA256 keyed by the token over the method, the authority
+//! it sends to (host and port), the request target (path and query, as sent), a SHA-256 of the body, the time and a
+//! fresh nonce. No client follows a redirect, and a request signed for one authority verifies at no other. The node finds the token by its
 //! key, checks the signature, and takes each nonce once within [`WINDOW_SECS`]. A process that took the node's port and
 //! relays a client's request to the real node gets that one request answered, and nothing it can use again: no token,
 //! and a signature that is bound to that request and spent.
@@ -48,10 +49,22 @@ pub fn body_hash(body: &[u8]) -> String {
     hex::encode(Sha256::digest(body))
 }
 
-/// The signature a client holding `token` puts on a request.
-pub fn request_mac(token: &str, method: &str, target: &str, body: &[u8], time: u64, nonce: &str) -> [u8; 32] {
+/// The signature a client holding `token` puts on a request to `authority`: the host and port it believes it is talking
+/// to, as `host:port` in lower case with the port always written ([`authority`]). A request signed for one authority
+/// verifies at no other, so a redirect, or a listener that relays it on, can't spend it anywhere else.
+pub fn request_mac(token: &str, method: &str, authority: &str, target: &str, body: &[u8], time: u64, nonce: &str) -> [u8; 32] {
     let method = method.to_ascii_uppercase();
-    mac(token, &[b"unbrowse/request/v1", method.as_bytes(), target.as_bytes(), body_hash(body).as_bytes(), time.to_string().as_bytes(), nonce.as_bytes()])
+    let authority = authority.to_ascii_lowercase();
+    mac(
+        token,
+        &[b"unbrowse/request/v2", method.as_bytes(), authority.as_bytes(), target.as_bytes(), body_hash(body).as_bytes(), time.to_string().as_bytes(), nonce.as_bytes()],
+    )
+}
+
+/// The authority a request is signed for: `host:port`, lower case, the port written even when it is the scheme's
+/// default (80 for http, 443 for https).
+pub fn authority(host: &str, port: Option<u16>, https: bool) -> String {
+    format!("{}:{}", host.to_ascii_lowercase(), port.unwrap_or(if https { 443 } else { 80 }))
 }
 
 /// The signature the node puts on its answer to the request that carried `nonce`. `body_hash` is [`body_hash`] of the
@@ -87,11 +100,11 @@ mod tests {
         let n = "00112233445566778899aabbccddeeff";
         assert_eq!(body_hash(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(
-            hex::encode(request_mac(t, "post", "/v1/do?x=1", br#"{"goal":"g"}"#, 1_700_000_000, n)),
-            hex::encode(request_mac(t, "POST", "/v1/do?x=1", br#"{"goal":"g"}"#, 1_700_000_000, n)),
+            hex::encode(request_mac(t, "post", "127.0.0.1:7788", "/v1/do?x=1", br#"{"goal":"g"}"#, 1_700_000_000, n)),
+            hex::encode(request_mac(t, "POST", "127.0.0.1:7788", "/v1/do?x=1", br#"{"goal":"g"}"#, 1_700_000_000, n)),
             "the method is upper-cased"
         );
-        assert_eq!(hex::encode(request_mac(t, "POST", "/v1/do?x=1", br#"{"goal":"g"}"#, 1_700_000_000, n)), REQUEST_VECTOR);
+        assert_eq!(hex::encode(request_mac(t, "POST", "127.0.0.1:7788", "/v1/do?x=1", br#"{"goal":"g"}"#, 1_700_000_000, n)), REQUEST_VECTOR);
         assert_eq!(hex::encode(reply_mac(t, 200, &body_hash(b"{}"), n)), REPLY_VECTOR);
         assert_eq!(hex::encode(event_mac(t, n, 0, "walk", "{}")), EVENT_VECTOR);
     }
@@ -101,15 +114,15 @@ mod tests {
     fn a_signature_is_bound_to_every_part_of_its_request() {
         let t = "tok";
         let n = "00112233445566778899aabbccddeeff";
-        let good = request_mac(t, "POST", "/v1/do", b"{}", 5, n);
+        let good = request_mac(t, "POST", "127.0.0.1:7788", "/v1/do", b"{}", 5, n);
         assert!(matches(&good, &hex::encode(good)));
         for other in [
-            request_mac("tok2", "POST", "/v1/do", b"{}", 5, n),
-            request_mac(t, "GET", "/v1/do", b"{}", 5, n),
-            request_mac(t, "POST", "/v1/do?x", b"{}", 5, n),
-            request_mac(t, "POST", "/v1/do", b"{ }", 5, n),
-            request_mac(t, "POST", "/v1/do", b"{}", 6, n),
-            request_mac(t, "POST", "/v1/do", b"{}", 5, "00112233445566778899aabbccddeef0"),
+            request_mac("tok2", "POST", "127.0.0.1:7788", "/v1/do", b"{}", 5, n),
+            request_mac(t, "GET", "127.0.0.1:7788", "/v1/do", b"{}", 5, n),
+            request_mac(t, "POST", "127.0.0.1:7788", "/v1/do?x", b"{}", 5, n),
+            request_mac(t, "POST", "127.0.0.1:7788", "/v1/do", b"{ }", 5, n),
+            request_mac(t, "POST", "127.0.0.1:7788", "/v1/do", b"{}", 6, n),
+            request_mac(t, "POST", "127.0.0.1:7788", "/v1/do", b"{}", 5, "00112233445566778899aabbccddeef0"),
         ] {
             assert!(!matches(&other, &hex::encode(good)));
         }
@@ -119,7 +132,7 @@ mod tests {
     }
 
     // Worked out apart from this code (Python's hmac and hashlib), and written into each client's tests too.
-    const REQUEST_VECTOR: &str = "c53f2772abecdc66ce6f5a06a0daa76835cd07be70669fa447188b9e93472784";
+    const REQUEST_VECTOR: &str = "cdcc36e12c9a4077bb5da315826c623c3c3ca50927b0c6bc4b795ba45c03b767";
     const REPLY_VECTOR: &str = "e10b3b799411ad8e80d1811eabe612c092eabc800287749a5f2afbb03b3cb35d";
     const EVENT_VECTOR: &str = "b6f79d64e0d4bfc35cb04732c0d84ede9d24e945ea2af522a67f11b15128b3fa";
 }

@@ -3617,7 +3617,7 @@ fn owner_ask(cmd: &str, body: serde_json::Value, wait: std::time::Duration) -> R
 /// signed it (`signed_client`).
 fn ask_at(url: &str, token: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, Unanswered> {
     let bytes = serde_json::to_vec(&body).map_err(|e| Unanswered::Node(e.to_string()))?;
-    let r = signed_client::send(&reqwest::blocking::Client::new(), reqwest::Method::POST, url, token, Some(&bytes), &[], Some(wait)).map_err(|e| match e {
+    let r = signed_client::send(reqwest::Method::POST, url, token, Some(&bytes), &[], Some(wait)).map_err(|e| match e {
         signed_client::Failed::Send(e) if e.is_timeout() => {
             Unanswered::Node(format!("the node hasn't answered in {}s: it is running, and may still be doing it", wait.as_secs()))
         }

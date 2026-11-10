@@ -1,6 +1,6 @@
 import { DEFAULT_PORT, ERRORS } from "./generated.js";
 import { answerHolds, hex, nodeProof, portOf, tokenKey } from "./proof.js";
-import { answerIsTheNodes, bodyHash, signRequest, STREAM, targetOf } from "./signed.js";
+import { answerIsTheNodes, bodyHash, signRequest, STREAM } from "./signed.js";
 
 export const DEFAULT_NODE = `http://127.0.0.1:${DEFAULT_PORT}`;
 
@@ -141,8 +141,9 @@ export async function proveNode(line: Line, token: string, timeoutMs: number): P
   const timeout = timeoutMs > 0 ? AbortSignal.timeout(Math.min(timeoutMs, 30_000)) : AbortSignal.timeout(30_000);
   let answer: unknown;
   try {
-    const res = await line.fetch(`${line.baseUrl}/v1/node/proof?challenge=${hex(challenge)}&key=${tokenKey(token)}`, { signal: timeout });
-    answer = await res.json().catch(() => undefined);
+    // A redirect is never followed: whatever answers here proves itself here, or not at all.
+    const res = await line.fetch(`${line.baseUrl}/v1/node/proof?challenge=${hex(challenge)}&key=${tokenKey(token)}`, { signal: timeout, redirect: "manual" });
+    answer = redirected(res) ? undefined : await res.json().catch(() => undefined);
   } catch (e) {
     if (timeout.aborted) throw errorFor(`the node didn't answer within ${timeoutMs} ms`, 0, "timeout");
     throw errorFor(`couldn't reach the node at ${line.baseUrl}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
@@ -173,7 +174,7 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
   if (token) await proveNode(line, token, limit);
   const url = `${line.baseUrl}${path}`;
   const bytes = opts.body === undefined ? new Uint8Array() : new TextEncoder().encode(JSON.stringify(opts.body));
-  const signedBy = token ? await signRequest(token, method, targetOf(url), bytes) : undefined;
+  const signedBy = token ? await signRequest(token, method, url, bytes) : undefined;
   let res: Response;
   try {
     res = await line.fetch(url, {
@@ -186,11 +187,17 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
       },
       body: opts.body === undefined ? undefined : bytes,
       signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0],
+      // A request to the node goes to its address and nowhere else: an answer that points elsewhere ends it.
+      redirect: "manual",
     });
   } catch (e) {
     if (opts.signal?.aborted) throw e;
     if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
     throw errorFor(`couldn't reach the node at ${line.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
+  }
+  if (redirected(res)) {
+    await res.body?.cancel().catch(() => undefined);
+    throw errorFor(`what answered at ${line.baseUrl || "this page's origin"} pointed elsewhere (status ${res.status}): a request to the node is never sent on`, 0, "unreachable");
   }
   const streams = (res.headers.get("content-type") ?? "").startsWith("text/event-stream");
   if (res.ok && opts.raw && streams) {
@@ -221,6 +228,11 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
     throw errorFor(why, res.status, code, parsed ?? text);
   }
   return parsed;
+}
+
+/** Whether an answer is a redirect, which no request to the node follows (a browser's manual redirect is opaque). */
+function redirected(res: Response): boolean {
+  return res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400);
 }
 
 function notTheNodes(line: Line, status: number, text: string): UnbrowseError {

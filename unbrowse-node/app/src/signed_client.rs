@@ -40,6 +40,18 @@ fn nonce() -> String {
     hex::encode(n)
 }
 
+/// The one client every signed request goes through: it follows no redirect.
+fn client() -> &'static reqwest::blocking::Client {
+    static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("client"))
+}
+
+/// A client for the node's unsigned routes (its proof, its health): it follows no redirect either.
+#[allow(dead_code)]
+pub fn plain(timeout: std::time::Duration) -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(timeout).build().expect("client")
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -47,8 +59,10 @@ fn now() -> u64 {
 /// Sends `body` (JSON, or nothing) to `url` as `method`, signed with `token`, with `extra` headers beside; `wait` bounds
 /// the whole exchange. A success is handed back only when the node signed it for this request. A refusal the node
 /// couldn't sign (it couldn't tell whose the request was) comes back as a refusal, to be said and never acted on.
+///
+/// It never follows a redirect: an answer that points elsewhere is the end of the exchange, so a signed request goes
+/// only to the address it was signed for, and the signature names that address (`request_mac`'s authority).
 pub fn send(
-    http: &reqwest::blocking::Client,
     method: reqwest::Method,
     url: &str,
     token: &str,
@@ -63,8 +77,9 @@ pub fn send(
     };
     let bytes = body.unwrap_or_default();
     let (nonce, time) = (nonce(), now());
-    let sig = hex::encode(signed::request_mac(token, method.as_str(), &target, bytes, time, &nonce));
-    let mut req = http
+    let authority = signed::authority(parsed.host_str().unwrap_or_default(), parsed.port(), parsed.scheme() == "https");
+    let sig = hex::encode(signed::request_mac(token, method.as_str(), &authority, &target, bytes, time, &nonce));
+    let mut req = client()
         .request(method, parsed)
         .header(signed::KEY, hex::encode(unbrowse_core::token_key(token)))
         .header(signed::TIME, time.to_string())
@@ -76,11 +91,12 @@ pub fn send(
     if let Some(body) = body {
         req = req.header(reqwest::header::CONTENT_TYPE, "application/json").body(body.to_vec());
     }
-    if let Some(wait) = wait {
-        req = req.timeout(wait);
-    }
+    req = req.timeout(wait.unwrap_or(std::time::Duration::from_secs(330)));
     let res = req.send().map_err(Failed::Send)?;
     let (status, headers) = (res.status().as_u16(), res.headers().clone());
+    if res.status().is_redirection() {
+        return Err(Failed::NotTheNodes(format!("what answered at {url} pointed elsewhere (status {status}): a request to the node is never sent on")));
+    }
     let body = res.bytes().map_err(Failed::Send)?.to_vec();
     let theirs = headers.get(signed::REPLY).and_then(|v| v.to_str().ok()).unwrap_or_default();
     if (200..300).contains(&status) && !signed::matches(&signed::reply_mac(token, status, &signed::body_hash(&body), &nonce), theirs) {

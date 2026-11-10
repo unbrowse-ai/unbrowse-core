@@ -113,13 +113,17 @@ pub(super) async fn signed_door(State(door): State<Door>, req: Request, next: Ne
         Err((status, why)) => return refuse(status, &why).into_response(),
     };
     let method = req.method().as_str().to_string();
+    // The authority the client signed for is the one it sent its request to: the Host this listener answers to, which
+    // `own_host_only` has held to its own loopback address and port before any route. A request signed for any other
+    // authority (the address a redirect or a relay first took it to) doesn't verify here.
+    let authority = header(&req, axum::http::header::HOST.as_str()).unwrap_or_default().to_ascii_lowercase();
     let target = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| req.uri().path().to_string());
     let (mut parts, body) = req.into_parts();
     let Ok(body) = axum::body::to_bytes(body, BODY_LIMIT).await else {
         return refuse(StatusCode::PAYLOAD_TOO_LARGE, "the request's body is too large").into_response();
     };
-    if !signed::matches(&signed::request_mac(&token, &method, &target, &body, time, &nonce), &sig) {
-        return unauthorized("the request's signature doesn't match it: sign the method, the path with its query, the body, the time and the nonce with your token");
+    if !signed::matches(&signed::request_mac(&token, &method, &authority, &target, &body, time, &nonce), &sig) {
+        return unauthorized("the request's signature doesn't match it: sign the method, the node's host and port, the path with its query, the body, the time and the nonce with your token");
     }
     if !take_nonce(&key, &nonce, now) {
         return unauthorized("this request was sent already: each signed request is taken once");
@@ -189,6 +193,7 @@ mod tests {
             share: crate::share::Share::default(),
         });
         let owner = "the-owners-token-0123456789abcdef".to_string();
+        AUTHORITY.with(|a| *a.borrow_mut() = format!("127.0.0.1:{port}"));
         tokio::spawn(super::super::serve(node.clone(), port, owner.clone()));
         for _ in 0..200 {
             if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
@@ -202,11 +207,20 @@ mod tests {
     /// A request signed with `token`, as a client of this release sends it: its headers, and the nonce its answer is
     /// signed over.
     fn signed_request(token: &str, method: &str, target: &str, body: &[u8]) -> (Vec<(&'static str, String)>, String) {
+        signed_for(token, method, &AUTHORITY.with(|a| a.borrow().clone()), target, body)
+    }
+
+    thread_local! {
+        /// The authority the test's node listens at, which a client signs for.
+        static AUTHORITY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+
+    fn signed_for(token: &str, method: &str, authority: &str, target: &str, body: &[u8]) -> (Vec<(&'static str, String)>, String) {
         let mut n = [0u8; 16];
         getrandom::fill(&mut n).unwrap();
         let nonce = hex::encode(n);
         let time = store::now();
-        let sig = hex::encode(signed::request_mac(token, method, target, body, time, &nonce));
+        let sig = hex::encode(signed::request_mac(token, method, authority, target, body, time, &nonce));
         let key = hex::encode(unbrowse_core::token_key(token));
         (vec![(signed::KEY, key), (signed::TIME, time.to_string()), (signed::NONCE, nonce.clone()), (signed::SIGNATURE, sig)], nonce)
     }
@@ -306,7 +320,7 @@ mod tests {
         let ask = |port: u16| {
             let token = token.clone();
             tokio::task::spawn_blocking(move || {
-                crate::signed_client::send(&reqwest::blocking::Client::new(), reqwest::Method::GET, &format!("http://127.0.0.1:{port}/v1/whoami"), &token, None, &[], None).map(|a| a.status)
+                crate::signed_client::send(reqwest::Method::GET, &format!("http://127.0.0.1:{port}/v1/whoami"), &token, None, &[], None).map(|a| a.status)
             })
         };
         assert_eq!(ask(port).await.unwrap().unwrap(), 200);
@@ -314,6 +328,52 @@ mod tests {
             Err(crate::signed_client::Failed::NotTheNodes(why)) => assert!(why.contains("nothing in it was used"), "{why}"),
             other => panic!("an impostor's answer was taken: {:?}", other.map_err(|e| e.to_string())),
         }
+    }
+
+    /// A listener that answers a signed request with a redirect gets the exchange ended: the CLI and `unb` follow no
+    /// redirect, so the request, its body and its signature reach no second address.
+    #[tokio::test]
+    async fn a_redirect_never_carries_a_signed_request_elsewhere() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = second.local_addr().unwrap().port();
+        let heard = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h = heard.clone();
+        tokio::spawn(async move {
+            while let Ok((_c, _)) = second.accept().await {
+                h.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let here = first.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = first.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf).await;
+                let _ = c.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:{there}/v1/do\r\ncontent-length: 0\r\n\r\n").as_bytes()).await;
+            }
+        });
+        let got = tokio::task::spawn_blocking(move || {
+            crate::signed_client::send(reqwest::Method::POST, &format!("http://127.0.0.1:{here}/v1/do"), "unb_tok", Some(br#"{"goal":"secret inputs"}"#), &[], None).map(|a| a.status)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(got, Err(crate::signed_client::Failed::NotTheNodes(ref why)) if why.contains("pointed elsewhere")), "{:?}", got.map_err(|e| e.to_string()));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!heard.load(std::sync::atomic::Ordering::SeqCst), "the second address heard nothing");
+    }
+
+    /// A request is signed for the host and port the client believes it is talking to. Signed for another authority
+    /// (where a redirect or a relay first took it), it doesn't verify at the node, whatever Host it is sent on with.
+    #[tokio::test]
+    async fn a_request_signed_for_another_authority_verifies_nowhere_else() {
+        let (_node, port, token, _) = a_node().await;
+        let (elsewhere, _) = signed_for(&token, "GET", &format!("127.0.0.1:{}", port + 1), "/v1/whoami", b"");
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &elsewhere, vec![]).await.status(), 401);
+        let (named, _) = signed_for(&token, "GET", &format!("localhost:{port}"), "/v1/whoami", b"");
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &named, vec![]).await.status(), 401, "signed for localhost, sent to 127.0.0.1");
+        let (here, _) = signed_request(&token, "GET", "/v1/whoami", b"");
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &here, vec![]).await.status(), 200);
     }
 
     /// Each event the owner's stream sends carries its place and the node's signature over it, so none can be added,
