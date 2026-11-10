@@ -200,9 +200,14 @@ const CLI_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// `None` when it didn't finish or couldn't be started.
 fn bounded(mut cmd: Command, wait: std::time::Duration) -> Option<String> {
     use std::process::Stdio;
-    let dir = std::env::temp_dir();
+    // In the node's own scratch folder, made new: a name someone else made first is never written through.
+    let dir = unbrowse_files::private::scratch().ok()?;
     let path = dir.join(format!("unbrowse-bridge-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()));
-    let said = std::fs::File::create(&path).ok()?;
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let said = open.open(&path).ok()?;
     cmd.stdout(Stdio::from(said.try_clone().ok()?)).stderr(Stdio::null()).stdin(Stdio::null());
     let mut child = cmd.spawn().ok()?;
     let deadline = std::time::Instant::now() + wait;

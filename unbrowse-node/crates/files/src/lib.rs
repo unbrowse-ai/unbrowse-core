@@ -315,6 +315,9 @@ pub const REPORTS_QUEUE: Format = items("reports-queue", "reports-queue.json");
 /// Agents' reports waiting for the owner to read and send them (`report::from_agent`).
 pub const REPORTS_WAITING: Format = items("reports-waiting", "reports-waiting.json");
 pub const AUTOLIST: Format = fields("autolist", "autolist.json");
+/// The routes another node listed that the owner allowed to act in their session, by what they are (a hash of the body
+/// and its graph), with the site each was allowed on (`app/src/run.rs`).
+pub const SHARED_SESSIONS: Format = fields("shared-sessions", "shared-sessions.json");
 pub const LISTINGS: Format = fields("listings", "listings-<chain>-<settlement>.json");
 pub const KNOWN_LISTINGS: Format = items("known-listings", "known-listings-<chain>-<settlement>.json");
 pub const RESERVE_ROOTS: Format = fields("reserve-roots", "reserve-roots-<chain>-<settlement>.json");
@@ -396,6 +399,7 @@ pub const ALL: &[&Format] = &[
     &REPORTS_QUEUE,
     &REPORTS_WAITING,
     &AUTOLIST,
+    &SHARED_SESSIONS,
     &DOORS,
     &LISTINGS,
     &KNOWN_LISTINGS,

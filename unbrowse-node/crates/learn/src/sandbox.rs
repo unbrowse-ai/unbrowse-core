@@ -2194,6 +2194,51 @@ fn run_confined(program: &str, kind: &str, shim: &str, spec: &serde_json::Value,
     converse(&mut child, net, page, limits)
 }
 
+/// Runs one of the node's own helper scripts (the slicer's parser) on adversarial input, in the same confined runtime
+/// page code runs in: `files` written into a fresh private run folder (never an existing path, never through a file
+/// already there), `script` started from it with `args` (names in that folder), the operating system's layers, an
+/// empty environment and the runtime's permission model, and killed past `wall` or its memory. What it wrote to its
+/// standard output is the answer, up to [`LINE_MAX`]; None when the runtime can't be confined, the run fails, or it
+/// is killed.
+pub(crate) fn run_helper(kind: &str, files: &[(&str, &[u8])], script: &str, args: &[&str], wall: std::time::Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let c = confined(&runtime()?)?;
+    let dir = RunDir::new(kind)?;
+    for (name, bytes) in files {
+        dir.write(name, bytes)?;
+    }
+    let limits = Limits::new(wall);
+    let mut cmd = c.command(&dir, wall + std::time::Duration::from_secs(1));
+    cmd.arg(dir.path.join(script));
+    for a in args {
+        cmd.arg(dir.path.join(a));
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let read = stdout.take(LINE_MAX as u64 + 1).read_to_end(&mut out);
+        (read.is_ok() && out.len() <= LINE_MAX).then_some(out)
+    });
+    let deadline = std::time::Instant::now() + limits.wall;
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {}
+            Err(_) => break false,
+        }
+        if std::time::Instant::now() >= deadline || resident_mb(child.id()).is_some_and(|mb| mb > limits.memory_mb) {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let out = reader.join().ok().flatten();
+    if ok { out } else { None }
+}
+
 /// Runs a generated program in the page-shaped runtime: the same harness the page's own scripts run in (document,
 /// window, storage, the recorded fingerprint and the answers the page read), with the program as the only script. A
 /// program that copies a page's module gets the environment that module read, so a lifted computation answers what the
