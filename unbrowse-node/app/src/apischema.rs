@@ -398,7 +398,7 @@ pub fn types() -> Map<String, Value> {
         (
             "UpdateStatus",
             all(json!({ "running": s(), "enabled": yes(), "latest": s_null(), "min_version": s_null(), "outdated": yes(), "checking": yes(),
-                "ready": s_null(), "error": s_null(), "channel": s_null(), "halted": s_null() })),
+                "ready": s_null(), "error": s_null(), "channel": s_null(), "halted": s_null(), "update_root_warning": s_null() })),
         ),
         (
             "Deployment",
