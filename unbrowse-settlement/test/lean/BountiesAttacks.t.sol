@@ -26,6 +26,33 @@ contract BountiesAttacksTest is BountiesBase {
         assertApproxEqAbs(weightAfter - weightBefore, expectedWeight, 4, "self-funded builder share is weighted one to one");
     }
 
+    /// A builder that once signed for the poster as its agent key is the poster's party for good: revoking the key before
+    /// the named call doesn't turn the poster's own UNB into earned stake. Its part weighs one to one.
+    function test_a_revoked_key_of_the_poster_still_builds_at_par() public {
+        vm.prank(poster);
+        s.authorizeAgent(builder2, 1_000 ether, 0);
+        _pay(poster, _ownerKeys[builder2], ENTRY_A);
+        vm.prank(poster);
+        s.revokeAgent(builder2);
+        assertFalse(s.linked(poster, builder2), "no longer linked");
+        assertEq(s.controllerOf(builder2), poster, "still the poster's party");
+
+        uint256 amount = 10 * K;
+        uint256 id = _post(poster, amount);
+        uint256 rid = _report(builder2, id, ENTRY_B);
+        (uint256 weightBefore,,) = st.weightOf(ROUTE_B, builder2);
+        (uint256 stakeBefore,,) = st.stakeOf(ROUTE_B, builder2);
+        _release(id, rid, ENTRY_B);
+        (uint256 weightAfter,, uint256 multBps) = st.weightOf(ROUTE_B, builder2);
+        (uint256 stakeAfter,,) = st.stakeOf(ROUTE_B, builder2);
+        uint256 builderShare = amount * 40 / 100;
+        uint256 otherEarnedStake = stakeAfter - stakeBefore - builderShare;
+        assertGt(multBps, 10_000, "the route still weighs earned stake early");
+        assertApproxEqAbs(
+            weightAfter - weightBefore, builderShare + otherEarnedStake * multBps / 10_000, 4, "the builder's part at par"
+        );
+    }
+
     // ─────────────────────────────────────────── B-1: a release is the poster's named call, bound to one report
 
     /// A builder reports an entry that never answered the intent and the poster declines it. The poster later pays

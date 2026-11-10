@@ -428,15 +428,21 @@ contract Bounties is ReentrancyGuard {
         staked = x - part;
     }
 
+    /// @dev Whether the chain sees `a` and `b` as one party: one wallet, a payer and a key that signed for it, or two
+    ///      keys of one payer (`LeanSettlement.controllerOf`, `linked`).
+    function _oneParty(address a, address b) private view returns (bool) {
+        LeanSettlement s = settlement;
+        return s.controllerOf(a) == s.controllerOf(b) || s.linked(a, b) || s.linked(b, a);
+    }
+
     function _payOut(uint256 id, uint256 rid, Bounty storage d, address builder, bytes32 route) private {
         uint256 x = d.amount;
         _close(d);
         (uint256 toBuilder, uint256 burned, uint256 toPlatform, uint256 staked) = split(x);
         // The builder's whole part is staked on the reported route in its name: its bond, ordinary route stake (R8.10).
-        if (toBuilder != 0) {
-            bool independent = !settlement.sameController(d.poster, builder);
-            settlement.bounty(builder, toBuilder, 0, route, true, independent);
-        }
+        // It is earned, and weighs early (R6.38), only when someone else paid it: a poster releasing to a builder the
+        // chain sees as its own party has moved its own UNB, which weighs one to one like any top-up.
+        if (toBuilder != 0) settlement.bounty(builder, toBuilder, 0, route, true, !_oneParty(d.poster, builder));
         if (toPlatform != 0) unb.safeTransfer(settlement.platform(), toPlatform);
         _burn(burned);
         // A repair bounty pays its first prover out of the poster's kept part, once (R8.39).

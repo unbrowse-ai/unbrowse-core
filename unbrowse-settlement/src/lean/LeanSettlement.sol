@@ -327,8 +327,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     mapping(address => Account) private _accounts;
     mapping(address => mapping(address => AgentKey)) private _agents;
-    /// @dev The currently active payer association of an agent address; used to treat linked keys as one controller.
-    mapping(address => address) private _keyOwner;
+    /// @dev agent key => the first payer it signed a claimed voucher for: its controller (`controllerOf`).
+    mapping(address => address) private _firstPayer;
     /// @dev payer => agent => voucher epoch => the terms kept for it when the key was re-authorised.
     mapping(address => mapping(address => mapping(uint64 => Terms))) private _kept;
     /// @dev payer => agent => epoch => total claimed under that epoch's vouchers.
@@ -428,7 +428,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error NotJoined();
     error BadSignature();
     error AgentRevokedKey();
-    error AgentAlreadyLinked();
     error AgentExpired();
     error OutsideClaimWindow();
     error BadProof();
@@ -642,11 +641,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     function authorizeAgent(address agent, uint256 capPerEpoch, uint64 expiry) external {
         if (agent == address(0)) revert ZeroAddress();
         if (capPerEpoch == 0) revert BadCap();
-        address previousOwner = _keyOwner[agent];
-        if (previousOwner != address(0) && previousOwner != msg.sender && _linked(previousOwner, agent)) {
-            revert AgentAlreadyLinked();
-        }
-        _keyOwner[agent] = msg.sender;
         AgentKey storage k = _agents[msg.sender][agent];
         if (k.capPerEpoch != 0) {
             // Every voucher epoch still claimable keeps the terms its vouchers were signed under.
@@ -719,23 +713,18 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         signed a voucher of the payer's that was claimed. A grant needs nothing of the key, so a grant alone links
     ///         nobody; and a revoked or expired key is linked no more.
     function linked(address payer, address agent) external view returns (bool) {
-        return _linked(payer, agent);
-    }
-
-    function _linked(address payer, address agent) private view returns (bool) {
         AgentKey storage k = _agents[payer][agent];
         return k.used && !k.revoked && (k.expiry == 0 || k.expiry > block.number);
     }
 
-    /// @notice The controller the chain can associate with `who`, when it is an active, used agent key.
-    function controllerOf(address who) public view returns (address) {
-        address payer = _keyOwner[who];
-        return payer != address(0) && _linked(payer, who) ? payer : who;
-    }
-
-    /// @notice Whether the addresses are the same wallet or currently linked agent identities.
-    function sameController(address a, address b) external view returns (bool) {
-        return controllerOf(a) == controllerOf(b);
+    /// @notice The one controller the chain can see behind `who`: the first payer `who` signed a claimed voucher for as
+    ///         its agent key, else `who` itself. Two wallets with one controller are one party wherever the contracts
+    ///         count parties (a witness seat, a bounty's builder and its poster). Both sides signed for the relation (the
+    ///         grant and the voucher), and revoking or letting the key expire later doesn't undo it: what the key did for
+    ///         the payer it did as the payer's. A wallet that never signed for another is its own controller.
+    function controllerOf(address who) external view returns (address) {
+        address payer = _firstPayer[who];
+        return payer == address(0) ? who : payer;
     }
 
     /// @notice The first voucher epoch refused after revocation, stored as the revoking epoch + 1;
@@ -1346,7 +1335,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint64 now_ = epoch();
         if (now_ < v.epoch || now_ > v.epoch + CLAIM_WINDOW) revert OutsideClaimWindow();
         // The key has now acted for the payer: its signature, checked above, is its consent to be the payer's.
-        if (!k.used) k.used = true;
+        if (!k.used) {
+            k.used = true;
+            if (_firstPayer[v.agent] == address(0)) _firstPayer[v.agent] = v.payer;
+        }
     }
 
     function _claim(Voucher calldata v, Line calldata line, bytes32[] calldata proof, Owed memory o) private {
