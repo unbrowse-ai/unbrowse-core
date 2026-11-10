@@ -142,21 +142,58 @@ pub(super) fn restore_nonces() {
 
 fn restore_nonces_at(now: u64) {
     let path = journal();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let read = match std::fs::read(&path) {
+        Ok(bytes) => String::from_utf8(bytes).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    };
     let mut all = nonces().lock().unwrap_or_else(|e| e.into_inner());
     let taken = all.entry(store::home()).or_default();
-    for line in text.lines() {
+    let mut whole = read.is_some();
+    for line in read.as_deref().unwrap_or_default().lines() {
         if let Some(h) = line.strip_prefix("horizon ") {
-            if let Ok(h) = h.trim().parse::<u64>() {
-                taken.horizon = taken.horizon.max(h);
+            match h.trim().parse::<u64>() {
+                Ok(h) => taken.horizon = taken.horizon.max(h),
+                Err(_) => whole = false,
             }
-        } else if let Some((until, id)) = line.split_once(' ') {
-            if let Ok(until) = until.parse::<u64>() {
-                taken.held.insert(id.to_string(), until);
+        } else if let Some((until, id)) = line.split_once(' ').filter(|(_, id)| id.contains('/')) {
+            match until.parse::<u64>() {
+                Ok(until) => {
+                    taken.held.insert(id.to_string(), until);
+                }
+                Err(_) => whole = false,
             }
+        } else {
+            whole = false;
         }
     }
     taken.horizon = taken.horizon.max(now);
+    if !whole {
+        // What this node took before it started can't all be read back, so nothing signed before it started is taken:
+        // the horizon moves to start + window, which refuses every request signed at or before now (`take_nonce`). The
+        // file is kept aside for the owner, never overwritten, and the owner is told.
+        taken.horizon = taken.horizon.max(now + signed::WINDOW_SECS);
+        let kept = path.with_extension(format!("unreadable-{now}"));
+        let _ = std::fs::rename(&path, &kept);
+        let why = format!(
+            "The node couldn't read back which signed requests it had already taken ({}), so it refused every request signed before it started: an agent whose call was refused just now can send it again. The file is kept as {}.",
+            path.display(),
+            kept.display()
+        );
+        eprintln!("signed requests: {why}");
+        store::log_activity(&store::Activity {
+            at: now,
+            who: "Node".into(),
+            site: "This node".into(),
+            what: "Couldn't read back the signed requests it had taken".into(),
+            kind: "key".into(),
+            result: "failed".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some(why),
+        });
+    }
     let horizon = taken.horizon;
     taken.held.retain(|_, until| *until > horizon);
     let _ = rewrite(&path, taken);
@@ -566,6 +603,26 @@ mod tests {
         assert_eq!(take_nonce("k", n, t, t + 10), Err(NotTaken::BeforeHorizon), "the horizon came back from the journal");
         // A request signed now, past the horizon, goes.
         assert_eq!(take_nonce("k", "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", t + 3_601, t + 3_601), Ok(()));
+    }
+
+    /// A journal that can't be read back whole (bytes that aren't text, a line cut short by a crash, anything not a
+    /// nonce or the horizon) restores no empty set: nothing signed before the node started is taken, the file is kept
+    /// aside, and the owner is told. A request signed after the start goes as before.
+    #[test]
+    fn an_unreadable_journal_refuses_what_was_signed_before_the_start() {
+        for (case, bytes) in [("not text", b"\xff\xfe\x00 k/a1".to_vec()), ("cut short", b"horizon 1000\n1120 k/a1\n11".to_vec()), ("garbage", b"what is this".to_vec())] {
+            let home = store::scratch_home("nonce-unreadable");
+            std::fs::write(journal(), &bytes).unwrap();
+            let start = 2_000;
+            restore_nonces_at(start);
+            assert_eq!(take_nonce("k", "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", start - 5, start), Err(NotTaken::BeforeHorizon), "{case}: signed before the start");
+            assert_eq!(take_nonce("k", "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", start, start), Err(NotTaken::BeforeHorizon), "{case}: signed in the start's second");
+            assert_eq!(take_nonce("k", "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", start + 1, start + 1), Ok(()), "{case}: signed after it");
+            let kept = std::fs::read_dir(&home).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with("nonces-taken.unreadable-"));
+            assert!(kept, "{case}: the file is kept aside");
+            let said = std::fs::read_to_string(home.join("activity.jsonl")).unwrap_or_default();
+            assert!(said.contains("couldn't read back") || said.contains("Couldn't read back"), "{case}: the owner is told: {said}");
+        }
     }
 
     /// A node holding as many nonces as it can be sure of refuses the next request rather than forget one.
