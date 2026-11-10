@@ -1644,7 +1644,9 @@ async fn pays_and_claims(decimals: u8) {
     let scratch = std::env::temp_dir().join(format!("unbrowse-chain-test-{}-{decimals}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     std::env::set_var("UNBROWSE_HOME", &scratch);
-    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port), ("UNBROWSE_DEVNET_USDC_DECIMALS", decimals.to_string())]);
+    // A devnet of its own, forking nothing: it mines fourteen epochs of vesting, which a fork of a live network makes
+    // block by block against that network's RPC, past the node's request bound.
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port), ("UNBROWSE_DEVNET_USDC_DECIMALS", decimals.to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
     let keys = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&keys).unwrap();
     let chain = Chain::default();
