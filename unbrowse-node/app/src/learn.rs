@@ -1308,6 +1308,11 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
     let goal_words = words(goal);
     let read = read_words(read, &goal_words);
     let page = page_address(&view.url);
+    // A call that asks for the page's value, or answers with it, is the one the page's reader came for. When one
+    // candidate does and another does neither (a page's modules, a menu, a recommendation strip), the second is not
+    // the answer to the ask, however much of the page it repeats.
+    let carries = |e: &Exchange| query_values.iter().any(|v| sends_its_own_ask(e, v, page.as_deref()) || carries_text(answer_of(e).as_ref(), v));
+    let any_carries = view.candidates.iter().any(|c| !c.page && carries(&trace.exchanges[c.index]));
     let mut out = Vec::new();
     for c in &view.candidates {
         let e = &trace.exchanges[c.index];
@@ -1329,6 +1334,10 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         let keys = answer_key_words(e);
         let mut score = 0.0;
         let mut reasons = Vec::new();
+        if any_carries && !c.page && !carries(e) {
+            score -= 20.0;
+            reasons.push("it neither asks nor answers the page's value".to_string());
+        }
         let (mut in_path, mut in_keys, mut in_body) = (Vec::new(), Vec::new(), 0);
         for w in &goal_words {
             if path.iter().any(|p| p.starts_with(w.as_str())) {
@@ -4319,6 +4328,27 @@ mod tests {
         assert!(seen > 0, "the route sent no placeholder, so this test held nothing: {:?}", route.graph.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
         assert!(unproduced.is_empty(), "a placeholder no input fills: {unproduced:?} (inputs {:?})", route.inputs);
         assert!(route.inputs.iter().any(|i| i.name == "q"), "the search is an input: {:?}", route.inputs);
+    }
+
+    /// A page's modules strip repeats the page's words but asks for none of its values: when another call sends the
+    /// value (or answers with it), the strip is not the answer, however much of the page it mentions.
+    #[test]
+    fn a_strip_that_neither_asks_nor_answers_the_value_never_wins() {
+        let url = "https://shop.example/search?q=lamp";
+        let page = walked("GET", url, "<html><body>a shop</body></html>", true);
+        let modules = walked(
+            "GET",
+            "https://shop.example/api/modules",
+            r#"{"modules":[{"title":"Popular in the shop","name":"Popular"},{"title":"New this week","name":"New"},{"title":"Shop by category","name":"Categories"}]}"#,
+            false,
+        );
+        let search = walked(
+            "GET",
+            "https://shop.example/api/search?q=lamp",
+            r#"{"results":[{"name":"Lamp one","price":20},{"name":"Lamp two","price":30},{"name":"Lamp three","price":40}]}"#,
+            false,
+        );
+        assert_eq!(picked(url, "search the shop for lamps", vec![page, modules, search]).unwrap(), "GET /api/search");
     }
 
     /// A call that reads on adds the cursor its previous answer handed it (`feedSessionId`, `next`), so the later
