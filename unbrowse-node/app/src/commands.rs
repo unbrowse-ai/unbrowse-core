@@ -171,32 +171,11 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
     }
 }
 
-/// The spending limits `settings` raises above the ones kept now, said for the owner; `None` when it raises none.
+/// What `settings` loosens of what bounds the node's spending (`store::SPENDING`), said for the owner; `None` when it
+/// loosens nothing.
 fn raised_limits(settings: &Value) -> Option<String> {
-    let now = store::load_settings();
-    let mut raised: Vec<String> = [
-        ("max_fetch_usdc", "raise the most one paid call costs", now.max_fetch_usdc, "USDC"),
-        ("check_budget_usdc", "raise the budget for paying for checks", now.check_budget_usdc, "USDC"),
-        ("auto_stake_unb", "raise the UNB it stakes on routes by itself", now.auto_stake_unb, "UNB"),
-    ]
-    .into_iter()
-    .filter_map(|(k, what, was, unit)| {
-        // A value that isn't a number is refused by the settings' own checks, after the owner's yes.
-        let to = settings.get(k)?;
-        let more = to.as_f64().is_none_or(|v| !v.is_finite() || v > was);
-        more.then(|| format!("{what} from {was} to {to} {unit}"))
-    })
-    .collect();
-    // Switches that let the node reach this computer's own network, or put the owner's stake behind its own acts.
-    for (k, what, was) in [
-        ("private_network", "let routes reach addresses on this computer's own network", now.private_network),
-        ("witness", "put your stake behind its answers as a domain witness", now.witness),
-        ("bounty_auto", "take bounty steps for you", now.bounty_auto),
-    ] {
-        if !was && settings.get(k).is_some_and(|v| v.as_bool() != Some(false) && !v.is_null()) {
-            raised.push(what.to_string());
-        }
-    }
+    let now = serde_json::to_value(store::load_settings()).ok()?;
+    let raised = store::loosened(&now, settings);
     (!raised.is_empty()).then(|| raised.join(", and "))
 }
 
@@ -1838,7 +1817,20 @@ mod tests {
         assert_eq!(crate::owner_dialog::asked_in_test().len(), 10, "nothing was asked for a lower limit");
         // Nor does a switch that lets routes reach this computer's network or puts the stake behind the node's own acts
         // go on, or the auto-stake budget go up, without the owner's yes (external security review round 4).
-        for (k, v, says) in [("private_network", json!(true), "own network"), ("witness", json!(true), "witness"), ("bounty_auto", json!(true), "bounty"), ("auto_stake_unb", json!(kept.auto_stake_unb + 100.0), "stakes on routes")] {
+        // Nor anything else that lets the node spend more, sooner, or on another chain (security re-audit CHAIN-6).
+        for (k, v, says) in [
+            ("private_network", json!(true), "own network"),
+            ("witness", json!(true), "witness"),
+            ("bounty_auto", json!(true), "bounty"),
+            ("auto_stake_unb", json!(kept.auto_stake_unb + 100.0), "stakes on routes"),
+            ("deposit_floor_usdc", json!(kept.deposit_floor_usdc + 100.0), "into the deposit"),
+            ("gas_reserve_usdc", json!(0.0), "keep less USDC back"),
+            ("claim_gas_share", json!(kept.claim_gas_share + 10.0), "network fee take more"),
+            ("max_gas_price_gwei", json!(kept.max_gas_price_gwei * 10.0), "unit of gas"),
+            ("gas_budget_usdc_per_day", json!(kept.gas_budget_usdc_per_day + 100.0), "network fees a day"),
+            ("list_per_day", json!(1_000), "more routes a day"),
+            ("chain", json!("arc-mainnet"), "another chain"),
+        ] {
             let mut on = serde_json::to_value(&kept).unwrap();
             on[k] = v;
             assert!(rt.block_on(owner(&node, "save_settings", json!({ "settings": on }))).is_err(), "{k} went on with a no");
@@ -1846,6 +1838,7 @@ mod tests {
         }
         let still = store::load_settings();
         assert!(!still.private_network && !still.witness && !still.bounty_auto && still.auto_stake_unb == kept.auto_stake_unb);
+        assert!(still.deposit_floor_usdc == kept.deposit_floor_usdc && still.gas_reserve_usdc == kept.gas_reserve_usdc && still.chain == kept.chain);
         // The owner's yes lets each through.
         crate::owner_dialog::answer_in_test(Some(true));
         assert!(rt.block_on(owner(&node, "agent_create", tries[0].1.clone())).is_ok());
