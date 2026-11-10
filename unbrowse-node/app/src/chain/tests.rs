@@ -3046,3 +3046,45 @@ fn a_window_closed_on_one_rpcs_word_forgets_no_line() {
     assert_eq!(window_of(5, 9, None, true), Window::Wait, "a witness that hasn't answered yet");
     assert_eq!(window_of(9, 5, None, false), Window::SetAside, "an epoch ahead of the RPC's");
 }
+
+/// R6-CHAIN-2: a revoke owed is let go of only on a grant reading a witness stood behind. A first RPC that says the
+/// key is revoked while a named, honest second reads it still paid leaves the revoke owed (and stops writes); a second
+/// RPC merely named never stands in for the reading.
+#[tokio::test]
+async fn a_revoke_owed_is_cleared_only_by_a_witnessed_grant_read() {
+    use crate::rpc::tests::scripted_rpc;
+    let _one = crate::testchain::one_at_a_time().await;
+    let home = crate::testchain::home("revoke-witnessed");
+    let head = alloy::consensus::Header { number: 9, ..Default::default() };
+    let block = serde_json::to_string(&alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::new(alloy::rpc::types::Header::new(head), alloy::rpc::types::BlockTransactions::Hashes(vec![]))).unwrap();
+    let ok = |v: &str| (200, format!(r#"{{"jsonrpc":"2.0","id":0,"result":{v}}}"#));
+    let grant = |cap: u64, revoked: bool| {
+        let r = LeanSettlement::agentOfReturn { capPerEpoch: U256::from(cap), expiry: 0, revoked, spentThisEpoch: U256::ZERO };
+        format!("\"{}\"", alloy::primitives::hex::encode_prefixed(<LeanSettlement::agentOfCall as alloy::sol_types::SolCall>::abi_encode_returns(&r)))
+    };
+    let (settlement, payer, agent) = (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3));
+    // The first lies: revoked. The honest second reads the grant still paid.
+    let (first, _) = scripted_rpc(vec![ok(&block), ok(&grant(5, true))]).await;
+    let (second, _) = scripted_rpc(vec![ok(&grant(5, false))]).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+    store::save_settings(&store::Settings { check_rpc: Some(second.to_string()), ..store::Settings::default() }).unwrap();
+    let p = ProviderBuilder::new().connect_http(first.clone());
+    let read = grant_pays_witnessed(&p, settlement, payer, agent).await;
+    assert!(read.is_err(), "the two disagree: {read:?}");
+    assert!(!crate::agents::revoke_settled(read), "the revoke stays owed");
+    assert!(crate::rpc::halted().is_some(), "and writes stop");
+    crate::rpc::unhalt();
+    // Both read it revoked: settled.
+    let (first, _) = scripted_rpc(vec![ok(&block), ok(&grant(5, true))]).await;
+    let (second, _) = scripted_rpc(vec![ok(&grant(5, true))]).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+    store::save_settings(&store::Settings { check_rpc: Some(second.to_string()), ..store::Settings::default() }).unwrap();
+    let p = ProviderBuilder::new().connect_http(first.clone());
+    let read = grant_pays_witnessed(&p, settlement, payer, agent).await;
+    assert_eq!(read, Ok(Some(false)));
+    assert!(crate::agents::revoke_settled(read));
+    // No witnessed reading, or one that says the key is still paid, settles nothing.
+    assert!(!crate::agents::revoke_settled(Ok(None)));
+    assert!(!crate::agents::revoke_settled(Ok(Some(true))));
+    let _ = std::fs::remove_dir_all(&home);
+}

@@ -328,6 +328,15 @@ async fn allowance_settled(p: &impl Provider, spender: Address, token: Address, 
     UNB::allowanceCall::abi_decode_returns(&got).map_err(|e| e.to_string())
 }
 
+/// `spender`'s allowance of `token` from `me` at the chain's final block, by a reading a witness stood behind
+/// (`rpc::read_witnessed`): `None` when none did. A reset owed is cleared only on this value (R6-CHAIN-2).
+async fn allowance_witnessed(p: &impl Provider, spender: Address, token: Address, me: Address) -> Result<Option<U256>, String> {
+    use alloy::sol_types::SolCall;
+    let data = UNB::allowanceCall { owner: me, spender }.abi_encode();
+    let Some(got) = crate::rpc::read_witnessed(p, token, data.into()).await? else { return Ok(None) };
+    UNB::allowanceCall::abi_decode_returns(&got).map(Some).map_err(|e| e.to_string())
+}
+
 /// Lets `spender`, one of the deployment's contracts (`spender_allowed`), pull exactly `amount` of `token` from the
 /// owner, for the one write that needs it: an allowance above it, an unlimited one an older node left included, is
 /// brought down to it, and it reads as that at the chain's final block before the write goes. Every allowance still to
@@ -369,9 +378,10 @@ pub(crate) async fn take_back_allowance(p: &(impl Provider + WalletProvider<Wall
     .await;
     let after = allowance_settled(p, spender, token, me).await.ok();
     if reset_done(sent.is_ok(), after) {
-        // Let go of only on more than one RPC's word (R5-CHAIN-1). On the one RPC's alone it is kept as still to take
-        // back, read again before every approval, and the owner told; nothing waits on it meanwhile.
-        if crate::rpc::witnessed()? {
+        // Let go of only on a reading of the allowance a witness stood behind (R5-CHAIN-1, R6-CHAIN-2), never because one
+        // is named. Otherwise it is kept as still to take back, read again before every approval, and the owner told;
+        // nothing waits on it meanwhile.
+        if reset_done(true, allowance_witnessed(p, spender, token, me).await.ok().flatten()) {
             return clear_pending_reset(spender, token);
         }
         return note_pending_reset(spender, token, "only the node's one RPC reads it as nothing; name a second RPC to have it confirmed");
