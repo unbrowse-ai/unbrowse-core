@@ -203,7 +203,7 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
   if (res.ok && opts.raw && streams) {
     if (token && signedBy && !(await answerIsTheNodes(token, res.status, res.headers, STREAM, signedBy.nonce))) {
       await res.body?.cancel().catch(() => undefined);
-      throw notTheNodes(line, res.status, "");
+      throw notTheNodes(line, res.status);
     }
     if (signedBy) signedNonce.set(res, signedBy.nonce);
     return res;
@@ -213,7 +213,10 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
   const verified = !token || !signedBy || (await answerIsTheNodes(token, res.status, res.headers, await bodyHash(body), signedBy.nonce));
   // A success is used only when it is the node's. A refusal isn't signed when the node couldn't tell whose it was, and
   // is never acted on: it is said as a failure either way.
-  if (res.ok && !verified) throw notTheNodes(line, res.status, text);
+  if (res.ok && !verified) throw notTheNodes(line, res.status);
+  // A refusal the node didn't sign (it couldn't tell whose the request was) may be anyone's words: only its status is
+  // read, and what is said is this client's own.
+  if (!res.ok && !verified) throw errorFor(unsignedRefusal(res.status), res.status, CODES[res.status] ?? `http_${res.status}`);
   if (res.ok && opts.raw) return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
   let parsed: any = undefined;
   try {
@@ -235,10 +238,25 @@ function redirected(res: Response): boolean {
   return res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400);
 }
 
-function notTheNodes(line: Line, status: number, text: string): UnbrowseError {
+function notTheNodes(line: Line, status: number): UnbrowseError {
   return errorFor(
-    `what answered at ${line.baseUrl || "this page's origin"} didn't sign its answer as the node this token is for does (status ${status}${text ? `: ${text.slice(0, 200)}` : ""}): nothing in it was used`,
+    `what answered at ${line.baseUrl || "this page's origin"} didn't sign its answer as the node this token is for does (status ${status}): nothing it said is used or shown`,
     0,
     "unreachable",
   );
+}
+
+/**
+ * What a client says of a refusal the node didn't sign, by its status alone: the node signs every answer once it knows
+ * whose the request is, so an unsigned one is either the node refusing before that (an unknown key, a bad signature, a
+ * clock too far off, a node not ready) or something else holding its address. Its words are never shown.
+ */
+export function unsignedRefusal(status: number): string {
+  const said: Record<number, string> = {
+    401: "the node refused this request before it could tell whose it was: the key may be unknown, revoked or expired, or this machine's clock too far off (get a fresh key: `unbrowse connect`, or `unbrowse agent token`)",
+    413: "the request was larger than the node takes",
+    421: "the node takes requests at 127.0.0.1 or localhost on its own port only",
+    503: "the node isn't ready for this (starting, paused, or waiting for its key, or it couldn't record the request): try again shortly",
+  };
+  return `${said[status] ?? "the node refused this request"} (status ${status}; the answer wasn't signed, so nothing it said is shown)`;
 }

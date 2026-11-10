@@ -22,6 +22,22 @@ pub enum Failed {
     Send(reqwest::Error),
     /// Something answered, but not as the node signs: an answer of whatever holds the address, never used.
     NotTheNodes(String),
+    /// A refusal the node didn't sign: the node refusing before it could tell whose the request was, or anything holding
+    /// its address. Only its status is read; what is said is this client's own (`unsigned_refusal`).
+    Refused(u16),
+}
+
+/// What a client says of a refusal the node didn't sign, by its status alone: its words may be anyone's, and are never
+/// shown.
+pub fn unsigned_refusal(status: u16) -> String {
+    let said = match status {
+        401 => "the node refused this request before it could tell whose it was: the key may be unknown, revoked or expired, or this machine's clock too far off (get a fresh key: `unbrowse connect`, or `unbrowse agent token`)",
+        413 => "the request was larger than the node takes",
+        421 => "the node takes requests at 127.0.0.1 or localhost on its own port only",
+        503 => "the node isn't ready for this (starting, paused, or waiting for its key, or it couldn't record the request): try again shortly",
+        _ => "the node refused this request",
+    };
+    format!("{said} (status {status}; the answer wasn't signed, so nothing it said is shown)")
 }
 
 impl std::fmt::Display for Failed {
@@ -29,6 +45,7 @@ impl std::fmt::Display for Failed {
         match self {
             Failed::Send(e) => write!(f, "{e}"),
             Failed::NotTheNodes(why) => write!(f, "{why}"),
+            Failed::Refused(status) => write!(f, "{}", unsigned_refusal(*status)),
         }
     }
 }
@@ -57,8 +74,8 @@ fn now() -> u64 {
 }
 
 /// Sends `body` (JSON, or nothing) to `url` as `method`, signed with `token`, with `extra` headers beside; `wait` bounds
-/// the whole exchange. A success is handed back only when the node signed it for this request. A refusal the node
-/// couldn't sign (it couldn't tell whose the request was) comes back as a refusal, to be said and never acted on.
+/// the whole exchange. An answer is handed back only when the node signed it for this request, a refusal included. A
+/// refusal it didn't sign comes back as `Refused` with its status alone.
 ///
 /// It never follows a redirect: an answer that points elsewhere is the end of the exchange, so a signed request goes
 /// only to the address it was signed for, and the signature names that address (`request_mac`'s authority).
@@ -99,12 +116,13 @@ pub fn send(
     }
     let body = res.bytes().map_err(Failed::Send)?.to_vec();
     let theirs = headers.get(signed::REPLY).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    if (200..300).contains(&status) && !signed::matches(&signed::reply_mac(token, status, &signed::body_hash(&body), &nonce), theirs) {
-        let said = String::from_utf8_lossy(&body);
-        return Err(Failed::NotTheNodes(format!(
-            "what answered at {url} didn't sign its answer as the node this token is for does (status {status}: {}): nothing in it was used",
-            said.chars().take(200).collect::<String>()
-        )));
+    if !signed::matches(&signed::reply_mac(token, status, &signed::body_hash(&body), &nonce), theirs) {
+        if (200..300).contains(&status) {
+            return Err(Failed::NotTheNodes(format!(
+                "what answered at {url} didn't sign its answer as the node this token is for does (status {status}): nothing it said is used or shown"
+            )));
+        }
+        return Err(Failed::Refused(status));
     }
     Ok(Answer { status, headers, body })
 }
