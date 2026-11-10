@@ -46,6 +46,15 @@ mint   -> walk   -> trace   -> route        -> call
 5. **call** — `RouteClient` replays the route over a Chrome-shaped transport,
    drawing session values from the jar.
 
+## The meta pattern
+
+A route the learner cannot work out generically is still a general problem
+before it is a site's: generation may **propose** a shape from the walk (which
+step, which value is the caller's, which page to carry, which producer), the
+engine **applies** it to the same generic graph, and the **site verifies** it by
+replay. Generation at learn time only, never in the call path and never as
+per-site code; a wall stays the owner's. The full rule is in `CLAUDE.md`.
+
 ## The pattern, learned the hard way
 
 **The door checks three things, in order of how often they matter:**
