@@ -3093,7 +3093,8 @@ pub(crate) fn read_global(name: &str, scripts: &Bundle, page_url: &str, cookies:
 /// given plus whatever it wrote). A door's clearance is a cookie the site issued in a response or the page wrote; the
 /// caller installs it and the site's next answer decides whether it passed.
 pub(crate) struct DoorRun {
-    #[allow(dead_code)]
+    // The node acts on the cookies; the calls are the page's own account of what it sent, which the tests read.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub calls: Vec<Signed>,
     pub cookies: Vec<(String, String)>,
 }

@@ -345,13 +345,10 @@ def compare(answers, aliases=None):
         # An object answer that only carries the query back (its own search box, a breadcrumb) says nothing about it.
         carried = lambda l: answer["kind"] == "object" and carries_the_query(l, value)
         results = [l for l in own if not is_echo(l, value) and not carried(l)]
-        # A hit is a line of the answer that names the value, shared with the other answers or not: an answer that names
-        # many things (a flight list of every airport a route touches) leaves few lines of its own, and the query's own
-        # name is still in it. Echoes are not hits (`is_echo`).
-        # A hit is a line of the answer that names the value — but a line every answer shares names the page, not the
-        # query. Where this answer names the value in more lines than any other does, the naming is the answer's own
-        # (a flight list names the city it departs from and also every airport its route touches); where it names it no
-        # more than the others, only lines of its own count.
+        # A hit is a line of the answer that names the value or a word the case says it stands for (`bjs` is Beijing: a
+        # flight list names airports, never IATA codes). A line every answer shares names the page, not the query, so
+        # the naming only counts where this answer names the value more often than any other does; elsewhere only its
+        # own lines count.
         words = (aliases or {}).get(value, ())
         mine = [l for l in dict.fromkeys(answer["lines"]) if not is_echo(l, value) and not carried(l) and mentions(l, value, words)]
         # How many times an answer names the value, echo lines aside: a flight list says `Beijing` 160 times for `bjs`
