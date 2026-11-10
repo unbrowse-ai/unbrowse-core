@@ -301,7 +301,7 @@ where
         // refused them may have passed them on, so the write's most stays in the day's count (`Spend`), as a write's
         // cost is never given back on an RPC's word. Unless the RPC says it holds the nonce, the caller may try again.
         if !crate::inflight::holds_nonce(&e) {
-            drop(spend);
+            // `spend` is left as it is: its most stays counted.
             return Err(not_sent(what, e));
         }
         // It says it holds the nonce: this write may be the one that took it, and is waited for as any other.
