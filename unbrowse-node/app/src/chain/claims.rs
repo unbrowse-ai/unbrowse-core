@@ -128,7 +128,7 @@ pub struct Receipt {
     pub lapsed: bool,
     /// Claimed, by the node's one RPC's word only (its receipt of the claim, or its reading of the line as spent), with
     /// nothing more standing behind it: not `claimed`, so it stays owed and is claimed again while its window is open,
-    /// until a second RPC (or a chain on this machine) reads it spent (`spent_witnessed`), and the owner is told
+    /// until a second RPC (or a chain on this machine) reads it spent (`spent_at`), and the owner is told
     /// (R5-CHAIN-1).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unwitnessed: bool,
@@ -695,24 +695,41 @@ pub fn spent_key(v: &LeanSettlement::Voucher, leaf: FixedBytes<32>) -> FixedByte
     keccak256((v.payer, v.agent, v.epoch, leaf).abi_encode_params())
 }
 
-/// Whether the contract has line `key` spent at the chain's final block, by more than one RPC's word (`rpc::read_witnessed`):
-/// `None` when that can't be witnessed now. A line is recorded claimed, or let go, only on `Some(true)`: one RPC that
-/// says a line is paid, by a receipt it serves or a reading, never makes the node forget a line (R5-CHAIN-1).
-pub(crate) async fn spent_witnessed(p: &impl Provider, settlement: Address, key: FixedBytes<32>) -> Result<Option<bool>, String> {
-    use alloy::sol_types::SolCall;
-    let Some(got) = crate::rpc::read_witnessed(p, settlement, LeanSettlement::spentLineCall::new((key,)).abi_encode().into()).await? else { return Ok(None) };
-    LeanSettlement::spentLineCall::abi_decode_returns(&got).map(Some).map_err(|e| e.to_string())
+/// Whether the contract has line `key` spent at `head`, the head of the operation it is part of (`rpc::Head`), by more
+/// than one RPC's word: `None` when no witness stands behind that head. A line is recorded claimed, or let go, only on
+/// `Some(true)`: one RPC that says a line is paid, by a receipt it serves or a reading, never makes the node forget a
+/// line (R5-CHAIN-1).
+pub(crate) async fn spent_at(head: &crate::rpc::Head, p: &impl Provider, settlement: Address, key: FixedBytes<32>) -> Result<Option<bool>, String> {
+    head.call(p, settlement, &<LeanSettlement::spentLineCall as alloy::sol_types::SolCall>::new((key,))).await
 }
 
 /// The voucher epoch the contract is in at the chain's final block, by more than one RPC's word (`rpc::read_witnessed`):
 /// `None` when that can't be witnessed now. A line is let go as past its window only on a witnessed epoch, and every
 /// witnessed epoch read is kept as the latest seen (`seen_epoch`).
-pub(crate) async fn epoch_witnessed(p: &impl Provider, settlement: Address) -> Result<Option<u64>, String> {
-    let seen = crate::rpc::call_witnessed(p, settlement, &LeanSettlement::epochCall {}).await?;
-    if let Some(e) = seen {
-        note_seen_epoch(e);
+pub(crate) async fn epoch_witnessed(p: &impl Provider, d: &Deployment) -> Result<Option<u64>, String> {
+    match crate::rpc::Head::follow(p).await {
+        Ok(head) => epoch_at(&head, p, d).await,
+        Err(e) if crate::rpc::halted().is_some() => Err(e),
+        Err(_) => Ok(None),
     }
-    Ok(seen)
+}
+
+/// `epoch_witnessed` at `head`, the head of the operation it is part of (`rpc::Head`). The epoch is what expiries and
+/// windows closing are judged by, where a stale head would help an attacker, so it is the later of the two heads'
+/// (R10-CHAIN-1): the contract's epoch read at the head both RPCs stand behind, or the epoch at the second RPC's own
+/// finalized head (`Head::latest`; the contract's epoch is `block.number / epochBlocks`), whichever is later. The
+/// second's head is within `anchor::HEAD_SKEW` of the agreed one, so it can move the epoch on by one at most.
+pub(crate) async fn epoch_at(head: &crate::rpc::Head, p: &impl Provider, d: &Deployment) -> Result<Option<u64>, String> {
+    let Some(read) = head.call(p, d.settlement, &LeanSettlement::epochCall {}).await? else { return Ok(None) };
+    let e = later_epoch(read, head.latest(), d.blocks_per_epoch());
+    note_seen_epoch(e);
+    Ok(Some(e))
+}
+
+/// The rule for `epoch_at`, on plain values: `read` the epoch at the agreed head, `latest` the more advanced of the two
+/// finalized heads, `blocks` an epoch's length. Never more than one epoch past `read`.
+pub(crate) fn later_epoch(read: u64, latest: Option<u64>, blocks: u64) -> u64 {
+    latest.map_or(read, |n| read.max((n / blocks.max(1)).min(read.saturating_add(1))))
 }
 
 /// The latest voucher epoch a witness stood behind on this chain (by its folder): a cache of `epoch-floor.json`.
@@ -784,7 +801,21 @@ pub fn epoch_floor() -> Result<u64, String> {
 pub async fn witness_epoch(chain: &Chain) -> Result<Option<u64>, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    epoch_witnessed(&p, d.settlement).await
+    epoch_witnessed(&p, &d).await
+}
+
+/// `witness_epoch` at `head`, the head of the operation it is part of: a release follows one head and reads every
+/// witnessed value of it there (`rpc::Head`).
+pub async fn witness_epoch_at(chain: &Chain, head: &crate::rpc::Head) -> Result<Option<u64>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    epoch_at(head, &p, &d).await
+}
+
+/// Follows the chain's finalized head once, for an operation that reads several witnessed values (`rpc::Head`).
+pub async fn follow_head(chain: &Chain) -> Result<crate::rpc::Head, String> {
+    chain.deployed()?;
+    crate::rpc::Head::follow(&ProviderBuilder::new().connect_http(url())).await
 }
 
 /// Whether `proof` takes `leaf` to `root` in a sorted-pair tree, as OpenZeppelin's `MerkleProof` checks it.
@@ -1094,6 +1125,8 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     let mut room = s.account(v.payer).call().await.map_err(|e| e.to_string())?.balance;
     let mut under_cap = cap.saturating_sub(paid);
     let mut under_voucher = v.cumulative.saturating_sub(paid);
+    // One head for the screening below (`rpc::Head`): one `anchor::advance`, every witnessed reading of it there.
+    let head = crate::rpc::Head::follow(&p).await?;
     for i in open {
         let l = &run.lines[i];
         let key = spent_key(v, line_leaf(l));
@@ -1102,7 +1135,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
             // block that isn't final yet (a claim given up on before its block was) is neither marked nor sent again: a
             // later pass marks it, or claims it again if a reorg drops that block. One only the node's one RPC reads as
             // spent is kept owed, as unwitnessed: claimed again on any pass that reads it unspent.
-            match spent_witnessed(&p, d.settlement, key).await? {
+            match spent_at(&head, &p, d.settlement, key).await? {
                 Some(true) => spent.push(i),
                 Some(false) => {}
                 None => {
@@ -1173,9 +1206,11 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
                     // The claim's receipt is the one RPC's word: each line is claimed once the contract reads it spent
                     // by more than that, and unwitnessed until then.
                     let (mut seen, mut unseen) = (Vec::new(), Vec::new());
+                    // A head followed after this claim went, once for the lines it paid.
+                    let after = crate::rpc::Head::follow(&p).await?;
                     for &i in &part {
                         let key = spent_key(v, line_leaf(&run.lines[i]));
-                        if spent_witnessed(&p, d.settlement, key).await? == Some(true) { seen.push(i) } else { unseen.push(i) }
+                        if spent_at(&after, &p, d.settlement, key).await? == Some(true) { seen.push(i) } else { unseen.push(i) }
                     }
                     mark(&seen, true)?;
                     mark(&unseen, false)?;

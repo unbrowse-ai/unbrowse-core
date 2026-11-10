@@ -2084,7 +2084,7 @@ async fn a_late_backstop_paid_by_a_tower_ends_the_refusal() {
     let me = owner_address(&keys).unwrap();
     let body = format!("sha256:{}", "ab".repeat(32));
     let ask = crate::network::sign_body_voucher(&keys, 0, &domain(&d), me, entry, &body, d.fee_units(0.25), now).unwrap();
-    let refused = crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25), witness_epoch(&chain).await.unwrap()).await.unwrap_err();
+    let refused = crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25), witness_epoch(&chain).await.unwrap(), &follow_head(&chain).await.unwrap()).await.unwrap_err();
     assert!(refused.contains("overdue"), "the backstop is late: {refused}");
     // The tower's claim, sent from a node that isn't this server.
     let tower = unbrowse_core::MemoryStore::default();
@@ -2093,7 +2093,7 @@ async fn a_late_backstop_paid_by_a_tower_ends_the_refusal() {
     let done = claim_for_others(&chain, &tower, vec![paid]).await.unwrap();
     assert_eq!(done.claimed.len(), 1, "the tower's claim paid the line");
     let ask = crate::network::sign_body_voucher(&keys, 0, &domain(&d), me, entry, &body, d.fee_units(0.25), now).unwrap();
-    crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25), witness_epoch(&chain).await.unwrap()).await.expect("a payer whose line was paid is served");
+    crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25), witness_epoch(&chain).await.unwrap(), &follow_head(&chain).await.unwrap()).await.expect("a payer whose line was paid is served");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -3138,4 +3138,47 @@ fn unwitnessed_ledger_has_a_hard_bound_and_restores_linearly() {
     assert_eq!(owed.len() as u64, n + n / 2, "every line kept, each once");
     let keys: std::collections::HashSet<_> = owed.iter().map(owed_key).collect();
     assert_eq!(keys.len(), owed.len());
+}
+
+/// R10-CHAIN-2: reputation is read only up to the head the node followed, every log checked against the second RPC's
+/// over the same blocks. A first RPC that adds a forged `Claimed(passed)` for an entry nobody used, while an honest
+/// second (the devnet) has no such log, moves nothing: the ranking stays on the record read before, the record isn't
+/// read on, and reading on stops, the owner told. `cargo test -p unbrowse-node-app forged -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn forged_logs_from_the_first_rpc_never_reach_the_ranking() {
+    use alloy::sol_types::SolEvent;
+    let _one = crate::testchain::one_at_a_time().await;
+    let home = crate::testchain::home("forged-logs");
+    let port = crate::testchain::free_port();
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port.to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+    let chain = Chain::default();
+    let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+    let before = reputation_history(&d).await.unwrap();
+    let read_to = |r: &Option<super::reputation::UseRecord>| r.as_ref().map(|r| r.to);
+    let kept_to = read_to(&*super::reputation::RECORD.lock().await);
+
+    let real: reqwest::Url = format!("http://127.0.0.1:{port}").parse().unwrap();
+    let p = ProviderBuilder::new().connect_http(real.clone());
+    let _: serde_json::Value = p.raw_request("anvil_mine".into(), (U256::from(20u64),)).await.unwrap();
+    let at = p.get_block_number().await.unwrap();
+    let forged = LeanSettlement::Claimed { payer: Address::repeat_byte(0x31), agent: Address::repeat_byte(0x32), entryId: test_entry("route-forged"), amount: d.usdc_units(1.0), index: U256::ZERO, passed: true };
+    let data = forged.encode_log_data();
+    let log = serde_json::json!({
+        "address": d.settlement, "topics": data.topics(), "data": data.data, "blockNumber": format!("{at:#x}"),
+        "blockHash": FixedBytes::<32>::repeat_byte(9), "transactionHash": FixedBytes::<32>::repeat_byte(8),
+        "transactionIndex": "0x0", "logIndex": "0x0", "removed": false
+    });
+    let first = crate::testchain::lying_rpc(real.clone(), std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), Some(log)).await;
+    let _proxy = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+    store::save_settings(&store::Settings { check_rpc: Some(real.to_string()), ..store::load_settings() }).unwrap();
+
+    let after = reputation_history(&d).await.expect("the ranking still reads, on the record read before");
+    assert!(!after.uses.iter().any(|u| u.entry == test_entry("route-forged")), "the forged use never reaches the ranking");
+    assert_eq!(after.uses.len(), before.uses.len());
+    assert_eq!(read_to(&*super::reputation::RECORD.lock().await), kept_to, "the record isn't read on past the disagreement");
+    assert!(ranking_halted().is_some_and(|w| w.contains("logs differ")), "reading on stops, and the owner is told");
+    assert!(crate::rpc::halted().is_none(), "writes are another matter");
+    super::reputation::unhalt_ranking();
+    let _ = std::fs::remove_dir_all(&home);
 }
