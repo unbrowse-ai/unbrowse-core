@@ -619,6 +619,22 @@ pub async fn second_finalized() -> Result<u64, String> {
     }
 }
 
+/// The finalized height to judge an expiry by right now, in one call (R11-CHAIN-1): the second RPC's own finalized
+/// block when one is named, else the node's RPC's, on its word; `None` on a chain on this machine, whose head the node
+/// followed itself. Only ever used to refuse: a release reads it again just before it reserves and serves.
+pub async fn finalized_now() -> Result<Option<u64>, String> {
+    if second_url()?.is_some() {
+        return second_finalized().await.map(Some);
+    }
+    if chain_is_here() {
+        return Ok(None);
+    }
+    match crate::proof::fetch(&crate::chain::url(), "eth_getBlockByNumber", serde_json::json!(["finalized", false]), crate::proof::MAX_HEADER_BYTES).await? {
+        crate::proof::Answer::Value(v) => Ok(v.get("number").and_then(|n| n.as_str()).and_then(|n| u64::from_str_radix(n.trim_start_matches("0x"), 16).ok())),
+        _ => Err("the RPC has no finalized block".into()),
+    }
+}
+
 /// The head one operation reads at (R9-CHAIN-1): the chain's finalized head as the node followed and anchored it on
 /// this very call (`anchor::advance`), never a block number the first RPC names on its own, with who stood behind it
 /// then and the second RPC's own finalized head. Followed once per operation (a release, a claim pass) and passed
@@ -629,7 +645,14 @@ pub struct Head {
     pub followed: Option<(u64, crate::anchor::Witness)>,
     /// The second RPC's own finalized block, when it gave one (`anchor::Followed::second_head`).
     pub second_at: Option<u64>,
+    /// When it was followed: a head is good for `HEAD_LIFE` only (R11-CHAIN-1).
+    pub taken: Option<std::time::Instant>,
 }
+
+/// How long a followed head is read at (R11-CHAIN-1): a few seconds, well under an RPC request's own timeout
+/// (`REQUEST_TIMEOUT`), so a reply stalled across an epoch boundary can't have a stale head judge what it brings. A
+/// read at a head older than this is no witnessed read; a long pass follows a new one (`Head::renew`).
+pub const HEAD_LIFE: Duration = Duration::from_secs(5);
 
 impl Head {
     /// Follows the chain to its finalized head now. An error only when writes are stopped, or the RPCs contradict.
@@ -640,16 +663,29 @@ impl Head {
         let chain_id = same_chain(p, None).await?;
         let followed = crate::anchor::advance(chain_id).await?;
         if !followed.current {
-            return Ok(Head::default());
+            return Ok(Head { taken: Some(std::time::Instant::now()), ..Head::default() });
         }
         let at = followed.anchored.head().zip(followed.witness).map(|((n, _), w)| (n, w));
-        Ok(Head { followed: at, second_at: followed.second_head })
+        Ok(Head { followed: at, second_at: followed.second_head, taken: Some(std::time::Instant::now()) })
+    }
+
+    /// Whether the head is still within its `HEAD_LIFE`.
+    pub fn live(&self) -> bool {
+        self.taken.is_some_and(|t| t.elapsed() < HEAD_LIFE)
+    }
+
+    /// Follows the head again once it is past its `HEAD_LIFE`, for a pass that reads at it for longer.
+    pub async fn renew<P: Provider>(&mut self, p: &P) -> Result<(), String> {
+        if !self.live() {
+            *self = Head::follow(p).await?;
+        }
+        Ok(())
     }
 
     /// The block a witnessed reading is made at: the head, when more than the one RPC's word stands behind it (a
-    /// chain on this machine, or the second RPC standing behind it as its own head).
+    /// chain on this machine, or the second RPC standing behind it as its own head), and it is still live.
     pub fn witnessed_at(&self) -> Option<(u64, crate::anchor::Witness)> {
-        self.followed.filter(|(_, w)| w.agrees())
+        self.followed.filter(|(_, w)| w.agrees() && self.live())
     }
 
     /// The more advanced of the two finalized heads, for what staleness would help an attacker with: an expiry, a
@@ -665,6 +701,9 @@ impl Head {
     /// The block a reading that must agree is made at: with a second RPC named, only a head it stood behind as its
     /// own on this operation's call; an error when there is none.
     fn agreed_at(&self) -> Result<u64, String> {
+        if !self.live() {
+            return Err("the head this read was to be made at is older than a head is kept, so it waits for a new one".into());
+        }
         let named = second_url()?.is_some();
         match self.followed {
             Some((at, w)) if !named || w == crate::anchor::Witness::Second => Ok(at),
@@ -1387,6 +1426,19 @@ pub(crate) mod tests {
         assert!(once.as_ref().is_err_and(|e| held(e)), "not answering: {once:?}");
         assert!(crate::inflight::all().unwrap().is_empty(), "nothing was signed and kept");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// R11-CHAIN-1: a head is good for `HEAD_LIFE` only: past it, no witnessed reading is made at it and no agreed one.
+    #[test]
+    fn a_head_past_its_life_witnesses_nothing() {
+        let fresh = Head { followed: Some((100, crate::anchor::Witness::Here)), second_at: None, taken: Some(std::time::Instant::now()) };
+        assert_eq!(fresh.witnessed_at().map(|(n, _)| n), Some(100));
+        let old = Head { taken: std::time::Instant::now().checked_sub(HEAD_LIFE + Duration::from_secs(1)), ..fresh };
+        assert!(old.taken.is_some() && !old.live());
+        assert_eq!(old.witnessed_at(), None);
+        assert_eq!(old.latest(), None);
+        assert!(old.agreed_at().is_err());
+        assert!(HEAD_LIFE < REQUEST_TIMEOUT, "well under one request's own timeout");
     }
 
     /// R10-CHAIN-1: near an epoch boundary, a first RPC up to `HEAD_SKEW` blocks behind still agrees with the second,

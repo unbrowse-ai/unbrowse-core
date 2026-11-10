@@ -365,6 +365,23 @@ pub(crate) fn voucher_open(voucher: u64, primary: u64, seen: Option<u64>, floor:
     Ok(())
 }
 
+/// Whether a voucher of epoch `voucher` is still in its window at the chain's finalized height read just now
+/// (`rpc::finalized_now`), judged again right before a release reserves and serves (R11-CHAIN-1): a release's head is a
+/// snapshot, and a reply held back across an epoch boundary must not serve a voucher the chain stopped paying since.
+/// Refuses too when the release's head is past its life (`rpc::HEAD_LIFE`).
+pub async fn still_open_now(chain: &chain::Chain, voucher: u64, head: &crate::rpc::Head) -> Result<(), String> {
+    if !head.live() {
+        return Err("the chain's head this release followed is too old to serve against; try again".into());
+    }
+    let d = chain.deployed()?;
+    if let Some(at) = crate::rpc::finalized_now().await? {
+        if voucher.saturating_add(1) < at / d.blocks_per_epoch() {
+            return Err("the voucher's epoch is over".into());
+        }
+    }
+    Ok(())
+}
+
 /// Marks a voucher spent (`spent_with`), before the body goes out. A record that can't be read or kept refuses the body:
 /// the caller loses a try, and the other way the same voucher could buy again after a restart.
 fn spend(v: &BodyVoucher, seen: Option<u64>, room: U256) -> Result<(), String> {

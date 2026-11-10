@@ -552,7 +552,23 @@ async fn seen_under(node: &Node, content_id: &str, entry: FixedBytes<32>) -> Opt
 /// payer's deposit covering it, its epoch current and its nonce unspent. Every check is made against the voucher's own
 /// entry: it must be live, and one of this node's own is still this node's on the chain. The release is noted, so a
 /// passed line for the use is kept when it comes.
+/// How long a release may take in all, its chain reads included (R11-CHAIN-1): one stalled reply can't stretch it
+/// past this, and nothing is served once it has passed.
+pub(crate) const RELEASE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What runs just before a release reserves its line's place, for a test that moves the chain then.
+#[cfg(test)]
+pub(crate) static BEFORE_RESERVE: std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>> = std::sync::Mutex::new(None);
+
+/// `release_within`, held to `RELEASE_DEADLINE`.
 async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) -> Result<Vec<u8>, String> {
+    match tokio::time::timeout(RELEASE_DEADLINE, release_within(node, from, content_id, payment)).await {
+        Ok(out) => out,
+        Err(_) => Err(format!("the release took longer than {}s, so nothing was served", RELEASE_DEADLINE.as_secs())),
+    }
+}
+
+async fn release_within(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) -> Result<Vec<u8>, String> {
     // The owner's pause stops what the node does for others as much as for its own agents.
     if store::load_settings().paused {
         return Err("the node is paused by its owner".into());
@@ -605,6 +621,16 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units, seen, &head).await?;
     // A body callers pay for is one the store keeps longest.
     recipe::used_body(content_id, std::time::SystemTime::now());
+    #[cfg(test)]
+    {
+        let hook = BEFORE_RESERVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(hook) = hook {
+            hook.await;
+        }
+    }
+    // The voucher's window judged again at the finalized height now, right before anything is reserved or served
+    // (R11-CHAIN-1): the head above is a snapshot.
+    network::still_open_now(&node.chain, v.epoch, &head).await?;
     // The line's place in the books, reserved before the body goes out (R7-CHAIN-1): refused, nothing is released.
     // Old notes go only by a witnessed epoch (R7-CHAIN-2), read with the voucher just now (`verify_body_voucher`).
     network::reserve_served(me, &v, seen.is_some())?;
@@ -2246,6 +2272,65 @@ mod tests {
 
         assert!(store::load_route(&r.id).is_none(), "both withdrew");
         assert!(n.share.withdrawn(entry));
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// R11-CHAIN-1: a release's head is a snapshot. Both RPCs agree on a head in epoch 1, where a voucher of epoch 0
+    /// is good; then, between the head and the reservation, the honest second's own finalized head crosses into epoch
+    /// 2 while the first keeps answering the old height. The voucher is judged again at the second's height just
+    /// before anything is reserved: no bytes, and no place taken. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_voucher_that_expires_during_a_release_is_never_served() {
+        use alloy::providers::Provider;
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("expires-mid-release");
+        let port = crate::testchain::free_port();
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port.to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let n = crate::testchain::node("midway");
+        n.chain.start().await.expect("the devnet");
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
+        chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
+        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
+        chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 300 * 86_400).await.unwrap();
+        let body = recipe::of_route(&search_route(1)).unwrap();
+        let a = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &body, 0.01).await.unwrap().unwrap();
+        let (cid, entry) = (a.listing.content_id.clone(), a.listing.entry());
+        let mut r = search_route(1);
+        r.id = "route-items".into();
+        r.listing = Some(store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: 1, live: true });
+        store::save_route(&r).unwrap();
+        let d = n.chain.deployed().unwrap();
+        let me = chain::owner_address(keys).unwrap();
+        let old = network::sign_body_voucher(keys, agent.index, &chain::domain(&d), me, entry, &cid, d.fee_units(0.01), 0).unwrap().to_bytes();
+
+        // The finalized head 5 blocks before epoch 2: a voucher of epoch 0 is still in its window.
+        let real: reqwest::Url = format!("http://127.0.0.1:{port}").parse().unwrap();
+        let p = crate::rpc::ProviderBuilder::new().connect_http(real.clone());
+        let length = d.blocks_per_epoch();
+        let latest = p.get_block_number().await.unwrap();
+        let finalized = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap().header.number;
+        let _: serde_json::Value = p.raw_request("anvil_mine".into(), (alloy::primitives::U256::from(2 * length - 5 + (latest - finalized) - latest),)).await.unwrap();
+        let behind = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let first = crate::testchain::lying_rpc(real.clone(), behind.clone(), None).await;
+        let _proxy = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+        store::save_settings(&store::Settings { check_rpc: Some(real.to_string()), ..store::load_settings() }).unwrap();
+
+        // Between the head and the reservation: the chain moves 20 blocks on, into epoch 2, and the first stays behind.
+        let (moved, url) = (behind.clone(), real.clone());
+        *BEFORE_RESERVE.lock().unwrap() = Some(Box::pin(async move {
+            moved.store(20, std::sync::atomic::Ordering::SeqCst);
+            let p = crate::rpc::ProviderBuilder::new().connect_http(url);
+            let _: serde_json::Value = p.raw_request("anvil_mine".into(), (alloy::primitives::U256::from(20u64),)).await.unwrap();
+        }));
+        let notes = network::served_notes().unwrap();
+        let why = release(&n, PeerId::random(), &cid, &old).await.expect_err("no bytes for a voucher the chain stopped paying");
+        assert!(why.contains("epoch is over"), "{why}");
+        assert_eq!(network::served_notes().unwrap(), notes, "and no place taken");
+        assert!(BEFORE_RESERVE.lock().unwrap().is_none(), "the chain moved mid-release");
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
     }
