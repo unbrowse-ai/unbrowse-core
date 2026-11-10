@@ -60,6 +60,13 @@ fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>) -> Re
     } else {
         crate::browse::last_site(session).ok_or("no page is open: give url, or open one with unbrowse_browse")?
     };
+    // The step, and the picture after it, go to the page only as any agent command would: the card gate, the owner's
+    // hold on the page, the pause and the exclusions decide here as they do for `unbrowse_browse`.
+    let command = act.as_ref().map_or("screenshot", Act::command);
+    crate::browse::may_drive_the_page(&site, session, &[command.to_string()])?;
+    if act.is_some() {
+        crate::browse::may_drive_the_page(&site, session, &["screenshot".to_string()])?;
+    }
     let tab = crate::browse::tab_of(session);
     let cdp = crate::browse::cdp_of(&site).ok_or_else(|| format!("{site}'s browser isn't open: it opens when an agent browses the site"))?;
     let target = crate::browse::target_of(&site, &tab).ok_or("the session's tab isn't open in that browser")?;
@@ -115,9 +122,25 @@ fn take(page: &mut CdpPage, act: &Act) -> Result<(), String> {
     Ok(())
 }
 
+/// Where the challenge tool keeps the pictures it takes: the node's own, under its home.
+fn shots_dir() -> std::path::PathBuf {
+    crate::store::home().join("shots")
+}
+
+/// The bytes of a picture this tool took, for a reply to carry: only a file in [`shots_dir`], by its real path. Any
+/// other path a reply might name (a value a site put in an answer, a file of the owner's) is never read into one.
+pub(crate) fn picture(path: &str) -> Option<Vec<u8>> {
+    let dir = shots_dir().canonicalize().ok()?;
+    let file = std::path::Path::new(path).canonicalize().ok()?;
+    let ours = file.parent() == Some(dir.as_path())
+        && file.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("challenge-") && n.ends_with(".png"))
+        && std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file());
+    ours.then(|| std::fs::read(&file).ok()).flatten()
+}
+
 /// Where a picture of the page is kept for the agent to read, under the node's home.
 fn save_shot(session: &str, png: &[u8]) -> Result<String, String> {
-    let dir = crate::store::home().join("shots");
+    let dir = shots_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let safe: String = session.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -296,5 +319,50 @@ impl Page for CdpPage {
 
     fn settle(&mut self, ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms.min(20_000)));
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    /// The challenge tool's steps and pictures cross the rules every agent command does: where the owner's card sits,
+    /// no click, key or picture reaches the page (a picture of a checkout is a read of the card), and nothing is asked of
+    /// a browser first.
+    #[test]
+    fn a_challenge_step_never_reaches_a_page_where_the_owners_card_sits() {
+        let _home = crate::store::scratch_home("challenge-card-gate");
+        crate::payhold::seal_for_tests();
+        crate::payhold::begin("held.example", &[]).unwrap();
+        for step in [None, Some(Act::Click(10.0, 10.0)), Some(Act::Type("4111".into())), Some(Act::Press("Enter".into())), Some(Act::Done)] {
+            let said = match step {
+                None => look("agent", "held.example", "s1", ""),
+                Some(a) => act("agent", "held.example", "s1", a),
+            };
+            assert_eq!(said.unwrap_err(), crate::browse::CARD_IS_THE_OWNERS, "a step reached a page where the card sits");
+        }
+        crate::payhold::release("held.example").unwrap();
+    }
+
+    /// A reply's picture is read only when it is one this tool took: any other path a reply names, a file of the
+    /// owner's or a site's, is never read into it.
+    #[test]
+    fn only_a_picture_the_node_took_is_read_into_a_reply() {
+        let _home = crate::store::scratch_home("challenge-picture");
+        let mine = save_shot("s1", b"\x89PNG").unwrap();
+        assert_eq!(picture(&mine).as_deref(), Some(&b"\x89PNG"[..]));
+        let elsewhere = crate::store::home().join("secret.png");
+        std::fs::write(&elsewhere, b"owner's").unwrap();
+        assert_eq!(picture(&elsewhere.to_string_lossy()), None, "a file outside the tool's own pictures");
+        let named_like_one = crate::store::home().join("shots").join("challenge-x-1.png.link");
+        std::fs::write(&named_like_one, b"x").unwrap();
+        assert_eq!(picture(&named_like_one.to_string_lossy()), None);
+        let link = crate::store::home().join("shots").join("challenge-link-1.png");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+            assert_eq!(picture(&link.to_string_lossy()), None, "a link in the folder to a file outside it");
+        }
+        assert_eq!(picture("/etc/hosts"), None);
     }
 }
