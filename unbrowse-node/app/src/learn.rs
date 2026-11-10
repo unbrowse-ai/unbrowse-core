@@ -4431,7 +4431,6 @@ mod tests {
     /// and the page number is what the caller may move.
     #[test]
     fn a_later_page_that_adds_a_cursor_is_the_same_call() {
-        let root = "https://shop.example/search/lamp";
         let first = walked("GET", "https://shop.example/api/search?query=lamp&page=0", r#"{"results":[{"id":"p1","name":"Lamp one"}]}"#, false);
         let later = walked("GET", "https://shop.example/api/search?query=lamp&page=1&feedSessionId=8f14e45f", r#"{"results":[{"id":"p2","name":"Lamp two"}]}"#, false);
         assert!(same_operation(&later, &first, &["lamp"]), "the later page is the same call");

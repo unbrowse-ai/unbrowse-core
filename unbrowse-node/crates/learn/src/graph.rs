@@ -544,9 +544,9 @@ impl Door {
         let named = |n: &str| cookies.iter().any(|c| c == n);
         let body = ex.response_body.as_deref().unwrap_or_default().to_ascii_lowercase();
         let says = |needle: &str| body.contains(needle);
-        Some(if header("server").contains("cloudflare") || header("cf-ray") != "" || named("cf_clearance") || says("cf-chl") || says("just a moment") {
+        Some(if header("server").contains("cloudflare") || !header("cf-ray").is_empty() || named("cf_clearance") || says("cf-chl") || says("just a moment") {
             DoorKind::Cloudflare
-        } else if named("_abck") || named("bm_sz") || named("ak_bmsc") || header("x-akamai") != "" || says("reference #") {
+        } else if named("_abck") || named("bm_sz") || named("ak_bmsc") || !header("x-akamai").is_empty() || says("reference #") {
             DoorKind::Akamai
         } else if named("reese84") || says("reese84") {
             DoorKind::Radware
@@ -1344,7 +1344,7 @@ mod session_header_tests {
             main_frame: None,
         };
         let trace = Trace { exchanges: vec![ex("/a", "s-1"), ex("/b", "s-2")], inputs: vec![] };
-        let mut g = build(&[trace.clone()], |e| e.url.path() == "/b").unwrap();
+        let mut g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/b").unwrap();
         let moved = session_headers(&mut g, &trace);
         assert!(moved.iter().any(|(k, _)| k == "authorization"), "a value that held is the session's: {moved:?}");
         assert!(!moved.iter().any(|(k, _)| k == "x-sig"), "a value that changed per call is the page's: {moved:?}");
@@ -1369,7 +1369,7 @@ mod session_header_tests {
             main_frame: None,
         };
         let trace = Trace { exchanges: vec![ex], inputs: vec![] };
-        let mut g = build(&[trace.clone()], |_| true).unwrap();
+        let mut g = build(std::slice::from_ref(&trace), |_| true).unwrap();
         assert!(g.provisional);
         let moved = session_headers(&mut g, &trace);
         assert_eq!(moved, vec![("authorization".to_string(), "Bearer tok_dummy_123456".to_string())]);
