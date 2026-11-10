@@ -404,7 +404,8 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("LinkPreview"),
         sdk: &["open"],
         cli: "open",
-        run: |node, _, args| Box::pin(async move { open::do_open(node, &text_arg(&args, "link")).await }),
+        // An agent that asks for a link asked for it: the network is asked, as a search would.
+        run: |node, _, args| Box::pin(async move { open::do_open(node, &text_arg(&args, "link"), true).await }),
     },
     Primitive {
         tool: "unbrowse_call",

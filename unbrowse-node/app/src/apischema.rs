@@ -86,7 +86,8 @@ pub fn types() -> Map<String, Value> {
         ("CardCodes", all(json!({ "on": yes(), "forgotten": list(s()) }))),
         (
             "LinkPreview",
-            obj(json!({ "link": s(), "site": s(), "entry": s(), "routes": list(r("Route")), "checked": yes(), "unavailable": s(), "next": s() }),
+            obj(json!({ "link": s(), "site": s(), "entry": s(), "routes": list(r("Route")), "checked": yes(), "unavailable": s(), "next": s(),
+                "asked_network": yes(), "not_asked": s() }),
                 &["link", "site", "routes", "next"]),
         ),
         ("Retry", one_of(&["as_is", "check_first", "never"])),
