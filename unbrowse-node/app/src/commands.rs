@@ -485,7 +485,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "card_limit",
-        description: "Sets what agents may pay with a card on one site without asking you, a payment and a day (spec §103): past either, or with no amount stated, the node asks. A per_payment of 0 takes the limit away, so every payment asks again.",
+        description: "Stores per-payment and per-day limits for a card on one site. Card fills and route calls currently always ask because the node cannot bind a checkout amount and currency to the outgoing charge. A per_payment of 0 removes the stored limit.",
         input: || args(json!({ "card": s(), "site": s(), "per_payment": num(), "per_day": num() }), &["card", "site", "per_payment", "per_day"]),
         returns: || apischema::or_null(r("CardLimit")),
         sdk_ts: "setCardLimit",
@@ -497,7 +497,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "card_limits",
-        description: "What agents may pay with each card on each site without asking, and what went out today.",
+        description: "Stored per-payment and per-day limits for each card and site, and what was counted today. Unknown or unbound charge amounts are never counted as within a limit.",
         input: none,
         returns: || list(r("CardLimit")),
         sdk_ts: "cardLimits",
