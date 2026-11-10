@@ -725,7 +725,13 @@ pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String
                 .any(|s| !matches!(s.loc, unbrowse_learn::Loc::Path(_) | unbrowse_learn::Loc::Header(_)) && s.value.eq_ignore_ascii_case(piece))
         })
     };
-    let mut at: std::collections::BTreeSet<usize> = pieces.iter().filter(|(_, s)| s.contains(' ') || handed_on(s)).map(|(i, _)| *i).collect();
+    let setting = address_setting;
+    let asked_for = |s: &str| goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == s.to_lowercase());
+    let mut at: std::collections::BTreeSet<usize> = pieces
+        .iter()
+        .filter(|(_, s)| s.contains(' ') || (handed_on(s) && (!setting(s) || asked_for(s))))
+        .map(|(i, _)| *i)
+        .collect();
     at.extend(&said);
     // A goal for one thing, on a page that names it under a collection (`/prices/bitcoin`), is asked of every page
     // of the collection: the thing is an input, and a call that reads it from the page (`BTCUSD` in the bitcoin
@@ -739,6 +745,21 @@ pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String
         }
     }
     (named(&at), "the rule")
+}
+
+/// A path piece the site's own calls carry as a *setting* rather than as the caller's word: a language (`en`,
+/// `en-GB`), a region, a version (`v2`). Huawei's `/en/searchresult?keyword=…` bound `en` as the caller's value, and
+/// the picker then kept a labels call that "sends the page's en" over the search itself.
+fn address_setting(piece: &str) -> bool {
+    let low = piece.to_ascii_lowercase();
+    let lang = |p: &str| p.len() == 2 && p.chars().all(|c| c.is_ascii_alphabetic());
+    // A language alone (`en`), a language and a region (`en-gb`, `pt-br`, `zh-cn`), or a version (`v2`). Three letters
+    // are a word (`new-york` starts with one), so they are never read as a setting.
+    let region = |p: &str| {
+        let mut it = p.splitn(2, '-');
+        it.next().is_some_and(lang) && it.next().is_some_and(|r| (2..=4).contains(&r.len()) && r.chars().all(|c| c.is_ascii_alphanumeric()))
+    };
+    lang(&low) || region(&low) || (low.starts_with('v') && low.len() > 1 && low[1..].chars().all(|c| c.is_ascii_digit()))
 }
 
 /// What a page names as its subject, for a goal for one thing (`learn::named_things`): checked against an answer
@@ -4715,6 +4736,18 @@ mod tests {
         let trace = Trace { exchanges: vec![walked("GET", url, "<html><body>a shop of lamps</body></html>", true), walked("GET", "https://shop.example/app.js", r#"fetch('/api/search?query=lamp');"#, false), plain], inputs: walk_inputs(url, &[]) };
         let view = view_of("t", url, &site, &trace, 0);
         assert!(!view.candidates.iter().find(|c| c.path.starts_with("/api/search")).expect("the call").writes, "a sourced value is not the page's to compute");
+    }
+
+    /// A language or version segment is the site's address, not the caller's word: `/en/searchresult?keyword=…` asks
+    /// for a keyword, and binding `en` made the picker keep a labels call that sends `en` over the search (Huawei).
+    #[test]
+    fn a_language_segment_is_the_address_not_the_callers() {
+        for piece in ["en", "en-gb", "de", "v2", "v13"] {
+            assert!(address_setting(piece), "{piece} is the address's");
+        }
+        for piece in ["lamp", "search", "new-york", "2026-11-10", "sale"] {
+            assert!(!address_setting(piece), "{piece} may be the caller's");
+        }
     }
 
     /// A page reached by its address (`/search/lamp`) hands that value to its own call (`?query=lamp`): the value is
