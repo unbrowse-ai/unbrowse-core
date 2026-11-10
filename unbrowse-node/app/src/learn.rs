@@ -444,7 +444,7 @@ fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> Wa
             c.writes = named
                 && unbrowse_learn::graph::unsourced(trace, index, Some(&c.host))
                     .iter()
-                    .filter_map(|loc| key(loc))
+                    .filter_map(&key)
                     .any(|k| written.contains(&k));
             c
         })
@@ -1455,8 +1455,7 @@ fn repeat_of(trace: &unbrowse_learn::Trace, target: &unbrowse_learn::Exchange) -
         .filter(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path())
         .filter(|e| same_operation(e, target, &asked))
         .filter(|e| e.url != target.url || e.request_body != target.request_body)
-        .filter(|e| e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty()))
-        .next()
+        .find(|e| e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty()))
         .cloned()
 }
 
