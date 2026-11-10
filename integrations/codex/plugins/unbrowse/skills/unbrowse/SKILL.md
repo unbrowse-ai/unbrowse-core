@@ -218,6 +218,7 @@ unb do search Hacker News stories --url "https://hn.algolia.com/?q=rust"
 unb do search Hacker News stories q=tauri
 unb browse fill @e8 vault:github.com:me     # the node's browser by hand; --site picks the site's browser
 unb challenge look --url https://example.com/verify   # the page as a picture; then click x y, drag, type, done
+printf '%s' "$CODE" | unb challenge type --text -   # what is typed comes on stdin, never the command line
 unb logins
 unb search hn stories
 unb call <route id> q=tauri
