@@ -2497,7 +2497,9 @@ mod held_tests {
         // and the state does, so the state is the answer.
         let menu: String = (0..80).map(|i| format!("<a href=\"/help/{i}\">Help topic {i}</a> ")).collect();
         let state = r#"<script type="application/json">{"results":[{"name":"Riverside loft","city":"Bangkok","price":"S$ 120"}]}</script>"#;
-        let mut frame = exchange("GET", "https://www.stay.example/s/Bangkok/homes", None, vec![], &format!("<html><body>{state}<nav>{menu}</nav></body></html>"));
+        // The menu is the page's own content here, not chrome: a page's answer is its text, and the nav/header/footer
+        // elements are read as chrome and left out.
+        let mut frame = exchange("GET", "https://www.stay.example/s/Bangkok/homes", None, vec![], &format!("<html><body>{state}<div>{menu}</div></body></html>"));
         (frame.resource_type, frame.response_mime) = (Some("Document".into()), "text/html".into());
         assert!(reads_page(&frame, &[]), "asked nothing, the frame's text reads as the page");
         let asked = [crate::trace::Input::new("s", "Bangkok")];
