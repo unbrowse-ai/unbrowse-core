@@ -1048,17 +1048,22 @@ impl Fetch for Runner {
             let storage = self.storage.clone();
             let fingerprint = self.fingerprint.clone();
             // What the page's script asks for while it signs — a config, a chunk, a challenge key — is fetched by the
-            // node, not by the sandbox: with this call's session, through this call's transport, from the pinned
-            // address. A host off the route's site is refused, as it is for any other step.
+            // node, not by the sandbox: with this call's session, over a transport held to the rule for code that
+            // isn't the node's own whoever's route this is (HTTPS, a public address checked where it connects, every
+            // redirect hop). The page's code is the site's, not the owner's: it never reaches the owner's machine or
+            // network through the node, and the sandbox refuses an address off the page's own site before it gets here
+            // (`sandbox::page_may_ask`). A host off the route's site is refused, as it is for any other step.
             let answers = self.answers.clone();
             let targets = self.signing_targets.clone();
             let foreign = self.egress == crate::egress::Egress::Foreign;
+            let mut page_net = crate::http::ChromeFetch::held_to(crate::egress::Egress::Foreign).ok().map(|t| t.with_client_hints(crate::http::ClientHints::of(&fingerprint)));
             let mut bridge = |r: &Request| -> Result<Exchange, String> {
+                let Some(transport) = page_net.as_mut() else { return Err("no transport for the page's own calls".to_string()) };
                 let with = self.with_session_cookies(r);
                 if foreign && !self.on_the_routes_site(with.url.as_str()) {
                     return Err("the sandbox asked for a host off the route's site".to_string());
                 }
-                let mut ex = Fetch::fetch(self.transport.as_mut(), &with).map_err(|e| e.to_string())?;
+                let ex = Fetch::fetch(transport, &with).map_err(|e| e.to_string())?;
                 self.keep_set_cookies(&ex);
                 Ok(ex)
             };
