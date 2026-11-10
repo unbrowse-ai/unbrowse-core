@@ -249,7 +249,7 @@ pub fn on_arc_devnet(node: &Node, anvil_port: u16) {
 /// tags (`latest`, `safe`, `finalized`, `pending`) and `eth_blockNumber` are answered as of `behind` blocks before the
 /// real finalized head, and every `eth_getLogs` answer has `forge` added to it, when given. Its blocks and state are the
 /// real ones, so a second RPC holds the same blocks it names.
-pub async fn lying_rpc(real: reqwest::Url, behind: Arc<std::sync::atomic::AtomicU64>, forge: Option<serde_json::Value>) -> reqwest::Url {
+pub async fn lying_rpc(real: reqwest::Url, behind: Arc<std::sync::atomic::AtomicU64>, forge: Arc<std::sync::Mutex<Option<serde_json::Value>>>) -> reqwest::Url {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
@@ -296,8 +296,9 @@ pub async fn lying_rpc(real: reqwest::Url, behind: Arc<std::sync::atomic::Atomic
                     ask(req).await
                 };
                 let mut reply = reply;
-                if let (true, Some(f), Some(found)) = (logs, &forge, reply["result"].as_array_mut()) {
-                    found.push(f.clone());
+                let forged = forge.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let (true, Some(f), Some(found)) = (logs, forged, reply["result"].as_array_mut()) {
+                    found.push(f);
                 }
                 let out = reply.to_string();
                 let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", out.len());
