@@ -1,5 +1,11 @@
 # Money: where funds are needed and where they flow
 
+> **Status, 11 November 2026.** This page describes the contracts and node as they are built and deployed: the
+> five-way fee split, the entry bond and the route pool. A route-coin design is proposed to replace that economy
+> (unbrowse-papers PR 105; modelled in Quint in [`unbrowse-settlement/spec/coins/`](../unbrowse-settlement/spec/coins/README.md)).
+> It is not adopted and nothing here implements it. `papers/` in this repository is a copy of the papers as merged, so
+> it changes only when that PR merges.
+
 What a node pays for, who signs it, what it costs, and where a fee goes once an agent pays it. Written for an owner
 running a node and an operator running a network. Every gas figure here was measured, and the last section says how.
 

@@ -1,5 +1,11 @@
 # Spec status
 
+> **Status, 11 November 2026.** This page describes the contracts and node as they are built and deployed: the
+> five-way fee split, the entry bond and the route pool. A route-coin design is proposed to replace that economy
+> (unbrowse-papers PR 105; modelled in Quint in [`unbrowse-settlement/spec/coins/`](../unbrowse-settlement/spec/coins/README.md)).
+> It is not adopted and nothing here implements it. `papers/` in this repository is a copy of the papers as merged, so
+> it changes only when that PR merges.
+
 This page tracks where the code stands against every numbered rule in the protocol specification,
 [`papers/protocol.md`](../papers/protocol.md). The papers are the design. This page says what unbrowse-core `main` does
 about each rule. Where the two disagree, the page records what the code does, and the spec is left unchanged. The
