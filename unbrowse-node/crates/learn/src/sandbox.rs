@@ -1367,7 +1367,7 @@ pub fn run_program_on_page_many(program: &str, samples: &[serde_json::Value], fi
     );
     // The page's own scripts first, in load order, then the program: a global the page defines (a class, its own
     // encoder) exists for a program that calls it. This is the page's runtime as an opaque leaf; the verifier decides.
-    let mut bundle: Bundle = scripts.iter().cloned().collect();
+    let mut bundle: Bundle = scripts.to_vec();
     bundle.push((format!("{origin}{path}"), body));
     let asked = Request { method: "POST".into(), url: format!("{origin}{path}").parse().map_err(|e: url::ParseError| e.to_string())?, exchange: 0, headers: vec![], body: None };
     let signed = sign_in(Some(&runtime), settle_ms(), &bundle, page_url, &asked, "", storage, html, fingerprint, answers, None, true)
@@ -1761,6 +1761,8 @@ pub(crate) fn read_global(name: &str, scripts: &Bundle, page_url: &str, cookies:
 /// given plus whatever it wrote). A door's clearance is a cookie the site issued in a response or the page wrote; the
 /// caller installs it and the site's next answer decides whether it passed.
 pub(crate) struct DoorRun {
+    // The node acts on the cookies; the calls are the page's own account of what it sent, which the tests read.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub calls: Vec<Signed>,
     pub cookies: Vec<(String, String)>,
 }
