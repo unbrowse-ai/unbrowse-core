@@ -8,6 +8,7 @@ that fails is a finding about the §101 rules, kept as an expected violation. No
 pass. The rank, the bounties and seeding follow what Lewis decided on 9 November 2026 about the findings
 ([his decisions](#lewiss-decisions-of-9-november)).
 
+- [The fixes of 10 November](#the-fixes-of-10-november)
 - [Files](#files)
 - [Sources](#sources)
 - [What is modelled](#what-is-modelled)
@@ -21,6 +22,58 @@ pass. The rank, the bounties and seeding follow what Lewis decided on 9 November
 - [How to run it](#how-to-run-it)
 - [The bridge to the contracts](#the-bridge-to-the-contracts)
 - [Gaps](#gaps)
+
+## The fixes of 10 November
+
+A review of the 9 November spec found six things, and Lewis decided them on 10 November 2026, with a new rank. This
+section is the current state. The sections from [The invariants](#the-invariants) to
+[The attacks, step by step](#the-attacks-step-by-step) still describe the first round of 9 November and have not been
+rewritten: where they disagree with this section or with `coins.qnt`, this section and the spec are right.
+
+**The rank** is `S = √(Q · M)`, on Lewis's words of 10 November ("market cap allows us to know if a route is still
+preferred and alive"; "we dont need to recheck the verifiers job implicitly is to do that"):
+
+- `Q = V · Σ_i (n_i/N) · w_i/(w_i + m)`: the last-out value `V` of all the counted stake, shared pro rata to stake, each
+  share weighted by its identity. It is linear, so a split stake scores the stake-weighted average of its identities'
+  weights and never more than the same stake in one (`splitting_stake_never_raises_rank` is back in `all_invariants`).
+- `M` is the coin's fixed supply at the time-weighted price, as papers PR 104's `pump.qnt` and graph PR 6 propose.
+- There is no payout factor and no clock. The 9 Nov factor `p/(p + m_p)` zeroed a working route nobody new paid, let
+  wash payments lift a copy 141%, and read other entries' payouts.
+
+| Under the new rank | Result |
+|---|---|
+| A working route, nobody pays for 72 hours | unchanged (`a_quiet_working_route_keeps_its_rank`) |
+| A broken route whose main holder unstakes and sells | −70% at once, −84% after the window (`broken_route_rank_falls_once_holders_sell`) |
+| A broken route nobody sells or calls | unchanged: `a_broken_route_loses_its_rank_within_the_window` and `a_stayer_cant_keep_a_broken_route_on_top` now fail, accepted (a holder of a dead route is paid nothing to stay) |
+| A rival's wash calls on a near copy | no effect in a network of 1,000 (`wash_calls_never_lower_a_rival_in_a_large_network`); in one of 10 the washer's own paid record moves `m` and the rival falls, accepted ("small network is fine") |
+| One holder against two with the same capital | equal to a thousandth (`one_big_holder_scores_as_two_with_the_same_capital`) |
+| An unstaked buy of 3,000, held 72 hours | +47%, and the lift outlasts the sale by the averaging window (`a_pump_lifts_rank_through_the_market_cap_and_outlasts_its_capital`) |
+| A sale | never raises the market cap, and raises the collateral by at most the unit the curve rounds a payout down by (`a_sale_never_raises_rank`) |
+
+**The other fixes:**
+
+| Finding | The fix, as modelled | Result |
+|---|---|---|
+| Dust records shrink `m` | `m` is the volume-weighted median of paid records | `dust_records_dont_move_the_median`, `a_paid_record_doesnt_drag_a_rival_down` |
+| F16: wash lines steer a bounty released by use | shares follow the USDC the lines paid, and a share is at most 15.5% of that USDC (Lewis: "lets do 15.5"): the platform's and the burn's part, which no lister, holder, server or site gets back | `washing_a_bounty_released_by_use_loses_money`: 100 lines at full price lose 4,500 USDC units to gain 1,297 UNB units |
+| F17: an opted-in lister is paid above market | opting in locks the launch coins in the contract until a bounty buys them or the lister opts out (`optOut`), and the bounty pays the lower of their cost and their sale value now | `a_bounty_never_pays_a_lister_above_market` holds on every module |
+| F15: a weightless stake lowers rank | the invariant's baseline keeps the attacker's coins, unstaked | `a_stake_never_lowers_rank` holds on every module |
+| A near copy outranks with no more collateral, market cap or payouts | found in `coins_dev_buy`: its stakers' paid records carried more weight | `a_near_copy_outranks_only_with_more_backing` now names weight too |
+
+What this costs, and what is still open:
+
+- **Release by use releases little.** One honest line of 100 releases 15, so a poster who uses the route and never
+  confirms takes most of its bounty back. F9 is closed only as far as 15.5% of what was paid.
+- **Opting in costs the lister rank.** Locked launch coins aren't staked, and the lister is paid their sale value,
+  about 2% under cost.
+- **Money held in the coin lifts rank, staked or not.** That is the market cap's signal and also what a pump buys.
+- **The model's network** is `NET` other entries and wallets with fixed records (100), and UNB is priced at one USDC
+  unit per UNB unit. `coins_small_net` sets `NET` to 10.
+- **The fee split is the adopted one** (55/30/5/5/5). Under the 65/30/5 that papers PR 104 proposes, the 15.5% would
+  be the burn's 5%.
+
+`all_invariants` is eighteen invariants, there are 21 scenario tests, and `check.sh` runs them on `coins_current`,
+`coins_bounty_dev_buy` and `coins_small_net`.
 
 ## Files
 

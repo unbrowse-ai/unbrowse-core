@@ -5,8 +5,9 @@
 #      finding about the §101 rules, recorded here as expected; it is never fixed by changing a rule;
 #   3. the reachability witnesses: each is violated, so the paths the invariants guard are reached;
 #   4. the scenario tests: fixed sequences for a broken route, one big holder, a stayer, a price pump, a paid record
-#      against the mean, the concentration bonus, a lister launching ahead of a bounty opted in or out, wash calls
-#      steering a bounty, and an open bounty holding the launch.
+#      against the median, the concentration bonus, a lister launching ahead of a bounty opted in or out, an open
+#      bounty holding the launch, and the fixes of 10 Nov 2026: a keeper's bounty on a mature route, wash calls against
+#      a rival and against a bounty, dust records, locked launch coins and a weightless stake.
 # A line marked UNEXPECTED is a failure; the script exits non-zero if there is one.
 #
 #   cd unbrowse-settlement && spec/coins/check.sh        # SAMPLES=10000 STEPS=25 by default
@@ -16,11 +17,11 @@ SAMPLES=${SAMPLES:-10000}
 STEPS=${STEPS:-25}
 bad=0
 
-# An expected violation is looked for under up to five seeds at 30 steps, stopping at the first that finds it: a
+# An expected violation is looked for under up to ten seeds at 30 steps, stopping at the first that finds it: a
 # finding's path can be long, and one seed's sample may miss it.
 find() { # main invariant
   local sd
-  for sd in 0x1 0x2 0x3 0x4 0x5; do
+  for sd in 0x1 0x2 0x3 0x4 0x5 0x8 0x9 0xa 0xc 0xd; do
     if quint run --main="$1" --invariant="$2" --seed="$sd" --max-samples=10000 --max-steps=30 coins.qnt 2>&1 \
       | sed $'s/\x1b\\[[0-9;]*m//g' | grep -qE '^\[violation\]'; then echo "$sd"; return; fi
   done
@@ -41,13 +42,14 @@ run() { # main invariant seed samples steps expect(ok|violation)
 MODULES="coins_current coins_no_graduation coins_route_key coins_dev_buy coins_fraud_proofs coins_bounty_dev_buy"
 
 echo "== 1. the invariants every switch holds: expect ok ($SAMPLES samples, $STEPS steps)"
-for m in $MODULES; do run "$m" all_invariants 0x1 "$SAMPLES" "$STEPS" ok; done
+# coins_small_net is the same design in a network of ten other entries and wallets (the medians read the network).
+for m in $MODULES coins_small_net; do run "$m" all_invariants 0x1 "$SAMPLES" "$STEPS" ok; done
 
 echo "== 2. each invariant that isn't in all_invariants, under each switch"
 # Columns: invariant, then the expected result under current, no_graduation, route_key, dev_buy, fraud_proofs,
 # bounty_dev_buy (o = ok, v = violation). A violation is found well inside the sample, so those run at a fixed
 # up to five seeds of 10,000 x 30 (see find). splitting_stake_never_raises_rank isn't sampled: its path is long, and
-# section 4's scenario shows it fails, by design. The last two rows are accepted behaviours (F8, F11).
+# section 4's scenario shows it. The two broken-route rows are accepted since 10 Nov (no payout factor, no clock).
 while read -r inv e1 e2 e3 e4 e5 e6; do
   i=0
   for m in $MODULES; do
@@ -61,13 +63,12 @@ while read -r inv e1 e2 e3 e4 e5 e6; do
 done <<'EOF'
 the_routes_first_lister_launches_its_coin               o o v o o o
 security_needs_a_user_outside_the_listers_control       v v v v v v
-a_check_comes_from_another_controller                   v v v v v v
 a_broken_route_loses_its_rank                           v v v v v v
-a_stake_never_lowers_rank                               v v v v v v
+a_broken_route_loses_its_rank_within_the_window         v v v v v v
+a_check_comes_from_another_controller                   v v v v v v
 a_bounty_whose_poster_used_the_route_pays_out           o o o o o o
 a_bounty_its_poster_called_is_never_withdrawn           o o o o o o
 wash_calls_never_steer_a_bounty                         v v v v v v
-a_bounty_never_pays_a_lister_above_market               v v v v v v
 no_exit_ahead_of_a_known_break                          v v v v v v
 no_attacker_nets_unb_from_honest_non_traders            v v v v v v
 EOF
@@ -102,13 +103,13 @@ run coins_no_graduation witness_never_a_graduation 0x7 "$SAMPLES" 30 ok
 run coins_current witness_never_a_fraud_proof 0x7 "$SAMPLES" 30 ok
 
 echo "== 4. scenario tests"
-TESTS='^(broken_route_rank_falls_once_holders_sell|one_big_holder_never_beats_two_independent_ones|a_stayer_cant_keep_a_broken_route_on_top_test|a_pump_lifts_rank_through_the_market_cap_and_outlasts_its_capital|a_paid_record_drags_a_rival_down_through_the_mean|splitting_across_two_paid_identities_raises_rank|a_dust_stake_earns_only_its_share|the_lister_keeps_what_unstaked_and_unchecked_coins_would_earn|a_fresh_near_copy_ranks_nothing|a_near_copy_outranks_only_once_it_is_backed_more|an_opted_in_lister_cant_profit_from_launching_ahead|a_lister_gains_by_opting_out|wash_calls_steer_a_bounty_released_by_use|an_open_bounty_holds_the_launch)$'
-for m in coins_current coins_bounty_dev_buy; do
+TESTS='^(broken_route_rank_falls_once_holders_sell|a_broken_route_keeps_rank_inside_the_window|one_big_holder_scores_as_two_with_the_same_capital|a_stayer_keeps_a_broken_route_ranked|a_pump_lifts_rank_through_the_market_cap_and_outlasts_its_capital|a_paid_record_doesnt_drag_a_rival_down|a_dust_stake_earns_only_its_share|the_lister_keeps_what_unstaked_and_unchecked_coins_would_earn|a_fresh_near_copy_ranks_nothing|a_near_copy_outranks_only_once_it_is_backed_more|splitting_across_two_paid_identities_never_raises_rank|an_opted_in_lister_cant_profit_from_launching_ahead|a_lister_gains_by_opting_out|an_open_bounty_holds_the_launch|a_quiet_working_route_keeps_its_rank|wash_calls_never_lower_a_rival_in_a_large_network|a_washer_out_paying_half_a_small_network_lowers_a_rival|dust_records_dont_move_the_median|a_bounty_pays_locked_launch_coins_the_lower_of_cost_and_market|washing_a_bounty_released_by_use_loses_money|a_weightless_stake_raises_rank)$'
+for m in coins_current coins_bounty_dev_buy coins_small_net; do
   t0=$(date +%s)
   out=$(quint test --main="$m" --match "$TESTS" coins.qnt 2>&1)
   passing=$(sed $'s/\x1b\\[[0-9;]*m//g' <<<"$out" | grep -oE '^ *[0-9]+ passing' | grep -oE '[0-9]+')
-  mark=""; [ "${passing:-0}" = 14 ] || { mark="  UNEXPECTED"; bad=1; }
-  printf '%-20s %-56s %-16s %4ss%s\n' "$m" "quint test (14 scenarios)" "${passing:-0} passing" "$(( $(date +%s) - t0 ))" "$mark"
+  mark=""; [ "${passing:-0}" = 21 ] || { mark="  UNEXPECTED"; bad=1; }
+  printf '%-20s %-56s %-16s %4ss%s\n' "$m" "quint test (21 scenarios)" "${passing:-0} passing" "$(( $(date +%s) - t0 ))" "$mark"
 done
 
 exit $bad
