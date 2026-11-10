@@ -118,6 +118,7 @@ fn of(key: &str) -> Result<Option<Sending>, String> {
 
 fn keep(s: Sending) -> Result<(), String> {
     let _one = FILE.locked();
+    let _file = store::hold_money_file(&path(), store::MONEY_LOCK_WAIT)?;
     let mut kept = all()?;
     if let Some(there) = kept.iter().find(|k| k.key == s.key) {
         return Err(format!("{} is already out ({:#x}), so another wasn't sent", there.what, there.tx));
@@ -129,6 +130,7 @@ fn keep(s: Sending) -> Result<(), String> {
 /// Lets go of the write of `key`, once what it was for is written down or it came to nothing.
 pub fn done(key: &str) -> Result<(), String> {
     let _one = FILE.locked();
+    let _file = store::hold_money_file(&path(), store::MONEY_LOCK_WAIT)?;
     let mut kept = all()?;
     let had = kept.len();
     kept.retain(|s| s.key != key);
@@ -190,6 +192,7 @@ pub async fn settle<P: Provider>(p: &P, key: &str) -> Result<Settled, String> {
 
 fn mark_told(key: &str) -> Result<(), String> {
     let _one = FILE.locked();
+    let _file = store::hold_money_file(&path(), store::MONEY_LOCK_WAIT)?;
     let mut kept = all()?;
     kept.iter_mut().filter(|s| s.key == key).for_each(|s| s.told = true);
     store::write_json(&path(), &unbrowse_files::SENDING, &kept)
@@ -199,6 +202,7 @@ fn mark_told(key: &str) -> Result<(), String> {
 /// once `tx` is final, since the two can't both land. Called for every write the node sends (`rpc::send_write`).
 pub fn note_nonce(signer: Address, nonce: u64, tx: B256) -> Result<(), String> {
     let _one = FILE.locked();
+    let _file = store::hold_money_file(&path(), store::MONEY_LOCK_WAIT)?;
     let mut kept = all()?;
     let mut changed = false;
     for s in kept.iter_mut().filter(|s| s.signer == signer && s.nonce == nonce && s.tx != tx && !s.others.contains(&tx)) {

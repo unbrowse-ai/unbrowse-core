@@ -66,8 +66,11 @@ fn handed_path() -> std::path::PathBuf {
 /// One writer at a time for the tower's store.
 static HELD: Mutex<()> = Mutex::new(());
 
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    HELD.locked()
+/// The store's lock, this process's and every process's on the chain's folder, held together for one change.
+fn lock() -> Result<(std::sync::MutexGuard<'static, ()>, store::FileHeld), String> {
+    let one = HELD.locked();
+    let file = store::hold_money_file(&held_path(), store::MONEY_LOCK_WAIT)?;
+    Ok((one, file))
 }
 
 /// The lines this node holds for other nodes' payers.
@@ -79,7 +82,7 @@ pub fn held() -> Result<Vec<PaidLine>, String> {
 /// voucher (a larger total), which a claim can always use; lines whose window has closed are let go. New lines past
 /// the store's bounds refuse the whole hand-over, and nothing is written.
 fn keep(lines: Vec<PaidLine>, now: u64) -> Result<(), String> {
-    let _one = lock();
+    let _one = lock()?;
     let mut all = held()?;
     all.retain(|o| chain::claimable(o.epoch, now));
     let mut fresh: Vec<PaidLine> = Vec::new();
@@ -103,7 +106,7 @@ fn keep(lines: Vec<PaidLine>, now: u64) -> Result<(), String> {
 
 /// Lets go of lines claimed or that can't be any more, leaving every other line, kept since or not.
 fn forget(gone: &[(alloy::primitives::Address, alloy::primitives::Address, u64, U256)]) -> Result<(), String> {
-    let _one = lock();
+    let _one = lock()?;
     let mut all = held()?;
     all.retain(|o| !gone.contains(&chain::owed_key(o)));
     store::write_json(&held_path(), &unbrowse_files::WATCHING, &all)

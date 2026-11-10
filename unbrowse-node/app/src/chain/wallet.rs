@@ -507,6 +507,7 @@ pub fn paid_out_here() -> Result<U256, String> {
 /// Adds `add` to what was paid out here and takes `sent` off it, never below nothing.
 pub(super) fn note_paid_out(add: U256, sent: U256) -> Result<(), String> {
     let _one = PAID_OUT.locked();
+    let _file = store::hold_money_file(&paid_out_path(), store::MONEY_LOCK_WAIT)?;
     let now = paid_out_here()?.saturating_add(add).saturating_sub(sent);
     store::write_json(&paid_out_path(), &unbrowse_files::PAID_OUT, &PaidOut { usdc: now })
 }

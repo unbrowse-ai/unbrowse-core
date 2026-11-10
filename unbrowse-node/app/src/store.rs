@@ -1561,6 +1561,95 @@ impl Drop for SettingsHeld {
     }
 }
 
+/// How long a money file's lock is waited for. A holder reads and writes one small file, so a wait this long is a
+/// holder that stopped or hung, and the change is refused rather than made unlocked.
+pub const MONEY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Takes the lock beside `file` (as `hold_file` names it), waiting at most `wait`, across processes: whoever reads a file
+/// of money state, changes it and writes it back holds it throughout, so two node processes, or a node and a command
+/// in a shell, never both read the same state and each write back their own. Fails closed: a lock that can't be taken
+/// in that time, or opened at all, is an error, and the caller changes nothing. The node's own threads take their
+/// in-process lock first.
+pub fn hold_money_file(file: &Path, wait: std::time::Duration) -> Result<FileHeld, String> {
+    let at = file.with_extension("lock");
+    if let Some(dir) = at.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(FileHeld(f)),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(fs::TryLockError::WouldBlock) => return Err(format!("{} is held by another process, so it wasn't changed", file.display())),
+            Err(e) => return Err(format!("{}: {e}", at.display())),
+        }
+    }
+}
+
+/// The folders this process holds for its life (`hold_for_process`), with their locks.
+static PROCESS_HOLDS: std::sync::Mutex<Vec<(PathBuf, FileHeld)>> = std::sync::Mutex::new(Vec::new());
+
+/// Holds `folder` for this process's whole life, so no second process signs from the same state: the node takes its
+/// chain's folder as its chain starts, and a command in a shell that would sign takes it too. Holding it again in the
+/// same process is a no-op; another process holding it is an error.
+pub fn hold_for_process(folder: &Path) -> Result<(), String> {
+    let mut held = PROCESS_HOLDS.lock().map_err(|e| e.to_string())?;
+    if held.iter().any(|(f, _)| f == folder) {
+        return Ok(());
+    }
+    let lock = hold_money_file(&folder.join("node"), std::time::Duration::ZERO)
+        .map_err(|_| format!("another Unbrowse process is running on {}: stop it, or ask the running node, which signs for this folder", folder.display()))?;
+    held.push((folder.to_path_buf(), lock));
+    Ok(())
+}
+
+#[cfg(test)]
+mod file_lock_tests {
+    use super::*;
+
+    /// One process signs from a chain's folder: while this one holds it, a second process asking for it is refused at
+    /// once with a reason, and this process asking again is let through.
+    #[test]
+    fn a_second_process_on_a_chain_folder_is_refused() {
+        if let Ok(folder) = std::env::var("UNBROWSE_TEST_HOLD_FOLDER") {
+            let r = hold_for_process(Path::new(&folder));
+            std::process::exit(match r {
+                Err(e) if e.contains("another Unbrowse process is running") => 0,
+                _ => 3,
+            });
+        }
+        let _home = scratch_home("process-hold");
+        let folder = home().join("arc-testnet");
+        fs::create_dir_all(&folder).unwrap();
+        hold_for_process(&folder).unwrap();
+        hold_for_process(&folder).expect("this process again");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "store::file_lock_tests::a_second_process_on_a_chain_folder_is_refused", "--test-threads=1"])
+            .env("UNBROWSE_TEST_HOLD_FOLDER", &folder)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(child.code(), Some(0), "the second process was refused, and said why");
+    }
+
+    /// A money file's lock is held across processes: a second open of it (as another process makes) waits, and gives
+    /// up within its bound with an error rather than going on unlocked; once the first lets go, it is taken.
+    #[test]
+    fn a_money_files_lock_is_held_across_openers_and_fails_closed() {
+        let _home = scratch_home("file-lock");
+        let file = home().join("gas-spent.json");
+        let first = hold_money_file(&file, MONEY_LOCK_WAIT).unwrap();
+        let t = std::time::Instant::now();
+        let second = hold_money_file(&file, std::time::Duration::from_millis(100));
+        assert!(second.is_err_and(|e| e.contains("held by another process")), "a second holder is refused");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(100), "after its bound, not at once");
+        drop(first);
+        assert!(hold_money_file(&file, std::time::Duration::from_millis(100)).is_ok(), "free once let go");
+    }
+}
+
 #[cfg(test)]
 mod max_fetch_tests {
     use super::*;

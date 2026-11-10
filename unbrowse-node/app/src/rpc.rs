@@ -599,6 +599,22 @@ pub struct Spend {
     counted: bool,
 }
 
+/// Takes `most` out of `day`'s count in the ledger at `file`, if it fits `budget`, holding the ledger's lock across
+/// processes from the read to the write (`store::hold_file`): two processes can't both read the same count and each
+/// write back their own. Refused for the budget, the count spent so far; for anything else (the lock, the file), why.
+pub fn reserve_in(file: &std::path::Path, day: u64, most: alloy::primitives::U256, budget: alloy::primitives::U256) -> Result<(), Result<alloy::primitives::U256, String>> {
+    let _file = crate::store::hold_money_file(file, crate::store::MONEY_LOCK_WAIT).map_err(Err)?;
+    let mut kept: GasSpent = crate::store::read_json_strict(file, &unbrowse_files::GAS_SPENT).map_err(Err)?;
+    if kept.day != day {
+        kept = GasSpent { day, spent: alloy::primitives::U256::ZERO };
+    }
+    if !fits_budget(kept.spent, most, budget) {
+        return Err(Ok(kept.spent));
+    }
+    kept.spent = kept.spent.saturating_add(most);
+    crate::store::write_json(file, &unbrowse_files::GAS_SPENT, &kept).map_err(Err)
+}
+
 impl Spend {
     /// Takes `p`'s most cost out of today's budget, or refuses the write when it doesn't fit.
     pub fn reserve(p: &Priced) -> Result<Spend, String> {
@@ -608,21 +624,14 @@ impl Spend {
         }
         let _one = GAS_LEDGER.lock().map_err(|e| e.to_string())?;
         let budget_usdc = crate::store::load_settings().gas_budget();
-        let budget = crate::chain::gas_units(budget_usdc);
-        let today = crate::store::now() / 86_400;
-        let mut kept: GasSpent = crate::store::read_json_strict(&gas_spent_path(), &unbrowse_files::GAS_SPENT)?;
-        if kept.day != today {
-            kept = GasSpent { day: today, spent: alloy::primitives::U256::ZERO };
-        }
-        if !fits_budget(kept.spent, most, budget) {
-            return Err(format!(
+        reserve_in(&gas_spent_path(), crate::store::now() / 86_400, most, crate::chain::gas_units(budget_usdc)).map_err(|spent| match spent {
+            Ok(spent) => format!(
                 "the node has spent {} of the {budget_usdc} USDC a day you allow for network fees (gas_budget_usdc_per_day), and this write could cost up to {}: it waits for tomorrow, or a higher budget",
-                crate::chain::gas_f(kept.spent),
+                crate::chain::gas_f(spent),
                 crate::chain::gas_f(most)
-            ));
-        }
-        kept.spent = kept.spent.saturating_add(most);
-        crate::store::write_json(&gas_spent_path(), &unbrowse_files::GAS_SPENT, &kept)?;
+            ),
+            Err(e) => e,
+        })?;
         Ok(Spend { most, counted: true })
     }
 
@@ -644,6 +653,8 @@ impl Spend {
             return;
         }
         let Ok(_one) = GAS_LEDGER.lock() else { return };
+        // A count that can't be locked keeps the write's most: the budget is never given back unlocked.
+        let Ok(_file) = crate::store::hold_money_file(&gas_spent_path(), crate::store::MONEY_LOCK_WAIT) else { return };
         let Ok(mut kept) = crate::store::read_json_strict::<GasSpent>(&gas_spent_path(), &unbrowse_files::GAS_SPENT) else { return };
         if kept.day == crate::store::now() / 86_400 {
             kept.spent = kept.spent.saturating_sub(self.most.saturating_sub(cost));
@@ -726,6 +737,40 @@ pub(crate) mod tests {
         assert_eq!(held_to_cap(21_000, 100 * gwei, 4 * gwei, cap).unwrap(), Priced { gas: 21_000, max_fee: 100 * gwei, tip: 4 * gwei });
         assert_eq!(held_to_cap(21_000, 10 * cap, 10 * cap, cap).unwrap(), Priced { gas: 21_000, max_fee: cap, tip: cap });
         assert!(held_to_cap(MAX_WRITE_GAS + 1, gwei, gwei, cap).is_err());
+    }
+
+    /// The day's gas count is one count however many processes share the chain's folder: processes reserving at once,
+    /// each for more than half the budget, leave exactly one reservation standing, never two.
+    #[test]
+    fn concurrent_process_reservations_cannot_exceed_daily_gas_budget() {
+        let u = alloy::primitives::U256::from;
+        if let Ok(file) = std::env::var("UNBROWSE_TEST_GAS_LEDGER") {
+            // A child: one reservation of 60 of 100, said by its exit code.
+            let start: u64 = std::env::var("UNBROWSE_TEST_GAS_START").unwrap().parse().unwrap();
+            while crate::store::now() < start {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::process::exit(if reserve_in(std::path::Path::new(&file), 1, u(60), u(100)).is_ok() { 0 } else { 3 });
+        }
+        let _home = crate::store::scratch_home("gas-race");
+        let file = crate::store::home().join("gas-spent.json");
+        let start = crate::store::now() + 2;
+        let children: Vec<_> = (0..6)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "rpc::tests::concurrent_process_reservations_cannot_exceed_daily_gas_budget", "--test-threads=1", "--nocapture"])
+                    .env("UNBROWSE_TEST_GAS_LEDGER", &file)
+                    .env("UNBROWSE_TEST_GAS_START", start.to_string())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let reserved = children.into_iter().filter(|_| true).map(|mut c| c.wait().unwrap().code()).filter(|c| *c == Some(0)).count();
+        assert_eq!(reserved, 1, "exactly one process's reservation fits");
+        let kept: GasSpent = crate::store::read_json_strict(&file, &unbrowse_files::GAS_SPENT).unwrap();
+        assert_eq!(kept.spent, u(60), "and the ledger holds it once");
     }
 
     /// A day's writes cost at most the owner's budget: one that could take the day past it isn't sent.

@@ -67,6 +67,7 @@ static BOOK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Changes the book as the file holds it now, and keeps it.
 pub async fn edit<T>(change: impl FnOnce(&mut Book) -> T) -> Result<T, String> {
     let _one = BOOK.lock().await;
+    let _file = store::hold_money_file(&path(), store::MONEY_LOCK_WAIT)?;
     let mut book = load()?;
     let out = change(&mut book);
     save(&book)?;
@@ -211,6 +212,7 @@ pub async fn pass(node: &Node) {
     let Ok(me) = chain::owner_address(keys) else { return };
     let budget = store::load_settings().auto_stake();
     let one = BOOK.lock().await;
+    let Ok(file) = store::hold_money_file(&path(), store::MONEY_LOCK_WAIT) else { return store::tell_once(&path(), "staking: another process holds the stake book, so nothing is staked by itself this pass") };
     let mut book = match load() {
         Ok(b) => b,
         Err(e) => return store::tell_once(&path(), &format!("staking: nothing is staked by itself until the stake book reads: {e}")),
@@ -229,6 +231,7 @@ pub async fn pass(node: &Node) {
         book.epoch = now;
     }
     let _ = save(&book);
+    drop(file);
     drop(one);
     self_submit(node, now).await;
 }
@@ -542,6 +545,7 @@ pub async fn verify(node: &std::sync::Arc<Node>, route: &str, entry: &str, amoun
     // One pick at a time: each reads the book, checks the budget against it and stakes, so two at once would each see
     // the budget free and stake it twice.
     let _one = BOOK.lock().await;
+    let _file = store::hold_money_file(&path(), store::MONEY_LOCK_WAIT)?;
     let keys = node.key()?;
     let me = chain::owner_address(keys)?;
     let settings = store::load_settings();
