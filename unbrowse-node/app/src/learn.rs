@@ -3194,11 +3194,17 @@ fn browsed_from(site: &str, start: u64) -> Result<unbrowse_learn::session::Sessi
 /// A route the node already has: the same call on the same site, by its method and path, taking the same inputs.
 /// The same call asked with other values (a sort order, a filter) is another route.
 fn known(route: &Route) -> Option<Route> {
-    let bare = |p: &str| p.split('?').next().unwrap_or_default().to_string();
+    // Two routes are the same call when their paths are the same *shape*: a segment one takes from the caller (`{q}`,
+    // `{path[1]}`) matches whatever value this page put there. Comparing the text alone made every value a new route:
+    // foodnetwork's `/search/chicken-` re-learned a route it already had (`/search/{path[1]}`), with the browser.
+    let shape = |p: &str| p.split('?').next().unwrap_or_default().split('/').map(|s| {
+        let hole = s.starts_with('{') && s.ends_with('}');
+        if hole { "{}" } else { s }.to_string()
+    }).collect::<Vec<_>>();
     let names = |r: &Route| r.inputs.iter().map(|i| i.name.clone()).collect::<std::collections::BTreeSet<_>>();
     store::load_routes()
         .into_iter()
-        .find(|r| r.site == route.site && r.method == route.method && bare(&r.path) == bare(&route.path) && names(r) == names(route))
+        .find(|r| r.site == route.site && r.method == route.method && shape(&r.path) == shape(&route.path) && names(r) == names(route))
 }
 
 /// The host's jar takes the cookies the node's browser would send it now: the session a route browsed again runs

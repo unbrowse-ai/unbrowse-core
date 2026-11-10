@@ -493,6 +493,11 @@ impl Route {
         let pieces = |x: &url::Url| -> Vec<String> { x.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(String::from).collect()).unwrap_or_default() };
         let mine = pieces(&u);
         let learned = url::Url::parse(&self.root).ok().filter(|r| r.host_str() == u.host_str()).map(|r| pieces(&r)).unwrap_or_default();
+        // The route's own path template says which pieces are the caller's: `/search/{q}` makes `/search/chicken` and
+        // `/search/pasta` one page, so a route answers a new value without another walk (foodnetwork re-learned on a
+        // browser for every value before this).
+        let template: Vec<String> = self.path.split('?').next().unwrap_or_default().split('/').filter(|s| !s.is_empty()).map(String::from).collect();
+        let hole = |i: usize| template.get(i).is_some_and(|p| p.starts_with('{') && p.ends_with('}'));
         if learned.len() == mine.len() {
             let is_input = |piece: &str| {
                 let piece = percent_encoding::percent_decode_str(piece).decode_utf8_lossy();
@@ -500,7 +505,7 @@ impl Route {
                 // and matching a path piece against it would read `/news/1` and `/news/2` as one page.
                 self.inputs.iter().any(|i| i.default.as_deref().is_some_and(|d| d.len() >= 2 && d.eq_ignore_ascii_case(&piece)))
             };
-            let path: Vec<&str> = mine.iter().zip(&learned).map(|(now, was)| if is_input(was) { "-" } else { now.as_str() }).collect();
+            let path: Vec<&str> = mine.iter().enumerate().map(|(i, now)| if hole(i) || learned.get(i).is_some_and(|was| is_input(was)) { "-" } else { now.as_str() }).collect();
             u.set_path(&path.join("/"));
         }
         page_key(u.as_str())
@@ -1604,6 +1609,23 @@ mod private_tests {
             "graph": { "steps": steps, "provisional": false }
         }))
         .expect("a route")
+    }
+
+    /// A route learned on one value of a page answers another value of the same page: its path template says which
+    /// piece is the caller's (`/search/{path[1]}`). Comparing the pieces by their text made every value a new page,
+    /// so foodnetwork re-learned on a browser for each value the bank asked.
+    #[test]
+    fn a_route_answers_another_value_of_the_same_page() {
+        let r: Route = serde_json::from_value(serde_json::json!({
+            "id": "r1", "site": "foodnetwork.com", "what": "x", "method": "GET",
+            "path": "/search/{path[1]}", "root": "https://www.foodnetwork.com/search/chicken-",
+            "inputs": [{ "name": "search", "secret": false, "default": "chicken-" }],
+            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://www.foodnetwork.com/search/{path[1]}", "fields": [], "needs_browser": false }], "provisional": false }
+        }))
+        .expect("a route");
+        assert!(r.same_page("https://www.foodnetwork.com/search/chicken-", "https://www.foodnetwork.com/search/pasta"));
+        assert!(!r.same_page("https://www.foodnetwork.com/recipes/chicken", "https://www.foodnetwork.com/search/pasta"));
     }
 
     /// A route that reaches a host the owner excluded is caught by that host, whichever host the walk began on:

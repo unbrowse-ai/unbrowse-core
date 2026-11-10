@@ -359,7 +359,7 @@
   {
    "site": "foodnetwork.com",
    "goal": "search Food Network recipes",
-   "url": "https://www.foodnetwork.com/search/{q}-",
+   "url": "https://www.foodnetwork.com/search?q={q}",
    "values": [
     "chicken",
     "pasta",
@@ -367,7 +367,7 @@
    ],
    "category": "reference_lifestyle",
    "market": "GLOBAL",
-   "url_source": "known",
+   "url_source": "measured",
    "space": "-"
   },
   {

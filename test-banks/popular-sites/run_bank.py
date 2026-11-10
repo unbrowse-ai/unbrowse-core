@@ -82,6 +82,8 @@ NO_RESULTS = (
 )
 ECHO = ("results for", "result for", "search results", "you searched", "your search", "searching for", "showing results", "suche nach", "search for", "search:")
 TITLE_KEYS = ("title", "name", "headline", "label", "displayName", "display_name", "text", "description")
+# Emphasis a search answer puts inside a highlighted title.
+PLAIN_MARKUP = re.compile(r"</?(?:mark|em|strong|b|i)(?:\s[^>]*)?>", re.I)
 # Paths a read test must not replay without a person looking, whatever the route's write label says.
 WRITE_WORDS = re.compile(r"(^|[/_\-.])(add|cart|basket|checkout|order|pay|payment|subscribe|unsubscribe|signup|sign-up|register|login|logout|delete|update|create|vote|follow|like|comment|post|submit|send)([/_\-.?]|$)", re.I)
 # A call that suggests is not the search, however well its names match: only its own path says so.
@@ -199,8 +201,15 @@ def keyed_title(record, depth=3):
         found, following = {}, []
         for node in level:
             for key, value in node.items():
-                if key in TITLE_KEYS and isinstance(value, str) and value.strip():
-                    found.setdefault(key, value)
+                # A key's own last segment names it: `title.default` is a title, `product_description.title` too. And a
+                # title is often a highlighted list — `highlight: {title: ["<mark>Domains</mark>"]}` — so a list of
+                # strings names a record as its first entry does, with the emphasis taken off.
+                stem = str(key).rsplit(".", 1)[-1].rsplit("_", 1)[-1]
+                if isinstance(value, list):
+                    first = next((v for v in value if isinstance(v, str) and v.strip()), "")
+                    value = PLAIN_MARKUP.sub("", first) if first else value
+                if (key in TITLE_KEYS or stem in TITLE_KEYS) and isinstance(value, str) and value.strip():
+                    found.setdefault(stem if key not in TITLE_KEYS else key, value)
                 elif isinstance(value, dict):
                     following.append(value)
         if found:
@@ -237,7 +246,7 @@ def largest_records(value):
     words comes before one known only by ids, whatever their lengths: an id says nothing of what was asked. Of two as
     long, the one whose records name themselves: a layout can list as many slots, holding only ids, as the results it
     lays out."""
-    best, best_rank = [], (False, 0, 0)
+    best, best_rank = [], (False, 0, 0, 0)
     stack = [value]
     while stack:
         node = stack.pop()
@@ -247,8 +256,12 @@ def largest_records(value):
             objects = [n for n in node if isinstance(n, dict) and record_title(n).strip()]
             named = sum(1 for n in objects if keyed_title(n))
             words = len(objects) >= 3 and sum(says_words(record_title(n)) for n in objects) * 2 >= len(objects)
-            if (words, len(objects), named) > best_rank:
-                best, best_rank = objects, (words, len(objects), named)
+            # Distinct names before a longer list of the same one: an answer that repeats a site's own name ten times
+            # beside ten results is a menu, and its lines would read the same whatever was asked (WordPress.com's
+            # search nests its titles and repeats `blog_name` in another list).
+            distinct = len({record_title(n).strip() for n in objects})
+            if (words, distinct, len(objects), named) > best_rank:
+                best, best_rank = objects, (words, distinct, len(objects), named)
             stack.extend(node)
     return best
 
