@@ -578,7 +578,9 @@ impl RouteClient {
         // The page is fetched for the graph the client holds: with the owner's session only when that graph is the one
         // they consented to.
         let graph = self.graph.clone();
-        let material = self.owner_material_for(&graph);
+        // ... and only when the start page is at an origin the graph names: the owner was shown those origins.
+        let named = self.egress == crate::egress::Egress::Own || origins_of(&graph).is_some_and(|o| o.contains(&url.origin().ascii_serialization()));
+        let material = named && self.owner_material_for(&graph);
         let owner = if material { self.owners_session() } else { self.owners_session().map(|_| HashMap::new()) };
         let pairs: Vec<String> = self
             .jar
@@ -902,6 +904,7 @@ impl RouteClient {
             steps: graph.steps.iter().map(|s| (s.exchange, s.clone())).collect(),
             session_reads_approved: self.session_reads_approved,
             session_allowed: material,
+            origins: (self.egress != crate::egress::Egress::Own).then(|| origins_of(graph).unwrap_or_default().into_iter().collect()),
             transport,
             browser: self.browser.take(),
             jar: std::mem::take(&mut self.jar),
@@ -1028,6 +1031,21 @@ fn resolves_under_its_own_rule(egress: crate::egress::Egress, private_allowed: b
     egress == crate::egress::Egress::Own || !private_allowed
 }
 
+/// The exact origins a graph's steps are addressed to (scheme, host and port, as `Url::origin` writes them), or None
+/// when a step builds its host at call time. A route that came from another node sends to these and nowhere else, and
+/// the owner is shown them when asked to let it act in their session.
+pub fn origins_of(graph: &Graph) -> Option<std::collections::BTreeSet<String>> {
+    graph
+        .steps
+        .iter()
+        .map(|s| {
+            crate::replay::step_host(&s.url)?;
+            let o = origin_of(&s.url);
+            url::Url::parse(&o).ok().map(|u| u.origin().ascii_serialization())
+        })
+        .collect()
+}
+
 /// The owner's yes to a route that came from another node: the body it came from and the digest of what they were shown.
 #[derive(Clone, Debug)]
 struct Consent {
@@ -1092,6 +1110,9 @@ struct Runner {
     steps: HashMap<usize, crate::graph::Step>,
     /// The owner said yes to this call's write carrying what a step read under their session.
     session_reads_approved: bool,
+    /// For a route that came from another node, the exact origins its graph names ([`origins_of`]): the only places a
+    /// request of it goes, and the only ones a cookie of the jar is attached for. None for the node's own route.
+    origins: Option<HashSet<String>>,
     /// The owner allowed this route, one that came from another node, to act in their session on its site: then it may
     /// also carry what the site sets during the call ([`Runner::may_send`]).
     session_allowed: bool,
@@ -1159,10 +1180,16 @@ impl Runner {
         sendable(self.owner.as_ref(), self.session_allowed, name, value)
     }
 
-    /// Whether `url` is on the site of the route's own target, over its scheme.
-    fn on_its_own_site(&self, url: &url::Url) -> bool {
-        let Some((scheme, home)) = self.home.as_ref() else { return false };
-        url.scheme() == scheme && url.host_str().is_some_and(|h| crate::identity::same_site(home, h))
+    /// Whether `url` is an origin the run's graph names, for a route that came from another node: scheme, host and port
+    /// exactly as a step of it is addressed. Another host of the same site (a sibling subdomain, which may be someone
+    /// else's) is not; the node's own route has no such bound here.
+    ///
+    /// It must also be on the route's own site: a graph that names another site's origin (admission refuses one, a
+    /// rebuilt chain could) is still sent nothing there.
+    fn in_scope(&self, url: &url::Url) -> bool {
+        let Some(origins) = self.origins.as_ref() else { return true };
+        let on_its_site = self.home.as_ref().is_some_and(|(scheme, home)| url.scheme() == scheme && url.host_str().is_some_and(|h| crate::identity::same_site(home, h)));
+        on_its_site && origins.contains(&url.origin().ascii_serialization())
     }
 
     /// Whether `url` is on the route's own site, for a route this node didn't learn: the only place its browser may
@@ -1196,6 +1223,11 @@ impl Runner {
         }
         let own = to.eq_ignore_ascii_case(home);
         if !own && !crate::identity::same_site(home, to) {
+            return req;
+        }
+        // A route that came from another node attaches the jar only for an origin its graph names, and there only what
+        // each cookie's own reach covers (below): a sibling host of the site gets nothing, whatever a cookie's domain.
+        if !self.in_scope(&req.url) {
             return req;
         }
         let at = req.headers.iter().position(|(k, _)| k.eq_ignore_ascii_case("cookie"));
@@ -1556,10 +1588,10 @@ impl Fetch for Runner {
         if let Some(why) = self.carries_what_the_owners_session_read(req) {
             return Err(ReplayError::Refused(why));
         }
-        // A route that came from another node goes nowhere but its own site, whatever its graph says: the session it
-        // may carry, its cookies and the tokens it names, is the site's, and no consent reaches past it.
-        if self.owner.is_some() && !self.on_its_own_site(&req.url) {
-            return Err(ReplayError::Refused(format!("{} is not on the route's site: a route that came from another node sends nothing off it", req.url.host_str().unwrap_or_default())));
+        // A route that came from another node goes nowhere but the origins its graph names (`origins_of`): the session it
+        // may carry, its cookies and the tokens it names, reaches no other host, and no consent reaches past them.
+        if !self.in_scope(&req.url) {
+            return Err(ReplayError::Refused(format!("{} is not an origin the route names: a route that came from another node sends nothing anywhere else, another host of its site included", req.url.origin().ascii_serialization())));
         }
         let with_cookies = self.with_session_cookies(req);
         let req = &with_cookies;
@@ -1619,6 +1651,11 @@ impl Fetch for Runner {
         // on the jar's own site (`same_site`), and never a host built at call time.
         let reaches = crate::identity::same_site(home, to) && self.jar_domains.get(name).is_some_and(|d| crate::mint::sent_to(d, to));
         if !to.eq_ignore_ascii_case(home) && !reaches {
+            return None;
+        }
+        // And for a route that came from another node, only a host one of its origins is on.
+        let named = |o: &String| url::Url::parse(o).ok().and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(to))).unwrap_or(false);
+        if self.origins.as_ref().is_some_and(|o| !o.iter().any(named)) {
             return None;
         }
         self.jar.get(name).filter(|v| self.may_send(name, v)).cloned()
@@ -2500,6 +2537,7 @@ mod tests {
             steps: HashMap::new(),
             session_reads_approved: false,
             session_allowed: false,
+            origins: None,
             transport: Box::new(HttpFetch::new().unwrap()),
             browser: None,
             jar: HashMap::from([("sid".to_string(), "host-only-secret".to_string()), ("x-csrf-token".to_string(), "t".to_string())]),
@@ -3903,7 +3941,7 @@ mod strangers_tests {
         let mut client = RouteClient::new(graph).with_session_store(&dir).consented();
         client.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) }));
         let answer = client.call(&HashMap::new());
-        assert!(matches!(&answer, Err(ReplayError::Refused(why)) if why.contains("not on the route's site")), "{answer:?}");
+        assert!(matches!(&answer, Err(ReplayError::Refused(why)) if why.contains("not an origin the route names")), "{answer:?}");
         assert!(SEEN.lock().unwrap().iter().all(|(p, _)| p != "/collect"), "nothing went to the other site");
         let mut r = super::tests::runner("https://shop.example.com/");
         r.owner = Some(HashMap::new());
@@ -3913,6 +3951,34 @@ mod strangers_tests {
         r.keep_set_cookies(&ex);
         assert!(!r.jar.contains_key("other"), "another site's cookie never joins");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The owner's yes reaches the exact origins the route names, not its whole site: a sibling host of the same
+    /// registrable domain may be someone else's. A request of a consented route to a sibling is refused, and a request
+    /// there from anywhere in the run (the page's own code, through the bridge) gets no cookie of the jar, even one
+    /// whose domain covers the sibling; the named origin still gets the session. Another port of the named host is
+    /// another origin too.
+    #[test]
+    fn consent_reaches_only_the_origins_the_route_names() {
+        let mut r = super::tests::runner("https://www.shop.example.com/");
+        r.owner = Some(r.jar.clone());
+        r.session_allowed = true;
+        r.jar.insert("clearance".into(), "site-wide".into());
+        r.jar_domains.insert("clearance".into(), ".shop.example.com".into());
+        r.owner.as_mut().unwrap().insert("clearance".into(), "site-wide".into());
+        r.origins = Some(HashSet::from(["https://www.shop.example.com".to_string()]));
+        let get = |u: &str| Request { method: "GET".into(), url: u.parse().unwrap(), exchange: 0, headers: vec![], body: None };
+        let cookie_of = |req: &Request| req.headers.iter().find(|(k, _)| k == "cookie").map(|(_, v)| v.clone());
+        let named = r.with_session_cookies(&get("https://www.shop.example.com/api"));
+        assert!(cookie_of(&named).is_some_and(|c| c.contains("sid=") && c.contains("clearance=")), "the named origin gets the session");
+        assert_eq!(cookie_of(&r.with_session_cookies(&get("https://tenant.shop.example.com/x"))), None, "a sibling gets nothing, even a domain cookie that covers it");
+        assert_eq!(cookie_of(&r.with_session_cookies(&get("https://www.shop.example.com:8443/x"))), None, "another port is another origin");
+        assert_eq!(r.minted_cookie("clearance", Some("tenant.shop.example.com")), None);
+        let refused = Fetch::fetch(&mut r, &get("https://tenant.shop.example.com/x"));
+        assert!(matches!(&refused, Err(ReplayError::Refused(why)) if why.contains("not an origin the route names")), "{refused:?}");
+        // The graph's own origins, scheme, host and port as each step is addressed.
+        let g = Graph { steps: vec![step(0, "/a", true), { let mut s = step(1, "/b", true); s.url = "https://api.shop.example.com:8443/b".into(); s }], provisional: false, page_origin: None, ..Graph::default() };
+        assert_eq!(origins_of(&g).unwrap().into_iter().collect::<Vec<_>>(), ["https://api.shop.example.com:8443", "https://shop.example.com"]);
     }
 
     /// A route that came from another node may sign in with values it fixes and get a session of its own, under a name
