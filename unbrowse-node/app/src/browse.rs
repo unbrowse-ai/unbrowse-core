@@ -500,6 +500,21 @@ fn document_of(site: &str, tab: &str) -> Option<String> {
     said.get("document").and_then(|d| d.as_str()).filter(|d| !d.is_empty()).map(|d| format!("document:{d}"))
 }
 
+/// The document `tab` of `site`'s browser shows, as the browser names it, asked without waiting for the site's turn
+/// and never of a browser that isn't running.
+fn document_without_the_turn(site: &str, tab: &str) -> Option<String> {
+    if !running(site) {
+        return None;
+    }
+    let said = send_now(site, serde_json::json!({ "id": format!("document-{}", store::now()), "action": "document", "tab": tab }), ASK_WAIT).ok()?;
+    said.get("document").and_then(|d| d.as_str()).filter(|d| !d.is_empty()).map(|d| format!("document:{d}"))
+}
+
+/// The address `tab` of `site`'s browser is at, from the browser's own list of its tabs: empty when it can't say.
+fn address_without_the_turn(site: &str, tab: &str) -> String {
+    tab_info(site, tab).and_then(|t| t["url"].as_str().map(String::from)).unwrap_or_default()
+}
+
 /// The tabs of each site's browser an agent's script ran in, (site, tab), since they opened: a script can leave a
 /// listener behind that hears whatever the node types next (the page sees a field's value change), so no vault
 /// secret goes into such a tab until it is closed. Kept on disk with the holds (`restore_holds`), since a node's browsers
@@ -650,11 +665,13 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
     if !FILLED.locked().iter().any(|(s, ..)| s == site) && !PLACES.locked().iter().any(|p| p.site == site) && !in_doubt(site) {
         return Ok(());
     }
-    let ask = |what: &[&str]| run(site, Some(tab), what).ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     // The node's fills are held to the document they went into, which a fragment or pushState doesn't change; what
-    // the owner typed by hand, and a fill a browser couldn't name the document of, to the page's address.
-    let document = document_of(site, tab);
-    let now = ask(&["get", "url"]).unwrap_or_default();
+    // the owner typed by hand, and a fill a browser couldn't name the document of, to the page's address. Both are
+    // asked of the browser itself (its frame tree, its list of tabs), never of the page, without waiting for the site's
+    // turn (a caller may hold it) and never starting a browser: with none, the page can't be named and the check fails
+    // closed (`holds_at`).
+    let document = document_without_the_turn(site, tab);
+    let now = address_without_the_turn(site, tab);
     let holds = holds_at(site, document.as_deref(), &now);
     if holds {
         return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script and takes no picture here while it may still hold it: a script could read it, and a picture shows it. Submit the form or open another page first".into());
@@ -680,10 +697,10 @@ fn no_read_where_nothing_hides(site: &str, tab: &str, args: &[String]) -> Result
     if !says_the_page(args) || !(in_doubt(site) || UNHEARD.locked().iter().any(|p| p.site == site)) {
         return Ok(());
     }
-    let now = run(site, Some(tab), &["get", "url"]).ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let now = address_without_the_turn(site, tab);
     let places: Vec<Place> = UNHEARD.locked().iter().filter(|p| p.site == site).cloned().collect();
     let known = KNOWN.locked();
-    if unhidden_at(in_doubt(site), &places, &|name| known.iter().any(|(s, _, n)| s == site && n == name), document_of(site, tab).as_deref(), &now) {
+    if unhidden_at(in_doubt(site), &places, &|name| known.iter().any(|(s, _, n)| s == site && n == name), document_without_the_turn(site, tab).as_deref(), &now) {
         return Err("this page held a secret when the node restarted, and the node no longer has what it would hide from you, so it says nothing of this page: anything it read back could be that secret. Close it (close) and open the page again, or open another page".into());
     }
     Ok(())
@@ -775,6 +792,12 @@ pub fn owner_done_typing(site: &str) {
         drop(typing);
         save_holds();
     }
+}
+
+/// [`hold_secret`], for a test elsewhere in the node.
+#[cfg(test)]
+pub(crate) fn hold_secret_for_test(site: &str, secret: &str, name: &str, page: &str, at: &str) {
+    hold_secret(site, secret, name, page, at);
 }
 
 /// Holds `secret`, the vault's `name`, on `site`'s page `page` (a document's name or an address) at address `at`:
@@ -1320,39 +1343,15 @@ fn browsed(session: &str, site: &str) {
 /// it once no other session has a tab there.
 pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Result<String, String> {
     let (site, opened) = site_for(args, site, session)?;
-    if let Some(why) = tab_taken_from(&tab_of(session), args) {
-        return Err(why);
-    }
     // An ask on a site whose browser has gone has no page for the owner to act on: it would lock every agent out of
     // the site until it lapsed. Opening the page again ends it (the asker hears no_answer) and starts afresh.
     if args.first().is_some_and(|c| c == "open") && !crate::hands::held(&site) && cdp_of(&site).is_none() {
         crate::hands::answer(&site, crate::hands::Answer::NoAnswer);
     }
-    // The owner has the page: it is theirs until they give it back.
-    if let Some(why) = crate::hands::busy(&site) {
-        return Err(why);
-    }
-    let settings = store::load_settings();
-    if settings.paused {
-        return Err("the node is paused by its owner".into());
-    }
-    excluded(&settings, &site)?;
-    let tab = tab_of(session);
-    // A card in a page of the site, or one the owner is deciding on: the payment is theirs, and only what is proven
-    // to reach no page goes, from any session, the node's own heal included (`card_gate`).
-    if let Some(answer) = card_gate(&site, &tab, args)? {
+    if let Some(answer) = page_policy(&site, session, args)? {
         return Ok(answer);
     }
-    // The script's mark goes on before the holds are read, and a fill holds the page before it reads the marks
-    // (`held_then_typed`), so of a script and a fill sent at once one always sees the other: never a script that ran
-    // beside a secret typed after its check (external security review round 4, on #223).
-    let marked = runs_script(args) && mark_scripted(&site, &tab);
-    if let Err(e) = no_script_near_a_login(&site, &tab, args).and_then(|_| no_script_near_a_passkey(&site, args)).and_then(|_| no_read_where_nothing_hides(&site, &tab, args)) {
-        if marked {
-            unmark_scripted(&site, &tab);
-        }
-        return Err(e);
-    }
+    let tab = tab_of(session);
     if let Some(u) = &opened {
         runs_in(&sockets(), &site, &store::profile_dir(u.host_str().unwrap_or_default()));
         // The page it is on, for the learner: its log grows with every answer the page loads, and the part of it a
@@ -1680,15 +1679,24 @@ fn card_gate(site: &str, tab: &str, args: &[String]) -> Result<Option<String>, S
     }
 }
 
-/// The rules every agent command crosses before it reaches a page of `site`, for a command that drives the page by
-/// another way than [`act`] (the challenge tool's own clicks, keys and pictures): the session's tab is still its own,
-/// the owner hasn't taken the page, the node isn't paused, the site isn't excluded, and where a card sits only what
-/// [`card_safe`] names goes (a picture of the page is a read of it, and is refused there as any read is). `args` is the
-/// command as `act` would have it, so one rule decides for both.
-pub(crate) fn may_drive_the_page(site: &str, session: &str, args: &[String]) -> Result<(), String> {
-    if let Some(why) = tab_taken_from(&tab_of(session), args) {
+/// The one page policy every agent read and step on a page crosses: `unbrowse_browse` (`act`) and the challenge tool
+/// call this same function, so no path to a page has a list of its own. In order:
+/// - the tab is the session's own (`tab_taken_from`), the owner doesn't have the page (`hands::busy`), the node isn't
+///   paused, and the site isn't excluded;
+/// - a card checkout: on a held site only what [`card_safe`] names, and while any checkout waits only reads elsewhere
+///   (`card_gate`); a node-answered url or title comes back as `Ok(Some(answer))`;
+/// - a secret: no agent script and no picture where a secret the node filled or the owner typed may sit
+///   (`no_script_near_a_login`, `holds_at`), none near a passkey ceremony (`no_script_near_a_passkey`), and nothing
+///   read back from a page holding a secret the node can no longer hide (`no_read_where_nothing_hides`). A script's
+///   mark goes on before the holds are read, and comes off again when it is refused.
+///
+/// `Ok(None)`: the command may go to the page. What it reads back is the caller's to scrub ([`unsaid`]).
+pub(crate) fn page_policy(site: &str, session: &str, args: &[String]) -> Result<Option<String>, String> {
+    let tab = tab_of(session);
+    if let Some(why) = tab_taken_from(&tab, args) {
         return Err(why);
     }
+    // The owner has the page: it is theirs until they give it back.
     if let Some(why) = crate::hands::busy(site) {
         return Err(why);
     }
@@ -1697,7 +1705,28 @@ pub(crate) fn may_drive_the_page(site: &str, session: &str, args: &[String]) -> 
         return Err("the node is paused by its owner".into());
     }
     excluded(&settings, site)?;
-    refuse_where_a_card_sits(site, args)
+    // A card in a page of the site, or one the owner is deciding on: the payment is theirs, and only what is proven
+    // to reach no page goes, from any session, the node's own heal included (`card_gate`).
+    if let Some(answer) = card_gate(site, &tab, args)? {
+        return Ok(Some(answer));
+    }
+    // The script's mark goes on before the holds are read, and a fill holds the page before it reads the marks
+    // (`held_then_typed`), so of a script and a fill sent at once one always sees the other: never a script that ran
+    // beside a secret typed after its check (external security review round 4, on #223).
+    let marked = runs_script(args) && mark_scripted(site, &tab);
+    if let Err(e) = no_script_near_a_login(site, &tab, args).and_then(|_| no_script_near_a_passkey(site, args)).and_then(|_| no_read_where_nothing_hides(site, &tab, args)) {
+        if marked {
+            unmark_scripted(site, &tab);
+        }
+        return Err(e);
+    }
+    Ok(None)
+}
+
+/// `text` read from `site`'s pages with every secret the node filled there, or the owner typed, or the vault holds
+/// for the site, said as its name ([`unsaid`]): what any reply carrying a page's words says.
+pub(crate) fn scrubbed(site: &str, text: String) -> String {
+    unsaid(site, text)
 }
 
 /// Refuses, before anything else runs, a command [`card_gate`] would refuse on `site`: the caller does nothing of its
