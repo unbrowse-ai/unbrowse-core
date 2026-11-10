@@ -69,16 +69,15 @@ pub const Net = struct {
         n.port.store(parsed.value.api_port, .release);
     }
 
-    /// "Bearer <token>" into `buf`, read fresh each time (the node writes a new
+    /// The owner's token into `buf`, read fresh each time (the node writes a new
     /// token every start), and only once what listens on the port has proved
-    /// it is the node holding that token (`proven`): a process that took the
-    /// port while the node was away gets neither the token nor a hearing.
-    fn bearer(n: *Net, buf: []u8) Auth {
+    /// it is the node holding that token (`proven`). The token itself never
+    /// goes over the wire: each request is signed with it (`Signed`), so a
+    /// process that took or relays the port keeps nothing it can use again.
+    fn owner(n: *Net, buf: []u8) Auth {
         var pbuf: [512]u8 = undefined;
         const path = std.fmt.bufPrint(&pbuf, "{s}/owner.token", .{n.dir}) catch return .no_token;
-        var tbuf: [256]u8 = undefined;
-        defer std.crypto.secureZero(u8, &tbuf);
-        const raw = std.Io.Dir.cwd().readFile(n.io, path, &tbuf) catch return .no_token;
+        const raw = std.Io.Dir.cwd().readFile(n.io, path, buf) catch return .no_token;
         const token = std.mem.trim(u8, raw, " \r\n\t");
         if (token.len == 0) return .no_token;
         switch (n.proven(token)) {
@@ -86,7 +85,7 @@ pub const Net = struct {
             .no => return .unproven,
             .unreached => return .unreached,
         }
-        return .{ .ok = std.fmt.bufPrint(buf, "Bearer {s}", .{token}) catch return .no_token };
+        return .{ .ok = token };
     }
 
     /// Asks what listens on the node's port to answer a fresh challenge with
@@ -135,58 +134,85 @@ pub const Net = struct {
                     continue;
                 },
                 error.Failed => return .{ .status = 0, .unread = true, .body = @constCast("The node's answer couldn't be read.") },
+                // Something answered that the node didn't sign: nothing of it reaches the owner.
+                error.NotTheNodes => return .{ .status = 401, .body = @constCast(unproven_text) },
             };
             n.up();
             return r;
         }
     }
 
-    fn postOnce(n: *Net, a: std.mem.Allocator, cmd: []const u8, body: []const u8) error{ Unreachable, Failed }!Reply {
-        var ubuf: [256]u8 = undefined;
+    fn postOnce(n: *Net, a: std.mem.Allocator, cmd: []const u8, body: []const u8) error{ Unreachable, Failed, NotTheNodes }!Reply {
         var pbuf: [128]u8 = undefined;
         const path = std.fmt.bufPrint(&pbuf, "/owner/{s}", .{cmd}) catch return error.Failed;
-        var abuf: [300]u8 = undefined;
-        defer std.crypto.secureZero(u8, &abuf);
-        const auth = switch (n.bearer(&abuf)) {
-            .ok => |auth| auth,
+        var tbuf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &tbuf);
+        const token = switch (n.owner(&tbuf)) {
+            .ok => |t| t,
             .no_token, .unreached => return error.Unreachable,
             // Something answers that isn't the node: no command, and nothing of what it says, reaches the owner.
             .unproven => return .{ .status = 401, .body = @constCast(unproven_text) },
         };
-        var out: std.Io.Writer.Allocating = .init(a);
-        const res = n.client.fetch(.{
-            .location = .{ .url = n.url(&ubuf, path) },
-            .method = .POST,
-            .payload = body,
-            .response_writer = &out.writer,
-            .headers = .{ .content_type = .{ .override = "application/json" }, .authorization = .{ .override = auth } },
+        return n.exchange(a, .POST, path, body, token);
+    }
+
+    /// One signed request, and its answer only if the node signed it for this
+    /// request. Only a refused connection is `Unreachable`, so the caller tries
+    /// again: a command that reached the node (a faucet, a payment) must never
+    /// run twice.
+    fn exchange(n: *Net, a: std.mem.Allocator, method: std.http.Method, path: []const u8, body: ?[]const u8, token: []const u8) error{ Unreachable, Failed, NotTheNodes }!Reply {
+        var ubuf: [256]u8 = undefined;
+        const uri = std.Uri.parse(n.url(&ubuf, path)) catch return error.Failed;
+        var s: Signed = undefined;
+        s.init(n.io, token, @tagName(method), path, body orelse "", std.Io.Clock.real.now(n.io).toSeconds());
+        const headers = s.headers();
+        var req = n.client.request(method, uri, .{
+            .keep_alive = false,
+            .redirect_behavior = .unhandled,
+            .headers = .{ .content_type = if (body != null) .{ .override = "application/json" } else .default, .accept_encoding = .omit },
+            .extra_headers = &headers,
         }) catch |e| return switch (e) {
-            // Only a refused connection is retried: a command that reached the
-            // node (a faucet, a payment) must never run twice.
             error.ConnectionRefused => error.Unreachable,
             else => error.Failed,
         };
-        return .{ .status = @intFromEnum(res.status), .body = out.written() };
+        defer req.deinit();
+        if (body) |b| {
+            req.transfer_encoding = .{ .content_length = b.len };
+            var bw = req.sendBodyUnflushed(&.{}) catch return error.Failed;
+            bw.writer.writeAll(b) catch return error.Failed;
+            bw.end() catch return error.Failed;
+            req.connection.?.flush() catch return error.Failed;
+        } else {
+            req.sendBodiless() catch return error.Failed;
+        }
+        var response = req.receiveHead(&.{}) catch return error.Failed;
+        // Read before the body: the head's strings go once its reader starts.
+        var theirs: [64]u8 = @splat(0);
+        var it = response.head.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "x-unbrowse-reply") and h.value.len == 64) @memcpy(&theirs, h.value);
+        }
+        const status: u16 = @intFromEnum(response.head.status);
+        var out: std.Io.Writer.Allocating = .init(a);
+        var transfer: [64]u8 = undefined;
+        const reader = response.reader(&transfer);
+        _ = reader.streamRemaining(&out.writer) catch return error.Failed;
+        const got = out.written();
+        const hash = bodyHash(got);
+        if (!std.crypto.timing_safe.eql([64]u8, replyMac(token, status, &hash, &s.nonce), theirs)) return error.NotTheNodes;
+        return .{ .status = status, .body = got };
     }
 
     /// A GET of `path` (a walk's picture): its body owned by `a`. Never starts
-    /// the node; status 0 when it can't be reached.
+    /// the node; status 0 when it can't be reached, or what answered isn't it.
     pub fn get(n: *Net, a: std.mem.Allocator, path: []const u8) Reply {
-        var ubuf: [256]u8 = undefined;
-        var abuf: [300]u8 = undefined;
-        defer std.crypto.secureZero(u8, &abuf);
-        const auth = switch (n.bearer(&abuf)) {
-            .ok => |auth| auth,
+        var tbuf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &tbuf);
+        const token = switch (n.owner(&tbuf)) {
+            .ok => |t| t,
             else => return .{ .status = 0, .body = &.{} },
         };
-        var out: std.Io.Writer.Allocating = .init(a);
-        const res = n.client.fetch(.{
-            .location = .{ .url = n.url(&ubuf, path) },
-            .method = .GET,
-            .response_writer = &out.writer,
-            .headers = .{ .authorization = .{ .override = auth } },
-        }) catch return .{ .status = 0, .body = &.{} };
-        return .{ .status = @intFromEnum(res.status), .body = out.written() };
+        return n.exchange(a, .GET, path, null, token) catch .{ .status = 0, .body = &.{} };
     }
 
     /// The node answered: it is up, and, if the window never started one,
@@ -254,41 +280,62 @@ pub const Net = struct {
 
     fn stream(n: *Net, ctx: *anyopaque, on: *const fn (ctx: *anyopaque, name: []const u8, data: []const u8) void) !Line {
         var ubuf: [256]u8 = undefined;
-        var abuf: [300]u8 = undefined;
-        defer std.crypto.secureZero(u8, &abuf);
-        const auth = switch (n.bearer(&abuf)) {
-            .ok => |auth| auth,
+        var tbuf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &tbuf);
+        const token = switch (n.owner(&tbuf)) {
+            .ok => |t| t,
             .no_token, .unreached => return .unreached,
             // Something holds the port and can't prove it is the node: it is never shown, and no node is started to
             // fight it for the port.
             .unproven => return .refused,
         };
         const uri = try std.Uri.parse(n.url(&ubuf, "/owner/events"));
+        var s: Signed = undefined;
+        s.init(n.io, token, "GET", "/owner/events", "", std.Io.Clock.real.now(n.io).toSeconds());
+        const signed = s.headers();
         var req = try n.client.request(.GET, uri, .{
             .keep_alive = false,
             .redirect_behavior = .unhandled,
-            .headers = .{ .authorization = .{ .override = auth }, .accept_encoding = .omit },
-            .extra_headers = &.{.{ .name = "accept", .value = "text/event-stream" }},
+            .headers = .{ .accept_encoding = .omit },
+            .extra_headers = &(.{std.http.Header{ .name = "accept", .value = "text/event-stream" }} ++ signed),
         });
         defer req.deinit();
         try req.sendBodiless();
         var response = try req.receiveHead(&.{});
         if (response.head.status != .ok) return .refused;
+        var theirs: [64]u8 = @splat(0);
+        var it = response.head.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "x-unbrowse-reply") and h.value.len == 64) @memcpy(&theirs, h.value);
+        }
+        // A stream the node didn't open for this request is never shown.
+        if (!std.crypto.timing_safe.eql([64]u8, replyMac(token, 200, "event-stream", &s.nonce), theirs)) return .refused;
         n.up();
         on(ctx, "open", "");
-        var tbuf: [64 * 1024]u8 = undefined;
-        const r = response.reader(&tbuf);
+        var tb: [64 * 1024]u8 = undefined;
+        const r = response.reader(&tb);
         var name: [64]u8 = undefined;
         var name_len: usize = 0;
+        var id: [96]u8 = undefined;
+        var id_len: usize = 0;
+        var seq: u64 = 0;
         var data: std.ArrayList(u8) = .empty;
         defer data.deinit(n.gpa);
         while (true) {
             const raw = (r.takeDelimiter('\n') catch break) orelse break;
             const line = std.mem.trimEnd(u8, raw, "\r");
             if (line.len == 0) {
-                if (data.items.len > 0 or name_len > 0) on(ctx, if (name_len > 0) name[0..name_len] else "message", data.items);
+                if (data.items.len > 0 or name_len > 0) {
+                    const event = if (name_len > 0) name[0..name_len] else "message";
+                    // Each event says its place and carries the node's signature: one added, moved or changed on the
+                    // way ends the stream, and none of it is shown.
+                    if (!eventHolds(token, &s.nonce, seq, event, data.items, id[0..id_len])) return .refused;
+                    seq += 1;
+                    on(ctx, event, data.items);
+                }
                 data.clearRetainingCapacity();
                 name_len = 0;
+                id_len = 0;
             } else if (line[0] == ':') {
                 // A keep-alive comment.
             } else if (field(line, "event")) |v| {
@@ -297,6 +344,9 @@ pub const Net = struct {
             } else if (field(line, "data")) |v| {
                 if (data.items.len > 0) data.append(n.gpa, '\n') catch {};
                 data.appendSlice(n.gpa, v) catch {};
+            } else if (field(line, "id")) |v| {
+                id_len = @min(v.len, id.len);
+                @memcpy(id[0..id_len], v[0..id_len]);
             }
         }
         return .ended;
@@ -304,6 +354,79 @@ pub const Net = struct {
 };
 
 const Auth = union(enum) { ok: []const u8, no_token, unproven, unreached };
+
+/// A request signed with a token that never leaves the window (`unbrowse_core::signed`): the token named by its key,
+/// and an HMAC-SHA256 keyed by it over the method, the path with its query, the body's SHA-256, the time and a fresh
+/// nonce. The node takes each nonce once.
+const Signed = struct {
+    key: [64]u8,
+    time: [20]u8,
+    time_len: usize,
+    nonce: [32]u8,
+    sig: [64]u8,
+
+    fn init(s: *Signed, io: std.Io, token: []const u8, method: []const u8, target: []const u8, body: []const u8, now: i64) void {
+        var raw: [16]u8 = undefined;
+        io.randomSecure(&raw) catch io.random(&raw);
+        s.nonce = std.fmt.bytesToHex(raw, .lower);
+        s.key = std.fmt.bytesToHex(tokenKey(token), .lower);
+        s.time_len = (std.fmt.bufPrint(&s.time, "{d}", .{now}) catch unreachable).len;
+        s.sig = requestMac(token, method, target, body, s.time[0..s.time_len], &s.nonce);
+    }
+
+    fn headers(s: *const Signed) [4]std.http.Header {
+        return .{
+            .{ .name = "x-unbrowse-key", .value = &s.key },
+            .{ .name = "x-unbrowse-time", .value = s.time[0..s.time_len] },
+            .{ .name = "x-unbrowse-nonce", .value = &s.nonce },
+            .{ .name = "x-unbrowse-signature", .value = &s.sig },
+        };
+    }
+};
+
+fn mac(token: []const u8, parts: []const []const u8) [64]u8 {
+    const H = std.crypto.auth.hmac.sha2.HmacSha256;
+    var h = H.init(token);
+    for (parts, 0..) |p, i| {
+        if (i > 0) h.update("\n");
+        h.update(p);
+    }
+    var out: [H.mac_length]u8 = undefined;
+    h.final(&out);
+    return std.fmt.bytesToHex(out, .lower);
+}
+
+/// SHA-256 of a body, hex: what the signatures carry in its place.
+pub fn bodyHash(body: []const u8) [64]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(body, &out, .{});
+    return std.fmt.bytesToHex(out, .lower);
+}
+
+pub fn requestMac(token: []const u8, method: []const u8, target: []const u8, body: []const u8, time: []const u8, nonce: []const u8) [64]u8 {
+    var up: [16]u8 = undefined;
+    const m = std.ascii.upperString(up[0..@min(method.len, up.len)], method[0..@min(method.len, up.len)]);
+    return mac(token, &.{ "unbrowse/request/v1", m, target, &bodyHash(body), time, nonce });
+}
+
+pub fn replyMac(token: []const u8, status: u16, hash: []const u8, nonce: []const u8) [64]u8 {
+    var sb: [8]u8 = undefined;
+    return mac(token, &.{ "unbrowse/reply/v1", std.fmt.bufPrint(&sb, "{d}", .{status}) catch unreachable, hash, nonce });
+}
+
+pub fn eventMac(token: []const u8, nonce: []const u8, seq: u64, name: []const u8, data: []const u8) [64]u8 {
+    var sb: [24]u8 = undefined;
+    return mac(token, &.{ "unbrowse/event/v1", nonce, std.fmt.bufPrint(&sb, "{d}", .{seq}) catch unreachable, name, data });
+}
+
+/// Whether an event's `id` (`<place>.<signature>`) is the node's for event `seq` of the stream that answered `nonce`.
+pub fn eventHolds(token: []const u8, nonce: []const u8, seq: u64, name: []const u8, data: []const u8, id: []const u8) bool {
+    const dot = std.mem.indexOfScalar(u8, id, '.') orelse return false;
+    const place = std.fmt.parseInt(u64, id[0..dot], 10) catch return false;
+    const sig = id[dot + 1 ..];
+    if (place != seq or sig.len != 64) return false;
+    return std.crypto.timing_safe.eql([64]u8, eventMac(token, nonce, seq, name, data), sig[0..64].*);
+}
 const Proof = enum { yes, no, unreached };
 
 const unproven_text = "What answers on the node's port couldn't prove it is your node, so the window sent it nothing. Quit whatever else is using that port, then restart Unbrowse.";
@@ -424,4 +547,22 @@ test "the window refuses a node that cannot prove the owner token" {
     try std.testing.expect(!answerHolds(gpa, try std.fmt.bufPrint(&bad, "{{\"owner\":\"{s}\"}}", .{other}), &want));
     try std.testing.expect(!answerHolds(gpa, "not json", &want));
     try std.testing.expect(!answerHolds(gpa, "{\"agents\":[1]}", &want));
+}
+
+test "the window signs as the node checks, and takes only what the node signed" {
+    // The node's own vectors (unbrowse_core::signed), worked out apart from this code.
+    const t = "unb_000000000000000000000000000000000000000000000000";
+    const n = "00112233445566778899aabbccddeeff";
+    try std.testing.expectEqualStrings("c53f2772abecdc66ce6f5a06a0daa76835cd07be70669fa447188b9e93472784", &requestMac(t, "post", "/v1/do?x=1", "{\"goal\":\"g\"}", "1700000000", n));
+    try std.testing.expectEqualStrings("e10b3b799411ad8e80d1811eabe612c092eabc800287749a5f2afbb03b3cb35d", &replyMac(t, 200, &bodyHash("{}"), n));
+    const ev = eventMac(t, n, 0, "walk", "{}");
+    try std.testing.expectEqualStrings("b6f79d64e0d4bfc35cb04732c0d84ede9d24e945ea2af522a67f11b15128b3fa", &ev);
+    var id: [80]u8 = undefined;
+    const good = try std.fmt.bufPrint(&id, "0.{s}", .{ev});
+    try std.testing.expect(eventHolds(t, n, 0, "walk", "{}", good));
+    // Out of place, changed, or not signed: not the node's.
+    try std.testing.expect(!eventHolds(t, n, 1, "walk", "{}", good));
+    try std.testing.expect(!eventHolds(t, n, 0, "walk", "{\"forged\":1}", good));
+    try std.testing.expect(!eventHolds(t, n, 0, "walk", "{}", ""));
+    try std.testing.expect(!eventHolds(t, n, 0, "walk", "{}", "0.zz"));
 }

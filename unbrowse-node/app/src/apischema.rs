@@ -497,7 +497,7 @@ pub fn settings(taking: bool) -> Value {
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "serve_kept": yes, "auto_update": yes, "fetch_browser": yes, "headless_only": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "auto_stake_unb": num, "check_budget_usdc": num,
-        "gas_reserve_usdc": num, "max_gas_price_gwei": num, "gas_budget_usdc_per_day": num, "claim_gas_share": num, "witness": yes, "bounty_auto": yes, "keep_card_codes": yes
+        "gas_reserve_usdc": num, "max_gas_price_gwei": num, "gas_budget_usdc_per_day": num, "claim_gas_share": num, "witness": yes, "bounty_auto": yes, "keep_card_codes": yes, "accept_bearer": yes
     });
     if taking {
         return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);

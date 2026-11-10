@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import socket
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import warnings
@@ -12,6 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from . import _generated as wire
 from ._proof import answer_holds, node_proof, port_of, token_key
+from ._signed import STREAM, answer_is_the_nodes, body_hash, sign_request
 from ._generated import primitive_request
 from .browser import Browser
 from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, JudgeResult, LinkPreview, Login, PagesResult, ReportResult, Route, Whoami
@@ -557,19 +560,20 @@ class UnbrowseNode:
         return BrowseReply.of(self._primitive("unbrowse_browse", dict(browse), timeout=timeout))
 
     def mcp_server(self) -> Dict[str, Any]:
-        """The node as an MCP server (Streamable HTTP), for agent frameworks that take one.
+        """The node as an MCP server, for agent frameworks that take one: ``unbrowse mcp`` over stdio.
 
-        Tools ``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search``, ``unbrowse_call`` and ``unbrowse_report``.
-        Carries the token: keep it out of logs.
-        The node is asked to prove itself first, so the token is handed out only for the node it is for. The framework
-        connects later without that check: hand it the config just before it connects.
+        Tools ``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search``, ``unbrowse_call`` and ``unbrowse_report``. The
+        bridge signs each message with the token, so the framework never sends the token, and a process that took or
+        relays the node's address never sees it. The config carries the token in the bridge's environment: keep it out
+        of logs.
         """
         self._ensure_started()
         token = self._token
         if not token:
             raise error_for("no agent token: pass token= or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized")
         prove_node(self.base_url, token, self.timeout)
-        return {"type": "http", "url": f"{self.base_url}/mcp", "headers": {"Authorization": f"Bearer {token}"}}
+        # ``unbrowse mcp`` signs each message with the token: the framework never sends it over a transport of its own.
+        return {"type": "stdio", "command": "unbrowse", "args": ["mcp"], "env": {"UNBROWSE_NODE": self.base_url, "UNBROWSE_AGENT_TOKEN": token}}
 
 
 def prove_node(base_url: str, token: str, timeout: Optional[float]) -> None:
@@ -604,24 +608,38 @@ def prove_node(base_url: str, token: str, timeout: Optional[float]) -> None:
 
 
 def _send(base_url: str, token: Optional[str], method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float], raw: bool = False) -> Any:
-    """One request to the node: the answer as JSON, or with ``raw`` the open response itself (a stream, a picture),
-    which the caller closes. Without a token it goes unsigned, for a proxy in front of the node that signs it. With one,
-    the listener proves first that it is the node the token is for (``prove_node``), before every request."""
+    """One request to the node: the answer as JSON, or with ``raw`` the open response itself (a stream) or its bytes (a
+    picture), which the caller closes. Without a token it goes as it is, for a proxy in front of the node that adds what
+    it needs. With one, the listener proves first that it is the node the token is for (``prove_node``), so nothing a
+    request says goes to one that can't reach the node; the request is signed with the token, which is never sent
+    (``_signed``), and an answer is used only when the node signed it for this request."""
     if token:
         prove_node(base_url, token, timeout)
-    headers = {"authorization": f"Bearer {token}"} if token else {}
-    data = None
-    if body is not None:
+    url = f"{base_url}{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    headers: Dict[str, str] = {}
+    nonce = ""
+    if token:
+        parts = urllib.parse.urlsplit(url)
+        target = parts.path + (f"?{parts.query}" if parts.query else "")
+        headers, nonce = sign_request(token, method, target, data or b"")
+    if data is not None:
         headers["content-type"] = "application/json"
-        data = json.dumps(body).encode()
-    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         res = urllib.request.urlopen(req, timeout=timeout)
-        if raw:
+        streams = (res.headers.get("content-type") or "").startswith("text/event-stream")
+        if raw and streams:
+            if token and not answer_is_the_nodes(token, res.status, res.headers, STREAM, nonce):
+                res.close()
+                raise _not_the_nodes(base_url, res.status, "")
+            res.unbrowse_nonce = nonce  # type: ignore[attr-defined]
             return res
         with res:
-            text = res.read().decode("utf-8", "replace")
+            got = res.read()
+            status, answer_headers = res.status, res.headers
     except urllib.error.HTTPError as e:
+        # A refusal is said as a failure whether or not it is the node's, and nothing in it is acted on.
         text = e.read().decode("utf-8", "replace")
         parsed = _json(text)
         why = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), str) else (text or e.reason)
@@ -637,7 +655,21 @@ def _send(base_url: str, token: Optional[str], method: str, path: str, body: Opt
         raise error_for(f"the node didn't answer within {timeout} s", 0, "timeout") from None
     except ConnectionError as e:
         raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({e})", 0, "unreachable") from None
+    text = got.decode("utf-8", "replace")
+    if token and not answer_is_the_nodes(token, status, answer_headers, body_hash(got), nonce):
+        raise _not_the_nodes(base_url, status, text)
+    if raw:
+        return io.BytesIO(got)
     return _json(text)
+
+
+def _not_the_nodes(base_url: str, status: int, text: str) -> UnbrowseError:
+    said = f": {text[:200]}" if text else ""
+    return error_for(
+        f"what answered at {base_url} didn't sign its answer as the node this token is for does (status {status}{said}): nothing in it was used",
+        0,
+        "unreachable",
+    )
 
 
 def _json(text: str) -> Any:

@@ -25,6 +25,8 @@ STUB = f"""#!{sys.executable}
 import json, os, signal, sys, threading, time
 from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, {str(Path(__file__).resolve().parent.parent / "src")!r})
+sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
+from signed_fixture import Signing
 from unbrowse._proof import node_proof, token_key
 from http.server import BaseHTTPRequestHandler, HTTPServer
 home = os.environ["UNBROWSE_HOME"]
@@ -40,7 +42,8 @@ if sys.argv[1:3] == ["agent", "token"]:
     print(os.environ["STUB_TOKEN"])
     sys.exit(0)
 log("started " + os.environ.get("UNBROWSE_BROWSER", ""))
-class H(BaseHTTPRequestHandler):
+class H(Signing, BaseHTTPRequestHandler):
+    TOKENS = staticmethod(lambda: [os.environ["STUB_TOKEN"]])
     def do_GET(self):
         if self.path.startswith("/v1/node/proof"):
             q = parse_qs(urlparse(self.path).query)
@@ -135,15 +138,25 @@ class StartTest(unittest.TestCase):
         self.assertIn("stopped", (h / "stub.log").read_text())
         node.close()
 
-    def test_environment_selected_home_uses_that_nodes_key_instead_of_a_foreign_agent_token(self):
+    def test_a_named_agent_token_is_used_even_when_a_home_is_set(self):
+        from unbrowse import UnbrowseError
+
         port, h = free_port(), self.home("environment-home")
         names = ("UNBROWSE_HOME", "UNBROWSE_PORT", "UNBROWSE_AGENT_TOKEN", "STUB_TOKEN")
         old = {name: os.environ.get(name) for name in names}
         try:
-            os.environ.update({"UNBROWSE_HOME": str(h), "UNBROWSE_PORT": str(port), "UNBROWSE_AGENT_TOKEN": "foreign-token", "STUB_TOKEN": TOKEN})
+            # The caller named a narrow key of its own: a home in the environment never swaps in the node's first key.
+            os.environ.update({"UNBROWSE_HOME": str(h), "UNBROWSE_PORT": str(port), "UNBROWSE_AGENT_TOKEN": "a-narrow-key", "STUB_TOKEN": TOKEN})
             node = Unbrowse.start(program=self.program)
-            self.assertEqual(node.whoami().node, "stub")
+            with self.assertRaises(UnbrowseError) as e:
+                node.whoami()
+            self.assertEqual(e.exception.status, 401, "the named key is the one sent, and this node doesn't hold it")
             node.close()
+            # Named nothing: the node this process started gives its own key.
+            os.environ.pop("UNBROWSE_AGENT_TOKEN")
+            own = Unbrowse.start(program=self.program)
+            self.assertEqual(own.whoami().node, "stub")
+            own.close()
         finally:
             for name, value in old.items():
                 if value is None:
@@ -153,7 +166,11 @@ class StartTest(unittest.TestCase):
     def test_start_uses_a_node_that_is_running_already_and_close_leaves_it(self):
         port, h = free_port(), self.home("running")
         first = Unbrowse.start(program=self.program, home=h, port=port, env={"STUB_TOKEN": TOKEN})
-        with Unbrowse.start(program=self.program, home=h, port=port, env={"STUB_TOKEN": TOKEN}) as second:
+        # A node this process didn't start gives no key of its own: the caller names one.
+        with self.assertRaises(Exception) as e:
+            Unbrowse.start(program=self.program, home=h, port=port, env={"STUB_TOKEN": TOKEN})
+        self.assertIn("only a node this process starts gives its own key", str(e.exception))
+        with Unbrowse.start(program=self.program, home=h, port=port, token=TOKEN, env={"STUB_TOKEN": TOKEN}) as second:
             self.assertEqual(second.whoami().node, "stub")
         self.assertEqual((h / "stub.log").read_text().count("started"), 1, "only one node was started")
         self.assertTrue(answers(port), "a node the client didn't start keeps running")
@@ -205,7 +222,7 @@ class StartTest(unittest.TestCase):
     def test_a_client_whose_node_another_client_stopped_says_so_once_then_brings_its_own(self):
         port, h = free_port(), self.home("shared")
         opts = {"program": self.program, "home": h, "port": port, "env": {"STUB_TOKEN": TOKEN}}
-        first, second = Unbrowse.start(**opts), Unbrowse.start(**opts)
+        first, second = Unbrowse.start(**opts), Unbrowse.start(token=TOKEN, **opts)
         first.close()
         self.assertFalse(answers(port))
         with self.assertRaises(NodeConnectionError):  # answered as it failed, never sent twice

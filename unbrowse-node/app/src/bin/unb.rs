@@ -26,10 +26,18 @@
 //!                                           learns it afresh), what it really is, or which fields are the answer
 //!   unb connect [agent index]               register this node with Claude Code as agent `index` (default: the key the
 //!                                           node made itself), starting the node first if it isn't running
+//!   unb mcp                                 the node's MCP server over stdio, for an agent's MCP config: each message
+//!                                           goes to the node signed with the token, which never leaves this process
+//!
+//! Every request is signed with the agent's token (`unbrowse_core::signed`): the token never goes over the wire, and an
+//! answer is used only when the node signed it.
 
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
+
+#[path = "../signed_client.rs"]
+mod signed_client;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -41,6 +49,9 @@ fn main() -> ExitCode {
         eprintln!("set UNBROWSE_AGENT_TOKEN, or run `unbrowse connect`: add an agent in the Unbrowse app (Money, Agents) to get its setup");
         return ExitCode::from(2);
     };
+    if args.first().map(String::as_str) == Some("mcp") {
+        return mcp(&base, &token);
+    }
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
@@ -52,20 +63,112 @@ fn main() -> ExitCode {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    let res = match req {
-        Req::Get(path, None) => http.get(format!("{base}{path}")).bearer_auth(&token).send(),
-        Req::Get(path, Some(q)) => http.get(format!("{base}{path}")).query(&[("q", q)]).bearer_auth(&token).send(),
-        Req::Post(path, body) => http.post(format!("{base}{path}")).bearer_auth(&token).json(&body).send(),
-    };
-    match res.and_then(|r| r.json::<Value>()) {
+    match ask(&http, &base, &token, req) {
         Ok(v) => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             if v.get("error").is_some() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
         Err(e) => {
-            eprintln!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?");
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// One request to the node, signed with `token`, and the node's signed answer as JSON.
+fn ask(http: &reqwest::blocking::Client, base: &str, token: &str, req: Req) -> Result<Value, String> {
+    let (method, url, body) = match req {
+        Req::Get(path, None) => (reqwest::Method::GET, format!("{base}{path}"), None),
+        Req::Get(path, Some(q)) => {
+            let mut url = reqwest::Url::parse(&format!("{base}{path}")).map_err(|e| format!("UNBROWSE_NODE ({base}) isn't an address: {e}"))?;
+            url.query_pairs_mut().append_pair("q", &q);
+            (reqwest::Method::GET, url.to_string(), None)
+        }
+        Req::Post(path, body) => (reqwest::Method::POST, format!("{base}{path}"), Some(serde_json::to_vec(&body).map_err(|e| e.to_string())?)),
+    };
+    let answer = signed_client::send(http, method, &url, token, body.as_deref(), &[], None).map_err(|e| match e {
+        signed_client::Failed::Send(e) => format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?"),
+        signed_client::Failed::NotTheNodes(why) => why,
+    })?;
+    serde_json::from_slice(&answer.body).map_err(|e| format!("the node's answer didn't read: {e}"))
+}
+
+/// `unb mcp`: the node's MCP server (`/mcp`) over stdio, one JSON-RPC message a line, for an agent that starts its MCP
+/// servers as programs. Each message goes to the node signed with the token, after the node has proved itself to this
+/// token, and an answer goes back to the agent only when the node signed it. A request runs beside the others (a tool
+/// call can walk a page for minutes); `initialize` is waited for, since the session the node opens there goes with every
+/// message after it.
+fn mcp(base: &str, token: &str) -> ExitCode {
+    use std::io::{BufRead, Write};
+    use std::sync::{Arc, Mutex};
+    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let session: Arc<Mutex<Option<String>>> = Arc::default();
+    let mut running = Vec::new();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (http, base, token, out, session) = (http.clone(), base.to_string(), token.to_string(), out.clone(), session.clone());
+        let message: Value = match serde_json::from_str(&line) {
+            Ok(m) => m,
+            Err(_) => {
+                say(&out, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "not JSON" } }));
+                continue;
+            }
+        };
+        let opens = message.get("method").and_then(Value::as_str) == Some("initialize");
+        let relay = move || {
+            if let Some(answer) = mcp_one(&http, &base, &token, &message, &session) {
+                say(&out, &answer);
+            }
+        };
+        if opens {
+            relay();
+        } else {
+            running.push(std::thread::spawn(relay));
+        }
+    }
+    for r in running {
+        let _ = r.join();
+    }
+    let _ = std::io::stdout().flush();
+    ExitCode::SUCCESS
+}
+
+fn say(out: &std::sync::Mutex<std::io::Stdout>, message: &Value) {
+    use std::io::Write;
+    let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = writeln!(out, "{message}");
+    let _ = out.flush();
+}
+
+/// One MCP message relayed: the node's answer, the agent told why when there is none to give, or nothing for a
+/// notification.
+fn mcp_one(http: &reqwest::blocking::Client, base: &str, token: &str, message: &Value, session: &std::sync::Mutex<Option<String>>) -> Option<Value> {
+    let id = message.get("id").cloned().filter(|i| !i.is_null());
+    let refuse = |why: String| id.clone().map(|id| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32001, "message": why } }));
+    if let Err(e) = proven(http, base, token) {
+        return refuse(e);
+    }
+    let body = serde_json::to_vec(message).ok()?;
+    let held = session.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let extra: Vec<(&str, &str)> = held.as_deref().map(|s| vec![("mcp-session-id", s)]).unwrap_or_default();
+    let answer = match signed_client::send(http, reqwest::Method::POST, &format!("{base}/mcp"), token, Some(&body), &extra, None) {
+        Ok(a) => a,
+        Err(signed_client::Failed::Send(e)) => return refuse(format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?")),
+        Err(signed_client::Failed::NotTheNodes(why)) => return refuse(why),
+    };
+    if message.get("method").and_then(Value::as_str) == Some("initialize") {
+        if let Some(s) = answer.headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+            *session.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.to_string());
+        }
+    }
+    id.as_ref()?;
+    match serde_json::from_slice::<Value>(&answer.body) {
+        Ok(v) if !v.is_null() => Some(v),
+        _ => refuse(format!("the node answered {} with nothing to read", answer.status)),
     }
 }
 
@@ -289,24 +392,25 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let which = index.map(|i| format!("agent {i}")).unwrap_or_else(|| "your first agent".into());
-    match http.get(format!("{base}/v1/whoami")).bearer_auth(&token).send().and_then(|r| r.json::<Value>()) {
+    match ask(&http, base, &token, Req::Get("/v1/whoami".into(), None)) {
         Ok(v) if v.get("error").is_none() => eprintln!("{which} is live on the node: {}", v.get("agent").and_then(Value::as_str).unwrap_or("unnamed")),
         Ok(_) => {
             eprintln!("{which} isn't live on the node. The node makes your first agent itself; for another one, or one you removed, add an agent in the Unbrowse app (Money, Agents), then run this again.");
             return ExitCode::FAILURE;
         }
         Err(e) => {
-            eprintln!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?");
+            eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     }
     if let Some(said) = http.get(format!("{base}/v1/health")).send().and_then(|r| r.json::<Value>()).ok().as_ref().and_then(waiting_on_owner) {
         eprintln!("{said}");
     }
-    let status = std::process::Command::new("claude")
-        .args(["mcp", "add", "--scope", "user", "--transport", "http", "unbrowse", &format!("{base}/mcp"), "--header"])
-        .arg(format!("Authorization: Bearer {token}"))
-        .status();
+    // Claude Code starts `unb mcp`, which signs each message with the token: Claude never sends the token itself. An
+    // earlier `connect`'s entry (an HTTP server handed the token as a bearer header) is replaced.
+    let unb = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("unb"));
+    let _ = std::process::Command::new("claude").args(["mcp", "remove", "--scope", "user", "unbrowse"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    let status = std::process::Command::new("claude").args(claude_mcp_add(base, &token, &unb)).status();
     match status {
         Ok(s) if s.success() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
@@ -315,6 +419,19 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The arguments to `claude mcp add` that register this node: `unb mcp`, given the node's address and the agent's token
+/// in its environment, never an HTTP server Claude would hand the token to.
+fn claude_mcp_add(base: &str, token: &str, unb: &std::path::Path) -> Vec<String> {
+    let mut args: Vec<String> = ["mcp", "add", "--scope", "user", "unbrowse", "--env"].map(String::from).to_vec();
+    args.push(format!("UNBROWSE_NODE={base}"));
+    args.push("--env".into());
+    args.push(format!("UNBROWSE_AGENT_TOKEN={token}"));
+    args.push("--".into());
+    args.push(unb.display().to_string());
+    args.push("mcp".into());
+    args
 }
 
 /// What a node's health says it waits on its owner for, if it does: a machine set up with `unbrowse connect` alone may
@@ -462,6 +579,16 @@ mod tests {
         assert_eq!(waiting_on_owner(&health("waiting: this node stays off the peer network")), Some("this node stays off the peer network"));
         assert_eq!(waiting_on_owner(&health("joined")), None);
         assert_eq!(waiting_on_owner(&json!({})), None);
+    }
+
+    /// `connect` gives Claude Code `unb mcp` to start, never an HTTP server and a bearer header to send.
+    #[test]
+    fn connect_gives_claude_the_signing_bridge_never_a_bearer_header() {
+        let args = claude_mcp_add("http://127.0.0.1:7788", "unb_tok", std::path::Path::new("/opt/unb"));
+        assert_eq!(args.iter().rev().take(2).collect::<Vec<_>>(), [&"mcp".to_string(), &"/opt/unb".to_string()]);
+        let line = args.join(" ");
+        assert!(!line.contains("--transport") && !line.contains("Bearer") && !line.contains("/mcp"), "{line}");
+        assert!(line.contains("UNBROWSE_AGENT_TOKEN=unb_tok") && line.contains("UNBROWSE_NODE=http://127.0.0.1:7788"), "{line}");
     }
 
     #[test]

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { UnbrowseOwner, UnbrowseError, BadRequestError, BOUNTY_UNIT, checkBountyAmount } from "../dist/index.js";
 import { nodeAddress, nodePort, ownerToken } from "../dist/local.js";
 import { proofAnswer } from "./proof-fixture.mjs";
+import { signing } from "./signed-fixture.mjs";
 
 // The node's key waits on the Keychain until a test says it is unlocked.
 let keyLocked = true;
@@ -87,7 +88,7 @@ function bountyView(id) {
 }
 
 before(async () => {
-  server = http.createServer((req, res) => {
+  server = http.createServer(signing((req, res) => {
     const url = new URL(req.url, "http://x");
     let raw = "";
     req.on("data", (c) => (raw += c));
@@ -119,7 +120,7 @@ before(async () => {
         reply(res, status, { error });
       }
     });
-  });
+  }, () => [nodeToken]));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -359,6 +360,25 @@ test("events arrive by name, whole, however the stream is cut", async () => {
     ["call", { phase: "start", route: "hn-search" }],
     ["eye", { kind: "failed", walk: "w1", error: "x" }],
   ]);
+  stream.close();
+});
+
+test("an event the node didn't sign is never passed on, and the stream drops", async () => {
+  const errors = [];
+  const stream = owner().events({ onError: (e) => errors.push(e) });
+  const got = [];
+  let opened = 0;
+  stream.on("open", () => opened++);
+  stream.on("activity", (p) => got.push(p));
+  await until(() => opened === 1);
+  const s = streams[streams.length - 1];
+  s.write("event: activity\ndata: 1\n\n");
+  await until(() => got.length === 1);
+  // A process between the node and the window adds one of its own.
+  s.writeUnsigned("event: activity\ndata: 2\n\n");
+  await until(() => errors.length > 0);
+  assert.deepEqual(got, [1], "the added event never reached a listener");
+  assert.match(errors[0].message, /isn't the node's/);
   stream.close();
 });
 

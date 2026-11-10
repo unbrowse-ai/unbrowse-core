@@ -220,10 +220,27 @@ fn make(keys: &dyn KeyStore, name: &str, cap_usdc: f64, days: u64, port: u16, au
         note: Some(format!("cap {cap_usdc} USDC a day")),
     });
     let token = token_of(&root, &agent);
-    let setup = format!(
-        "# Claude Code (MCP):\nclaude mcp add --transport http unbrowse http://127.0.0.1:{port}/mcp --header \"Authorization: Bearer {token}\"\n\n# Any other agent, or the unb CLI:\nexport UNBROWSE_NODE=http://127.0.0.1:{port}\nexport UNBROWSE_AGENT_TOKEN={token}"
-    );
-    Ok((agent, setup))
+    Ok((agent, setup_for(port, &token, &unb_program())))
+}
+
+/// `unb` beside this program (the app bundle and the npm platform package keep them together), else the name on PATH.
+fn unb_program() -> String {
+    let name = if cfg!(windows) { "unb.exe" } else { "unb" };
+    std::env::current_exe()
+        .ok()
+        .and_then(|me| me.parent().map(|d| d.join(name)))
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// The setup an agent key is shown once. An MCP client is given `unb mcp` to start, which signs each request with the
+/// token: no setup hands the token to an HTTP MCP client, which would send it to whatever answers at the address.
+fn setup_for(port: u16, token: &str, unb: &str) -> String {
+    let unb = if unb.contains(' ') { format!("\"{unb}\"") } else { unb.to_string() };
+    format!(
+        "# Claude Code (MCP):\nclaude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:{port} --env UNBROWSE_AGENT_TOKEN={token} -- {unb} mcp\n\n# Any other agent, or the unb CLI:\nexport UNBROWSE_NODE=http://127.0.0.1:{port}\nexport UNBROWSE_AGENT_TOKEN={token}"
+    )
 }
 
 /// After a new root key went in: each key's address is what the new key makes, and nothing it was granted under the old
@@ -753,6 +770,8 @@ mod tests {
         let home = store::scratch_home("agents-reuse");
         let keys = keys();
         let (a, setup) = create(&keys, "first", 1.0, 30, 7788).unwrap();
+        assert!(!setup.contains("--transport") && !setup.contains("Bearer"), "no setup hands an MCP client a bearer token: {setup}");
+        assert!(setup.contains(" mcp\n"), "{setup}");
         let old = token(&keys, &a);
         assert!(setup.contains(&old));
         assert_eq!(by_token(&keys, &old).map(|x| x.index), Some(a.index));

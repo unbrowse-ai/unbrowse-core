@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from proof_fixture import proof_answer  # noqa: E402
+from signed_fixture import Signing  # noqa: E402
 
 from unbrowse import (  # noqa: E402
     AuthenticationError,
@@ -153,7 +154,9 @@ def answer(method, path, query, headers, body):
     return 404, {"error": "no such route: search, or say what you want with unbrowse_do"}
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(Signing, BaseHTTPRequestHandler):
+    TOKENS = staticmethod(lambda: [TOKEN, OLD_TOKEN])
+
     def _handle(self):
         proof = proof_answer(self.path, self.server.server_address[1], agents=(TOKEN, OLD_TOKEN))
         if proof is not None:
@@ -586,8 +589,9 @@ class ClientTest(unittest.TestCase):
         b.eval("await slow()", timeout_ms=120000)
         self.assertEqual(last()["body"]["do"], ["eval", "--timeout", "120000", "await slow()"])
 
-    def test_the_mcp_server_config_points_at_mcp_with_the_token(self):
-        self.assertEqual(self.node().mcp_server(), {"type": "http", "url": f"{self.base}/mcp", "headers": {"Authorization": f"Bearer {TOKEN}"}})
+    def test_the_mcp_server_config_starts_the_signing_bridge_never_hands_the_token_to_a_transport(self):
+        cfg = self.node().mcp_server()
+        self.assertEqual(cfg, {"type": "stdio", "command": "unbrowse", "args": ["mcp"], "env": {"UNBROWSE_NODE": self.base, "UNBROWSE_AGENT_TOKEN": TOKEN}})
 
 
 if __name__ == "__main__":
@@ -595,7 +599,7 @@ if __name__ == "__main__":
 
 
 class ProofTest(unittest.TestCase):
-    """A token goes only to a listener that proved it holds it: one that took the node's port while it was away never
+    """Nothing of a request goes to a listener that can't prove it is the node: one that took the node's port while it was away never
     sees it."""
 
     def impostor(self, answer_proof):
@@ -651,3 +655,89 @@ class ProofTest(unittest.TestCase):
         long = "stub-agent-token-with-a-long-tail-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789-more"
         self.assertEqual(node_proof(long, 54321, bytes(range(32))), "be38d7653dea6c428244eba22dea9582aca1bce53455685aaa6d62239c1c41f7")
         self.assertEqual(token_key("tok"), "0d7754b49bec69cd9f8059ca68ae6ccbe9c94d48193c7563570389509a9a4dd6")
+
+
+class SignedTest(unittest.TestCase):
+    """The token never leaves the client: each request is signed with it, and only the node's signed answer is used."""
+
+    def test_the_signatures_are_the_nodes_own_formula(self):
+        from unbrowse._signed import body_hash, event_mac, reply_mac, request_mac
+
+        t = "unb_000000000000000000000000000000000000000000000000"
+        n = "00112233445566778899aabbccddeeff"
+        self.assertEqual(request_mac(t, "post", "/v1/do?x=1", b'{"goal":"g"}', 1700000000, n), "c53f2772abecdc66ce6f5a06a0daa76835cd07be70669fa447188b9e93472784")
+        self.assertEqual(reply_mac(t, 200, body_hash(b"{}"), n), "e10b3b799411ad8e80d1811eabe612c092eabc800287749a5f2afbb03b3cb35d")
+        self.assertEqual(event_mac(t, n, 0, "walk", "{}"), "b6f79d64e0d4bfc35cb04732c0d84ede9d24e945ea2af522a67f11b15128b3fa")
+
+    def test_a_live_proxy_cannot_relay_node_proof_and_obtain_agent_token(self):
+        """A process holding an address the client dials relays everything to the real node, the proof first: the call
+        is answered, and it keeps nothing it can use again. What it saw carries no token; sent again, what it kept is
+        refused; an answer of its own isn't used."""
+        import http.client
+        from unbrowse import NodeConnectionError
+        from signed_fixture import Signing
+
+        class Real(Signing, BaseHTTPRequestHandler):
+            TOKENS = staticmethod(lambda: [TOKEN])
+
+            def do_GET(self):
+                # The node proves itself for the port it was dialed at, as one at the same port number on another
+                # address would.
+                port = int(self.headers["host"].rsplit(":", 1)[1])
+                out = proof_answer(self.path, port, agents=(TOKEN,)) or {"agent": "agent", "address": "0xabc", "node": "real"}
+                if not self.path.startswith("/v1/node/proof") and self.headers.get("authorization") != f"Bearer {TOKEN}":
+                    out = {"error": "unsigned"}
+                data = json.dumps(out).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        real = ThreadingHTTPServer(("127.0.0.1", 0), Real)
+        threading.Thread(target=real.serve_forever, daemon=True).start()
+        self.addCleanup(real.server_close)
+        self.addCleanup(real.shutdown)
+        heard, lie = [], {"on": False}
+
+        class Relay(BaseHTTPRequestHandler):
+            def do_GET(self):
+                headers = dict(self.headers.items())
+                heard.append({"path": self.path, "headers": headers})
+                c = http.client.HTTPConnection("127.0.0.1", real.server_address[1])
+                c.request("GET", self.path, headers=headers)
+                r = c.getresponse()
+                data = r.read()
+                if lie["on"] and not self.path.startswith("/v1/node/proof"):
+                    data = data.replace(b'"real"', b'"relayd"')
+                self.send_response(r.status)
+                for k, v in r.getheaders():
+                    if k.lower() not in ("content-length", "connection", "transfer-encoding", "server", "date"):
+                        self.send_header(k, v)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        relay = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        self.addCleanup(relay.server_close)
+        self.addCleanup(relay.shutdown)
+        client = UnbrowseNode(token=TOKEN, base_url=f"http://127.0.0.1:{relay.server_address[1]}")
+        self.assertEqual(client.whoami().node, "real", "relayed, the call is answered")
+        self.assertGreaterEqual(len(heard), 2, "the proof and the call both went through it")
+        self.assertNotIn(TOKEN, json.dumps(heard), "nothing it saw carries the token")
+        kept = next(h for h in heard if h["path"] == "/v1/whoami")
+        for path in ("/v1/whoami", "/v1/logins"):
+            c = http.client.HTTPConnection("127.0.0.1", real.server_address[1])
+            c.request("GET", path, headers=kept["headers"])
+            self.assertEqual(c.getresponse().status, 401, f"what it kept is spent ({path})")
+        lie["on"] = True
+        with self.assertRaises(NodeConnectionError) as e:
+            client.whoami()
+        self.assertIn("nothing in it was used", str(e.exception))

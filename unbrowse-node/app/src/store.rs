@@ -1051,6 +1051,13 @@ pub struct Settings {
     /// owner to type it. Turning it off forgets every kept code at once (`vault::set_keep_codes`).
     #[serde(default)]
     pub keep_card_codes: bool,
+    /// Whether the node takes an agent's or the owner's token sent as a plain bearer token, from a client that doesn't
+    /// sign its requests (`api/signed.rs`). A bearer token goes to whatever answers at the node's address, so a process
+    /// that took the port, or relays it, keeps the token. Off for a new install; on for a node upgraded from a release
+    /// before signed requests, whose agents were set up to send it (settings version 3), until the owner turns it off
+    /// (`unbrowse agent bearer off`).
+    #[serde(default)]
+    pub accept_bearer: bool,
 }
 
 fn claim_gas_share() -> f64 {
@@ -1335,6 +1342,7 @@ impl Default for Settings {
             witness: false,
             bounty_auto: false,
             keep_card_codes: false,
+            accept_bearer: false,
         }
     }
 }

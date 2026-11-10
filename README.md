@@ -111,7 +111,7 @@ token:
 
 ```bash
 # Claude Code
-claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
+claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 --env UNBROWSE_AGENT_TOKEN=<token> -- unb mcp   # unb mcp signs each request with the token, which never goes over the wire
 
 # Any other MCP client, or the CLI
 export UNBROWSE_NODE=http://127.0.0.1:7788

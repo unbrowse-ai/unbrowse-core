@@ -4,6 +4,8 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { nodeProof, tokenKey } from "unbrowse";
+// The node's signed door, as the SDK's own fake nodes have it.
+import { signing } from "../../../unbrowse-sdk/typescript/test/signed-fixture.mjs";
 import { readFileSync } from "node:fs";
 import plugin, { UnbrowseService, unbrowse, doAction, browseAction, searchAction, callAction, unbrowseProvider, unbrowseRoutesProvider } from "../dist/index.js";
 
@@ -62,7 +64,7 @@ function answer(req, body) {
 }
 
 before(async () => {
-  server = http.createServer((req, res) => {
+  server = http.createServer(signing((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
@@ -78,7 +80,7 @@ before(async () => {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(json));
     });
-  });
+  }, () => [TOKEN]));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${server.address().port}`;
 });

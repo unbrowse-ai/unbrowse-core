@@ -2,7 +2,7 @@
 # Connects Codex to the Unbrowse node without the plugin.
 #
 # - Adds the node's MCP server to $CODEX_HOME/config.toml (default ~/.codex/config.toml) as [mcp_servers.unbrowse]:
-#   `unbrowse mcp`, which sends the token only to a node that proves it holds it (npm install -g unbrowse puts it on PATH).
+#   `unbrowse mcp`, which signs each message with the token and never sends it (npm install -g unbrowse puts it on PATH).
 #   The file is only appended to. If it already names an unbrowse server, it is left alone.
 #   The token is never written: Codex reads it from UNBROWSE_AGENT_TOKEN.
 # - Copies the skills into ~/.agents/skills, where Codex reads a user's skills. A folder already there under a skill's

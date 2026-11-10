@@ -16,7 +16,7 @@ unbrowse agent new my-agent            # [limit] [days]: daily limit in $ (defau
 
 ```sh
 # Claude Code (MCP):
-claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
+claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 --env UNBROWSE_AGENT_TOKEN=<token> -- unb mcp
 
 # Any other agent, or the unb CLI:
 export UNBROWSE_NODE=http://127.0.0.1:7788

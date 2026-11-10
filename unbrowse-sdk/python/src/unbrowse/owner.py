@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import urllib.parse
@@ -10,6 +11,7 @@ from typing import Any, Callable, Dict, Iterator, Optional, Tuple, Union
 
 from . import _generated as wire
 from ._generated import OwnerCommands
+from ._signed import event_mac
 from .client import DEFAULT_NODE, _send, error_for
 
 # A call the owner runs may heal by walking the site again: it can take minutes.
@@ -117,21 +119,31 @@ class UnbrowseOwner(OwnerCommands):
         has a fresh token, so that takes a client that reads its token (``token=owner_token``): with one held as text
         the call raises ``AuthenticationError``. Close the generator to hang up."""
         # No timeout: the line stays open for as long as the node sends.
-        res = _send(self.base_url, self._token, "GET", "/owner/events", None, None, raw=True)
+        token = self._token
+        res = _send(self.base_url, token, "GET", "/owner/events", None, None, raw=True)
+        # A stream answering a signed request has each event's id say its place and carry the node's signature over it:
+        # an event out of place or not the node's ends the stream, with ``UnbrowseError``.
+        nonce = getattr(res, "unbrowse_nonce", "")
+        seq = 0
         with res:
             yield "open", None
-            name, data = "message", []
+            name, data, ident = "message", [], ""
             for raw in res:
                 line = raw.decode("utf-8", "replace").rstrip("\r\n")
                 if not line:
                     if data:
                         text = "\n".join(data)
+                        if nonce and token:
+                            place, _, sig = ident.partition(".")
+                            if place != str(seq) or not hmac.compare_digest(event_mac(token, nonce, seq, name, text), sig.strip().lower()):
+                                raise error_for(f"an event on the node's stream isn't the node's, or is out of place (expected event {seq}): the stream was dropped", 0, "unreachable")
+                            seq += 1
                         try:
                             payload: Any = json.loads(text)
                         except ValueError:
                             payload = text
                         yield name, payload
-                    name, data = "message", []
+                    name, data, ident = "message", [], ""
                     continue
                 if line.startswith(":"):
                     continue
@@ -141,3 +153,5 @@ class UnbrowseOwner(OwnerCommands):
                     name = value
                 elif field == "data":
                     data.append(value)
+                elif field == "id":
+                    ident = value

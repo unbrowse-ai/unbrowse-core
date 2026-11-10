@@ -1,4 +1,5 @@
-import { DEFAULT_NODE, UnbrowseError, errorFor, env, keepOutOfLogs, send, trimBase, type Line } from "./http.js";
+import { DEFAULT_NODE, UnbrowseError, errorFor, env, keepOutOfLogs, send, signedNonce, trimBase, type Line } from "./http.js";
+import { eventMac, sameHex } from "./signed.js";
 import { BOUNTY_UNIT, CALL_WAIT_MS, OwnerCommands, type BountyDone } from "./generated.js";
 
 export { BOUNTY_UNIT };
@@ -95,7 +96,7 @@ export class EventStream {
         if (!res.body) throw errorFor("the node's event stream had no body", 0, "unreachable");
         wait = 500;
         this.emit("open", null);
-        await this.read(res.body);
+        await this.read(res.body, signedNonce.get(res));
       } catch (e) {
         if (this.closed) return;
         if (this.fixedToken && e instanceof UnbrowseError && e.status === 401) {
@@ -114,10 +115,15 @@ export class EventStream {
     }
   }
 
-  private async read(body: ReadableStream<Uint8Array>) {
+  /**
+   * Reads the stream's events. A stream answering a signed request (`nonce`) has each event's `id` say its place and
+   * carry the node's signature over it: an event out of place or not the node's ends the stream, which comes back.
+   */
+  private async read(body: ReadableStream<Uint8Array>, nonce?: string) {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
+    const seq = { next: 0 };
     try {
       for (;;) {
         const { done, value } = await reader.read();
@@ -125,7 +131,7 @@ export class EventStream {
         buf += decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
         let end: number;
         while ((end = buf.indexOf("\n\n")) >= 0) {
-          this.dispatch(buf.slice(0, end));
+          await this.dispatch(buf.slice(0, end), nonce, seq);
           buf = buf.slice(end + 2);
         }
       }
@@ -134,8 +140,9 @@ export class EventStream {
     }
   }
 
-  private dispatch(block: string) {
+  private async dispatch(block: string, nonce: string | undefined, seq: { next: number }) {
     let name = "message";
+    let id = "";
     const data: string[] = [];
     for (const line of block.split("\n")) {
       if (!line || line.startsWith(":")) continue;
@@ -145,9 +152,18 @@ export class EventStream {
       if (value.startsWith(" ")) value = value.slice(1);
       if (field === "event") name = value;
       else if (field === "data") data.push(value);
+      else if (field === "id") id = value;
     }
     if (!data.length) return;
     const raw = data.join("\n");
+    const token = this.line.token;
+    if (nonce && token) {
+      const [place, sig] = id.split(".");
+      if (place !== String(seq.next) || !sig || !sameHex(await eventMac(token, nonce, seq.next, name, raw), sig)) {
+        throw errorFor(`an event on the node's stream isn't the node's, or is out of place (expected event ${seq.next}): the stream was dropped`, 0, "unreachable");
+      }
+      seq.next += 1;
+    }
     let payload: unknown = raw;
     try {
       payload = JSON.parse(raw);

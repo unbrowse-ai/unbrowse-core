@@ -1332,6 +1332,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     witness: bool
     bounty_auto: bool
     keep_card_codes: bool
+    accept_bearer: bool
 
 
 class SearchArgs(TypedDict, total=False):
@@ -1389,6 +1390,7 @@ class _SettingsRequired(TypedDict):
     witness: bool
     bounty_auto: bool
     keep_card_codes: bool
+    accept_bearer: bool
 
 
 class Settings(_SettingsRequired, total=False):
