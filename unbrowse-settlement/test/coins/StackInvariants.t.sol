@@ -345,7 +345,7 @@ contract StackHandler is Test {
         }
     }
 
-    function _lotOf(address coin, address who, uint64 delay) private view returns (ICoinStakes.Lot memory) {
+    function _lotOf(address coin, address who, uint64 delay) private view returns (ICoinStakes.Lot memory lot) {
         ICoinStakes.Lot[] memory lots = stakes.lotsOf(coin, who);
         for (uint256 i; i < lots.length; ++i) {
             if (lots[i].delay == delay) return lots[i];

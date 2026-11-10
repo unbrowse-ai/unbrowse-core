@@ -1,274 +1,364 @@
 # Route-coin contracts
 
 The route-coin design of 10 November 2026 (`protocol/spec/06-route-coins.md`, `04-fees.md`, `05-ranking.md`,
-`08-bounties.md`), built against the Quint model `spec/coins/coins.qnt` (module `coins_current`): the interfaces for
-the whole set, the coin and its curve (stage 1), and staking, the fetch path and bounties (stage 2). Graduation is
-built beside them (`CoinGraduation.sol`, `CoinInitGuardHook.sol`) behind `ICoinGraduation`.
+`08-bounties.md`, `protocol/params.toml [route_coin]`), built against the Quint model `spec/coins/coins.qnt` (module
+`coins_current`). This is the contract reference: what each contract holds, every function and who may call it, the
+events, how a coin lives from launch to its pool, what Settlement must call, how the contracts are deployed and wired,
+and what each spec rule and each finding is covered by.
+
+Every contract has no owner, admin, pause, upgrade, oracle or `tx.origin`; every number is a constructor immutable;
+every payout is pulled; every external entry point that moves tokens is behind `ReentrancyGuardTransient`.
 
 | File | What it is |
 |---|---|
-| `ICoins.sol` | `IRouteCoins`, `ICoinGraduation`, `ICoinStakes`, `ICoinFetch`, `ICoinBounties`, and `ICoinSettlement` (the `LeanSettlement` views the coins call: `entry`, `controllerOf`, `epoch`). Each function names the spec rule it implements. |
-| `CoinMath.sol` | The curve's arithmetic: Clank's quotes (`lib/clank`, MIT, byte for byte) fed the deployment's numbers, with the buy that sells the curve out composed as the model's `quoteBuy` does. |
-| `RouteCoin.sol` | OpenZeppelin 5.7 `ERC20`, cloned per entry at `CREATE2(RouteCoins, salt = entryId)` with the entry id as its only immutable argument. The whole supply is minted once, to the curve. No owner, mint, burn, pause, fee or hook. |
-| `RouteCoins.sol` | The factory and every coin's curve: launch, buy, sell, the snipe tax, the trade fee, the price cumulative, the sold-out state and the graduation hook. No owner, admin, pause, expiry or refund. |
-| `CoinStakes.sol` | Lots per (coin, wallet, exit delay); earning from the next epoch; one running sum per coin and currency over the fixed supply; checks and latest-passed flags from Settlement's `noteLine`; pool fees through `addPoolFees`; claims by pull. |
-| `CoinFetch.sol` | `onLine`: a claimed line's route share pays earlier stake, then swaps to UNB on the steady quote and buys the coin for the payer, staked for it; parks per (coin, payer) when it can't buy now; owes `coin.split`'s fallback to the contributor by pull. |
-| `CoinBounties.sol` | Limit orders on a site: the poster's confirmation after its own counting line, release by use capped at 5% of what lines paid, coins split lister/poster and staked, refunds by pull. |
+| `ICoins.sol` | The interfaces the rest of the system calls: `IRouteCoins`, `ICoinGraduation`, `ICoinGraduationPool`, `ICoinStakes`, `ICoinFetch`, `ICoinBounties`, and `ICoinSettlement` (the `LeanSettlement` views the coins read). Each function names the spec rule it implements. |
+| `CoinMath.sol` | The curve's arithmetic: Clank's quotes (`lib/clank`, MIT, byte for byte) fed the deployment's numbers. |
+| `RouteCoin.sol` | One entry's coin: OpenZeppelin 5.7 `ERC20`, cloned per entry. |
+| `RouteCoins.sol` | The factory, every coin's curve, and the door to a graduated coin's pool. |
+| `CoinStakes.sol` | Staked coins in lots, checks, the latest-passed flag, and what stake earns. |
+| `CoinFetch.sol` | What a claimed line's route share does: pays earlier stake, then buys the coin for the payer. |
+| `CoinBounties.sol` | Bounties as limit orders, released by the poster's confirmation or by use. |
+| `CoinGraduation.sol` | A sold-out curve's full-range Uniswap v4 pool, locked for good; trades and fees in it. |
+| `CoinInitGuardHook.sol` | The v4 hook that lets only graduation open a coin's pool. |
 
-`entryId` is `keccak256("unbrowse/content/", contentId)`, as `Listings.entryIdOf` makes it, so the coin is keyed by
-the entry's content identifier (`coin.per-entry`).
+An entry's id is `keccak256("unbrowse/content/", contentId)`, as `Listings.entryIdOf` makes it, so each coin is keyed by
+its entry's content identifier (`coin.per-entry`). Amounts: USDC in its 6-decimal ERC-20 units (`arc.usdc`); UNB and
+coins in 18-decimal base units. Prices are UNB per coin scaled by 1e18 everywhere. Epochs are Settlement's, counted in
+blocks (R1.28); the snipe window, exit delays and price windows are in seconds.
 
-## How it behaves
+## Deployment
 
-- **Numbers.** Every `route_coin.*` number is a constructor immutable (brief Q10): `supply`, `curveShareBps`,
-  `virtualUnb`, `tradeFeeBps`, `snipeStartBps`, `snipeWindow`. The held-back coins are `supply · (1 − curve_share)` and
-  the virtual coin reserve is `held² / (supply − 2·held)`, both rounded down as the model does, so the curve's last price
-  is the pool's first.
-- **Rounding.** Coins out, a buy's net and a sale's gross round down; the fee and the UNB a buy needs round up (Clank's
-  rule, and the model's). The snipe rate is whole basis points, rounded down, as the model's `snipeTax`. The tax is the
-  cut left after the fee, so a buy can burn one unit of rounding outside the window, as in the model.
-- **Launch** (`coin.launch`). Only the live entry's credited contributor (`ICoinSettlement.entry`) or the bounty
-  contract. One transaction clones the coin, mints the supply to the curve and makes the first buy, which pays no snipe
-  tax. A launch that buys nothing reverts, so no coin exists without a buy.
-- **Trades** (`coin.curve`). `buy` and `sell` take a deadline and a minimum (CL-03). A buy's minimum is a price: on the
-  buy that sells the curve out it scales with the UNB actually used, and the rest of the offer is never taken. A sale
-  is capped at the curve's real UNB; `invariant_every_curve_can_pay_its_holders` shows the cap never has to bind.
-- **Fee** (`coin.curve`, brief Q3, undecided). 1% of each trade's UNB accrues to one immutable `FEE_RECIPIENT`, who
-  pulls it with `withdrawFees()`. The destination is the one function `_accrueFee`.
-- **Snipe tax** (`coin.snipe-tax`). 50% at launch, falling evenly to nothing at 5 minutes, on every buy but the launch
-  buy, with no exemption list. Burned as UNB (`burn`, or the dead address for a UNB without it, as `Domains` does).
-- **Price record.** `observe(coin)` is ∫ price dt in seconds since launch. The first trade at a later timestamp weighs
-  the price that held since the last one, so a push undone at one timestamp weighs nothing. A client's time-weighted
-  price over `[a, b]` is `(observe at b − observe at a) / (b − a)`; `Bought` and `Sold` carry the reserves after each
-  trade so the same can be rebuilt from logs. There is no on-chain ring of snapshots (brief §1.4).
-- **Selling out and graduation** (`coin.graduate`, brief Q4). The buy that takes the last coin for sale marks the coin
-  `SoldOut` and tries `GRADUATION.seed` in the same transaction, through a call to itself with `GRADUATION_GAS`. A buy
-  with less gas left than that plus 1/32 reverts `LowGas` (the `_tryBuy` guard), so it never half-applies. If the try
-  fails, the buy stands and anyone may call `graduate`; it pays its caller nothing. A sold-out coin neither buys nor
-  sells until it graduates (the model's `isTrading`). A deployment that holds nothing back (`curveShareBps = 10_000`)
-  never sells out and names no graduation, which is the model's `coins_no_graduation`.
-- **Reserves are counted, never read from balances.** Tokens sent unasked are nobody's and change nothing.
-- **Reentrancy.** `ReentrancyGuardTransient` on every external function that moves tokens. `graduateFromBuy` has no
-  lock and answers only the contract itself.
+Five creates from one deployer, each address predicted from its nonce (the order `script/DeployCoins.s.sol` uses):
 
-Sizes (`forge build --sizes`): `RouteCoins` 9,896 bytes runtime, `RouteCoin` 1,981. Gas in the unit suite: a buy
-about 103,000 (median; 2.09M at most, the filling buy forwarding graduation its gas), a launch about 309,000.
+| Nonce | Contract | Names | Checks at construction |
+|---|---|---|---|
+| n | `RouteCoins` | `BOUNTIES` = n+3, `GRADUATION` = n+4, `FEE_RECIPIENT`, `SETTLEMENT`, `UNB` | every number in its bounds (below) |
+| n+1 | `CoinStakes` | `FETCH` = n+2; reads `BOUNTIES`, `GRADUATION`, `SUPPLY`, `UNB` from `RouteCoins` | `RouteCoins.SETTLEMENT()` is its Settlement; `FETCH` is neither `RouteCoins` nor `BOUNTIES`; USDC has code; `DEFAULT_DELAY` > 0 |
+| n+2 | `CoinFetch` | Settlement, `RouteCoins`, `CoinStakes`, the UNB pool, USDC | `CoinStakes.FETCH()` is itself; `CoinStakes.COINS()`, `USDC()`, `SETTLEMENT()` and `RouteCoins.SETTLEMENT()` agree; the pool trades this USDC against this UNB |
+| n+3 | `CoinBounties` | `RouteCoins`, `CoinStakes`, Settlement, the UNB pool | `RouteCoins.BOUNTIES()` and `CoinStakes.BOUNTIES()` are itself; `CoinStakes.COINS()` and `RouteCoins.SETTLEMENT()` agree |
+| n+4 | `CoinGraduation` | the PoolManager, `RouteCoins`, `CoinStakes`; deploys `CoinInitGuardHook` at a mined CREATE2 salt | `RouteCoins.GRADUATION()` and `CoinStakes.GRADUATION()` are itself; `CoinStakes.COINS()` is `RouteCoins`; the PoolManager answers `extsload`; the curve's terminal reserves can seed a pool in both token orders |
 
-## The model's numbers
+Any order works if each contract's predicted address is right; a wrong prediction fails the deploy at the first check,
+and a `RouteCoins` whose `GRADUATION` was never deployed launches nothing (`NotSeedable`), so it can't strand a coin.
 
-`test/coins/RouteCoinsModel.t.sol` deploys at the model's own numbers in base units: supply 1,000,000, curve share
-78%, virtual UNB 3,000. One base unit is then one model unit (the model counts a coin unit as 1,000 coins and a UNB
-unit as 10,000 UNB), a model minute is 60 seconds, and every rounding is the model's. The launches of 30, 300 and
-3,000, a buy of 3,000 and its sale, the snipe tax by minute, a snipe buy, a dust buy and the filling buy match
-`coins_current` exactly; each expected value names the Quint expression it came from. At the spec's numbers the same
-opening matches the model scaled to within 0.001%: the model rounds to 1,000 coins and truncates its virtual coin
-reserve by 0.57 of a unit.
+### Numbers
 
-## Staking, the fetch and bounties
+| Contract | Immutable | Parameter | Value | Accepted |
+|---|---|---|---|---|
+| `RouteCoins` | `SUPPLY` | `route_coin.supply` | 1e9 coins | (0, 2^128) |
+| | `HELD` (from `curveShareBps`) | `route_coin.curve_share` 0.78 | 220M coins | curve share (50%, 100%]; 100% means no graduation |
+| | `VIRTUAL_UNB` | `route_coin.virtual_unb` | 30M UNB | (0, 2^128) |
+| | `VIRTUAL_COINS` | derived: `HELD² / (SUPPLY − 2·HELD)` | 86,428,571 coins | |
+| | `TERMINAL_UNB` | derived: `⌈VU·(S + VC)/(H + VC)⌉ − VU` | 76.36M UNB | |
+| | `TRADE_FEE_BPS` | `route_coin.trade_fee` 0.01 | 100 | [1, 1000] |
+| | `SNIPE_START_BPS` | `route_coin.snipe_start` 0.5 | 5000 | [0, 9000], fee + tax < 10,000 |
+| | `SNIPE_WINDOW` | `route_coin.snipe_window` | 300 s | ≤ 1 day; zero exactly when the tax is |
+| | `GRADUATION_GAS` | none (measured) | 700,000 (cold need 446,215) | [300,000, 10,000,000]; 0 with no graduation |
+| `CoinStakes` | `DEFAULT_DELAY` | `route_coin.unstake_delay` | 86,400 s | (0, 2^32) |
+| | `MAX_LOTS` (constant) | none (gas bound) | 8 | |
+| | `MAX_DELAY` (constant) | none (type bound) | 2^32 − 1 s | |
+| `CoinFetch` | `WINDOW` | **new** | 900 s | [snipe window, 1 day] |
+| | `MAX_DRIFT_BPS` | **new** | 100 | [1, 1000] |
+| | `FETCH_GAS` | **new** (measure on `V4UnbPool`) | 1,500,000 | [300,000, 10,000,000] |
+| `CoinBounties` | `LISTER_SHARE_BPS` | `route_coin.bounty_lister_share` 0.5 | 5000 | [0, 10,000] |
+| | `USE_CAP_BPS` | `route_coin.bounty_use_cap` 0.05 | 500 | (0, 10,000] |
+| `CoinGraduation` | `LP_FEE` | the model's `POOL_FEE` (v4's 1% tier) | 10,000 pips | < 1,000,000 (no dynamic fee) |
+| | `TICK_SPACING` | goes with the 1% tier | 200 | v4's bounds |
+| | `OBSERVE_STEP_BPS` | `Twap.STEP_BPS` | 100 | (0, 10,000] |
 
-- **Lots** (`coin.stake`, `rank.exit-delay`). A wallet's stake in a coin is one lot per exit delay it chose, at most
-  `MAX_LOTS` (8). Each lot unlocks after its own delay: asking coins back takes the newest first, stops their earning at
-  once, and sets that lot's clock only. `stakeFor` (the fetch's buy, a bounty's grant) uses the recipient's own
-  `fetchDelayOf` (the deployment's `DEFAULT_DELAY`, `route_coin.unstake_delay`, until it sets one), so it adds coins to
-  a lot the holder chose and never moves a clock or touches coins asked back. A wallet whose lots are full gets the
-  coins unstaked instead, so a fetch never fails on it.
-- **Earning** (`coin.stake`, `coin.fetch-pays`, `coin.holders-share`). Coins staked in an epoch earn from the next.
-  A line's route share `R` pays the staked, checked coins earning now `⌊R · e / SUPPLY⌋` (`e` their count): each coin of
-  the fixed supply earns the same part, and the part of every other coin (unsold, unstaked, unchecked, too recent) stays
-  with the fetch to buy. The paid part raises one running sum per coin by `⌊paid · 1e36 / e⌋`, which holders pull with
-  `claim`. Lazily accrued, what all holders can claim is at most what was paid in; the rest is dust that stays in the
-  contract (under a unit per holder per payout, `invariant_stakes_hold_what_they_owe_plus_dust`). Per coin there is one
-  earning count and one pending bucket, and per wallet one pending bucket: every touch rolls what came due, recording
-  the running sums at the epoch's start, so no loop runs over holders or over more than a wallet's 8 lots.
-- **Checks and flags** (`coin.check`, `rank.counted-stake`). Only Settlement's `noteLine` writes them. A counting passed
-  line served by another party (`controllerOf`) checks the payer, and the server too when the server is the entry's
-  credited contributor. A counting passed line sets the payer's latest-passed flag, a failed line clears it, and a line
-  of an earlier epoch never overwrites a later one. `reportFailed` changes only its caller's own flag.
-- **Pool fees** (`coin.graduate`). The graduation contract approves and calls `addPoolFees`, which pulls them; with
-  nobody earning they wait and are shared on a later call (the model's `collect`).
-- **The fetch** (`coin.fetch-pays`, `coin.fetch-buys`, `coin.fetch-stakes`, `coin.split`). `onLine` pays earlier stake
-  first, then swaps the rest on `IUnbPool.steadyQuoteUnbOut` (its minimum out), buys at the curve's quote of that moment
-  and stakes for the payer. The swap, buy and stake are one call to itself with `FETCH_GAS`, so any failure unwinds all
-  three: a pool that reverts, quotes nothing steady, burns its gas or pays short, a curve sold out or graduated, or a
-  price above its time-weighted mean by more than `MAX_DRIFT_BPS` parks the USDC for (coin, payer). Anyone completes a
-  parked buy with `completeBuy`, ending staked for the payer; the caller gets nothing. An entry with no coin, or a part
-  too small to buy anything, is owed to the credited contributor, who withdraws it.
-- **The sandwich bound** (brief Part 3 item 4). The reference is the curve's own price record (`observe`) over at least
-  `WINDOW` seconds: when the curve hasn't traded for a window its price is its own mean; otherwise the fetch reads the
-  newest of two marks of the cumulative at least a window old, which it moves on at each touch and anyone may move with
-  `poke`. A coin younger than a window has no mean and its fetches park until it has one. `WINDOW` is at least the snipe
-  window, so a fetch never pays the snipe tax.
-- **Bounties** (chapter 8). `post` takes the poster's UNB for a site with a limit per coin (fees and tax included; zero
-  for market) and a deadline. `confirm` (the poster, before the deadline, once its own counting line on the entry was
-  claimed since posting) buys at once: it launches the coin with the bounty as its untaxed first buy, or buys on the
-  curve; with a limit it buys the most coins whose average is within it (closed form on the curve, backed off for
-  rounding), and a confirmation that would buy nothing reverts so the bounty stays open. After the deadline `settle`
-  fixes the release by use: at most `USE_CAP_BPS` (5%) of the USDC that counting lines on the site's entries paid while
-  it was open, in UNB at the pool's steady quote, never more than the bounty; `releaseByUse` gives each entry its share
-  in proportion to its lines' USDC (shares add up exactly to the reserve). Lines from the entry's contributor's own
-  party (`controllerOf`) don't count. Every buy splits its coins `LISTER_SHARE_BPS` (50%) to the contributor and the
-  rest to the poster, both through `stakeFor`. What nothing fills or uses is the poster's to take back with `refund`.
-  Use is counted in checkpoints per entry and per site, only while a bounty for the site is open, so a line costs the
-  same however many bounties a site has.
+`WINDOW`, `MAX_DRIFT_BPS`, `FETCH_GAS` and `GRADUATION_GAS` are numbers `params.toml` does not have; the owner sets them.
 
-## What Settlement calls, in order (stage B)
+## `RouteCoin`
 
-For each claimed line on an entry, after its existing checks and split (and ideally once per (entry, payer) per claim
-call, summing the lines):
+One entry's coin: OpenZeppelin's `ERC20` unchanged, deployed by `RouteCoins` as a clone at
+`CREATE2(RouteCoins, salt = entryId)` with the entry id as its only immutable argument. It holds nothing.
 
-1. If the line passed and counts (R4.33): `ICoinBounties(bounties).onCountingLine(bytes32 entryId, address payer,
-   uint256 usdcPaid)`, with the USDC the lines paid.
+| Function | Who | What |
+|---|---|---|
+| `transfer`, `approve`, `transferFrom`, `balanceOf`, `allowance`, `totalSupply`, `decimals` (18) | anyone | ERC-20, with no fee, hook, pause or blacklist |
+| `initialize(uint256 supply)` | `FACTORY` (its `RouteCoins`), once | mints the whole fixed supply to the factory, the curve |
+| `entryId()`, `name()` ("Unbrowse route 1A2B3C4D"), `symbol()` ("UR1A2B3C4D"), `FACTORY()` | anyone | read from the clone's argument |
+
+Events: `Transfer`, `Approval`. There is no mint after `initialize`, no burn, and no owner (`build.oz-erc20`).
+
+## `RouteCoins`
+
+**Holds:** each curve's real UNB (every buy's net less every sale's gross) and its coins (the held-back ones
+included), and the trade fees accrued to `FEE_RECIPIENT`. Reserves are counted, never read from balances: tokens sent
+unasked are nobody's and change nothing.
+
+**A coin's states:** `None` → `Trading` ⇄ `SoldOut` → `Graduated`. There is no expiry and no refund state
+(`coin.no-expiry`).
+
+| Function | Who | What |
+|---|---|---|
+| `launch(bytes32 entryId, uint256 unbIn, uint256 minCoins, uint256 deadline, address to) → (coin, coinsOut)` | the live entry's credited contributor, or `BOUNTIES` | `coin.launch`: asks graduation whether the coin's terminal reserves can seed its pool (no contract, a revert or a no: `NotSeedable`), deploys the coin at `predict(entryId)`, mints the supply to the curve, and makes the first buy for `to`, free of the snipe tax. A launch that buys nothing reverts: no coin without a buy. |
+| `buy(address coin, uint256 unbIn, uint256 minCoins, uint256 deadline, address to) → coinsOut` | anyone, with its own UNB | Trading: a curve buy, paying the 1% fee (to `FEE_RECIPIENT`) and within the snipe window the snipe tax (burned). `minCoins` is a price: on the buy that sells the curve out it scales with the UNB used, and only the UNB needed is taken. That filling buy asks graduation again with the reserves it leaves (no: `NotSeedable`, the buy reverts), marks the coin `SoldOut` and tries graduation at once. SoldOut: retries graduation first; graduated, the buy runs in the pool, otherwise `WrongState(SoldOut)`. Graduated: the pool's buy with `unbIn`, `minCoins` and `deadline` forwarded, the pool's fee and no curve fee or tax. |
+| `sell(address coin, uint256 coinsIn, uint256 minUnbOut, uint256 deadline, address to) → unbOut` | anyone, with its own coins | Trading: a curve sale after the fee, never more than the curve's real UNB. SoldOut: retries graduation first; graduated, the sale runs in the pool; otherwise the curve pays and reopens (`Reopened`). Graduated: the pool's sale, minimum and deadline forwarded. |
+| `graduate(address coin)` | anyone | `coin.graduate`: a sold-out coin's real UNB and held coins go to graduation, which seeds and locks its pool. Pays the caller nothing. |
+| `graduateFromTrade(address coin)` | this contract only | graduation as a trade tries it, so a failure unwinds only the graduation |
+| `withdrawFees() → amount` | anyone, for itself | pays the caller the trade fees accrued to it (pull) |
+| `predict(entryId)`, `coinOf(entryId)`, `entryOf(coin)`, `stateOf(coin)`, `curveOf(coin)` | anyone | where a coin is or will be; its entry, state, launch time and real reserves |
+| `quoteBuy(coin, unbIn)`, `quoteUnbForCoins(coin, coinsOut)`, `quoteSell(coin, coinsIn)` | anyone | what a trade would do now (the pool's quote once graduated); `quoteUnbForCoins` is the least UNB that buys at least `coinsOut` on the curve (`type(uint256).max` when it can't). Amounts above 2^128 quote zero. |
+| `snipeTaxBps(coin)`, `priceOf(coin)`, `observe(coin)`, `lastTradeAt(coin)`, `feesOf(recipient)` | anyone | the tax now; the price (the pool's once graduated); `rank.score`'s time-weighted price record: ∫ price dt in seconds since launch, each price weighed from the first trade at a later timestamp, carried on by the pool's own record once graduated; when the record last moved; fees accrued |
+
+Immutables: `UNB`, `SETTLEMENT`, `BOUNTIES`, `FEE_RECIPIENT`, `GRADUATION`, `GRADUATION_GAS`, `IMPLEMENTATION`, `SUPPLY`,
+`HELD`, `VIRTUAL_UNB`, `VIRTUAL_COINS`, `TERMINAL_UNB`, `TRADE_FEE_BPS`, `SNIPE_START_BPS`, `SNIPE_WINDOW`; constants
+`MAX_AMOUNT` (2^128 − 1) and the bounds above.
+
+Events: `Launched(entryId, coin, launcher)`, `Bought(coin, buyer, to, unbIn, coinsOut, fee, tax, unbReserve,
+coinReserve)` (fee, tax and reserves zero for a pool buy), `Sold(coin, seller, to, coinsIn, unbOut, fee, unbReserve,
+coinReserve)`, `SoldOut(coin)`, `Graduated(coin, unb, coins)`, `GraduationFailed(coin)`, `Reopened(coin)`,
+`FeesWithdrawn(recipient, amount)`.
+
+Rounding (`CoinMath`, Clank's rule and the model's): coins out, a buy's net and a sale's gross round down; the fee and
+the UNB a buy needs round up; the snipe rate is whole basis points, rounded down; the tax is the cut left after the fee.
+
+**Gas guard.** A trade that tries graduation (the filling buy, and any trade of a sold-out coin) must have
+`GRADUATION_GAS + GRADUATION_GAS/32 + 10,000` left or reverts whole (`LowGas`), so an estimate always covers graduation
+and nobody can starve the try to force an outcome.
+
+### A sold-out coin (audit Medium 1, and the owner's decision)
+
+- **It can't sell out into a graduation that can't take it.** A launch needs graduation to say the coin's terminal
+  reserves can seed its pool, and the filling buy asks again with the reserves it would leave: told no, the fill doesn't
+  happen, while smaller buys and every sale still do. A `RouteCoins` wired to nothing launches nothing.
+- **Graduation then fails only for a passing reason**: the filling buy ran inside another contract's PoolManager unlock
+  (v4 allows one at a time), or graduation itself failed unforeseen. The coin is `SoldOut`.
+- **Every later trade retries graduation first**, with all of its gas. A buy whose retry fails reverts: there is nothing
+  on the curve to buy. A sale whose retry fails is paid by the curve, which reopens (`coin.no-expiry`: a holder exits
+  by selling into the curve). `graduate` stays open to anyone.
+- **Why it can't be farmed or used to block graduation.** A sale can reopen the curve only when graduation can't run in
+  that same call, and a caller can't make it fail by sending too little gas (`LowGas`). The only way to reopen a coin
+  whose graduation works is to trade from inside one's own PoolManager unlock; then the next trade by anyone outside an
+  unlock graduates it. Fill-and-reopen costs the one doing it two fees and gives nobody anything.
+
+| Attack or case | Test |
+|---|---|
+| a sale into a sold-out coin whose graduation can run graduates it and sells in the pool | `SoldOut.t.sol: test_a_sale_into_a_sold_out_coin_graduates_it_and_sells_in_the_pool` |
+| a buy into it does the same | `test_a_buy_into_a_sold_out_coin_graduates_it_and_buys_in_the_pool` |
+| starving the retry of gas to force a reopening | `test_a_sale_cannot_starve_the_retry_to_reopen_the_curve` (`LowGas`) |
+| fill and reopen inside one's own unlock | `test_fill_and_reopen_inside_one_unlock_delays_graduation_by_one_buy_at_a_loss` |
+| a graduation that always fails | `RouteCoinsHardening.t.sol: test_a_permanently_failing_graduation_traps_nobody` |
+| refilling and reopening for profit | `test_reopening_and_refilling_farms_nothing` |
+| graduation says no at launch, at the fill, or isn't there | `test_a_launch_is_refused_unless_graduation_says_yes`, `test_a_filling_buy_is_refused_when_graduation_says_no`, `Graduation.t.sol: test_a_curve_wired_to_no_graduation_launches_nothing` (was the KNOWN_GAP test) |
+
+## `CoinStakes`
+
+**Holds:** staked and unstaking coins; USDC paid to holders (owed plus rounding dust); pool fees in UNB and coins owed
+to holders, or waiting while nobody earns.
+
+A wallet's stake in a coin is kept in lots, one per exit delay it chose, at most `MAX_LOTS`. Coins staked in an epoch
+are `pending` and earn from the next (`coin.stake`). Each lot unlocks after its own delay. Coins the fetch or a bounty
+stakes for a wallet go into the lot of the wallet's own fetch delay (`DEFAULT_DELAY` until it sets one), so they never
+lengthen or re-lock a lot the holder chose. Earnings accrue through one running sum per coin and currency, which
+holders pull. Per coin there is one earning count and one pending bucket, per wallet one pending bucket; every touch
+rolls what came due and records the running sums at the epoch's start, so nothing loops over holders. The clock never
+runs back here, whatever epoch Settlement reports.
+
+| Function | Who | What |
+|---|---|---|
+| `stake(address coin, uint256 amount, uint64 delay)` | anyone, its own coins | stakes into its lot of exit `delay` |
+| `stakeFor(address coin, address wallet, uint256 amount) → staked` | `FETCH`, `BOUNTIES` | stakes coins the caller holds for `wallet`, in its fetch-delay lot; with 8 other lots already, sends them to `wallet` unstaked and returns false |
+| `setFetchDelay(uint64 delay)` | anyone, for itself | the delay a fetch's or grant's stake for it uses (`coin.fetch-stakes`) |
+| `requestUnstake(address coin, uint64 delay, uint256 amount)` | anyone, its own lot | newest coins first; they stop earning at once; that lot's clock restarts at `delay` |
+| `withdraw(address coin, uint64 delay) → amount` | anyone, its own lot | returns what it asked back, once ready |
+| `noteLine(bytes32 entryId, address payer, address server, uint64 epoch, bool passed, bool counting)` | `SETTLEMENT` | `rank.counted-stake`: a counting passed line sets the payer's latest-passed flag, a failed line clears it, an earlier epoch never overwrites a later. `coin.check`: a counting passed line served by another party (`controllerOf`) checks the payer, and the server when it is the entry's credited contributor; once, never lapsing |
+| `reportFailed(bytes32 entryId)` | anyone | clears its own latest-passed flag, and nothing else |
+| `payHolders(address coin, uint256 routeShare) → toHolders` | anyone, its own USDC | `coin.fetch-pays`: takes `⌊routeShare · e / SUPPLY⌋` (`e` the staked, checked coins earning now) and adds it to the coin's sum |
+| `addPoolFees(address coin, uint256 unb, uint256 coins)` | `GRADUATION` | pulls a pool's collected fees for the coin's earning, checked holders; with nobody earning they wait for a later call |
+| `claim(address coin) → (usdc, unb, coins)` | anyone, for itself | `coin.claims`: pays what its stake earned |
+| `lotsOf`, `checked`, `latestPassed`, `totalStaked`, `earningOf`, `owedOf`, `fetchDelayOf`, `waitingOf` | anyone | what a client ranks with |
+
+Immutables: `COINS`, `USDC`, `UNB`, `SETTLEMENT`, `FETCH`, `BOUNTIES`, `GRADUATION`, `SUPPLY`, `DEFAULT_DELAY`.
+Events: `Staked`, `UnstakeRequested`, `Withdrawn`, `FetchDelaySet`, `Checked`, `LineNoted`, `HoldersPaid`,
+`PoolFeesAdded`, `Claimed`.
+
+**Solvency.** A payout raises the sum by `⌊paid · 1e36 / e⌋`, so what all holders can ever claim is at most what was
+paid in; the rest, under a unit per holder per payout, stays as dust.
+
+## `CoinFetch`
+
+**Holds:** USDC parked per (coin, payer) and owed per contributor, exactly `accounted`. Never UNB or coins at rest.
+
+| Function | Who | What |
+|---|---|---|
+| `onLine(bytes32 entryId, address payer, uint256 usdc)` | `SETTLEMENT`, after sending `usdc` | `coin.fetch-pays`: pays earlier stake (`payHolders`); then, as one call to itself with `FETCH_GAS`, swaps the rest to UNB at no less than `IUnbPool.steadyQuoteUnbOut`, buys the coin through `RouteCoins` (curve, or pool once graduated) at no fewer coins than its quote in the same call, and stakes them for `payer`. A pool that reverts, quotes nothing steady, pays short or burns its gas, a sold-out coin, or a price more than `MAX_DRIFT_BPS` above its time-weighted mean parks the USDC for (coin, payer). An entry with no coin, or a part too small to buy anything, is owed to the credited contributor (`coin.split`). Reverts only `LowGas` (the claim can't give the buy its whole allowance) or `NotFunded`. |
+| `completeBuy(address coin, address payer) → coins` | anyone | finishes a parked buy, ending staked for `payer`; the caller gets nothing; reverts if it still can't buy |
+| `poke(address coin)` | anyone | marks the coin's price cumulative for the drift bound |
+| `withdraw() → usdc` | a contributor, for itself | takes what `coin.split`'s fallback owes it |
+| `buyFor(address coin, address payer, uint256 usdcIn)` | this contract only | the swap, buy and stake as one unit |
+| `parked`, `owedOf`, `accounted`, `referenceOf(coin)` | anyone | `referenceOf` is the mean over at least `WINDOW` and the price now |
+
+**The sandwich bound** (brief Part 3 item 4). The reference is the coin's own price record (`IRouteCoins.observe`):
+when it hasn't moved for a window its mean is its rate (the curve's price, or the pool record's held value); otherwise
+the fetch reads the newest of two marks at least a window old. A coin younger than a window has no mean and its fetches
+park, so a fetch never pays the snipe tax. Events: `LinePaid`, `BuyParked`, `BuyCompleted`, `ContributorOwed`,
+`ContributorPaid`.
+
+## `CoinBounties`
+
+**Holds:** every bounty's unspent UNB (`amount`) and what posters may take back (`refundable`), exactly.
+
+| Function | Who | What |
+|---|---|---|
+| `post(bytes32 site, uint256 amount, uint256 limitPrice, uint64 deadline) → id` | anyone, its own UNB | `coin.bounty-launch`, `coin.bounty-limit`: a limit per coin (fees and tax included; zero for market) |
+| `confirm(uint256 id, bytes32 entryId, uint256 deadline)` | the poster, before the bounty's deadline | `coin.bounty-confirm`: once its own counting line on the live entry was claimed since posting, buys at once (`coin.bounty-no-slicing`): launches the coin with the bounty as its untaxed first buy, or buys on the curve the most coins whose average is within the limit, or in the pool the largest of the whole, a half … a sixteenth that buys at least `amount · 1e18 / limit`. `LISTER_SHARE_BPS` of the coins to the contributor, the rest to the poster, both through `stakeFor`. A confirmation that would buy nothing reverts and leaves the bounty open. |
+| `onCountingLine(bytes32 entryId, address payer, uint256 usdc)` | `SETTLEMENT` | `coin.bounty-by-use`: counts the line's USDC per entry and per site while a bounty for the site is open, unless the payer is the contributor's own party (one function, `_countsForUse`) |
+| `settle(uint256 id)` | anyone, after the deadline | fixes the release by use: at most `USE_CAP_BPS` of the USDC the site's counting lines paid while it was open, in UNB at the pool's steady quote, never more than the bounty; the rest becomes the poster's |
+| `releaseByUse(uint256 id, bytes32 entryId) → coins` | anyone, after `settle`, once per entry, at any later time | the entry's share, in proportion to its lines' USDC (shares add up exactly to the reserve); what doesn't fill is the poster's |
+| `refund(uint256 id) → amount` | the poster | takes back what is its own (settling first if due); never a share use earned |
+| `bountyOf`, `refundableOf`, `bountyCount`, `useOf`, `openUntil`, `lastCounted`, `releasedFor` | anyone | |
+
+Use is counted in OpenZeppelin `Checkpoints`, by timestamp, so a line costs the same however many bounties its site
+has. Events: `Posted`, `Released(id, entryId, byUse, unbSpent, coins)`, `Settled`, `Refunded`.
+
+## `CoinGraduation` and `CoinInitGuardHook`
+
+**Holds:** each graduated coin's full-range position, inside the PoolManager and owned by this contract, which has no
+code path that removes it; seeding dust, nobody's; collected fees the stakes contract has not taken yet.
+
+| Function | Who | What |
+|---|---|---|
+| `seed(address coin, uint256 unbAmount, uint256 coinAmount)` | `RouteCoins` (`ROUTE_COINS`), once per coin | opens the coin's pool at the curve's last price and adds both amounts as one full-range position |
+| `collectFees(address coin)` | anyone | takes the position's fees and has `CoinStakes` pull them; if that fails they wait here and go with the next collection |
+| `buy(...)`, `sell(...)` | anyone, its own tokens | exact-in trades in the pool with a minimum and a deadline (`RouteCoins` routes here) |
+| `poke(address coin)` | anyone | samples the pool's price for `observe` |
+| `unlockCallback(bytes)` | the PoolManager, during this contract's own unlock only | |
+| `keyOf`, `poolIdOf`, `positionId`, `liquidityOf`, `seededOf`, `recordOf`, `parkedOf`, `priceOf`, `observe`, `quoteBuy`, `quoteSell`, `preflight`, `seedable`, `terminalReserves` | anyone | `observe` steps at most `OBSERVE_STEP_BPS` a sample, so a push seen once weighs nothing |
+
+Events: `Seeded`, `FeesCollected`, `FeesPaid`, `FeesHeld`, `PoolBought`, `PoolSold`. `CoinInitGuardHook` has one entry
+point, `beforeInitialize`, answering only the PoolManager and refusing every opener but graduation; its address carries
+that one permission bit.
+
+## What Settlement calls inside `_claim` (stage B)
+
+For each claimed line on an entry, after its existing checks and split (ideally once per (entry, payer) per claim
+call, summing the lines), in this order:
+
+1. If the line passed and counts (R4.33):
+   `ICoinBounties(bounties).onCountingLine(bytes32 entryId, address payer, uint256 usdcPaid)`.
 2. If the line pays the route (a passed line, or a failed line beyond the free-failure cap, R4.22):
    `usdc.safeTransfer(fetch, routeShare)`, then `ICoinFetch(fetch).onLine(bytes32 entryId, address payer, uint256
-   routeShare)`. It reverts only `LowGas` (send estimate plus margin, as for the withholding swap) or on Settlement's
-   own error (`NotFunded`); every pool or curve state parks.
+   routeShare)`. Send the estimate plus a margin, as for the withholding swap.
 3. Always: `ICoinStakes(stakes).noteLine(bytes32 entryId, address payer, address server, uint64 epoch, bool passed,
    bool counting)`, with the voucher's epoch.
 
 `noteLine` comes after `onLine`, as the model's `payLines` checks after it pays: a line's own check never makes its
-payer or lister earn from that line. `CoinStakes` reads `entry`, `controllerOf` and `epoch` back from Settlement during
-the call.
+payer or lister earn from that line. The coins read `entry`, `controllerOf` and `epoch` back from Settlement.
 
-## New numbers (constructor immutables, not in `params.toml`)
+## The model's numbers
 
-| Contract | Name | Proposed | Why |
-|---|---|---|---|
-| `CoinFetch` | `WINDOW` | 900 s (15 min) | The UNB pool's 900-block window, read in seconds; at least the snipe window (300 s). The model tests deploy 300 s. |
-| `CoinFetch` | `MAX_DRIFT_BPS` | 100 (1%) | The UNB pool's `MAX_DRIFT_BPS`. |
-| `CoinFetch` | `FETCH_GAS` | 1,500,000 | Swap, buy and stake inside a claim; Settlement's own swap gets `POOL_GAS` 1,000,000. To be measured against `V4UnbPool`. |
-| `CoinStakes` | `MAX_LOTS` | 8 (constant) | A gas bound: distinct exit delays per wallet and coin. |
-| `CoinStakes` | `MAX_DELAY` | 2^32 − 1 s (constant) | A type bound, not a policy. |
+Deployed at the model's own numbers (supply 1,000,000, virtual UNB 3,000, a no-fee UNB pool of 100,000 against
+100,000, lines of 100), one base unit is one model unit (a model coin unit is 1,000 coins, a UNB unit 10,000 UNB) and
+a model minute is 60 seconds. These match `coins_current` exactly, each expected value naming its Quint expression:
 
-`DEFAULT_DELAY` (`route_coin.unstake_delay`), `LISTER_SHARE_BPS` (`route_coin.bounty_lister_share`) and `USE_CAP_BPS`
-(`route_coin.bounty_use_cap`) are constructor immutables of their parameters.
+- `RouteCoinsModel.t.sol`: launches of 30, 300 and 3,000, a buy of 3,000 and its sale, the snipe tax by minute, a snipe
+  buy, a dust buy, the filling buy; at the spec's scale, within 0.001%.
+- `StackModel.t.sol`: `nBase`, `pays_report` (holders paid 63/11, then 126/23/90; dust 1, then 2), `use_report`,
+  `wash_pays_report`, `limit_report` (2,337 / −14 / 3,000 filled), `lock_report` (the exit grief now fails),
+  `settle_pump_report`.
+- `GraduationModel.t.sol`: graduation seeds the curve's reserves at its last price, pool buys and sales, the lock.
+
+## Audit round 1 (`AUDIT-curve-round1.md`)
+
+| Finding | Fix | Tests |
+|---|---|---|
+| Medium: a permanently reverting graduation strands the curve | launch and the filling buy need `seedable`; a sold-out coin's trades retry graduation; a sale whose retry fails reopens the curve | the sold-out table above |
+| Medium: graduated coins can't trade through `IRouteCoins` | `buy`, `sell`, quotes, `priceOf`, `observe` and `lastTradeAt` route a graduated coin to its pool; `CoinFetch` and `CoinBounties` trade it there | `test_a_graduated_coin_trades_in_its_pool_through_buy_and_sell`, `test_fill_graduate_and_round_trip_in_the_pool_through_route_coins`, `test_a_fetch_on_a_graduated_coin_buys_in_its_pool`, `test_a_pushed_pool_price_parks_the_fetch`, `test_a_bounty_fills_a_graduated_coin_in_its_pool_within_its_limit` |
+| Low: the constructor accepts numbers that break the economics or graduation | every number bounded in every contract; the gas headroom is computed once, and bounded so it can't overflow; every contract checks the others name it | `test_the_constructor_bounds_every_number`, `test_the_stakes_constructor_bounds_and_wiring`, `test_the_fetch_constructor_bounds_and_wiring`, `test_the_bounty_constructor_bounds_and_wiring`, `test_graduation_refuses_a_deployment_it_could_not_serve` |
+
+The audit's untested list: `uint256.max` and near-overflow inputs (`test_the_largest_amounts_are_quoted_or_refused_cleanly`,
+`test_near_overflow_reserves_trade_without_overflowing`, `test_the_largest_amounts_are_refused_cleanly_everywhere`);
+one-wei cases (`test_one_wei_everywhere_is_refused_or_harmless`, twice); the tax window's edge seconds
+(`test_the_snipe_tax_at_the_windows_edge_seconds`: 4983, 2500, 16 and 0 bps at 1, 150, 299 and 300 s); same-timestamp
+orders (`test_launch_then_fill_at_one_timestamp_pays_the_tax_and_graduates`,
+`test_a_launch_that_fills_graduates_in_the_launch_untaxed`, `test_fill_and_reopen_at_one_timestamp_weigh_nothing`);
+hostile fee recipients (`test_a_refusing_fee_recipient_blocks_no_trade`,
+`test_a_fee_recipient_reentering_its_withdrawal_is_refused`); a hostile Settlement
+(`test_an_epoch_running_backwards_bricks_nothing_and_pays_nothing_early`, `test_one_controller_for_everyone_checks_nobody`,
+`test_a_settlement_that_changes_its_answer_is_followed`); a permanently failing graduation; the real round trip
+through the pool; the invariant handler now keeps a failing graduation failing.
 
 ## Brief Part 3: what covers each item
 
-Tests are in `test/coins/`: `RouteCoins.t.sol` (unit), `RouteCoinsFuzz.t.sol`, `RouteCoinsInvariants.t.sol`,
-`RouteCoinsAttacks.t.sol`, `RouteCoinsModel.t.sol`; `CoinStakes.t.sol`, `CoinFetch.t.sol`, `CoinBounties.t.sol`,
-`StackInvariants.t.sol` and `StackModel.t.sol` for stage 2.
-
-| # | Item | Here | Covered by |
-|---|---|---|---|
-| 1 | Curve rounding direction | yes | `testFuzz_a_buy_rounds_for_the_curve`, `testFuzz_a_sale_rounds_for_the_curve`, `testFuzz_buy_then_sell_never_profits`, `invariant_every_curve_can_pay_its_holders` (the brief's `invariant_curve_unb_covers_every_sale`, under the model's name), `invariant_the_curve_product_never_falls`, `invariant_unb_is_conserved`, the model tests |
-| 2 | Virtual reserves and forced graduation | in part | Virtual reserves are immutables; graduation is a function of the sold-out state and pays nobody: `test_a_forced_fill_gains_nothing_from_graduation`, `test_a_graduation_that_fails_leaves_the_buy_standing_and_anyone_retries`. The brief's "fill, graduate and sell in one transaction nets ≤ 0" needs the pool: graduation stage |
-| 3 | Sniping and bundled buys | yes | `test_snipe_tax_falls_from_half_to_nothing_over_five_minutes_and_is_burned`, `test_every_buy_in_the_window_pays_the_tax_even_bundled`, `test_the_launch_buy_pays_no_snipe_tax`, `testFuzz_the_snipe_tax_falls_evenly`, `test_model_snipe_tax_by_minute`, `test_model_snipe_buy_burns_half` |
-| 4 | Sandwiching the fetch's swap and buy | yes | `test_fetch_buy_rejects_cross_block_manipulation` (a push in block N and the claim in N+1 park; the pusher sells back 1,960,200 of its 2,000,000 UNB), `test_a_push_inside_the_drift_buys_and_still_costs_the_pusher` (100,000 back as 98,010), `test_a_sniper_gains_nothing_from_a_young_coins_fetch` (1,000,000 back as 485,100), `test_a_young_coin_parks_until_it_has_a_window`, `test_model_same_minute_fetches_park_under_the_drift_bound`. The swap's minimum is the pool's steady quote; the buy's is the curve's quote in the same call |
-| 5 | Reentrancy | token and graduation paths | `test_reentry_through_the_token_is_refused_everywhere` (all six entry points, from inside a buy and a sale), `test_a_graduation_that_re_enters_is_refused`, `test_coins_reach_a_contract_without_calling_it`, `test_graduate_refuses_a_trading_coin_and_graduate_from_buy_refuses_callers`. The v4 unlock callback and hook: graduation stage |
-| 6 | Pool initialised early at a wrong price | no: graduation stage | the init-guard hook |
-| 7 | Donation griefing | yes | `test_donations_change_nothing`; the invariant handler donates UNB and coins and `invariant_unb_is_conserved`, `invariant_coin_supply_is_fixed` keep their books |
-| 8 | Forcing, blocking or failing graduation | the hook | `test_a_graduation_that_fails_leaves_the_buy_standing_and_anyone_retries`, `test_a_graduation_that_burns_its_gas_leaves_the_buy_standing`, `test_a_filling_buy_without_gas_for_graduation_reverts_low_gas`, `test_a_launch_buy_that_sells_the_curve_out_graduates_at_launch`, `invariant_a_sold_out_curve_holds_only_the_held_back_coins`. Checking on every buy that the pool can be seeded (Clank's per-tick bound) is the graduation stage's |
-| 9 | LP-lock bypass | no: graduation stage | |
-| 10 | Fee-on-transfer and rebasing tokens | yes | `test_a_fee_on_transfer_unb_is_refused_on_the_first_pull` (every UNB pull checks the amount received); `test_the_coin_is_a_plain_erc20` |
-| 11 | Reward-per-share inflation | yes | The sum divides the paid part by the earning count, which is paid `⌊R · e / SUPPLY⌋`: nothing to inflate. `testFuzz_a_stake_earns_in_proportion_to_its_size` (F6), `invariant_stakes_hold_what_they_owe_plus_dust`, `test_model_pays_report` (63/11 then 126/23/90, as the model) |
-| 12 | Stake just before a payout | yes | `test_a_stake_earns_from_the_next_epoch_only`, `test_a_check_starts_earning_from_then_and_never_pays_the_past`, `test_model_pays_report` (`payerPaidByItsOwn` 0), `test_a_line_pays_earlier_stake_then_buys_and_stakes_for_the_payer` (the line's own check comes after its payout) |
-| 13 | Dust and DoS on lots | yes | One lot per delay, at most 8; only the fetch and bounty contracts `stakeFor`, into the wallet's own fetch-delay lot: `test_stake_refuses_bad_terms` (`TooManyLots`), `test_lots_of_one_delay_are_one_lot`, `test_only_the_fetch_and_bounty_contracts_stake_for_a_wallet`, `test_stake_for_a_wallet_whose_lots_are_full_sends_the_coins_unstaked` |
-| 14 | Unstake delay bypassed by transfer | yes | Staked coins sit in `CoinStakes`; there is no receipt token. `test_unstaking_takes_the_newest_coins_and_stops_earning_at_once`, `test_withdraw_returns_coins_after_the_lots_own_delay`, `test_asking_again_restarts_only_that_lots_clock`, `test_a_grant_never_lengthens_or_relocks_a_holders_lot`, `test_model_lock_report_fails_to_grief`, `invariant_no_exit_is_lengthened_by_anothers_act` |
-| 15 | CREATE2 squatting and front-running | yes | `test_launch_refuses_anyone_else`, `test_a_front_run_launch_reverts_and_the_contributor_still_launches`, `test_a_squatters_clone_lands_elsewhere_and_cannot_mint`, `test_the_coin_lands_where_predicted_and_nowhere_else`, `test_funds_sent_to_the_coin_address_first_do_not_block_its_launch`, `test_only_the_factory_mints_and_only_once`, `test_an_entry_launches_once` |
-| 16 | Signature replay | does not apply | these contracts take no signed message |
-| 17 | Voucher double-spend | does not apply | Settlement's `spentLine`; one line is one `onLine` call (fetch stage) |
-| 18 | USDC decimals | does not apply | the curve is UNB only; the interfaces state USDC in 6 decimals |
-| 19 | Bounty limit front-running | yes | `test_model_limit_report_open`/`_limited`/`_wide` (2,337 / −14 / 3,000 filled, as the model), `test_a_front_run_above_the_limit_fills_nothing`, `test_a_limit_fills_only_what_its_price_allows`, `testFuzz_a_limited_fill_is_the_most_within_the_limit`, `testFuzz_quote_unb_for_coins_is_the_least_that_buys_them` |
-| 20 | Bounty dust fills, cancelling, wash release | yes | `test_a_dust_share_fills_nothing`, `test_refund_is_the_posters_pull_of_what_is_its_own` (nothing back before the deadline, the reserve stays), `test_lines_from_the_contributors_own_party_release_nothing`, `test_a_one_party_drain_by_use_is_held_to_five_percent` (model numbers), `test_release_by_use_shares_add_up_to_the_reserve`, `test_model_settle_pump_report_plain`/`_pumped`, `test_a_lines_cost_does_not_grow_with_the_bounties_on_its_site` |
-| 21 | Buy-and-burn sandwiching | the tax side | the snipe tax burns UNB with no swap (`test_snipe_tax_falls_…`, `test_a_unb_without_burn_sends_the_tax_to_the_dead_address`); `burnBatch` is untouched |
-| 22 | Self-payment and wash loops | does not apply | the curve pays nobody for a trade; Settlement and `CoinFetch` |
-| 23 | Cheap griefing of others' funds | yes | `invariant_no_stranger_lowers_anothers_holdings` (curve), `invariant_no_holding_falls_by_anothers_act` and `invariant_no_exit_is_lengthened_by_anothers_act` (all four contracts, every action), `test_a_report_of_failure_changes_only_the_reporters_flag`, `test_model_false_failures_move_nothing`, `test_no_call_takes_from_a_wallet_but_its_own`. Every payout is pulled: fees, holders' earnings, contributors' fallback, bounty refunds |
-| 24 | Claim gas around a try | yes | `test_a_claim_without_gas_for_the_buy_reverts_low_gas` (whole or `LowGas`), `test_a_line_never_reverts_on_the_pools_state` (a pool that spins costs a claim its allowance and no more), `test_a_filling_buy_without_gas_for_graduation_reverts_low_gas` |
-| 25 | Chain-client findings | does not apply | node code |
+| # | Item | Covered by |
+|---|---|---|
+| 1 | Curve rounding | `testFuzz_a_buy_rounds_for_the_curve`, `testFuzz_a_sale_rounds_for_the_curve`, `testFuzz_buy_then_sell_never_profits`, `invariant_every_curve_can_pay_its_holders` (three suites), `invariant_the_curve_product_never_falls`, the model tests |
+| 2 | Forced graduation | `test_a_forced_fill_gains_nothing_from_graduation` (fill, graduate, sell in the pool: nets less than it cost), `test_fill_graduate_and_round_trip_in_the_pool_through_route_coins` (real pool), `testFuzz_a_forced_graduation_then_a_sale_into_the_pool_nets_nothing`, `testFuzz_forcing_graduation_gains_a_holder_nothing_over_selling_on_the_curve` |
+| 3 | Sniping, bundled buys | `test_snipe_tax_falls_from_half_to_nothing_over_five_minutes_and_is_burned`, `test_the_snipe_tax_at_the_windows_edge_seconds`, `test_every_buy_in_the_window_pays_the_tax_even_bundled`, `test_the_launch_buy_pays_no_snipe_tax`, `testFuzz_the_snipe_tax_falls_evenly`, `test_model_snipe_tax_by_minute` |
+| 4 | Sandwiching the fetch | `test_fetch_buy_rejects_cross_block_manipulation`, `test_a_push_inside_the_drift_buys_and_still_costs_the_pusher`, `test_a_sniper_gains_nothing_from_a_young_coins_fetch`, `test_a_young_coin_parks_until_it_has_a_window`, `test_a_pushed_pool_price_parks_the_fetch`, `test_model_same_minute_fetches_park_under_the_drift_bound` |
+| 5 | Reentrancy, the unlock callback | `test_reentry_through_the_token_is_refused_everywhere`, `test_a_graduation_that_re_enters_is_refused`, `test_a_pool_that_re_enters_gets_nowhere`, `test_a_fee_recipient_reentering_its_withdrawal_is_refused`, `test_graduations_callback_is_unreachable_from_another_unlock`, `test_a_reentrant_unb_inside_the_seed_callback_reaches_nothing`, `test_a_reentrant_unb_inside_a_pool_buy_and_a_collection_reaches_nothing`, `test_a_malicious_hook_on_a_sibling_pool_reaches_nothing` |
+| 6 | A pool opened early at a wrong price | `test_nobody_but_graduation_opens_a_coins_pool_and_graduation_then_succeeds`, `test_the_hook_answers_only_the_pool_manager_has_one_entry_point_and_holds_nothing`, `test_a_sibling_pool_neither_blocks_nor_captures_graduation` |
+| 7 | Donation griefing | `test_donations_change_nothing`, `test_donations_before_seeding_change_nothing`, the turn-1 invariant handler's donations |
+| 8 | Forcing, blocking or failing graduation | the sold-out table above; `test_a_graduation_that_burns_its_gas_leaves_the_buy_standing`, `test_a_filling_buy_without_gas_for_graduation_reverts_low_gas`, `test_the_recommended_graduation_gas_graduates_inside_the_filling_buy`, `test_gas_of_graduation_measured_cold`, `testFuzz_any_curve_history_graduates_at_the_terminal_reserves`, `test_graduation_refuses_curve_numbers_that_could_never_seed` |
+| 9 | LP-lock bypass | `test_the_locked_position_cannot_be_drawn_through_the_pool_manager`, `testFuzz_no_stranger_call_draws_the_position`, `invariant_the_locked_liquidity_never_falls`, `invariant_the_lp_lock_is_never_withdrawn` (real stack) |
+| 10 | Fee-on-transfer tokens | `test_a_fee_on_transfer_unb_is_refused_on_the_first_pull`, `test_a_unb_that_delivers_less_is_refused_on_receipt`, `test_the_coin_is_a_plain_erc20` |
+| 11 | Reward-per-share inflation | `testFuzz_a_stake_earns_in_proportion_to_its_size`, `invariant_stakes_hold_what_they_owe_plus_dust`, `test_model_pays_report` |
+| 12 | Stake just before a payout | `test_a_stake_earns_from_the_next_epoch_only`, `test_a_check_starts_earning_from_then_and_never_pays_the_past`, `test_an_epoch_running_backwards_bricks_nothing_and_pays_nothing_early`, `test_model_pays_report` |
+| 13 | Dust and DoS on lots | `test_stake_refuses_bad_terms`, `test_lots_of_one_delay_are_one_lot`, `test_only_the_fetch_and_bounty_contracts_stake_for_a_wallet`, `test_stake_for_a_wallet_whose_lots_are_full_sends_the_coins_unstaked` |
+| 14 | Unstake delay bypass | `test_unstaking_takes_the_newest_coins_and_stops_earning_at_once`, `test_withdraw_returns_coins_after_the_lots_own_delay`, `test_a_grant_never_lengthens_or_relocks_a_holders_lot`, `test_model_lock_report_fails_to_grief`, `invariant_no_exit_is_lengthened_by_anothers_act` (two suites) |
+| 15 | CREATE2 squatting | `test_launch_refuses_anyone_else`, `test_a_front_run_launch_reverts_and_the_contributor_still_launches`, `test_a_squatters_clone_lands_elsewhere_and_cannot_mint`, `test_the_coin_lands_where_predicted_and_nowhere_else`, `test_funds_sent_to_the_coin_address_first_do_not_block_its_launch` |
+| 16 | Signature replay | does not apply: no contract here takes a signed message |
+| 17 | Voucher double-spend | does not apply here: Settlement's `spentLine`; one line is one `onLine` |
+| 18 | USDC decimals | `MockUSDC` has 6 decimals in every stack suite; the curve and pool are UNB only |
+| 19 | Bounty limit front-running | `test_model_limit_report_*`, `test_a_front_run_above_the_limit_fills_nothing`, `test_a_limit_fills_only_what_its_price_allows`, `testFuzz_a_limited_fill_is_the_most_within_the_limit`, `test_a_bounty_fills_a_graduated_coin_in_its_pool_within_its_limit` |
+| 20 | Bounty dust, cancelling, wash release | `test_a_dust_share_fills_nothing`, `test_refund_is_the_posters_pull_of_what_is_its_own`, `test_an_earned_share_waits_for_anyone_while_the_poster_refunds`, `test_lines_from_the_contributors_own_party_release_nothing`, `test_a_one_party_drain_by_use_is_held_to_five_percent`, `test_release_by_use_shares_add_up_to_the_reserve`, `test_a_lines_cost_does_not_grow_with_the_bounties_on_its_site` |
+| 21 | Buy-and-burn sandwiching | the snipe tax burns UNB with no swap (`test_snipe_tax_falls_…`, `test_a_unb_without_burn_sends_the_tax_to_the_dead_address`); `burnBatch` is Settlement's and untouched |
+| 22 | Self-payment, wash loops | `test_model_wash_pays_report` (loses ≥ 30%), `test_a_lister_paying_its_own_entry_is_an_ordinary_line`, `test_a_one_party_drain_by_use_is_held_to_five_percent` |
+| 23 | Cheap griefing of others' funds | `invariant_no_holding_falls_by_anothers_act` (mock and real stacks, with a stranger calling everything), `invariant_nothing_leaves_but_the_strangers_own`, `test_a_report_of_failure_changes_only_the_reporters_flag`, `test_model_false_failures_move_nothing`, `test_no_call_takes_from_a_wallet_but_its_own`, `test_a_failing_stakes_contract_never_blocks_collection_or_loses_a_fee` |
+| 24 | Claim gas around a try | `test_a_claim_without_gas_for_the_buy_reverts_low_gas`, `test_a_line_never_reverts_on_the_pools_state`, `test_a_filling_buy_without_gas_for_graduation_reverts_low_gas`, `test_a_sale_cannot_starve_the_retry_to_reopen_the_curve` |
+| 25 | Chain-client findings | does not apply: node code |
 
 ## Where this departs from the spec or the model
 
-1. **The snipe tax is burned as UNB**, not "sent to the burn buffer" (`coin.snipe-tax`): the buffer holds USDC. The model
-   and the brief burn it (QREADME item 16).
-2. **The trade fee goes to one immutable address by pull.** The spec says "to the platform"; who that is, and whether
-   it should be the stakers or the burn instead, is the owner's (brief Q3).
-3. **A sold-out coin does not trade** until it graduates, as in the model. The spec is silent. With graduation in the
-   filling buy the state lasts one transaction unless graduation fails.
-4. **Seconds, not blocks, for the snipe window** (and, in the interfaces, exit delays). R1.28 counts epochs in blocks;
-   the snipe window (5 minutes) and the exit delay (24 hours) are not epochs.
-5. **A graduated coin does not trade through `RouteCoins` yet.** `buy` and `sell` revert `WrongState(Graduated)`; the
-   interface says they will route to the pool once graduation exists.
-6. **The price cumulative is on chain** (one running sum per coin, no ring), because a client needs a time-weighted price
-   it doesn't have to trust to one block. The brief's §1.4 dropped the silo's 3-hour ring, not this.
-7. **A launch needs a live entry for the bounty contract too.** `coin.bounty-launch` releases "when an entry is listed
-   for it", so this is the same rule enforced in one place.
+1. **The snipe tax is burned as UNB**, not "sent to the burn buffer" (`coin.snipe-tax`): the buffer holds USDC. The
+   model and the brief burn it.
+2. **The trade fee goes to one immutable address by pull** (`_accrueFee`). The spec says "to the platform"; who that is
+   is the owner's (brief Q3).
+3. **A sold-out coin whose graduation fails reopens on a sale** (owner's decision, 11 Nov). The model's `sell` waits
+   for graduation; the spec is silent. See the sold-out section for why it can't be farmed or used to block.
+4. **Seconds, not blocks, for the snipe window, exit delays and price windows.** R1.28 counts epochs in blocks; these
+   are not epochs.
+5. **The price record is on chain** (one running sum per coin, no ring).
+6. **A launch needs a live entry for the bounty contract too.**
+7. **The fetch's buy has a drift bound the model doesn't** (1% over 15 minutes); a coin younger than the window parks
+   its fetches, so a fetch never pays the snipe tax (the model's fetch does). At the model's numbers two fetches in one
+   minute park the second (`test_model_same_minute_fetches_park_under_the_drift_bound`).
+8. **A claim that can't give the buy its gas reverts `LowGas`; it does not park.** Parking on the caller's gas would
+   make `eth_estimateGas` pick the parking path every time. Gas a pool burns inside the allowance parks.
+9. **The lister is checked when it served the line** (`coin.check`'s wording), not on any counted line (the model).
+10. **A passed line that doesn't count leaves the latest-passed flag alone** (R4.33); the model sets it.
+11. **A by-use release counts no line from the contributor's own party** (`controllerOf`). The spec says "from any
+    wallet"; this is the self-dealing class the security audits asked to design out. It is one function,
+    `CoinBounties._countsForUse`; to follow the spec's letter, make it return true.
+12. **A limited bounty fills the most coins within its limit on the curve** (the model takes the largest of the whole,
+    a half … a sixteenth); in the pool, where no exact-out quote exists, it does as the model does.
+13. **Release by use converts the 5% at the pool's steady quote**; the model uses spot.
+14. **Only Settlement writes checks**, so a bounty's grant is checked by the approving call's own line (the poster;
+    the lister if it served it), not by the bounty contract.
 
-Stage 2:
+## Open points
 
-8. **The fetch's buy has a drift bound the model doesn't.** A fetch buys only when the coin's price is within 1% of its
-   mean over 15 minutes, and a coin younger than that parks its fetches. At the model's numbers one fetch moves a curve
-   about 4%, so two fetches in one minute park the second (`test_model_same_minute_fetches_park_under_the_drift_bound`;
-   completed later, they end with exactly the model's coins). `settle_pump_report` replays with the bound opened.
-9. **A claim that can't give the buy its gas reverts `LowGas`; it does not park.** The brief asked for low gas to park.
-   Parking on the caller's gas would make `eth_estimateGas`, which finds the least gas that succeeds, pick the parking
-   path every time, so no claim at its estimate would ever buy. The security branch reached the same rule for the
-   withholding swap (`_tryBuy`, update of 11 Nov). Gas a pool burns inside the allowance parks.
-10. **A fetch never pays the snipe tax.** The model's fetch buys at any time and pays the tax inside the window; here a
-    coin younger than `WINDOW` (≥ the snipe window) parks the fetch instead.
-11. **The lister is checked when it served the line, not on any counted line.** `coin.check` says "its own live listing
-    of the entry served"; the model (and #236) checks the contributor on every counted line (QREADME item 18). In the
-    model's scenarios the lister serves, so they agree.
-12. **A passed line that doesn't count leaves the latest-passed flag alone.** R4.33 says such a line "keeps no stake
-    counting"; the model sets the flag on every passed line.
-13. **A by-use release counts no line from the contributor's own party** (`controllerOf`). The spec says "from any
-    wallet"; the brief (item 20) asks for the filter. Unlinked wallets count as in the model, held by the 5% cap.
-14. **A limited bounty fills the most coins within its limit**, not the largest of the whole, a half … a sixteenth (the
-    model's approximation). Where the whole fits, both spend it all, so `limit_report` matches.
-15. **A confirmation that buys nothing reverts and leaves the bounty open** (the model's `confirmW` is then not `ok` and
-    the bounty stays open, so they agree); a by-use share that buys nothing goes to the poster, as in the model.
-16. **Release by use converts the 5% at the pool's steady quote** (with the quote's own price impact); the model uses the
-    pool's spot price. On the model's numbers they agree for `settle_pump_report` (14).
-17. **A bounty's coins are checked by the approving call, not by the bounty contract.** `coin.bounty-launch` says both
-    halves are "checked from the approving call"; the poster's own counting line, which a confirmation needs, checks the
-    poster, and the lister when it served that line. A grant to a lister that did not serve earns once the lister is
-    checked another way. Only Settlement writes checks.
+- **Graduation can't be checked at `RouteCoins`' construction** (it is deployed after); the launch check stands in.
+- **`OpenZeppelin Checkpoints` uses assembly not marked memory-safe**, which stops via-IR moving variables to memory in
+  `CoinBounties`. It compiles, but a change there can trip "stack too deep"; replacing it with an annotated copy would
+  remove the risk.
+- **The deploy order is the script's** (graduation last); any order with correct predictions works, but the node's
+  `chain deploy` must use one.
+- **Unreleased by-use shares wait for ever**, releasable by anyone at any time; the poster can't take them back.
+- **`coin.claims` says "Merkle root" and `coin.holders-share` "running sum"** (brief Q1); the contracts use the sum.
+- **`params.toml` describes `route_coin.unstake_delay` as "unstaking takes this long"**; it is the default fetch delay.
 
-## What later stages must honour
+## Tests
 
-- `ICoinSettlement` is `LeanSettlement`'s `entry(bytes32)`, `controllerOf(address)` and `epoch()` as they are today.
-  Stage B may change what `entry` computes for `live` (today it reads `RouteStakes.takenDown`) but not its signature.
-- **Wiring is by constructor immutables, with no admin.** `RouteCoins` names `BOUNTIES`, `FEE_RECIPIENT` and
-  `GRADUATION`. Contracts deployed after it learn its address; contracts it names are deployed at addresses the deploy
-  script predicts. Each later contract should check in its constructor that `RouteCoins` names it.
-- `ICoinGraduation.seed(coin, unb, coins)` is called once per coin, only by `RouteCoins`, after it has transferred
-  exactly those amounts; a revert leaves the coin `SoldOut` and retryable. Graduation must succeed within
-  `GRADUATION_GAS`, and its `priceOf`/`observe` take over a graduated coin's price record from the graduation timestamp.
-- After graduation `IRouteCoins.buy`/`sell`/`quote*` keep their signatures and route to the pool, so `CoinFetch` and
-  `CoinBounties` always buy through `RouteCoins`.
-- `ICoinStakes`: one lot per (coin, wallet, exit delay); `stakeFor` uses the wallet's own `fetchDelayOf`, so a fetch or a
-  grant never lengthens a lot the holder chose; `noteLine` carries the line's epoch so a late claim can't overwrite a
-  later result; `payHolders` divides by the fixed supply. `addPoolFees` pulls (approve first), takes either amount as
-  zero and never reverts for want of earning stake.
-- `ICoinFetch.onLine` is called after Settlement has transferred the USDC (it checks it holds it); it reverts only
-  `LowGas` for want of gas, parks on any pool or curve state (`completeBuy` by anyone), and owes `coin.split`'s
-  fallback to the contributor by pull. Settlement calls the three hooks in the order above.
-- Deployment order: `RouteCoins` (naming the predicted `CoinBounties`), `CoinStakes` (naming the predicted `CoinFetch`),
-  `CoinFetch` (checks `CoinStakes.FETCH()`), `CoinBounties` (checks `RouteCoins.BOUNTIES()`); `StackBase` does it.
-- Once graduation trades a coin in its pool, `CoinFetch.buyFor` must accept `Graduated` and read the pool's last trade
-  time (today `lastTradeAt` is the curve's); until then a graduated coin's fetches park.
-- Prices are UNB per coin scaled by 1e18 everywhere (`priceOf`, `observe`, `ICoinBounties.Bounty.limitPrice`).
+`FOUNDRY_PROFILE=v4 forge build && forge test --match-path 'test/coins/*'`. The PoolManager (v4-core, BUSL-1.1, tests
+and private devnets only) is built alone into `out/v4` and deployed from its artifact.
 
-## Found in the brief, the spec or the model
-
-- **Brief Part 3 item 4's test can't be met by its mitigation.** A price stored at the first touch of each block stops a
-  push in the claim's own block, but the test pushes in block N and claims in N+1, where that stored price is the pushed
-  one. `CoinFetch` now reads a windowed mean of the curve's own record; its window and drift are new numbers.
-- **The model's `settle_pump_report` pump sells the curve out**, then its scenario sells back into the sold-out curve,
-  which its own `sell` action forbids. The contract test pumps 5,000 instead (`test_model_settle_pump_report_pumped`).
-- **`coin.bounty-launch` says the bounty releases "when an entry is listed for it"**; how a bounty matches an entry is
-  open (`open.coin-bounty-site`). The contract matches on the domain hash Settlement's `entry` returns.
-- **Unclaimed by-use shares wait forever.** Release by use is per entry and anyone may call it; an entry nobody releases
-  keeps its share in the bounty. The spec says nothing on how long a share waits for its entry.
-- **A graduation that can never succeed freezes the coin**: no buy and no sale. The graduation stage must make every
-  accepted buy leave a seedable pool (Clank checks the v4 per-tick bound on each trade), or the owner must decide that
-  sales reopen a sold-out curve.
-- **`coin.curve` says the fee goes "to the platform"**, while `decide.one-part-to-stake` says the platform takes no
-  share of a detail fee and `build.clank` says no owner anywhere. Both can hold (a trade fee is not a detail fee), but
-  "the platform" needs an address and a decision (Q3).
-- **`coin.claims` says "Merkle root" and `coin.holders-share` says "running sum"** (brief Q1). The interfaces follow the
-  running sum.
-- **`params.toml` still describes `route_coin.unstake_delay` as "unstaking takes this long"**, though `rank.exit-delay`
-  makes it the client's default. The interfaces treat it as the default fetch delay.
-- **`GRADUATION_GAS` is a number with no parameter.** It is a deployment constant, to be measured once graduation exists.
-- **The model's `quoteSell` cap never binds** in any reachable state (`every_curve_can_pay_its_holders`); it is kept
-  because `coin.curve` requires it.
+| Suite | What |
+|---|---|
+| `RouteCoins.t.sol`, `RouteCoinsFuzz.t.sol`, `RouteCoinsAttacks.t.sol`, `RouteCoinsInvariants.t.sol`, `RouteCoinsModel.t.sol`, `RouteCoinsHardening.t.sol` | the curve |
+| `CoinStakes.t.sol`, `CoinFetch.t.sol`, `CoinBounties.t.sol`, `StackModel.t.sol`, `StackInvariants.t.sol`, `StackHardening.t.sol` | staking, the fetch, bounties (mock graduation) |
+| `Graduation.t.sol`, `GraduationAttacks.t.sol`, `GraduationFuzz.t.sol`, `GraduationInvariants.t.sol`, `GraduationModel.t.sol`, `SoldOut.t.sol` | graduation and the pool, with v4's PoolManager |
+| `RealStackInvariants.t.sol` | every contract real (v4 PoolManager, graduation, stakes, fetch, bounties) with a mock Settlement and UNB pool |
+| `DeployCoins.t.sol` | the deploy script |
