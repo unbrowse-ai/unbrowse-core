@@ -21,12 +21,18 @@ INSTALLS = re.compile(r"\b(npm\s+(install|ci|i|exec)\b|npx\b|bunx\b|bun\s+(insta
 SIGNERS = {"release.yml", "updates.yml"}
 # A signing job runs the signing scripts, which use Node's built-in crypto and the system's tar, and nothing else from
 # the repository: a packing script runs package managers.
-SCRIPTS = re.compile(r"\b(sh|bash|zsh|python3?|node)\s+(\S+)")
+SCRIPTS = re.compile(r"\b(sh|bash|zsh|python3?|node)\s+(?:-I\s+)?(\S+)")
 # A program run by its path (`./x`, `scripts/x.sh`) is a script too.
 RUN_BY_PATH = re.compile(r"(?:^|[\s;&|(])(\.{0,2}/?[\w.-]+/[\w./-]+)")
 # Ways to hand a job every secret without naming one: no job, in any workflow, may use them.
 ALL_SECRETS = re.compile(r"toJSON\(\s*secrets\s*\)|secrets\s*\[|secrets:\s*inherit")
-SIGNING_SCRIPTS = (".github/scripts/sign-manifest.mjs", ".github/scripts/updates.mjs")
+SIGNING_SCRIPTS = (
+    ".github/scripts/sign-manifest.mjs",
+    ".github/scripts/sign-artifact-manifest.mjs",
+    ".github/scripts/updates.mjs",
+    ".github/scripts/verify-artifact-manifest.mjs",
+    ".github/scripts/artifact-hashes.py",
+)
 
 
 def problems(folder: pathlib.Path) -> list[str]:
