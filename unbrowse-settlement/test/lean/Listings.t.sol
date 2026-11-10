@@ -1227,6 +1227,56 @@ contract ListingsFraudTest is ListingsBase {
         assertEq(onRoute, copierOn, "untouched");
     }
 
+    /// A reveal with no commitment, copied from a reporter's, convicts at once and sets the fraud's epoch to its own,
+    /// reaching backers that checked after the reporter knew. When the reporter's earlier commitment is revealed, the
+    /// proof's epoch moves back to it, and a backer whose only check came after it is spared at the settling, though
+    /// it was frozen.
+    function test_fraud_anEarlierCommitmentMovesAFrontRunProofsEpochBack() public {
+        _commit(ALICE_PK, CONTENT, reporter);
+        uint64 committedAt = s.epoch();
+        _warp(2);
+        _claimN(_id(CONTENT), 1, 1 ether); // the payer's first check through Alice's entry, after the commitment
+        address bot = makeAddr("front-runner");
+        _reveal(ALICE_PK, CONTENT, bot);
+        (, uint32 k) = st.proofsOn(route, _id(CONTENT));
+        (uint64 fraudAt,,,,,) = st.proofOf(route, k);
+        assertEq(fraudAt, s.epoch(), "uncommitted: the reveal's own epoch");
+        st.register(route, payer, k);
+        (uint256 frozen,,) = st.frozenOf(route, k, payer);
+        assertEq(frozen, 6 ether, "reached and frozen");
+        _reveal(ALICE_PK, CONTENT, reporter);
+        (fraudAt,,,,,) = st.proofOf(route, k);
+        assertEq(fraudAt, committedAt, "moved back to the commitment's epoch");
+        _close(_pair(ALICE_PK, CONTENT));
+        uint256 supply = unb.totalSupply();
+        st.unfreeze(route, k, payer);
+        assertEq(supply, unb.totalSupply(), "its check came after the fraud was known: nothing burns");
+        assertFalse(st.marked(payer));
+        assertEq(st.cooling(payer), 6 ether, "its stake comes back, cooling");
+    }
+
+    /// A commitment not revealed in time is void (R6.16), and it may be made again: the same hash, renewed from now.
+    function test_fraud_anExpiredCommitmentCanBeMadeAgain() public {
+        _commit(ALICE_PK, CONTENT, reporter);
+        (bytes32 c,) = _commitmentOf(ALICE_PK, CONTENT, reporter);
+        (, uint64 first) = court.commits(c);
+        _warp(court.VEST_EPOCHS() + 1);
+        _commit(ALICE_PK, CONTENT, reporter);
+        (, uint64 again) = court.commits(c);
+        assertEq(again, s.epoch(), "renewed");
+        assertGt(again, first);
+        _warp(1);
+        _reveal(ALICE_PK, CONTENT, reporter);
+        (,,,, address rep,,,,,,,) = court.cases(_pair(ALICE_PK, CONTENT));
+        assertEq(rep, reporter, "the renewed commitment names its reporter");
+    }
+
+    function _commitmentOf(uint256 pk, string memory content, address by) internal view returns (bytes32 c, bytes32 pair) {
+        (, bytes memory sa,, bytes memory sb) = _conflict(pk, content);
+        pair = _pair(pk, content);
+        c = court.commitment(pair, by, court.evidenceOf(sa, sb));
+    }
+
     /// A fraudster with almost nothing filled convicts itself through a sybil (§73.5 item 1). A check must pay at least
     /// `MIN_CHECK_CENTS` (R-8), so the fresh entry a payer checks through always fills its contributor's bond a little;
     /// the self-report takes back at most a quarter of that. Under `MIN_BACKING_BOND` it opens no proof against the

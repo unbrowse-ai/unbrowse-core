@@ -409,6 +409,11 @@ contract RouteStakes {
         settlement.forfeit(w, bond, address(court), usdc);
     }
 
+    /// @notice The court found an earlier commitment for proof `k` of `route`: its fraud epoch moves back to `at`.
+    function refraud(bytes32 route, uint32 k, uint64 at) external onlyCourt {
+        _book.refraud(route, k, at);
+    }
+
     /// @notice The court's decision on proof `k` of `route`: whether the backers it froze are spared (R6.34).
     function decide(bytes32 route, uint32 k, bool spared) external onlyCourt {
         _book.decide(route, k, spared);
@@ -421,9 +426,10 @@ contract RouteStakes {
     }
 
     /// @notice Settles `wallet`'s stake frozen by proof `k` on `route` once the court has decided it: its share of the
-    ///         cap is burned out of its bond, its held earnings are burned, and it is marked;
-    ///         the rest, or all of it when the backers are spared, is free bond again, and spared earnings are its own to
-    ///         collect on the route again. Anyone may.
+    ///         cap is burned out of its bond, the same share of its held earnings is burned, and it is marked for that
+    ///         share of MARK_EPOCHS; the rest, or all of it when the backers are spared, cools on the route for
+    ///         `claims.unbond` before it is free bond again, and unburned earnings are its own to collect on the route
+    ///         again. Anyone may.
     function unfreeze(bytes32 route, uint32 k, address wallet) external {
         uint256 frozen = _book.frozen[route][k][wallet].stake;
         (uint256 burn, uint64 until, bool own) = _book.unfreeze(route, k, wallet, epoch());
@@ -434,6 +440,10 @@ contract RouteStakes {
         if (d > frozen) d = frozen;
         burn -= burn * d / frozen;
         if (d != 0) _book.stake(route, wallet, d, type(uint256).max, epoch());
+        // The rest is the wallet's again, as stake taken off the route: it cools for `claims.unbond` before it leaves
+        // the bond (R6.24), so a proof about another of the route's entries still reaches it meanwhile.
+        uint256 rest = own ? frozen - burn - d : 0;
+        if (rest != 0) _book.coolBack(route, wallet, rest, epoch(), epoch() + settlement.unbondEpochs());
         uint64 markedUntil;
         if (burn != 0) {
             settlement.forfeit(wallet, burn, address(0), 0);

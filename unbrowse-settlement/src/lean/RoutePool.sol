@@ -418,6 +418,25 @@ library RoutePool {
         return true;
     }
 
+    /// @notice Moves proof `k`'s fraud epoch back to `at`, never forward: an earlier commitment revealed after an
+    ///         uncommitted reveal shows the fraud was known by then, so the proof reaches only checks made by then.
+    function refraud(Book storage bk, bytes32 r, uint32 k, uint64 at) internal {
+        Proof storage P = bk.proofs[r][k];
+        if (at < P.epoch) P.epoch = at;
+    }
+
+    /// @notice Puts `amount` of `who`'s stake a proof froze and gave back on `r` to cool until `coolUntil`, assigned and
+    ///         reachable by a proof as any stake taken off a route is (R6.24): unfrozen stake leaves the bond only by
+    ///         cooling.
+    function coolBack(Book storage bk, bytes32 r, address who, uint256 amount, uint64 now_, uint64 coolUntil) internal {
+        (, Stake storage s) = _own(bk, r, who, now_);
+        _release(bk, s, who, now_);
+        s.cool += uint128(amount);
+        s.coolUntil = coolUntil;
+        bk.assigned[who] += amount;
+        bk.cooling[who] += amount;
+    }
+
     /// @notice The court's decision on proof `k` of `r`: whether the backers it froze are spared.
     function decide(Book storage bk, bytes32 r, uint32 k, bool spared) internal {
         bk.proofs[r][k].state = spared ? 2 : 1;
@@ -448,7 +467,8 @@ library RoutePool {
             return (0, until, false);
         }
         bk.assigned[who] -= x;
-        if (P.state == 1) {
+        // Judged against the proof's fraud epoch as it ends: one moved back since the freeze spares the checks after it.
+        if (P.state == 1 && _reached(bk, r, who, P.entry, P.epoch)) {
             burn = P.frozen <= P.cap ? x : x * P.cap / P.frozen;
             // The held earnings burn in the share the stake does, so the cap bounds what a proof costs a backer in
             // earnings as it bounds what it costs in stake.

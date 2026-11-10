@@ -232,3 +232,9 @@ the owner may change, which is a new deployment.
   `Refused(NoLiquidity)`. Owner step: after a price move of more than 1% with no swap through the adapter, anyone
   (the node, or a burn-batch caller) calls `poke()` a block before the next swap. A new pool is swapped through from
   the block after it is seeded.
+- **Lows.** Stake a proof froze and gives back (spared, or the part the cap left) cools on the route for
+  `claims.unbond` (`RoutePool.coolBack`) instead of becoming free bond at once. `FraudCourt.commit` renews a commitment
+  hash that expired unrevealed. A later reveal naming an earlier commitment calls `RouteStakes.refraud`, moving the
+  proof's fraud epoch back to the commitment's; `RoutePool.unfreeze` judges reach against the final epoch, so a backer
+  frozen by a front-run uncommitted reveal for a check made after the commitment is spared. `DeployLean.s.sol`
+  requires chain 31337 or 1337 (`requireDevnet`): it deploys open-faucet test tokens and a stand-in pool.

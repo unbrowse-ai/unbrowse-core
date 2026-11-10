@@ -11,6 +11,10 @@ contract DeployLeanHarness is DeployLean {
     function leakVerifierOf() external returns (address, bytes32) {
         return leakVerifier();
     }
+
+    function devnetOnly() external view {
+        requireDevnet();
+    }
 }
 
 /// The deploy script's leak verifier (R6.15 (b), `fraud.proof_system`; audit H2, #178): SP1's mock takes empty proofs,
@@ -59,5 +63,21 @@ contract DeployLeanTest is Test {
 
         vm.setEnv("LEAK_VERIFIER", vm.toString(address(0)));
         vm.setEnv("LEAK_PROGRAM", vm.toString(bytes32(0)));
+    }
+
+    /// The script deploys test tokens with open faucets and a stand-in pool: it runs on a local devnet only, even on a
+    /// chain that names a real leak verifier.
+    function test_theDeployScriptRunsOnADevnetOnly() public {
+        DeployLeanHarness script = new DeployLeanHarness();
+        vm.chainId(31337);
+        script.devnetOnly();
+        vm.chainId(1337);
+        script.devnetOnly();
+        vm.chainId(5042002);
+        vm.expectRevert(bytes("DeployLean deploys test tokens: devnets only"));
+        script.devnetOnly();
+        vm.chainId(1);
+        vm.expectRevert(bytes("DeployLean deploys test tokens: devnets only"));
+        script.devnetOnly();
     }
 }

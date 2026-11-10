@@ -202,11 +202,14 @@ contract FraudCourt {
         return keccak256(abi.encode(at));
     }
 
-    /// @notice Commits to a proof. The first commitment of a hash stands.
+    /// @notice Commits to a proof. The first commitment of a hash stands while it can be revealed; one that has expired
+    ///         unrevealed (more than `claims.vest` old) may be made again, from now.
     function commit(bytes32 c) external {
-        if (commits[c].blockNumber != 0) return;
-        commits[c] = Commit(uint64(block.number), _epoch());
-        emit Committed(c, msg.sender, _epoch());
+        Commit memory old = commits[c];
+        uint64 now_ = _epoch();
+        if (old.blockNumber != 0 && now_ <= old.epoch + VEST_EPOCHS) return;
+        commits[c] = Commit(uint64(block.number), now_);
+        emit Committed(c, msg.sender, now_);
     }
 
     /// @notice A contributor marks a version of its route broken (R5.14): an equivocation on it found later spares its
@@ -271,6 +274,9 @@ contract FraudCourt {
             if (committed && c.blockNumber < C.since) {
                 C.reporter = msg.sender;
                 C.since = c.blockNumber;
+                // The fraud was known by this commitment's epoch: an uncommitted reveal that came first set the proof's
+                // epoch to its own and reached backers that checked after; the proof now reaches only those before.
+                if (C.proof != 0) stakes.refraud(C.route, C.proof, c.epoch);
             }
         }
         emit Revealed(pair, w, C.route, msg.sender, committed);

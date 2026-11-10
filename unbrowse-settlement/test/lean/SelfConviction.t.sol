@@ -75,4 +75,31 @@ contract SelfConvictionTest is BountiesBase {
         (uint64 markedUntil,) = st.markOf(stranger);
         assertEq(markedUntil, until + uint64(90 * cap / frozen), "marked for the share of its stake the proof took");
     }
+
+    /// Stake a proof froze and gave back leaves the bond only by cooling (R6.24), like any stake taken off a route: a
+    /// spared backer can't withdraw it at once, out of reach of a proof about another of the route's entries.
+    function test_unfrozen_stake_cools_before_it_leaves_the_bond() public {
+        _unb(builder, 2 * K);
+        vm.prank(builder);
+        st.stakeOn(ROUTE_B, 2 * K);
+        _backAndEarn();
+        (uint32 k,) = _convict();
+        st.register(ROUTE_A, stranger, k);
+        _warp(8);
+        vm.prank(address(st.court()));
+        st.decide(ROUTE_A, k, true);
+        st.unfreeze(ROUTE_A, k, stranger);
+        assertEq(st.cooling(stranger), BACKING, "spared, it cools");
+        (,,, uint64 coolUntil) = st.checkOf(ROUTE_A, stranger);
+        assertEq(coolUntil, s.epoch() + s.unbondEpochs());
+        vm.prank(stranger);
+        vm.expectRevert();
+        s.unbond(1);
+        _warp(uint64(s.unbondEpochs()));
+        vm.prank(stranger);
+        st.release(ROUTE_A);
+        vm.prank(stranger);
+        s.unbond(BACKING);
+        assertEq(unb.balanceOf(stranger), BACKING, "free once it has cooled");
+    }
 }
