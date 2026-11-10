@@ -1875,6 +1875,30 @@ mod tests {
         }
     }
 
+    /// A caller's word that the site's own call carries *inside* a longer value is the caller's too, and is written
+    /// into that value for the next call: a search's word rides in a GraphQL `variables` JSON in the query string
+    /// (`?operationName=SearchQuery&variables={"query":"gaza"}`), so the route keeps the JSON and swaps the word,
+    /// rather than freezing the walk's search as the route's (`Step::held`).
+    #[test]
+    fn a_word_inside_a_json_in_a_query_is_the_callers_word() {
+        let page = walked("GET", "https://www.news.example/search/gaza", &[], None, "<html></html>");
+        let variables = r#"{"query":"gaza","start":1,"sort":"relevance"}"#;
+        let url = format!(
+            "https://www.news.example/graphql?wp-site=aje&operationName=SearchQuery&variables={}&extensions={{}}",
+            url::form_urlencoded::byte_serialize(variables.as_bytes()).collect::<String>()
+        );
+        let call = walked("GET", &url, &[("accept", "*/*")], None, r#"{"data":{"searchPosts":[]}}"#);
+        let walk = Trace { exchanges: vec![page, call], inputs: vec![crate::trace::Input::new("q", "gaza")] };
+        let g = build(&[walk], |e| e.url.path() == "/graphql").unwrap();
+        let step = g.steps.last().unwrap();
+        let held = step.held.iter().find(|h| h.input == "q").unwrap_or_else(|| panic!("no held word: {:?}", step.held));
+        assert_eq!(held.sits, "gaza");
+        assert_eq!(held.loc, Loc::Query("variables".into()));
+        assert_eq!(held.written, Written::Json);
+        // The route's own address keeps the JSON as it was walked, with the word inside it, not blanked or frozen.
+        assert!(step.url.contains("variables="), "{}", step.url);
+    }
+
     /// A caller's word that the site's own call carries in a POST JSON body is the caller's input, not the walk's
     /// constant: a search API that takes its query in the body (`{"q":"innodb"}`, mysql.com's Oracle search) is asked
     /// for another word by the same route. The body template blanks it and the replay writes what the caller sends.
