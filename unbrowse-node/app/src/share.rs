@@ -561,7 +561,8 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     if under.is_empty() {
         return Err("this node doesn't serve that body".into());
     }
-    // A line this node couldn't keep would be dropped: with its books full, it takes on none (R6-CHAIN-3).
+    // A line this node couldn't keep would be dropped: with its books full, it takes on none (R6-CHAIN-3). Checked here
+    // first, so a full node spends no voucher; the place itself is reserved below, as the body goes out.
     chain::may_take_paid_lines()?;
     if crate::leak::taken_down(content_id) {
         return Err("that body was proven to leak a credential and is taken down".into());
@@ -595,7 +596,8 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units).await?;
     // A body callers pay for is one the store keeps longest.
     recipe::used_body(content_id, std::time::SystemTime::now());
-    network::served(me, &v, chain::current_epoch(&node.chain).await.unwrap_or(v.epoch));
+    // The line's place in the books, reserved before the body goes out (R7-CHAIN-1): refused, nothing is released.
+    network::reserve_served(me, &v, chain::current_epoch(&node.chain).await.unwrap_or(v.epoch))?;
     // Whether the payer's next failure would be free (R4.21, R7.5): what the server takes on if the use fails. It serves
     // either way: the cap is never a ban (R4.24), and past it a failed line pays in full.
     let free = chain::fail_free(&node.chain, v.payer, v.epoch).await.unwrap_or(true);
