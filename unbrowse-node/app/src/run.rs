@@ -156,6 +156,9 @@ pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<Cal
 /// Calls the route, in the owner's own session: a node runs routes for its owner's agents only. Another contributor's
 /// route runs here too, made from its body (`recipe::into_route`), under this owner's session for the site.
 fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::Node>>) -> Result<CallResult, String> {
+    // Every request this call sends, a heal's and a walled step's included, crosses the card hold where it leaves
+    // (`unbrowse_learn::hold`); set here too, for a call run outside the node's own start.
+    crate::browse::hold_requests_where_a_card_sits();
     let socket_before = route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok());
     // A host the owner excluded is one the node never learns from: no call goes there with its session, and no heal
     // walks it again, whoever calls and whenever the route was learned.
@@ -1045,6 +1048,49 @@ mod tests {
         .unwrap();
         store::save_route(&r).unwrap();
         r
+    }
+
+    /// While a card sits in a checkout of a site, or the owner is deciding on one, a route call to that site sends
+    /// nothing: an owner-learned `POST /checkout/confirm` that would commit the order under the same session never
+    /// reaches the site, whichever session calls it. Once the hold ends, the same call goes.
+    #[test]
+    fn a_route_call_cannot_commit_a_checkout_while_its_card_tab_is_locked() {
+        use std::io::{BufRead, Write};
+        store::scratch_home("run-card-hold");
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for stream in site.incoming().flatten() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let body = r#"{"order":"placed"}"#;
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/checkout/confirm");
+        let r: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "confirm", "site": "127.0.0.1", "what": "confirm the order", "method": "POST", "path": "/checkout/confirm",
+            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "write": true, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": url, "fields": [], "needs_browser": false }] }
+        }))
+        .unwrap();
+        store::save_route(&r).unwrap();
+        let lock = crate::browse::lock_for_a_card("127.0.0.1", "1:pay", store::now() + 60);
+        let held = call("confirm", &HashMap::new(), "an agent");
+        let why = match &held { Ok(c) => c.error.clone().unwrap_or_default(), Err(e) => e.clone() };
+        assert!(held.as_ref().map(|c| !c.ok).unwrap_or(true) && why.contains("card"), "{why}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the site");
+        crate::browse::unlock_card(&lock);
+        let after = call("confirm", &HashMap::new(), "an agent").unwrap();
+        assert!(after.ok, "{:?}", after.error);
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     }
 
     /// A list longer than 25 comes back whole when the answer fits a reply (183 rows of a day's numbers); one too big

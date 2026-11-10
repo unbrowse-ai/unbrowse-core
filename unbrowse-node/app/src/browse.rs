@@ -1711,6 +1711,20 @@ fn card_gate(site: &str, tab: &str, args: &[String]) -> Result<Option<String>, S
     }
 }
 
+/// Why a request the node would send to `host` waits (`unbrowse_learn::hold`): a card sits in a page of its site, or
+/// the owner is deciding on one. The payment is theirs to submit, so no route, heal, shared route or signing page of
+/// the node's reaches the site meanwhile.
+pub fn card_holds_host(host: &str) -> Option<String> {
+    let site = site_of(host);
+    site_holds_a_card(&site).then(|| format!("a card is in a checkout on {site}, or the owner is deciding on one, so the node sends {site} nothing until the owner has submitted it or the tab is closed"))
+}
+
+/// Sets [`card_holds_host`] as the rule every request the node sends crosses. Once a process is enough.
+pub fn hold_requests_where_a_card_sits() {
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| unbrowse_learn::hold::set(card_holds_host));
+}
+
 /// Whether a card the node typed may sit in the page `tab` shows (the browser's name for its document, `None` when it
 /// can't say, and its address `now`): the document it went into, or a page at that address (going back or reloading
 /// can give the fields what was typed). Fails closed: a browser in doubt, or a document the browser can't name on a

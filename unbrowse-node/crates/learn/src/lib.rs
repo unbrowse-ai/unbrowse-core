@@ -13,6 +13,7 @@ pub mod fresh;
 pub mod generated;
 pub mod goal;
 pub mod graph;
+pub mod hold;
 pub mod http;
 pub mod identity;
 pub mod judge;
