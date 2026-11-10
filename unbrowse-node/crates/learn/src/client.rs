@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::graph::{Class, Graph};
+use crate::graph::Graph;
 use crate::ledger::{route_writes, Ledger, Retry};
 use crate::mint::BrowserMint;
 use crate::replay::{replay_ledgered, Fetch, HttpFetch, ReplayError, Request};
@@ -1080,7 +1080,7 @@ impl Fetch for Runner {
                 if foreign && !self.on_the_routes_site(with.url.as_str()) {
                     return Err("the sandbox asked for a host off the route's site".to_string());
                 }
-                let mut ex = Fetch::fetch(self.transport.as_mut(), &with).map_err(|e| e.to_string())?;
+                let ex = Fetch::fetch(self.transport.as_mut(), &with).map_err(|e| e.to_string())?;
                 self.keep_set_cookies(&ex);
                 Ok(ex)
             };

@@ -786,7 +786,7 @@ impl BrowserMint {
     fn mint_in_process(&self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| MintError::Browser(format!("mint runtime: {e}")))?;
-        let mut opts = agent_browser_core::session::MintOptions {
+        let opts = agent_browser_core::session::MintOptions {
             url: url.to_string(),
             session: self.session.clone(),
             capture_dir: Some(self.capture_dir.clone()),

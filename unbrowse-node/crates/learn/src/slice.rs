@@ -427,9 +427,7 @@ pub fn assemble(scripts: &[(&str, &str)], producer: &Producer, header: &str) -> 
         return None;
     }
     // The write site's function: the slice's first piece is the function around it, or a statement to wrap.
-    let producer_fn = if src.starts_with("function") || src.starts_with("async function") {
-        format!("var __unbrowse_producer = {src};")
-    } else if src.contains("=>") && !src.starts_with('{') {
+    let producer_fn = if src.starts_with("function") || src.starts_with("async function") || (src.contains("=>") && !src.starts_with('{')) {
         format!("var __unbrowse_producer = {src};")
     } else {
         format!("var __unbrowse_producer = function(__unbrowse_req, __unbrowse_ctx) {{ {src} }};")
