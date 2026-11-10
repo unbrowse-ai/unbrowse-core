@@ -69,6 +69,28 @@ pub fn changed() {
     changes().send_modify(|n| *n += 1);
 }
 
+/// The commit lock: a hold made durable (begun, released) and the change said under it ([`committing`]), and every
+/// browser connection's final authorisation read under it ([`browser_authorized`]). A connection either is authorised
+/// before a hold is durable, and then hears the change it subscribed to before its first check, or it sees the hold.
+static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Runs `f` (making a hold durable, or releasing one) and says the hold changed, under the commit lock.
+pub fn committing<T>(f: impl FnOnce() -> T) -> T {
+    let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let out = f();
+    changed();
+    out
+}
+
+/// A browser connection's authorisation, read under the commit lock: Err with why it may not be made.
+pub fn browser_authorized(label: Option<&str>, host: &str) -> Result<(), String> {
+    let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    match browser_refused(label, host) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
+
 /// What a carried connection listens on to hear that the hold changed.
 pub fn watch() -> tokio::sync::watch::Receiver<u64> {
     changes().subscribe()
