@@ -1749,10 +1749,11 @@ fn submitted_to(browser: &str, since: u64) -> Vec<String> {
     out
 }
 
-/// Holds `browser`'s site, and every host its checkout as measured names, from now until the owner releases it.
-pub fn hold_checkout(browser: &str, measured: &crate::checkout::Measured) {
+/// Holds `browser`'s site, and every host its checkout as measured names, from now until the owner releases it. Err
+/// when the hold can't be kept: the caller fills no card.
+pub fn hold_checkout(browser: &str, measured: &crate::checkout::Measured) -> Result<(), String> {
     let since = crate::payhold::of(browser).map(|h| h.since).unwrap_or_else(store::now);
-    crate::payhold::begin(browser, &checkout_hosts(browser, measured, since));
+    crate::payhold::begin(browser, &checkout_hosts(browser, measured, since))
 }
 
 /// Sets [`card_holds_host`] as the rule every request the node sends crosses. Once a process is enough.
@@ -1876,7 +1877,7 @@ pub fn hand_over_note(site: &str, session: &str) -> Option<String> {
     let measured = crate::checkout::measure(site, &tab_of(session));
     // What the checkout names now (a host it submitted to since the last look) is held with it too.
     if let Ok(now) = &measured {
-        hold_checkout(site, now);
+        let _ = hold_checkout(site, now);
     }
     let hold = crate::payhold::of(site).unwrap_or(hold);
     match measured {
@@ -1954,7 +1955,9 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
     note_card_typed(&on, &r.label, session, &document, filled);
     match &after {
         Ok(after) => {
-            hold_checkout(&site, after);
+            if let Err(why) = hold_checkout(&site, after) {
+                crate::payhold::warn(&site, &why);
+            }
             if let Err(why) = as_approved_for_the_owner(&site, session, after) {
                 crate::payhold::warn(&site, &format!("as the card's {} went in, {why}", r.field.name()));
             }
@@ -3193,7 +3196,7 @@ mod tests {
     #[test]
     fn an_agent_cannot_change_or_submit_a_checkout_after_a_card_is_filled() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
-        crate::payhold::begin("closing.example", &["closing-pay.example".into()]);
+        crate::payhold::begin("closing.example", &["closing-pay.example".into()]).unwrap();
         // The agent closes the checkout's tab, then the whole browser goes: the hold stands through both.
         forget_approvals("closing.example", Some(&tab_of("1:pay")));
         browser_gone("closing.example");
@@ -3231,7 +3234,7 @@ mod tests {
         names.extend(["focus", "hover", "scroll", "scrollintoview", "snapshot", "wait", "screenshot", "tomorrows_command"].map(String::from));
         names.sort();
         names.dedup();
-        crate::payhold::begin("gate.example", &[]);
+        crate::payhold::begin("gate.example", &[]).unwrap();
         for name in &names {
             for a in [args(&[name.as_str()]), args(&[name.as_str(), "@e1"]), args(&[name.as_str(), "@e1", "990"]), args(&[name.as_str(), "url"]), args(&[name.as_str(), "down", "500"])] {
                 let allowed = matches!(a.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["close"] | ["get", "url"] | ["get", "title"]);
@@ -3259,7 +3262,7 @@ mod tests {
         let mut measured = fixture("document:FR1", "10.00", "");
         measured.url = "https://frames.example/checkout".into();
         measured.controls[0].attrs.push(("action".into(), "https://pay.other-processor.example/charge".into()));
-        hold_checkout("frames.example", &measured);
+        hold_checkout("frames.example", &measured).unwrap();
         assert!(card_holds_host("js.provider.example").is_some(), "the provider whose frame the checkout holds");
         assert!(card_holds_host("pay.other-processor.example").is_some(), "the host its form posts to");
         assert!(card_holds_host("www.frames.example").is_some(), "the checkout's own site");
@@ -3273,6 +3276,7 @@ mod tests {
     #[test]
     fn the_hosts_a_checkout_submits_to_are_held_with_it() {
         let _home = store::scratch_home("checkout-submits");
+        crate::payhold::seal_for_tests();
         let log = capture_dir().join(format!("{}.jsonl", session_of("netcheck.example")));
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         let line = |method: &str, url: &str| serde_json::json!({ "type": "exchange", "t": store::now() as f64, "entry": { "request": { "method": method, "url": url } } }).to_string();
@@ -3280,7 +3284,7 @@ mod tests {
         let mut measured = crate::checkout::fixture("document:N1", "10.00", "");
         measured.url = "https://netcheck.example/checkout".into();
         measured.frames.clear();
-        hold_checkout("netcheck.example", &measured);
+        hold_checkout("netcheck.example", &measured).unwrap();
         assert!(card_holds_host("api.netpay-processor.example").is_some(), "where the checkout's page sent something");
         assert!(card_holds_host("cdn.static-files.example").is_none(), "a resource it only fetched");
         crate::payhold::release("netcheck.example").unwrap();
@@ -3290,7 +3294,7 @@ mod tests {
     /// can't vouch for; a site with no hold is handed over with nothing added.
     #[test]
     fn the_owner_is_told_at_the_hand_off_what_the_node_could_not_check() {
-        crate::payhold::begin("handoff.example", &[]);
+        crate::payhold::begin("handoff.example", &[]).unwrap();
         crate::payhold::warn("handoff.example", "as the card's number went in, a value on the checkout (field 1) changed since the owner approved the card");
         let note = hand_over_note("handoff.example", "1:pay").unwrap();
         assert!(note.contains("can't vouch for the amount") && note.contains("field 1") && note.contains("couldn't measure"), "{note}");
@@ -3304,7 +3308,7 @@ mod tests {
     #[test]
     fn nothing_runs_in_a_held_site_before_its_refusal() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
-        crate::payhold::begin("early.example", &[]);
+        crate::payhold::begin("early.example", &[]).unwrap();
         for refused in [&["snapshot", "-i"][..], &["click", "@pay"], &["scroll", "down"], &["focus", "@pan"], &["get", "text", "body"]] {
             assert_eq!(refuse_where_a_card_sits("early.example", &args(refused)), Err(CARD_IS_THE_OWNERS.to_string()), "{refused:?}");
         }
