@@ -190,6 +190,7 @@ pub async fn stake_held(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<O
         if call.call().await.is_err() {
             continue;
         }
+        let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
         let tx = send!(call, "staking withheld USDC");
         log("Staked withheld USDC on a route", "bond", None, &tx, Some("Half of a claim that couldn't be swapped when it was made, bought as UNB and staked on the claim's route".into()));
         last = Some(tx);

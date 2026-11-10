@@ -649,7 +649,11 @@ impl Claim {
     /// Sends it, signed and paid for by `p`'s key.
     pub(super) async fn send<P: Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone>(&self, p: &P, d: &Deployment, what: &str) -> Result<String, String> {
         if self.shown.is_empty() {
-            return Ok(send!(LeanSettlement::new(d.settlement, p).claimBatch(self.vs.clone(), self.sigs.clone(), self.lines.clone(), self.proofs.clone()), what));
+            let s = LeanSettlement::new(d.settlement, p);
+            let call = s.claimBatch(self.vs.clone(), self.sigs.clone(), self.lines.clone(), self.proofs.clone());
+            // A claim may swap its withheld half through the pool, the pool's first change in its block.
+            let call = match crate::chain::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
+            return Ok(send!(call, what));
         }
         let at = listings_of(p, d).await?;
         let ls = ListingsDigest::new(at, p);
@@ -662,6 +666,7 @@ impl Claim {
             self.proofs.clone(),
         );
         sut_reachable!("a claim showed the signed listing of an entry no claim had credited", &serde_json::json!({ "listings": self.shown.len() }));
+        let call = match crate::chain::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
         Ok(send!(call, format!("{what}, showing {} listing{} at its first claim", self.shown.len(), if self.shown.len() == 1 { "" } else { "s" })))
     }
 }
