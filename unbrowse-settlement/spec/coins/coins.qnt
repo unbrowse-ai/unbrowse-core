@@ -140,11 +140,10 @@ module coins {
   /// The network's median exit delay (CHOSEN_EXIT), fixed in the model at a day; and the delays a staker may choose.
   pure val BG_DELAY = 1440
   pure val EXIT_DELAYS = Set(60, 1440, 10080)
-  /// A bounty released by use releases at most this much per USDC paid: 15.5% (Lewis, 10 Nov 2026: "lets do 15.5").
-  /// It was the platform's and the burn's part of the 55/30/5/5/5 split, what no lister, holder, server or site got
-  /// back. Under 65/30/5 that part is the burn's 5%: the number is Lewis's and is kept, and whether it should follow
-  /// is open (`open.use-match-after-split`).
-  pure val USE_MATCH = 1550
+  /// A bounty released by use releases at most this much per USDC paid: 5%, the burn's share, which is all a washer
+  /// that owns the site and the stake can't get back (Lewis, 10 Nov 2026: "ok drop it", from the 15.5% he had set on the
+  /// 55/30/5/5/5 split).
+  pure val USE_MATCH = 500
 
   /// The coins held back for graduation (1 − curve_share of supply), none without graduation (§102 item 1).
   val HELD = if (GRADUATION) route_coin_supply * (BPS - route_coin_curve_share) / BPS else 0
@@ -775,12 +774,14 @@ module coins {
       out: q.out }
   }
   /// Whether a step from `w0` to `w1` raised the security of any entry whose coin is `k`, by a higher market cap or by
-  /// more collateral than five UNB units (5,000 here). The curve rounds a sale's payout down to a whole unit and keeps
-  /// the rest, and the last-out value is a difference of two floored, capped quotes: the random runs find rises of
-  /// more than one unit and none of five. That is rounding at the model's coarse scale; it isn't proven to be all of it.
-  def raisedRank(w0: World, w1: World, k: str): bool = CONTENTS.exists(e => coinKey(e) == k and security(w1, e) > security(w0, e)
+  /// more collateral than `allow` (thousandths of a UNB unit). A sale to the curve floors its payout to a whole unit and
+  /// the curve keeps the rest, under one unit, so a curve sale is allowed 1,002 (the unit and two floored quotes). A
+  /// sale in the pool leaves its fee, in coins, with the position and out of circulation, which lifts every remaining
+  /// coin's last-out value by at most what those fee coins were worth: a pool sale is allowed that plus 1,002. So a
+  /// sale lifts rank by no more than rounding and the fee its seller paid.
+  def raisedRank(w0: World, w1: World, k: str, allow: int): bool = CONTENTS.exists(e => coinKey(e) == k and security(w1, e) > security(w0, e)
     and (marketCap(coinOf(w1, e), w1.time) > marketCap(coinOf(w0, e), w0.time)
-      or weightedCollateralBy(w1, e, WALLETS.map(x => Set(x))) > weightedCollateralBy(w0, e, WALLETS.map(x => Set(x))) + 5000))
+      or weightedCollateralBy(w1, e, WALLETS.map(x => Set(x))) > weightedCollateralBy(w0, e, WALLETS.map(x => Set(x))) + allow))
   /// Whether it lowered the security of a broken entry whose coin is `k`.
   def lowersBroken(w0: World, w1: World, k: str): bool =
     CONTENTS.exists(e => coinKey(e) == k and w0.entries.get(e).broken and security(w1, e) < security(w0, e))
@@ -798,7 +799,7 @@ module coins {
       world' = r.w,
       ghost' = { ...ghost,
         honestTraded: ghost.honestTraded or HONEST.contains(x),
-        saleRaisedRank: ghost.saleRaisedRank or raisedRank(world, r.w, k),
+        saleRaisedRank: ghost.saleRaisedRank or raisedRank(world, r.w, k, 1002),
         brokenFellOnSale: ghost.brokenFellOnSale or lowersBroken(world, r.w, k),
         exitAhead: ghost.exitAhead or (ATTACKERS.contains(x) and pendingBreak(world, k) and honestStaked(world, k) > 0) },
       last' = { ...NO_ACT, kind: "sell", who: x, key: k, n: r.out, ok: true },
@@ -847,7 +848,7 @@ module coins {
       c.graduated, n > 0, o.out > 0,
       world' = w1,
       ghost' = { ...ghost,
-        saleRaisedRank: ghost.saleRaisedRank or raisedRank(world, w1, k),
+        saleRaisedRank: ghost.saleRaisedRank or raisedRank(world, w1, k, c.poolUnb * o.fee * 1000 / max(1, c.poolCoins) + 1002),
         brokenFellOnSale: ghost.brokenFellOnSale or lowersBroken(world, w1, k),
         honestTraded: ghost.honestTraded or HONEST.contains(x),
         lpDrained: ghost.lpDrained or c1.poolUnb * c1.poolCoins < c1.k0,
