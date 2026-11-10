@@ -62,7 +62,10 @@ Every report is signed by the node that sends it, with its own report key (Ed255
 the node's folder as `report.key`, apart from its wallet, so a report names no one): `x-unbrowse-key` (the public
 key, hex) and `x-unbrowse-signature` (hex, over `unbrowse/report\n` followed by the body's exact bytes). The relay
 checks it before it reads or keeps anything, and refuses an unsigned or badly signed report with 401. While nodes
-from before signing are out, `REPORTS_ACCEPT_UNSIGNED=1` takes unsigned reports too, all under one shared limit.
+from before signing are out, `REPORTS_ACCEPT_UNSIGNED=1` takes unsigned reports too, all of them together at most 5
+a day and 1 new issue a day (far below one signer's 20 and 5), each logged as a warning naming how to turn it off. It
+is a switch for the rollout only: once nodes sign, turn it off with `npx wrangler secret delete REPORTS_ACCEPT_UNSIGNED`
+(or remove it from the worker's variables in the dashboard), then `npx wrangler deploy`.
 
 The fields, their lists and lengths are `reports` in [schema.json](schema.json), which the node's tests read too, with
 examples of the scrub and the fingerprint that both sides must produce (each scrub example lists what must not be

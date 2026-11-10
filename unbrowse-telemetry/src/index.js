@@ -102,8 +102,13 @@ export async function handle(request, env, now = Date.now(), fetcher = (url, ini
 // on new issues and comments still hold for everyone, and a rate limit by IP at Cloudflare's edge (README) slows one
 // sender without the worker ever seeing the IP. The install id is the sender's own word and limits nothing.
 //
-// While nodes from before signing are still out, REPORTS_ACCEPT_UNSIGNED=1 takes unsigned reports too, all of them
-// under one shared signer's limits.
+// While nodes from before signing are still out, REPORTS_ACCEPT_UNSIGNED=1 takes unsigned reports too: all of them
+// together under limits far below one signer's (UNSIGNED_PER_DAY, UNSIGNED_NEW_ISSUES_PER_DAY), each one logged as a
+// warning that says how to turn it off, since nothing about them says who sent them.
+
+/** Said in the worker's log for every unsigned report taken, so the switch isn't left on unseen. */
+export const UNSIGNED_WARNING =
+  "REPORTS_ACCEPT_UNSIGNED=1: took a report no node signed. Turn it off once nodes sign their reports: `npx wrangler secret delete REPORTS_ACCEPT_UNSIGNED` (or remove it from the dashboard's variables), then `npx wrangler deploy`.";
 
 const DAY_MS = 86_400_000;
 const REPO = "unbrowse-ai/unbrowse";
@@ -188,6 +193,10 @@ async function relay(request, env, now, fetcher) {
   if (text === null) return answer(413, { error: `at most ${report.MAX_BODY_BYTES} bytes a report` });
   const signer = (await signerOf(request, text)) ?? (env.REPORTS_ACCEPT_UNSIGNED === "1" ? "unsigned" : null);
   if (signer === null) return answer(401, { error: "a report is signed by the node that sends it (x-unbrowse-key, x-unbrowse-signature)" });
+  const unsigned = signer === "unsigned";
+  if (unsigned) console.warn(UNSIGNED_WARNING);
+  const perSigner = unsigned ? report.UNSIGNED_PER_DAY : report.PER_SIGNER_PER_DAY;
+  const issuesPerSigner = unsigned ? report.UNSIGNED_NEW_ISSUES_PER_DAY : report.NEW_ISSUES_PER_SIGNER_PER_DAY;
   let body;
   try {
     body = JSON.parse(text);
@@ -206,8 +215,8 @@ async function relay(request, env, now, fetcher) {
     // Yesterday's counts go (report_limits is indexed by day).
     await db.prepare("DELETE FROM report_limits WHERE day < ?").bind(day).run();
     const mine = await db.prepare(BUMP).bind(await report.sha256hex(`signer:${signer}:${day}`), day).first();
-    if (mine.count > report.PER_SIGNER_PER_DAY) {
-      return answer(429, { error: `at most ${report.PER_SIGNER_PER_DAY} reports a node a day` });
+    if (mine.count > perSigner) {
+      return answer(429, { error: unsigned ? `at most ${perSigner} unsigned reports a day, all of them together: sign reports (an updated node does)` : `at most ${perSigner} reports a node a day` });
     }
     let row = await db.prepare(CLAIM).bind(fp, r.kind, day, day).first();
 
@@ -226,7 +235,7 @@ async function relay(request, env, now, fetcher) {
     /** Opens the problem's issue (`previous`: the closed one it follows), within the day's cap. */
     const file = async (previous) => {
       const own = await db.prepare(BUMP).bind(await report.sha256hex(`issues:${signer}:${day}`), day).first();
-      if (own.count > report.NEW_ISSUES_PER_SIGNER_PER_DAY) return { capped: true };
+      if (own.count > issuesPerSigner) return { capped: true };
       const filed = await db.prepare(BUMP).bind(`issues:${day}`, day).first();
       if (filed.count > report.NEW_ISSUES_PER_DAY) return { capped: true };
       const res = await github(env, fetcher, "/issues", { title: report.title(r), body: report.issueBody(r, fp, previous), labels: ["agent-report", r.kind] }).catch(() => undefined);

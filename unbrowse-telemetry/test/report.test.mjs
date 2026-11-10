@@ -416,6 +416,27 @@ test("the relay files nothing unsigned", async () => {
   assert.equal((await open.send(wrongRepo(), NOW, null)).status, 201);
 });
 
+test("while unsigned reports are let in, each is logged loudly and they share limits far below one signer's", async () => {
+  const warned = [];
+  const was = console.warn;
+  console.warn = (m) => warned.push(String(m));
+  try {
+    const { send } = setup({ env: { REPORTS_ACCEPT_UNSIGNED: "1" } });
+    const kinds = ["wrong_data", "false_success", "failed", "slow", "confusing", "other"];
+    const said = [];
+    for (const [i, kind] of kinds.entries()) said.push((await send(wrongRepo({ kind, summary: `problem ${i}` }), NOW, null)).status);
+    assert.equal(said[0], 201, "one new issue");
+    assert.equal(said[1], 429, "a second new issue is past the unsigned cap");
+    assert.equal(said[5], 429, "the sixth unsigned report of the day is past the shared cap");
+    assert.ok(warned.length >= 5 && warned.every((w) => w.includes("REPORTS_ACCEPT_UNSIGNED") && w.includes("wrangler secret delete")), JSON.stringify(warned));
+    // A signed report isn't held to them.
+    const signed = (await send(wrongRepo({ summary: "signed one" }))).status;
+    assert.ok(signed >= 200 && signed < 300, `a signed report is taken: ${signed}`);
+  } finally {
+    console.warn = was;
+  }
+});
+
 test("the relay files only into its own repository, wherever a report points", async () => {
   const { gh, send } = setup();
   const r = await send(wrongRepo({ url: "https://api.github.com/repos/someone/else/issues", route: { method: "POST", host: "api.github.com", path: "/repos/someone/else/issues", inputs: [], write: true, steps: 1 } }));
