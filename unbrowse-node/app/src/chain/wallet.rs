@@ -352,7 +352,9 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     let sig = deposit_authorization(p.wallet().key(), domain, d.settlement, me, units, valid_before, salt)?;
     let call = LeanSettlement::depositWithAuthorizationCall { from: me, to: me, amount: units, validBefore: valid_before, salt, sig };
     let call = alloy::contract::CallBuilder::new_raw(&p, Bytes::from(call.abi_encode())).to(d.settlement);
-    let receipt = crate::rpc::once!(call, DEPOSIT, amount, None, "the deposit");
+    // What a deposit changes: the account's balance in Settlement.
+    let watch = (d.settlement, LeanSettlement::new(d.settlement, &p).account(me).calldata().clone());
+    let receipt = crate::rpc::once!(call, DEPOSIT, amount, None, watch, "the deposit");
     if !receipt.status() {
         return Err("the deposit was reverted".into());
     }
@@ -554,7 +556,9 @@ pub async fn send_usdc(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Address,
     }
     let usdc = USDC::new(d.usdc, &p);
     let call = usdc.transfer(to, units);
-    let receipt = crate::rpc::once!(call, SEND, amount, None, "sending the USDC");
+    // What a send changes: the USDC the receiver holds.
+    let watch = (d.usdc, usdc.balanceOf(to).calldata().clone());
+    let receipt = crate::rpc::once!(call, SEND, amount, None, watch, "sending the USDC");
     if !receipt.status() {
         return Err("sending the USDC was reverted".into());
     }

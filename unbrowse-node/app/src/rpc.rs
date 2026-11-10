@@ -190,10 +190,9 @@ macro_rules! mined {
                 #[allow(unused_imports)]
                 use alloy::providers::WalletProvider as _;
                 let payer = call.provider.default_signer_address();
-                let key = call.provider.wallet().key().clone();
+                let wallet = call.provider.wallet().clone();
                 let pinned = call.provider.wallet().chain();
-                let receipt = $crate::rpc::send_write(call, payer, &key, pinned, &$what.to_string()).await?;
-                $crate::rpc::finalized(&call.provider, receipt).await.map_err(|e| $crate::rpc::unsettled_error(&$what.to_string(), e))?
+                $crate::rpc::send_write(call, payer, &wallet, pinned, &$what.to_string()).await?
             }
         }
     }};
@@ -201,11 +200,12 @@ macro_rules! mined {
 pub(crate) use mined;
 
 /// `mined!` for a write the chain would take twice as two (`inflight`): `$key` says what it is for, `$amount` what it
-/// moves and `$book` who must count it. Kept before it goes, and until `inflight::done`, so nothing sends a second while
-/// the first may still land. The caller asks `inflight::settle` first. A write that reverted is let go here: it did
-/// nothing, and the caller reads that from the receipt.
+/// moves, `$book` who must count it, and `$watch` a view of the chain (a contract and its calldata) the write changes,
+/// read before it is signed, which `inflight` reads again before it ever lets a write go on an RPC's word alone. Kept
+/// before it goes, and until `inflight::done`, so nothing sends a second while the first may still land. The caller
+/// asks `inflight::settle` first. A write proven to have reverted is let go here: it did nothing.
 macro_rules! once {
-    ($call:expr, $key:expr, $amount:expr, $book:expr, $what:expr) => {{
+    ($call:expr, $key:expr, $amount:expr, $book:expr, $watch:expr, $what:expr) => {{
         let _writing = $crate::rpc::write_turn().await;
         match &$call {
             call => {
@@ -214,65 +214,207 @@ macro_rules! once {
                 let me = call.provider.default_signer_address();
                 let wallet = call.provider.wallet().clone();
                 let what = $what.to_string();
-                let receipt = $crate::inflight::send(call, me, &wallet, $key, $amount, $book, &what).await?;
-                let receipt = $crate::rpc::finalized(&call.provider, receipt).await.map_err(|e| $crate::rpc::unsettled_error(&what, e))?;
-                if !receipt.status() {
-                    $crate::inflight::done($key)?;
-                }
-                receipt
+                $crate::inflight::send(call, me, &wallet, $key, $amount, $book, $watch, &what).await?
             }
         }
     }};
 }
 pub(crate) use once;
 
-/// What `mined!` does once it is the node's turn to write: the signer's own, once it can pay for it.
-pub async fn send_write<P, D>(call: &alloy::contract::CallBuilder<P, D>, payer: Address, _key: &PrivateKeySigner, pinned: Option<u64>, what: &str) -> Result<TransactionReceipt, String>
+/// What `mined!` does once it is the node's turn to write: the signer's own, once it can pay for it. The node signs the
+/// transaction here and knows its hash from the bytes it signed, sends those bytes, and waits for the receipt of that
+/// hash and for its block to be final (`finalized`). The day's gas count keeps the write's most cost until the receipt
+/// is proven against its block (`proof::prove_on`); an RPC's own word on what it cost is never taken.
+pub async fn send_write<P, D>(call: &alloy::contract::CallBuilder<P, D>, payer: Address, wallet: &NodeWallet, pinned: Option<u64>, what: &str) -> Result<TransactionReceipt, String>
 where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
 {
-    same_chain(&call.provider, pinned).await.map_err(|e| format!("{what}: {e}"))?;
-    match crate::chain::short_of(call, payer).await.map_err(|e| format!("{what}: {e}"))? {
-        None => {
-            let gas = match call.as_ref().gas {
-                Some(g) => g,
-                None => call.clone().from(payer).estimate_gas().await.map_err(|e| not_sent(what, e.to_string()))?,
-            };
-            // A fee the node set on the write itself (a replacement outbidding a stuck write) is kept, held to the cap;
-            // any other is the node's own price now.
-            let priced = match (call.as_ref().max_fee_per_gas, call.as_ref().max_priority_fee_per_gas) {
-                (Some(fee), Some(tip)) => held_to_cap(gas, fee, tip, crate::store::load_settings().max_gas_price_wei()).map_err(|e| format!("{what}: {e}"))?,
-                _ => priced(&call.provider, gas).await.map_err(|e| format!("{what}: {e}"))?,
-            };
-            let spend = Spend::reserve(&priced).map_err(|e| format!("{what}: {e}"))?;
-            // The nonce is set here, not by the filler, so the node knows which of its kept writes it rules out.
-            let nonce = match call.as_ref().nonce {
-                Some(n) => n,
-                None => call.provider.get_transaction_count(payer).pending().await.map_err(|e| not_sent(what, e.to_string()))?,
-            };
-            let call = call.clone().nonce(nonce).gas(priced.gas).max_fee_per_gas(priced.max_fee).max_priority_fee_per_gas(priced.tip);
-            let pending = match call.send().await {
-                Ok(p) => {
-                    // A note that can't be kept only leaves a kept write waiting longer: the write is out either way.
-                    let _ = crate::inflight::note_nonce(payer, nonce, *p.tx_hash());
-                    p
-                }
-                Err(e) => {
-                    let e = e.to_string();
-                    // A write the RPC turned away was never sent, unless it says it holds the nonce: then it may be.
-                    if !crate::inflight::holds_nonce(&e) {
-                        spend.release();
-                    }
-                    return Err(not_sent(what, e));
-                }
-            };
-            let receipt = pending.with_timeout(Some(RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| unsettled_error(what, e));
-            spend.settle(receipt.as_ref().ok());
-            receipt
-        }
-        Some(short) => Err(format!("{what}: {short}")),
+    if let Some(why) = halted() {
+        return Err(format!("{what}: {why}"));
     }
+    let chain_id = same_chain(&call.provider, pinned).await.map_err(|e| format!("{what}: {e}"))?;
+    if let Some(short) = crate::chain::short_of(call, payer).await.map_err(|e| format!("{what}: {e}"))? {
+        return Err(format!("{what}: {short}"));
+    }
+    let gas = match call.as_ref().gas {
+        Some(g) => g,
+        None => call.clone().from(payer).estimate_gas().await.map_err(|e| not_sent(what, e.to_string()))?,
+    };
+    // A fee the node set on the write itself (a replacement outbidding a stuck write) is kept, held to the cap; any
+    // other is the node's own price now.
+    let priced = match (call.as_ref().max_fee_per_gas, call.as_ref().max_priority_fee_per_gas) {
+        (Some(fee), Some(tip)) => held_to_cap(gas, fee, tip, crate::store::load_settings().max_gas_price_wei()).map_err(|e| format!("{what}: {e}"))?,
+        _ => priced(&call.provider, gas).await.map_err(|e| format!("{what}: {e}"))?,
+    };
+    let spend = Spend::reserve(&priced).map_err(|e| format!("{what}: {e}"))?;
+    // The nonce is set here, not by a filler, so the node knows which of its kept writes it rules out.
+    let nonce = match call.as_ref().nonce {
+        Some(n) => n,
+        None => match call.provider.get_transaction_count(payer).pending().await {
+            Ok(n) => n,
+            Err(e) => {
+                spend.release();
+                return Err(not_sent(what, e.to_string()));
+            }
+        },
+    };
+    let mut tx: alloy::rpc::types::TransactionRequest = call.as_ref().clone();
+    tx.from = Some(payer);
+    tx.chain_id = Some(chain_id);
+    tx.nonce = Some(nonce);
+    tx.gas = Some(priced.gas);
+    tx.max_fee_per_gas = Some(priced.max_fee);
+    tx.max_priority_fee_per_gas = Some(priced.tip);
+    let signed = match <alloy::rpc::types::TransactionRequest as alloy::network::TransactionBuilder<Ethereum>>::build(tx, wallet).await {
+        Ok(s) => s,
+        Err(e) => {
+            spend.release();
+            return Err(not_sent(what, e.to_string()));
+        }
+    };
+    let ours = *signed.tx_hash();
+    let raw = alloy::eips::eip2718::Encodable2718::encoded_2718(&signed);
+    if let Err(e) = call.provider.send_raw_transaction(&raw).await {
+        let e = e.to_string();
+        // A write the RPC turned away was never sent, unless it says it holds the nonce: then it may be.
+        if !crate::inflight::holds_nonce(&e) {
+            spend.release();
+            return Err(not_sent(what, e));
+        }
+    }
+    // A note that can't be kept only leaves a kept write waiting longer: the write is out either way.
+    let _ = crate::inflight::note_nonce(payer, nonce, ours);
+    let mined = receipt_of(&call.provider, ours, RECEIPT_TIMEOUT).await.map_err(|e| unsettled_error(what, e))?;
+    let receipt = finalized(&call.provider, mined).await.map_err(|e| unsettled_error(what, e))?;
+    settle_proven(&call.provider, spend, ours, &receipt, Some(crate::proof::signed_fee(&signed))).await.map_err(|e| unsettled_error(what, e))?;
+    Ok(receipt)
+}
+
+/// The receipt of the node's transaction `tx`, once the RPC has one, waited for at most `wait`.
+pub async fn receipt_of<P: Provider>(p: &P, tx: alloy::primitives::B256, wait: Duration) -> Result<TransactionReceipt, String> {
+    let t = std::time::Instant::now();
+    loop {
+        if let Some(r) = p.get_transaction_receipt(tx).await.map_err(|e| e.to_string())? {
+            return Ok(r);
+        }
+        if t.elapsed() >= wait {
+            return Err(format!("no receipt for {tx:#x} within {}s", wait.as_secs()));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Proves the final `receipt` of the node's `tx` against its block and settles the day's gas count by what the proof
+/// says it cost; a receipt that can't be proven leaves the write's most counted. A proof the RPC's answers contradict
+/// (a receipt that isn't the block's, a block the second RPC hashes otherwise) stops every write (`halt`), and is an
+/// error: what the receipt says can't be acted on.
+pub async fn settle_proven<P: Provider>(p: &P, spend: Spend, tx: alloy::primitives::B256, receipt: &TransactionReceipt, signed: Option<(u128, u128)>) -> Result<Option<crate::proof::Proven>, String> {
+    let at = receipt.block_number.ok_or("the receipt names no block")?;
+    match crate::proof::prove_on(p, tx, at, signed).await {
+        Ok(crate::proof::Inclusion::Proven(proven)) if proven.ran == receipt.status() => {
+            spend.settle(Some(&proven));
+            Ok(Some(proven))
+        }
+        Ok(crate::proof::Inclusion::Proven(proven)) => {
+            let why = format!("the RPC's receipt for {tx:#x} says {} and its block says {}", receipt.status(), proven.ran);
+            halt(&why);
+            Err(why)
+        }
+        Ok(crate::proof::Inclusion::Unprovable(why)) => {
+            sut_sometimes!(true, "a write's receipt couldn't be proven", &serde_json::json!({ "why": why }));
+            Ok(None)
+        }
+        Err(e) => {
+            halt(&e);
+            Err(e)
+        }
+    }
+}
+
+/// Why the node stopped writing, once an RPC's answers contradicted themselves or the owner's second RPC: from then on
+/// no write is signed until the node starts again and the owner has looked.
+static HALTED: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Stops every write, saying why, and tells the owner once.
+pub fn halt(why: &str) {
+    use crate::sync::Shared;
+    let mut h = HALTED.writing();
+    if h.is_none() {
+        let said = format!("The node stopped writing to the chain: {why}. Its RPC's answers can't be trusted; check the RPC (and the second one, if you named one), then restart the node.");
+        crate::store::tell_once(&crate::chain::dir().join("halted"), &said);
+        *h = Some(said);
+    }
+}
+
+/// Lets writes go again, for a test that stopped them.
+#[cfg(test)]
+pub fn unhalt() {
+    use crate::sync::Shared;
+    *HALTED.writing() = None;
+}
+
+/// Why writes are stopped, if they are.
+pub fn halted() -> Option<String> {
+    use crate::sync::Shared;
+    HALTED.reading().clone()
+}
+
+/// The second RPC the owner named to check the first against (`check_rpc`), if any.
+pub fn second() -> Option<impl Provider + Clone> {
+    let url: reqwest::Url = crate::store::load_settings().check_rpc?.trim().parse().ok()?;
+    Some(ProviderBuilder::new().connect_http(url))
+}
+
+/// Whether the second RPC, when the owner named one, has block `number` at `hash`: one that has another is a
+/// contradiction, and stops every write (`halt`); one that hasn't reached it yet is an error that says so, and the
+/// caller waits.
+pub async fn second_agrees_on_block(number: u64, hash: alloy::primitives::B256) -> Result<(), String> {
+    let Some(s) = second() else { return Ok(()) };
+    match s.get_block_by_number(number.into()).await {
+        Ok(Some(b)) if b.header.hash == hash => Ok(()),
+        Ok(Some(b)) => {
+            let why = format!("the second RPC has block {number} at {:#x}, the first at {hash:#x}", b.header.hash);
+            halt(&why);
+            Err(why)
+        }
+        Ok(None) => Err(format!("the second RPC hasn't reached block {number} yet")),
+        Err(e) => Err(format!("the second RPC didn't answer: {e}")),
+    }
+}
+
+/// The first RPC's final block, and what the second, when the owner named one, says the balance of `who` is there: the
+/// two must agree, or every write stops (`second_agrees`). Nothing to check with no second RPC.
+pub async fn second_agrees_on_balance<P: Provider>(p: &P, who: Address) -> Result<(), String> {
+    let Some(q) = second() else { return Ok(()) };
+    let at = p.get_block_number_by_id(SETTLED).await.map_err(|e| e.to_string())?.ok_or("the RPC has no final block")?;
+    let ours = p.get_balance(who).number(at).await.map_err(|e| e.to_string())?;
+    let theirs = q.get_balance(who).number(at).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
+    second_agrees(&format!("the balance of {who:#x}"), at, &ours, &theirs)
+}
+
+/// What the read `data` of `to` gives at the first RPC's final block, checked against the second RPC's reading of the
+/// same block when the owner named one (`second_agrees`).
+pub async fn read_agreed<P: Provider>(p: &P, to: Address, data: alloy::primitives::Bytes) -> Result<alloy::primitives::Bytes, String> {
+    let at = p.get_block_number_by_id(SETTLED).await.map_err(|e| e.to_string())?.ok_or("the RPC has no final block")?;
+    let req = alloy::rpc::types::TransactionRequest::default().to(to).input(data.into());
+    let ours = p.call(req.clone()).block(at.into()).await.map_err(|e| e.to_string())?;
+    if let Some(q) = second() {
+        let theirs = q.call(req).block(at.into()).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
+        second_agrees(&format!("a read of {to:#x}"), at, &ours, &theirs)?;
+    }
+    Ok(ours)
+}
+
+/// Whether the second RPC, when the owner named one, says what the first said of `what` at final block `at`: `ours`,
+/// and `theirs` the second's reading. A different answer stops every write (`halt`).
+pub fn second_agrees<T: PartialEq + std::fmt::Debug>(what: &str, at: u64, ours: &T, theirs: &T) -> Result<(), String> {
+    if ours == theirs {
+        return Ok(());
+    }
+    let why = format!("the second RPC says {what} at block {at} is {theirs:?}, the first {ours:?}");
+    halt(&why);
+    Err(why)
 }
 
 /// Sends `calls` (each a contract and its calldata, with no value) as one write through Arc's Multicall3From where the
@@ -446,7 +588,12 @@ pub fn stuck(since: Option<(u64, u64)>, mined: u64, pending: u64, now: u64) -> (
 /// Clears the way when a write sits unmined and holds back every write after it: the chain mines a signer's writes in
 /// nonce order, so one priced under the chain's fee stops them all, each timing out in turn. A no-op to the signer itself
 /// at that nonce, at twice the fee now, takes its place. Whatever it replaced comes to nothing, which is safe: every
-/// other write is made again by whoever made it, and a kept one reads as gone (`inflight::seen`) and is sent again.
+/// other write is made again by whoever made it, and a kept one reads as gone once the no-op's receipt is proven
+/// (`inflight::settle`) and is sent again.
+///
+/// A kept write whose nonce nothing has taken (its bytes turned away, and still turned away `STUCK_AFTER` on) is taken
+/// the same way: the node's own no-op at its nonce, whose proven receipt is what lets the kept write go, rather than an
+/// RPC's word that the bytes were refused.
 pub async fn unstick<P>(p: &P) -> Result<Option<String>, String>
 where
     P: Provider + WalletProvider<Wallet = NodeWallet> + Clone,
@@ -462,10 +609,18 @@ where
         *behind = next;
         act
     };
-    if !act {
-        return Ok(None);
+    if act {
+        return replace(p, mined).await.map(Some);
     }
-    replace(p, mined).await.map(Some)
+    // A kept write at the next nonce that the chain still hasn't got: the node's own no-op takes the nonce.
+    let kept = crate::inflight::all()?;
+    let waiting = kept.iter().find(|s| s.signer == me && s.nonce == mined && crate::store::now().saturating_sub(s.at) >= STUCK_AFTER);
+    if let Some(s) = waiting {
+        if p.get_transaction_receipt(s.tx).await.map_err(|e| e.to_string())?.is_none() && pending <= mined {
+            return replace(p, mined).await.map(Some);
+        }
+    }
+    Ok(None)
 }
 
 /// Takes the place of the write at `nonce` with the no-op `unstick` sends.
@@ -505,6 +660,14 @@ pub fn signing_chain() -> Option<u64> {
 /// `pinned` is the chain the signing wallet names (`NodeWallet::chain`): the node's own on its own chain's RPC.
 pub async fn same_chain<P: Provider>(p: &P, pinned: Option<u64>) -> Result<u64, String> {
     let said = p.get_chain_id().await.map_err(|e| format!("asking the RPC which chain it is: {e}"))?;
+    if let (Some(s), Some(want)) = (second(), pinned) {
+        let theirs = s.get_chain_id().await.map_err(|e| format!("asking the second RPC which chain it is: {e}"))?;
+        if theirs != want {
+            let why = format!("the second RPC says it is chain {theirs}, not {want}");
+            halt(&why);
+            return Err(why);
+        }
+    }
     // On a live network a write signs only through the network's own RPC, where the wallet names its chain.
     agrees(pinned, crate::chain::live().is_some(), said)
 }
@@ -640,11 +803,13 @@ impl Spend {
         self.give_back(alloy::primitives::U256::ZERO);
     }
 
-    /// Brings the day's count to what the write cost: its gas used at its price, once its receipt is in. With none (the
-    /// write may still land), its most stays counted.
-    pub fn settle(self, receipt: Option<&TransactionReceipt>) {
-        let Some(r) = receipt else { return };
-        self.give_back(alloy::primitives::U256::from(r.gas_used) * alloy::primitives::U256::from(r.effective_gas_price));
+    /// Brings the day's count to what the write cost, once that is proven against its block (`proof::prove_on`): the
+    /// gas the block's receipts say it took, at the fee it was signed at. With nothing proven (an RPC's receipt alone,
+    /// or a write that may still land), its most stays counted: what an RPC says it cost is never given back on its
+    /// word.
+    pub fn settle(self, proven: Option<&crate::proof::Proven>) {
+        let Some(cost) = proven.and_then(|p| p.cost) else { return };
+        self.give_back(cost);
     }
 
     /// Takes off today's count what was reserved past `cost`.
@@ -771,6 +936,24 @@ pub(crate) mod tests {
         assert_eq!(reserved, 1, "exactly one process's reservation fits");
         let kept: GasSpent = crate::store::read_json_strict(&file, &unbrowse_files::GAS_SPENT).unwrap();
         assert_eq!(kept.spent, u(60), "and the ledger holds it once");
+    }
+
+    /// A second RPC the owner names is a second witness of every block a receipt is proven in: one that has another
+    /// block at that height stops every write, and one that hasn't reached it yet only makes the caller wait.
+    #[tokio::test]
+    async fn a_second_rpc_that_disagrees_stops_every_write() {
+        let _home = crate::store::scratch_home("second-rpc");
+        let block = |hash: &str| format!(r#"{{"jsonrpc":"2.0","id":0,"result":{{"hash":"{hash}","number":"0x9","parentHash":"0x{z}","sha3Uncles":"0x{z}","miner":"0x0000000000000000000000000000000000000000","stateRoot":"0x{z}","transactionsRoot":"0x{z}","receiptsRoot":"0x{z}","logsBloom":"0x{b}","difficulty":"0x0","gasLimit":"0x0","gasUsed":"0x0","timestamp":"0x0","extraData":"0x","mixHash":"0x{z}","nonce":"0x0000000000000000","uncles":[],"transactions":[]}}}}"#, z = "0".repeat(64), b = "0".repeat(512));
+        let ours = alloy::primitives::B256::repeat_byte(0xaa);
+        let (url, _) = scripted_rpc(vec![(200, block(&format!("{ours:#x}"))), (200, block(&format!("{:#x}", alloy::primitives::B256::repeat_byte(0xbb)))), (200, r#"{"jsonrpc":"2.0","id":0,"result":null}"#.into())]).await;
+        crate::store::save_settings(&crate::store::Settings { check_rpc: Some(url.to_string()), ..crate::store::Settings::default() }).unwrap();
+        second_agrees_on_block(9, ours).await.expect("the same block");
+        assert!(halted().is_none());
+        assert!(second_agrees_on_block(9, ours).await.is_err(), "another block at that height");
+        assert!(halted().is_some_and(|w| w.contains("second RPC")), "and every write stops");
+        unhalt();
+        let e = second_agrees_on_block(9, ours).await.unwrap_err();
+        assert!(e.contains("hasn't reached") && halted().is_none(), "a second RPC behind only makes the caller wait: {e}");
     }
 
     /// A day's writes cost at most the owner's budget: one that could take the day past it isn't sent.

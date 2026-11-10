@@ -208,7 +208,9 @@ pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), intent: &s
             approve(&p, &d, b, d.unb, me, units).await?;
             let bt = Bounties::new(b, &p);
             let call = bt.post(intent.to_string(), units);
-            let sent: Result<_, String> = async { Ok(crate::rpc::once!(call, &key, amount, None, "posting the bounty stake")) }.await;
+            // What a post changes: the UNB open on the intent.
+            let watch = (b, bt.openOn(keccak256(intent)).calldata().clone());
+            let sent: Result<_, String> = async { Ok(crate::rpc::once!(call, &key, amount, None, watch, "posting the bounty stake")) }.await;
             // What the post didn't pull goes back once its fate is known; one that may still land keeps exactly its own.
             if sent.as_ref().err().is_none_or(|e| !crate::rpc::unsettled(e)) {
                 take_back_allowance(&p, b, d.unb, me).await?;

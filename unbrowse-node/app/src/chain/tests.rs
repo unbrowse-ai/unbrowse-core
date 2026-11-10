@@ -1870,6 +1870,29 @@ async fn payer_on_a_devnet(name: &str, fee: f64, agents: u32) -> (PathBuf, crate
     (home, env, chain, keys)
 }
 
+/// A write of the node's on a chain is proven against its block: its header rehashes here, its bytes are among the
+/// block's transactions, and the block's receipts say it ran and what it took, so nothing about it rests on the RPC's
+/// word. `cargo test -p unbrowse-node-app a_write_of_the_nodes_is_proven -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_write_of_the_nodes_is_proven_against_its_block() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("proven-write", 0.01, 1).await;
+    let tx: FixedBytes<32> = deposit(&chain, &keys, 5.0).await.unwrap().parse().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let r = p.get_transaction_receipt(tx).await.unwrap().unwrap();
+    match crate::proof::prove_on(&p, tx, r.block_number.unwrap(), None).await.unwrap() {
+        crate::proof::Inclusion::Proven(proven) => {
+            assert!(proven.ran && proven.gas_used == r.gas_used, "{proven:?} against {r:?}");
+            assert_eq!(proven.block_hash, r.block_hash.unwrap());
+        }
+        other => panic!("a devnet's own block proves its writes: {other:?}"),
+    }
+    assert!(crate::rpc::halted().is_none(), "and nothing stopped the writes");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Epochs count blocks, never timestamps (R1.28): a jump of the chain's clock moves no epoch, and a day on a devnet is
 /// an epoch of blocks, which moves it by one and the clock with it. `cargo test -p unbrowse-node-app
 /// a_clock_jump_moves_no_epoch -- --ignored`
