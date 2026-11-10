@@ -238,3 +238,11 @@ the owner may change, which is a new deployment.
   proof's fraud epoch back to the commitment's; `RoutePool.unfreeze` judges reach against the final epoch, so a backer
   frozen by a front-run uncommitted reveal for a check made after the commitment is spared. `DeployLean.s.sol`
   requires chain 31337 or 1337 (`requireDevnet`): it deploys open-faucet test tokens and a stand-in pool.
+
+Sizes after these fixes (deployed runtime bytes, limit 24,576): LeanSettlement 24,221 (355 to spare), Domains 23,300,
+FraudCourt 22,816, RouteStakes 19,756, Bounties 10,619, V4UnbPool 10,416, Breaks 9,792, UnbPool 5,509, FailureCap
+3,111. Every contract of a deployment changed: the owner redeploys the whole set (`unbrowse-node chain deploy`,
+docs/OPERATIONS.md §3) and ships the new network file with a node release; the node's artifacts and
+`unbrowse-node/app/contracts/runtime.json` are regenerated from this build, so nodes refuse the old runtimes. A new
+pool is swapped through from the block after it is seeded; the node notes a v4 pool's price (`V4UnbPool.poke`) when
+its burn batch can't swap and the adapter's last sighting is more than a twenty-fourth of an epoch old.
