@@ -300,6 +300,7 @@ exits 1 when the reply has an `error`.
 | `unb search [words]` | `GET /v1/routes?q=` |
 | `unb call <route id> [name=value …]` | `POST /v1/routes/{id}/call` |
 | `unb browse <command…> [--site <site>] [--goal <words>]` | `POST /v1/browse` |
+| `unb challenge <look\|click x y\|drag x y to_x to_y\|type --text -\|press --key <key>\|wait --ms <ms>\|done> [--url <page>] [--site <site>] [--session <name>]` | `POST /v1/challenge`. What `type` types is read from stdin (`printf '%s' "$CODE" \| unb challenge type --text -`), never taken from the command line, where other programs read a process's arguments while it runs: `--text <words>` is refused, exit 2, before anything is read or sent |
 | `unb open <unbrowse://link>` | `GET /v1/open?q=` |
 | `unb logins` | `GET /v1/logins` |
 | `unb whoami` | `GET /v1/whoami` |
