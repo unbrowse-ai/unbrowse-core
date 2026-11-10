@@ -329,10 +329,12 @@ static SPENT: Mutex<()> = Mutex::new(());
 
 /// Adds `v` to `spent`, unless it is there already, or unless the bodies this server has released to its agent in its
 /// epoch and this one would come to more than `room`, what the key's cap can still pay that epoch (R1.22): the
-/// contract would pay no line past it, so the body would be served for nothing. Entries for epochs no longer accepted
-/// are dropped.
-fn spent_with(spent: &mut Vec<Spent>, v: &BodyVoucher, epoch: u64, room: U256) -> Result<(), String> {
-    spent.retain(|s| s.epoch + 1 >= epoch);
+/// contract would pay no line past it, so the body would be served for nothing. Entries are dropped only once a
+/// witnessed epoch (`seen`, `chain::seen_epoch`) puts them past their window: one dropped on the one RPC's word would
+/// let the same voucher buy a body again once that RPC goes back to the true epoch (R7 sweep). Without a witness they
+/// are kept, bounded as the bodies released are (`reserve_served`).
+fn spent_with(spent: &mut Vec<Spent>, v: &BodyVoucher, seen: Option<u64>, room: U256) -> Result<(), String> {
+    spent.retain(|s| !past_by_witness(s.epoch, seen));
     if spent.iter().any(|s| s.agent == v.agent && s.nonce == v.nonce) {
         return Err("this voucher has already paid for a body".into());
     }
@@ -346,10 +348,10 @@ fn spent_with(spent: &mut Vec<Spent>, v: &BodyVoucher, epoch: u64, room: U256) -
 
 /// Marks a voucher spent (`spent_with`), before the body goes out. A record that can't be read or kept refuses the body:
 /// the caller loses a try, and the other way the same voucher could buy again after a restart.
-fn spend(v: &BodyVoucher, epoch: u64, room: U256) -> Result<(), String> {
+fn spend(v: &BodyVoucher, seen: Option<u64>, room: U256) -> Result<(), String> {
     let _one = SPENT.locked();
     let mut spent: Vec<Spent> = store::read_json_strict(&spent_path(), &unbrowse_files::SPENT_VOUCHERS)?;
-    spent_with(&mut spent, v, epoch, room)?;
+    spent_with(&mut spent, v, seen, room)?;
     store::write_json(&spent_path(), &unbrowse_files::SPENT_VOUCHERS, &spent)
 }
 
@@ -390,7 +392,7 @@ pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id
     // the payer's other streams owe this server, not this fee alone (issue #181).
     let (spendable, streams) = chain::exposure(chain, v.payer, &chain::owed_of(v.payer), Some((v.agent, v.epoch))).await?;
     chain::covers(spendable, room, &streams, (v.agent, v.epoch), v.amount)?;
-    spend(v, epoch, room)
+    spend(v, chain::seen_epoch(), room)
 }
 
 /// A body released that a line may yet pay for: the serving node, the payer, its agent and the entry, with the epoch
@@ -574,7 +576,7 @@ fn refuse_until_paid(payer: Address, why: &str, now: u64, line: FixedBytes<32>) 
 fn keep_refusal(payer: Address, why: &str, now: u64, line: Option<FixedBytes<32>>) {
     let _one = REFUSED.locked();
     let mut all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
-    all.retain(|_, r| refusal_stands(r.until, now));
+    prune_refusals(&mut all, chain::seen_epoch());
     all.insert(format!("{payer:#x}"), Refused { why: why.into(), until: now + REFUSED_FOR, line });
     let _ = store::write_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS, &all);
     store::log_activity(&store::Activity {
@@ -589,6 +591,14 @@ fn keep_refusal(payer: Address, why: &str, now: u64, line: Option<FixedBytes<32>
         tx: None,
         note: Some(format!("{why}; until epoch {}", now + REFUSED_FOR)),
     });
+}
+
+/// Lets go of refusals that ended, by `seen`, the latest epoch a witness stood behind: none on the one RPC's word, so
+/// an epoch it puts far ahead ends no refusal on disk (R7 sweep).
+fn prune_refusals(all: &mut std::collections::BTreeMap<String, Refused>, seen: Option<u64>) {
+    if let Some(w) = seen {
+        all.retain(|_, r| refusal_stands(r.until, w));
+    }
 }
 
 /// Whether a refusal until epoch `until` stands at `now`. One ending further off than `REFUSED_FOR` was counted on another
@@ -828,10 +838,10 @@ mod tests {
         let d = domain(5042, Address::repeat_byte(1));
         let v = signed(&d);
         let _home = crate::store::scratch_home("spent-once");
-        spend(&v, 3, U256::MAX).unwrap();
-        assert!(spend(&v, 3, U256::MAX).unwrap_err().contains("already paid"), "replayed");
+        spend(&v, Some(3), U256::MAX).unwrap();
+        assert!(spend(&v, Some(3), U256::MAX).unwrap_err().contains("already paid"), "replayed");
         let fresh = signed(&d);
-        assert!(spend(&fresh, 3, U256::MAX).is_ok(), "a fresh voucher from the same agent");
+        assert!(spend(&fresh, Some(3), U256::MAX).is_ok(), "a fresh voucher from the same agent");
     }
 
     /// A server releases no body its agent's cap can't pay (R1.22): the bodies it released to one key in an epoch, and
@@ -848,11 +858,11 @@ mod tests {
         let agent = first.agent;
         let mine = |v: BodyVoucher| BodyVoucher { agent, ..v };
         let _home = crate::store::scratch_home("spent-cap");
-        spend(&first, 40, U256::from(10)).unwrap();
-        assert!(spend(&mine(at(5, 40)), 40, U256::from(10)).unwrap_err().contains("past its cap"), "6 + 5 over a room of 10");
-        assert!(spend(&mine(at(4, 40)), 40, U256::from(10)).is_ok(), "6 + 4 fits");
-        assert!(spend(&mine(at(5, 41)), 41, U256::from(10)).is_ok(), "another epoch starts again");
-        assert!(spend(&mine(at(1, 40)), 41, U256::ZERO).unwrap_err().contains("past its cap"), "a cap already claimed in full pays nothing more");
+        spend(&first, Some(40), U256::from(10)).unwrap();
+        assert!(spend(&mine(at(5, 40)), Some(40), U256::from(10)).unwrap_err().contains("past its cap"), "6 + 5 over a room of 10");
+        assert!(spend(&mine(at(4, 40)), Some(40), U256::from(10)).is_ok(), "6 + 4 fits");
+        assert!(spend(&mine(at(5, 41)), Some(41), U256::from(10)).is_ok(), "another epoch starts again");
+        assert!(spend(&mine(at(1, 40)), Some(41), U256::ZERO).unwrap_err().contains("past its cap"), "a cap already claimed in full pays nothing more");
     }
 
     /// A voucher pays for one body, and that doesn't end with the process that released it: its epoch is still accepted
@@ -865,18 +875,23 @@ mod tests {
         v.agent = Address::repeat_byte(0x71);
         v.epoch = 90;
         v.amount = U256::from(6);
-        spend(&v, 90, U256::from(10)).unwrap();
-        assert!(spend(&v, 90, U256::from(10)).unwrap_err().contains("already paid"), "the same voucher again");
+        spend(&v, Some(90), U256::from(10)).unwrap();
+        assert!(spend(&v, Some(90), U256::from(10)).unwrap_err().contains("already paid"), "the same voucher again");
         let fresh = BodyVoucher { nonce: FixedBytes::repeat_byte(0x72), ..v.clone() };
-        assert!(spend(&fresh, 90, U256::from(10)).unwrap_err().contains("past its cap"), "6 released before the restart, 6 more over a room of 10");
+        assert!(spend(&fresh, Some(90), U256::from(10)).unwrap_err().contains("past its cap"), "6 released before the restart, 6 more over a room of 10");
     }
 
-    /// A refusal past its epochs is dropped at the next one kept, so the file doesn't grow for as long as the node runs.
+    /// A refusal past its epochs, by a witnessed epoch, is dropped at the next one kept, so the file doesn't grow for as
+    /// long as the node runs; by the one RPC's epoch alone it stays (R7 sweep).
     #[test]
     fn a_refusal_past_its_epochs_is_dropped_when_the_next_is_kept() {
         let _home = crate::store::scratch_home("refused-pruned");
         let (old, new) = (Address::repeat_byte(0x81), Address::repeat_byte(0x82));
         refuse(old, "its counts contradict", 10);
+        refuse(new, "its counts contradict", 10 + REFUSED_FOR);
+        let all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
+        assert_eq!(all.len(), 2, "no witnessed epoch: nothing dropped");
+        chain::note_seen_epoch(10 + REFUSED_FOR);
         refuse(new, "its counts contradict", 10 + REFUSED_FOR);
         let all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
         assert_eq!(all.keys().cloned().collect::<Vec<_>>(), [format!("{new:#x}")]);
@@ -996,6 +1011,31 @@ mod tests {
         reserve_served_with(me, &v, Some(v.epoch + 2), false).unwrap();
         assert!(!take_served(me, later.payer, later.agent, later.entry_id), "dropped by a witnessed epoch");
         assert!(!past_by_witness(v.epoch, None) && !past_by_witness(v.epoch, Some(v.epoch + 1)) && past_by_witness(v.epoch, Some(v.epoch + 2)));
+    }
+
+    /// R7 sweep: a spent voucher and a refusal are let go of only by a witnessed epoch. While only the one RPC speaks
+    /// (however far ahead it says the chain is), a voucher that bought a body can't buy another, and a refusal stays.
+    #[test]
+    fn spent_vouchers_and_refusals_are_pruned_only_by_a_witnessed_epoch() {
+        let _home = crate::store::scratch_home("spent-witnessed");
+        let d = domain(5042, Address::repeat_byte(1));
+        let v = signed(&d);
+        std::fs::create_dir_all(chain::dir()).unwrap();
+        spend(&v, None, U256::MAX).unwrap();
+        assert!(spend(&v, None, U256::MAX).unwrap_err().contains("already paid"), "kept with no witness");
+        let mut spent: Vec<Spent> = store::read_json_strict(&spent_path(), &unbrowse_files::SPENT_VOUCHERS).unwrap();
+        let mut other = v.clone();
+        other.nonce = FixedBytes::repeat_byte(4);
+        spent_with(&mut spent, &other, Some(v.epoch + 2), U256::MAX).unwrap();
+        assert!(!spent.iter().any(|s| s.nonce == v.nonce), "a witnessed epoch past its window lets it go");
+        let refused = |until| Refused { why: "x".into(), until, line: None };
+        let mut all = std::collections::BTreeMap::from([("a".to_string(), refused(10))]);
+        prune_refusals(&mut all, None);
+        assert_eq!(all.len(), 1, "no witness: kept");
+        prune_refusals(&mut all, Some(5));
+        assert_eq!(all.len(), 1, "still running at a witnessed epoch");
+        prune_refusals(&mut all, Some(10));
+        assert!(all.is_empty(), "ended at a witnessed epoch");
     }
 
     /// A refusal ends with its epochs, and early only when it named a line and that line was paid.

@@ -81,10 +81,11 @@ pub fn held() -> Result<Vec<PaidLine>, String> {
 /// Keeps checked lines of one stream, in epoch `now`. A line already held is replaced by the same line under a newer
 /// voucher (a larger total), which a claim can always use; lines whose window has closed are let go. New lines past
 /// the store's bounds refuse the whole hand-over, and nothing is written.
-fn keep(lines: Vec<PaidLine>, now: u64) -> Result<(), String> {
+fn keep(lines: Vec<PaidLine>, seen: Option<u64>) -> Result<(), String> {
     let _one = lock()?;
     let mut all = held()?;
-    all.retain(|o| chain::claimable(o.epoch, now));
+    // Lines go by a witnessed epoch (`seen`) only, never the one RPC's (R7 sweep): the store's bounds hold it meanwhile.
+    all.retain(|o| !crate::network::past_by_witness(o.epoch, seen));
     let mut fresh: Vec<PaidLine> = Vec::new();
     for l in lines {
         match all.iter_mut().find(|o| chain::owed_key(o) == chain::owed_key(&l)) {
@@ -118,7 +119,7 @@ pub async fn hold(chain: &chain::Chain, lines: Vec<PaidLine>) -> Result<(), Stri
         return Err(format!("a hand-over is at most {PART} lines"));
     }
     chain::check_stream(chain, &lines).await?;
-    keep(lines, chain::current_epoch(chain).await?)
+    keep(lines, chain::witness_epoch(chain).await)
 }
 
 /// The node's side of `/unbrowse/tower/1`: what a peer hands it is one stream's lines, as JSON.
@@ -214,12 +215,14 @@ fn worth(lines: &[PaidLine], price: u128, usdc: impl Fn(U256) -> f64) -> bool {
     cost <= lines.iter().map(|o| usdc(o.amount)).sum::<f64>()
 }
 
-/// `lines` split at epoch `now` into those whose window is open and the keys of those it closed on: no claim pays one of
-/// the second, so it is let go, and never counted as paying for a claim's gas. A line of an epoch the chain hasn't
-/// reached is another deployment's (`chain::claimable`), and goes with them.
-fn by_window(lines: Vec<PaidLine>, now: u64) -> (Vec<PaidLine>, Vec<(alloy::primitives::Address, alloy::primitives::Address, u64, U256)>) {
-    let (open, closed): (Vec<_>, Vec<_>) = lines.into_iter().partition(|o| chain::claimable(o.epoch, now));
-    (open, closed.iter().map(chain::owed_key).collect())
+/// `lines` split into those whose window is open at `now` (the one RPC's epoch: a claim is only tried there) and the
+/// keys of those a witnessed epoch (`seen`, `chain::seen_epoch`) puts past their window: no claim pays one of the
+/// second, so it is let go, and never counted as paying for a claim's gas. A line only the one RPC says is past its
+/// window is neither tried nor let go (R7 sweep): it stays in the tower's bounded store until a witness reads it.
+fn by_window(lines: Vec<PaidLine>, now: u64, seen: Option<u64>) -> (Vec<PaidLine>, Vec<(alloy::primitives::Address, alloy::primitives::Address, u64, U256)>) {
+    let closed: Vec<_> = lines.iter().filter(|o| crate::network::past_by_witness(o.epoch, seen)).map(chain::owed_key).collect();
+    let open = lines.into_iter().filter(|o| chain::claimable(o.epoch, now) && !crate::network::past_by_witness(o.epoch, seen)).collect();
+    (open, closed)
 }
 
 /// Whether someone has claimed line `o` already, which pays this tower nothing to do again.
@@ -239,7 +242,8 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
     }
     let d = node.chain.deployed()?;
     let (at, length) = (chain::chain_block(&node.chain).await?, d.blocks_per_epoch());
-    let (open, closed) = by_window(all, chain::current_epoch(&node.chain).await?);
+    let seen = chain::witness_epoch(&node.chain).await;
+    let (open, closed) = by_window(all, chain::current_epoch(&node.chain).await?, seen);
     if !closed.is_empty() {
         forget(&closed)?;
     }
@@ -417,9 +421,17 @@ mod tests {
     /// A line whose window closed pays nothing, so it is let go and never counted towards a claim's worth.
     #[test]
     fn a_line_past_its_window_is_let_go_and_counts_for_nothing() {
-        let (open, closed) = by_window(vec![line(1, 5, 0, 10), line(1, 6, 0, 10), line(1, 7, 0, 10)], 7);
+        let lines = || vec![line(1, 5, 0, 10), line(1, 6, 0, 10), line(1, 7, 0, 10)];
+        let (open, closed) = by_window(lines(), 7, Some(7));
         assert_eq!(open.iter().map(|o| o.epoch).collect::<Vec<_>>(), [6, 7], "the last epoch's and this one's");
         assert_eq!(closed.iter().map(|k| k.2).collect::<Vec<_>>(), [5]);
+        // Only the one RPC says epoch 7, or says the chain is far ahead: nothing is let go, and only what it calls open
+        // is tried.
+        let (open, closed) = by_window(lines(), 7, None);
+        assert_eq!(open.iter().map(|o| o.epoch).collect::<Vec<_>>(), [6, 7]);
+        assert!(closed.is_empty(), "no line let go on the one RPC's word");
+        let (open, closed) = by_window(lines(), 1_000_000, Some(6));
+        assert!(open.is_empty() && closed.is_empty(), "a far-future epoch from the one RPC drops nothing a witness keeps open");
     }
 
     /// One tower taking a stream doesn't settle it: the other, away this pass, is asked again on the next.
@@ -480,18 +492,21 @@ mod tests {
     fn a_towers_store_is_bounded_and_keeps_the_newest_voucher() {
         let _home = store::scratch_home("watchtower-store");
         let now = 100;
-        keep(vec![line(1, now, 0, 5), line(1, now, 1, 5)], now).unwrap();
-        keep(vec![line(1, now, 0, 9)], now).unwrap();
-        keep(vec![line(1, now, 1, 2)], now).unwrap();
+        keep(vec![line(1, now, 0, 5), line(1, now, 1, 5)], Some(now)).unwrap();
+        keep(vec![line(1, now, 0, 9)], Some(now)).unwrap();
+        keep(vec![line(1, now, 1, 2)], Some(now)).unwrap();
         let all = held().unwrap();
         assert_eq!(all.iter().map(|o| o.cumulative.to::<u64>()).collect::<Vec<_>>(), [9, 5], "newest voucher kept, an older one ignored");
 
         let many: Vec<_> = (2..MAX_LINES_PER_PAYER as u64 + 1).map(|i| line(1, now, i, 5)).collect();
-        assert!(keep(many, now).unwrap_err().contains("as many lines as it keeps"), "one payer can't fill the store");
+        assert!(keep(many, Some(now)).unwrap_err().contains("as many lines as it keeps"), "one payer can't fill the store");
         assert_eq!(held().unwrap().len(), 2, "a refused hand-over writes nothing");
-        keep(vec![line(2, now, 0, 5)], now).unwrap();
-        // Lines whose window has closed are let go as the store changes.
-        keep(vec![line(3, now + 2, 0, 5)], now + 2).unwrap();
+        keep(vec![line(2, now, 0, 5)], Some(now)).unwrap();
+        // An epoch only the one RPC says (no witness) lets nothing go.
+        keep(vec![line(4, now, 0, 5)], None).unwrap();
+        assert_eq!(held().unwrap().len(), 4, "nothing let go on the one RPC's word");
+        // Lines whose window a witnessed epoch closed are let go as the store changes.
+        keep(vec![line(3, now + 2, 0, 5)], Some(now + 2)).unwrap();
         assert_eq!(held().unwrap().iter().map(|o| o.payer).collect::<Vec<_>>(), [Address::repeat_byte(3)]);
     }
 
