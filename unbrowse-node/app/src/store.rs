@@ -957,6 +957,12 @@ pub struct Settings {
     /// owner turns it on (`unbrowse-node network light`).
     #[serde(default)]
     pub light: bool,
+    /// Whether the node announces and serves the routes it fetched from other contributors and keeps (spec §103,
+    /// R7.18): a provider record for each kept route's site and body, and their listings answered to seekers. Off, the
+    /// default, and off for a node upgraded from one that served them without asking: using a route says nothing to the
+    /// network, and only the routes the owner chose to list are announced. On only by the owner's choice.
+    #[serde(default)]
+    pub serve_kept: bool,
     /// Whether the node fetches newer releases and restarts into them (`update.rs`).
     #[serde(default = "on")]
     pub auto_update: bool,
@@ -1205,6 +1211,7 @@ impl Default for Settings {
             terms_accepted: None,
             peer_network: true,
             light: false,
+            serve_kept: false,
             auto_update: true,
             fetch_browser: true,
             headless_only: false,
