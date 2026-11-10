@@ -43,7 +43,9 @@ MODULES="coins_current coins_no_graduation coins_route_key coins_dev_buy coins_f
 
 echo "== 1. the invariants every switch holds: expect ok ($SAMPLES samples, $STEPS steps)"
 # coins_small_net is the same design in a network of ten other entries and wallets (the medians read the network).
-for m in $MODULES coins_small_net; do run "$m" all_invariants 0x1 "$SAMPLES" "$STEPS" ok; done
+# coins_before is the release candidate before the second round of 10 Nov (the 9 Nov split, opt-in, fixed delays), and
+# coins_weighted the current design with the identity weight still on.
+for m in $MODULES coins_small_net coins_before coins_weighted; do run "$m" all_invariants 0x1 "$SAMPLES" "$STEPS" ok; done
 
 echo "== 2. each invariant that isn't in all_invariants, under each switch"
 # Columns: invariant, then the expected result under current, no_graduation, route_key, dev_buy, fraud_proofs,
@@ -79,7 +81,7 @@ echo "== 3. reachability witnesses: expect violation"
 WITNESSES="witness_never_a_launch witness_never_a_bounty_launch witness_never_a_bounty_buys_a_trading_coin
   witness_never_a_snipe witness_never_a_sale witness_never_a_graduation witness_never_a_pool_trade
   witness_never_pool_fees_collected witness_never_holders_paid witness_never_a_holder_claims
-  witness_never_an_unstake_withdrawn witness_never_a_failed_paid_call witness_never_counted_security
+  witness_never_an_unstake_withdrawn witness_never_a_failed_paid_call witness_never_a_fetch_buys witness_never_counted_security
   witness_never_a_weighted_attacker witness_never_two_weighted_attackers witness_never_sybil_feedback_counts
   witness_never_a_sale_lowers_a_broken_routes_rank witness_never_a_broken_route_ranked_beside_a_working_one
   witness_never_an_exact_copy witness_never_a_near_copy_outranks_the_original witness_never_a_near_copy_coin
@@ -91,6 +93,9 @@ extra=$(grep -oE '(val|def)[[:space:]]+witness_never_[a-z_]+' coins.qnt | awk '{
 for w in $WITNESSES $extra; do
   case "$w" in
     witness_never_a_dev_buy) run coins_dev_buy "$w" 0x7 10000 30 violation ;;
+    # holders are paid USDC, and a bounty buys locked launch coins, only before the second round of 10 Nov
+    witness_never_holders_paid|witness_never_a_holder_claims|witness_never_a_bounty_buys_launch_coins)
+      sd=$(find coins_before "$w"); [ "$sd" = none ] && sd=0x5; run coins_before "$w" "$sd" 10000 30 violation ;;
     witness_never_a_fraud_proof) run coins_fraud_proofs "$w" 0x7 10000 30 violation ;;
     # Sampling doesn't reach a broken entry and a working one of the same route both ranked within 30 steps, so
     # a_stayer_cant_keep_a_broken_route_on_top holds there for nothing; the scenario test in section 4 reaches it.
@@ -104,12 +109,17 @@ run coins_current witness_never_a_fraud_proof 0x7 "$SAMPLES" 30 ok
 
 echo "== 4. scenario tests"
 TESTS='^(broken_route_rank_falls_once_holders_sell|a_broken_route_keeps_rank_inside_the_window|one_big_holder_scores_as_two_with_the_same_capital|a_stayer_keeps_a_broken_route_ranked|a_pump_lifts_rank_through_the_market_cap_and_outlasts_its_capital|a_paid_record_doesnt_drag_a_rival_down|a_dust_stake_earns_only_its_share|the_lister_keeps_what_unstaked_and_unchecked_coins_would_earn|a_fresh_near_copy_ranks_nothing|a_near_copy_outranks_only_once_it_is_backed_more|splitting_across_two_paid_identities_never_raises_rank|an_opted_in_lister_cant_profit_from_launching_ahead|a_lister_gains_by_opting_out|an_open_bounty_holds_the_launch|a_quiet_working_route_keeps_its_rank|wash_calls_never_lower_a_rival_in_a_large_network|a_washer_out_paying_half_a_small_network_lowers_a_rival|dust_records_dont_move_the_median|a_bounty_pays_locked_launch_coins_the_lower_of_cost_and_market|washing_a_bounty_released_by_use_loses_money|a_weightless_stake_raises_rank)$'
-for m in coins_current coins_bounty_dev_buy coins_small_net; do
+# The 21 scenarios of the first round are stated for the design before the second (coins_before); the `n_` scenarios
+# for the current one.
+tests() { # main match count
+  local t0 out passing mark=""
   t0=$(date +%s)
-  out=$(quint test --main="$m" --match "$TESTS" coins.qnt 2>&1)
+  out=$(quint test --main="$1" --match "$2" coins.qnt 2>&1)
   passing=$(sed $'s/\x1b\\[[0-9;]*m//g' <<<"$out" | grep -oE '^ *[0-9]+ passing' | grep -oE '[0-9]+')
-  mark=""; [ "${passing:-0}" = 21 ] || { mark="  UNEXPECTED"; bad=1; }
-  printf '%-20s %-56s %-16s %4ss%s\n' "$m" "quint test (21 scenarios)" "${passing:-0} passing" "$(( $(date +%s) - t0 ))" "$mark"
-done
+  [ "${passing:-0}" = "$3" ] || { mark="  UNEXPECTED"; bad=1; }
+  printf '%-20s %-56s %-16s %4ss%s\n' "$1" "quint test ($3 scenarios)" "${passing:-0} passing" "$(( $(date +%s) - t0 ))" "$mark"
+}
+for m in coins_before coins_before_small; do tests "$m" "$TESTS" 21; done
+for m in coins_current coins_small_net coins_weighted coins_bounty_dev_buy; do tests "$m" '^n_' 11; done
 
 exit $bad

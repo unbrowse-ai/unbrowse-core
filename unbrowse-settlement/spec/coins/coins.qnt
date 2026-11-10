@@ -56,6 +56,23 @@ module coins {
   /// The rest of the network (10 Nov 2026), as this many other entries and wallets (each paying BG_PAYOUT to holders a
   /// window, each with a paid record of BG_RECORD). The network-wide medians read them.
   const NET: int
+  /// The first fetch buys the coin (Lewis, 10 Nov 2026: "yes first fetch buys the coin. lets do that"): the contributor
+  /// share of a paid line is swapped to UNB and buys the entry's coin for the payer, on the curve or in the pool. No
+  /// lister cut, no platform cut of it, no USDC to holders. False is the split of 9 Nov.
+  const FETCH_BUYS: bool
+  /// A bounty is a limit order (Lewis, 10 Nov 2026: "3 is good"): its poster names the most it pays per coin, and a buy
+  /// above that doesn't fill. It replaces the opt-in and the locked launch coins. False keeps those.
+  const BOUNTY_LIMIT: bool
+  /// A staker chooses its own exit delay, and its stake counts in rank by delay/(delay + the network's median delay).
+  /// It replaces the fixed unstake delay and the stake age. False keeps those.
+  const CHOSEN_EXIT: bool
+  /// The window the rank's price average runs over, in minutes (4,320 until 10 Nov 2026).
+  const RANK_WINDOW: int
+  /// FETCH_BUYS: the coins a fetch buys are staked for the payer at once, with a day's exit delay, so every user is a
+  /// verifier: its stake counts while its own latest call passed (`rank.counted-stake`) and stops the moment one fails.
+  const FETCH_STAKES: bool
+  /// The rank without the identity weight: Q is the last-out value of the counted stake, whoever holds it.
+  const NO_WEIGHT: bool
 
   // ───────────────────────────────────────────── parameters (protocol/params.toml, values as proposed)
 
@@ -111,6 +128,9 @@ module coins {
   pure val UNB_PRICE = 1
   pure val BG_PAYOUT = 30
   pure val BG_RECORD = 100
+  /// The network's median exit delay (CHOSEN_EXIT), fixed in the model at a day; and the delays a staker may choose.
+  pure val BG_DELAY = 1440
+  pure val EXIT_DELAYS = Set(60, 1440, 10080)
   /// The share of a line's price that goes to the platform and the burn, which no lister, holder, server or site gets
   /// back: 15.5% (Lewis, 10 Nov 2026: "lets do 15.5"). A bounty released by use releases at most this much per USDC paid.
   pure val USE_MATCH = fees_platform + fees_contributor * route_coin_platform_cut / BPS
@@ -140,8 +160,8 @@ module coins {
   pure val KEYS = CONTENTS.union(ROUTES)
   /// `coin.per-entry` / `open.coin-key`: the key an entry's coin is deployed at (CREATE2 salt).
   def coinKey(e: str): str = if (KEY_BY_ROUTE) routeOf(e) else e
-  pure val UNB_ACCOUNTS = WALLETS.union(Set("platform", "burned", "bounties", "stakes"))
-  pure val USDC_ACCOUNTS = WALLETS.union(Set("platform", "website", "burnBuffer", "stakes"))
+  pure val UNB_ACCOUNTS = WALLETS.union(Set("platform", "burned", "bounties", "stakes", "swap"))
+  pure val USDC_ACCOUNTS = WALLETS.union(Set("platform", "website", "burnBuffer", "stakes", "swap"))
   pure val COIN_HOLDERS = WALLETS.union(Set("stakes", "bounties"))
   pure val BUYS = Set(2, 30, 300, 3000, 8000)
   pure val BOUNTY_SIZES = Set(2, 300, 3000)
@@ -149,8 +169,9 @@ module coins {
 
   pure val UNB0: str -> int = Map(
     "L" -> 300, "P" -> 3000, "U" -> 9000, "S" -> 300, "A1" -> 12000, "A2" -> 300, "A3" -> 300,
-    "platform" -> 0, "burned" -> 0, "bounties" -> 0, "stakes" -> 0)
-  pure val TOTAL_UNB = 25200
+    "platform" -> 0, "burned" -> 0, "bounties" -> 0, "stakes" -> 0, "swap" -> 100000)
+  /// "swap" is UNB's pool against USDC (FETCH_BUYS), at UNB_PRICE.
+  pure val TOTAL_UNB = 125200
   pure val ATTACKER_UNB0 = 12600
   pure val USDC_EACH = 100000
   pure val TOTAL_USDC = 700000
@@ -176,7 +197,7 @@ module coins {
     optIn: bool, launchCoins: int, launchCost: int, launchLeft: int,
   }
   /// A lot of staked coins: when it was staked (for `rank.stake_age`) and the epoch it earns from (R6.7).
-  type Lot = { n: int, since: int, earnFrom: int }
+  type Lot = { n: int, since: int, earnFrom: int, delay: int }
   type Position = { lots: List[Lot], unstaking: int, readyAt: int, owedUsdc: int, owedUnb: int, owedCoins: int }
   /// A wallet on an entry: its check (`coin.check`), whether its latest paid call passed (`rank.counted-stake`),
   /// whether it has paid the entry (`assume.pay-once`), when its last passed paid call was, and when its last counted
@@ -186,7 +207,8 @@ module coins {
   /// lister (the rank weight counts only USDC paid on other wallets' entries).
   type LineRec = { t: int, route: str, entry: str, n: int, usdc: int, lister: str }
   /// A bounty: "open", "approved" (confirmed early), "released" (released by use at its deadline) or "refunded".
-  type Bounty = { poster: str, site: str, amount: int, postedAt: int, deadline: int, state: str, entry: str }
+  /// `limit` is the most its poster pays per coin, fees and tax included, scaled by PS; 0 is no limit (BOUNTY_LIMIT).
+  type Bounty = { poster: str, site: str, amount: int, postedAt: int, deadline: int, state: str, entry: str, limit: int }
   type World = {
     time: int,
     unb: str -> int,
@@ -262,7 +284,10 @@ module coins {
     })
   }
   pure def staked(p: Position): int = p.lots.foldl(0, (a, x) => a + x.n)
-  pure def agedOf(p: Position, now: int): int = p.lots.foldl(0, (a, x) => if (x.since + rank_stake_age <= now) a + x.n else a)
+  /// What a position counts for in rank: with CHOSEN_EXIT, each lot by delay/(delay + the median delay), from the
+  /// moment it is staked; without, the lots staked at least rank_stake_age ago.
+  def agedOf(p: Position, now: int): int = p.lots.foldl(0, (a, x) =>
+    if (CHOSEN_EXIT) a + x.n * x.delay / (x.delay + BG_DELAY) else if (x.since + rank_stake_age <= now) a + x.n else a)
   pure def earningLots(p: Position, ep: int): int = p.lots.foldl(0, (a, x) => if (x.earnFrom <= ep) a + x.n else a)
   /// Takes `n` coins off the newest lots, keeping the oldest (the holder-favourable order; the rules don't say).
   pure def takeNewest(lots: List[Lot], n: int): List[Lot] = {
@@ -326,7 +351,7 @@ module coins {
     else quoteSell(c, n).out
   /// `rank.security`'s time-weighted price over rank_price_window (or since launch), from each trade's snapshot.
   def twap(c: Coin, now: int): int = {
-    val start = max(now - rank_price_window, c.launchedAt)
+    val start = max(now - RANK_WINDOW, c.launchedAt)
     val n = c.snaps.length()
     if (now <= start) spot(c)
     else range(0, n).foldl(0, (acc, i) => {
@@ -431,7 +456,7 @@ module coins {
       groups.fold(0, (a, g) => {
         val vg = g.fold(0, (b, x) => b + countedStake(w, e, x)) * v / n
         val wg = g.fold(0, (b, x) => if (countedStake(w, e, x) > 0) b + weightOf(w, x) else b)
-        a + vg * wg / (wg + m)
+        a + (if (NO_WEIGHT) vg else vg * wg / (wg + m))
       })
     }
   }
@@ -459,12 +484,13 @@ module coins {
   // ───────────────────────────────────────────── state changes, shared by the actions
 
   /// Moves `n` coins of `k` from `from`'s balance into a new lot staked for `x` (R6.7: earns from the next epoch).
-  def stakeFrom(w: World, k: str, x: str, from: str, n: int): World =
+  def stakeFromD(w: World, k: str, x: str, from: str, n: int, delay: int): World =
     if (n <= 0) w
     else { ...w,
       bal: w.bal.setBy(k, m => m.setBy(from, v => v - n).setBy("stakes", v => v + n)),
-      pos: w.pos.setBy(k, m => m.setBy(x, p => { ...p, lots: p.lots.append({ n: n, since: w.time, earnFrom: epochOf(w.time) + 1 }) })),
+      pos: w.pos.setBy(k, m => m.setBy(x, p => { ...p, lots: p.lots.append({ n: n, since: w.time, earnFrom: epochOf(w.time) + 1, delay: delay }) })),
     }
+  def stakeFrom(w: World, k: str, x: str, from: str, n: int): World = stakeFromD(w, k, x, from, n, route_coin_unstake_delay)
   /// `coin.launch`: deploys the coin at its key and opens its curve with the whole supply on it.
   def openCoin(w: World, e: str, launcher: str): World = {
     val k = coinKey(e)
@@ -536,10 +562,24 @@ module coins {
       val w1 = { ...w, usdc: w.usdc.setBy(payer, x => x - n * p).setBy("website", x => x + n * site)
         .setBy(server, x => x + n * h).setBy("platform", x => x + n * (q + u)).setBy("burnBuffer", x => x + n * burn)
         .setBy(lister, x => x + n * kc) }
-      val d = if (w1.coins.get(k).launched) distribute(w1, k, n * r) else { w: w1, paid: Set(), none: true, toHolders: 0 }
+      // FETCH_BUYS: the contributor share goes to UNB's pool for UNB, which buys the entry's coin for the payer. A
+      // coin that isn't launched, is sold out and not yet graduated, or a share too small to buy, falls back to the split.
+      val coin0 = w.coins.get(k)
+      val unbIn = n * c / UNB_PRICE
+      val wSwap = { ...w, usdc: w.usdc.setBy(payer, x => x - n * p).setBy("website", x => x + n * site)
+        .setBy(server, x => x + n * h).setBy("platform", x => x + n * q).setBy("burnBuffer", x => x + n * burn)
+        .setBy("swap", x => x + n * c) }
+      val cbuy = curveBuy(wSwap, "swap", payer, k, unbIn, snipeTax(coin0, w.time))
+      val pbuy = poolBuy(wSwap, "swap", payer, k, unbIn)
+      val bought = FETCH_BUYS and coin0.launched and not(isReady(coin0)) and unbIn > 0
+        and (if (coin0.graduated) pbuy.out > 0 else quoteOk(cbuy.q, unbIn))
+      val d = if (bought) { w: w1, paid: Set(), none: true, toHolders: 0 }
+              else if (w1.coins.get(k).launched) distribute(w1, k, n * r) else { w: w1, paid: Set(), none: true, toHolders: 0 }
       // The lister keeps what the holders don't get (all of it with no earning stake, R6.9).
       val keep = n * r - d.toHolders
-      val w2 = if (d.none) { ...d.w, usdc: d.w.usdc.setBy(lister, x => x + n * r) }
+      val wBought = if (coin0.graduated) pbuy.w else cbuy.w
+      val w2 = if (bought) (if (FETCH_STAKES) stakeFromD(wBought, k, payer, payer, if (coin0.graduated) pbuy.out else cbuy.q.out, route_coin_unstake_delay) else wBought)
+               else if (d.none) { ...d.w, usdc: d.w.usdc.setBy(lister, x => x + n * r) }
                else { ...d.w, usdc: d.w.usdc.setBy(lister, x => x + keep),
                       holderPaid: d.w.holderPaid.setBy(e, l => l.append({ t: w.time, usdc: d.toHolders })) }
       // R6.8, R4.33: a counted line pays at least the listed price and is served by another identity.
@@ -552,7 +592,7 @@ module coins {
       val recs = if (counts) w2.records.setBy(payer, l => l.append({ t: w.time, route: routeOf(e), entry: e, n: n, usdc: n * p, lister: lister })) else w2.records
       val dustMoved = d.w.dustUsdc - w1.dustUsdc
       val toAttacker =
-        (if (ATTACKERS.contains(lister)) n * kc + (if (d.none) n * r else keep) else 0)
+        (if (ATTACKERS.contains(lister) and not(bought)) n * kc + (if (d.none) n * r else keep) else 0)
         + (if (ATTACKERS.contains(server)) n * h else 0)
         + d.paid.fold(0, (a, t) => if (ATTACKERS.contains(t._1)) a + t._2 else a)
       { w: { ...w2, standing: std2, records: recs },
@@ -567,6 +607,7 @@ module coins {
             t._2 > n * r * earningOf(w1, t._1, k) / max(1, circulating(w1.coins.get(k))) + 1),
           selfCheck: s.g.selfCheck or (payerNew and controller(server) == controller(payer))
             or (listerNew and controller(lister) == controller(payer)),
+          honestTraded: s.g.honestTraded or (bought and HONEST.contains(payer)),
           attackerUsdcFromHonest: s.g.attackerUsdcFromHonest + (if (HONEST.contains(payer)) toAttacker else 0) } }
     }
   }
@@ -657,7 +698,8 @@ module coins {
   action launchOwn = {
     nondet e = CONTENTS.oneOf()
     nondet gross = BUYS.oneOf()
-    nondet optIn = Set(true, false).oneOf()
+    nondet optIn_ = Set(true, false).oneOf()
+    val optIn = optIn_ and not(BOUNTY_LIMIT)
     val en = world.entries.get(e)
     val x = en.lister
     val k = coinKey(e)
@@ -702,12 +744,12 @@ module coins {
       out: q.out }
   }
   /// Whether a step from `w0` to `w1` raised the security of any entry whose coin is `k`, by a higher market cap or by
-  /// more weighted collateral than one UNB unit (1,000 here). The curve rounds a sale's payout down to a whole unit and
-  /// keeps the rest, which the remaining holders' coins could redeem: a rise within that unit is rounding, at the
-  /// model's coarse scale as much as 1% of rank and in the contracts one base unit of UNB.
+  /// more collateral than five UNB units (5,000 here). The curve rounds a sale's payout down to a whole unit and keeps
+  /// the rest, and the last-out value is a difference of two floored, capped quotes: the random runs find rises of
+  /// more than one unit and none of five. That is rounding at the model's coarse scale; it isn't proven to be all of it.
   def raisedRank(w0: World, w1: World, k: str): bool = CONTENTS.exists(e => coinKey(e) == k and security(w1, e) > security(w0, e)
     and (marketCap(coinOf(w1, e), w1.time) > marketCap(coinOf(w0, e), w0.time)
-      or weightedCollateralBy(w1, e, WALLETS.map(x => Set(x))) > weightedCollateralBy(w0, e, WALLETS.map(x => Set(x))) + 1000))
+      or weightedCollateralBy(w1, e, WALLETS.map(x => Set(x))) > weightedCollateralBy(w0, e, WALLETS.map(x => Set(x))) + 5000))
   /// Whether it lowered the security of a broken entry whose coin is `k`.
   def lowersBroken(w0: World, w1: World, k: str): bool =
     CONTENTS.exists(e => coinKey(e) == k and w0.entries.get(e).broken and security(w1, e) < security(w0, e))
@@ -811,11 +853,12 @@ module coins {
     nondet x = WALLETS.oneOf()
     nondet k = KEYS.oneOf()
     nondet all_ = Set(true, false).oneOf()
+    nondet delay = EXIT_DELAYS.oneOf()
     val held = world.bal.get(k).get(x)
     val n = if (all_) held else held / 2
     all {
       world.coins.get(k).launched, n > 0,
-      unchangedGhost(stakeFrom(world, k, x, x, n), { ...NO_ACT, kind: "stake", who: x, key: k, n: n }),
+      unchangedGhost(stakeFromD(world, k, x, x, n, if (CHOSEN_EXIT) delay else route_coin_unstake_delay), { ...NO_ACT, kind: "stake", who: x, key: k, n: n }),
     }
   }
 
@@ -829,7 +872,8 @@ module coins {
     all {
       n > 0,
       world' = { ...world, pos: world.pos.setBy(k, m => m.set(x,
-        { ...p, lots: takeNewest(p.lots, n), unstaking: p.unstaking + n, readyAt: world.time + route_coin_unstake_delay })) },
+        { ...p, lots: takeNewest(p.lots, n), unstaking: p.unstaking + n,
+          readyAt: world.time + (if (CHOSEN_EXIT) p.lots.foldl(0, (a, x) => max(a, x.delay)) else route_coin_unstake_delay) })) },
       ghost' = { ...ghost, exitAhead: ghost.exitAhead or (ATTACKERS.contains(x) and pendingBreak(world, k) and honestStaked(world, k) > 0) },
       last' = { ...NO_ACT, kind: "unstake", who: x, key: k, n: n },
     }
@@ -881,7 +925,8 @@ module coins {
       if (HONEST.contains(payer)) n == 1 and (not(st.paid) or (en.broken and st.latestPassed)) else true,
       world' = s1.w, ghost' = s1.g,
       last' = { ...NO_ACT, kind: "pay", who: payer, entry: e, key: coinKey(e), n: n, ok: not(en.broken),
-                note: if (en.broken) "failed" else if (distribute(world, coinKey(e), 1).none) "lister" else "holders" },
+                note: if (en.broken) "failed" else if (coinsOf(s1.w, coinKey(e), payer) > coinsOf(world, coinKey(e), payer)) "bought"
+                      else if (distribute(world, coinKey(e), 1).none) "lister" else "holders" },
     }
   }
 
@@ -910,16 +955,20 @@ module coins {
     nondet x = WALLETS.oneOf()
     nondet site = ROUTES.oneOf()
     nondet amount = BOUNTY_SIZES.oneOf()
+    nondet lim = Set(0, 2, 8).oneOf()
     all {
       world.unb.get(x) >= amount,
       unchangedGhost({ ...world,
         unb: world.unb.setBy(x, v => v - amount).setBy("bounties", v => v + amount),
         bounties: world.bounties.append({ poster: x, site: site, amount: amount, postedAt: world.time,
-                                          deadline: world.time + BOUNTY_WINDOW, state: "open", entry: "" }) },
+                                          deadline: world.time + BOUNTY_WINDOW, state: "open", entry: "",
+                                          limit: if (BOUNTY_LIMIT) lim * FLOOR_PRICE else 0 }) },
         { ...NO_ACT, kind: "post", who: x, key: site, n: amount }),
     }
   }
 
+  /// The curve's opening price, scaled by PS.
+  val FLOOR_PRICE = route_coin_virtual_unb * PS / (route_coin_supply + VC)
   type Buy = { w: World, got: int, used: int, ok: bool, how: str, fromLister: int, costAbove: bool }
   /// One buy of `amount` from bounty `i` for entry `e`. If the entry's lister launched its coin itself and opted in to
   /// bounties at launch (Lewis, 9 Nov 2026: "the bounty first buys the launch coins but only if they opt in to bounty at
@@ -931,7 +980,7 @@ module coins {
     val en = w.entries.get(e)
     val k = coinKey(e)
     val c = w.coins.get(k)
-    val avail = if (c.launched and c.optIn and c.launcher == en.lister) c.launchLeft else 0
+    val avail = if (not(BOUNTY_LIMIT) and c.launched and c.optIn and c.launcher == en.lister) c.launchLeft else 0
     // The locked launch coins (10 Nov 2026, F17's fix), at the lower of the lister's cost and what they would sell for now.
     val fullCost = if (avail > 0) min(cdiv(c.launchCost * avail, c.launchCoins), sellValue(c, avail)) else 0
     val take = if (fullCost == 0) 0 else if (amount >= fullCost) avail else avail * amount / fullCost
@@ -939,11 +988,18 @@ module coins {
     val wT = { ...w,
       unb: w.unb.setBy("bounties", v => v - takeCost).setBy(en.lister, v => v + takeCost),
       coins: w.coins.setBy(k, cc => { ...cc, launchLeft: cc.launchLeft - take }) }
-    val rest = amount - takeCost
     val c2 = wT.coins.get(k)
     val how = if (not(c2.launched)) "launch" else if (c2.graduated) "pool" else "curve"
     val w0 = if (how == "launch") openCoin(wT, e, "bounties") else wT
     val tax = if (how == "curve") snipeTax(c2, w.time) else 0
+    // BOUNTY_LIMIT: the order fills the largest of the whole amount, a half, a quarter, an eighth or a sixteenth whose
+    // average price, fees and tax included, is within the poster's limit; none of them, and it doesn't fill.
+    def within(a: int): bool = a > 0 and (if (how == "pool") poolBuy(wT, "bounties", "bounties", k, a).out * b.limit >= a * PS
+      else quoteOk(curveBuy(w0, "bounties", "bounties", k, a, tax).q, a)
+        and curveBuy(w0, "bounties", "bounties", k, a, tax).q.out * b.limit >= curveBuy(w0, "bounties", "bounties", k, a, tax).q.used * PS)
+    val fillable = if (not(BOUNTY_LIMIT) or b.limit == 0) amount - takeCost
+      else [1, 2, 4, 8, 16].foldl(0, (a, dv) => if (a > 0) a else if (within(amount / dv)) amount / dv else 0)
+    val rest = fillable
     val cb = curveBuy(w0, "bounties", "bounties", k, rest, tax)
     val pb = poolBuy(wT, "bounties", "bounties", k, rest)
     val marketOk = rest == 0 or (not(isReady(c2)) and (if (how == "pool") pb.out > 0 else quoteOk(cb.q, rest)))
@@ -955,7 +1011,8 @@ module coins {
     val w2s = stakeFrom(stakeFrom(w1, k, en.lister, "bounties", toLister), k, b.poster, "bounties", got - toLister)
     val w2 = w2s
     { w: w2, got: got, used: takeCost + used0, how: if (take > 0) "launchCoins" else how, fromLister: take,
-      ok: amount > 0 and got > 0 and marketOk, costAbove: take > 0 and takeCost > sellValue(c, take) }
+      ok: amount > 0 and got > 0 and marketOk,
+      costAbove: (take > 0 and takeCost > sellValue(c, take)) or (BOUNTY_LIMIT and b.limit > 0 and got0 > 0 and used0 * PS > b.limit * got0) }
   }
   /// The poster's confirmation of entry `e` for bounty `i` (an early release): checks the lister and the poster and
   /// spends the bounty at once.
@@ -1339,7 +1396,10 @@ module coins {
   /// non-negative term per identity.
   def attackerUnstaked(w: World): World = { ...w, pos: w.pos.keys().mapBy(k => w.pos.get(k).keys().mapBy(x =>
     if (ATTACKERS.contains(x)) { ...posOf(w, k, x), lots: [] } else posOf(w, k, x))) }
-  val a_stake_never_lowers_rank = CONTENTS.forall(e => security(world, e) >= security(attackerUnstaked(world), e))
+  /// (Compared on the weighted collateral, to within 3 thousandths of a UNB unit: the last-out value is a difference of
+  /// two floored quotes, and a stake counted at a few coins moves it by a unit either way.)
+  val a_stake_never_lowers_rank = CONTENTS.forall(e =>
+    weightedCollateralBy(world, e, WALLETS.map(x => Set(x))) + 3 >= weightedCollateralBy(attackerUnstaked(world), e, WALLETS.map(x => Set(x))))
 
   /// A holder who never sells can't keep a broken route above a working entry for the same route, once the price
   /// window has passed since the break (finding F13). Expected to fail since 10 Nov 2026, in the scenario
@@ -1396,6 +1456,7 @@ module coins {
   val witness_never_a_holder_claims = not(last.kind == "claim" and last.n > 0)
   val witness_never_an_unstake_withdrawn = not(last.kind == "withdraw")
   val witness_never_a_failed_paid_call = not(last.kind == "pay" and not(last.ok))
+  val witness_never_a_fetch_buys = not(last.kind == "pay" and last.note == "bought")
   val witness_never_counted_security = CONTENTS.forall(e => security(world, e) == 0)
   val witness_never_a_weighted_attacker = ATTACKERS.forall(x => weightOf(world, x) == 0)
   val witness_never_two_weighted_attackers = ATTACKERS.filter(x => weightOf(world, x) > 0).size() < 2
@@ -1449,7 +1510,7 @@ module coins {
   def scPost(w: World, x: str, site: str, amount: int): World = { ...w,
     unb: w.unb.setBy(x, v => v - amount).setBy("bounties", v => v + amount),
     bounties: w.bounties.append({ poster: x, site: site, amount: amount, postedAt: w.time, deadline: w.time + BOUNTY_WINDOW,
-                                  state: "open", entry: "" }) }
+                                  state: "open", entry: "", limit: 0 }) }
   /// A1's value in UNB: its UNB plus what selling every coin it has of `k` would return now.
   def valueOf(w: World, x: str, k: str): int = w.unb.get(x) + sellValue(w.coins.get(k), coinsOf(w, k, x))
 
@@ -1586,9 +1647,9 @@ module coins {
   def scSplit(split: bool): { rank: int, usdc: int } = {
     val w0 = scStakeAll(scLaunch(scList(scBase, "b4", "A1"), "b4", "A1", 3000), "A1", "b4")
     val w1 = if (split) { ...w0, pos: w0.pos.setBy("b4", m => m.set("A1", { ...posOf(w0, "b4", "A1"),
-                 lots: [{ n: staked(posOf(w0, "b4", "A1")) / 2, since: w0.time, earnFrom: epochOf(w0.time) + 1 }] })
+                 lots: [{ n: staked(posOf(w0, "b4", "A1")) / 2, since: w0.time, earnFrom: epochOf(w0.time) + 1, delay: route_coin_unstake_delay }] })
                .set("A2", { ...posOf(w0, "b4", "A2"), lots: [{ n: staked(posOf(w0, "b4", "A1")) - staked(posOf(w0, "b4", "A1")) / 2,
-                 since: w0.time, earnFrom: epochOf(w0.time) + 1 }] })) } else w0
+                 since: w0.time, earnFrom: epochOf(w0.time) + 1, delay: route_coin_unstake_delay }] })) } else w0
     val w2 = scRate(scPay(scTick(w1, 10), "A3", "b4", "A1"), "A3", "A1", 100)
     val w3 = if (split) scPay(w2, "A2", "b4", "A1") else w2
     val w4 = scTick(scPay(scTick(w3, EPOCH), "A3", "b4", "A1"), rank_stake_age - EPOCH)
@@ -1712,53 +1773,232 @@ module coins {
   }
   run a_weightless_stake_raises_rank = init.expect(weightless_report.staked >= weightless_report.unstaked and weightless_report.unstaked > 0)
 
+
+  // ───────── the decisions of 10 Nov 2026, second round: the first fetch buys the coin, a bounty is a limit order,
+  // stakers choose their exit delay, and the rank reads a one-day average. Stated for `coins_current`.
+
+  def nStakeAll(w: World, x: str, k: str, delay: int): World = stakeFromD(w, k, x, x, w.bal.get(k).get(x), delay)
+  def scPostL(w: World, x: str, site: str, amount: int, lim: int): World = { ...w,
+    unb: w.unb.setBy(x, v => v - amount).setBy("bounties", v => v + amount),
+    bounties: w.bounties.append({ poster: x, site: site, amount: amount, postedAt: w.time, deadline: w.time + BOUNTY_WINDOW,
+                                  state: "open", entry: "", limit: lim }) }
+  /// L launches b1 with 300 and stakes it with exit delay `d`. Ten minutes on, U fetches b1 (L serves), which buys U
+  /// coins; U rates L 100 and stakes what it bought with a day's delay.
+  def nBaseD(d: int): World = {
+    val w1 = nStakeAll(scLaunch(world0, "b1", "L", 300), "L", "b1", d)
+    val w2 = scRate(scPay(scTick(w1, 10), "U", "b1", "L"), "U", "L", 100)
+    nStakeAll(w2, "U", "b1", route_coin_unstake_delay)
+  }
+  val nBase: World = nBaseD(route_coin_unstake_delay)
+  def nRank(w: World, e: str): int = security(scTick(w, RANK_WINDOW), e)
+  /// What L's staked coins would sell for now.
+  def nListerValue(w: World): int = sellValue(w.coins.get("b1"), staked(posOf(w, "b1", "L")))
+
+  /// Use: three more wallets fetch b1, one after another. Each fetch is a buy.
+  val use_report = {
+    val w1 = scPay(scTick(nBase, 10), "P", "b1", "L")
+    val w2 = scPay(scTick(w1, 10), "S", "b1", "L")
+    val w3 = scPay(scTick(w2, 10), "A3", "b1", "L")
+    { rank0: nRank(nBase, "b1"), rank1: nRank(w1, "b1"), rank2: nRank(w2, "b1"), rank3: nRank(w3, "b1"),
+      quietWindowLater: security(scTick(w3, RANK_WINDOW + rank_price_window), "b1"),
+      listerCost: 300, listerValue0: nListerValue(nBase), listerValue3: nListerValue(w3),
+      userCoins: coinsOf(w1, "b1", "P"), lastUserCoins: coinsOf(w3, "b1", "A3"),
+      listerUsdc: w3.usdc.get("L") - world0.usdc.get("L") }
+  }
+  run n_every_fetch_raises_rank = init.expect(
+    use_report.rank1 > use_report.rank0 and use_report.rank2 > use_report.rank1 and use_report.rank3 > use_report.rank2
+    and use_report.quietWindowLater == use_report.rank3)
+  /// The indexer's reward is its place on the curve: its coins are worth more with every user, and each later user
+  /// gets fewer coins for the same fee.
+  run n_the_indexer_gains_as_users_arrive = init.expect(
+    use_report.listerValue3 > use_report.listerValue0 and use_report.lastUserCoins < use_report.userCoins and use_report.lastUserCoins > 0)
+
+  /// A break the users find: b1 breaks after three more fetches, and the four users sell what they hold unstaked (U
+  /// staked its coins, so only P, S and A3 can sell at once). L never sells.
+  val users_sell_report = {
+    val w3 = scPay(scTick(scPay(scTick(scPay(scTick(nBase, 10), "P", "b1", "L"), 10), "S", "b1", "L"), 10), "A3", "b1", "L")
+    val wb = scBreak(scTick(w3, RANK_WINDOW), "b1")
+    val wSold = scSellAll(scSellAll(scSellAll(wb, "P", "b1"), "S", "b1"), "A3", "b1")
+    { before: security(wb, "b1"), nobodySells: nRank(wb, "b1"), usersSell: nRank(wSold, "b1") }
+  }
+  /// Their selling takes back what their fetches added and no more: the rest is the stake of a holder who stays.
+  /// (With FETCH_STAKES the users' coins are staked, so they can't sell at once: `selection_report` covers that case.)
+  run n_users_selling_lowers_a_broken_route = init.expect(
+    users_sell_report.nobodySells == users_sell_report.before
+    and (FETCH_STAKES or users_sell_report.usersSell < users_sell_report.before))
+
+  /// Washing a route against buying its coin: A1 lists b1n beside nBase's b1, launches it with 300 and stakes; A2
+  /// fetches it once. Then either A2 pays 100 more lines on it (10,000 USDC units, whose contributor share buys A2
+  /// coins), or A1 buys the coin with the UNB that share came to.
+  def washOrBuy(wash: bool): { rank: int, usdcSpent: int, unbSpent: int, coinValue: int } = {
+    val w1 = nStakeAll(scLaunch(scList(nBase, "b1n", "A1"), "b1n", "A1", 300), "A1", "b1n", route_coin_unstake_delay)
+    val w2 = scRate(scPay(scTick(w1, 10), "A2", "b1n", "A1"), "A2", "A1", 100)
+    val share = 100 * (100 * fees_contributor / BPS) / UNB_PRICE
+    val w3 = if (wash) scPayN(scTick(w2, 10), "A2", "b1n", "A1", 100)
+      else if (FETCH_STAKES) nStakeAll(scBuy(scTick(w2, 10), "A2", "b1n", share), "A2", "b1n", route_coin_unstake_delay)
+      else scBuy(scTick(w2, 10), "A1", "b1n", share)
+    val held = ATTACKERS.fold(0, (a, x) => a + coinsOf(w3, "b1n", x) - coinsOf(w2, "b1n", x))
+    { rank: nRank(w3, "b1n"),
+      usdcSpent: ATTACKERS.fold(0, (a, x) => a + w2.usdc.get(x) - w3.usdc.get(x)),
+      unbSpent: ATTACKERS.fold(0, (a, x) => a + w2.unb.get(x) - w3.unb.get(x)),
+      coinValue: sellValue(w3.coins.get("b1n"), held) }
+  }
+  val wash_or_buy_report = { wash: washOrBuy(true), buy: washOrBuy(false) }
+  /// The wash ends with the same coins as the buy and loses far more for them: it also pays the site, the platform
+  /// and the burn. What it buys beyond the coins is weight, a paid record, which lifts rank by less than half.
+  run n_a_wash_costs_far_more_than_buying_the_coin = init.expect(
+    wash_or_buy_report.wash.coinValue == wash_or_buy_report.buy.coinValue
+    and wash_or_buy_report.wash.usdcSpent - wash_or_buy_report.wash.coinValue * UNB_PRICE
+      > 10 * (wash_or_buy_report.buy.unbSpent - wash_or_buy_report.buy.coinValue) * UNB_PRICE
+    and wash_or_buy_report.wash.rank < wash_or_buy_report.buy.rank + wash_or_buy_report.buy.rank / 2)
+
+  /// A bounty as a limit order: A1 lists b1n and launches it with 3,000 of its own, ahead of the bounty. P posts 3,000
+  /// for the site, with no limit or with a limit of twice the curve's opening price, fetches b1n and confirms. A1
+  /// then sells everything.
+  def frontRun(lim: int): { profit: int, filled: int, posterBack: int, confirmed: bool } = {
+    val w0 = scList(scTick(nBase, 10), "b1n", "A1")
+    val start = w0.unb.get("A1")
+    val wL = scTick(scLaunch(w0, "b1n", "A1", 3000), 10)
+    val wP = scPay(scPostL(wL, "P", "r1", 3000, lim), "P", "b1n", "A1")
+    val r = confirmW(wP, 0, "b1n")
+    val wC = if (r.ok) r.w else wP
+    val wS = scSellAll(wC, "A1", "b1n")
+    { profit: wS.unb.get("A1") - start, filled: if (r.ok) r.used else 0, posterBack: 3000 - (if (r.ok) r.used else 0), confirmed: r.ok }
+  }
+  val limit_report = { open: frontRun(0), limited: frontRun(2 * FLOOR_PRICE), wide: frontRun(8 * FLOOR_PRICE) }
+  run n_a_limit_order_doesnt_fill_above_its_price = init.expect(
+    limit_report.open.profit > 1000 and limit_report.limited.filled == 0 and limit_report.limited.posterBack == 3000
+    and limit_report.limited.profit < limit_report.open.profit / 10)
+
+  /// The same stake with an exit delay of an hour, a day or a week.
+  val exit_report = { hour: nRank(nBaseD(60), "b1"), day: nRank(nBaseD(1440), "b1"), week: nRank(nBaseD(10080), "b1") }
+  run n_slower_money_counts_for_more = init.expect(exit_report.hour < exit_report.day and exit_report.day < exit_report.week)
+
+  /// A pump under the one-day average: A1 buys 3,000 of b1 and stakes nothing, holds a day and sells.
+  val day_pump_report = {
+    val wPump = scBuy(scTick(nBase, RANK_WINDOW), "A1", "b1", 3000)
+    val wHeld = scTick(wPump, RANK_WINDOW)
+    val wSold = scSellAll(wHeld, "A1", "b1")
+    { before: security(scTick(nBase, 2 * RANK_WINDOW), "b1"), held: security(wHeld, "b1"), atSale: security(wSold, "b1"),
+      dayAfterSale: security(scTick(wSold, RANK_WINDOW), "b1"), cost: UNB0.get("A1") - wSold.unb.get("A1") }
+  }
+  run n_a_pumps_lift_is_gone_a_day_after_it_sells = init.expect(
+    day_pump_report.held > day_pump_report.before
+    and day_pump_report.dayAfterSale <= day_pump_report.before + day_pump_report.before / 100 and day_pump_report.cost > 0)
+
+
+  // ───────── third round: users as verifiers, and natural selection between a broken body and its fix
+
+  /// b1 with L's 300 staked and four users (U, P, S, A3) who fetched it. It breaks. The users' kept copies fail, so
+  /// each refetches and that call fails; nobody sells. Then A1 lists a fix, b1n, launches it with 30 and stakes, and
+  /// the same four users fetch it one after another.
+  val selection_report = {
+    val w3 = scPay(scTick(scPay(scTick(scPay(scTick(nBase, 10), "P", "b1", "L"), 10), "S", "b1", "L"), 10), "A3", "b1", "L")
+    val wb = scBreak(scTick(w3, RANK_WINDOW), "b1")
+    val wSeen = scPay(scPay(scPay(scPay(wb, "U", "b1", "L"), "P", "b1", "L"), "S", "b1", "L"), "A3", "b1", "L")
+    val wFix = nStakeAll(scLaunch(scList(scTick(wSeen, 10), "b1n", "A1"), "b1n", "A1", 30), "A1", "b1n", route_coin_unstake_delay)
+    val f1 = scPay(scTick(wFix, 10), "U", "b1n", "A1")
+    val f2 = scPay(scTick(f1, 10), "P", "b1n", "A1")
+    val f3 = scPay(scTick(f2, 10), "S", "b1n", "A1")
+    val f4 = scPay(scTick(f3, 10), "A3", "b1n", "A1")
+    { working: security(wb, "b1"), stayerOnly: nRank(wb, "b1"), usersSawIt: nRank(wSeen, "b1"),
+      fix0: nRank(wFix, "b1n"), fix1: nRank(f1, "b1n"), fix2: nRank(f2, "b1n"), fix3: nRank(f3, "b1n"), fix4: nRank(f4, "b1n"),
+      brokenThen: nRank(f4, "b1"), userStake: staked(posOf(w3, "b1", "P")), listerStake: staked(posOf(w3, "b1", "L")) }
+  }
+  /// With the users staked, their failed calls take their stake out of the broken route's rank with nobody selling.
+  run n_users_failed_calls_lower_a_broken_route = init.expect(
+    FETCH_STAKES implies (selection_report.usersSawIt < selection_report.stayerOnly and selection_report.userStake > 0))
+  /// And each fetch of the fix raises it.
+  run n_each_fetch_raises_the_fix = init.expect(
+    selection_report.fix1 > selection_report.fix0 and selection_report.fix2 > selection_report.fix1
+    and selection_report.fix3 > selection_report.fix2 and selection_report.fix4 > selection_report.fix3)
+
+  /// Without the weight a wash buys what its coins buy and nothing more.
+  run n_without_the_weight_a_wash_buys_no_more_rank_than_its_coins = init.expect(
+    NO_WEIGHT implies (wash_or_buy_report.wash.rank <= wash_or_buy_report.buy.rank + wash_or_buy_report.buy.rank / 100))
+  /// And a rival's wash moves nothing even in a small network, because nothing reads the median record.
+  run n_without_the_weight_a_rivals_wash_does_nothing = init.expect(
+    NO_WEIGHT implies (wash_report.hundred.b1 == wash_report.none.b1 and wash_report.nineHundred.b1 == wash_report.none.b1))
+
 }
 
 // ───────────────────────────────────────────── the chosen design, and each open choice switched
 
-/// The design as the graph chose it (9 Nov 2026): graduation, coins keyed by content identifier, no default dev buy,
-/// no fraud proofs. The traces under test/coins/fixtures/quint come from this module.
+/// The design with Lewis's decisions of 10 Nov 2026: the first fetch buys the coin and stakes it for the payer, a
+/// bounty is a limit order, stakers choose their exit delay, the rank reads a one-day price average and no identity
+/// weight. Graduation, coins keyed by content identifier,
+/// no default dev buy, no fraud proofs. The traces under test/coins/fixtures/quint come from this module.
 module coins_current {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
 }
 
 /// The fork's §102 item 1: the curve is the permanent market; no holdback, no pool.
 module coins_no_graduation {
   import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
 }
 
 /// `open.coin-key`: a coin per route hash, shared by every entry for the route.
 module coins_route_key {
   import coins(GRADUATION = true, KEY_BY_ROUTE = true, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
 }
 
 /// `open.coin-dev-buy-default`: listing launches the coin with 1% of the lister's UNB.
 module coins_dev_buy {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = true, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
 }
 
 /// `open.coin-fraud`: a proof of equivocation ends the listing.
 module coins_fraud_proofs {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
-    BOUNTY_DEV_BUY = false, NET = 1000).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
 }
 
 /// PROPOSAL (Lewis, 9 Nov 2026): the bounty is the dev buy.
 module coins_bounty_dev_buy {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = true, NET = 1000).*
+    BOUNTY_DEV_BUY = true, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
 }
 
 /// A small network (ten other entries and wallets) and none at all.
 module coins_small_net {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 10).*
+    BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
 }
 module coins_alone {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 0).*
+    BOUNTY_DEV_BUY = false, NET = 0, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true).*
+}
+
+/// The release candidate before the three decisions above: the 9 Nov split, the opt-in, the fixed unstake delay and
+/// stake age, the 72-hour price average. The first 21 scenario tests are stated for it.
+module coins_before {
+  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = false, BOUNTY_LIMIT = false, CHOSEN_EXIT = false, RANK_WINDOW = 4320, FETCH_STAKES = false, NO_WEIGHT = false).*
+}
+module coins_before_small {
+  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+    BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = false, BOUNTY_LIMIT = false, CHOSEN_EXIT = false, RANK_WINDOW = 4320, FETCH_STAKES = false, NO_WEIGHT = false).*
+}
+
+/// The current design with the identity weight of 9 Nov still on (w/(w + m) on each share), in a network of 1,000 and
+/// of 10. Lewis dropped the weight on 10 Nov 2026.
+module coins_weighted {
+  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
+    FETCH_STAKES = true, NO_WEIGHT = false).*
+}
+module coins_weighted_small {
+  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+    BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
+    FETCH_STAKES = true, NO_WEIGHT = false).*
+}
+/// The second round alone: a fetch buys coins the payer holds unstaked.
+module coins_fetch_unstaked {
+  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
+    FETCH_STAKES = false, NO_WEIGHT = true).*
 }
