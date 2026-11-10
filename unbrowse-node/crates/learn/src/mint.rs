@@ -965,28 +965,47 @@ impl BrowserMint {
         }
         let fingerprint = door_fingerprint(page);
         let site = url.host_str().unwrap_or_default().to_string();
-        // The jar a request carries: the session the walk had, plus what this boot has earned so far, sent only where
-        // the cookie goes. A host-only cookie goes to the walked host alone.
-        let mut jar: Vec<(String, String, Option<String>)> = self
+        let seed: Vec<(String, String, Option<String>)> = self
             .seed
             .iter()
             .map(|c| (c.name.clone(), c.value.clone(), c.domain.clone()))
             .collect();
+        let ua = page.request_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.clone()).unwrap_or_default();
+        let mut fetch = crate::http::ChromeFetch::new().ok()?.with_identity(&ua).with_client_hints(crate::http::ClientHints::of(&fingerprint));
+        self.door_clearance_with(&page.url, &html, &bundle, &at, &fingerprint, &site, &seed, |req| {
+            use crate::replay::Fetch;
+            fetch.fetch(req).map_err(|e| e.to_string())
+        })
+    }
+
+    /// The door pass itself, with the site's traffic handed in: a test can answer it, and the caller can carry the
+    /// jar's session on every request. The cookies the page earns are the answer; the site's next response decides
+    /// whether they pass.
+    #[allow(clippy::too_many_arguments)]
+    fn door_clearance_with(
+        &self,
+        page_url: &url::Url,
+        html: &str,
+        bundle: &crate::sandbox::Bundle,
+        at: &str,
+        fingerprint: &serde_json::Value,
+        site: &str,
+        seed: &[(String, String, Option<String>)],
+        mut fetch: impl FnMut(&crate::replay::Request) -> Result<crate::trace::Exchange, String>,
+    ) -> Option<MintedSession> {
+        let jar = seed.to_vec();
         let cookie_header = |jar: &[(String, String, Option<String>)], host: &str| -> String {
             jar.iter()
                 .filter(|(_, _, domain)| match domain {
                     Some(d) => sent_to(d, host),
-                    None => host.eq_ignore_ascii_case(&site),
+                    None => host.eq_ignore_ascii_case(site),
                 })
                 .map(|(k, v, _)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join("; ")
         };
-        let ua = page.request_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.clone()).unwrap_or_default();
-        let mut fetch = crate::http::ChromeFetch::new().ok()?.with_identity(&ua).with_client_hints(crate::http::ClientHints::of(&fingerprint));
         let mut earned: Vec<(String, String, Option<String>)> = Vec::new();
         let mut net = |req: &crate::replay::Request| -> Result<crate::trace::Exchange, String> {
-            use crate::replay::Fetch;
             let mut req = req.clone();
             let host = req.url.host_str().unwrap_or_default().to_string();
             if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
@@ -995,7 +1014,7 @@ impl BrowserMint {
                     req.headers.push(("cookie".to_string(), cookies));
                 }
             }
-            let ex = fetch.fetch(&req).map_err(|e| e.to_string())?;
+            let ex = fetch(&req)?;
             for (name, value) in &ex.response_headers {
                 if name.eq_ignore_ascii_case("set-cookie") {
                     if let Some(c) = set_cookie(value) {
@@ -1007,8 +1026,8 @@ impl BrowserMint {
             }
             Ok(ex)
         };
-        let seed = cookie_header(&jar, &site);
-        let run = crate::sandbox::door_pass(&bundle, &at, &seed, &crate::sandbox::Storage::default(), &html, &fingerprint, Some(&mut net))?;
+        let seed_header = cookie_header(&jar, site);
+        let run = crate::sandbox::door_pass(bundle, at, &seed_header, &crate::sandbox::Storage::default(), html, fingerprint, Some(&mut net))?;
         // What the page wrote with `document.cookie` joins what its calls' answers set. Every one is the site's, and
         // none is trusted until the site's next answer accepts it.
         for (name, value) in run.cookies {
@@ -1017,7 +1036,7 @@ impl BrowserMint {
             }
         }
         if earned.is_empty() {
-            eprintln!("   [door] {} ran its page but the site issued no cookie: the door is not script-only", page.url);
+            eprintln!("   [door] {page_url} ran its page but the site issued no cookie: the door is not script-only");
             return None;
         }
         let mut session = MintedSession::default();
@@ -1035,7 +1054,7 @@ impl BrowserMint {
         if session.cookies.is_empty() {
             return None;
         }
-        eprintln!("   [door] {} earned {} cookie(s) from its own page: {:?}", page.url, session.cookies.len(), session.cookies.keys().collect::<Vec<_>>());
+        eprintln!("   [door] {page_url} earned {} cookie(s) from its own page: {:?}", session.cookies.len(), session.cookies.keys().collect::<Vec<_>>());
         Some(session)
     }
 
@@ -1253,54 +1272,15 @@ mod tests {
     }
 
     /// A script-only door: the challenge page's own code sends its proof, the site answers with the clearance, and the
-    /// door pass hands that cookie back for the browser and the jar. The site's traffic (`/verify`) is real; the page's
-    /// code is the walk's.
-    #[cfg(unix)]
+    /// door pass hands that cookie back for the browser and the jar. The site's answer is stubbed; the page's code is
+    /// the walk's.
     #[test]
     fn a_script_only_door_is_passed_with_the_cookie_its_page_earns() {
-        use std::io::{Read, Write};
         if !crate::sandbox::available() {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        // The transport may open a connection it doesn't use (a probe), so the fixture answers every connection that
-        // arrives until the test is done, not one: a one-shot server would answer the probe and lose the proof.
-        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop = stopped.clone();
-        let server = std::thread::spawn(move || {
-            let mut workers = Vec::new();
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(c) => c,
-                    Err(_) => { std::thread::sleep(std::time::Duration::from_millis(10)); continue; }
-                };
-                workers.push(std::thread::spawn(move || {
-                    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-                    let mut head = Vec::new();
-                    let mut chunk = [0; 2048];
-                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                        match stream.read(&mut chunk) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => head.extend_from_slice(&chunk[..n]),
-                        }
-                    }
-                    let head = String::from_utf8_lossy(&head).to_string();
-                    if head.starts_with("POST /verify ") {
-                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: cf_clearance=earned; Path=/; HttpOnly\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
-                    } else {
-                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
-                    }
-                }));
-            }
-            for worker in workers { let _ = worker.join(); }
-        });
-        let dir = std::env::temp_dir().join(format!("unbrowse-door-pass-{}", std::process::id()));
-        let mut mint = a_mint("in-process".into(), &dir);
-        mint.seed = vec![agent_browser_core::session::SeedCookie { name: "__cf_bm".into(), value: "seed".into(), domain: None }];
-        let page = |url: String, mime: &str, body: &str, kind: &str| crate::trace::Exchange {
+        let page = |url: &str, mime: &str, body: &str, kind: &str| crate::trace::Exchange {
             method: "GET".into(),
             url: url.parse().unwrap(),
             request_headers: vec![("user-agent".into(), "Mozilla/5.0 (Macintosh) Chrome/156.0.0.0".into())],
@@ -1314,9 +1294,9 @@ mod tests {
         };
         let trace = crate::trace::Trace {
             exchanges: vec![
-                page(format!("http://{address}/search"), "text/html", "<html><title>Just a moment...</title><script src=\"/check.js\"></script><body>Verifying you are human</body></html>", "Document"),
+                page("https://shop.example/search", "text/html", "<html><title>Just a moment...</title><script src=\"/check.js\"></script><body>Verifying you are human</body></html>", "Document"),
                 page(
-                    format!("http://{address}/check.js"),
+                    "https://shop.example/check.js",
                     "text/javascript",
                     "fetch('/verify', { method: 'POST', headers: { 'x-proof': 'p1' }, body: '{}' });",
                     "Script",
@@ -1324,12 +1304,34 @@ mod tests {
             ],
             inputs: vec![],
         };
-        let url = url::Url::parse(&format!("http://{address}/search")).unwrap();
-        let clearance = mint.door_clearance_from(&url, &trace).expect("the page's clearance");
+        let url = url::Url::parse("https://shop.example/search").unwrap();
+        let document = challenge_page(&trace, &url).expect("the challenge page");
+        let html = document.response_body.clone().unwrap();
+        let bundle = door_scripts(&trace);
+        let fingerprint = door_fingerprint(document);
+        let dir = std::env::temp_dir().join(format!("unbrowse-door-pass-{}", std::process::id()));
+        let mint = a_mint("in-process".into(), &dir);
+        let mut net = |r: &crate::replay::Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() != "/verify" {
+                return Err("not asked".into());
+            }
+            Ok(crate::trace::Exchange {
+                method: "POST".into(),
+                url: r.url.clone(),
+                request_headers: vec![],
+                request_body: r.text().map(String::from),
+                status: 200,
+                response_headers: vec![("set-cookie".into(), "cf_clearance=earned; Path=/; HttpOnly".into())],
+                response_body: Some("{}".into()),
+                response_mime: "application/json".into(),
+                resource_type: None,
+                main_frame: None,
+            })
+        };
+        let clearance = mint
+            .door_clearance_with(&document.url, &html, &bundle, document.url.as_str(), &fingerprint, "shop.example", &[], &mut net)
+            .expect("the page's clearance");
         assert_eq!(clearance.cookies.get("cf_clearance").map(String::as_str), Some("earned"), "{:?}", clearance.cookies);
-        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = std::net::TcpStream::connect(address);
-        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
