@@ -17,6 +17,11 @@
 //! `unbrowse-node reports off` (kept in `reports.json`, and read before each send, so a running node stops at once) or
 //! `UNBROWSE_REPORTS=0`. A report the relay can't take now is
 //! kept in `reports-queue.json` and sent later. One problem (one [`fingerprint`]) is sent at most once a day.
+//!
+//! An agent's report carries the agent's own words, and an agent can be steered by a page it read: so what it writes
+//! leaves only as the owner saw it. It waits in `reports-waiting.json` until the owner reads it, scrubbed, in their
+//! window and sends it (`report_send`, asked in the node's own dialog with the report's text shown) or drops it
+//! (`report_discard`). A report the node makes itself carries no words from a site, and goes as before.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1192,6 +1197,98 @@ fn load_state(now: u64) -> State {
     s
 }
 
+fn waiting_path() -> std::path::PathBuf {
+    store::home().join("reports-waiting.json")
+}
+
+/// An agent's report, scrubbed and checked, waiting for the owner.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Waiting {
+    at: u64,
+    report: Value,
+    #[serde(default)]
+    scrubbed: Counts,
+}
+
+/// The agents' reports that wait for the owner, fewer than a week old, the newest last.
+fn load_waiting(now: u64) -> Vec<Waiting> {
+    let mut w: Vec<Waiting> = store::read_json(&waiting_path(), &unbrowse_files::REPORTS_WAITING);
+    w.retain(|e| now.saturating_sub(e.at) <= QUEUE_DAYS * 86_400);
+    w
+}
+
+/// Keeps an agent's report for the owner: one per problem, at most `QUEUE_MAX`, the oldest let go first.
+fn hold_for_owner(report: &Value, scrubbed: &Counts, now: u64) {
+    let _g = FILES.locked();
+    let mut w = load_waiting(now);
+    w.retain(|e| fingerprint(&e.report) != fingerprint(report));
+    w.push(Waiting { at: now, report: report.clone(), scrubbed: scrubbed.clone() });
+    if w.len() > QUEUE_MAX {
+        let drop = w.len() - QUEUE_MAX;
+        w.drain(..drop);
+    }
+    let _ = store::write_json(&waiting_path(), &unbrowse_files::REPORTS_WAITING, &w);
+}
+
+/// Takes the report `fp` out of what waits, if it is there.
+fn take_waiting(fp: &str, now: u64) -> Option<Waiting> {
+    let _g = FILES.locked();
+    let mut w = load_waiting(now);
+    let at = w.iter().position(|e| fingerprint(&e.report) == fp)?;
+    let taken = w.remove(at);
+    let _ = store::write_json(&waiting_path(), &unbrowse_files::REPORTS_WAITING, &w);
+    Some(taken)
+}
+
+/// A report as the owner is shown it: what it would be filed with, the install id left out.
+fn as_shown(report: &Value) -> Value {
+    let mut shown = report.clone();
+    if let Some(o) = shown.as_object_mut() {
+        o.remove("install_id");
+    }
+    shown
+}
+
+/// The agents' reports waiting for the owner (`reports_waiting`): each with its fingerprint, when it was written and
+/// what it would be filed with.
+pub fn waiting() -> Vec<Value> {
+    load_waiting(store::now())
+        .into_iter()
+        .map(|e| json!({ "fingerprint": fingerprint(&e.report), "at": e.at, "contents": as_shown(&e.report), "scrubbed": e.scrubbed }))
+        .collect()
+}
+
+/// The text of the waiting report `fp`, as the owner's dialog shows it before it is sent: every field it would be
+/// filed with, on its own line.
+pub fn waiting_text(fp: &str) -> Option<String> {
+    let w = load_waiting(store::now()).into_iter().find(|e| fingerprint(&e.report) == fp)?;
+    let shown = as_shown(&w.report);
+    let lines: Vec<String> = shown
+        .as_object()?
+        .iter()
+        .map(|(k, v)| format!("{k}: {}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
+        .collect();
+    Some(lines.join("\n"))
+}
+
+/// Sends the waiting report `fp`, as it waits, once the owner said to (`report_send`): from then it goes as any
+/// report goes, within the day's limits.
+pub async fn send_waiting(fp: &str) -> Result<Value, String> {
+    let off = Config::off();
+    let cfg = filed_under(GLOBAL.get().map(|g| &g.cfg), &off, crate::link::on_network_now().is_some());
+    send_waiting_under(cfg, fp, store::now()).await
+}
+
+async fn send_waiting_under(cfg: &Config, fp: &str, now: u64) -> Result<Value, String> {
+    let w = take_waiting(fp, now).ok_or("no report waits under that fingerprint: it was sent, dropped, or is over a week old")?;
+    Ok(file(cfg, w.report, w.scrubbed, "agent", now).await)
+}
+
+/// Drops the waiting report `fp` unsent (`report_discard`).
+pub fn discard_waiting(fp: &str) -> Result<(), String> {
+    take_waiting(fp, store::now()).map(|_| ()).ok_or_else(|| "no report waits under that fingerprint".to_string())
+}
+
 fn enqueue(report: &Value, now: u64) {
     let mut q: Vec<Queued> = store::read_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE);
     q.retain(|e| fingerprint(&e.report) != fingerprint(report));
@@ -1503,6 +1600,24 @@ fn filed_under<'a>(global: Option<&'a Config>, off: &'a Config, on_network: bool
     global.filter(|_| on_network).unwrap_or(off)
 }
 
+/// An agent's report that would go, kept for the owner to read, scrubbed, and send or not; what the agent hears is that
+/// it waits. `None` for one that would not go (refused, or reports off): that is answered as before, and nothing waits.
+fn for_the_owner(cfg: &Config, report: &Value, counts: &Counts, now: u64) -> Option<Value> {
+    if check(report).is_err() || !still_on(cfg) {
+        return None;
+    }
+    hold_for_owner(report, counts, now);
+    Some(json!({
+        "fingerprint": fingerprint(report),
+        "scrubbed": counts,
+        "contents": as_shown(report),
+        "report": "waiting_for_owner",
+        "why": "an agent's report is sent only once the owner has read it in their window and sent it",
+        "public": format!("A report the owner sends becomes a public issue on github.com/{REPO}: what it holds is above, as it would be filed."),
+        "next": "Carry on with your task. Report each distinct problem once.",
+    }))
+}
+
 pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<Value, (StatusCode, String)> {
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let asked = Asked {
@@ -1530,6 +1645,9 @@ pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<V
     let version = if telemetry::is_version(&node.info.version) { node.info.version.as_str() } else { "0.0.0" };
     let cx = Context { source: "agent", version, install_id: &install_id, known: &known, last: last_of(agent), now };
     let (report, counts) = build(&asked, &cx);
+    if let Some(waits) = for_the_owner(cfg, &report, &counts, now) {
+        return Ok(waits);
+    }
     let mut out = file(cfg, report, counts, "agent", now).await;
     if !on_network && out["report"] == "off" {
         out["why"] = json!("this node is off the network, so nothing leaves it: nothing was sent");
@@ -1874,6 +1992,38 @@ mod tests {
     fn wrong_data() -> (Value, Counts) {
         let asked = Asked { kind: "wrong_data".into(), summary: "returned another repo".into(), expected: "treg".into(), got: "firecrawl from https://x.com/a?q=secret".into(), ..Asked::default() };
         build(&asked, &cx(&Known::none(), None))
+    }
+
+    /// An agent's report leaves only as the owner saw it: it waits, scrubbed, and the relay hears nothing until the
+    /// owner sends it; then exactly what waited is sent. One the owner drops is never sent.
+    #[test]
+    fn an_agent_report_waits_for_the_owner_before_it_is_sent() {
+        let _home = store::scratch_home("report-waits");
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (url, got) = relay(201, json!({ "issue": "https://github.com/unbrowse-ai/unbrowse/issues/8", "number": 8, "new": true, "reports": 1 }));
+        let (report, counts) = wrong_data();
+        let now = store::now();
+        let reply = for_the_owner(&cfg(&url), &report, &counts, now).expect("a report that would go waits");
+        typed(&reply);
+        assert_eq!(reply["report"], "waiting_for_owner");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(got.locked().is_empty(), "nothing reached the relay");
+        let fp = reply["fingerprint"].as_str().unwrap().to_string();
+        let shown = waiting_text(&fp).expect("the owner's dialog shows it");
+        assert!(shown.contains("returned another repo") && !shown.contains("secret") && !shown.contains(ID), "{shown}");
+        let question = crate::commands::asks_the_owner("report_send", &json!({ "fingerprint": fp })).expect("sending is asked");
+        assert!(question.contains("returned another repo") && question.contains("public issue"), "{question}");
+        let sent = rt.block_on(send_waiting_under(&cfg(&url), &fp, now)).unwrap();
+        assert_eq!(sent["report"], "sent", "{sent}");
+        assert_eq!(got.locked().as_slice(), std::slice::from_ref(&report), "exactly what waited");
+        assert!(waiting_text(&fp).is_none(), "and it no longer waits");
+        // One the owner drops never goes.
+        let other = build(&Asked { kind: "slow".into(), summary: "took a minute".into(), ..Asked::default() }, &cx(&Known::none(), None)).0;
+        let reply = for_the_owner(&cfg(&url), &other, &Counts::new(), now).unwrap();
+        discard_waiting(reply["fingerprint"].as_str().unwrap()).unwrap();
+        assert!(rt.block_on(send_waiting_under(&cfg(&url), reply["fingerprint"].as_str().unwrap(), now)).is_err());
+        assert_eq!(got.locked().len(), 1);
     }
 
     #[test]

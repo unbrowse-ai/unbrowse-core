@@ -122,10 +122,17 @@ static KEPT: std::sync::Mutex<Option<std::collections::HashMap<Address, (std::ti
 /// Held while the chain is read for `KEPT`.
 static READING_KEPT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Whether a kept route's listing is one to serve: never in light mode (R1.11), never one its contributor withdrew,
-/// only with its body on disk to back it, and never this node's own, which are served as its own.
-fn serves_kept(light: bool, withdrawn: bool, has_body: bool, own: bool) -> bool {
-    !light && !withdrawn && has_body && !own
+/// Whether a kept route's listing is one to serve: only when the owner chose to serve kept routes (`serve_kept`), never
+/// in light mode (R1.11), never one its contributor withdrew, only with its body on disk to back it, and never this
+/// node's own, which are served as its own.
+fn serves_kept(settings: &store::Settings, withdrawn: bool, has_body: bool, own: bool) -> bool {
+    announces_kept(settings) && !withdrawn && has_body && !own
+}
+
+/// Whether the node tells the network about the routes it keeps for others: only by the owner's choice, and never in
+/// light mode. Off, a route used here says nothing to the network.
+pub fn announces_kept(settings: &store::Settings) -> bool {
+    settings.serve_kept && !settings.light
 }
 
 /// The most bytes one signed listing may take in an answer: a provider's answer carries many, within the network's
@@ -224,17 +231,17 @@ impl ServedListings {
         // One reading at a time: anyone else is answered from what was read last.
         let Ok(_one) = READING_KEPT.try_lock() else { return cached.map(|(_, ls)| ls).unwrap_or_default() };
         let wallet = listing::lister_wallet(&self.0.chain, self.0.keys.as_ref()).await.ok();
-        let light = store::load_settings().light;
+        let settings = store::load_settings();
         let mut out = Vec::new();
         for r in store::load_routes() {
             let Some(f) = r.fetched else { continue };
             let Ok(id) = f.entry_id.parse::<FixedBytes<32>>() else { continue };
-            if !serves_kept(light, self.0.share.withdrawn(id), crate::recipe::load_body(&f.content_id).is_some(), false) {
+            if !serves_kept(&settings, self.0.share.withdrawn(id), crate::recipe::load_body(&f.content_id).is_some(), false) {
                 continue;
             }
             let Some(p) = listing::held_listing(&self.0.chain, id) else { continue };
             let Ok(v) = listing::verify(&self.0.chain, &p).await else { continue };
-            if !serves_kept(light, false, true, v.contributor == me || Some(v.contributor) == wallet) {
+            if !serves_kept(&settings, false, true, v.contributor == me || Some(v.contributor) == wallet) {
                 continue;
             }
             let Some(signed) = serde_json::to_value(&p).ok().filter(|s| s.to_string().len() <= MAX_SIGNED_BYTES) else { continue };
@@ -509,11 +516,12 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     // The sites of the routes it lists live: what it announces itself a provider of. Read from its own book, never the
     // chain, which learns of a listing only at its first claim (R2.18).
     let _: Address = me.parse().map_err(|e| format!("{e}"))?;
-    // And of the routes it keeps, so a seeker finds them while their contributor is offline (spec §103).
-    let light = store::load_settings().light;
+    // And of the routes it keeps, so a seeker finds them while their contributor is offline (spec §103), only when the
+    // owner chose to serve them: otherwise a route used here says nothing to the network.
+    let kept = announces_kept(&store::load_settings());
     let sites: std::collections::BTreeSet<String> = store::load_routes()
         .iter()
-        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live) || (r.fetched.is_some() && !light))
+        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live) || (r.fetched.is_some() && kept))
         .filter_map(|r| unbrowse_net::site_of(&r.site))
         .collect();
     tokio::spawn(async move {
@@ -1029,14 +1037,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// A keeper serves what it can back: a body on disk, a listing still standing, and nothing in light mode.
+    /// A keeper serves what it can back, and only when its owner chose to: a body on disk, a listing still standing,
+    /// and nothing in light mode.
     #[test]
     fn a_keeper_serves_only_what_it_can_back() {
-        assert!(serves_kept(false, false, true, false), "by default, a kept route is served");
-        assert!(!serves_kept(true, false, true, false), "a light node serves nothing for others (R1.11)");
-        assert!(!serves_kept(false, true, true, false), "one its contributor withdrew");
-        assert!(!serves_kept(false, false, false, false), "one whose body the store let go of");
-        assert!(!serves_kept(false, false, true, true), "this node's own is served as its own");
+        let serving = store::Settings { serve_kept: true, ..Default::default() };
+        let light = store::Settings { serve_kept: true, light: true, ..Default::default() };
+        assert!(serves_kept(&serving, false, true, false), "the owner chose to serve kept routes");
+        assert!(!serves_kept(&light, false, true, false), "a light node serves nothing for others (R1.11)");
+        assert!(!serves_kept(&serving, true, true, false), "one its contributor withdrew");
+        assert!(!serves_kept(&serving, false, false, false), "one whose body the store let go of");
+        assert!(!serves_kept(&serving, false, true, true), "this node's own is served as its own");
+    }
+
+    /// Using a route says nothing to the network: a node announces, seeds and serves the routes it keeps for others
+    /// only when its owner turned that on. Off by default, and off for a settings file written before the choice
+    /// existed, so an upgrade doesn't turn it on.
+    #[test]
+    fn a_kept_route_is_not_announced_unless_the_owner_serves_kept_routes() {
+        assert!(!store::Settings::default().serve_kept, "off by default");
+        let upgraded: store::Settings = serde_json::from_str(r#"{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[],"light":false}"#).unwrap();
+        assert!(!upgraded.serve_kept, "an upgraded node's file turns nothing on");
+        assert!(!announces_kept(&upgraded) && !serves_kept(&upgraded, false, true, false), "nothing kept is announced or served");
+        assert!(!crate::share::seeds_kept_body(&upgraded), "and no kept body is seeded");
+        let chose = store::Settings { serve_kept: true, ..upgraded };
+        assert!(announces_kept(&chose) && serves_kept(&chose, false, true, false) && crate::share::seeds_kept_body(&chose));
     }
 
     /// Two nodes on one Anvil chain, in a scratch folder: one lists a route for a site, the other names the site and

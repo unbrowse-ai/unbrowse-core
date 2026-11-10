@@ -146,6 +146,16 @@ pub fn node_proof(token: &str, port: u16, challenge: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// The name a client holding agent `token` gives its key when it asks the node to prove itself (`/v1/node/proof?key=`):
+/// a hash of the token, which names the key to the node that made it and says nothing of the token to anyone else. The
+/// node answers for that key alone, so the answer tells the asker nothing of the node's other keys.
+pub fn token_key(token: &str) -> [u8; 32] {
+    let mut h = Keccak256::new();
+    h.update(b"unbrowse/node-key\n");
+    h.update(token.as_bytes());
+    h.finalize().into()
+}
+
 fn address_of(bytes: &[u8; 32]) -> Address {
     let secret = SecretKey::from_slice(bytes).expect("checked on load");
     Address::from_public_key(&secret.public_key())

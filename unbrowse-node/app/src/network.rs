@@ -73,7 +73,7 @@ pub fn ad_of(address: &str) -> Option<NodeAd> {
 
 /// Announces this node's endpoint so other nodes on this machine can find it.
 pub fn advertise(address: &str, port: u16, name: &str) -> Result<(), String> {
-    std::fs::create_dir_all(network_dir()).map_err(|e| e.to_string())?;
+    keep_private(&network_dir())?;
     let addr = address.to_lowercase();
     let ad = NodeAd {
         address: addr.clone(),
@@ -84,6 +84,14 @@ pub fn advertise(address: &str, port: u16, name: &str) -> Result<(), String> {
         ..Default::default()
     };
     store::write_json(&ad_path(&addr), &unbrowse_files::NODE_AD, &ad)
+}
+
+/// Makes `dir`, the folder node ads are shared through, the owner's alone (0700), one made before as well: the nodes
+/// that read it run as this user, and nobody else on the machine needs to see which nodes run here, or their ports.
+/// Each ad in it is written the owner's alone too (`store::write_json`).
+fn keep_private(dir: &std::path::Path) -> Result<(), String> {
+    unbrowse_files::private::dir_at(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    unbrowse_files::private::narrow(dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// Adds the node's peer ID and listen addresses to its ad: on Arc, `setMetadata` with `unbrowse.peerId` and
@@ -115,7 +123,7 @@ pub async fn proven(endpoint: &str, owner: Address) -> Result<(), String> {
     let challenge = FixedBytes::from(c);
     let answer: serde_json::Value = reqwest::Client::new()
         .get(format!("{endpoint}/v1/node/proof"))
-        .query(&[("challenge", format!("{challenge:#x}"))])
+        .query(&[("challenge", format!("{challenge:#x}")), ("key", format!("{owner:#x}"))])
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
@@ -661,6 +669,26 @@ pub async fn hand_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), ne
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The folder node ads are shared through, and each ad in it, are the owner's alone: one the node made before with
+    /// the default mode is narrowed too.
+    #[cfg(unix)]
+    #[test]
+    fn the_node_ad_folder_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("unbrowse-ads-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        keep_private(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700, "made private");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        keep_private(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700, "one made before is narrowed");
+        let ad = dir.join("ab.json");
+        store::write_json(&ad, &unbrowse_files::NODE_AD, &NodeAd { address: "0xab".into(), ..Default::default() }).unwrap();
+        assert_eq!(mode(&ad), 0o600, "each ad is the owner's alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// External security review round 3, 2026-11-04. A server takes no line a claim can never pay: one naming more
     /// servers than a claim pays (the contract's own bound), nor one the voucher's total can't cover beside the

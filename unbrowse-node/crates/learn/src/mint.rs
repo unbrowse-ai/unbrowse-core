@@ -227,20 +227,27 @@ fn bounded(mut cmd: Command, wait: std::time::Duration) -> Option<String> {
 /// out included, relaunches it, and the page it had open is gone.
 /// It runs on the node's settings alone ([`on_its_own`]): its sessions are the node's, never those of an agent-browser
 /// the user runs with their own settings.
-fn cli(browser: &str, session: &str, profile: Option<&str>) -> Command {
+fn cli(browser: &str, session: &str, profile: Option<&str>) -> Result<Command, MintError> {
     cli_at(browser, session, profile, None)
 }
 
 /// The CLI for a session, attached to a browser already running at `cdp` when one is: a profile is open in one browser
 /// at a time, so a second launch on it would be refused (and the page it needed never load). `--cdp` puts these
 /// commands in the browser the node already has, which is also the one whose cookies the jar came from.
-fn cli_at(browser: &str, session: &str, profile: Option<&str>, cdp: Option<&str>) -> Command {
+///
+/// A command that may launch a browser (any not attached with `--cdp`) carries the launch's switches, the egress
+/// proxy's among them, on every command alike, so whichever command starts the browser starts it inside the rule. When
+/// the proxy can't be started, no command is made: an error, and nothing is launched.
+fn cli_at(browser: &str, session: &str, profile: Option<&str>, cdp: Option<&str>) -> Result<Command, MintError> {
     let mut cmd = Command::new(browser);
     cmd.args(["--session", session]);
     if let Some(endpoint) = cdp {
         cmd.args(["--cdp", endpoint]);
-    } else if let Some(p) = profile {
-        cmd.args(["--profile", p]);
+    } else {
+        if let Some(p) = profile {
+            cmd.args(["--profile", p]);
+        }
+        cmd.args(["--args", &launch_switches()?.join(",")]);
     }
     if let Err(e) = on_its_own(&mut cmd, &unbrowse_files::private::home()) {
         eprintln!("   [mint] {e}");
@@ -248,7 +255,16 @@ fn cli_at(browser: &str, session: &str, profile: Option<&str>, cdp: Option<&str>
     if let Some(p) = chromium() {
         cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", p);
     }
-    cmd
+    Ok(cmd)
+}
+
+/// The switches a browser this file launches through the program runs with: the egress proxy's
+/// ([`crate::proxy::switches`]), and no automation flag for a page to read. The CLI takes them as one comma-separated
+/// value after `--args`.
+fn launch_switches() -> Result<Vec<String>, MintError> {
+    let mut switches = vec!["--disable-blink-features=AutomationControlled".to_string()];
+    switches.extend(crate::proxy::switches().map_err(MintError::Browser)?);
+    Ok(switches)
 }
 
 pub use agent_browser_core::session::SeedCookie;
@@ -352,7 +368,9 @@ fn wait_settled(
 impl BrowserMint {
     /// Closes the browser this mint's session opened through the program, once nothing more will run in it.
     pub(crate) fn close(&self) {
-        let _ = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref()).arg("close").output();
+        if let Ok(mut cmd) = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref()) {
+            let _ = cmd.arg("close").output();
+        }
     }
 
     /// Executes one request in the browser: the site's page is open (for
@@ -388,7 +406,7 @@ impl BrowserMint {
     /// one left open holds its profile and its processes for an hour (the Eden report's leftover browsers).
     fn visit(&self, page_url: &str, cdp: Option<&str>, profile: Option<&str>) -> Vec<(String, crate::sandbox::Signed)> {
         let ab = |args: &[&str]| -> Option<String> {
-            let mut cmd = cli_at(&self.browser, &self.session, profile, cdp);
+            let mut cmd = cli_at(&self.browser, &self.session, profile, cdp).ok()?;
             cmd.args(args);
             bounded(cmd, CLI_WAIT)
         };
@@ -472,7 +490,7 @@ impl BrowserMint {
     pub fn execute(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, MintError> {
         let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let mut cmd = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref());
+            let mut cmd = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref())?;
             cmd.args(args);
             let out = bounded(cmd, CLI_WAIT).ok_or_else(|| MintError::Browser("the browser didn't answer".into()))?;
             Ok(out)
@@ -500,7 +518,7 @@ impl BrowserMint {
     fn fetched(&self, req: &crate::replay::Request, warm: bool) -> Result<crate::trace::Exchange, MintError> {
         let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let mut cmd = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref());
+            let mut cmd = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref())?;
             cmd.args(args);
             let out = bounded(cmd, CLI_WAIT).ok_or_else(|| MintError::Browser("the browser didn't answer".into()))?;
             Ok(out)
@@ -617,7 +635,7 @@ impl BrowserMint {
         }
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let out = cli(&self.browser, &self.session, profile.as_deref())
+            let out = cli(&self.browser, &self.session, profile.as_deref())?
                 .args(args)
                 .env("UNBROWSE_CAPTURE_DIR", &self.capture_dir)
                 .output()
@@ -780,13 +798,11 @@ impl BrowserMint {
                 if let Some(ua) = &self.user_agent {
                     args.push(format!("--user-agent={ua}"));
                 }
-                // Every name the browser resolves goes through the node's egress rule, so a page can't point a public
-                // name at the owner's loopback, intranet or metadata address (`learn::proxy`). The tunnel carries the
-                // browser's own TLS untouched, so the door still reads the handshake the identity above claims.
-                match crate::proxy::flags() {
-                    Some(flags) => args.extend(flags),
-                    None => eprintln!("[mint] the browser's egress proxy didn't start: pages resolve in the browser"),
-                }
+                // Every connection the browser makes goes through the node's egress rule, so a page can't reach this
+                // machine, the owner's network or a metadata address (`learn::proxy`). The tunnel carries the
+                // browser's own TLS untouched, so the door still reads the handshake the identity above claims. No
+                // proxy, no launch: the walk is refused rather than run outside the rule.
+                args.extend(crate::proxy::switches().map_err(MintError::Browser)?);
                 args
             },
             settle_ms: 6_000,
@@ -1117,7 +1133,7 @@ impl BrowserMint {
         let ab = |args: &[&str]| -> Result<String, MintError> {
             // A persistent profile accumulates the site's cookies, history and
             // reputation, so a later mint's front door opens easier.
-            let out = cli(&self.browser, &self.session, profile.as_deref())
+            let out = cli(&self.browser, &self.session, profile.as_deref())?
                 .args(args)
                 .env("UNBROWSE_CAPTURE_DIR", &self.capture_dir)
                 .output()
@@ -1131,7 +1147,7 @@ impl BrowserMint {
         for attempt in 0..4 {
             // Headless first; escalate to headed on the second attempt so a
             // person can finish a challenge the headless pass couldn't clear.
-            ab(&opening(url.as_str(), attempt, windows(), &["--args", "--disable-blink-features=AutomationControlled"]))?;
+            ab(&opening(url.as_str(), attempt, windows(), &[]))?;
             std::thread::sleep(PAGE_WAIT);
             // A human, seeing the box, clicks it: an interactive challenge is
             // passed by clicking "Verify you are human" and waiting out the

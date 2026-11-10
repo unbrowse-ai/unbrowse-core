@@ -829,6 +829,8 @@ class LinkPreview(_LinkPreviewRequired, total=False):
     entry: str
     checked: bool
     unavailable: str
+    asked_network: bool
+    not_asked: str
 
 
 class LinkStart(TypedDict):
@@ -1135,7 +1137,7 @@ ReportLastError = TypedDict('ReportLastError', {'error': 'str'}, total=False)  #
 
 
 class _ReportResultRequired(TypedDict):
-    report: Literal["sent", "queued", "already_sent", "limited", "off", "refused"]
+    report: Literal["sent", "queued", "already_sent", "limited", "off", "refused", "waiting_for_owner"]
     fingerprint: str
     scrubbed: Dict[str, int]
     contents: ReportContents
@@ -1157,6 +1159,13 @@ class ReportRoute(TypedDict):
     inputs: List[str]
     write: bool
     steps: int
+
+
+class ReportsWaitingResultItem(TypedDict):
+    fingerprint: str
+    at: int
+    contents: ReportContents
+    scrubbed: Dict[str, int]
 
 
 class Reputation(TypedDict):
@@ -1304,6 +1313,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     terms_accepted: Optional[str]
     peer_network: bool
     light: bool
+    serve_kept: bool
     auto_update: bool
     fetch_browser: bool
     headless_only: bool
@@ -1358,6 +1368,7 @@ class _SettingsRequired(TypedDict):
     terms_accepted: Optional[str]
     peer_network: bool
     light: bool
+    serve_kept: bool
     auto_update: bool
     fetch_browser: bool
     headless_only: bool
@@ -2016,9 +2027,9 @@ class OwnerCommands:
         """The node's name, its version, the port it answers on and whether it is a dev build."""
         return self.command("node_info")
 
-    def open_link(self, link: str) -> LinkPreview:
-        """What an unbrowse:// link names: a site's routes, or one route, as the network lists them and the chain proves them. Calls nothing and pays nothing."""
-        return self.command("open_link", {"link": link})
+    def open_link(self, link: str, ask_network: Optional[bool] = None) -> LinkPreview:
+        """What an unbrowse:// link names: a site's routes, or one route. Calls nothing and pays nothing. A link can come from any page, so by default only this node's own routes are shown and the peer network is asked nothing; `ask_network`, sent when the owner clicks for more, also shows the routes the network lists and the chain proves."""
+        return self.command("open_link", _args({"link": link}, ask_network=ask_network))
 
     def owner_nodes(self) -> OwnerNodes:
         """The owner's wallet, its deposit, and every agent key it granted, on this node and its others: each spends from the one deposit up to its own cap, and this node's are marked."""
@@ -2051,6 +2062,18 @@ class OwnerCommands:
     def release_route(self, id: str) -> str:
         """Frees stake taken off a route once it has cooled, answering the transaction."""
         return self.command("release_route", {"id": id})
+
+    def report_discard(self, fingerprint: str) -> None:
+        """Drops an agent's waiting bug report unsent."""
+        return self.command("report_discard", {"fingerprint": fingerprint})
+
+    def report_send(self, fingerprint: str) -> ReportResult:
+        """Sends an agent's waiting bug report, as it waits, to be filed as a public issue: asked in the node's own dialog, which shows the report's text."""
+        return self.command("report_send", {"fingerprint": fingerprint})
+
+    def reports_waiting(self) -> List[ReportsWaitingResultItem]:
+        """The bug reports agents wrote that wait for the owner: each with its fingerprint, when it was written, and what it would be filed with as a public issue. Nothing an agent writes is sent until the owner sends it."""
+        return self.command("reports_waiting")
 
     def request_withdraw(self, amount: float) -> str:
         """Asks to take USDC out of the deposit, which withdraw completes two epochs later."""

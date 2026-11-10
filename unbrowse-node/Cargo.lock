@@ -7686,6 +7686,7 @@ dependencies = [
  "base64 0.22.1",
  "dirs",
  "futures-util",
+ "if-addrs",
  "libc",
  "md-5",
  "percent-encoding",

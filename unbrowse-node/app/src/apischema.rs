@@ -86,7 +86,8 @@ pub fn types() -> Map<String, Value> {
         ("CardCodes", all(json!({ "on": yes(), "forgotten": list(s()) }))),
         (
             "LinkPreview",
-            obj(json!({ "link": s(), "site": s(), "entry": s(), "routes": list(r("Route")), "checked": yes(), "unavailable": s(), "next": s() }),
+            obj(json!({ "link": s(), "site": s(), "entry": s(), "routes": list(r("Route")), "checked": yes(), "unavailable": s(), "next": s(),
+                "asked_network": yes(), "not_asked": s() }),
                 &["link", "site", "routes", "next"]),
         ),
         ("Retry", one_of(&["as_is", "check_first", "never"])),
@@ -170,7 +171,7 @@ pub fn types() -> Map<String, Value> {
         (
             "ReportResult",
             obj(
-                json!({ "report": one_of(&["sent", "queued", "already_sent", "limited", "off", "refused"]), "fingerprint": s(),
+                json!({ "report": one_of(&["sent", "queued", "already_sent", "limited", "off", "refused", "waiting_for_owner"]), "fingerprint": s(),
                     "scrubbed": { "type": "object", "additionalProperties": int() }, "contents": r("ReportContents"), "public": s(), "next": s(),
                     "why": s(), "issue": s(), "new_issue": yes(), "reports": int() }),
                 &["report", "fingerprint", "scrubbed", "contents", "public", "next"],
@@ -493,7 +494,7 @@ pub fn settings(taking: bool) -> Value {
         "share_previewed": yes,
         "share_preview_told": { "type": ["integer", "null"] },
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
-        "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes, "fetch_browser": yes, "headless_only": yes,
+        "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "serve_kept": yes, "auto_update": yes, "fetch_browser": yes, "headless_only": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "auto_stake_unb": num, "check_budget_usdc": num,
         "gas_reserve_usdc": num, "claim_gas_share": num, "witness": yes, "bounty_auto": yes, "keep_card_codes": yes

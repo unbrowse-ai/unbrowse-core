@@ -299,6 +299,12 @@ async fn resolve(host: String, egress: Egress) -> Result<Vec<SocketAddr>, Box<dy
 /// connects by itself (a socket) rather than through one of the guarded clients.
 pub async fn lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
+    #[cfg(test)]
+    if let Some(addrs) = tests::answer(bare) {
+        let addrs: Vec<SocketAddr> = addrs.into_iter().map(|a| SocketAddr::new(a.ip(), port)).collect();
+        check(host, &addrs)?;
+        return Ok(addrs);
+    }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare, port)).await.map_err(|e| format!("{host}: {e}"))?.collect();
     check(host, &addrs)?;
     Ok(addrs)

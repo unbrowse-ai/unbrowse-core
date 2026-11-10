@@ -167,6 +167,30 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             to.is_none_or(|b| !b.is_finite() || b > was).then(|| format!("Something on this computer is asking Unbrowse to raise the UNB it stakes on routes by itself from {was} to {} UNB. {only}", number("budget_unb")))
         }
         "save_settings" => raised_limits(a.get("settings")?).map(|raised| format!("Something on this computer is asking Unbrowse to change what it does without asking: {raised}. {only}")),
+        // An agent's words leave as a public issue only as the owner read them, here.
+        "report_send" => Some(format!(
+            "An agent wrote this bug report. Sent, it becomes a public issue on github.com/{} that anyone can read:\n\n{}\n\nSend it only if nothing in it is yours to keep private.",
+            crate::report::REPO,
+            crate::report::waiting_text(&said("fingerprint")).unwrap_or_else(|| "(no report waits under that fingerprint)".into())
+        )),
+        // What can't be brought back, and a session someone else chose: each asked as the window's own command is.
+        "vault_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the saved login for {} on {}: it can't be brought back. {only}", said("account"), said("site"))),
+        "vault_rotate" => Some(format!(
+            "Something on this computer is asking Unbrowse to move the login for {} on {} on to a new password: the one the site has now is gone from the vault. {only}",
+            said("account"),
+            said("site")
+        )),
+        // A shell's own command: the window removes a card through no command of its own.
+        "vault_card_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the saved card {}: it can't be brought back. {only}", said("card"))),
+        "passkey_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the passkey {}: it can't be brought back, and the site may then not let you in without another. {only}", said("id"))),
+        "import_session" => Some(match a.get("from").and_then(Value::as_str) {
+            Some(file) => format!(
+                "Something on this computer is asking Unbrowse to sign its browser in to {} with the cookies in {}: your agents would then act there as whoever those cookies sign in, which may not be you. {only}",
+                said("host"),
+                file.chars().take(120).collect::<String>()
+            ),
+            None => format!("Something on this computer is asking Unbrowse to take your session for {} from your browser: your agents would then act there as you. {only}", said("host")),
+        }),
         _ => None,
     }
 }
@@ -192,10 +216,26 @@ fn raised_limits(settings: &Value) -> Option<String> {
         ("private_network", "let routes reach addresses on this computer's own network", now.private_network),
         ("witness", "put your stake behind its answers as a domain witness", now.witness),
         ("bounty_auto", "take bounty steps for you", now.bounty_auto),
+        ("serve_kept", "tell the peer network which sites' routes you have used, by serving the copies it keeps", now.serve_kept),
+        ("passkeys", "make passkeys on the sites it signs in to, and sign in with them as you", now.passkeys),
     ] {
         if !was && settings.get(k).is_some_and(|v| v.as_bool() != Some(false) && !v.is_null()) {
             raised.push(what.to_string());
         }
+    }
+    // Sharing more of the owner's routes than now, and updating to releases before they are stable.
+    let shares = |m: &store::ShareMode| match m {
+        store::ShareMode::Off => 0,
+        store::ShareMode::Used => 1,
+        store::ShareMode::All => 2,
+    };
+    if let Some(mode) = settings.get("share_routes").and_then(Value::as_str).and_then(|m| crate::build_config::share_mode(Some(m.trim()))) {
+        if shares(&mode) > shares(&now.share_routes) {
+            raised.push("list more of your routes on the network by itself".to_string());
+        }
+    }
+    if settings.get("update_channel").and_then(Value::as_str) == Some("canary") && now.update_channel.as_deref() != Some("canary") {
+        raised.push("update to canary releases, before they are called stable".to_string());
     }
     (!raised.is_empty()).then(|| raised.join(", and "))
 }
@@ -1116,12 +1156,44 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "open_link",
-        description: "What an unbrowse:// link names: a site's routes, or one route, as the network lists them and the chain proves them. Calls nothing and pays nothing.",
-        input: || args(json!({ "link": s() }), &["link"]),
+        description: "What an unbrowse:// link names: a site's routes, or one route. Calls nothing and pays nothing. A link can come from any page, so by default only this node's own routes are shown and the peer network is asked nothing; `ask_network`, sent when the owner clicks for more, also shows the routes the network lists and the chain proves.",
+        input: || args(json!({ "link": s(), "ask_network": { "type": ["boolean", "null"] } }), &["link"]),
         returns: || r("LinkPreview"),
         sdk_ts: "openLink",
         sdk_py: "open_link",
-        run: |node, a| Box::pin(async move { out(crate::api::do_open(node, &arg::<String>(a, "link")?).await.map_err(|(_, why)| why)?) }),
+        run: |node, a| Box::pin(async move {
+            let network = arg::<Option<bool>>(a, "ask_network")?.unwrap_or(false);
+            out(crate::api::do_open(node, &arg::<String>(a, "link")?, network).await.map_err(|(_, why)| why)?)
+        }),
+    },
+    // ---- agents' bug reports, which wait for the owner ----
+    OwnerCommand {
+        name: "reports_waiting",
+        description: "The bug reports agents wrote that wait for the owner: each with its fingerprint, when it was written, and what it would be filed with as a public issue. Nothing an agent writes is sent until the owner sends it.",
+        input: none,
+        returns: || list(json!({ "type": "object", "properties": { "fingerprint": s(), "at": { "type": "integer" }, "contents": r("ReportContents"),
+            "scrubbed": { "type": "object", "additionalProperties": { "type": "integer" } } }, "required": ["fingerprint", "at", "contents", "scrubbed"], "additionalProperties": false })),
+        sdk_ts: "reportsWaiting",
+        sdk_py: "reports_waiting",
+        run: |_, _| Box::pin(async move { out(crate::report::waiting()) }),
+    },
+    OwnerCommand {
+        name: "report_send",
+        description: "Sends an agent's waiting bug report, as it waits, to be filed as a public issue: asked in the node's own dialog, which shows the report's text.",
+        input: || args(json!({ "fingerprint": s() }), &["fingerprint"]),
+        returns: || r("ReportResult"),
+        sdk_ts: "reportSend",
+        sdk_py: "report_send",
+        run: |_, a| Box::pin(async move { out(crate::report::send_waiting(&arg::<String>(a, "fingerprint")?).await?) }),
+    },
+    OwnerCommand {
+        name: "report_discard",
+        description: "Drops an agent's waiting bug report unsent.",
+        input: || args(json!({ "fingerprint": s() }), &["fingerprint"]),
+        returns: nothing,
+        sdk_ts: "reportDiscard",
+        sdk_py: "report_discard",
+        run: |_, a| Box::pin(async move { out(crate::report::discard_waiting(&arg::<String>(a, "fingerprint")?)?) }),
     },
     // ---- bounties (spec §80): UNB staked on a route that doesn't exist yet ----
     OwnerCommand {
@@ -1401,8 +1473,8 @@ mod tests {
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
-            "agent_create", "agent_set_cap", "bounty_decline", "bounty_verify", "card_limit", "link_wallet", "save_settings", "vault_reveal",
-            "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
+            "agent_create", "agent_set_cap", "bounty_decline", "bounty_verify", "card_limit", "import_session", "link_wallet", "passkey_remove", "report_send",
+            "save_settings", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
         assert_eq!(asked, want, "the commands the node asks the owner about");
         // Turning bounty steps on, or raising the auto-stake budget, is asked about as `save_settings` asks it.
@@ -1513,6 +1585,8 @@ mod tests {
     fn what_each_command_answers_is_what_its_schema_says() {
         const UNEXERCISED: &[(&str, &str)] = &[
             ("card_limit", "needs a card in the vault; vault.rs tests it"),
+            ("report_send", "needs a report waiting and a relay: report.rs tests it (an_agent_report_waits_for_the_owner_before_it_is_sent)"),
+            ("report_discard", "needs a report waiting: report.rs tests it (an_agent_report_waits_for_the_owner_before_it_is_sent)"),
             ("link_start", "opens the owner's browser and waits on the website"),
             ("confirm", "answers a question the node waits on: a_node_with_no_screen_takes_the_owner_passphrase_typed_on_a_terminal"),
             ("add_funds", "opens the owner's browser; its answer on a chain is checked in chain.rs (an_empty_node_is_told_what_starts_it)"),
@@ -1616,6 +1690,7 @@ mod tests {
         let backup = rt.block_on(owner(&node, "wallet_export", json!({ "passphrase": passphrase }))).ok().unwrap()["backup"].clone();
         let exercised: Vec<(&str, Value)> = vec![
             ("open_link", json!({ "link": "unbrowse://example.com" })),
+            ("reports_waiting", json!({})),
             ("identity", json!({})),
             ("link_status", json!({})),
             ("funding", json!({})),
