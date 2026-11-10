@@ -241,9 +241,7 @@ fn cli(browser: &str, session: &str, profile: Option<&str>) -> Result<Command, M
 fn cli_at(browser: &str, session: &str, profile: Option<&str>, cdp: Option<&str>) -> Result<Command, MintError> {
     let mut cmd = Command::new(browser);
     cmd.args(["--session", session]);
-    if let Some(endpoint) = cdp {
-        cmd.args(["--cdp", endpoint]);
-    } else {
+    if cdp.is_none() {
         if let Some(p) = profile {
             cmd.args(["--profile", p]);
         }
@@ -251,6 +249,11 @@ fn cli_at(browser: &str, session: &str, profile: Option<&str>, cdp: Option<&str>
     }
     if let Err(e) = on_its_own(&mut cmd, &unbrowse_files::private::home()) {
         eprintln!("   [mint] {e}");
+    }
+    // The browser's address carries its debugger's secret: in the environment, which only this user can read, never on
+    // the command line, which every user on the machine can (`ps`, /proc/<pid>/cmdline).
+    if let Some(endpoint) = cdp {
+        cmd.env("AGENT_BROWSER_CDP", endpoint);
     }
     if let Some(p) = chromium() {
         cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", p);
@@ -1186,6 +1189,16 @@ impl BrowserMint {
 
 #[cfg(test)]
 mod tests {
+
+    /// A browser's address carries its debugger's secret: it goes to the command in its environment, which only this
+    /// user can read, never in its arguments, which every user on the machine can.
+    #[test]
+    fn a_browsers_secret_address_never_goes_on_a_command_line() {
+        let secret = "ws://127.0.0.1:4100/devtools/browser/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let cmd = cli_at("agent-browser", "s1", Some("/p"), Some(secret)).unwrap();
+        assert!(!cmd.get_args().any(|a| a.to_string_lossy().contains("devtools/browser")), "{cmd:?}");
+        assert!(cmd.get_envs().any(|(k, v)| k == "AGENT_BROWSER_CDP" && v.is_some_and(|v| v == secret)));
+    }
     use super::*;
 
     /// A door at the walk's own address: its status is 200, and only the page says what it is.
