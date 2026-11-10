@@ -252,7 +252,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-      PR: ''
+          PR: ''
         run: |
           report="$RUNNER_TEMP/qa/qa-report.md"
           mkdir -p "$RUNNER_TEMP/qa"
