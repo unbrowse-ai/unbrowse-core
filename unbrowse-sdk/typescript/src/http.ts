@@ -109,7 +109,7 @@ export function env(name: string): string | undefined {
 /** Where a client sends, and with what. */
 export type Line = {
   baseUrl: string;
-  /** Sent as a Bearer token. Absent: sent without one (a proxy in front of the node adds it). */
+  /** Signs each request (`signed.ts`), never sent itself. Absent: requests go unsigned (a proxy in front of the node signs them). */
   token?: string;
   timeoutMs: number;
   fetch: typeof globalThis.fetch;
