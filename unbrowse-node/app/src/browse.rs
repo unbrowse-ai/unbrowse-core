@@ -1846,26 +1846,20 @@ pub fn hold_checkout(browser: &str, measured: &crate::checkout::Measured) -> Res
 }
 
 /// Why a connection from one of the node's browsers (`label`: the site whose own browser it is, `None` for one with no
-/// listener of its own) to `host` may not be made now: while any card checkout waits, a browser reaches only the held
-/// checkout's site and the hosts its hold lists, except the checkout's own browser, which reaches any host (its page,
-/// the owner's, may need its card issuer's or a provider's host the node never saw). Fails closed: a hold record that
-/// can't be trusted refuses every connection.
+/// listener of its own) to `host` may not be made now: while any card checkout waits, only the checkout's own browser
+/// connects, to any host its page needs (its card issuer's 3-D Secure page, a provider's). Every other browser gets no
+/// connection at all, to the checkout's hosts as much as to any other: what runs in it (a page whose freeze failed, a
+/// worker, a service worker, a tab opened since) can send nothing, whatever the freeze managed (`quiet`). Fails closed:
+/// a hold record that can't be trusted refuses every connection.
 pub fn browser_may_connect(label: Option<&str>, host: &str) -> Option<String> {
     let holds = match crate::payhold::list() {
         Err(e) => return Some(format!("the node's record of card checkouts can't be trusted ({e}), so its browsers reach nothing until the owner dismisses them all")),
         Ok(holds) => holds,
     };
-    if holds.is_empty() {
+    if holds.is_empty() || label.is_some_and(|l| holds.iter().any(|h| h.site == l)) {
         return None;
     }
-    if label.is_some_and(|l| holds.iter().any(|h| h.site == l)) {
-        return None;
-    }
-    let site = site_of(host);
-    if holds.iter().any(|h| h.covers(&site)) {
-        return None;
-    }
-    Some(format!("a card checkout on {} is waiting for the owner: until they say it is finished or dismissed, the node's other browsers reach only the checkout's hosts, and {host} isn't one", holds[0].site))
+    Some(format!("a card checkout on {} is waiting for the owner: until they say it is finished or dismissed, only the checkout's own browser connects, and {host} was asked for by another", holds[0].site))
 }
 
 /// Sets [`card_holds_host`] as the rule every request the node sends crosses. Once a process is enough.
@@ -1991,7 +1985,11 @@ pub fn checkout_of(site: &str, session: &str) -> Result<(String, String, crate::
 /// are the one who submits it and the one who ends the hold; this says what the node could and couldn't check.
 pub fn hand_over_note(site: &str, session: &str) -> Option<String> {
     let hold = crate::payhold::of(site)?;
-    let mut said = vec![format!("The node can't vouch for the amount or the order the page shows: check them on the page before you pay. Held for this checkout: {}. Until you say it is finished or dismissed, the agent can't act on any site, its other pages are paused, the node calls no route, and the node's other browsers reach only these hosts; this page's own browser reaches any host it needs.", crate::payhold::shown(&hold))];
+    let mut said = vec![format!("The node can't vouch for the amount or the order the page shows: check them on the page before you pay. Held for this checkout: {}. Until you say it is finished or dismissed, the agent can't act on any site, its other pages are paused, the node calls no route, and none of the node's other browsers connects anywhere; this page's own browser reaches any host it needs.", crate::payhold::shown(&hold))];
+    // Paused again: a page or worker started since the hold began is caught here. What couldn't be is said below.
+    for failed in crate::quiet::quiet(target_of(site, &tab_of(session)).as_deref()) {
+        crate::payhold::warn(site, &format!("the node couldn't pause one of the agent's other pages or workers ({failed}); it connects nowhere while the checkout waits all the same"));
+    }
     let measured = crate::checkout::measure(site, &tab_of(session));
     // What the checkout names now (a host it submitted to since the last look) is held with it too.
     if let Ok(now) = &measured {
@@ -3472,17 +3470,24 @@ mod tests {
         assert_eq!(card_gate("unrelated.example", &tab, &args(&["click", "@e1"])), Ok(None), "and steps");
     }
 
-    /// While a checkout waits, the node's browsers reach only the held checkout's site and the hosts its hold lists,
-    /// whatever page or tab asks (a page another session left open, a timer, a worker); the checkout's own browser
-    /// reaches any host its page needs. Released, every browser reaches every host again.
+    /// While a checkout waits, only the checkout's own browser connects, to any host its page needs; every other
+    /// browser connects nowhere, the checkout's own site and the hosts its hold lists included (a worker or a page there
+    /// could send a write to a listed host), and so does one with no listener of its own. Released, every browser
+    /// reaches every host again.
     #[test]
-    fn a_browser_reaches_only_the_checkouts_hosts_while_it_waits() {
+    fn only_the_checkouts_own_browser_connects_while_it_waits() {
         crate::payhold::begin("proxy-shop.example", &["proxy-pay.example".into()]).unwrap();
-        assert!(browser_may_connect(Some("unheld-site.example"), "www.unheld-site.example").is_some(), "another site's own browser, to its own site");
-        assert!(browser_may_connect(None, "api.unheld-site.example").is_some(), "a browser with no listener of its own");
-        assert!(browser_may_connect(Some("unheld-site.example"), "checkout.proxy-shop.example").is_none(), "the checkout's site");
-        assert!(browser_may_connect(Some("unheld-site.example"), "js.proxy-pay.example").is_none(), "a host the hold lists");
+        for (label, host) in [
+            (Some("unheld-site.example"), "www.unheld-site.example"),
+            (None, "api.unheld-site.example"),
+            (Some("unheld-site.example"), "checkout.proxy-shop.example"),
+            (Some("unheld-site.example"), "js.proxy-pay.example"),
+            (None, "js.proxy-pay.example"),
+        ] {
+            assert!(browser_may_connect(label, host).is_some(), "{label:?} -> {host}");
+        }
         assert!(browser_may_connect(Some("proxy-shop.example"), "acs.card-issuer.example").is_none(), "the checkout's own browser reaches its issuer");
+        assert!(browser_may_connect(Some("proxy-shop.example"), "js.proxy-pay.example").is_none());
         crate::payhold::release("proxy-shop.example").unwrap();
         assert!(browser_may_connect(Some("unheld-site.example"), "www.unheld-site.example").is_none(), "released");
     }

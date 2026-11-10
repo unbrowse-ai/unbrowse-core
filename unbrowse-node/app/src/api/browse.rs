@@ -370,7 +370,9 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
         // and workers send nothing while the owner pays. The checkout's own tab is the owner's and stays live.
         if begins {
             let keep = crate::browse::target_of(&browser, &crate::browse::tab_of(&session2));
-            crate::quiet::quiet(keep.as_deref());
+            for failed in crate::quiet::quiet(keep.as_deref()) {
+                crate::payhold::warn(&browser, &format!("the node couldn't pause one of the agent's other pages or workers ({failed}); it connects nowhere while the checkout waits all the same"));
+            }
         }
         // The owner already said yes to this card on this very page: its other fields ask nothing.
         if crate::browse::card_approved_here(&on, &label, &session2, &measured.document) {
