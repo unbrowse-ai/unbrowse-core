@@ -739,10 +739,10 @@ Read from the live services on 30 October 2026.
   move secrets, or configure branch protection. Confirm the live settings with the owner checklist above. The previous
   audit observed `UNBROWSE_RELEASE_KEY` as a repository secret; checked-in code cannot confirm whether it has since
   moved to the environment.
-- **Require the action-pin check in branch protection.** `.github/workflows/ci.yml` runs the SHA-format/composite-action
-  checker; configure its status check as required for protected branches in GitHub settings. The optional
-  `python3 .github/scripts/check-pinned-actions.py --verify-upstream` mode also checks upstream commit existence, but
-  it makes network requests and is not the default CI check.
+- **Require the action-pin check in branch protection.** `.github/workflows/ci.yml` runs
+  `python3 .github/scripts/check-pinned-actions.py --verify-upstream`, checking composite actions, sub-paths, and that
+  each SHA is reachable from the upstream default branch. Configure the CI status check as required for protected
+  branches in GitHub settings; a workflow cannot make its own check required.
 - **Package provenance.** The release workflow publishes npm tarballs with `--provenance`. In npm package settings,
   enable trusted publishing for `unbrowse-ai/unbrowse-core`, workflow `.github/workflows/release.yml`, environment
   `release`, and keep `--provenance` enabled. Browser downloads by the node are authenticated through the signed
