@@ -419,18 +419,117 @@ pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, res
     } else {
         held
     };
-    let floor = d.usdc_units(floor);
-    if deposited >= floor || held.is_zero() {
-        return Ok(None);
-    }
     // A whole number of the token's units, so the deposit turns back into exactly them and never asks for more than
     // the wallet holds.
-    let amount = d.usdc_f((floor - deposited).min(held));
+    let amount = d.usdc_f(to_deposit(deposited, d.usdc_units(floor), held, paid_out_here()?));
     if amount <= 0.0 {
         return Ok(None);
     }
     deposit(chain, keys, amount).await?;
     Ok(Some(amount))
+}
+
+/// What `top_up` moves into the deposit, in the deployment's USDC units: what brings `deposited` up to `floor`, from
+/// the USDC the wallet `held` that is free to go there. What was paid out to this address (`paid_out`) is not: it is
+/// the owner's, taken out of the deposit or earned, on its way to them by `send_usdc` (MONEY-12.2).
+pub fn to_deposit(deposited: U256, floor: U256, held: U256, paid_out: U256) -> U256 {
+    floor.saturating_sub(deposited).min(held.saturating_sub(paid_out))
+}
+
+/// What was paid out to the node's own address with no wallet of the owner's to send it on to, in the deployment's
+/// USDC units: a withdrawal, or vested earnings (`withdraw_to`, `withdraw_vested_to`). `send_usdc` sends it on, and
+/// until then `top_up` leaves it where it is. Gas the node pays from its USDC may since have spent some of it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PaidOut {
+    pub usdc: U256,
+}
+
+fn paid_out_path() -> PathBuf {
+    dir().join("paid-out.json")
+}
+
+/// One change to `paid-out.json` at a time.
+static PAID_OUT: Mutex<()> = Mutex::new(());
+
+/// What `PaidOut` holds: nothing where no withdrawal stayed here.
+pub fn paid_out_here() -> Result<U256, String> {
+    Ok(store::read_json_strict::<PaidOut>(&paid_out_path(), &unbrowse_files::PAID_OUT)?.usdc)
+}
+
+/// Adds `add` to what was paid out here and takes `sent` off it, never below nothing.
+pub(super) fn note_paid_out(add: U256, sent: U256) -> Result<(), String> {
+    let _one = PAID_OUT.locked();
+    let now = paid_out_here()?.saturating_add(add).saturating_sub(sent);
+    store::write_json(&paid_out_path(), &unbrowse_files::PAID_OUT, &PaidOut { usdc: now })
+}
+
+/// Sends `amount` USDC from the node's own address to `to`, an address the owner names: the way on for what was paid
+/// out here with no linked wallet (MONEY-12.1), and what `top_up` then stops leaving alone. Where the USDC is the
+/// chain's gas, it never takes what the node keeps to claim a full batch (`claim_reserve`), as a deposit doesn't.
+pub async fn send_usdc(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Address, amount: f64) -> Result<String, String> {
+    if !(amount.is_finite() && amount > 0.0) {
+        return Err("send an amount of USDC above zero".into());
+    }
+    if to == Address::ZERO {
+        return Err("name the address to send the USDC to".into());
+    }
+    let d = chain.deployed()?;
+    let signer = owner_signer(keys)?;
+    let me = signer.address();
+    if to == me {
+        return Err(format!("{to:#x} is this node's own address: name the wallet to send it to"));
+    }
+    let p = as_signer(signer).await?;
+    // A send still out is that send: the chain would take a second as a second.
+    match inflight::settle(&p, SEND).await? {
+        Settled::Clear => {}
+        Settled::Waiting(s) => return Err(format!("an earlier send of {} USDC ({:#x}) isn't mined yet, so nothing more was sent", s.amount, s.tx)),
+        Settled::Landed(s, r) => {
+            let tx = tx_hash(&r);
+            sent_on(d.usdc_units(s.amount));
+            log("Sent USDC on from the node's address", "withdraw", Some(-s.amount), &tx, None);
+            inflight::done(SEND)?;
+            if s.amount == amount {
+                return Ok(tx);
+            }
+        }
+    }
+    let units = d.usdc_units(amount);
+    let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let keep = match chain.network().filter(|n| gas_is_usdc(n, &d)) {
+        Some(_) => units_from_gas(claim_reserve(crate::chain::gas_price(&p).await?), &d),
+        None => U256::ZERO,
+    };
+    if held.saturating_sub(keep) < units {
+        return Err(format!("{me:#x} holds {} USDC and keeps {} of it for gas: it can send at most {}", d.usdc_f(held), d.usdc_f(keep), d.usdc_f(held.saturating_sub(keep))));
+    }
+    let usdc = USDC::new(d.usdc, &p);
+    let call = usdc.transfer(to, units);
+    let receipt = crate::rpc::once!(call, SEND, amount, None, "sending the USDC");
+    if !receipt.status() {
+        return Err("sending the USDC was reverted".into());
+    }
+    let tx = tx_hash(&receipt);
+    sent_on(units);
+    log("Sent USDC on from the node's address", "withdraw", Some(-amount), &tx, Some(format!("To {to:#x}")));
+    inflight::done(SEND)?;
+    Ok(tx)
+}
+
+/// What a send of USDC on is kept under while it is out (`inflight`).
+const SEND: &str = "send";
+
+/// `units` of what was paid out here went on: `top_up` may move what's left above it. The send landed either way, so a
+/// book that can't be written is said and fails nothing.
+fn sent_on(units: U256) {
+    if let Err(e) = note_paid_out(U256::ZERO, units) {
+        eprintln!("send: couldn't note what went on from the node's address: {e}");
+    }
+}
+
+/// The gas `wei` (18 decimals) as the deployment's USDC units, rounded up: where USDC is the gas, the same money.
+fn units_from_gas(wei: U256, d: &Deployment) -> U256 {
+    units(gas_f(wei), d.usdc_decimals, Round::Up)
 }
 
 /// About how much USDC the owner should send the node's address for it to deposit `short` at once: where the
@@ -472,6 +571,13 @@ pub async fn withdraw_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Option
     let a = LeanSettlement::new(d.settlement, &p).account(me).call().await.map_err(|e| e.to_string())?;
     let amount = a.pending.min(a.balance);
     let tx = paid_out(&p, &d, Bytes::from(alloy::sol_types::SolCall::abi_encode(&LeanSettlement::withdrawCall {})), amount, to, "the withdrawal").await?;
+    // Kept from `top_up` until it is sent on. The payout went either way, so a book that can't be written is said and
+    // fails nothing.
+    if to.is_none() {
+        if let Err(e) = note_paid_out(amount, U256::ZERO) {
+            eprintln!("withdraw: couldn't note what stays at the node's address: {e}");
+        }
+    }
     let note = to.map(|w| format!("Sent on to your wallet {w:#x}"));
     log(if to.is_some() { "Withdrew from the deposit to your wallet" } else { "Withdrew from the deposit" }, "withdraw", None, &tx, note);
     Ok(tx)

@@ -9,7 +9,6 @@
 unbrowse-node/target
 unbrowse-node/target-*
 unbrowse-node/vendor
-unbrowse-node/app/ui
 unbrowse-node/window
 **/node_modules
 **/__pycache__

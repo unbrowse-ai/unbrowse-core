@@ -21,8 +21,10 @@ pub use agent_browser_core::capture::{now_secs, CaptureLog, CAPTURE_DIR_ENV, LOG
 /// Opens the session's log on the first command when capture is configured, and keeps request
 /// recording on, with text bodies, for as long as it is.
 pub fn ensure(state: &mut DaemonState) {
-    if state.capture.is_none() {
-        state.capture = CaptureLog::open(&state.session_id);
+    // The secrets the log names are sealed beside it with the engine's key, so a daemon that restarts goes on naming
+    // them. The key is looked for only when capture is on.
+    if state.capture.is_none() && CaptureLog::configured_dir().is_some() {
+        state.capture = CaptureLog::open_sealed(&state.session_id, super::auth::capture_sealer());
         if state.capture.is_some() && !state.har_recording {
             state.har_content_mode = HarContentMode::Text;
         }

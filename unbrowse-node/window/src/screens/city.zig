@@ -1,10 +1,10 @@
-//! This node as the film's city (City.tsx): every site an agent has walked
+//! This node as the film's city: every site an agent has walked
 //! is a building, every route a door on it with the chalk U beside it, lit
 //! in Uni's blue once it is listed. Nothing moves on its own. When an agent
 //! calls a route a light leaves that agent for that door, and the door
 //! answers with the call's status and time.
 //!
-//! Drawn in the web window's own units (a 1000-wide street) and scaled to
+//! Drawn in units of its own (a 1000-wide street) and scaled to
 //! the panel, from boxes: nanoui has no paths, so a line is a thin box and a
 //! dotted arc is dots set along the same curve.
 const std = @import("std");
@@ -115,7 +115,7 @@ fn doorOf(buildings: []const Building, route: []const u8) ?Door {
 }
 
 /// The arc a call flies along, up out of the agent's hands, over the street, down onto the door: a cubic Bézier, as
-/// the web window's path.
+/// an SVG path draws it.
 const Arc = struct {
     p: [4][2]f32,
     fn of(fig: Figure, d: Door) Arc {
@@ -166,13 +166,13 @@ const Pen = struct {
         if (line) |l| d = d.border(l).borderW(@max(1, 1.6 * p.k));
         d.end();
     }
-    /// A short label centred on `x`, in the street's units like the rest: it shrinks with the city, as the web
-    /// window's text inside its drawing does, so neighbours never overlap.
+    /// A short label centred on `x`, in the street's units like the rest: it shrinks with the city, so neighbours never
+    /// overlap, but never below 10 px, the smallest the window draws text at that must be read.
     fn label(p: Pen, x: f32, y: f32, s: []const u8, color: ui.Color, size: f32) void {
         const half: f32 = 80;
         const d = p.box(x - half, y - 14, half * 2, 18).center();
         defer d.end();
-        ui.text(p.c, s, .{ .size = @max(7.5, size * p.k * 1.15), .color = color });
+        ui.text(p.c, s, .{ .size = @max(10, size * p.k * 1.15), .color = color });
     }
 };
 
@@ -215,7 +215,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     for (street.buildings) |b| top = @min(top, GROUND - b.h - 44);
     top = @max(0, top);
 
-    // Scaled to the box's width last frame, as the web window's viewBox scales it; a new width draws once more.
+    // Scaled to the box's width last frame; a new width draws once more.
     const k = a.city_width / W;
     const area = ui.div(c).wFull().h(@round((H - top) * k) + 16).p(8);
     defer area.end();

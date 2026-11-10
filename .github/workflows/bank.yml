@@ -1,4 +1,4 @@
-# Nightly regression on Lundy's bank, on a scratch node built from main. Live sites go down and change on their own, so it
+# Nightly regression on Lundy's bank, on a scratch node built from staging (the default branch). Live sites go down and change on their own, so it
 # never gates a pull request: it fails here, where someone reads why.
 #
 # Reads: the sites in regression.json, through the agent API (run_bank.py), held to the checks each passed. A check that now

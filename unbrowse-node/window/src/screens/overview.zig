@@ -1,4 +1,4 @@
-//! The node at a glance (Overview.tsx): its name and pause, its city, what
+//! The node at a glance: its name and pause, its city, what
 //! it earned, the agent's eye, what it does, what it learned while you
 //! browsed, and what needs a look.
 const std = @import("std");
@@ -11,6 +11,7 @@ const wallet = @import("wallet.zig");
 const eye = @import("eye.zig");
 const city = @import("city.zig");
 const art = @import("../art.zig");
+const routes = @import("routes.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
@@ -28,15 +29,15 @@ pub fn view(a: *App, c: *ui.Context) void {
         const desc = if (a.paused())
             "Paused: agents' calls are refused until you resume."
         else
-            c.print("{s} routes learned. {s} calls today, {s} passed. Agents reach this node at 127.0.0.1:{d}.", .{ fmt.count(fa, @floatFromInt(rs.len)), fmt.count(fa, today), fmt.count(fa, passed), a.port() });
+            c.print("{s} learned. {s} today, {s} passed. Agents reach this node at 127.0.0.1:{d}.", .{ fmt.plural(fa, @floatFromInt(rs.len), "route"), fmt.plural(fa, today, "call"), fmt.count(fa, passed), a.port() });
         const h = look.header(c, a.nodeName(), desc);
         defer h.end();
         if (look.secondary(c, if (a.paused()) "Resume node" else "Pause node", .{ .disabled = s == null, .size = .md })) a.setPaused(!a.paused());
     }
     notice(a, c);
     startFunds(a, c);
-    // The web window's grid of three: the city and what it earned across two, the agent's eye beside them; then
-    // what the node does, and what it learned across two; then what needs a look.
+    // A grid of three: the city and what it earned across two; beside them what needs a look, first, then the
+    // agent's eye and what the node does; under them what it learned, across the page.
     {
         const row = ui.div(c).row().wFull().gap(16).itemsStretch();
         defer row.end();
@@ -48,19 +49,23 @@ pub fn view(a: *App, c: *ui.Context) void {
         }
         const right = ui.div(c).column().w(340).gap(16);
         defer right.end();
-        eye.view(a, c);
-    }
-    const row = ui.div(c).row().wFull().gap(16).itemsStart();
-    defer row.end();
-    {
-        const left = ui.div(c).column().w(340).gap(16);
-        defer left.end();
-        does(a, c);
         needs(a, c);
+        eye.view(a, c);
+        // At rest the eye is short, and what the node does fits under it; a walk takes the column.
+        if (a.eye.walk == null) does(a, c);
     }
-    const right = ui.div(c).column().grow().minW(0).gap(16);
-    defer right.end();
-    learned(a, c);
+    if (a.eye.walk != null) {
+        const row = ui.div(c).row().wFull().gap(16).itemsStart();
+        defer row.end();
+        {
+            const left = ui.div(c).column().w(340).gap(16);
+            defer left.end();
+            does(a, c);
+        }
+        const right = ui.div(c).column().grow().minW(0).gap(16);
+        defer right.end();
+        learned(a, c);
+    } else learned(a, c);
 }
 
 fn earned(a: *App, c: *ui.Context) void {
@@ -75,7 +80,9 @@ fn earned(a: *App, c: *ui.Context) void {
     {
         const r = ui.div(c).row().wFull().gap(16).itemsEnd();
         defer r.end();
-        look.stat(c, "", c.print("${s}", .{fmt.usdcd(fa, e.entries + e.holding, 2)}), "", c.print("{s} paid uses, all time", .{fmt.count(fa, e.lines)}), true);
+        // A new earning counts up to its figure, so the change reads as a change.
+        const total = ui.motion.number(c, "earned-total", @floatCast(e.entries + e.holding), look.change);
+        look.stat(c, "", c.print("${s}", .{fmt.usdcd(fa, total, 2)}), "", c.print("{s} paid uses, all time", .{fmt.count(fa, e.lines)}), true);
         look.stat(c, "As contributor", c.print("${s}", .{fmt.usdcd(fa, e.entries, 2)}), "", "", false);
         look.stat(c, "As the serving node", c.print("${s}", .{fmt.usdcd(fa, e.holding, 2)}), "", "", false);
     }
@@ -137,7 +144,8 @@ fn needs(a: *App, c: *ui.Context) void {
     var near: usize = 0;
     for (a.store.list(.agents_spend)) |x| near += @intFromBool(x.cap > 0 and x.spent / x.cap >= 0.8);
     const chain_err = a.chainError();
-    const total = failing + near + @intFromBool(chain_err != null);
+    const asks = a.asks();
+    const total = asks.len + failing + near + @intFromBool(chain_err != null);
     const p = look.panel(c, "Needs a look", c.print("{d}", .{total}));
     defer p.end();
     look.panelBody(c);
@@ -148,12 +156,27 @@ fn needs(a: *App, c: *ui.Context) void {
             flag.* = false;
         }
     }.f;
-    for (rs) |r| if (r.broken()) {
+    // An agent waiting on the owner comes first: it gives up when its time runs out.
+    for (asks) |k| {
         sep(c, &first);
-        const it = look.item(c, r.id, c.print("{s} failed its last call", .{r.what}), r.stats.last_error orelse "");
+        const left: f64 = @max(0, @round(k.expires_at - a.now));
+        const what = if (k.pay) |pay| c.print("{s} wants to pay with {s} on {s}", .{ k.agent, pay.card, pay.merchant }) else c.print("{s} asks you to {s}", .{ k.agent, k.why });
+        const it = look.item(c, c.print("ask-{s}", .{k.site}), what, c.print("On {s}. Waits {d}:{d:0>2} more", .{ k.site, @as(u64, @intFromFloat(@divFloor(left, 60))), @as(u64, @intFromFloat(@mod(left, 60))) }));
         defer it.end();
         it.right();
-        if (look.secondary(c, "Open", .{ .size = .xs })) a.go(.routes);
+        if (look.primary(c, "Open", .{ .size = .xs })) a.show(k.site);
+    }
+    if (asks.len > 0) c.frameIn(1);
+    // A failed route says why in a line, and offers the next step: call it again with its inputs.
+    for (rs) |r| if (r.broken()) {
+        sep(c, &first);
+        const it = look.item(c, r.id, c.print("{s} failed its last call", .{r.what}), look.clipTo(c, r.stats.last_error orelse "", 140));
+        defer it.end();
+        it.right();
+        if (look.secondary(c, "Try it", .{ .size = .xs })) {
+            a.go(.routes);
+            routes.openRun(a, r);
+        }
     };
     for (a.store.list(.agents_spend)) |x| if (x.cap > 0 and x.spent / x.cap >= 0.8) {
         sep(c, &first);

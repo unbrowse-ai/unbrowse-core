@@ -138,7 +138,8 @@ contract Listings {
     /// @notice Only Settlement, at the first claim of a line that uses entry `id`: passed, paying at least its
     ///         contributor's fee and more than nothing, and paid by another payer than the contributor, the rule a line
     ///         checks a route by (R6.27). A line of nothing, or one a copier pays itself, costs it nothing and starts no
-    ///         clock (external security review round 3, 2026-11-04). Opens the content's window, if nothing has.
+    ///         clock (external security review round 3, 2026-11-04). Opens the content's window, if nothing has. The fee
+    ///         is the one at the claim, so a line signed before a raise credits nothing (docs/MONEY.md §7, a known gap).
     function creditPaid(bytes32 id) external {
         if (msg.sender != address(settlement)) revert NotCredited();
         Place storage p = _place[id];

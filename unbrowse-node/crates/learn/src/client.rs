@@ -1016,10 +1016,7 @@ impl Fetch for Runner {
     fn sign_request(&mut self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
         let Some(page) = self.page.as_deref() else { eprintln!("   [sign] no page on the route"); return None };
         if self.scripts.is_empty() { eprintln!("   [sign] no scripts on the route"); }
-        let mut page = page.to_string();
-        for (name, value) in inputs {
-            page = page.replace(&format!("{{{name}}}"), value);
-        }
+        let page = page_with(page, inputs);
         let key = format!("{} {}", req.method.to_uppercase(), req.url.path());
         if let Some(found) = self.signed.borrow().get(&key) {
             return Some(found.clone());
@@ -1206,13 +1203,18 @@ impl Fetch for Runner {
 /// caller's own value does more than that (`graph::reaches_the_answer`): skipped, the value would never reach the site.
 /// So does a step the ledger marks, which is a write the route exists to make: `judged` as [`Ledger::of_route`]. So
 /// does any write the node can send: the cookie it answers with is the state it made, and the jar's copy is the state
-/// a previous call made. Only a write whose body the capture lost is left to the store, having no other way to run.
+/// a previous call made. Only a write whose body the capture lost is left to the store, having no other way to run:
+/// one that answered with a cookie before the route's last write, though the ledger marks it. Served from the store it
+/// is never sent, so its mark stays unsent.
 fn session_steps(graph: &Graph, judged: bool) -> HashMap<usize, Vec<String>> {
     let marked = Ledger::of_route(graph, judged);
+    let last_write = graph.steps.iter().rposition(crate::ledger::writes);
     let mut steps: HashMap<usize, Vec<String>> = HashMap::new();
     for (n, step) in graph.steps.iter().enumerate() {
         let sendable_write = crate::ledger::writes(step) && !matches!(step.body, Some(crate::graph::Body::Other));
-        if sendable_write || crate::graph::carries_the_caller(step) || marked.marks.iter().any(|m| m.step == n + 1) {
+        let sets_the_session = crate::ledger::writes(step) && step.sets_cookie && last_write != Some(n);
+        let commit = marked.marks.iter().any(|m| m.step == n + 1) && !sets_the_session;
+        if sendable_write || crate::graph::carries_the_caller(step) || commit {
             continue;
         }
         let mut serves: Vec<String> = Vec::new();
@@ -1448,7 +1450,28 @@ mod heal_tests {
 /// - a target that writes on a cookie an earlier write gave it: alone it falls back to the jar's copy, the state a
 ///   previous call left, and a checkout goes through on the last cart.
 ///
+/// - a step before it that sends the caller's value on to the answer (a search the session keeps, read back by a
+///   target that names nothing of it): alone, the target answers the search the session last held.
+///
 /// A step that sends a secret is a sign-in, the case this path exists for: a warm jar is what it would earn.
+/// The route's page with the caller's values in its address: in each `{name}` it holds, and in each query value whose
+/// key is an input's name (a page kept as the address it was walked on, `?acity=kul`, still says what the page asks
+/// for in that key). Else a page whose code signs the call would sign the walk's search, not the caller's.
+fn page_with(page: &str, inputs: &HashMap<String, String>) -> String {
+    let mut page = page.to_string();
+    for (name, value) in inputs {
+        page = page.replace(&format!("{{{name}}}"), value);
+    }
+    let Ok(mut u) = url::Url::parse(&page) else { return page };
+    if !u.query_pairs().any(|(k, _)| inputs.contains_key(k.as_ref())) {
+        return page;
+    }
+    let pairs: Vec<(String, String)> =
+        u.query_pairs().map(|(k, v)| (k.to_string(), inputs.get(k.as_ref()).cloned().unwrap_or_else(|| v.into_owned()))).collect();
+    u.query_pairs_mut().clear().extend_pairs(pairs);
+    u.to_string()
+}
+
 fn target_may_run_alone(graph: &Graph, judged: bool) -> bool {
     use crate::graph::{Body, Class};
     let Some((target, before)) = graph.steps.split_last() else { return false };
@@ -1460,7 +1483,14 @@ fn target_may_run_alone(graph: &Graph, judged: bool) -> bool {
             (Loc::Cookie(_), Class::Derived { origin }) => before.iter().any(|s| s.exchange == origin.exchange && crate::ledger::writes(s) && !signs_in(s)),
             _ => false,
         });
-    !before.is_empty() && !tied && !changes_the_site && !writes_on_a_writes_cookie
+    let asks_before = before.iter().filter(|s| !signs_in(s)).any(|s| {
+        s.held.iter().map(|h| h.input.as_str()).chain(s.fields.iter().filter_map(|f| match &f.class {
+            Class::Input { name, .. } => Some(name.as_str()),
+            _ => None,
+        }))
+        .any(|name| crate::graph::reaches_the_answer(graph, name))
+    });
+    !before.is_empty() && !tied && !changes_the_site && !writes_on_a_writes_cookie && !asks_before
 }
 
 fn heals_onto(ex: &Exchange, method: &str, frag: &str, origin: &str) -> bool {
@@ -1747,6 +1777,21 @@ mod tests {
         let mut state = write_chain("POST", "GET", false, none);
         state.steps[0].sets_cookie = false;
         assert!(!target_may_run_alone(&state, false), "a vote before the results: skipped, it was never cast");
+        // A search posted before a read that names nothing of it: alone, the read answers the session's last search.
+        let city = serde_json::json!([{ "loc": { "in": "json", "key": "/to" }, "class": "constant", "value": "KUL" }]);
+        let mut search = write_chain("POST", "POST", false, city);
+        search.steps[0].held.push(crate::graph::Held { loc: Loc::Json("/to".into()), input: "acity".into(), sits: "KUL".into(), written: crate::graph::Written::Upper });
+        assert!(!target_may_run_alone(&search, false), "a search the session keeps is sent, not stood in for");
+    }
+
+    /// The page that signs a call is opened on the caller's search, whether its address was kept as a template or as
+    /// the address it was walked on.
+    #[test]
+    fn the_signing_page_says_the_callers_values() {
+        let asked: HashMap<String, String> = [("acity".to_string(), "tyo".to_string()), ("q".to_string(), "red shoes".to_string())].into();
+        assert_eq!(page_with("https://air.example/fares?dcity=sin&acity=kul&n=1", &asked), "https://air.example/fares?dcity=sin&acity=tyo&n=1");
+        assert_eq!(page_with("https://shop.example/s/{q}", &asked), "https://shop.example/s/red shoes");
+        assert_eq!(page_with("https://air.example/fares?x=1", &asked), "https://air.example/fares?x=1");
     }
 
     /// The whole of it, against a site: a checkout whose cookie comes from the cart step runs the cart step, on a warm
@@ -2826,6 +2871,88 @@ mod tests {
         assert!(answer.is_err(), "shop.example does not resolve: {answer:?}");
         assert!(ledger.possible_commit(), "the target POST may have reached the site");
         assert_eq!(ledger.retry(true), Retry::CheckFirst);
+    }
+
+    /// A walk that wrote twice: `first` (sending `first_body`) answered with a cookie, and `target` sent it back.
+    fn two_writes(first: &str, first_body: &str, target: &str) -> Graph {
+        let json = ("content-type".to_string(), "application/json".to_string());
+        let ex = |path: &str, body: &str, set: Option<&str>, sent: Option<&str>| Exchange {
+            method: "POST".into(),
+            url: format!("https://shop.example{path}").parse().unwrap(),
+            request_headers: sent.map(|c| vec![("cookie".to_string(), c.to_string()), json.clone()]).unwrap_or_else(|| vec![json.clone()]),
+            request_body: Some(body.into()),
+            status: 200,
+            response_headers: set.map(|c| vec![("set-cookie".to_string(), format!("{c}; Path=/"))]).unwrap_or_default(),
+            response_body: Some(r#"{"ok":true}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let sid = "sid=c4f9a1b2e7d34a60";
+        let exchanges = vec![ex(first, first_body, Some(sid), None), ex(target, r#"{"note":"leave at the door"}"#, None, Some(sid))];
+        build(&[Trace { exchanges, inputs: vec![] }], |e| e.url.path() == target).unwrap()
+    }
+
+    /// The site as a fake: what each path answers (a status, and a cookie it sets), and the paths it was sent, in order.
+    struct Site(std::sync::Arc<std::sync::Mutex<Vec<String>>>, fn(&str) -> (u16, Option<&'static str>));
+    impl Fetch for Site {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            let path = req.url.path().to_string();
+            self.0.lock().unwrap().push(path.clone());
+            let (status, set) = (self.1)(&path);
+            Ok(Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: vec![],
+                request_body: None,
+                status,
+                response_headers: set.map(|c| vec![("set-cookie".to_string(), format!("{c}; Path=/"))]).unwrap_or_default(),
+                response_body: Some(r#"{"ok":true}"#.into()),
+                response_mime: "application/json".into(),
+                resource_type: None,
+                main_frame: None,
+            })
+        }
+    }
+
+    /// Runs `g` once against a site that answers as `answers` says, its target refused: the paths sent, and the ledger.
+    fn run_refused(g: &Graph, answers: fn(&str) -> (u16, Option<&'static str>)) -> (Vec<String>, Ledger) {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut r = runner("https://shop.example/");
+        r.jar.clear();
+        r.transport = Box::new(Site(sent.clone(), answers));
+        let mut ledger = Ledger::of(g);
+        let run = crate::replay::replay_ledgered(g, &HashMap::new(), &mut r, &mut ledger);
+        assert!(run.is_err(), "the target was refused: {run:?}");
+        let sent = sent.lock().unwrap().clone();
+        (sent, ledger)
+    }
+
+    /// A write that answered with a cookie and isn't the route's last write may be the site's state all the same: a
+    /// cart line is often kept in a cookie. Once it went out it is a commit, so when a later step fails the call is
+    /// never healed and run again, which would add the line a second time. Read from the step's own traffic: it
+    /// wrote, the site answered with a cookie, and a later write followed.
+    #[test]
+    fn a_cookie_setting_write_mid_route_is_never_sent_again_on_a_heal() {
+        let g = two_writes("/api/cart", r#"{"sku":"lamp","qty":1}"#, "/api/checkout");
+        assert!(g.steps.len() == 2 && g.steps[0].sets_cookie && crate::ledger::writes(&g.steps[0]), "{:?}", g.steps);
+        let (sent, ledger) = run_refused(&g, |path| if path == "/api/cart" { (200, Some("sid=s2")) } else { (422, None) });
+        assert_eq!(sent, ["/api/cart", "/api/checkout"], "the cart line went out once");
+        assert!(ledger.possible_commit(), "the site may hold the cart line: {:?}", ledger.marks);
+        assert_ne!(ledger.retry(true), Retry::AsIs, "a heal would send the cart line again");
+        assert_eq!(Ledger::of(&g).retry(true), Retry::AsIs, "before anything goes out, the call may run again");
+    }
+
+    /// The cost of that rule, which the owner accepted: a sign-in that is a write answering with a cookie, in the
+    /// middle of a route, is a commit like any other, so a heal can't run it again when a later step is refused. Its
+    /// traffic can't tell it from a cart line, and a cart line sent twice costs more than a failed call.
+    #[test]
+    fn a_sign_in_mid_route_is_not_run_again_by_a_heal() {
+        let g = two_writes("/api/session", r#"{"user":"me"}"#, "/api/orders");
+        assert!(g.steps.len() == 2 && g.steps[0].sets_cookie, "{:?}", g.steps);
+        let (sent, ledger) = run_refused(&g, |path| if path == "/api/session" { (200, Some("sid=s2")) } else { (401, None) });
+        assert_eq!(sent, ["/api/session", "/api/orders"]);
+        assert_ne!(ledger.retry(true), Retry::AsIs, "the sign-in went out, so the call isn't healed");
     }
 
     /// A route this node didn't learn itself whose steps leave HTTPS or the public internet fails before any step is

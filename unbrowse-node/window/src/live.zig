@@ -115,7 +115,7 @@ pub const Eye = struct {
         if (!w.done()) w.lost = true;
     }
 
-    /// Takes one eye event (its JSON), as AgentsEye.tsx's reducer does.
+    /// Takes one eye event (its JSON).
     pub fn apply(e: *Eye, scratch: std.mem.Allocator, data: []const u8) void {
         const ev = std.json.parseFromSliceLeaky(types.Eye, scratch, data, types.parse_options) catch return;
         if (std.mem.eql(u8, ev.kind, "started")) {
