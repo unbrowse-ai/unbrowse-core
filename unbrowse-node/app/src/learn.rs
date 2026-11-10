@@ -1313,6 +1313,15 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
     // the answer to the ask, however much of the page it repeats.
     let carries = |e: &Exchange| query_values.iter().any(|v| sends_its_own_ask(e, v, page.as_deref()) || carries_text(answer_of(e).as_ref(), v));
     let any_carries = view.candidates.iter().any(|c| !c.page && carries(&trace.exchanges[c.index]));
+    // A page's own text says what it was asked; a client-rendered shell's does not (its results come later). When a
+    // data call asks for the value and the page's text does not say it, the page is the browser's job, not the route.
+    let page_says = |e: &Exchange| {
+        let body = e.response_body.as_deref().unwrap_or_default();
+        let read = unbrowse_learn::page::read(body, &e.url);
+        let said = format!("{}\n{}", read["title"].as_str().unwrap_or_default(), read["text"].as_str().unwrap_or_default()).to_lowercase();
+        query_values.iter().any(|v| !v.is_empty() && said.contains(&v.to_lowercase()))
+    };
+    let data_asks = view.candidates.iter().any(|c| !c.page && query_values.iter().any(|v| sends_its_own_ask(&trace.exchanges[c.index], v, page.as_deref())));
     let mut out = Vec::new();
     for c in &view.candidates {
         let e = &trace.exchanges[c.index];
@@ -1337,6 +1346,10 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         if any_carries && !c.page && !carries(e) {
             score -= 20.0;
             reasons.push("it neither asks nor answers the page's value".to_string());
+        }
+        if data_asks && c.page && !page_says(e) {
+            score -= 20.0;
+            reasons.push("a data call asks for the page's value; the page doesn't".to_string());
         }
         let (mut in_path, mut in_keys, mut in_body) = (Vec::new(), Vec::new(), 0);
         for w in &goal_words {
