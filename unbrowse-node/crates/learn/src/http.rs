@@ -77,6 +77,10 @@ impl ClientHints {
 }
 
 
+/// Whether this build's TLS stack accepts Chrome 155's RSA-PSS-PSS signature algorithms: asked once per process, so a
+/// stack without them (`vendor/btls-sys` not patched) costs one failed build, not one per call.
+static SIGALGS_HELD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 impl ChromeFetch {
     pub fn new() -> Result<Self, ReplayError> {
         Self::held_to(crate::egress::Egress::Own)
@@ -113,10 +117,15 @@ impl ChromeFetch {
                 ]));
             }
             // Chrome 155's signature algorithms, measured from the minting browser against `tls.peet.ws` (its `ja4_r`
-            // is `…_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601`), begin with the RSA-PSS-PSS trio. This
-            // TLS library has no value for those three (`SSL_SIGN_*` stops at RSA_PSS_RSAE, 0x0806) and its list
-            // parser rejects the name, so the set cannot be asked for here; every other part of the ClientHello
-            // already matches (ciphers, extension set and order, HTTP/2 settings and frame order).
+            // is `…_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601`), begin with the RSA-PSS-PSS trio. Every
+            // other part of the ClientHello already matches (ciphers, extension set and order, HTTP/2 settings and
+            // frame order); these three are what the vendored BoringSSL is patched to offer (`vendor/btls-sys`), so
+            // that a clearance bound to the browser's ClientHello can be spent.
+            if *SIGALGS_HELD.get().unwrap_or(&true) {
+            tls.sigalgs_list = Some(std::borrow::Cow::Borrowed(
+                "rsa_pss_pss_sha256:rsa_pss_pss_sha384:rsa_pss_pss_sha512:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512",
+            ));
+            }
             if std::env::var("UNBROWSE_SIGALGS_DEBUG").is_ok() {
                 eprintln!("[tls] sigalgs={:?}", tls.sigalgs_list.as_deref());
             }
@@ -140,7 +149,35 @@ impl ChromeFetch {
             Some(store) => builder.tls_cert_store(store),
             None => builder,
         };
-        let client = builder.build().map_err(|e| ReplayError::BadUrl(e.to_string()))?;
+        let client = match builder.build() {
+            Ok(client) => { let _ = SIGALGS_HELD.set(true); client }
+            // A TLS stack without RSA-PSS-PSS (the crate's own, where `vendor/btls-sys` was not patched) refuses the
+            // set: the call goes out on the shape it can send, rather than not at all. The cost is one build.
+            Err(first) => {
+                let _ = SIGALGS_HELD.set(false);
+                let mut emulation = wreq_util::emulate::Emulation::Chrome149.into_emulation();
+                if let Some(mut tls) = emulation.tls_options.take() {
+                    tls.enable_ech_grease = true;
+                    tls.alps_use_new_codepoint = std::env::var("UNBROWSE_ALPS_OLD").is_err();
+                    if tls.alps_protocols.is_none() {
+                        tls.alps_protocols = Some(std::borrow::Cow::Borrowed(&[wreq::tls::AlpsProtocol::HTTP2]));
+                    }
+                    emulation.tls_options = Some(tls);
+                }
+                let mut builder = wreq::Client::builder()
+                    .emulation(emulation)
+                    .no_proxy()
+                    .dns_resolver(crate::egress::Resolver(egress))
+                    .redirect(wreq::redirect::Policy::none());
+                if let Some(p) = proxy {
+                    builder = builder.proxy(wreq::Proxy::all(p).map_err(|e| ReplayError::BadUrl(e.to_string()))?);
+                }
+                if std::env::var("UNBROWSE_SIGALGS_DEBUG").is_ok() {
+                    eprintln!("[tls] this TLS stack has no RSA-PSS-PSS: the set is not asked for ({first})");
+                }
+                builder.build().map_err(|e| ReplayError::BadUrl(e.to_string()))?
+            }
+        };
         Ok(Self { client, rt, user_agent: None, hints: None, egress })
     }
 
