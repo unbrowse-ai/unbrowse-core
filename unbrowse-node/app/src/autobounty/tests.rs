@@ -422,7 +422,7 @@ async fn bounty_steps_report_release_and_decline_before_the_burn() {
     for line in [&plain, &named] {
         let paid = PaidLine::of(&run, line.index as usize).unwrap();
         let fetch = crate::network::sign_body_voucher(&poster, 0, &domain(&d), p_addr, entry, &body, d.fee_units(0.25), epoch).unwrap();
-        crate::network::reserve_served(b_addr, &fetch, epoch).unwrap();
+        crate::network::reserve_served(b_addr, &fetch).unwrap();
         crate::network::accept_receipt(&chain, &builder, &paid).await.unwrap();
     }
     assert_eq!(bounty_show(&chain, &poster, id).await.unwrap().state, "open", "nothing moves before the claim");
