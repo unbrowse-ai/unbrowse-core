@@ -1104,6 +1104,27 @@ contract ListingsFraudTest is ListingsBase {
         assertEq(unb.balanceOf(bot), 0);
     }
 
+    /// A commitment made after the case opened names nobody: once a reveal with no commitment has convicted, anyone can
+    /// read the evidence from it, and a commitment made then must not take the share (burned) or move the case's
+    /// `since`, the block a mark must beat.
+    function test_fraud_a_commitment_made_after_the_case_opened_takes_no_share() public {
+        address bot = makeAddr("late committer");
+        uint256 own = _own(alice);
+        _reveal(ALICE_PK, CONTENT, reporter); // no commitment: the case opens, its share to burn
+        (,,,,, uint64 since,,,,,,) = court.cases(_pair(ALICE_PK, CONTENT));
+        vm.roll(block.number + 1);
+        _commit(ALICE_PK, CONTENT, bot);
+        _warp(1);
+        _reveal(ALICE_PK, CONTENT, bot);
+        (,,,, address rep, uint64 sinceAfter,,,,,,) = court.cases(_pair(ALICE_PK, CONTENT));
+        assertEq(rep, address(0), "the late commitment names nobody");
+        assertEq(sinceAfter, since, "and doesn't move since");
+        uint256 supply = unb.totalSupply();
+        _close(_pair(ALICE_PK, CONTENT));
+        assertEq(unb.balanceOf(bot), 0);
+        assertEq(supply - unb.totalSupply(), own / 4, "the share is burned");
+    }
+
     /// R6.16: a commitment not revealed within `claims.vest` of committing is void: its reveal convicts as one with no
     /// commitment, and the share is burned. The court's window is Settlement's vesting.
     function test_fraud_aCommitmentNotRevealedWithinTheVestIsVoid() public {
