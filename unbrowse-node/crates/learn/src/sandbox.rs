@@ -94,7 +94,7 @@ let settleTimer = null;
 // loader asked for. A route can keep only what the call touched, and a generator can see the module list it is in.
 const used = [];
 const noteUsed = (url) => { try { if (used.indexOf(url) < 0) used.push(url); } catch (e) {} };
-const done = () => { let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} let global; try { if (spec.readGlobal) { const v = g[spec.readGlobal]; global = v == null ? '' : String(v); } } catch (e) { global = ''; } let cookies = []; try { cookies = Array.from(jar.entries()); } catch (e) {} process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values, global, cookies, targets: spec.targets || [], seen: Array.from(targetSeen) })); process.exit(0); };
+const done = () => { let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} let global; try { if (spec.readGlobal) { const v = g[spec.readGlobal]; global = v == null ? '' : String(v); } } catch (e) { global = ''; } let cookies = []; try { cookies = Array.from(jar.entries()); } catch (e) {} if (process.env.UNBROWSE_SIGN_DEBUG) { try { const uniq = Array.from(new Set(typeof descMissing !== 'undefined' ? descMissing : [])); process.stderr.write('[desc] ' + uniq.join(' ') + '\n'); } catch (e) {} } process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values, global, cookies, targets: spec.targets || [], seen: Array.from(targetSeen) })); process.exit(0); };
 // The call(s) the route asks about: once the page has made them all, a short grace is enough. A call after that is
 // not the signature this boot was for, and waiting the whole quiet window for it is time the caller pays. The window
 // is armed in many places (a fetch in flight, a chunk, the page's own answer); every arm reads this, so no later
@@ -152,7 +152,7 @@ const record = (url, init) => {
 };
 const response = () => ({ ok: true, status: 200, headers: { get: () => null, forEach: () => {} }, body: streamOf('{}'), bodyUsed: false, text: async () => '{}', json: async () => ({}), clone() { return this; } });
 class XHR {
-  constructor() { this._h = {}; this._rh = []; this._u = ''; this._m = 'GET'; this._b = null; this.readyState = 0; this.status = 200; this.statusText = ''; this.responseText = '{}'; this.response = '{}'; }
+  constructor() { this._h = {}; this._rh = []; this._u = ''; this._m = 'GET'; this._b = null; this.readyState = 0; this.status = 200; this.statusText = ''; this.responseText = '{}'; this.response = '{}'; this.responseType = ''; this.responseURL = ''; this.timeout = 0; this.withCredentials = false; this.upload = { addEventListener() {}, removeEventListener() {} }; this.onreadystatechange = null; this.onload = null; this.onerror = null; this.onabort = null; this.ontimeout = null; this.onprogress = null; }
   open(m, u) { this._m = m; this._u = u; }
   setRequestHeader(k, v) { this._h[k] = v; }
   send(b) {
@@ -180,6 +180,18 @@ class XHR {
   getAllResponseHeaders() { return this._rh.map(([a, b]) => a + ': ' + b).join('\r\n'); }
   abort() { this._aborted = true; }
   addEventListener(t, f) { if (t === 'readystatechange') this.onreadystatechange = f; if (t === 'load') this.onload = f; if (t === 'error') this.onerror = f; }
+}
+// A page's interceptor wraps the answer's properties by descriptor (`Object.getOwnPropertyDescriptor(XMLHttpRequest
+// .prototype, 'response').get`), which finds nothing when they are plain fields on each instance — and the tracker
+// throws before the page's own modules run. They are accessors on the prototype here, over the same fields.
+for (const name of ['readyState', 'status', 'statusText', 'responseText', 'response', 'responseURL', 'responseType', 'timeout', 'withCredentials', 'upload', 'onreadystatechange', 'onload', 'onerror', 'onabort', 'ontimeout', 'onprogress']) {
+  if (Object.getOwnPropertyDescriptor(XHR.prototype, name)) continue;
+  Object.defineProperty(XHR.prototype, name, {
+    configurable: true,
+    enumerable: true,
+    get() { return this['_' + name]; },
+    set(v) { this['_' + name] = v; },
+  });
 }
 const F = spec.fingerprint || {};
 // A page's code often starts its work on the page events, not at parse: keep the listeners and fire them, in the
@@ -1079,6 +1091,38 @@ const bootOrder = () => {
   return list;
 };
 vm.createContext(g);
+// What a page's script asks of a prototype it cannot see the property on: `Object.getOwnPropertyDescriptor(Proto, 'x')`
+// answering undefined. A DOM library may hold the accessor one prototype up (happy-dom keeps `currentScript` on
+// `Document.prototype` while the document's own prototype is `HTMLDocument.prototype`), and a vendor that wraps a
+// property reads the descriptor rather than the value — so it throws on the first one and the page's own modules never
+// run. Wrapped inside the page's own realm (its `Object` is not this one), one run names every such read and answers it
+// from the prototype it lives on, so the page keeps going instead of stopping at the first.
+let descMissing = [];
+try {
+  const seen = vm.runInContext(`(() => {
+    const gopd = Object.getOwnPropertyDescriptor;
+    const missing = [];
+    Object.getOwnPropertyDescriptor = function (obj, name) {
+      const d = gopd.call(Object, obj, name);
+      if (d !== undefined) return d;
+      const who = String((obj && obj.constructor && obj.constructor.name) || typeof obj);
+      // A page that instruments DOM *constructors* asks the constructor for a property its instances have
+      // (Object.getOwnPropertyDescriptor(HTMLDocument, 'currentScript')): the answer is on the constructor's
+      // prototype, so that is searched too, before the read is given up on.
+      const holders = [];
+      for (let p = obj && Object.getPrototypeOf(obj); p; p = Object.getPrototypeOf(p)) holders.push(p);
+      try { if (typeof obj === 'function' && obj.prototype) for (let p = obj.prototype; p; p = Object.getPrototypeOf(p)) holders.push(p); } catch (e) {}
+      for (const p of holders) {
+        const up = gopd.call(Object, p, name);
+        if (up !== undefined) { missing.push(who + '.' + String(name)); return up; }
+      }
+      if (obj && typeof obj === 'object' && name in obj) missing.push(who + '.' + String(name) + '(inherited)');
+      return undefined;
+    };
+    return missing;
+  })()`, g);
+  descMissing = seen || [];
+} catch (e) {}
 // The answer is written on the clock, not after the scripts finish: a chunk that never loads must not cost the call
 // its output (what the page did say so far is the answer). The window slides with each call, up to the hard cap —
 // and it starts after the page has booted, so a slow boot (a page with a hundred chunks) is not cut off mid-way.
