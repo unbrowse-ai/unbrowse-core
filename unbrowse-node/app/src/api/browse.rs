@@ -259,6 +259,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     if crate::browse::runs_script(&args_said) {
         notes.push(EVAL_NOTE);
     }
+    // A page that needs a person may be one the agent can see and finish itself: say so before it asks the owner.
+    if reply.get("needs_owner").and_then(|v| v.as_bool()) == Some(true) {
+        notes.push("Before ask_owner, try unbrowse_challenge: it shows you the page's check as a picture and takes your clicks one step at a time (look, click, drag, type, press, done). What the picture can't settle (a sign-in, a code only a person has) is the owner's.");
+    }
     if !notes.is_empty() {
         reply["note"] = json!(notes.join(" "));
     }
@@ -482,6 +486,66 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     Ok(json!({ "site": on, "output": output, "owner": answer, "url": url, "waited_s": wait.as_secs(), "note": note }))
 }
 
+
+/// Shows a page that asks for a person and takes one step on it, as the agent says: the picture and the page's own
+/// answer come back every time, so the agent sees what its step did. `look` only shows the page; a page given as `url`
+/// is opened in the session first.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn do_challenge(
+    node: &Arc<Node>,
+    a: &Agent,
+    action: String,
+    site: String,
+    session: String,
+    url: String,
+    x: Option<f64>,
+    y: Option<f64>,
+    to_x: Option<f64>,
+    to_y: Option<f64>,
+    text: Option<String>,
+    key: Option<String>,
+    ms: Option<u64>,
+) -> Result<Value, Fail> {
+    ready(node, crate::browsers::Need::Hands, crate::browsers::Use::Auto).await?;
+    let session = browse_session(a, &session);
+    let who = a.name.clone();
+    let (action, site, url) = (action.trim().to_string(), site.trim().to_string(), url.trim().to_string());
+    // What the agent asked for, read before the browser: a step that names no point reaches no one.
+    let act = if action == "look" {
+        None
+    } else {
+        Some(unbrowse_learn::challenge::Act::of(&action, x, y, to_x, to_y, text.as_deref(), key.as_deref(), ms).map_err(|e| (StatusCode::BAD_REQUEST, e))?)
+    };
+    let (sess, what) = (session.clone(), action.clone());
+    let out = tokio::task::spawn_blocking(move || match act {
+        None => crate::challenge::look(&who, &site, &sess, &url),
+        Some(act) => crate::challenge::act(&who, &site, &sess, act),
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let out = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let asks = out.get("asks").and_then(|v| v.as_bool()).unwrap_or(true);
+    let said_site = out
+        .get("url")
+        .and_then(|u| u.as_str())
+        .and_then(|u| url::Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of))
+        .unwrap_or_default();
+    node.events.emit("activity", ());
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: said_site,
+        what: if action == "look" { "Showed a page that asks for a person".to_string() } else { format!("Took a step on a page that asks for a person: {what}") },
+        kind: "challenge".into(),
+        result: if asks { "waiting" } else { "done" }.into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(out)
+}
 
 #[cfg(test)]
 mod observe_tests {

@@ -53,20 +53,23 @@ const HARNESS: &str = r#"
 const fs = require('fs');
 const vm = require('vm');
 const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-// A real DOM, when one is configured (`UNBROWSE_DOM_MODULE`, the path to a module exporting `Window`): a page's
-// framework mounts only on a DOM that is one, and the hand-built shim is not. Optional: without it the shim runs.
+// A real DOM (`UNBROWSE_DOM_MODULE`, the path to a module exporting `Window`; else the node's own durable install): a
+// page's framework mounts only on a DOM that is one, and the hand-built shim is not. Optional: without either the shim
+// runs. The fallback is what keeps a wipe of the temporary directory from quietly changing how every page boots.
 let HD = null;
-try {
-  if (process.env.UNBROWSE_DOM_MODULE) {
-    try { HD = require(process.env.UNBROWSE_DOM_MODULE); }
-    catch (e) {
-      // Silent degradation was the bug: a configured DOM that isn't there leaves the hand-built shim, and a framework
-      // page (jQuery, a polyfill) fails in ways that look like the engine's. Say it.
-      try { process.stderr.write('[sign] the DOM module at ' + process.env.UNBROWSE_DOM_MODULE + ' did not load (' + String((e && e.message) || e) + '); the page boots on the shim, which framework pages do not mount on\n'); } catch (_) {}
-      HD = null;
+const domPaths = [process.env.UNBROWSE_DOM_MODULE, ((process.env.HOME || '') + '/.unbrowse/dom/node_modules/happy-dom')].filter(Boolean);
+for (const path of domPaths) {
+  try { HD = require(path); break; }
+  catch (e) {
+    // Silent degradation was the bug: a DOM that isn't there leaves the hand-built shim, and a framework page
+    // (jQuery, a polyfill) fails in ways that look like the engine's. Say it, for the path that was configured; a
+    // fallback that is simply not installed says nothing.
+    if (path === process.env.UNBROWSE_DOM_MODULE) {
+      try { process.stderr.write('[sign] the DOM module at ' + path + ' did not load (' + String((e && e.message) || e) + '); the page boots on the shim, which framework pages do not mount on\n'); } catch (_) {}
     }
+    HD = null;
   }
-} catch (e) { HD = null; }
+}
 // A runtime takes its own time to start (a loaded machine, a cold module cache): the parent waits for this mark before
 // it starts the clock, so a slow start is not read as a page that said nothing.
 try { fs.writeFileSync('ready', '1'); } catch (e) {}
@@ -290,6 +293,11 @@ const loadModule = async (abs, src) => {
     try { dep = new URL(specifier, base).href; } catch (e) {}
     const held = carried.get(dep);
     if (held != null) return loadModule(dep, held);
+    // A module the route does not carry is asked of the site. When that answer is not a file, the specifier and the
+    // base that resolved to it are the only way to tell a stale carried page from a wrong resolution.
+    if (process.env.UNBROWSE_SIGN_DEBUG) {
+      try { process.stderr.write('[module] ' + String(specifier) + ' from ' + String(base) + (carried.has(String(base)) ? ' [carried]' : ' [asked]') + ' -> ' + dep + (held != null ? ' (carried)' : ' (asked)') + '\n'); } catch (e) {}
+    }
     const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
     if (!r || !r.status) throw new Error('import: ' + dep);
     return loadModule(dep, r.body);
@@ -1104,7 +1112,16 @@ const backstop = setTimeout(done, spec.settleMs + 64000);
         root: !!(g.document && g.document.getElementById && g.document.getElementById('root')),
         bodyKids: kids,
         consent: gated,
-        waitingOn: gated.filter((k) => { try { return typeof g[k].ready === 'function'; } catch (e) { return false; } }),
+        // A gate that takes callbacks and has not run them: the page's boot is waiting on a third party (a consent
+        // iframe, a challenge widget) that this sandbox has no way to answer. The count is what tells a queued boot
+        // from a page that simply has the global.
+        waitingOn: gated.filter((k) => { try { return typeof g[k].ready === 'function'; } catch (e) { return false; } })
+          .map((k) => {
+            try {
+              const q = g[k] && (g[k].readyQueue || g[k].queue || g[k].waiting);
+              return Array.isArray(q) ? k + ':' + q.length : k + ':?';
+            } catch (e) { return k + ':?'; }
+          }),
       };
       process.stderr.write('[page-state] ' + JSON.stringify(summary) + '\n');
     } catch (e) {}

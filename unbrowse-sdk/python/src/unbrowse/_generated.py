@@ -360,6 +360,47 @@ class ChainStatus(TypedDict):
     payments: str
 
 
+class _ChallengeArgsRequired(TypedDict):
+    action: Literal["look", "click", "drag", "type", "press", "wait", "done"]
+    """The step: look (show the page), click, drag, type, press, wait, or done (the page should have stopped asking)."""
+
+
+class ChallengeArgs(_ChallengeArgsRequired, total=False):
+    url: str
+    """A page to open in the session before looking, e.g. https://example.com/verify. Leave it out to meet the page already open."""
+    site: str
+    """Which site's browser, when several are open; defaults to the last one used."""
+    session: str
+    """Which of your browsing sessions this is (as for unbrowse_browse)."""
+    x: float
+    """The click's, or the drag's start, x in CSS pixels of the picture."""
+    y: float
+    """The click's, or the drag's start, y."""
+    to_x: float
+    """The drag's end x."""
+    to_y: float
+    """The drag's end y."""
+    text: str
+    """What to type into the focused field."""
+    key: Literal["Enter", "Tab", "Escape", "Backspace"]
+    """The key to press."""
+    ms: int
+    """How long a wait is, up to 20000. 1000 by default."""
+
+
+class ChallengeReply(TypedDict):
+    site: str
+    url: str
+    title: str
+    text: str
+    asks: bool
+    w: float
+    h: float
+    image: str
+    mime: str
+    said: List[str]
+
+
 class Checked(TypedDict):
     route: str
     entry: str
@@ -1566,6 +1607,10 @@ class WalkResultCandidatesItem(TypedDict):
     bytes: int
     keys: List[str]
     page: bool
+    shape: str
+    """What the answer holds, read from its own shape: records (a list of objects with fields: what a reader came for), words (a list of plain strings: a search's suggestions), object, text, empty, or page."""
+    writes: bool
+    """One of the call's request keys is a name in the page's own scripts, and its value is one the walk cannot source: the page's own code made it, so a route on this call computes it in the sandbox and needs no browser for it."""
 
 
 class Wallet(TypedDict):
@@ -1680,6 +1725,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "fields", "goal", "inputs", "pages", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
     "unbrowse_walk": {"tool": "unbrowse_walk", "method": "POST", "path": "/v1/walk", "renamed": [], "args": ["goal", "pick", "session", "url", "what"], "required": ["url"], "sdk": ["walk"], "cli": "walk"},
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
+    "unbrowse_challenge": {"tool": "unbrowse_challenge", "method": "POST", "path": "/v1/challenge", "renamed": [], "args": ["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], "required": ["action"], "sdk": ["challenge"], "cli": "challenge"},
     "unbrowse_observe": {"tool": "unbrowse_observe", "method": "POST", "path": "/v1/observe", "renamed": [], "args": ["goal", "session", "site"], "required": [], "sdk": ["observe"], "cli": "observe"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},

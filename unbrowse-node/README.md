@@ -170,6 +170,12 @@ like; an agent can ask for it with `unbrowse_browse ["ask_owner", "<what it need
 forward and waits (5 minutes, `--timeout` up to 30) until the owner presses **Done, give it back** or **Can't do it**.
 The reply says `owner: done | declined | no_answer`, and the page's address.
 
+Before a page comes to the owner, an agent that can see the page meets a check itself: `unbrowse_challenge` shows the
+page as a picture (a path the node writes, at CSS-pixel size) with its text and `asks` — whether it still asks for a
+person — and takes one step the agent names: `click`, `drag`, `type`, `press`, `wait` or `done`. Every reply is the page
+again, so the agent's own model reads what its step did, and `asks` is the page's own answer, never a claim. What a
+picture cannot settle — a password, a one-time code — is the owner's, below.
+
 - Only the owner's window drives the page: the commands are `/owner/hands*`, behind the owner's token. An agent can
   only ask.
 - The owner's first click or key takes the page: agents' commands on that site wait until it's given back.

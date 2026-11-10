@@ -53,7 +53,7 @@ before it is a site's: generation may **propose** a shape from the walk (which
 step, which value is the caller's, which page to carry, which producer), the
 engine **applies** it to the same generic graph, and the **site verifies** it by
 replay. Generation at learn time only, never in the call path and never as
-per-site code; a wall stays the owner's. The full rule is in `CLAUDE.md`.
+per-site code; a wall is a problem to solve, not a boundary. The full rule is in `CLAUDE.md`.
 
 ## The pattern, learned the hard way
 

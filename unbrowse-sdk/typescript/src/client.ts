@@ -308,6 +308,30 @@ export class UnbrowseNode {
     return this.primitive("unbrowse_observe", { site: opts.site ?? "", session: opts.session ?? "", goal: opts.goal ?? "" });
   }
 
+  /**
+   * A page that asks for a person, met with your own eyes: `look` shows it as a picture (`image`, at `w` x `h` CSS
+   * pixels) with its text and `asks` (whether it still asks), and `click`, `drag`, `type`, `press`, `wait` or `done`
+   * take one step. Every reply is the page again, so you see what your step did; `asks` is the page's own answer.
+   */
+  async challenge(
+    action: "look" | "click" | "drag" | "type" | "press" | "wait" | "done",
+    opts: { url?: string; site?: string; session?: string; x?: number; y?: number; toX?: number; toY?: number; text?: string; key?: "Enter" | "Tab" | "Escape" | "Backspace"; ms?: number } = {},
+  ) {
+    return this.primitive("unbrowse_challenge", {
+      action,
+      url: opts.url ?? "",
+      site: opts.site ?? "",
+      session: opts.session ?? "",
+      x: opts.x,
+      y: opts.y,
+      to_x: opts.toX,
+      to_y: opts.toY,
+      text: opts.text,
+      key: opts.key,
+      ms: opts.ms,
+    });
+  }
+
   async inspect(routeId: string) {
     return this.primitive("unbrowse_inspect", { route_id: routeId });
   }
