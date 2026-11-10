@@ -112,8 +112,13 @@ impl ChromeFetch {
                     wreq::tls::AlpsProtocol::HTTP2,
                 ]));
             }
-            if std::env::var("UNBROWSE_TLS_DEBUG").is_ok() {
-                eprintln!("[tls] ech_grease={} alps={}", tls.enable_ech_grease, tls.alps_protocols.is_some());
+            // Chrome 155's signature algorithms, measured from the minting browser against `tls.peet.ws` (its `ja4_r`
+            // is `…_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601`), begin with the RSA-PSS-PSS trio. This
+            // TLS library has no value for those three (`SSL_SIGN_*` stops at RSA_PSS_RSAE, 0x0806) and its list
+            // parser rejects the name, so the set cannot be asked for here; every other part of the ClientHello
+            // already matches (ciphers, extension set and order, HTTP/2 settings and frame order).
+            if std::env::var("UNBROWSE_SIGALGS_DEBUG").is_ok() {
+                eprintln!("[tls] sigalgs={:?}", tls.sigalgs_list.as_deref());
             }
             emulation.tls_options = Some(tls);
         }
