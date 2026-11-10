@@ -64,9 +64,9 @@ class WorkflowSecurityTest(unittest.TestCase):
     def test_claude_secret_workflows_require_trusted_authors(self):
         claude = (ROOT / ".github/workflows/claude.yml").read_text()
         review = (ROOT / ".github/workflows/claude-review.yml").read_text()
-        self.assertIn("github.event.comment.author_association", claude)
-        self.assertIn("github.event.review.author_association", claude)
-        self.assertIn("github.event.issue.author_association", claude)
+        self.assertIn("github.ref == 'refs/heads/staging'", claude)
+        self.assertNotIn("pull_request_review_comment:", claude)
+        self.assertNotIn("issue_comment:", claude)
         self.assertIn("branches: [staging]", review)
         self.assertIn("persist-credentials: false", claude)
         self.assertIn("persist-credentials: false", review)
