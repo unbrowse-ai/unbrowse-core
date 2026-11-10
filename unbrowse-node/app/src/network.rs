@@ -380,11 +380,12 @@ fn spend(v: &BodyVoucher, seen: Option<u64>, room: U256) -> Result<(), String> {
 /// owes this server (`chain::covers`), that its epoch is this one or the last, that the key's cap can still pay it with
 /// the other bodies this server released to it that epoch, and that it hasn't paid for a body already. Then it is
 /// spent.
-pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id: FixedBytes<32>, content_id: &str, fee: U256) -> Result<(), String> {
+///
+/// `seen` is the epoch a witness stood behind for this release (`chain::witness_epoch`, read once by the caller), `None`
+/// when none did: it raised the floor every decision here is held to.
+pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id: FixedBytes<32>, content_id: &str, fee: U256, seen: Option<u64>) -> Result<(), String> {
     let d = chain.deployed()?;
     check_body_voucher(v, &d, entry_id, content_id, fee)?;
-    // The epoch a witness stands behind, read first: it raises the floor every decision below is held to (R8-CHAIN-2).
-    let seen = chain::witness_epoch(chain).await?;
     let floor = chain::epoch_floor()?;
     let now = chain::current_epoch(chain).await?;
     // A payer this server stopped serving (R3.22, R4.21, spec §76.2 items 5 and 9). *(client)*: a server isn't paid for
@@ -405,7 +406,8 @@ pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id
     chain::check_agent(chain, v.payer, v.agent).await?;
     // The voucher's window, against the one RPC's epoch and, whatever it says, against every epoch a witness stood
     // behind (R8-CHAIN-2): read just now (a contradiction refused above), and the floor kept across restarts.
-    voucher_open(v.epoch, now, seen, floor, crate::rpc::witnessed()?)?;
+    // With a second RPC named, a voucher needs a witnessed epoch now: asking more of a named witness, never less.
+    voucher_open(v.epoch, now, seen, floor, crate::rpc::second_url()?.is_some() || crate::rpc::chain_is_here())?;
     let room = chain::agent_room(chain, v.payer, v.agent, v.epoch).await?;
     // A deposit pays lines in the order they are claimed, so it must cover the stream's whole signed total and what
     // the payer's other streams owe this server, not this fee alone (issue #181).
@@ -439,8 +441,10 @@ static SERVED: Mutex<()> = Mutex::new(());
 /// line is kept against, so notes are dropped only once a witnessed epoch (`chain::seen_epoch`) puts them past their
 /// window, never on the one RPC's word (R7-CHAIN-2). Refused, and the body not released, when the books are full on a
 /// chain only one RPC can read (`reserve_served_with`), or the note can't be kept.
-pub fn reserve_served(server: Address, v: &BodyVoucher) -> Result<(), String> {
-    reserve_served_with(server, v, chain::seen_epoch(), crate::rpc::witnessed()?)
+/// `witnessed` is whether a witness stood behind a fresh head in this very release (`chain::witness_epoch` gave an
+/// epoch): only that lifts the bounds, never a second RPC merely named (R9-CHAIN-1).
+pub fn reserve_served(server: Address, v: &BodyVoucher, witnessed: bool) -> Result<(), String> {
+    reserve_served_with(server, v, chain::seen_epoch(), witnessed)
 }
 
 /// Whether a record kept for voucher epoch `epoch` is past its window by `seen`, the latest epoch a witness stood behind:
@@ -1049,7 +1053,7 @@ mod tests {
         assert_eq!(took, 2, "only the room there is");
         assert_eq!(served_notes().unwrap(), 3);
         assert_eq!(reserve_served_with(me, &v, None, false).unwrap_err(), chain::LEDGER_FULL, "pending releases fill the books");
-        assert!(chain::may_take_paid_lines_with(false).is_err(), "and the early check counts them too");
+        assert!(chain::may_take_paid_lines(false).is_err(), "and the early check counts them too");
         // The line of a body served comes later: it takes its note and is kept, full or not, and the count is unchanged.
         chain::owe(owed_line(&v, 3, 7), || take_served(me, v.payer, v.agent, v.entry_id)).unwrap();
         assert_eq!(served_notes().unwrap(), 2);

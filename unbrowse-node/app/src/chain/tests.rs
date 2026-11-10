@@ -1781,9 +1781,9 @@ async fn pays_and_claims(decimals: u8) {
     assert!(crate::network::accept_receipt(&chain, &server, &paid).await.is_err(), "a line for a body the node never served");
     let body = format!("sha256:{}", "ab".repeat(32));
     let fetch = crate::network::sign_body_voucher(&keys, 0, &domain(&d), owner_address(&keys).unwrap(), test_entry("route-r"), &body, d.fee_units(0.25), epoch).unwrap();
-    crate::network::reserve_served(owner_address(&keys).unwrap(), &fetch).unwrap();
+    crate::network::reserve_served(owner_address(&keys).unwrap(), &fetch, true).unwrap();
     assert!(crate::network::accept_receipt(&chain, &server, &paid).await.is_err(), "another node served that body");
-    crate::network::reserve_served(s_addr, &fetch).unwrap();
+    crate::network::reserve_served(s_addr, &fetch, true).unwrap();
     crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
     crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
     claim_owed(&chain, &server, ClaimWhen::Now).await.unwrap().expect("the served call is claimed");
@@ -2084,7 +2084,7 @@ async fn a_late_backstop_paid_by_a_tower_ends_the_refusal() {
     let me = owner_address(&keys).unwrap();
     let body = format!("sha256:{}", "ab".repeat(32));
     let ask = crate::network::sign_body_voucher(&keys, 0, &domain(&d), me, entry, &body, d.fee_units(0.25), now).unwrap();
-    let refused = crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25)).await.unwrap_err();
+    let refused = crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25), witness_epoch(&chain).await.unwrap()).await.unwrap_err();
     assert!(refused.contains("overdue"), "the backstop is late: {refused}");
     // The tower's claim, sent from a node that isn't this server.
     let tower = unbrowse_core::MemoryStore::default();
@@ -2093,7 +2093,7 @@ async fn a_late_backstop_paid_by_a_tower_ends_the_refusal() {
     let done = claim_for_others(&chain, &tower, vec![paid]).await.unwrap();
     assert_eq!(done.claimed.len(), 1, "the tower's claim paid the line");
     let ask = crate::network::sign_body_voucher(&keys, 0, &domain(&d), me, entry, &body, d.fee_units(0.25), now).unwrap();
-    crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25)).await.expect("a payer whose line was paid is served");
+    crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25), witness_epoch(&chain).await.unwrap()).await.expect("a payer whose line was paid is served");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -3017,8 +3017,8 @@ fn a_server_claims_early_when_a_payers_headroom_falls_below_what_it_is_owed() {
 /// word reads them spent; a line already claimed stays claimed.
 #[test]
 fn a_claim_proven_on_one_rpc_is_never_taken_as_paid() {
-    assert!(!crate::rpc::witnessed_of(false, false), "one RPC on a chain over the network witnesses nothing");
-    assert!(crate::rpc::witnessed_of(true, false) && crate::rpc::witnessed_of(false, true), "a chain here, or a second RPC, does");
+    assert!(!crate::anchor::Witness::One.agrees(), "one RPC on a chain over the network witnesses nothing");
+    assert!(crate::anchor::Witness::Here.agrees() && crate::anchor::Witness::Second.agrees(), "a chain here, or a second RPC standing behind the head, does");
     let mut lines = vec![line(4.0, true, false), line(3.0, true, false)];
     mark_lines(&mut lines, &[0, 1], false);
     assert!(lines.iter().all(|r| !r.claimed && r.unwitnessed), "claimed on one RPC's word: unwitnessed, not claimed");
@@ -3064,8 +3064,8 @@ async fn a_revoke_owed_is_cleared_only_by_a_witnessed_grant_read() {
     };
     let (settlement, payer, agent) = (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3));
     // The first lies: revoked. The honest second reads the grant still paid.
-    let (first, _) = scripted_rpc(vec![ok(&block), ok(&grant(5, true))]).await;
-    let (second, _) = scripted_rpc(vec![ok(&grant(5, false))]).await;
+    let (first, _) = scripted_rpc(vec![ok("\"0x539\""), ok(&block), ok(&grant(5, true))]).await;
+    let (second, _) = scripted_rpc(vec![ok(&block), ok(&block), ok(&grant(5, false))]).await;
     let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
     store::save_settings(&store::Settings { check_rpc: Some(second.to_string()), ..store::Settings::default() }).unwrap();
     let p = ProviderBuilder::new().connect_http(first.clone());
@@ -3075,8 +3075,8 @@ async fn a_revoke_owed_is_cleared_only_by_a_witnessed_grant_read() {
     assert!(crate::rpc::halted().is_some(), "and writes stop");
     crate::rpc::unhalt();
     // Both read it revoked: settled.
-    let (first, _) = scripted_rpc(vec![ok(&block), ok(&grant(5, true))]).await;
-    let (second, _) = scripted_rpc(vec![ok(&grant(5, true))]).await;
+    let (first, _) = scripted_rpc(vec![ok("\"0x539\""), ok(&block), ok(&grant(5, true))]).await;
+    let (second, _) = scripted_rpc(vec![ok(&block), ok(&block), ok(&grant(5, true))]).await;
     let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
     store::save_settings(&store::Settings { check_rpc: Some(second.to_string()), ..store::Settings::default() }).unwrap();
     let p = ProviderBuilder::new().connect_http(first.clone());

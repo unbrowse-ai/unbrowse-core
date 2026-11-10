@@ -24,6 +24,17 @@ use serde::{Deserialize, Serialize};
 /// The most headers one link walks: a new head farther than this from the last checkpoint starts a new run, and the
 /// gap is never anchored. About an hour of Arc's blocks.
 pub const MAX_LINK: u64 = 10_000;
+/// How far, in blocks, the second RPC's own finalized head may be from the first's for the second to stand behind the
+/// first's head now (R9-CHAIN-1): two honest RPCs of one chain see finality within a few blocks of each other, so a
+/// first naming a head further back than this is stale or lying, and one further ahead is a second that lags.
+pub const HEAD_SKEW: u64 = 64;
+
+/// Whether the first RPC's finalized head `first` is the head a second RPC whose own finalized head is `second` stands
+/// behind now: within `HEAD_SKEW` of it, either way.
+pub fn fresh_for_second(first: u64, second: u64) -> bool {
+    first.abs_diff(second) <= HEAD_SKEW
+}
+
 /// The most checkpoints kept: the oldest go first. At a checkpoint a pass, several days of them.
 pub const MAX_CHECKPOINTS: usize = 8_192;
 
@@ -214,12 +225,22 @@ pub async fn advance(chain_id: u64) -> Result<Followed, String> {
         return Err(why);
     }
     let witness = match crate::rpc::second_url()? {
-        Some(_) => match crate::rpc::second_agrees_on_block(number, hash).await {
-            Ok(()) => Some(Witness::Second),
-            // A second RPC behind, or not answering, is no witness: the node doesn't follow the chain on the first's
-            // word alone while a second is named. One that disagrees has stopped every write.
-            Err(e) if e.contains("hasn't reached") || e.contains("didn't answer") => None,
-            Err(e) => return Err(e),
+        // The second stands behind the head only as its own: its finalized head within `HEAD_SKEW` of the first's,
+        // and the first's block there by the same hash (R9-CHAIN-1). A first that names an old finalized block, which
+        // an honest second still has, is no head a witness stands behind now.
+        Some(_) => match crate::rpc::second_finalized().await {
+            Ok(theirs) if fresh_for_second(number, theirs) => match crate::rpc::second_agrees_on_block(number, hash).await {
+                Ok(()) => Some(Witness::Second),
+                // A second RPC behind, or not answering, is no witness: the node doesn't follow the chain on the first's
+                // word alone while a second is named. One that disagrees has stopped every write.
+                Err(e) if e.contains("hasn't reached") || e.contains("didn't answer") => None,
+                Err(e) => return Err(e),
+            },
+            Ok(theirs) => {
+                crate::store::tell_once(&crate::chain::dir().join("heads-apart"), &format!("The node's RPC says the chain is final to block {number} and the second RPC to block {theirs}: more than {HEAD_SKEW} blocks apart, so neither is taken as the chain's head and the node waits (writes, and every reading that needs a witness). One of the two is stale or lying."));
+                None
+            }
+            Err(_) => None,
         },
         None if crate::rpc::chain_is_here() => Some(Witness::Here),
         None => Some(Witness::One),
