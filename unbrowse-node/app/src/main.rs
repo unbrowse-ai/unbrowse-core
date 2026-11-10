@@ -14,6 +14,7 @@ mod browse;
 mod browsers;
 mod build_config;
 mod chain;
+mod checkout;
 mod commands;
 mod bounty;
 mod erc8004;
