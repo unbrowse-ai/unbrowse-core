@@ -767,7 +767,15 @@ impl RouteClient {
             let like = like.filter(|_| !graph.steps.last().is_some_and(|s| s.reads_page));
             let asked: Vec<&str> = inputs.values().map(String::as_str).collect();
             let (answer, read) = crate::page::answer_like(body, &run.target.url, like, &asked);
-            if let Some(why) = read.then(|| crate::page::a_check_not_the_page(&answer, &asked)).flatten() {
+            // A page that says nothing now is the site's answer to a value it found nothing for, when the page the
+            // route was learned on said something: usatoday's nonsense query answers a 22-character "search -
+            // usatoday.com", and the route's own page read (its walks' HTML) is a page of results. A walk that met a
+            // block page never had such a page, so the check still refuses it at learn time.
+            let walked_said = graph.page_html.as_deref().is_some_and(|h| {
+                let page = crate::page::read(h, &run.target.url);
+                page["links"].as_array().map_or(0, Vec::len) > 0 || page["text"].as_str().map_or(0, str::len) > 200
+            });
+            if let Some(why) = read.then(|| crate::page::a_check_not_the_page(&answer, &asked)).flatten().filter(|_| !walked_said) {
                 return (Err(ReplayError::NotAnAnswer { status: run.target.status, why, challenge: true }), ledger);
             }
             // A page served as 404 that said back what was asked (`answer::found_nothing`) says so beside what it shows.
