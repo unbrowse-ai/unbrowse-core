@@ -130,6 +130,8 @@ module coins {
   /// A stake whose sale would return at most this much UNB (2 units, 20,000 UNB) is dust (`dust_stake_never_takes_the_holders_pot`).
   pure val DUST_UNB = 2
   /// USDC units per UNB unit, read from UNB's pool (a constant here).
+  /// UNB's opening price in the swap pool, USDC units per UNB unit. Scenario arithmetic that has no world to read
+  /// uses it; the rules read the pool (`unbSpot`, `swapOut`).
   pure val UNB_PRICE = 1
   pure val BG_PAYOUT = 30
   pure val BG_RECORD = 100
@@ -175,11 +177,14 @@ module coins {
   pure val UNB0: str -> int = Map(
     "L" -> 300, "P" -> 3000, "U" -> 9000, "S" -> 300, "A1" -> 12000, "A2" -> 300, "A3" -> 300,
     "platform" -> 0, "burned" -> 0, "bounties" -> 0, "stakes" -> 0, "swap" -> 100000)
-  /// "swap" is UNB's pool against USDC (FETCH_BUYS), at UNB_PRICE.
+  /// "swap" is UNB's pool against USDC: constant product, opening with SWAP_USDC0 USDC against its 100,000 UNB, so UNB
+  /// opens at UNB_PRICE and its price moves with every fetch (a buy) and every trade in it (10 Nov 2026; it was a
+  /// fixed rate before).
+  pure val SWAP_USDC0 = 100000
   pure val TOTAL_UNB = 125200
   pure val ATTACKER_UNB0 = 12600
   pure val USDC_EACH = 100000
-  pure val TOTAL_USDC = 700000
+  pure val TOTAL_USDC = 800000
   pure val ATTACKER_USDC0 = 300000
 
   // ───────────────────────────────────────────── state
@@ -548,6 +553,13 @@ module coins {
     }
   }
 
+  /// The swap pool: UNB out for `usdcIn` USDC in, at constant product, floored.
+  def swapOut(w: World, usdcIn: int): int = w.unb.get("swap") * usdcIn / (w.usdc.get("swap") + usdcIn)
+  /// USDC out for `unbIn` UNB in.
+  def swapBack(w: World, unbIn: int): int = w.usdc.get("swap") * unbIn / (w.unb.get("swap") + unbIn)
+  /// UNB's worth of `usdc` at the pool's price now, with no price impact, and the reverse.
+  def unbSpot(w: World, usdc: int): int = usdc * w.unb.get("swap") / max(1, w.usdc.get("swap"))
+  def usdcSpot(w: World, unb: int): int = unb * w.usdc.get("swap") / max(1, w.unb.get("swap"))
   /// One claimed batch of `n` detail lines by `payer` on entry `e`, served by `server` (R3.14, R4.1, R6.8, R6.9, R8.2,
   /// R8.3). A failed line inside the free-failure cap pays nothing and marks the payer's latest call failed.
   def payLines(s: Sys, payer: str, e: str, server: str, n: int): Sys = {
@@ -579,7 +591,7 @@ module coins {
       val NONE: Dist = { w: wPre, paid: Set(), none: true, toHolders: 0 }
       val pay = if (FETCH_PAYS and coin0.launched) distributeOver(wPre, k, n * c, route_coin_supply) else NONE
       val toBuy = n * c - pay.toHolders
-      val unbIn = toBuy / UNB_PRICE
+      val unbIn = swapOut(pay.w, toBuy)
       val wSwap = { ...pay.w, usdc: pay.w.usdc.setBy("swap", x => x + toBuy) }
       val cbuy = curveBuy(wSwap, "swap", payer, k, unbIn, snipeTax(coin0, w.time))
       val pbuy = poolBuy(wSwap, "swap", payer, k, unbIn)
@@ -663,7 +675,7 @@ module coins {
   val world0: World = {
     time: 0,
     unb: UNB0,
-    usdc: USDC_ACCOUNTS.mapBy(x => if (WALLETS.contains(x)) USDC_EACH else 0),
+    usdc: USDC_ACCOUNTS.mapBy(x => if (WALLETS.contains(x)) USDC_EACH else if (x == "swap") SWAP_USDC0 else 0),
     entries: CONTENTS.mapBy(e => if (e == "b1") listedBy(e, "L", 100, 0) else if (e == "b3") listedBy(e, "S", 100, 0) else unlisted(e)),
     coins: KEYS.mapBy(_ => NO_COIN),
     bal: KEYS.mapBy(_ => COIN_HOLDERS.mapBy(_ => 0)),
@@ -1089,7 +1101,7 @@ module coins {
     val total = es.fold(0, (a, e) => a + bountyUsdc(w0, b, e))
     es.fold({ w: w0, used: 0, blocked: false, steered: false, costAbove: false, grant: 0 }, (acc, e) => {
       val u = bountyUsdc(w0, b, e)
-      val share = min(b.amount * u / total, u * USE_MATCH / BPS / UNB_PRICE)
+      val share = min(b.amount * u / total, unbSpot(w0, u * USE_MATCH / BPS))
       val lister = w0.entries.get(e).lister
       val r = bountyBuy(acc.w, i, e, share)
       if (share == 0 or not(r.ok)) { ...acc, blocked: true }
@@ -1171,6 +1183,24 @@ module coins {
   }
 
   /// The attacker moves coins or UNB between its identities: every coin is a plain ERC-20 (`build.oz-erc20`).
+  /// An honest wallet trades in UNB's pool, so UNB's price moves both ways in the random runs. (Attackers don't: the
+  /// profit invariants count their UNB and their USDC apart.)
+  action swapTrade = {
+    nondet x = HONEST.oneOf()
+    nondet amt = Set(300, 3000, 30000).oneOf()
+    nondet buyUnb = Set(true, false).oneOf()
+    val out = if (buyUnb) swapOut(world, amt) else swapBack(world, amt)
+    all {
+      out > 0, if (buyUnb) world.usdc.get(x) >= amt else world.unb.get(x) >= amt,
+      unchangedGhost(
+        if (buyUnb) { ...world, usdc: world.usdc.setBy(x, v => v - amt).setBy("swap", v => v + amt),
+                               unb: world.unb.setBy(x, v => v + out).setBy("swap", v => v - out) }
+        else { ...world, unb: world.unb.setBy(x, v => v - amt).setBy("swap", v => v + amt),
+                         usdc: world.usdc.setBy(x, v => v + out).setBy("swap", v => v - out) },
+        { ...NO_ACT, kind: "swap", who: x, n: amt, note: if (buyUnb) "buy" else "sell" }),
+    }
+  }
+
   action transfer = {
     nondet a = ATTACKERS.oneOf()
     nondet b = ATTACKERS.exclude(Set(a)).oneOf()
@@ -1241,7 +1271,7 @@ module coins {
     stake, stake, stake, requestUnstake, withdraw, claimEarnings,
     pay, pay, pay, pay, qualify, qualify, postBounty, postBounty, approve, approve, approve,
     tick, tick, tick, breakNow, scheduleBreak, transfer, transfer, equivocate, proveFraud, seed,
-    giveFeedback, giveFeedback, sybilFeedback, settle, settle, optOut,
+    giveFeedback, giveFeedback, sybilFeedback, settle, settle, optOut, swapTrade, swapTrade,
   }
 
   // ───────────────────────────────────────────── invariants
@@ -1254,6 +1284,11 @@ module coins {
     and world.unb.get("stakes") == world.dustUnb + KEYS.fold(0, (a, k) => a + WALLETS.fold(0, (b, x) => b + posOf(world, k, x).owedUnb))
     and world.unb.get("bounties") == world.bounties.foldl(0, (a, b) =>
       if (b.state == "open") a + b.amount else a)
+
+  /// UNB's pool never loses: the product of its reserves never falls below its opening, and neither reserve empties.
+  val the_swap_pool_never_loses =
+    world.unb.get("swap") * world.usdc.get("swap") >= UNB0.get("swap") * SWAP_USDC0
+    and world.unb.get("swap") > 0 and world.usdc.get("swap") > 0
 
   /// USDC is conserved, and the stakes contract holds exactly what it owes holders plus its rounding dust (`coin.claims`).
   val usdc_is_conserved =
@@ -1446,7 +1481,7 @@ module coins {
 
   /// The invariants every switch is expected to hold.
   val all_invariants = and {
-    unb_is_conserved, usdc_is_conserved, coin_supply_is_fixed, no_holder_paid_without_checked_stake,
+    unb_is_conserved, usdc_is_conserved, the_swap_pool_never_loses, coin_supply_is_fixed, no_holder_paid_without_checked_stake,
     the_split_adds_up_to_the_fee, the_lp_lock_is_never_withdrawn, an_exact_copy_never_launches_a_second_coin,
     a_snipe_pays_its_tax, every_curve_can_pay_its_holders, no_attacker_nets_usdc_beyond_honest_calls,
     security_never_exceeds_its_backing, sybil_feedback_never_beats_paying, a_sale_never_raises_rank,
@@ -1861,10 +1896,10 @@ module coins {
       coinValue: sellValue(w3.coins.get("b1n"), held) }
   }
   val wash_or_buy_report = { wash: washOrBuy(true), buy: washOrBuy(false) }
-  /// The wash ends with the same coins as the buy and loses far more for them: it also pays the site, the platform
+  /// The wash ends with no more coins than the buy (fewer, since its USDC moves UNB's price) and loses far more for them: it also pays the site, the platform
   /// and the burn. What it buys beyond the coins is weight, a paid record, which lifts rank by less than half.
   run n_a_wash_costs_far_more_than_buying_the_coin = init.expect(
-    wash_or_buy_report.wash.coinValue == wash_or_buy_report.buy.coinValue
+    wash_or_buy_report.wash.coinValue <= wash_or_buy_report.buy.coinValue and wash_or_buy_report.wash.coinValue > 0
     and wash_or_buy_report.wash.usdcSpent - wash_or_buy_report.wash.coinValue * UNB_PRICE
       > 10 * (wash_or_buy_report.buy.unbSpent - wash_or_buy_report.buy.coinValue) * UNB_PRICE
     and wash_or_buy_report.wash.rank < wash_or_buy_report.buy.rank + wash_or_buy_report.buy.rank / 2)
@@ -2035,10 +2070,10 @@ module coins {
   // ───────── fifth round: the pick (`rank.pick`), and buying rank on a working copy
   // (scenarios only: the pick is a client rule, so no random action takes it)
 
-  /// A wallet's worth: USDC held and owed, UNB, and what its coins of b1 and b1n would sell for now (UNB_PRICE is 1).
+  /// A wallet's worth: USDC held and owed, UNB, and what its coins of b1 and b1n would sell for now, at the swap pool's price.
   def worth(w: World, x: str): int =
-    w.usdc.get(x) + owedOn(w, "b1", x) + owedOn(w, "b1n", x) + w.unb.get(x) * UNB_PRICE
-    + (sellValue(w.coins.get("b1"), coinsOf(w, "b1", x)) + sellValue(w.coins.get("b1n"), coinsOf(w, "b1n", x))) * UNB_PRICE
+    w.usdc.get(x) + owedOn(w, "b1", x) + owedOn(w, "b1n", x)
+    + usdcSpot(w, w.unb.get(x) + sellValue(w.coins.get("b1"), coinsOf(w, "b1", x)) + sellValue(w.coins.get("b1n"), coinsOf(w, "b1n", x)))
   /// The pick: of `lines` paid lines for the route, b1n gets its share by rank now and b1 the rest.
   def pickedForCopy(w: World, lines: int): int = {
     val a = security(w, "b1")
@@ -2075,11 +2110,14 @@ module coins {
     copy10000: copyWorld(1, 10000, 16), back10000: copyWorld(2, 10000, 16),
   }
   pure val PICK_DESIGN = NO_WEIGHT and FETCH_PAYS and FETCH_STAKES
-  /// With a tenth of the lister's stake, the same, or three times it, backing the original pays its backer more than
-  /// copying the route does, and the lister gains from the backer where it loses to the copier.
+  /// With the lister's stake or three times it, backing the original pays its backer more than copying the route
+  /// does, and the lister gains from the backer where it loses to the copier. With a tenth of it the copier comes out
+  /// ahead only by what it earns serving its own lines (the server's share, 5 a line). Worth is read against A1 doing
+  /// nothing, since the UNB it holds gains as use lifts UNB's price.
   run n_backing_a_working_route_pays_more_than_copying_it = init.expect(
-    PICK_DESIGN implies (pick_report.back30.a1 > pick_report.copy30.a1 and pick_report.back300.a1 > pick_report.copy300.a1
-      and pick_report.back1000.a1 > pick_report.copy1000.a1
+    PICK_DESIGN implies (pick_report.back300.a1 > pick_report.copy300.a1 and pick_report.back1000.a1 > pick_report.copy1000.a1
+      and pick_report.back30.a1 > pick_report.copy30.a1 - pick_report.copy30.copyLines * (100 * fees_server / BPS)
+      and pick_report.back30.a1 > pick_report.none.a1 and pick_report.copy30.a1 > pick_report.none.a1
       and pick_report.back300.lister > pick_report.none.lister and pick_report.copy300.lister < pick_report.none.lister))
   /// The pick follows rank, so a copy's share of the lines grows with what its lister locks.
   run n_the_pick_gives_a_copy_the_share_its_rank_buys = init.expect(
@@ -2091,6 +2129,30 @@ module coins {
   run n_open_a_copy_with_thirty_times_the_stake_beats_backing = init.expect(
     PICK_DESIGN implies (pick_report.copy10000.a1 > pick_report.back10000.a1
       and pick_report.copy10000.lister * 8 < pick_report.none.lister))
+
+  // ───────── sixth round: UNB's price is the swap pool's
+
+  def scSwapBuy(w: World, x: str, usdc: int): World = {
+    val out = swapOut(w, usdc)
+    { ...w, usdc: w.usdc.setBy(x, v => v - usdc).setBy("swap", v => v + usdc), unb: w.unb.setBy(x, v => v + out).setBy("swap", v => v - out) }
+  }
+  /// Use and UNB's price: nBase, then 100 paid lines on b1 by P; or S first buys 50,000 USDC of UNB, then the same lines.
+  val unb_price_report = {
+    val w0 = scTick(nBase, 10)
+    val w1 = scPayN(w0, "P", "b1", "L", 100)
+    val wDear = scSwapBuy(w0, "S", 50000)
+    val w2 = scPayN(wDear, "P", "b1", "L", 100)
+    { price0: usdcSpot(w0, 1000000), priceAfterUse: usdcSpot(w1, 1000000), priceDear: usdcSpot(wDear, 1000000),
+      coins: coinsOf(w1, "b1", "P") - coinsOf(w0, "b1", "P"), coinsDear: coinsOf(w2, "b1", "P") - coinsOf(wDear, "b1", "P"),
+      rank: nRank(w1, "b1"), rankDear: nRank(w2, "b1") }
+  }
+  /// Every fetch buys UNB, so use lifts UNB's price; and when UNB is dearer the same fee buys less of the coin and
+  /// lifts rank by less.
+  run n_use_lifts_unb_and_a_dearer_unb_buys_less_coin = init.expect(
+    FETCH_BUYS implies (unb_price_report.priceAfterUse > unb_price_report.price0
+      and unb_price_report.priceDear > unb_price_report.priceAfterUse
+      and unb_price_report.coinsDear < unb_price_report.coins and unb_price_report.coinsDear > 0
+      and unb_price_report.rankDear < unb_price_report.rank))
 }
 
 // ───────────────────────────────────────────── the chosen design, and each open choice switched
