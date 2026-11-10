@@ -56,15 +56,9 @@ token of the key the node made on its first run; the owner makes another with `u
 app (Money, Add agent).
 """
 
+# No env the skill asks for: an add-on takes its own agent token from its plugin config (`agentToken`), never a token
+# the whole process holds (32f47d9c).
 OPENCLAW_META = """homepage: https://unbrowse.ai
-metadata:
-  {
-    "openclaw":
-      {
-        "requires": { "env": ["UNBROWSE_AGENT_TOKEN"] },
-        "primaryEnv": "UNBROWSE_AGENT_TOKEN",
-      },
-  }
 """
 
 HERMES_META = """version: 0.1.0

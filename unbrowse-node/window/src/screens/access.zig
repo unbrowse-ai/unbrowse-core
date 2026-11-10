@@ -18,15 +18,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         h.end();
     }
     const port = a.port();
-    const example = c.print(
-        \\# Claude Code, with the token from the agent's key:
-        \\claude mcp add --transport http unbrowse http://127.0.0.1:{d}/mcp --header "Authorization: Bearer $UNBROWSE_AGENT_TOKEN"
-        \\
-        \\# Any agent, or a script:
-        \\unb do search Hacker News stories --url "https://hn.algolia.com/?q=rust"
-        \\unb do search Hacker News stories q=tauri
-        \\unb search hn stories
-    , .{port});
+    const example = c.print(example_fmt, .{port});
     // The keys themselves, with what each spent today: add one, or revoke one.
     wallet.keys(a, c);
     const p = look.panel(c, "How an agent connects", c.print("127.0.0.1:{d}", .{port}));
@@ -41,6 +33,26 @@ pub fn view(a: *App, c: *ui.Context) void {
         a.toaster.push(.{ .status = .success, .title = "Copied", .duration = 2 });
         a.cheer();
     }
+}
+
+/// How an agent connects, for the screen to show and copy: Claude Code starts `unb mcp`, which signs each request with
+/// the token, so no example hands the token to an HTTP MCP client (which would send it to whatever answers there).
+pub const example_fmt =
+    \\# Claude Code, with the token from the agent's key:
+    \\claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:{d} --env UNBROWSE_AGENT_TOKEN="$UNBROWSE_AGENT_TOKEN" -- unb mcp
+    \\
+    \\# Any agent, or a script:
+    \\unb do search Hacker News stories --url "https://hn.algolia.com/?q=rust"
+    \\unb do search Hacker News stories q=tauri
+    \\unb search hn stories
+;
+
+test "the window's example never hands an MCP client a bearer token" {
+    var buf: [1024]u8 = undefined;
+    const shown = try std.fmt.bufPrint(&buf, example_fmt, .{7788});
+    try std.testing.expect(std.mem.indexOf(u8, shown, "Bearer") == null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "--transport") == null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "-- unb mcp") != null);
 }
 
 /// The example requests typing themselves out once the screen opens, 120 characters a second with a block caret, as

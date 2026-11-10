@@ -1053,9 +1053,9 @@ pub struct Settings {
     pub keep_card_codes: bool,
     /// Whether the node takes an agent's or the owner's token sent as a plain bearer token, from a client that doesn't
     /// sign its requests (`api/signed.rs`). A bearer token goes to whatever answers at the node's address, so a process
-    /// that took the port, or relays it, keeps the token. Off for a new install; on for a node upgraded from a release
-    /// before signed requests, whose agents were set up to send it (settings version 3), until the owner turns it off
-    /// (`unbrowse agent bearer off`).
+    /// that took the port, or relays it, keeps the token. Off for every node, new or upgraded (settings version 4 turns
+    /// off what a version-3 build turned on unasked), until the owner turns it on, asked first (`unbrowse agent bearer
+    /// on`). An agent still set up to send one is told how to sign instead (`BEARER_OFF`).
     #[serde(default)]
     pub accept_bearer: bool,
 }

@@ -21,6 +21,10 @@ export const NEW_ISSUES_PER_SIGNER_PER_DAY = 5;
 /** The old name of `PER_SIGNER_PER_DAY`, from when the limit was keyed on the sender's install id. */
 export const PER_INSTALL_PER_DAY = PER_SIGNER_PER_DAY;
 export const NEW_ISSUES_PER_DAY = 30;
+/** While REPORTS_ACCEPT_UNSIGNED=1 lets reports in that no node signed, all of them together, a day: far below one
+ * signer's limits, since none of them names who sent it. */
+export const UNSIGNED_PER_DAY = 5;
+export const UNSIGNED_NEW_ISSUES_PER_DAY = 1;
 export const COMMENTS_PER_DAY = 100;
 
 const OSES = ["macos", "linux", "windows", "other"];

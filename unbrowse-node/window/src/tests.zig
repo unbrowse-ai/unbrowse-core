@@ -19,6 +19,7 @@ test {
     _ = @import("png.zig");
     _ = @import("hands.zig");
     _ = @import("screens/lanes.zig");
+    _ = @import("screens/access.zig");
 }
 
 const canned = .{

@@ -1,7 +1,7 @@
 // Requests signed with a token, never carrying it (`unbrowse_core::signed` on the node).
 //
 // The client names its token by its key (`tokenKey`) and signs each request with an HMAC-SHA256 keyed by the token over
-// the method, the request target (path and query, as sent), a SHA-256 of the body, the time and a fresh nonce. The node
+// the method, the authority it goes to (host and port), the request target (path and query, as sent), a SHA-256 of the body, the time and a fresh nonce. The node
 // checks it and takes each nonce once. A process that took the node's address, or relays it, gets one request it can't
 // send again and no token. The node signs its answer over the status, a SHA-256 of the body and the request's nonce,
 // and each event of a stream with its place in it, so an answer of anyone else's is never used.
@@ -29,8 +29,9 @@ export async function bodyHash(body: Uint8Array): Promise<string> {
 /** What stands for the body hash in the signature on an event stream's answer. */
 export const STREAM = "event-stream";
 
-export async function requestMac(token: string, method: string, target: string, body: Uint8Array, time: number, nonce: string): Promise<string> {
-  return hmac(token, ["unbrowse/request/v1", method.toUpperCase(), target, await bodyHash(body), String(time), nonce]);
+/** `authority` is the host and port the request goes to (`addressOf`): signed for one, it verifies at no other. */
+export async function requestMac(token: string, method: string, authority: string, target: string, body: Uint8Array, time: number, nonce: string): Promise<string> {
+  return hmac(token, ["unbrowse/request/v2", method.toUpperCase(), authority.toLowerCase(), target, await bodyHash(body), String(time), nonce]);
 }
 
 export async function replyMac(token: string, status: number, hash: string, nonce: string): Promise<string> {
@@ -52,7 +53,8 @@ export function sameHex(a: string, b: string): boolean {
 }
 
 /** The headers that sign a request, and the nonce its answer is signed over. */
-export async function signRequest(token: string, method: string, target: string, body: Uint8Array): Promise<{ headers: Record<string, string>; nonce: string }> {
+export async function signRequest(token: string, method: string, url: string, body: Uint8Array): Promise<{ headers: Record<string, string>; nonce: string }> {
+  const { authority, target } = addressOf(url);
   const nonce = hex(globalThis.crypto.getRandomValues(new Uint8Array(16)));
   const time = Math.floor(Date.now() / 1000);
   return {
@@ -61,7 +63,7 @@ export async function signRequest(token: string, method: string, target: string,
       "x-unbrowse-key": tokenKey(token),
       "x-unbrowse-time": String(time),
       "x-unbrowse-nonce": nonce,
-      "x-unbrowse-signature": await requestMac(token, method, target, body, time, nonce),
+      "x-unbrowse-signature": await requestMac(token, method, authority, target, body, time, nonce),
     },
   };
 }
@@ -72,9 +74,11 @@ export async function answerIsTheNodes(token: string, status: number, headers: H
   return !!theirs && sameHex(await replyMac(token, status, hash, nonce), theirs);
 }
 
-/** The path and query a request to `url` sends, which is what it is signed over. */
-export function targetOf(url: string): string {
+/** What a request to `url` is signed over: the authority it goes to (`host:port`, lower case, the port always written)
+ * and the path and query it sends. */
+export function addressOf(url: string): { authority: string; target: string } {
   const base = (globalThis as { location?: { href?: string } }).location?.href ?? "http://localhost/";
   const u = new URL(url, base);
-  return u.pathname + u.search;
+  const port = u.port || (u.protocol === "https:" ? "443" : "80");
+  return { authority: `${u.hostname.toLowerCase()}:${port}`, target: u.pathname + u.search };
 }

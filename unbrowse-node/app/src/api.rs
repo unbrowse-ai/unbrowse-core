@@ -794,6 +794,8 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         // Every route's token comes through one door: a signed request, checked and answered signed (`signed.rs`).
         .layer(axum::middleware::from_fn_with_state(door.clone(), signed::signed_door))
         .layer(axum::middleware::from_fn_with_state(port, own_host_only));
+    // A request a node before this one took is never taken again, inside its window, by this one.
+    signed::restore_nonces();
     // A node an update just started may find the port still held by the one it replaced, for a moment.
     let mut tries = if update::handed_over() { 30 } else { 1 };
     let listener = loop {
