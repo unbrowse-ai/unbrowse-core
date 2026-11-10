@@ -194,29 +194,13 @@ pub fn browser_may_reach(ip: IpAddr) -> Result<(), String> {
     Ok(())
 }
 
-/// The IPv4 address an IPv6 address carries, or the address itself when it carries none: IPv4-mapped (`::ffff:a.b.c.d`),
-/// IPv4-compatible (`::a.b.c.d`), the well-known NAT64 prefix (`64:ff9b::/96`), 6to4 (`2002:aabb:ccdd::/48`) and Teredo
-/// (`2001:0::/32`, client address inverted in the last 32 bits). `::` and `::1` stay themselves.
+/// The IPv4 address an IPv6 address carries, or the address itself when it carries none: one rule for every caller
+/// ([`agent_browser_core::intercept::embedded_ipv4`]), so a wrapping can't move an address from one class to another.
 fn carried(ip: IpAddr) -> IpAddr {
-    let IpAddr::V6(v6) = ip else { return ip };
-    if v6.is_loopback() || v6.is_unspecified() {
-        return ip;
+    match ip {
+        IpAddr::V6(v6) => agent_browser_core::intercept::embedded_ipv4(v6).map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
     }
-    let s = v6.segments();
-    let o = v6.octets();
-    let last = std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]);
-    let mapped_or_compatible = s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0);
-    let nat64 = s[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
-    let v4 = if mapped_or_compatible || nat64 {
-        last
-    } else if s[0] == 0x2002 {
-        std::net::Ipv4Addr::new(o[2], o[3], o[4], o[5])
-    } else if s[0] == 0x2001 && s[1] == 0 {
-        std::net::Ipv4Addr::from(!u32::from(last))
-    } else {
-        return ip;
-    };
-    IpAddr::V4(v4)
 }
 
 /// Whether `ip` is this machine: loopback, unspecified, "this network", or an address one of its interfaces holds.

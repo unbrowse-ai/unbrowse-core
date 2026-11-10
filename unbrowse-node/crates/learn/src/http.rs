@@ -24,6 +24,8 @@ pub struct ChromeFetch {
     hints: Option<ClientHints>,
     /// Whose rule every request, hop and answer is held to.
     egress: crate::egress::Egress,
+    /// The latest a request may still be answering: none starts after it, and one under way is cut at it.
+    until: Option<std::time::Instant>,
 }
 
 /// The low-entropy client hints Chrome sends on every request, as the minting browser reported them
@@ -136,7 +138,7 @@ impl ChromeFetch {
             None => builder,
         };
         let client = builder.build().map_err(|e| ReplayError::BadUrl(e.to_string()))?;
-        Ok(Self { client, rt, user_agent: None, hints: None, egress })
+        Ok(Self { client, rt, user_agent: None, hints: None, egress, until: None })
     }
 
 }
@@ -172,6 +174,12 @@ impl ChromeFetch {
     pub fn with_client_hints(mut self, hints: Option<ClientHints>) -> Self {
         self.hints = hints;
         self
+    }
+
+    /// Holds every request after this to `deadline`, connection to last byte, every redirect hop included: a request
+    /// past it is never sent, and one under way is cut there.
+    pub fn until(&mut self, deadline: Option<std::time::Instant>) {
+        self.until = deadline;
     }
 }
 
@@ -321,8 +329,13 @@ impl ChromeFetch {
         if let Some(body) = &req.body {
             builder = builder.body(body.clone());
         }
-        // Someone else's route waits a bounded time for its answer, connection to last byte (`egress::FOREIGN_TIMEOUT`).
-        if let Some(t) = self.egress.timeout() {
+        // Someone else's route waits a bounded time for its answer, connection to last byte (`egress::FOREIGN_TIMEOUT`),
+        // and a request held to a deadline waits no later than it.
+        let left = self.until.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        if left.is_some_and(|l| l.is_zero()) {
+            return Err(ReplayError::Refused("the time this request was given is up: nothing was sent".into()));
+        }
+        if let Some(t) = [self.egress.timeout(), left].into_iter().flatten().min() {
             builder = builder.timeout(t);
         }
         // What goes on the wire, by name only: values carry the session and stay out of logs.
