@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { assertDownloadedDigest } from './postinstall.js';
+import { assertPackageBinaryDigest } from './postinstall.js';
 
-test('browser_postinstall_refuses_checksum_mismatch', () => {
+test('postinstall_trusts_the_hash_the_package_carries', () => {
   const bytes = Buffer.from('verified browser binary');
   const digest = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(assertDownloadedDigest(bytes, digest), digest);
-  assert.throws(() => assertDownloadedDigest(Buffer.from('different bytes'), digest), /Refused: its SHA-256/);
-  assert.throws(() => assertDownloadedDigest(bytes, ''), /no valid SHA-256/);
+  const packageMetadata = { unbrowseBrowserSha256: digest, releaseChecksum: '0'.repeat(64) };
+  assert.equal(assertPackageBinaryDigest(bytes, packageMetadata), digest);
+  assert.throws(() => assertPackageBinaryDigest(Buffer.from('different bytes'), packageMetadata), /package carries/);
+  assert.throws(() => assertPackageBinaryDigest(bytes, { releaseChecksum: digest }), /no valid SHA-256/);
 });
