@@ -74,6 +74,28 @@ pub fn watch() -> tokio::sync::watch::Receiver<u64> {
     changes().subscribe()
 }
 
+/// Browser visits the node drives in progress (a signing page, a walled step, a heal's walk, a mint): each holds this
+/// shared for its whole length, and a checkout hold begins only holding it alone ([`with_no_visit`]), so a hold never
+/// begins in the middle of one.
+static VISITS: RwLock<()> = RwLock::new(());
+
+/// Starts a browser visit to `url`, held until the guard drops: refused when the host is held or a checkout waits,
+/// checked once the visit lock is taken, so a hold that began while it waited for the lock is seen.
+pub fn visit(url: &url::Url) -> Result<std::sync::RwLockReadGuard<'static, ()>, String> {
+    let guard = VISITS.read().unwrap_or_else(|e| e.into_inner());
+    match refused_in_a_browser(url) {
+        Some(why) => Err(why),
+        None => Ok(guard),
+    }
+}
+
+/// Runs `f` (beginning a checkout hold) with no browser visit in progress: it waits for any running visit to end, and
+/// none starts until it is done.
+pub fn with_no_visit<T>(f: impl FnOnce() -> T) -> T {
+    let _alone = VISITS.write().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
 /// Why a request to `url` may not be sent now, if it may not.
 pub fn refused(url: &url::Url) -> Option<String> {
     let rule = RULE.read().unwrap_or_else(|e| e.into_inner()).clone()?;
@@ -156,5 +178,31 @@ mod tests {
         assert!(super::refused_in_a_browser(&url).is_some(), "the browser the node drives takes no step");
         super::wait_here(false);
         assert!(super::check_request(&url, "GET").is_ok() && super::check_request(&url, "POST").is_ok());
+    }
+
+    /// A hold never begins in the middle of a browser visit the node drives (a signing page's): beginning it waits for
+    /// the visit to end, and a visit that starts once the hold is on is refused, so no request of the visit's goes out
+    /// during the hold. The browsers' proxy refuses its page's traffic too (`proxy`).
+    #[test]
+    fn a_hold_beginning_during_a_signing_visit_lets_no_request_out() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let url = url::Url::parse("https://signing-visit.invalid/page").unwrap();
+        let visiting = super::visit(&url).expect("a visit with nothing held");
+        let visit_over = Arc::new(AtomicBool::new(false));
+        let begun_while_visiting = Arc::new(AtomicBool::new(false));
+        let (over, early) = (visit_over.clone(), begun_while_visiting.clone());
+        let begins = std::thread::spawn(move || {
+            super::with_no_visit(|| early.store(!over.load(Ordering::SeqCst), Ordering::SeqCst));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        visit_over.store(true, Ordering::SeqCst);
+        drop(visiting);
+        begins.join().unwrap();
+        assert!(!begun_while_visiting.load(Ordering::SeqCst), "the hold began only once the visit was over");
+        super::wait_here(true);
+        assert!(super::visit(&url).is_err(), "a visit that starts during the hold is refused");
+        super::wait_here(false);
+        assert!(super::visit(&url).is_ok(), "released, visits go");
     }
 }

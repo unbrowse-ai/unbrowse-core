@@ -335,7 +335,9 @@ pub fn held(site: &str) -> Option<String> {
 
 /// Begins a hold on `site`, or adds `hosts` to it. Err when it can't be kept: no card is filled then.
 pub fn begin(site: &str, hosts: &[String]) -> Result<(), String> {
-    let begun = with(|h| h.begin(site, hosts, store::now())).map_err(|e| format!("the node couldn't keep the checkout hold on {site} ({e}), so it fills no card there"));
+    // Never in the middle of a browser visit the node drives (a signing page's): it waits for one to end, and none
+    // starts meanwhile (`unbrowse_learn::hold::with_no_visit`).
+    let begun = unbrowse_learn::hold::with_no_visit(|| with(|h| h.begin(site, hosts, store::now()))).map_err(|e| format!("the node couldn't keep the checkout hold on {site} ({e}), so it fills no card there"));
     // Every connection the browsers carry meets the rule again (`unbrowse_learn::hold::changed`).
     unbrowse_learn::hold::changed();
     begun
