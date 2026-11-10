@@ -17,7 +17,9 @@ while read -r name witness seed; do
   if [ "$witness" != "-" ]; then args+=(--max-samples=20000 --invariant="$witness"); else args+=(--max-samples=1); fi
   quint run "${args[@]}" coins.qnt > "$tmp/$name.log" 2>&1 || true
   # strip colour codes: a terminal that forces colour (FORCE_COLOR) puts them before the verdict
-  sed $'s/\x1b\\[[0-9;]*m//g' "$tmp/$name.log" | grep -qE '^\[(ok|violation)\]' || { cat "$tmp/$name.log"; exit 1; }
+  # a witness's fixture must be its counterexample: only [violation] means the trace reached the path it is named for
+  if [ "$witness" != "-" ]; then verdict='^\[violation\]'; else verdict='^\[(ok|violation)\]'; fi
+  sed $'s/\x1b\\[[0-9;]*m//g' "$tmp/$name.log" | grep -qE "$verdict" || { cat "$tmp/$name.log"; exit 1; }
   node itf-to-steps.mjs "$tmp/$name.itf.json" "$out/$name.json"
 done <<'TRACES'
 bounty_launch        witness_never_a_bounty_launch                0x6101

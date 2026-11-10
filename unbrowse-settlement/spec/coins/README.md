@@ -3,9 +3,9 @@
 An executable spec of the route-coin contracts (spec §101 and §103), written before the contracts are rebuilt, in
 [Quint](https://github.com/informalsystems/quint) (`@informalsystems/quint` 0.33.1). It has an attacker with three
 identities, and the attacks it tries are the multi-step kind that formula-level proofs miss. Four switches compare the
-open choices in one spec, and two more modules try Lewis's bounty proposals. Every invariant is named, and each one
+open choices in one spec, and one more module tries Lewis's bounty-as-dev-buy proposal. Every invariant is named, and each one
 that fails is a finding about the §101 rules, kept as an expected violation. No rule was changed to make anything
-pass. The rank and seeding follow what Lewis decided on 9 November 2026 about the first findings
+pass. The rank, the bounties and seeding follow what Lewis decided on 9 November 2026 about the findings
 ([his decisions](#lewiss-decisions-of-9-november)).
 
 - [Files](#files)
@@ -26,7 +26,7 @@ pass. The rank and seeding follow what Lewis decided on 9 November 2026 about th
 
 | File | What |
 |---|---|
-| [`coins.qnt`](coins.qnt) | module `coins`: the coins, their curves and pools, staking, checks, paid calls and their split, bounties, the rank, seeding, the attacker's moves, every invariant and the `witness_never_*` reachability witnesses. Variant modules at the end, one per switch: `coins_current`, `coins_no_graduation`, `coins_route_key`, `coins_dev_buy`, `coins_fraud_proofs`, and the two proposals `coins_bounty_lock` and `coins_bounty_dev_buy`. Seven `run` scenario tests (`quint test`) with the `*_report` vals that hold their numbers |
+| [`coins.qnt`](coins.qnt) | module `coins`: the coins, their curves and pools, staking, checks, paid calls and their split, bounties, the rank, seeding, the attacker's moves, every invariant and the `witness_never_*` reachability witnesses. Variant modules at the end, one per switch: `coins_current`, `coins_no_graduation`, `coins_route_key`, `coins_dev_buy`, `coins_fraud_proofs`, and the proposal `coins_bounty_dev_buy`. Ten `run` scenario tests (`quint test`) with the `*_report` vals that hold their numbers |
 | [`check.sh`](check.sh) | runs every result below with its seed and prints one line each; exits non-zero on any unexpected result |
 | [`traces.sh`](traces.sh), [`itf-to-steps.mjs`](itf-to-steps.mjs) | write the trace fixtures under `test/coins/fixtures/quint/` that a Foundry replay will run |
 | [`violations.sh`](violations.sh), [`violations/`](violations) | the shortest counterexample the simulator finds for each finding, in the same step format plus a `broken` field naming the invariant on the step where it fails |
@@ -69,12 +69,13 @@ proposed one, under the same name (`route_coin_lister_cut` for `route_coin.liste
   `KEY_BY_ROUTE`), at most one per key. Its whole supply goes onto the curve, and the first buy pays no snipe tax.
   Only the entry's credited contributor (R2.18) or a bounty's approval can launch it. An exact copy is the same entry
   and keeps its first lister's credit and price (R2.21).
-- **Bounty** (`coin.bounty-launch`, and Lewis, 9 Nov: "require own paid call release it only upon confirmation to buy
-  it"). Anyone posts UNB for a site. The bounty releases only when its poster confirms an entry of that site, and
-  confirming needs the poster's own passed, paid call on that entry after posting. Confirmation launches the coin with
-  the bounty as its first buy, or buys on the curve (or in the pool) if the coin already trades. Half the coins are
-  staked for the lister and half for the poster, and both are counted as checked. A bounty that confirms nothing by
-  its deadline goes back to the poster.
+- **Bounty** (`coin.bounty-launch`, as Lewis set it on 9 Nov). Anyone posts UNB for a site.
+  - The poster may release it early by confirming an entry, after its own passed, paid call on that entry.
+  - At the deadline it is released by use: each counted paid line on a listed entry of the site since posting, from
+    any wallet, releases its share to that entry, and the poster takes back only what nobody used.
+  - A release first buys the lister's own launch coins at the lister's cost, if the lister opted in to bounties at
+    launch. Then it launches the coin with the rest as its first buy, or buys on the curve or in the pool.
+  - Half the coins are staked for the lister and half for the poster. A confirmation also counts both as checked.
 - **Curve** (`coin.curve`, `coin.snipe-tax`, `build.clank`). A constant-product curve against UNB with virtual reserves:
   22% held back, and a virtual coin reserve of `HELD² / (CURVE − HELD)`. Each trade pays 1% to the platform. A buy
   inside 5 minutes of launch also pays a snipe tax, starting at 50% and falling evenly to zero; the tax is burned. A
@@ -98,13 +99,17 @@ proposed one, under the same name (`route_coin_lister_cut` for `route_coin.liste
 
 - **Paying once** (`assume.pay-once`). An honest client pays an entry once and pays again only to refetch after a
   break, which then fails. The attacker runs many agent keys and pays as often as it likes, one line or ten at a time.
-- **The rank** (`rank.security`, `rank.counted-stake`, as Lewis set it on 9 Nov). Security is `S = √(Q·M)`.
-  `M` is the coin's time-weighted market cap: circulating coins at the 72-hour time-weighted price. `Q` is the
-  weighted collateral `(Σ_i √(v_i·w_i))² / Σ_i w_i`. In it, `v_i` is identity `i`'s share of the collateral of the
-  counted stake: stake that is staked, checked, at least 72 hours old and whose wallet's latest paid call on the entry
-  passed. That collateral is valued at the lower of the time-weighted price and what selling it now would return.
-  `w_i` is the identity's weight: the USDC it paid for counted lines on entries other wallets list over 30 days, plus
-  its ERC-8004 reputation. An entry whose listing has ended has no security.
+- **The rank** (`rank.security`, `rank.counted-stake`, as Lewis set it on 9 Nov):
+  `S = √(Q·M) · p/(p + m_p)` with `Q = (Σ_i √(v_i · w_i/(w_i + m)))²`.
+  - `v_i` is identity `i`'s share of the counted stake's collateral. Counted stake is staked, checked, at least 72
+    hours old, and its wallet's latest paid call on the entry passed. The collateral is valued at the lower of the
+    time-weighted price and the last-out value.
+  - `w_i` is the identity's weight: the USDC it paid for counted lines on entries other wallets list over 30 days,
+    plus its ERC-8004 reputation. `m` is the network's mean paid record.
+  - `M` is the time-weighted market cap.
+  - `p` is what the entry paid its holders over the window, and `m_p` the mean of that over the entries for its
+    route.
+  - An entry whose listing has ended has no security.
 - **Reputation** (Arc's ReputationRegistry). Any wallet rates another 0 to 100. A rating is worth its writer's paid
   record split evenly over everyone the writer rated.
 - **Seeding** (Lewis, 9 Nov: "is just natural not enforced"). Ordinary client behaviour, not a rule: any client seeds
@@ -140,12 +145,11 @@ seeding without holding.
 | `coins_dev_buy` | on | off | on | off | `open.coin-dev-buy-default`: listing launches the coin with a buy of 1% of the lister's UNB, staked |
 | `coins_fraud_proofs` | on | off | off | on | `open.coin-fraud`: a proof of equivocation ends the listing. Off is `fraud.none` (Lewis, 8 Nov) |
 
-Two more modules, each with one proposal on (`BOUNTY_LOCK_ON_USE`, `BOUNTY_DEV_BUY`) and the rest as in `coins_current`:
+One more module has a proposal on (`BOUNTY_DEV_BUY`) and the rest as in `coins_current`:
 
 | Module | Proposal |
 |---|---|
-| `coins_bounty_lock` | finding 9's smallest fix: once the poster's own paid call on another wallet's listed entry of its site passes, the bounty can't be withdrawn, only confirmed or left |
-| `coins_bounty_dev_buy` | Lewis, 9 Nov: "can bounty be dev buy level? -sorta like a credit based". While an open bounty names a site, its entries' coins launch only through it, as a tax-free first buy at the curve's floor, split 50/50 between lister and poster; a lister with no bounty launches itself as now. A bounty confirmed for a coin that already trades buys at market in 6 slices over the 72-hour window |
+| `coins_bounty_dev_buy` | Lewis, 9 Nov: "can bounty be dev buy level? -sorta like a credit based". While an open bounty names a site, its entries' coins launch only through it, as a tax-free first buy at the curve's floor, split 50/50 between lister and poster; a lister with no bounty launches itself as now. A bounty for a coin that already trades buys at market (the slicing is dropped) |
 
 ## The invariants
 
