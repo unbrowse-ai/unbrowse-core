@@ -175,11 +175,36 @@ networks setting says (that setting is for the owner's own routes and their intr
 The rule is passed down with the call (`unbrowse_learn::egress::Egress::Foreign`, `RouteClient::with_egress`), so the
 transport checks it on every request and redirect hop, and its resolver checks the address it connects to, so a name
 rebound inside after the check can't get round it. A step that breaks either rule fails the call before anything is
-sent, and the error says which rule. Such a route never runs in the browser, neither a walled step nor a heal's
-re-walk: the browser connects by itself, out of reach of the per-call rule. The body is checked against the same rule
+sent, and the error says which rule. Such a route runs in the browser only when the owner turns on `shared_mint`,
+only on its own site, and only in an empty profile of its own: the browser connects by itself, out of reach of the
+per-call rule. The body is checked against the same rule
 when it is fetched (`recipe::goes_where_it_may`): one that names plain HTTP or a private address is refused before it is
 kept, and set aside by its content identifier (`Share::set_aside`), not marked dark, since it was served. A call the
 rule refuses was never made, so it makes no line, and the entry is skipped.
+
+When the owner's Reach private networks setting is on, a call of such a route also never goes through the node's
+local proxy for a pinned site: the proxy resolves names under the node's own rule, which that setting loosens
+(`client::resolves_under_its_own_rule`).
+
+**Someone else's route reads the owner's session and never writes it.** It runs under the owner's session for its site,
+and nothing it earns is kept:
+
+- **No write to the jar.** Cookies and tokens its answers set live for its call alone. That covers each step, its
+  redirects, the browserless re-mint of its start page, its heal and the page code's own fetches. They are never saved
+  to the owner's jar, its scope, metadata, storages or fingerprint, and the next call starts from the owner's session
+  again (`RouteClient::keeps_the_session`).
+- **No change of whose session it is.** An answer that sets another value for, or takes out, a cookie of the owner's
+  session the request carried ends the call there, before anything more is sent. A sign-in as someone else and a
+  sign-out both look like that. The node's own routes take a rotated session as before.
+- **Every fixed value is admitted** (`recipe::check_foreign`), not only its declared fields. That covers what its body
+  templates fix (JSON leaves, form values, multipart parts), its literal path segments and its start page's path. Each
+  is checked as a constant with no public source, under its own name. A template value must also match its declared
+  field. The start page must be a bare page (no query, no fragment) on the listing's site.
+- **No owner reads in its writes.** A write never carries a value an earlier step read under the owner's session
+  (their account page, their address) unless the owner allows that one call. The owner is asked before anything is
+  sent (`run::session_reads_in_writes`), and the client refuses such a write that wasn't allowed.
+- **Heals happen in an empty profile.** With `shared_mint` on, its heal walks in an empty profile of its own, in the
+  node's folder and removed with the call, never in the site's signed-in profile or a browser the owner has running.
 
 **Billing and keeping.** The use's receipt line names the node that served the body as its **server**, which is how the
 serving share is paid (R7.6). The line passes only if the call did, judged by the caller from what it received. Only a
