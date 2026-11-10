@@ -10,6 +10,19 @@ spec.loader.exec_module(module)
 
 
 class PinnedActionsTest(unittest.TestCase):
+    def test_composite_action_files_are_checked(self):
+        fixture = SCRIPT.parent / "test/fixtures/composite-action/action.yml"
+        self.assertIn(fixture, module.action_files())
+        self.assertEqual(module.check(fixture), [])
+
+    def test_a_pinned_sha_must_exist_upstream(self):
+        from unittest.mock import patch
+        from urllib.error import URLError
+
+        fixture = SCRIPT.parent / "test/fixtures/composite-action/action.yml"
+        with patch.object(module, "urlopen", side_effect=URLError("missing upstream commit")):
+            self.assertIn("does not resolve upstream", module.check_upstream(fixture)[0])
+
     def test_full_sha_and_local_path_are_accepted(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "workflow.yml"
