@@ -6,12 +6,12 @@ use super::*;
 
 /// The chain's record for `rank::reputation`, kept between reads: each read takes only the blocks finalized since the
 /// last one, so a pick never rereads the whole chain.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct UseRecord {
     /// The Settlement it was read from: another deployment starts over.
     settlement: Address,
     /// The last block read.
-    to: u64,
+    pub(super) to: u64,
     platform: Address,
     /// Each entry's latest listing: contributor, domain, description, (block, log index).
     listed: std::collections::HashMap<FixedBytes<32>, (Address, String, String, (u64, u64))>,
@@ -82,13 +82,39 @@ fn name_entries(r: &mut UseRecord, held: &std::collections::HashMap<FixedBytes<3
 
 pub(super) static RECORD: tokio::sync::Mutex<Option<UseRecord>> = tokio::sync::Mutex::const_new(None);
 
-/// The block every node reading this chain agrees on: its finalized block, or its head on a chain whose RPC names
-/// none (a block there is final as it is made).
-pub(super) async fn agreed_block(p: &impl Provider) -> Result<u64, String> {
-    match p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await {
-        Ok(Some(b)) => Ok(b.header.number),
-        _ => p.get_block_number().await.map_err(|e| e.to_string()),
+/// The block reputation is read up to (R10-CHAIN-2): the finalized head the node followed and anchored on this very
+/// call (`rpc::Head`), with a second RPC named only one it stood behind as its own; `None` when there is none now, and
+/// the record isn't read further this time. With no second RPC it is the one RPC's head, on its word.
+pub(super) async fn history_head(p: &impl Provider) -> Result<Option<u64>, String> {
+    let head = crate::rpc::Head::follow(p).await?;
+    let named = crate::rpc::second_url()?.is_some();
+    Ok(match head.followed {
+        Some((at, w)) if !named || w == crate::anchor::Witness::Second => Some(at),
+        _ => None,
+    })
+}
+
+/// Why reputation stopped being read on, once the second RPC's logs differed from the first's: from then on the
+/// ranking stands on what was read before, until the node starts again and the owner has looked (R10-CHAIN-2).
+static RANKING_HALTED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn halt_ranking(why: &str) {
+    let mut h = RANKING_HALTED.locked();
+    if h.is_none() {
+        crate::store::tell_once(&dir().join("ranking-halted"), &format!("The node stopped reading routes' reputation from the chain: {why}. Its ranking stands on what it read before; check the RPCs, then restart the node."));
+        *h = Some(why.to_string());
     }
+}
+
+/// Why reputation isn't read on, if it isn't.
+pub fn ranking_halted() -> Option<String> {
+    RANKING_HALTED.locked().clone()
+}
+
+/// Lets ranking be read on again, for a test that stopped it.
+#[cfg(test)]
+pub(crate) fn unhalt_ranking() {
+    *RANKING_HALTED.locked() = None;
 }
 
 /// What the chain shows for reputation, up to the block every node agrees on: entries as listed, delisted and left;
@@ -96,12 +122,11 @@ pub(super) async fn agreed_block(p: &impl Provider) -> Result<u64, String> {
 /// USDC sent between wallets Settlement knows (payers and contributors), the edges an audit can link payers by (R6.13).
 /// Failure reports and canary sets have no place on the chain yet, so none are read.
 pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputation::History, String> {
-    use alloy::sol_types::SolEvent;
     use crate::rank::reputation::{History, Link, Listed};
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
-    // The record is taken out while it is read into and put back only once the read is whole: a read that fails
-    // halfway leaves none, and the next one starts over rather than count a line twice.
+    // The record is read on into a copy, kept only once that read is whole: a read that fails halfway changes nothing,
+    // and no line is counted twice.
     let mut held = RECORD.lock().await;
     let mut kept = match held.take() {
         Some(r) if r.settlement == d.settlement => r,
@@ -110,91 +135,30 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
             UseRecord { settlement: d.settlement, to: d.block.saturating_sub(1), platform, ..UseRecord::default() }
         }
     };
-    let r = &mut kept;
-    let to = agreed_block(&p).await?;
-    if to > r.to {
-        let from = r.to + 1;
-        // An entry is listed on the chain when a claim first shows its signed listing (`Listings.Credited`); its site
-        // and description come from the listing this node holds for it, when it holds one.
-        for (id, contributor, at) in credited(&p, d, from, Some(to)).await? {
-            let (site, what) = crate::listing::held_listing_at(d, id).map(|l| (l.listing.site, l.listing.terms.description)).unwrap_or_default();
-            r.listed.insert(id, (contributor, site, what, at));
-        }
-        let wanted = vec![
-            LeanSettlement::EntryDelisted::SIGNATURE_HASH,
-            LeanSettlement::EntryRelisted::SIGNATURE_HASH,
-            LeanSettlement::Left::SIGNATURE_HASH,
-            LeanSettlement::Forfeited::SIGNATURE_HASH,
-            LeanSettlement::FeeSet::SIGNATURE_HASH,
-            LeanSettlement::Claimed::SIGNATURE_HASH,
-            LeanSettlement::AgentAuthorized::SIGNATURE_HASH,
-        ];
-        let mut found = logs(&p, alloy::rpc::types::Filter::new().address(d.settlement).event_signature(wanted), from, Some(to)).await?;
-        found.sort_by_key(|l| (l.block_number, l.log_index));
-        for l in found {
-            let block = l.block_number.unwrap_or(from);
-            let mark = (block, l.log_index.unwrap_or(0));
-            if let Ok(ev) = LeanSettlement::EntryDelisted::decode_log(&l.inner) {
-                r.delisted.entry(ev.entryId).or_default().push(mark);
-            } else if let Ok(ev) = LeanSettlement::EntryRelisted::decode_log(&l.inner) {
-                r.relisted.entry(ev.entryId).or_default().push(mark);
-            } else if let Ok(ev) = LeanSettlement::Left::decode_log(&l.inner) {
-                r.left.entry(ev.identity).or_default().push(mark);
-            } else if let Ok(ev) = LeanSettlement::Forfeited::decode_log(&l.inner) {
-                // A fraud proof ends the wallet's entries as leaving does (R6.16, R3.36). A backer's forfeit has no
-                // reporter and ends nothing.
-                if !ev.reporter.is_zero() {
-                    r.left.entry(ev.who).or_default().push(mark);
-                }
-            } else if let Ok(ev) = LeanSettlement::FeeSet::decode_log(&l.inner) {
-                r.fees.insert(ev.contributor, ev.fee);
-            } else if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
-                record_claim(r, &ev, d.usdc_f(ev.amount), block / d.blocks_per_epoch());
-            } else if let Ok(ev) = LeanSettlement::AgentAuthorized::decode_log(&l.inner) {
-                r.keys.insert((ev.payer, ev.agent));
+    // Read on only to the head the node just followed (agreed by the second RPC when one is named), every log checked
+    // against the second's over the same blocks, into a copy kept only once the whole read agrees (R10-CHAIN-2): a
+    // disagreement stops reading on, and the ranking stands on what was read before.
+    if ranking_halted().is_none() {
+        let to = match history_head(&p).await {
+            Ok(to) => to,
+            Err(e) => {
+                *held = Some(kept);
+                return Err(e);
             }
-        }
-        // Who claimed each domain's escrow (R5.5), from `Domains`, in chain order. A deployment made before `Domains`
-        // existed has no claims.
-        if d.domains != Address::ZERO {
-            let wanted = vec![Domains::DomainProven::SIGNATURE_HASH, Domains::DomainBound::SIGNATURE_HASH, Domains::Unbound::SIGNATURE_HASH];
-            let mut found = logs(&p, alloy::rpc::types::Filter::new().address(d.domains).event_signature(wanted), from, Some(to)).await?;
-            found.sort_by_key(|l| (l.block_number, l.log_index));
-            for l in found {
-                record_domain_event(r, &l.inner);
-            }
-        }
-        // USDC sent between the wallets Settlement knows. A wallet seen for the first time has its sends read from
-        // Settlement's first block; the rest only over the new blocks.
-        let known: std::collections::BTreeSet<Address> =
-            r.uses.iter().map(|u| u.payer).chain(r.listed.values().map(|e| e.0)).filter(|a| *a != d.settlement && *a != d.pool).collect();
-        let mut fresh: Vec<Address> = Vec::new();
-        let mut again: Vec<Address> = Vec::new();
-        for a in &known {
-            match r.sends_read.get(a) {
-                None => fresh.push(*a),
-                Some(_) => again.push(*a),
-            }
-        }
-        let transfer = USDC::Transfer::SIGNATURE_HASH;
-        for (who, start) in [(fresh, d.block), (again, from)] {
-            for chunk in who.chunks(64) {
-                let senders: Vec<FixedBytes<32>> = chunk.iter().map(|a| a.into_word()).collect();
-                let filter = alloy::rpc::types::Filter::new().address(d.usdc).event_signature(transfer).topic1(senders);
-                for l in logs(&p, filter, start, Some(to)).await? {
-                    if let Ok(ev) = USDC::Transfer::decode_log(&l.inner) {
-                        if known.contains(&ev.to) && ev.from != ev.to {
-                            r.sent.insert((ev.from, ev.to));
-                        }
-                    }
-                }
-                for a in chunk {
-                    r.sends_read.insert(*a, to);
+        };
+        if let Some(to) = to.filter(|to| *to > kept.to) {
+            let mut next = kept.clone();
+            match read_on(&mut next, &p, d, to).await {
+                Ok(()) => kept = next,
+                Err(e) if e.starts_with(LOGS_DISAGREE) => halt_ranking(&e),
+                Err(e) => {
+                    *held = Some(kept);
+                    return Err(e);
                 }
             }
         }
-        r.to = to;
     }
+    let r = &mut kept;
 
     if r.listed.values().any(|e| e.1.is_empty() && e.2.is_empty()) {
         name_entries(r, &crate::listing::held_names(d));
@@ -233,13 +197,102 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
     Ok(h)
 }
 
+/// Reads the chain's record on from `r.to` to `to`, every log through `agreed_logs`, and moves `r.to` to `to` only once
+/// all of it is read.
+async fn read_on(r: &mut UseRecord, p: &impl Provider, d: &Deployment, to: u64) -> Result<(), String> {
+    use alloy::sol_types::SolEvent;
+    let from = r.to + 1;
+    // An entry is listed on the chain when a claim first shows its signed listing (`Listings.Credited`); its site
+    // and description come from the listing this node holds for it, when it holds one.
+    for (id, contributor, at) in credited_agreed(p, d, from, to).await? {
+        let (site, what) = crate::listing::held_listing_at(d, id).map(|l| (l.listing.site, l.listing.terms.description)).unwrap_or_default();
+        r.listed.insert(id, (contributor, site, what, at));
+    }
+    let wanted = vec![
+        LeanSettlement::EntryDelisted::SIGNATURE_HASH,
+        LeanSettlement::EntryRelisted::SIGNATURE_HASH,
+        LeanSettlement::Left::SIGNATURE_HASH,
+        LeanSettlement::Forfeited::SIGNATURE_HASH,
+        LeanSettlement::FeeSet::SIGNATURE_HASH,
+        LeanSettlement::Claimed::SIGNATURE_HASH,
+        LeanSettlement::AgentAuthorized::SIGNATURE_HASH,
+    ];
+    let mut found = agreed_logs(p, alloy::rpc::types::Filter::new().address(d.settlement).event_signature(wanted), from, to).await?;
+    found.sort_by_key(|l| (l.block_number, l.log_index));
+    for l in found {
+        let block = l.block_number.unwrap_or(from);
+        let mark = (block, l.log_index.unwrap_or(0));
+        if let Ok(ev) = LeanSettlement::EntryDelisted::decode_log(&l.inner) {
+            r.delisted.entry(ev.entryId).or_default().push(mark);
+        } else if let Ok(ev) = LeanSettlement::EntryRelisted::decode_log(&l.inner) {
+            r.relisted.entry(ev.entryId).or_default().push(mark);
+        } else if let Ok(ev) = LeanSettlement::Left::decode_log(&l.inner) {
+            r.left.entry(ev.identity).or_default().push(mark);
+        } else if let Ok(ev) = LeanSettlement::Forfeited::decode_log(&l.inner) {
+            // A fraud proof ends the wallet's entries as leaving does (R6.16, R3.36). A backer's forfeit has no
+            // reporter and ends nothing.
+            if !ev.reporter.is_zero() {
+                r.left.entry(ev.who).or_default().push(mark);
+            }
+        } else if let Ok(ev) = LeanSettlement::FeeSet::decode_log(&l.inner) {
+            r.fees.insert(ev.contributor, ev.fee);
+        } else if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
+            record_claim(r, &ev, d.usdc_f(ev.amount), block / d.blocks_per_epoch());
+        } else if let Ok(ev) = LeanSettlement::AgentAuthorized::decode_log(&l.inner) {
+            r.keys.insert((ev.payer, ev.agent));
+        }
+    }
+    // Who claimed each domain's escrow (R5.5), from `Domains`, in chain order. A deployment made before `Domains`
+    // existed has no claims.
+    if d.domains != Address::ZERO {
+        let wanted = vec![Domains::DomainProven::SIGNATURE_HASH, Domains::DomainBound::SIGNATURE_HASH, Domains::Unbound::SIGNATURE_HASH];
+        let mut found = agreed_logs(p, alloy::rpc::types::Filter::new().address(d.domains).event_signature(wanted), from, to).await?;
+        found.sort_by_key(|l| (l.block_number, l.log_index));
+        for l in found {
+            record_domain_event(r, &l.inner);
+        }
+    }
+    // USDC sent between the wallets Settlement knows. A wallet seen for the first time has its sends read from
+    // Settlement's first block; the rest only over the new blocks.
+    let known: std::collections::BTreeSet<Address> =
+        r.uses.iter().map(|u| u.payer).chain(r.listed.values().map(|e| e.0)).filter(|a| *a != d.settlement && *a != d.pool).collect();
+    let mut fresh: Vec<Address> = Vec::new();
+    let mut again: Vec<Address> = Vec::new();
+    for a in &known {
+        match r.sends_read.get(a) {
+            None => fresh.push(*a),
+            Some(_) => again.push(*a),
+        }
+    }
+    let transfer = USDC::Transfer::SIGNATURE_HASH;
+    for (who, start) in [(fresh, d.block), (again, from)] {
+        for chunk in who.chunks(64) {
+            let senders: Vec<FixedBytes<32>> = chunk.iter().map(|a| a.into_word()).collect();
+            let filter = alloy::rpc::types::Filter::new().address(d.usdc).event_signature(transfer).topic1(senders);
+            for l in agreed_logs(p, filter, start, to).await? {
+                if let Ok(ev) = USDC::Transfer::decode_log(&l.inner) {
+                    if known.contains(&ev.to) && ev.from != ev.to {
+                        r.sent.insert((ev.from, ev.to));
+                    }
+                }
+            }
+            for a in chunk {
+                r.sends_read.insert(*a, to);
+            }
+        }
+    }
+    r.to = to;
+    Ok(())
+}
+
 /// Every route's standings now (`rank::reputation::standings`), from the chain's own record, with nobody verified as
 /// a person: no proof of personhood is chosen yet (R1.34). It takes the deployment, not the chain, so a pick can leave
 /// it reading in the background when it can't wait for it.
 pub async fn standings(d: Deployment) -> Result<crate::rank::reputation::Standings, String> {
     let h = reputation_history(&d).await?;
     let p = ProviderBuilder::new().connect_http(url());
-    let now = LeanSettlement::new(d.settlement, &p).epoch().call().await.map_err(|e| e.to_string())?;
+    // The epoch at the head the node just followed, agreed by the second RPC when one is named.
+    let now = crate::rpc::call_agreed(&p, d.settlement, &LeanSettlement::epochCall {}).await?;
     Ok(crate::rank::reputation::standings(&h, now, &crate::rank::reputation::NoProofYet))
 }
 

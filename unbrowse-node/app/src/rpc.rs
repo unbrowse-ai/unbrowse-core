@@ -619,91 +619,136 @@ pub async fn second_finalized() -> Result<u64, String> {
     }
 }
 
-/// The head a read is made at, and who stands behind it: the chain's finalized head as the node follows and anchors it
-/// on this very call (`anchor::advance`), never a block number the first RPC names on its own, with the witness of
-/// that call (R9-CHAIN-1). `None` when the node couldn't follow the chain to its head just now.
-pub async fn followed_head<P: Provider>(p: &P) -> Result<Option<(u64, crate::anchor::Witness)>, String> {
-    if let Some(why) = halted() {
-        return Err(why);
-    }
-    let chain_id = same_chain(p, None).await?;
-    let followed = crate::anchor::advance(chain_id).await?;
-    if !followed.current {
-        return Ok(None);
-    }
-    Ok(followed.anchored.head().zip(followed.witness).map(|((n, _), w)| (n, w)))
+/// The head one operation reads at (R9-CHAIN-1): the chain's finalized head as the node followed and anchored it on
+/// this very call (`anchor::advance`), never a block number the first RPC names on its own, with who stood behind it
+/// then and the second RPC's own finalized head. Followed once per operation (a release, a claim pass) and passed
+/// down, so every witnessed reading of that operation is made at that one head: one `anchor::advance`, not one a read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Head {
+    /// The block followed and who stood behind it; `None` when the node couldn't follow the chain to its head just now.
+    pub followed: Option<(u64, crate::anchor::Witness)>,
+    /// The second RPC's own finalized block, when it gave one (`anchor::Followed::second_head`).
+    pub second_at: Option<u64>,
 }
 
-/// The head a read that must agree is made at (`followed_head`): with a second RPC named, only one the second stood
-/// behind as its own finalized head on this call; an error when there is none now.
-async fn agreed_head<P: Provider>(p: &P) -> Result<u64, String> {
-    let named = second_url()?.is_some();
-    match followed_head(p).await? {
-        Some((at, w)) if !named || w == crate::anchor::Witness::Second => Ok(at),
-        _ => Err("the node can't follow the chain to a finalized head its second RPC stands behind just now".into()),
+impl Head {
+    /// Follows the chain to its finalized head now. An error only when writes are stopped, or the RPCs contradict.
+    pub async fn follow<P: Provider>(p: &P) -> Result<Head, String> {
+        if let Some(why) = halted() {
+            return Err(why);
+        }
+        let chain_id = same_chain(p, None).await?;
+        let followed = crate::anchor::advance(chain_id).await?;
+        if !followed.current {
+            return Ok(Head::default());
+        }
+        let at = followed.anchored.head().zip(followed.witness).map(|((n, _), w)| (n, w));
+        Ok(Head { followed: at, second_at: followed.second_head })
+    }
+
+    /// The block a witnessed reading is made at: the head, when more than the one RPC's word stands behind it (a
+    /// chain on this machine, or the second RPC standing behind it as its own head).
+    pub fn witnessed_at(&self) -> Option<(u64, crate::anchor::Witness)> {
+        self.followed.filter(|(_, w)| w.agrees())
+    }
+
+    /// The more advanced of the two finalized heads, for what staleness would help an attacker with: an expiry, a
+    /// window closing (R10-CHAIN-1). Only for a witnessed head, where the second's is within `anchor::HEAD_SKEW` of it.
+    /// The rule: where a stale head would help an attacker (an epoch that lets an old voucher in, a window not yet
+    /// closed), the more advanced of the two witnessed heads is taken; where being behind is the conservative side
+    /// (room under a cap, a deposit), the smaller reading is.
+    pub fn latest(&self) -> Option<u64> {
+        let (at, _) = self.witnessed_at()?;
+        Some(self.second_at.map_or(at, |s| s.max(at)))
+    }
+
+    /// The block a reading that must agree is made at: with a second RPC named, only a head it stood behind as its
+    /// own on this operation's call; an error when there is none.
+    fn agreed_at(&self) -> Result<u64, String> {
+        let named = second_url()?.is_some();
+        match self.followed {
+            Some((at, w)) if !named || w == crate::anchor::Witness::Second => Ok(at),
+            _ => Err("the node can't follow the chain to a finalized head its second RPC stands behind just now".into()),
+        }
+    }
+
+    /// What the read `data` of `to` gives at this head, when a witness stands behind it: the second's reading of the
+    /// same block must agree (a different answer stops every write, and is an error). `None` with no witness: only the
+    /// one RPC, a second behind or ahead, or one that doesn't answer for the block.
+    pub async fn read<P: Provider>(&self, p: &P, to: Address, data: alloy::primitives::Bytes) -> Result<Option<alloy::primitives::Bytes>, String> {
+        let Some((at, w)) = self.witnessed_at() else { return Ok(None) };
+        let req = alloy::rpc::types::TransactionRequest::default().to(to).input(data.into());
+        let Ok(ours) = p.call(req.clone()).block(at.into()).await else { return Ok(None) };
+        if w == crate::anchor::Witness::Second {
+            let Some(q) = second()? else { return Ok(None) };
+            let Ok(theirs) = q.call(req).block(at.into()).await else { return Ok(None) };
+            second_agrees(&format!("a read of {to:#x}"), at, &ours, &theirs)?;
+        }
+        Ok(Some(ours))
+    }
+
+    /// `read` for a typed call.
+    pub async fn call<P: Provider, C: alloy::sol_types::SolCall>(&self, p: &P, to: Address, call: &C) -> Result<Option<C::Return>, String> {
+        let Some(got) = self.read(p, to, call.abi_encode().into()).await? else { return Ok(None) };
+        C::abi_decode_returns(&got).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// What the read `data` of `to` gives at this head, checked against the second RPC's reading of the same block
+    /// when one is named: with one RPC, that RPC's reading at the head the node followed.
+    pub async fn read_agreed<P: Provider>(&self, p: &P, to: Address, data: alloy::primitives::Bytes) -> Result<alloy::primitives::Bytes, String> {
+        let at = self.agreed_at()?;
+        let req = alloy::rpc::types::TransactionRequest::default().to(to).input(data.into());
+        let ours = p.call(req.clone()).block(at.into()).await.map_err(|e| e.to_string())?;
+        if let Some(q) = second()? {
+            let theirs = q.call(req).block(at.into()).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
+            second_agrees(&format!("a read of {to:#x}"), at, &ours, &theirs)?;
+        }
+        Ok(ours)
+    }
+
+    /// `read_agreed` for a typed call.
+    pub async fn call_agreed<P: Provider, C: alloy::sol_types::SolCall>(&self, p: &P, to: Address, call: &C) -> Result<C::Return, String> {
+        let got = self.read_agreed(p, to, call.abi_encode().into()).await?;
+        C::abi_decode_returns(&got).map_err(|e| e.to_string())
     }
 }
 
-/// What the second, when the owner named one, says the balance of `who` is at the head the node just followed with it
-/// (`agreed_head`): the two must agree, or every write stops (`second_agrees`). Nothing to check with no second RPC.
+/// What the second, when the owner named one, says the balance of `who` is at the head the node just followed with it:
+/// the two must agree, or every write stops (`second_agrees`). Nothing to check with no second RPC.
 pub async fn second_agrees_on_balance<P: Provider>(p: &P, who: Address) -> Result<(), String> {
     let Some(q) = second()? else { return Ok(()) };
-    let at = agreed_head(p).await?;
+    let at = Head::follow(p).await?.agreed_at()?;
     let ours = p.get_balance(who).number(at).await.map_err(|e| e.to_string())?;
     let theirs = q.get_balance(who).number(at).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
     second_agrees(&format!("the balance of {who:#x}"), at, &ours, &theirs)
 }
 
-/// What the read `data` of `to` gives at the head the node just followed (`agreed_head`), checked against the second
-/// RPC's reading of the same block when the owner named one (`second_agrees`). The block is never one the first RPC
-/// names alone (R9-CHAIN-1).
+/// `Head::read_agreed` at a head followed for this one read.
 pub async fn read_agreed<P: Provider>(p: &P, to: Address, data: alloy::primitives::Bytes) -> Result<alloy::primitives::Bytes, String> {
-    let at = agreed_head(p).await?;
-    let req = alloy::rpc::types::TransactionRequest::default().to(to).input(data.into());
-    let ours = p.call(req.clone()).block(at.into()).await.map_err(|e| e.to_string())?;
-    if let Some(q) = second()? {
-        let theirs = q.call(req).block(at.into()).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
-        second_agrees(&format!("a read of {to:#x}"), at, &ours, &theirs)?;
-    }
-    Ok(ours)
+    Head::follow(p).await?.read_agreed(p, to, data).await
 }
 
-/// What the read `data` of `to` gives at the chain's finalized head, when more than one RPC's word stands behind that
-/// head on this very call: the node followed and anchored it just now (`followed_head`), and either the chain runs on
-/// this machine or the second RPC stood behind it as its own finalized head (`anchor::advance`, R9-CHAIN-1); with a
-/// second, its reading of that block must agree. `None` when no witness stands behind a head now: only the one RPC,
-/// a second behind or ahead, or not answering. Whether a reading is witnessed is this result, never configuration. A
-/// second RPC that answers otherwise stops every write (`halt`) and is an error.
+/// `Head::read` at a head followed for this one read: `None` when no witness stands behind a head now. Whether a
+/// reading is witnessed is this result, never configuration. An operation making several readings follows one `Head`
+/// and reads at it instead.
 pub async fn read_witnessed<P: Provider>(p: &P, to: Address, data: alloy::primitives::Bytes) -> Result<Option<alloy::primitives::Bytes>, String> {
-    let (at, w) = match followed_head(p).await {
-        Ok(Some((at, w))) if w.agrees() => (at, w),
-        Ok(_) => return Ok(None),
-        Err(e) if halted().is_some() => return Err(e),
-        Err(_) => return Ok(None),
-    };
-    let req = alloy::rpc::types::TransactionRequest::default().to(to).input(data.into());
-    let Ok(ours) = p.call(req.clone()).block(at.into()).await else { return Ok(None) };
-    if w == crate::anchor::Witness::Second {
-        let Some(q) = second()? else { return Ok(None) };
-        let Ok(theirs) = q.call(req).block(at.into()).await else { return Ok(None) };
-        second_agrees(&format!("a read of {to:#x}"), at, &ours, &theirs)?;
+    match Head::follow(p).await {
+        Ok(head) => head.read(p, to, data).await,
+        Err(e) if halted().is_some() => Err(e),
+        Err(_) => Ok(None),
     }
-    Ok(Some(ours))
 }
 
-/// `read_witnessed` for a typed call `call` of `to`: what it returns at the chain's final block, when a witness stood
-/// behind the reading, else `None`. Every durable record the node clears, prunes or finalizes on a reading of the
-/// chain takes it from here (R5-CHAIN-1, R6-CHAIN-2, R7-CHAIN-2).
+/// `read_witnessed` for a typed call: every durable record the node clears, prunes or finalizes on a reading of the
+/// chain takes it from here or from a `Head` of its operation (R5-CHAIN-1, R6-CHAIN-2, R7-CHAIN-2, R9-CHAIN-1).
 pub async fn call_witnessed<P: Provider, C: alloy::sol_types::SolCall>(p: &P, to: Address, call: &C) -> Result<Option<C::Return>, String> {
     let Some(got) = read_witnessed(p, to, call.abi_encode().into()).await? else { return Ok(None) };
     C::abi_decode_returns(&got).map(Some).map_err(|e| e.to_string())
 }
 
-/// `read_agreed` for a typed call: what `call` of `to` returns at the head the node just followed, agreed by the second
-/// RPC when one is named (an error when it can't stand behind a head now).
+/// `Head::call_agreed` at a head followed for this one read.
 pub async fn call_agreed<P: Provider, C: alloy::sol_types::SolCall>(p: &P, to: Address, call: &C) -> Result<C::Return, String> {
-    let got = read_agreed(p, to, call.abi_encode().into()).await?;
-    C::abi_decode_returns(&got).map_err(|e| e.to_string())
+    Head::follow(p).await?.call_agreed(p, to, call).await
 }
 
 /// Whether the second RPC, when the owner named one, says what the first said of `what` at final block `at`: `ours`,
@@ -1341,6 +1386,44 @@ pub(crate) mod tests {
         let once = crate::inflight::send(&call, key.address(), &wallet, "gate-test", 1.0, None, (Address::repeat_byte(7), alloy::primitives::Bytes::new()), "a once-only write").await;
         assert!(once.as_ref().is_err_and(|e| held(e)), "not answering: {once:?}");
         assert!(crate::inflight::all().unwrap().is_empty(), "nothing was signed and kept");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// R10-CHAIN-1: near an epoch boundary, a first RPC up to `HEAD_SKEW` blocks behind still agrees with the second,
+    /// but the epoch an expiry is judged by is the later of the two heads': with the first in the last blocks of epoch
+    /// 5 and the second's own head in epoch 6, the witnessed epoch (and the floor) is 6, and a voucher of epoch 4 is
+    /// refused though the first's epoch would let it in.
+    #[tokio::test]
+    async fn an_expiry_is_judged_by_the_later_of_the_two_heads() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("later-head");
+        let block = |n: u64| {
+            let head = alloy::consensus::Header { number: n, ..Default::default() };
+            serde_json::to_string(&alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::new(alloy::rpc::types::Header::new(head), alloy::rpc::types::BlockTransactions::Hashes(vec![]))).unwrap()
+        };
+        let ok = |v: &str| (200, format!(r#"{{"jsonrpc":"2.0","id":0,"result":{v}}}"#));
+        let epoch = |e: u8| format!("\"0x{}\"", hex::encode(alloy::primitives::U256::from(e).to_be_bytes::<32>()));
+        let length = 14_400u64;
+        let (first_at, second_at) = (6 * length - 10, 6 * length + 10);
+        let (first, _) = scripted_rpc(vec![ok("\"0x539\""), ok(&block(first_at)), ok(&epoch(5))]).await;
+        let (second, _) = scripted_rpc(vec![ok(&block(second_at)), ok(&block(first_at)), ok(&epoch(5))]).await;
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+        crate::store::save_settings(&crate::store::Settings { check_rpc: Some(second.to_string()), ..crate::store::Settings::default() }).unwrap();
+        let p = ProviderBuilder::new().connect_http(first.clone());
+        let head = Head::follow(&p).await.unwrap();
+        assert_eq!(head.witnessed_at().map(|(n, _)| n), Some(first_at), "the second stands behind the first's head: 20 blocks apart");
+        assert_eq!(head.latest(), Some(second_at));
+        let d = crate::chain::Deployment { settlement: Address::repeat_byte(1), epoch_blocks: length, ..Default::default() };
+        let seen = crate::chain::epoch_at(&head, &p, &d).await.unwrap();
+        assert_eq!(seen, Some(6), "the later epoch of the two heads");
+        assert_eq!(crate::chain::epoch_floor().unwrap(), 6, "and the floor rises to it");
+        assert!(crate::network::voucher_open(4, 5, seen, 0, true).is_err(), "a voucher of epoch 4 is two epochs old at the second's head");
+        assert!(crate::network::voucher_open(5, 5, seen, 0, true).is_ok(), "one of epoch 5 is still in its window");
+        // The rule on plain values: never more than one epoch past what the agreed head read.
+        assert_eq!(crate::chain::later_epoch(5, Some(6 * length + 10), length), 6);
+        assert_eq!(crate::chain::later_epoch(5, Some(90 * length), length), 6, "a second's head can move it one epoch at most");
+        assert_eq!(crate::chain::later_epoch(5, Some(5 * length + 3), length), 5);
+        assert_eq!(crate::chain::later_epoch(5, None, length), 5);
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -497,16 +497,31 @@ Arc's gas. Nobody is sent USDC to spend.
     own: its finalized head must be within `anchor::HEAD_SKEW` (64) blocks of the first's, and hold the first's block
     there by the same hash. A first RPC that names an old finalized block, which an honest second still has and would
     answer for, is no head a witness stands behind (R9-CHAIN-1); the owner is told the two are apart.
-  - **Every witnessed reading is made at that head.** `rpc::read_witnessed`, `call_witnessed`, `read_agreed`,
-    `call_agreed` and `second_agrees_on_balance` read at the finalized head the node followed and anchored on that
-    very call (`rpc::followed_head`, `anchor::advance`), never at a block number the first RPC names alone, and the
-    second reads the same block. Whether a reading is witnessed is that result, obtained in the operation that acts
-    on it: never whether a second RPC is configured. The epoch a voucher is held to, the floor, the reservation
-    bounds of a release (lifted only when that release's own epoch reading was witnessed) and every record cleared
-    on a reading all take it from there. Code can't prove two operators independent: a
+    Code can't prove two operators independent: a
     second RPC under the first's registrable domain, or resolving to any address the first resolves to (another port of
     the same host, a DNS alias), is refused (`rpc::independent`), and whether the two that remain are really run by
     different operators is the owner's judgement.
+  - **Every witnessed reading is made at that head.** An operation (a release, a claim pass, a reputation read)
+    follows the chain's finalized head once, on that very call (`rpc::Head::follow`, `anchor::advance`), and makes
+    every witnessed or agreed reading of it there (`Head::read`, `Head::call_agreed`; the single-shot
+    `rpc::read_witnessed`, `call_witnessed`, `read_agreed`, `call_agreed` and `second_agrees_on_balance` follow a
+    head for one read). Never at a block number the first RPC names alone; the second reads the same block. Whether a
+    reading is witnessed is that result, obtained in the operation that acts on it, never whether a second RPC is
+    configured: the epoch a voucher is held to, the floor, the reservation bounds of a release (lifted only when that
+    release's own epoch reading was witnessed) and every record cleared on a reading all take it from there. A paid
+    release follows one head; a claim pass one to screen and one after it sends.
+  - **Which head, when the two differ.** The second's own head may be up to `HEAD_SKEW` blocks from the one both
+    stand behind. Where a stale head would help an attacker, the more advanced of the two is taken (`Head::latest`):
+    the epoch an expiry is judged by is the later of the contract's epoch at the agreed head and the epoch at the
+    second's own head (`chain::epoch_at`, `block / epochBlocks`, at most one epoch on), and the floor rises to it, so
+    a first RPC just behind an epoch boundary can't let in a voucher the chain already won't pay (R10-CHAIN-1). Where
+    being behind is the conservative side (room under a cap, a deposit), the smaller reading is taken. With a second
+    named and no head it stands behind now, a paid release is refused before any work.
+  - **Reputation** (route ranking for paid calls, `chain::reputation_history`): read only up to the head the node
+    followed, agreed by the second when one is named (`history_head`), every log range compared with the second's
+    logs over the same blocks (`gas::agreed_logs`), into a copy kept only once all of it agrees. A disagreement stops
+    reading on (`ranking_halted`) and tells the owner; the ranking stands on what was read before, and no unverified
+    event is ranked on (R10-CHAIN-2).
   - **With one RPC on a chain reached over the network**, the node holds back every write that must not go twice
     (deposits, stakes, bounty posts, its registration, USDC sends) and gives back no gas it set aside, since whether
     such a write landed decides whether it is signed again (`rpc::Signs::Once`); it says so once, in its health, and in
@@ -568,6 +583,9 @@ Arc's gas. Nobody is sent USDC to spend.
       in all and not a cap in USDC. The bodies whose lines haven't come are held to 500 for one payer or one agent key
       and 10,000 in all, after which the node takes no more paid releases until those lines come or a witness lets
       their notes age out.
+    - *Reputation, with one RPC*: the history routes are ranked by (its uses, credits, delistings, fees) is that RPC's
+      logs, on its word. A lie can reorder which route a paid call picks; what a pick can spend is still held by the
+      agent key's cap, the payer's deposit and the route's listed fee.
     - *Lines it holds as a watchtower* (`watching.json`): a line the one RPC says is spent is kept and not sent until
       a witness reads it spent, and a line goes as past its window only by a witnessed epoch; one only the one RPC
       calls past it is neither tried nor dropped, held within the store's bounds (which refuse new hand-overs, not old

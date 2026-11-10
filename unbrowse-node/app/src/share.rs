@@ -563,7 +563,13 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     }
     // One reading of the epoch a witness stands behind, for this release (R9-CHAIN-1): what lifts the books' bounds and
     // what the voucher is held to, never whether a second RPC is merely named. A contradiction refuses the release.
-    let seen = chain::witness_epoch(&node.chain).await?;
+    // One head followed for the whole release (`rpc::Head`): one `anchor::advance`, every reading made at it.
+    let head = chain::follow_head(&node.chain).await?;
+    let seen = chain::witness_epoch_at(&node.chain, &head).await?;
+    // With a second RPC named and no head it stands behind now, nothing paid is served: fail closed before any work.
+    if seen.is_none() && crate::rpc::second_url()?.is_some() {
+        return Err("no finalized head the second RPC stands behind can be followed now, so no paid body is served; try again".into());
+    }
     // A line this node couldn't keep would be dropped: with its books full, it takes on none (R6-CHAIN-3). Checked here
     // first, so a full node spends no voucher; the place itself is reserved below, as the body goes out.
     chain::may_take_paid_lines(seen.is_some())?;
@@ -596,7 +602,7 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     if whose == Whose::Own && !ours.contains(&e.contributor) {
         return Err("the entry is another contributor's".into());
     }
-    network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units, seen).await?;
+    network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units, seen, &head).await?;
     // A body callers pay for is one the store keeps longest.
     recipe::used_body(content_id, std::time::SystemTime::now());
     // The line's place in the books, reserved before the body goes out (R7-CHAIN-1): refused, nothing is released.
@@ -2240,6 +2246,71 @@ mod tests {
 
         assert!(store::load_route(&r.id).is_none(), "both withdrew");
         assert!(n.share.withdrawn(entry));
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// R9-CHAIN-1 and R10-CHAIN-1, through a whole release: the honest second RPC is the devnet itself, and the first
+    /// a proxy of it that says the chain is further back than it is. 150 blocks back, the second stands behind no head
+    /// the first names and nothing paid is served. 20 blocks back, across an epoch boundary, the two agree on a head in
+    /// epoch 1 while the second's own head is in epoch 2: a voucher of epoch 0, which the first's epoch would let in,
+    /// is refused, and one of epoch 1 is served. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_release_holds_a_stale_first_rpc_to_the_second_rpcs_head() {
+        use alloy::providers::Provider;
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("stale-release");
+        let port = crate::testchain::free_port();
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port.to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let n = crate::testchain::node("stale");
+        n.chain.start().await.expect("the devnet");
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
+        chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
+        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
+        chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 300 * 86_400).await.unwrap();
+        let body = recipe::of_route(&search_route(1)).unwrap();
+        let a = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &body, 0.01).await.unwrap().unwrap();
+        let (cid, entry) = (a.listing.content_id.clone(), a.listing.entry());
+        let mut r = search_route(1);
+        r.id = "route-items".into();
+        r.listing = Some(store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: 1, live: true });
+        store::save_route(&r).unwrap();
+        let d = n.chain.deployed().unwrap();
+        let me = chain::owner_address(keys).unwrap();
+        let pay = |epoch: u64| network::sign_body_voucher(keys, agent.index, &chain::domain(&d), me, entry, &cid, d.fee_units(0.01), epoch).unwrap().to_bytes();
+        let (old, current) = (pay(0), pay(1));
+
+        // The chain moves on until its finalized head is 10 blocks into epoch 2, however far behind its latest the
+        // devnet keeps finality.
+        let real: reqwest::Url = format!("http://127.0.0.1:{port}").parse().unwrap();
+        let p = crate::rpc::ProviderBuilder::new().connect_http(real.clone());
+        let length = d.blocks_per_epoch();
+        let latest = p.get_block_number().await.unwrap();
+        let finalized = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap().header.number;
+        let _: serde_json::Value = p.raw_request("anvil_mine".into(), (alloy::primitives::U256::from(2 * length + 10 + (latest - finalized) - latest),)).await.unwrap();
+        let finalized = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap().header.number;
+        assert_eq!(finalized, 2 * length + 10, "the second's own head is 10 blocks into epoch 2");
+
+        // The second RPC is the devnet; the node's own RPC is the lying proxy.
+        let behind = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(150));
+        let first = crate::testchain::lying_rpc(real.clone(), behind.clone(), None).await;
+        let _proxy = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+        store::save_settings(&store::Settings { check_rpc: Some(real.to_string()), ..store::load_settings() }).unwrap();
+        let peer = PeerId::random();
+
+        let why = release(&n, peer, &cid, &current).await.expect_err("150 blocks back: no head the second stands behind");
+        assert!(why.contains("second RPC stands behind"), "{why}");
+        assert!(crate::rpc::halted().is_none(), "a stale first is no contradiction");
+
+        behind.store(20, std::sync::atomic::Ordering::SeqCst);
+        let why = release(&n, peer, &cid, &old).await.expect_err("a voucher two epochs old at the second's head");
+        assert!(why.contains("epoch is over"), "{why}");
+        assert_eq!(chain::epoch_floor().unwrap(), 2, "the floor is the later head's epoch");
+        let served = release(&n, peer, &cid, &current).await.expect("a voucher of the last epoch is still served");
+        assert_eq!(recipe::content_id(&served), cid);
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
     }

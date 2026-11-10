@@ -236,6 +236,35 @@ pub(crate) async fn logs(
     Ok(out)
 }
 
+/// How an error from `agreed_logs` begins when the second RPC's logs differ from the first's.
+pub(crate) const LOGS_DISAGREE: &str = "the second RPC's logs differ from the first's";
+
+/// `logs` from `from` to `to`, checked against the owner's second RPC over the same blocks when one is named
+/// (R10-CHAIN-2): the same logs, each by its block, index, transaction, address, topics and data, or an error that
+/// begins with `LOGS_DISAGREE`. With no second RPC, the first's logs, on its word.
+pub(crate) async fn agreed_logs(p: &impl Provider, filter: alloy::rpc::types::Filter, from: u64, to: u64) -> Result<Vec<alloy::rpc::types::Log>, String> {
+    let ours = logs(p, filter.clone(), from, Some(to)).await?;
+    let Some(q) = crate::rpc::second()? else { return Ok(ours) };
+    let theirs = logs(&q, filter, from, Some(to)).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
+    if !same_logs(&ours, &theirs) {
+        return Err(format!("{LOGS_DISAGREE} over blocks {from} to {to} ({} against {})", ours.len(), theirs.len()));
+    }
+    Ok(ours)
+}
+
+/// Whether two RPCs gave the same logs, in whatever order.
+pub(crate) fn same_logs(a: &[alloy::rpc::types::Log], b: &[alloy::rpc::types::Log]) -> bool {
+    let keys = |ls: &[alloy::rpc::types::Log]| {
+        let mut k: Vec<String> = ls
+            .iter()
+            .map(|l| serde_json::json!([l.block_number, l.block_hash, l.log_index, l.transaction_hash, l.inner.address, l.inner.data.topics(), l.inner.data.data]).to_string())
+            .collect();
+        k.sort();
+        k
+    };
+    keys(a) == keys(b)
+}
+
 pub(crate) fn log(what: &str, kind: &str, unb_amount: Option<f64>, tx: &str, note: Option<String>) {
     store::log_activity(&Activity {
         at: store::now(),
