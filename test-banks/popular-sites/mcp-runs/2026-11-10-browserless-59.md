@@ -164,3 +164,55 @@ server-verified on the providers' own demo pages, not in this bank.
 sign-in frame, a Pinterest sign-in frame, and a page that draws a picture of a Turnstile): the detector errs toward
 "look", and the agent's look settles it. After this run the page's own words count too (`captcha`, `验证码`, "verify
 you are human", "slide to verify", "human verification"), which is what makes the Sogou page read `asks: true`.
+
+## Where the next session picks this up (2026-11-11)
+
+**Numbers.** 37 answered browserlessly in the run; **36 reproduce today** (`makemytrip.com` cannot be reached from
+this network at all: `curl` 000, its front page 403). The other 22 and their causes are in the two tables above.
+
+**Engine work done and pinned by tests** (all on `feat/doors-sharing-2026-11-08`):
+
+| Fix | Test |
+|---|---|
+| a request's headers are one entry per name (the walk's `requestWillBeSent` + `requestExtra` were merged case-sensitively, so `accept`/`referer`/`content-type` went out twice) | `a_requests_cookies_are_kept_as_sent` |
+| the page a call was made from rides with it (`referer`, `origin`), and a caller's word inside it is swapped | `the_page_a_call_was_made_from_rides_with_it` |
+| a page is asked for as a page, not as the script fetch its shape came from | `a_page_is_asked_for_as_a_page` |
+| a caller's word in a POST JSON body, and inside a JSON in a query (`Held`) | `a_value_in_a_json_body_is_the_callers_input`, `a_word_inside_a_json_in_a_query_is_the_callers_word` |
+| a picked call that carries the caller's word is a route of its own | `a_picked_call_that_carries_the_callers_word_is_a_route_of_its_own` |
+| `DOMImplementation` on the page's window | `a_page_that_asks_for_a_dom_implementation_gets_one` |
+| DOM descriptors read through a prototype (get **and** set) | (covered by the etsy runs; see below) |
+| the XHR answer's properties as prototype accessors | `a_page_that_wraps_the_xhr_answer_finds_its_accessors` |
+| a stylesheet the page inserts answers its `load` | `a_stylesheet_the_page_inserts_answers_its_load` |
+| the transport's ClientHello is Chrome 155's, RSA-PSS-PSS sigalgs included (`JA4 t13d1518h2_8daaf6152771_4980c97edce0` for both) | `examples/tls_probe.rs` |
+
+**Open threads, most promising first.**
+
+1. **trip.com** — the sandbox now runs the page far enough to make the flight search itself: `17 → 34` calls, reaching
+   `POST /restapi/soa2/27015/FlightListSearch` and `FlightListSearchSSE`. The stored route `e5352e8b435279ff` targets
+   `CityDataSearch` (a city-name call), so it heals. Next: walk `https://www.trip.com/flights/showfarefirst?dcity=bjs&acity=sin&ddate=2027-06-01`,
+   pick the `FlightListSearch` candidate, call with `dcity=sha`, and require `ok: true`, `browser: false`. The walk
+   returned 0 candidates on three attempts (`/v1/walk` 200, empty list) — try again later or with a warm profile.
+2. **etsy.com** — sandbox 4 of the page's 271 calls; the consent SDK stops at `s is not a function @ airgap.js:5:14282`
+   (a *shadowed local binding*: the module's own `s` is `Function.prototype.call.bind(Function.prototype.call)`, so
+   there is no global to install). The descriptor/XHR/DOMImplementation classes are closed. Behind it: a 101-script app
+   shell to hydrate. This is a compatibility programme, not a patch.
+3. **aljazeera.com** — `/search/<word>` answers 403 to this machine (front page 200), and the `SearchQuery` call is
+   page-signed (`recaptcha-token` per load). The binder is fine (test above).
+4. **loc.gov** — closed by measurement: JA4 identical to the minting Chrome, the jar holds the browser's live
+   `cf_clearance`, and Cloudflare still answers 403 "Just a moment…". Only a different network (or Cloudflare's own
+   trust) changes it.
+5. **sogou.com** — the walk yields a 2 143-byte verification page plus hot-word/ad calls; nothing to bind.
+6. **makemytrip.com** — retry when the host answers (`curl` 000 / 403 today), then re-walk and pick its hotel listing.
+7. **External, needs the owner:** network refusals (ebay.de/com, hbo.com, opentable.sg, reddit.com, hilton.com,
+   makemytrip.com), unusable case URLs (vivo.com.cn, chase.com, service.gov.uk, lazada.com, mysql.com, bild.de), and
+   login/app walls (pinterest.com, bestbuy.com, youku.com).
+
+**Running it.** The scratch node used for all of this is at `/tmp/unbbank` (port 7796,
+`UNBROWSE_HOME=/tmp/unbbank/home`, binary `/tmp/unbmore-node`, browser `/tmp/unbmore-browser`, agent key in
+`/tmp/unbbank/token`). Calls are hand-driven: `POST /v1/do`, `POST /v1/walk` (+`pick`), `POST /v1/routes/{id}/call`,
+`POST /v1/challenge` for a door. Route ids and their second-value timings are in the table at the top.
+
+**Two cautions.** `vendor/btls-sys` is gitignored and locally patched for the RSA-PSS-PSS code points (a fresh checkout
+does not have it; `http.rs` falls back to the unpatched shape once per process, via `SIGALGS_HELD`). And the sandbox
+tests boot a Node child each: in parallel on a loaded machine three or four of them time out — run them one at a time
+before believing a failure.
