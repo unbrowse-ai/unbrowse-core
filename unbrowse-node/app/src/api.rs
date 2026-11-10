@@ -47,7 +47,9 @@ mod judge;
 mod open;
 mod peers;
 mod mcp;
+mod signed;
 mod window;
+pub(crate) use signed::{event_id, SignedBy};
 pub(crate) use open::do_open;
 pub(crate) use search::*;
 use browse::*;
@@ -102,7 +104,7 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or((StatusCode::UNAUTHORIZED, "send your agent token as a Bearer token".into()))?;
+        .ok_or((StatusCode::UNAUTHORIZED, "sign the request with your agent token (the SDKs and `unb` do): the token itself is never sent".into()))?;
     if !node.unlocked() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, node.locked_because()));
     }
@@ -769,7 +771,7 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/owner/{cmd}", post(owner_command).layer(axum::middleware::from_fn(counted)))
         // Needs no token, but answers for the owner's token too, so it is served beside the owner's routes.
         .route("/v1/node/proof", get(node_proof))
-        .with_state(door);
+        .with_state(door.clone());
     // Every agent primitive's route, made from the one list the MCP tools are made from.
     let mut app = Router::new();
     for p in PRIMITIVES {
@@ -789,6 +791,8 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/v1/health", get(health))
         .with_state(node)
         .merge(owner)
+        // Every route's token comes through one door: a signed request, checked and answered signed (`signed.rs`).
+        .layer(axum::middleware::from_fn_with_state(door.clone(), signed::signed_door))
         .layer(axum::middleware::from_fn_with_state(port, own_host_only));
     // A node an update just started may find the port still held by the one it replaced, for a moment.
     let mut tries = if update::handed_over() { 30 } else { 1 };

@@ -13,7 +13,14 @@ Any agent that speaks MCP or HTTP can use the node. It needs a running node and 
 | `POST http://127.0.0.1:7788/mcp` | MCP over Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list`, `tools/call` |
 | `http://127.0.0.1:7788/v1/*` | the same primitives as HTTP |
 
-Each request carries `Authorization: Bearer <token>`. Both surfaces are made from one list, `PRIMITIVES` in
+Each request is signed with the agent's token, and the token itself never goes over the wire: the request names the
+token by its key (`x-unbrowse-key`) and carries an HMAC-SHA256 keyed by the token over the method, the path with its
+query, the body's SHA-256, the time and a fresh nonce. The node takes each nonce once and signs its answer
+(`x-unbrowse-reply`, over the status, the body's SHA-256 and the nonce), and a client uses only an answer the node
+signed. A process that took the node's address, or relays it, gets one request it can't send again and no token, and
+can't hand the client an answer of its own (`unbrowse_core::signed`, `app/src/api/signed.rs`). The SDKs, `unb`,
+`unb mcp`, `unbrowse mcp` and the window sign. A plain `Authorization: Bearer <token>` is refused unless the owner
+allows it (below). Both surfaces are made from one list, `PRIMITIVES` in
 `unbrowse-node/app/src/api.rs`, and written out as [`agent-api.json`](../../unbrowse-node/agent-api.json):
 
 | MCP tool | HTTP | What it does |
@@ -74,11 +81,25 @@ skills, copy [`skills/unbrowse`](../../skills/unbrowse) into its skills folder.
   ([your-first-call.md](../start/your-first-call.md#4-from-your-own-code)).
 - **`unb`.** `unbrowse do …`, `unbrowse browse …`, `unbrowse search …` and the rest, with the two `export` lines from
   the setup ([CLI.md §4](../CLI.md#4-unb-the-agents-shell-client)).
-- **HTTP.** `curl` the `/v1` routes with the bearer header. Agent access in the window has example requests to copy.
+- **HTTP.** Sign each request as above (the SDKs' `signed.ts` and `_signed.py` are short to copy). A plain bearer
+  header is refused unless the owner allows it.
 
-Before it sends the token, `unb` asks the node to prove it is the node the token is for (`GET /v1/node/proof`), so a
-process that took the port never sees it. Every request must also name the node's own host and port
-(`api.rs` `own_host_only`), so a web page in a browser can't reach it by another name.
+Before each request the SDKs, `unb` and the window ask what answers at the node's address to prove it is the node the
+token is for (`GET /v1/node/proof`). That keeps what a request says from a listener that took the port and can't reach
+the node; it doesn't keep the token safe by itself (a process that relays the challenge to the node passes it), which
+is why the token is never sent at all. Every request must also name the node's own host and port (`api.rs`
+`own_host_only`), so a web page in a browser can't reach it by another name.
+
+### Bearer tokens, for an older client
+
+`unbrowse agent bearer on` lets the node take a token sent as a plain `Authorization: Bearer` header, from a client of a
+release before signed requests (an MCP client set up with that header), and `unbrowse agent bearer off` stops it; turning
+it on asks the owner first. A new install has it off. A node upgraded from a release before signed requests has it on
+(its agents were set up to send one), until the owner turns it off; `unbrowse connect` sets Claude Code up again
+without one. What still sends a bearer token: an MCP config an earlier `unbrowse connect`, `agent new` setup or the
+docs set up with an `Authorization` header, a script of the owner's that sends one, and this repository's own test
+harnesses (`test-banks/popular-sites/scratch-node.sh` and the Antithesis setup write the setting on for their scratch
+nodes).
 
 Not built: plugins that connect an agent for you (no `integrations/` directory in this repository).
 

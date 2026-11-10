@@ -1,6 +1,6 @@
 # The Unbrowse node's MCP server, for ~/.codex/config.toml.
-# `unbrowse mcp` relays Codex's MCP messages to the node, and sends the token only to a node that has just proved it
-# holds it. The token is read from UNBROWSE_AGENT_TOKEN when Codex starts; it is never written here.
+# `unbrowse mcp` relays Codex's MCP messages to the node, each signed with the token, which never goes over the wire.
+# The token is read from UNBROWSE_AGENT_TOKEN when Codex starts; it is never written here.
 [mcp_servers.unbrowse]
 command = "unbrowse"
 args = ["mcp"]

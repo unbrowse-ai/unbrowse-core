@@ -82,11 +82,15 @@ console.log(await node.whoami()); // { agent, address, node }
 `UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeoutMs` to 330 000 (`do` may walk a page, which can take a
 minute).
 
-Before every request that carries a token, the client asks what listens at `baseUrl` to prove it is the node the token
-is for (`GET /v1/node/proof` with a fresh challenge and the token's key, never the token). A listener that can't (a
-process that took the node's port while it was away, or a node that no longer holds the token) gets nothing, and the
-request fails with `AuthenticationError` saying the token wasn't sent. The owner's client does the same with the
-owner's token.
+The token never goes over the wire. Each request is signed with it: the request names the token by its key and carries
+an HMAC-SHA256 keyed by the token over the method, the path with its query, the body's SHA-256, the time and a fresh
+nonce, which the node takes once. The node signs its answer over the status, the body's SHA-256 and the nonce (and each
+event of the owner's stream with its place in it), and the client uses only an answer the node signed. A process that
+took the node's address, or relays it, gets the one request it relayed and nothing it can use again, and can't hand the
+client an answer of its own: an unsigned or wrongly signed answer is a `NodeConnectionError`. Before each request the
+client also asks what listens at `baseUrl` to prove it is the node the token is for (`GET /v1/node/proof`, with a fresh
+challenge and the token's key): a listener that took the port and can't reach the node gets nothing of what a request
+says. The proof alone doesn't keep the token safe (a relay passes it); the signing does.
 
 ## Say what you want
 
@@ -415,7 +419,7 @@ try {
 
 ## HTTP
 
-Each method is one request to the node's agent API, authenticated with `Authorization: Bearer <token>`. Request
+Each method is one request to the node's agent API, signed with the token (above). Request
 bodies use the API's snake case; results come back camel-cased.
 
 | Method | Route |

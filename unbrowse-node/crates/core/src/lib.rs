@@ -10,6 +10,7 @@ pub mod owner_pass;
 pub mod recovery;
 pub mod sealed;
 pub mod seed;
+pub mod signed;
 pub mod vault;
 
 pub use backup::BackupError;
