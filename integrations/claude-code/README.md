@@ -2,13 +2,16 @@
 
 A Claude Code plugin that connects Claude to the Unbrowse node on your machine. It brings:
 
-- the node's MCP server, at `<node address>/mcp`: every agent tool the node serves (`unbrowse_do`, `unbrowse_browse`,
+- the node's MCP server, through `unbrowse mcp`: every agent tool the node serves (`unbrowse_do`, `unbrowse_browse`,
   `unbrowse_search`, `unbrowse_call`, `unbrowse_logins`, `unbrowse_judge`, `unbrowse_report` and the rest, as
   [CLI.md §5](../../docs/CLI.md#5-the-agent-api-and-mcp-tools) lists them)
 - the skill [`unbrowse`](../../skills/unbrowse/SKILL.md), linked from the repository's `skills/` so there is one copy
   (`unbrowse-map` isn't included: it works only from a checkout of this repository)
 
-It needs a running node ([docs/start/install.md](../../docs/start/install.md)). The node needs no account and no
+It needs a running node ([docs/start/install.md](../../docs/start/install.md)) and the `unbrowse` command on PATH
+(`npm install -g unbrowse`): the plugin starts `unbrowse mcp`, which relays Claude's MCP messages to the node and sends
+the agent token only to a node that has just proved it holds it, so a process that took the node's port while it was
+away never sees the token. Claude Code never holds the token's HTTP connection itself. The node needs no account and no
 sign-in: it joins the network with its own wallet (spec §86), and linking a wallet of yours is optional, only for
 cashing out ([ONBOARDING.md](../../docs/ONBOARDING.md#2-linking-a-wallet-optional)).
 
@@ -63,7 +66,7 @@ A call can take minutes when the node walks a page, so the server's tool timeout
 | Path | What it is |
 |---|---|
 | `.claude-plugin/plugin.json` | The manifest, and the two values Claude Code asks for |
-| `.mcp.json` | The node's MCP server, at `<node address>/mcp` with the agent token as a bearer token |
+| `.mcp.json` | The node's MCP server: `unbrowse mcp`, given the node address and the agent token in its environment |
 | `skills/unbrowse` | A link to `skills/unbrowse` at the repository root |
 
 The marketplace is [`.claude-plugin/marketplace.json`](../../.claude-plugin/marketplace.json) at the repository root.

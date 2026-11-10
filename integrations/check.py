@@ -109,8 +109,9 @@ for entry in claude_market.get("plugins", []):
                 fail(f"{rel(mcp_path)}: ${{user_config.{name}}} isn't in plugin.json's userConfig")
         servers = (load_json(mcp_path) or {}).get("mcpServers", {})
         for sname, server in servers.items():
-            if not str(server.get("url", "")).endswith("/mcp"):
-                fail(f"{rel(mcp_path)}: server {sname} should be the node's /mcp")
+            # The token goes through `unbrowse mcp`, which proves the node first; an HTTP entry hands it to the client.
+            if server.get("command") != "unbrowse" or server.get("args") != ["mcp"] or "url" in server or "headers" in server:
+                fail(f"{rel(mcp_path)}: server {sname} should start `unbrowse mcp`, never send the token itself")
     skills = plugin / "skills"
     if skills.is_dir():
         for skill in skills.iterdir():
@@ -139,8 +140,14 @@ for entry in codex_market.get("plugins", []):
         must_exist(skill / "SKILL.md", f"Codex plugin skill {skill.name}")
     servers = (load_json(plugin / manifest.get("mcpServers", ".mcp.json")) or {}).get("mcpServers", {})
     for sname, server in servers.items():
-        if server.get("bearer_token_env_var") != "UNBROWSE_AGENT_TOKEN":
-            fail(f"{src}: server {sname} should send UNBROWSE_AGENT_TOKEN as its bearer token")
+        if (
+            server.get("command") != "unbrowse"
+            or server.get("args") != ["mcp"]
+            or "UNBROWSE_AGENT_TOKEN" not in (server.get("env_vars") or [])
+            or "url" in server
+            or "bearer_token_env_var" in server
+        ):
+            fail(f"{src}: server {sname} should start `unbrowse mcp` with UNBROWSE_AGENT_TOKEN, never send the token itself")
 
 # ---- the tools each plugin declares, against what the node serves ----
 

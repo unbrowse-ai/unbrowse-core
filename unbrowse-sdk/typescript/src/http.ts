@@ -154,7 +154,7 @@ export async function proveNode(line: Line, token: string, timeoutMs: number): P
  * One request to the node. Answers are JSON unless `raw`, which hands back the response itself. `timeoutMs` 0 waits
  * as long as the caller's signal lets it (a stream of events).
  */
-export async function send(line: Line, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number } = {}): Promise<any> {
+export async function send(line: Line, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number; headers?: Record<string, string> } = {}): Promise<any> {
   const limit = opts.timeoutMs ?? line.timeoutMs;
   const timeout = limit > 0 ? AbortSignal.timeout(limit) : undefined;
   const signals = [opts.signal, timeout].filter((s): s is AbortSignal => !!s);
@@ -166,6 +166,7 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
     res = await line.fetch(`${line.baseUrl}${path}`, {
       method,
       headers: {
+        ...opts.headers,
         ...(token && { authorization: `Bearer ${token}` }),
         ...(opts.body !== undefined && { "content-type": "application/json" }),
         ...(opts.accept && { accept: opts.accept }),
