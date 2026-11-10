@@ -563,7 +563,9 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     }
     // One reading of the epoch a witness stands behind, for this release (R9-CHAIN-1): what lifts the books' bounds and
     // what the voucher is held to, never whether a second RPC is merely named. A contradiction refuses the release.
-    let seen = chain::witness_epoch(&node.chain).await?;
+    // One head followed for the whole release (`rpc::Head`): one `anchor::advance`, every reading made at it.
+    let head = chain::follow_head(&node.chain).await?;
+    let seen = chain::witness_epoch_at(&node.chain, &head).await?;
     // A line this node couldn't keep would be dropped: with its books full, it takes on none (R6-CHAIN-3). Checked here
     // first, so a full node spends no voucher; the place itself is reserved below, as the body goes out.
     chain::may_take_paid_lines(seen.is_some())?;
@@ -596,7 +598,7 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     if whose == Whose::Own && !ours.contains(&e.contributor) {
         return Err("the entry is another contributor's".into());
     }
-    network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units, seen).await?;
+    network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units, seen, &head).await?;
     // A body callers pay for is one the store keeps longest.
     recipe::used_body(content_id, std::time::SystemTime::now());
     // The line's place in the books, reserved before the body goes out (R7-CHAIN-1): refused, nothing is released.

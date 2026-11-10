@@ -257,12 +257,14 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
         // With none left to pay, the pass below sends nothing and lets the claimed lines go.
         let mut unclaimed = Vec::new();
         let mut claimed = Vec::new();
+        // One head for the pass's witnessed readings (`rpc::Head`).
+        let p = ProviderBuilder::new().connect_http(chain::url());
+        let head = crate::rpc::Head::follow(&p).await?;
         for o in &due {
             if spent(&d, o).await? {
                 // Let go only once more than the one RPC's word reads it spent (R5-CHAIN-1); until then it is kept, not
                 // sent, and read again on the next pass.
-                let p = ProviderBuilder::new().connect_http(chain::url());
-                if chain::spent_witnessed(&p, d.settlement, chain::spent_key(&o.voucher(), chain::line_leaf(&o.line()))).await? == Some(true) {
+                if chain::spent_at(&head, &p, d.settlement, chain::spent_key(&o.voucher(), chain::line_leaf(&o.line()))).await? == Some(true) {
                     claimed.push(chain::owed_key(o));
                 }
             } else {

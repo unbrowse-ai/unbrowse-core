@@ -383,7 +383,9 @@ fn spend(v: &BodyVoucher, seen: Option<u64>, room: U256) -> Result<(), String> {
 ///
 /// `seen` is the epoch a witness stood behind for this release (`chain::witness_epoch`, read once by the caller), `None`
 /// when none did: it raised the floor every decision here is held to.
-pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id: FixedBytes<32>, content_id: &str, fee: U256, seen: Option<u64>) -> Result<(), String> {
+///
+/// `head` is that release's followed head (`rpc::Head`): the one head every witnessed and agreed value here is read at.
+pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id: FixedBytes<32>, content_id: &str, fee: U256, seen: Option<u64>, head: &crate::rpc::Head) -> Result<(), String> {
     let d = chain.deployed()?;
     check_body_voucher(v, &d, entry_id, content_id, fee)?;
     let floor = chain::epoch_floor()?;
@@ -393,7 +395,7 @@ pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id
     // witnessed floor, and early only on its line read paid with a witness (R8-CHAIN-3): never on the one RPC's word.
     if let Some(r) = refusal(v.payer) {
         let paid = match r.line {
-            Some(key) => chain::line_spent_witnessed(chain, key).await?,
+            Some(key) => chain::line_spent_witnessed(chain, key, head).await?,
             None => None,
         };
         held_by_refusal(v.payer, floor, paid)?;
@@ -408,10 +410,10 @@ pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id
     // behind (R8-CHAIN-2): read just now (a contradiction refused above), and the floor kept across restarts.
     // With a second RPC named, a voucher needs a witnessed epoch now: asking more of a named witness, never less.
     voucher_open(v.epoch, now, seen, floor, crate::rpc::second_url()?.is_some() || crate::rpc::chain_is_here())?;
-    let room = chain::agent_room(chain, v.payer, v.agent, v.epoch).await?;
+    let room = chain::agent_room(chain, v.payer, v.agent, v.epoch, head).await?;
     // A deposit pays lines in the order they are claimed, so it must cover the stream's whole signed total and what
     // the payer's other streams owe this server, not this fee alone (issue #181).
-    let (spendable, streams) = chain::exposure(chain, v.payer, &chain::owed_of(v.payer), Some((v.agent, v.epoch))).await?;
+    let (spendable, streams) = chain::exposure(chain, v.payer, &chain::owed_of(v.payer), Some((v.agent, v.epoch)), head).await?;
     chain::covers(spendable, room, &streams, (v.agent, v.epoch), v.amount)?;
     spend(v, chain::seen_epoch(), room)
 }
