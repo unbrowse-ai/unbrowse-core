@@ -1556,6 +1556,10 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     if site_holds_a_card(&site) {
         return Err(CARD_IS_THE_OWNERS.into());
     }
+    // A login typed into a page is a step in it: none while a checkout waits.
+    if let Some(why) = crate::payhold::waiting() {
+        return Err(why);
+    }
     let target = &args[1];
     let page = run(&site, Some(&tab), &["get", "url"])?;
     let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
@@ -1647,12 +1651,24 @@ pub(crate) fn site_holds_a_card(site: &str) -> bool {
     crate::payhold::held(site).is_some()
 }
 
+/// Whether a command only reads the page it is sent to: what an agent may still do on a site no hold covers while a
+/// checkout waits for the owner. Default-deny: a read of the page (`snapshot`, `get`, `is`), a picture, a wait on
+/// nothing the agent wrote, and closing its tab. A click, a key, a fill, a choice, a focus, a hover, a scroll, a
+/// navigation, an upload, a `find` (which can act), a script, and any command named later, are steps.
+fn reads_a_page(args: &[String]) -> bool {
+    matches!(args.first().map(String::as_str), Some("snapshot" | "get" | "is" | "screenshot" | "wait" | "close")) && !runs_script(args)
+}
+
 /// The rule every agent command on `site` crosses, from any session and any tab, the node's own heal included: while
 /// a card sits in a page of the site, or the owner is deciding on one, only what [`card_safe`] names goes. `Ok(None)`:
 /// the command goes on to the browser. `Ok(Some(answer))`: the node answered it itself, from the browser's own list of
 /// its tabs. `Err`: refused, nothing sent.
 fn card_gate(site: &str, tab: &str, args: &[String]) -> Result<Option<String>, String> {
     if !site_holds_a_card(site) {
+        // Another site, while a checkout waits anywhere: its pages are read, but no step is taken in them.
+        if let Some(why) = crate::payhold::waiting().filter(|_| !reads_a_page(args)) {
+            return Err(why);
+        }
         return Ok(None);
     }
     let answer = |field: &str| tab_info(site, tab).and_then(|t| t[field].as_str().map(String::from)).map(|v| Some(unsaid(site, v))).ok_or_else(|| CARD_IS_THE_OWNERS.to_string());
@@ -1687,10 +1703,23 @@ pub(crate) fn may_drive_the_page(site: &str, session: &str, args: &[String]) -> 
 /// Refuses, before anything else runs, a command [`card_gate`] would refuse on `site`: the caller does nothing of its
 /// own in the site's pages first.
 pub(crate) fn refuse_where_a_card_sits(site: &str, args: &[String]) -> Result<(), String> {
-    if card_safe(args).is_none() && site_holds_a_card(site) {
-        return Err(CARD_IS_THE_OWNERS.into());
+    if site_holds_a_card(site) {
+        if card_safe(args).is_none() {
+            return Err(CARD_IS_THE_OWNERS.into());
+        }
+    } else if let Some(why) = crate::payhold::waiting().filter(|_| !reads_a_page(args)) {
+        return Err(why);
     }
     Ok(())
+}
+
+/// Runs `f` in a turn of `site`'s browser: no agent command (each takes the same turn, `run`) and no card fill (which
+/// measures, types and measures again in one, `fill_card`) comes between its steps. The caller checks its gate again
+/// inside the turn, so a hold begun while it waited is seen.
+pub(crate) fn in_the_sites_turn<T>(site: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let gate = gate(&format!("site:{site}"));
+    let _turn = take_turn(&gate, site)?;
+    f()
 }
 
 /// Why a request the node would send to `host` waits (`unbrowse_learn::hold`): it is on a site a checkout hold covers
@@ -1704,7 +1733,7 @@ pub fn card_holds_host(host: &str) -> Option<String> {
 /// `action` and `formaction`, read against the page's address), and every host the browser's own record of `browser`
 /// shows its pages submitting to (a request that isn't a plain fetch of a resource) since `since`. What the page's
 /// server does once it has the order can't be known here.
-fn checkout_hosts(browser: &str, measured: &crate::checkout::Measured, since: u64) -> Vec<String> {
+fn checkout_hosts(browser: &str, measured: &crate::checkout::Measured, since: u64) -> (Vec<String>, bool) {
     let base = url::Url::parse(&measured.url).ok();
     let host_site = |u: &str| -> Option<String> {
         let at = match &base {
@@ -1732,27 +1761,33 @@ fn checkout_hosts(browser: &str, measured: &crate::checkout::Measured, since: u6
             }
         }
     }
-    for h in submitted_to(browser, since) {
+    let (submitted, whole) = submitted_to(browser, since);
+    for h in submitted {
         add(Some(h));
     }
-    hosts
+    (hosts, whole)
 }
 
 /// The sites the browser's own record of `browser` shows its pages sending something to (a request whose method isn't
 /// `GET`, `HEAD` or `OPTIONS`) since `since`, an hour back from it at most: the hosts a checkout submits to.
-fn submitted_to(browser: &str, since: u64) -> Vec<String> {
+fn submitted_to(browser: &str, since: u64) -> (Vec<String>, bool) {
     use std::io::{Read, Seek, SeekFrom};
     let path = capture_dir().join(format!("{}.jsonl", session_of(browser)));
-    let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+    let Ok(mut f) = std::fs::File::open(path) else { return (Vec::new(), false) };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let _ = f.seek(SeekFrom::Start(len.saturating_sub(16 << 20)));
     let mut bytes = Vec::new();
-    let _ = f.read_to_end(&mut bytes);
+    if f.read_to_end(&mut bytes).is_err() {
+        return (Vec::new(), false);
+    }
     let from = since.saturating_sub(3600) as f64;
+    // Whole when the file fit, or the part read reaches back past where the checkout began.
+    let mut whole = len <= 16 << 20;
     let mut out: Vec<String> = Vec::new();
     for line in String::from_utf8_lossy(&bytes).lines().filter(|l| l.contains("\"exchange\"")) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         if v["type"] != "exchange" || v["t"].as_f64().is_some_and(|t| t < from) {
+            whole = true;
             continue;
         }
         let req = &v["entry"]["request"];
@@ -1766,20 +1801,31 @@ fn submitted_to(browser: &str, since: u64) -> Vec<String> {
             }
         }
     }
-    out
+    (out, whole)
 }
 
 /// Holds `browser`'s site, and every host its checkout as measured names, from now until the owner releases it. Err
 /// when the hold can't be kept: the caller fills no card.
 pub fn hold_checkout(browser: &str, measured: &crate::checkout::Measured) -> Result<(), String> {
     let since = crate::payhold::of(browser).map(|h| h.since).unwrap_or_else(store::now);
-    crate::payhold::begin(browser, &checkout_hosts(browser, measured, since))
+    let (hosts, whole) = checkout_hosts(browser, measured, since);
+    crate::payhold::begin(browser, &hosts)?;
+    // A record cut short or missing can't say every host the checkout sent to: the owner is told. Nothing that
+    // changes state goes anywhere while the hold lasts (`payhold::waiting`), so what it misses is only a read.
+    if !whole {
+        crate::payhold::warn(browser, "the browser's record of what the checkout sent was cut short or missing, so the hosts it sent to may not all be listed; nothing that changes state goes to any site while the hold lasts");
+    }
+    Ok(())
 }
 
 /// Sets [`card_holds_host`] as the rule every request the node sends crosses. Once a process is enough.
 pub fn hold_requests_where_a_card_sits() {
     static SET: std::sync::Once = std::sync::Once::new();
-    SET.call_once(|| unbrowse_learn::hold::set(card_holds_host));
+    SET.call_once(|| {
+        unbrowse_learn::hold::set(card_holds_host);
+        // While any checkout waits, nothing that changes state goes anywhere (`payhold::waiting`).
+        unbrowse_learn::hold::set_waiting(crate::payhold::waiting);
+    });
 }
 
 
@@ -1893,7 +1939,7 @@ pub fn checkout_of(site: &str, session: &str) -> Result<(String, String, crate::
 /// are the one who submits it and the one who ends the hold; this says what the node could and couldn't check.
 pub fn hand_over_note(site: &str, session: &str) -> Option<String> {
     let hold = crate::payhold::of(site)?;
-    let mut said = vec!["The node can't vouch for the amount or the order the page shows: check them on the page before you pay. The agent can't act on this site until you say the checkout is finished or dismissed.".to_string()];
+    let mut said = vec![format!("The node can't vouch for the amount or the order the page shows: check them on the page before you pay. Held for this checkout: {}. Until you say it is finished or dismissed, the agent can't act on these, and the node changes nothing anywhere.", crate::payhold::shown(&hold))];
     let measured = crate::checkout::measure(site, &tab_of(session));
     // What the checkout names now (a host it submitted to since the last look) is held with it too.
     if let Ok(now) = &measured {
@@ -3320,6 +3366,65 @@ mod tests {
         assert!(note.contains("can't vouch for the amount") && note.contains("field 1") && note.contains("couldn't measure"), "{note}");
         assert!(hand_over_note("nothing-held.example", "1:pay").is_none());
         crate::payhold::release("handoff.example").unwrap();
+    }
+
+    /// While any checkout waits for the owner, no agent command takes a step in any page of any site, however
+    /// unrelated (the order may be committed through a host the checkout reaches only later): every command the node
+    /// lets agents send and every action the browser's daemon accepts is either a read of the page or refused, a
+    /// vault login fill included. Reads of other sites go on, and once the owner releases the hold, so do steps.
+    #[test]
+    fn while_a_checkout_waits_the_agent_takes_no_step_on_any_site() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        crate::payhold::begin("waiting-shop.example", &[]).unwrap();
+        let tab = tab_of("1:elsewhere");
+        let daemon = include_str!("../../../unbrowse-browser/cli/src/native/actions.rs");
+        let mut names: Vec<String> = daemon
+            .lines()
+            .filter_map(|l| {
+                let rest = l.trim_start().strip_prefix('"')?;
+                let (name, tail) = rest.split_once('"')?;
+                (tail.trim_start().starts_with("=> handle_") && !name.is_empty()).then(|| name.to_string())
+            })
+            .collect();
+        names.extend(COMMANDS.iter().map(|c| c.to_string()));
+        names.extend(["focus", "hover", "scroll", "open", "find", "tomorrows_command"].map(String::from));
+        for name in &names {
+            let a = args(&[name.as_str(), "@e1"]);
+            let read = matches!(name.as_str(), "snapshot" | "get" | "is" | "screenshot" | "wait" | "close");
+            assert_eq!(reads_a_page(&a), read, "{name}");
+            if !read {
+                let why = card_gate("unrelated.example", &tab, &a).unwrap_err();
+                assert!(why.contains("waiting for the owner"), "{name}: {why}");
+                assert!(refuse_where_a_card_sits("unrelated.example", &a).is_err(), "{name}");
+            }
+        }
+        for read in [&["snapshot", "-i"][..], &["get", "text", "body"], &["is", "visible", "@e2"], &["screenshot"], &["wait", "1000"]] {
+            assert_eq!(card_gate("unrelated.example", &tab, &args(read)), Ok(None), "{read:?} reads another site");
+        }
+        assert!(card_gate("unrelated.example", &tab, &args(&["wait", "--fn", "go()"])).is_err(), "a wait on a script is a step");
+        crate::payhold::release("waiting-shop.example").unwrap();
+        assert_eq!(card_gate("unrelated.example", &tab, &args(&["click", "@e1"])), Ok(None), "released, the agent acts again");
+    }
+
+    /// A checkout adds at most a few other hosts to its hold, and the owner is shown every one it holds and how many
+    /// more it named: a hostile page that names many sites holds only those few for reads (writes go nowhere while it
+    /// waits, whichever host they are for).
+    #[test]
+    fn a_checkout_names_at_most_n_other_hosts_and_the_owner_sees_them() {
+        let named: Vec<String> = (0..20).map(|i| format!("named-{i}.example")).collect();
+        crate::payhold::begin("many-hosts.example", &named).unwrap();
+        let hold = crate::payhold::of("many-hosts.example").unwrap();
+        assert_eq!(hold.hosts.len(), crate::payhold::MOST_HOSTS);
+        assert_eq!(hold.more, 20 - crate::payhold::MOST_HOSTS);
+        let shown = crate::payhold::shown(&hold);
+        for h in &hold.hosts {
+            assert!(shown.contains(h.as_str()), "the owner sees {h}: {shown}");
+            assert!(card_holds_host(h).is_some(), "{h} is held for reads");
+        }
+        assert!(shown.contains(&format!("{} more", 20 - crate::payhold::MOST_HOSTS)), "{shown}");
+        assert!(card_holds_host("named-19.example").is_none(), "a host past the few isn't held, and the owner was told how many");
+        assert!(crate::payhold::waiting().is_some(), "but nothing that changes state goes to it, or anywhere");
+        crate::payhold::release("many-hosts.example").unwrap();
     }
 
     /// The agent API refuses a command on a site a card sits in before the node does anything of its own in its pages
