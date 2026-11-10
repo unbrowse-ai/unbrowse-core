@@ -205,24 +205,57 @@ at that moment, each signed the same metadata version and npm takes one. When th
 with `other bytes`: rerun its `Sign the update metadata` job, and it signs on top of the halt. When the halt loses, its
 run goes red with the same message: run it again straight away.
 
-**Rotating the root.** Root keys never touch CI. On an offline machine, with `openssl genpkey -algorithm ed25519 -out
-<name>.pem` for each new key (its public half is what `openssl pkey -in <name>.pem -pubout -outform DER | tail -c 32 |
-xxd -p -c 64` prints):
+**Rotating the root.** Root keys never touch CI. The tested `root-rotate` command makes root 2 with a 2-of-3
+offline threshold, and separate online targets and timestamp keys. On an offline machine, with OpenSSL and Node installed,
+from the reviewed checkout, generate five Ed25519 keys and public ids. Keep the PEM files and backups outside the repo:
 
 ```sh
-node .github/scripts/updates.mjs root-new unbrowse-node/updates/root/2.root.json \
-  --root <hex1>,<hex2>,<hex3>:2 --targets <targets hex>:1 --timestamp <timestamp hex>:1 --days 365
-node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json release.pem   # root 1's key
-node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json root1.pem     # and enough new ones
-node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json root2.pem
+umask 077
+checkout=$PWD
+keydir="$HOME/unbrowse-release-keys"
+mkdir -p "$keydir"
+cd "$keydir"
+for key in root-a root-b root-c targets timestamp; do
+  openssl genpkey -algorithm ed25519 -out "$key.pem"
+  openssl pkey -in "$key.pem" -pubout -outform DER > "$key.pub.der"
+  tail -c 32 "$key.pub.der" | od -An -vtx1 | tr -d ' \n' > "$key.hex"
+done
+cd "$checkout"
 ```
 
-Commit the file, set `UNBROWSE_TARGETS_KEY` and `UNBROWSE_TIMESTAMP_KEY` (PEM) in the `release` environment, and the
-next release or refresh publishes root 2 with metadata its new keys sign. Root 3 and after are signed by root N-1's
-root keys and their own, the same way. Before a root expires, sign the next: an expired root fails every node's check
-until the next is published. From 30 days before, the `root` job of the daily Updates run goes red and says which to
-sign (`updates.mjs root-check`), without stopping the timestamps. The root built in never expires.
+Read the `.hex` ids and run the next commands from the checkout. `release.pem` is the current root-1 private key, held
+offline by its owner; GitHub cannot reveal a stored secret. If the owner does not have that key offline, recover it from
+its original key holder before starting the ceremony. The new root file needs root 1's signature and signatures from two
+of its new root keys:
 
+```sh
+node .github/scripts/updates.mjs root-rotate unbrowse-node/updates/root/2.root.json \
+  --root "$(cat "$keydir/root-a.hex"),$(cat "$keydir/root-b.hex"),$(cat "$keydir/root-c.hex"):2" \
+  --targets "$(cat "$keydir/targets.hex"):1" --timestamp "$(cat "$keydir/timestamp.hex"):1" --days 365
+node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json "$keydir/release.pem"
+node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json "$keydir/root-a.pem"
+node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json "$keydir/root-b.pem"
+```
+
+The command rejects a threshold below two, key reuse across roles, or the built-in release key in a new role. Review the
+root JSON and signatures offline, commit only `unbrowse-node/updates/root/2.root.json`, and release it so nodes can follow
+root 2. On a later rotation, the previous root threshold and next root threshold each sign. Do not commit private keys,
+public DER intermediates or temporary files. After root 2 is published, move `UNBROWSE_TARGETS_KEY` and
+`UNBROWSE_TIMESTAMP_KEY` (PEM values) to the protected `release` environment. Keep `UNBROWSE_RELEASE_KEY` only while
+legacy nodes need the older `manifest.sig`; metadata tooling refuses to use it for targets or timestamp after root 2 is
+current. Remove repository-level copies after any needed secrets are in the environment. The node cannot tell whether
+GitHub has environment reviewers or whether a secret is repository-scoped: those settings are outside the repository.
+
+**GitHub-side checklist (owner action).** In Settings → Environments → `release`, require named reviewers and restrict
+deployments to the intended branch and tag allowlist (`staging`, `release/*`, and reviewed `v*` tags). Move release,
+targets, timestamp and Apple signing/notarization secrets from repository secrets to `release` environment secrets, then
+delete the repository copies. Protect `main`, `staging` and `release/*` with pull-request-only changes, required CI and
+CODEOWNERS review for workflow/release files, no force pushes, and the repository's rule that only release branches merge
+to `main`. These GitHub settings cannot be enforced by checked-in workflow files.
+
+Before a root expires, sign and publish its successor; once the active root expires, nodes fail closed until a valid
+successor is published. From 30 days before expiry, the daily `root` job reports that a rotation is due. The built-in
+root never expires.
 ---
 
 ## 3. Deploying a network's contracts
@@ -687,29 +720,16 @@ Read from the live services on 30 October 2026.
      one, the same with workflow `updates.yml`. A new one must publish within 2 days or it expires.
   3. Run the Release workflow by hand, or let the next release run. A trusted publisher can't be read from outside, so
      one left out shows only when `npm-publish.sh` is refused.
-- **The `release` environment protects nothing yet.** `release.yml` no longer runs for pull requests (their release
-  scripts are tested by `release-check.yml`, which reaches no secret), every job that reads a signing key runs in the
-  `release` environment, and the signing job refuses any branch but main. Since the external security review round 3,
-  2026-11-04, the keys sit in jobs of their own (`sign-manifest`, `sign-updates`, and `updates.yml`'s `sign`) on
-  GitHub's fresh runners, which install nothing and run only the signing scripts (Node's built-in crypto and the
-  system's tar); the jobs that install packages from npm and PyPI hold no key. `release-check.yml` checks every
-  workflow for it (`.github/scripts/test/check_signing_jobs.py`). The environment itself still has no
-  protection rules and `UNBROWSE_RELEASE_KEY` is still a repository secret, which any workflow on any branch can read.
-  What the owner does, once, in the repository's settings:
-  1. Environments → `release` → Deployment branches and tags: **Selected branches and tags**, `staging`, `release/*`
-     and the tags `v*` (GitHub's paid plans only, for a private repository).
-  2. The same environment → Required reviewers: the owner (and a second maintainer), so no release signs unseen.
-  3. Move `UNBROWSE_RELEASE_KEY`, `UNBROWSE_TARGETS_KEY`, `UNBROWSE_TIMESTAMP_KEY`, `MACOS_CERTIFICATE`,
-     `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` from Repository secrets to the
-     `release` environment's secrets, then delete the repository copies.
-  4. Branch protection on `main`, `staging` and `release/*`: pull requests only, squash merges only, CI required, no
-     force pushes; on `main` also `main-source-guard` required; CODEOWNERS review for `.github/**`. GitHub's free plan
-     has none of this for a private repository.
+- **GitHub settings are external to this repository.** The workflows place signing and publishing jobs in the `release`
+  environment and restrict release refs in code, but cannot require reviewers, constrain environment branches/tags,
+  move secrets, or configure branch protection. Confirm the live settings with the owner checklist above. The previous
+  audit observed `UNBROWSE_RELEASE_KEY` as a repository secret; checked-in code cannot confirm whether it has since
+  moved to the environment.
 - **No PyPI publish.** The wheels are attached to the GitHub release only, though the workflow's header says PyPI.
 - **v13.4.2 was never published.** Its run built every platform, then `gh release create` got HTTP 500; the latest
   release is v13.4.1.
-- **No update root of the owner's yet.** Until root 2 (§2) is signed offline and committed, the release key, an online
-  repository secret, signs every role of the update metadata, as it alone signed the manifest before.
+- **Root 2 still needs the owner ceremony.** Until root 2 (§2) is signed offline, committed and published, metadata
+  tooling can use the release key for the initial root's online roles. After root 2 is active, it refuses that fallback.
   The design root 2 is to have (§2, "Rotating the root"): **root** 2-of-3 Ed25519 keys made and kept offline, never in
   CI, held by different people or places, expiring in 365 days; **targets** one key, online in the `release`
   environment only, expiring in 365 days and re-signed at every change; **timestamp** one key, online, 7 days, signed

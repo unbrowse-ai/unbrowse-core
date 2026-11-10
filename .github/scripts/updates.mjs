@@ -36,7 +36,7 @@
 //   node updates.mjs resume --out <dir>                     lifts the halt
 //   node updates.mjs refresh --out <dir>                    a new timestamp; canary goes to stable once it has run
 //                                                           PROMOTE_AFTER unhalted
-//   node updates.mjs root-new <file> --root <hex,…:n> --targets <hex,…:n> --timestamp <hex,…:n> [--days 365]
+//   node updates.mjs root-rotate <file> --root <hex,…:n> --targets <hex,…:n> --timestamp <hex,…:n> [--days 365]
 //                                                           the next root, unsigned (offline, the owner)
 //   node updates.mjs root-sign <file> <key.pem>             adds one key's signature to it (offline, each key holder)
 //   node updates.mjs root-check                             fails once the trusted root is within ROOT_WARN of expiring
@@ -173,9 +173,10 @@ async function current(from) {
   return { targets: JSON.parse(readFileSync(join(dir, "targets.json"), "utf8")), timestamp: JSON.parse(readFileSync(join(dir, "timestamp.json"), "utf8")) };
 }
 
-function key(name) {
-  const pem = process.env[name] || process.env.UNBROWSE_RELEASE_KEY;
-  if (!pem) throw new Error(`${name} (or UNBROWSE_RELEASE_KEY) isn't set`);
+function key(name, root) {
+  const fallbackAllowed = root.version === 1;
+  const pem = process.env[name] || (fallbackAllowed ? process.env.UNBROWSE_RELEASE_KEY : undefined);
+  if (!pem) throw new Error(`${name} must be set${fallbackAllowed ? " (or UNBROWSE_RELEASE_KEY before root 2)" : `; root ${root.version} disables the release-key fallback`}`);
   return privateKey(pem);
 }
 
@@ -315,13 +316,19 @@ export async function main(argv) {
   const now = Number(option(args, "--now") ?? Math.floor(Date.now() / 1000));
   const [command, ...rest] = args;
 
-  if (command === "root-new") {
+  if (command === "root-new" || command === "root-rotate") {
     const [file] = rest;
     const days = Number(option(rest, "--days") ?? 365);
     const roles = { root: role(option(rest, "--root")), targets: role(option(rest, "--targets")), timestamp: role(option(rest, "--timestamp")) };
     const was = trustedRoot(releaseKey, roots, 0);
+    if (roles.root.threshold < 2) throw new Error("a rotated root needs at least two offline root keys");
+    const roleSets = [roles.root.keys, roles.targets.keys, roles.timestamp.keys];
+    if (roleSets.some((set) => set.includes(releaseKey))) throw new Error("root 2 and its online roles must exclude the built-in release key");
+    if (roleSets[0].some((id) => roleSets[1].includes(id) || roleSets[2].includes(id)) || roleSets[1].some((id) => roleSets[2].includes(id))) {
+      throw new Error("root, targets and timestamp roles must use distinct keys");
+    }
     writeFileSync(file, text({ signed: { _type: "root", version: was.version + 1, expires: now + days * DAY, roles }, signatures: [] }));
-    console.log(`root ${was.version + 1} in ${file}: now sign it with ${was.roles.root.threshold} of root ${was.version}'s keys and ${roles.root.threshold} of its own (root-sign)`);
+    console.log(`root ${was.version + 1} in ${file}: sign it offline with ${was.roles.root.threshold} of root ${was.version}'s keys, then ${roles.root.threshold} of its new root keys (root-sign)`);
     return;
   }
   if (command === "root-sign") {
@@ -356,7 +363,7 @@ export async function main(argv) {
       throw new Error(`${PACKAGE} now isn't signed by the keys root ${root.version} names: nodes would refuse what follows it`);
     }
   }
-  const keys = { targets: key("UNBROWSE_TARGETS_KEY"), timestamp: key("UNBROWSE_TIMESTAMP_KEY") };
+  const keys = { targets: key("UNBROWSE_TARGETS_KEY", root), timestamp: key("UNBROWSE_TIMESTAMP_KEY", root) };
   const tsVersion = (was?.timestamp.signed.version ?? 0) + 1;
   let targets;
   switch (command) {
@@ -412,7 +419,7 @@ export async function main(argv) {
       break;
     }
     default:
-      throw new Error("usage: updates.mjs release|promote|share|halt|resume|refresh|root-new|root-sign|root-check … (see the top of updates.mjs)");
+      throw new Error("usage: updates.mjs release|promote|share|halt|resume|refresh|root-rotate|root-new|root-sign|root-check … (see the top of updates.mjs)");
   }
   const done = write(out, root, roots, targets, tsVersion, now, keys);
   const c = done.targets.signed.channels;
