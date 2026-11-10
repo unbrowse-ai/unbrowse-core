@@ -367,6 +367,14 @@ class Checked(TypedDict):
     stake: RouteStake
 
 
+class CheckoutHoldsResultItem(TypedDict):
+    site: str
+    hosts: List[str]
+    since: int
+    until: int
+    warnings: List[str]
+
+
 class ConfirmationsResultItem(TypedDict):
     id: str
     question: str
@@ -1867,6 +1875,14 @@ class OwnerCommands:
     def check_route(self, id: str, inputs: Optional[Dict[str, str]] = None) -> Checked:
         """Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2)."""
         return self.command("check_route", _args({"id": id}, inputs=inputs))
+
+    def checkout_holds(self) -> List[CheckoutHoldsResultItem]:
+        """The sites held for a card checkout: from the moment the owner is asked about a card for a site until they say the checkout is finished or dismissed, no agent command reaches the site, nor any host the checkout names (its frames, its forms' actions, what its pages submitted to), and no route, heal or shared route of the node is sent there. Each with the hosts held, since when, until when (a day's safety expiry), and what the owner should be told."""
+        return self.command("checkout_holds")
+
+    def checkout_release(self, site: str, how: Literal["finished", "dismissed"]) -> int:
+        """The owner says a held checkout is finished or dismissed (site `*`: every one), and agents may act on the site again. Only the owner ends a hold: asked in the node's own dialog, never by an agent."""
+        return self.command("checkout_release", {"site": site, "how": how})
 
     def choose_browser(self, path: Optional[str] = None) -> Browsers:
         """Uses one of the browsers found, by its path, or with null lets the node pick again."""

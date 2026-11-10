@@ -34,8 +34,12 @@ Agents never wait for you over a fee: the node pays another contributor's fee it
 and each agent key stays within its daily limit (`agents.rs`, `api.rs` `call_entry`). A card is the exception: the
 first fill on a checkout page waits for you to approve paying with that card there (one approval covers that card's
 fields on that page, bound to the page's form as you saw it), and every route call that pays by card waits for you (`api/browse.rs` `approve_checkout`,
-`api/call.rs` `approve_route_payment`). Once a card is in a checkout, the agent can't change the order or send it:
-it asks you to submit the payment, and you check the order on the live page and pay. The window brings itself forward only when an
+`api/call.rs` `approve_route_payment`). From the moment you're asked about a card on a site until you say
+the checkout is finished or dismissed, agents can't act on that site or any host the checkout names, and no route reaches
+them; closing the tab doesn't end it. The agent asks you to submit the payment: you check the order on the live page
+(the node can't vouch for the amount it shows), pay, and press Done, or dismiss the checkout in the window or with
+`unbrowse-node checkout dismiss <site>`. A site you give a card to can charge it; the node's promise is that the agent
+can't change or send the order. The window brings itself forward only when an
 agent asks for your hands (`api/browse.rs` `ask_owner`, `hands.rs`):
 
 | What | When | How long it waits |

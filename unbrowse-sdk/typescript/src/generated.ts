@@ -1145,6 +1145,14 @@ export interface OwnerCommandTypes {
     args: { id: string; inputs?: Record<string, string> | null };
     result: Checked;
   };
+  checkout_holds: {
+    args: Record<string, never>;
+    result: { site: string; hosts: string[]; since: number; until: number; warnings: string[] }[];
+  };
+  checkout_release: {
+    args: { site: string; how: "finished" | "dismissed" };
+    result: number;
+  };
   choose_browser: {
     args: { path?: string | null };
     result: Browsers;
@@ -1691,6 +1699,16 @@ export abstract class OwnerCommands {
   /** Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2). */
   checkRoute(id: string, inputs?: Record<string, string> | null): Promise<Checked> {
     return this.command<OwnerResult<"check_route">>("check_route", { id, inputs });
+  }
+
+  /** The sites held for a card checkout: from the moment the owner is asked about a card for a site until they say the checkout is finished or dismissed, no agent command reaches the site, nor any host the checkout names (its frames, its forms' actions, what its pages submitted to), and no route, heal or shared route of the node is sent there. Each with the hosts held, since when, until when (a day's safety expiry), and what the owner should be told. */
+  checkoutHolds(): Promise<{ site: string; hosts: string[]; since: number; until: number; warnings: string[] }[]> {
+    return this.command<OwnerResult<"checkout_holds">>("checkout_holds");
+  }
+
+  /** The owner says a held checkout is finished or dismissed (site `*`: every one), and agents may act on the site again. Only the owner ends a hold: asked in the node's own dialog, never by an agent. */
+  checkoutRelease(site: string, how: "finished" | "dismissed"): Promise<number> {
+    return this.command<OwnerResult<"checkout_release">>("checkout_release", { site, how });
   }
 
   /** Uses one of the browsers found, by its path, or with null lets the node pick again. */

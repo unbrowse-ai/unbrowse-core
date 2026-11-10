@@ -110,6 +110,11 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
     match cmd {
         "wallet_phrase" => Some(format!("Something on this computer is asking Unbrowse for this node's recovery phrase, which opens its wallet. {only}")),
         "wallet_export" => Some(format!("Something on this computer is asking Unbrowse for a backup of this node's key, which opens its wallet. {only}")),
+        // The end of a checkout hold gives agents the site back: the owner's own say, in the node's dialog.
+        "checkout_release" => Some(format!(
+            "Something on this computer is asking Unbrowse to end the card checkout hold on {}: agents could then act on the site again, and send it routes. Say yes only if you finished or abandoned that checkout yourself. {only}",
+            said("site")
+        )),
         "vault_reveal" => Some(format!("Something on this computer is asking Unbrowse to show the saved password for {} on {}. {only}", said("account"), said("site"))),
         "wallet_restore" => Some(format!("Something on this computer is asking Unbrowse to replace this node's key with the one some recovery words make: the node would then earn and pay as that key. {only}")),
         "wallet_import" => Some(format!("Something on this computer is asking Unbrowse to replace this node's key with the one in a backup: the node would then earn and pay as that key. {only}")),
@@ -1183,6 +1188,25 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_py: "report_discard",
         run: |_, a| Box::pin(async move { out(crate::report::discard_waiting(&arg::<String>(a, "fingerprint")?)?) }),
     },
+    // ---- checkouts the owner is paying in: held until they say finished or dismissed ----
+    OwnerCommand {
+        name: "checkout_holds",
+        description: "The sites held for a card checkout: from the moment the owner is asked about a card for a site until they say the checkout is finished or dismissed, no agent command reaches the site, nor any host the checkout names (its frames, its forms' actions, what its pages submitted to), and no route, heal or shared route of the node is sent there. Each with the hosts held, since when, until when (a day's safety expiry), and what the owner should be told.",
+        input: none,
+        returns: || list(json!({ "type": "object", "properties": { "site": s(), "hosts": list(s()), "since": { "type": "integer" }, "until": { "type": "integer" }, "warnings": list(s()) }, "required": ["site", "hosts", "since", "until", "warnings"], "additionalProperties": false })),
+        sdk_ts: "checkoutHolds",
+        sdk_py: "checkout_holds",
+        run: |_, _| Box::pin(async move { out(crate::payhold::list()?) }),
+    },
+    OwnerCommand {
+        name: "checkout_release",
+        description: "The owner says a held checkout is finished or dismissed (site `*`: every one), and agents may act on the site again. Only the owner ends a hold: asked in the node's own dialog, never by an agent.",
+        input: || args(json!({ "site": s(), "how": { "type": "string", "enum": ["finished", "dismissed"] } }), &["site", "how"]),
+        returns: || json!({ "type": "integer" }),
+        sdk_ts: "checkoutRelease",
+        sdk_py: "checkout_release",
+        run: |_, a| Box::pin(async move { out(crate::payhold::release_by(&arg::<String>(a, "site")?, &arg::<String>(a, "how")?)?) }),
+    },
     // ---- bounties (spec §80): UNB staked on a route that doesn't exist yet ----
     OwnerCommand {
         name: "bounty_post",
@@ -1461,7 +1485,7 @@ mod tests {
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
-            "agent_create", "agent_set_cap", "bounty_decline", "bounty_verify", "card_limit", "import_session", "link_wallet", "passkey_remove", "report_send",
+            "agent_create", "agent_set_cap", "bounty_decline", "bounty_verify", "card_limit", "checkout_release", "import_session", "link_wallet", "passkey_remove", "report_send",
             "save_settings", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
         assert_eq!(asked, want, "the commands the node asks the owner about");
@@ -1679,6 +1703,8 @@ mod tests {
         let exercised: Vec<(&str, Value)> = vec![
             ("open_link", json!({ "link": "unbrowse://example.com" })),
             ("reports_waiting", json!({})),
+            ("checkout_holds", json!({})),
+            ("checkout_release", json!({ "site": "nothing-held.example", "how": "dismissed" })),
             ("identity", json!({})),
             ("link_status", json!({})),
             ("funding", json!({})),
