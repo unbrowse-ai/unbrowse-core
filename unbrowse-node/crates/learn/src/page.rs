@@ -47,10 +47,21 @@ pub fn read(body: &str, base: &url::Url) -> Value {
     states.extend(attribute_states(&doc));
     let state = states.into_iter().filter(|(_, v)| v.is_object() || v.is_array()).max_by_key(|(n, _)| *n).map(|(_, v)| v);
 
-    let skip = sel("script, style, noscript, template, svg");
+    // The page's own content first: a search's results live in its main region, and a header's menu (a hundred links
+    // and labels) would spend the whole text budget before the results are reached. `main`, its ARIA role, the ids
+    // pages use for it, or an article; the body when a page names none.
+    let main = doc
+        .select(&sel("main, [role=main], #main, #content, #main-content, [id*=main], article"))
+        .next()
+        .map(|e| e.id());
+    // The page's chrome is not its answer: a search's results sit below a header's menu and a footer's links, and a
+    // menu of a hundred labels would spend the text budget before the results are reached (Food Network's search
+    // answered with its own navigation). Scripts and styles were already out; nav, header, footer and aside go too.
+    let skip = sel("script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]");
     let skipped: std::collections::HashSet<_> = doc.select(&skip).flat_map(|e| e.descendants().map(|n| n.id())).collect();
     let mut text = String::new();
-    if let Some(root) = doc.select(&sel("body")).next() {
+    let root = main.and_then(|id| doc.tree.get(id)).or_else(|| doc.select(&sel("body")).next().map(|e| *e));
+    if let Some(root) = root {
         for node in root.descendants() {
             if skipped.contains(&node.id()) {
                 continue;
@@ -69,7 +80,17 @@ pub fn read(body: &str, base: &url::Url) -> Value {
     }
 
     let mut links = Vec::new();
-    for a in doc.select(&sel("a[href]")) {
+    // The content region's own links before the page's: a search's results are its main region's anchors, and a menu's
+    // hundred links would fill the budget first.
+    let mut anchors: Vec<_> = doc.select(&sel("a[href]")).collect();
+    if let Some(id) = main {
+        anchors.sort_by_key(|a| if a.ancestors().any(|n| n.id() == id) { 0 } else { 1 });
+    }
+    for a in anchors {
+        // A chrome link (a menu's, a footer's) is not a result.
+        if skipped.contains(&a.id()) {
+            continue;
+        }
         let label = squash(&a.text().collect::<String>());
         let Some(href) = a.value().attr("href").and_then(|h| base.join(h).ok()) else { continue };
         if label.is_empty() || !matches!(href.scheme(), "http" | "https") {
@@ -400,6 +421,23 @@ fn squash(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A search page's results are its main region's: a header's menu of a hundred links would spend the answer's text
+    /// budget before the results are reached, and the page would answer with its own navigation (Food Network's
+    /// server-rendered search did exactly that).
+    #[test]
+    fn a_pages_results_are_read_before_its_menu() {
+        let menu: String = (0..120).map(|i| format!("<li><a href=\"/recipes/category-{i}\">Category {i}</a></li>")).collect();
+        let body = format!(
+            "<html><head><title>Search</title></head><body><nav><ul>{menu}</ul></nav><main><h1>Chicken</h1><a href=\"/recipes/chicken-piccata\">Chicken Piccata</a><p>Lemon, capers, butter.</p></main></body></html>"
+        );
+        let read = read(&body, &url::Url::parse("https://shop.example/search?q=chicken").unwrap());
+        let text = read["text"].as_str().unwrap_or_default();
+        assert!(text.contains("Chicken Piccata"), "the result is read: {}", &text[..text.len().min(160)]);
+        let links = read["links"].as_array().cloned().unwrap_or_default();
+        assert!(links.iter().any(|l| l["url"].as_str().is_some_and(|u| u.ends_with("/recipes/chicken-piccata"))), "its link is kept");
+        assert!(links[0]["url"].as_str().is_some_and(|u| u.ends_with("/recipes/chicken-piccata")), "the result's link comes before the menu's");
+    }
+
     /// A page whose text lists prices, embedding a state with the same words and its prices as bare numbers, answers
     /// with its text: what a reader sees. A state that writes its prices as prices is the answer, as before.
     #[test]
@@ -435,7 +473,7 @@ mod tests {
     fn reads_a_server_rendered_page() {
         let html = r#"<!DOCTYPE html><html><head><title> Search results </title></head><body>
             <nav><a href="/login">Sign in</a></nav>
-            <main><h1>3 packages found</h1><p>playwright <b>1.56</b></p></main>
+            <main><h1>3 packages found</h1><p><a href="/packages/playwright">playwright</a> <b>1.56</b></p></main>
             <script>window.__context__ = {"context":{"objects":[{"package":{"name":"playwright","version":"1.56.0"}}],"total":3}}; var x = 1;</script>
             <script>console.log("a == b")</script>
             <style>.x{}</style></body></html>"#;
@@ -447,7 +485,9 @@ mod tests {
         assert_eq!(v["state"]["context"]["objects"][0]["package"]["name"], "playwright");
         assert!(v["text"].as_str().unwrap().contains("3 packages found"));
         assert!(!v["text"].as_str().unwrap().contains("console.log"));
-        assert_eq!(v["links"][0]["url"], "https://www.example.com/login");
+        // The result's link, not the menu's: a page's chrome is not its answer.
+        assert_eq!(v["links"][0]["url"], "https://www.example.com/packages/playwright");
+        assert!(!v["links"].as_array().unwrap().iter().any(|l| l["url"] == "https://www.example.com/login"));
     }
 
     #[test]
