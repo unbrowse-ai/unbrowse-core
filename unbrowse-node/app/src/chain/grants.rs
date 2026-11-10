@@ -168,18 +168,19 @@ pub async fn advance_day(chain: &Chain) -> Result<(), String> {
     mine_epochs(&ProviderBuilder::new().connect_http(url()), d.blocks_per_epoch(), 1).await
 }
 
-/// Mines `epochs` of `blocks` each on a devnet: a day passes as blocks do (R1.28). The clock moves with them, at
-/// `EPOCH` an epoch, for what is wall time on any chain (a USDC authorisation, a DNSSEC signature). At most
-/// `MINE_PER_REQUEST` blocks a request: a devnet's Anvil slows as its chain grows (it saves its whole state every few
-/// seconds), and an epoch in one request, ninety epochs into a binding's seasoning on a busy machine, outlasted the RPC's
-/// timeout (`rpc::REQUEST_TIMEOUT`).
-pub(crate) async fn mine_epochs(p: &impl Provider, blocks: u64, epochs: u64) -> Result<(), String> {
+/// Mines `epochs` of `blocks` each on the devnet the node runs (`url`): a day passes as blocks do (R1.28). The clock
+/// moves with them, at `EPOCH` an epoch, for what is wall time on any chain (a USDC authorisation, a DNSSEC signature).
+/// At most `MINE_PER_REQUEST` blocks a request, each through `rpc::devnet_cheat`, whose bound is the devnet's own: a
+/// devnet's Anvil slows as its chain grows (it saves its whole state every few seconds), and ninety epochs into a
+/// binding's seasoning on a busy machine one request outlasted the bound every other request keeps
+/// (`rpc::REQUEST_TIMEOUT`). `_p` is the provider the caller reaches the devnet with; the cheat goes to the same URL.
+pub(crate) async fn mine_epochs(_p: &impl Provider, blocks: u64, epochs: u64) -> Result<(), String> {
     let gap = U256::from((EPOCH / blocks.max(1)).max(1));
     for _ in 0..epochs {
         let mut left = blocks;
         while left > 0 {
             let n = left.min(MINE_PER_REQUEST);
-            let _: serde_json::Value = p.raw_request("anvil_mine".into(), (U256::from(n), gap)).await.map_err(|e| e.to_string())?;
+            crate::rpc::devnet_cheat("anvil_mine", serde_json::json!([U256::from(n), gap])).await?;
             left -= n;
         }
     }

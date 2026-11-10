@@ -68,6 +68,25 @@ static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_else(|_| reqwest::Client::new())
 });
 
+/// How long a devnet's own cheats (`devnet_cheat`) may take: mining an epoch on a long devnet waits for its Anvil to
+/// save its state, which on a busy machine can take far longer than a request to a chain should.
+const DEVNET_CHEAT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Sends `method` with `params` to the devnet the node runs (`chain::url`), with its own longer bound. Only the devnet:
+/// on a live network it is refused, since no cheat exists there.
+pub async fn devnet_cheat(method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    if crate::chain::live().is_some() {
+        return Err(format!("{method} is a devnet's own: a live network has no such thing"));
+    }
+    static SLOW: LazyLock<reqwest::Client> = LazyLock::new(|| reqwest::Client::builder().timeout(DEVNET_CHEAT_TIMEOUT).connect_timeout(CONNECT_TIMEOUT).build().unwrap_or_else(|_| reqwest::Client::new()));
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let reply: serde_json::Value = SLOW.post(crate::chain::url()).json(&body).send().await.map_err(|e| format!("{method}: {e}"))?.json().await.map_err(|e| format!("{method}: {e}"))?;
+    match reply.get("error") {
+        Some(e) => Err(format!("{method}: {e}")),
+        None => Ok(reply.get("result").cloned().unwrap_or(serde_json::Value::Null)),
+    }
+}
+
 /// Held while a write is sent and mined (`mined!`): the node's writes go one at a time. Each write's provider asks the
 /// chain for the signer's next nonce as it sends (`SimpleNonceManager`), and with no other write in flight, the
 /// answer is one no other write takes. A write is bounded (`REQUEST_TIMEOUT`, `RECEIPT_TIMEOUT`), so the lock is too.
