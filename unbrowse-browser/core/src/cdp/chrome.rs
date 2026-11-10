@@ -925,6 +925,9 @@ impl BrowserHold {
 /// A Chrome this process reattached to: not its child, so what `ChromeProcess` asks of a child is asked of the system.
 pub struct ReattachedChrome {
     pid: u32,
+    /// When the process proved to be the browser started ([`crate::process::started`]): its number is signalled only
+    /// while the process with it is still that one.
+    started: Option<u64>,
     hold: BrowserHold,
     /// The mode it was launched in, where that was recorded.
     headless: Option<bool>,
@@ -940,7 +943,7 @@ impl ReattachedChrome {
     }
 
     pub fn has_exited(&self) -> bool {
-        !runtime_pid_alive(self.pid)
+        !runtime_pid_alive(self.pid) || !crate::process::is_still(self.pid, self.started)
     }
 
     /// Waits for a browser that answered `Browser.close` to go, and ends it if it doesn't. A browser that didn't answer
@@ -953,10 +956,16 @@ impl ReattachedChrome {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        // Chrome leads its own process group (see `try_launch_chrome`), which holds its helpers too.
+        // Chrome leads its own process group (see `try_launch_chrome`), which holds its helpers too. The group is
+        // signalled only while its leader is still the browser this proved at reattach: same number, same start, and
+        // still the leader of a group of that number. A browser that went has left its number to anyone.
         #[cfg(unix)]
-        unsafe {
-            libc::kill(-(self.pid as i32), libc::SIGKILL);
+        if let Some(pid) = i32::try_from(self.pid).ok().filter(|p| *p > 1) {
+            if crate::process::is_still(self.pid, self.started) && unsafe { libc::getpgid(pid) } == pid {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
         }
     }
 }
@@ -989,9 +998,11 @@ pub async fn reattach_chrome(dir: &Path) -> Option<(String, ReattachedChrome)> {
         tokio::task::spawn_blocking(move || BrowserHold::take(&dir)).await.ok()?
     };
     let (ws_url, pid) = reattach_runtime_dir(dir, Duration::from_secs(2)).await?;
+    // The browser has just answered as this pid: what it is, from now, is this number started at this moment.
+    let started = crate::process::started(pid);
     let record = std::fs::read_to_string(dir.join(RUNTIME_PID_FILE)).unwrap_or_default();
     let headless = record.lines().nth(1).map(|mode| mode != "headed");
-    Some((ws_url, ReattachedChrome { pid, hold, headless }))
+    Some((ws_url, ReattachedChrome { pid, started, hold, headless }))
 }
 
 /// Where a Chrome these options would launch keeps the record that finds it again: the runtime dir, or a profile given
@@ -2365,6 +2376,32 @@ mod reattach_tests {
             write_runtime_pid(dir.path(), pid);
         }
         dir
+    }
+
+    /// A browser this process reattached to is not its child: its group is ended only while the number is still that
+    /// browser's, started when it was proved. A number the system has since given to a group leader of its own (a
+    /// shell, another program) is never signalled.
+    #[cfg(unix)]
+    #[test]
+    fn a_reattached_browsers_group_is_never_signalled_once_its_number_is_someone_elses() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut leader = std::process::Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+        let pid = leader.id();
+        let now = crate::process::started(pid);
+        for stale in [None, now.map(|t| t + 1)] {
+            let gone = ReattachedChrome { pid, started: stale, hold: BrowserHold::take(dir.path()), headless: None };
+            assert!(gone.has_exited(), "a number that is someone else's is a browser that has gone");
+            gone.wait_or_kill(Duration::from_millis(50));
+            assert!(leader.try_wait().unwrap().is_none(), "the group now holding the number was signalled");
+        }
+        let browser = ReattachedChrome { pid, started: now, hold: BrowserHold::take(dir.path()), headless: None };
+        browser.wait_or_kill(Duration::from_millis(50));
+        let ended = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            leader.try_wait().unwrap().is_some()
+        });
+        assert!(ended, "the browser this proved is ended with its group");
     }
 
     #[tokio::test]

@@ -149,6 +149,12 @@ fn get_pid_path(session: &str) -> PathBuf {
     get_socket_dir().join(format!("{}.pid", session))
 }
 
+/// Beside a session's `.pid`: when the process that wrote it started ([`process_started`]). A pid alone names whatever
+/// has that number now; the number and its start time together name one process, for as long as it lives.
+fn get_started_path(session: &str) -> PathBuf {
+    get_socket_dir().join(format!("{}.started", session))
+}
+
 fn get_version_path(session: &str) -> PathBuf {
     get_socket_dir().join(format!("{}.version", session))
 }
@@ -185,6 +191,7 @@ pub fn cleanup_stale_files(session: &str) {
 /// The files a daemon's session has in the socket dir, besides its `.lock` (see `claim_session`).
 const SESSION_FILES: &[&str] = &[
     "pid",
+    "started",
     "version",
     "config",
     "stream",
@@ -247,20 +254,46 @@ pub const DASHBOARD_CLAIM: &str = "dashboard";
 /// Whether the process `pid` is the dashboard. A dashboard just started takes its claim a moment after its pid file is
 /// written, so a process that is there is given that moment.
 pub fn is_dashboard(pid: u32) -> bool {
+    let started = get_socket_dir().join(format!("{DASHBOARD_CLAIM}.started"));
     let deadline = Instant::now() + Duration::from_secs(1);
     while is_pid_alive(pid) && Instant::now() < deadline {
         if session_held(DASHBOARD_CLAIM) {
-            return true;
+            return is_recorded_process(pid, &started);
         }
         thread::sleep(Duration::from_millis(25));
     }
-    session_held(DASHBOARD_CLAIM)
+    session_held(DASHBOARD_CLAIM) && is_recorded_process(pid, &started)
 }
 
-/// The pid of the process known to be this session's daemon. A `.pid` file alone names whatever now has that number;
-/// only the daemon writes it, once it holds the session, so while the session is held the file is the holder's.
+/// The pid of the process known to be this session's daemon. A `.pid` file alone names whatever now has that number,
+/// and the session being held proves only that *some* process holds it (a daemon starting, a CLI cleaning up) while
+/// the file may still be a dead daemon's: the pid is the daemon's only when the live process with that number is the
+/// very one that wrote it, started when its `.started` says.
 pub fn owned_daemon_pid(session: &str) -> Option<u32> {
-    session_held(session).then(|| daemon_pid(session)).flatten()
+    let pid = session_held(session).then(|| daemon_pid(session)).flatten()?;
+    is_recorded_process(pid, &get_started_path(session)).then_some(pid)
+}
+
+/// When the process `pid` started, as the system keeps it: what tells a process from a later one given the same
+/// number ([`agent_browser_core::process::started`]).
+pub fn process_started(pid: u32) -> Option<u64> {
+    agent_browser_core::process::started(pid)
+}
+
+/// Records, at `path`, the process `pid` as the one a pid file beside it names. A system that can't say when a process
+/// started records nothing, and nothing then proves the pid file's process to anyone: it is never signalled.
+pub fn record_process(pid: u32, path: &std::path::Path) {
+    if let Some(started) = process_started(pid) {
+        let _ = fs::write(path, started.to_string());
+    }
+}
+
+/// Whether the live process `pid` is the very one recorded at `path` ([`record_process`]): the same number, started at
+/// the same moment. A record that is missing, unreadable or for another start says no, so a pid a file kept after its
+/// process died never reaches whatever has the number now.
+pub fn is_recorded_process(pid: u32, path: &std::path::Path) -> bool {
+    let recorded = fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u64>().ok());
+    recorded.is_some() && process_started(pid) == recorded
 }
 
 /// Returns whether a process with the given PID is currently alive.
@@ -867,18 +900,20 @@ pub fn kill_stale_daemon(session: &str) {
     if let Some(pid) = owned_daemon_pid(session) {
         #[cfg(unix)]
         {
+            let started = get_started_path(session);
             unsafe {
                 libc::kill(pid as i32, libc::SIGTERM);
             }
             // Wait up to 1s for graceful shutdown, then force-kill
             for _ in 0..10 {
                 thread::sleep(Duration::from_millis(100));
-                if !session_held(session) {
+                if !is_recorded_process(pid, &started) {
                     break;
                 }
             }
-            // Still held is still the same process: a dead one holds nothing.
-            if session_held(session) {
+            // Forced only while the number is still the daemon's: a daemon that went has left its number to anyone,
+            // and the session may be held by another process by now.
+            if is_recorded_process(pid, &started) {
                 unsafe {
                     libc::kill(pid as i32, libc::SIGKILL);
                 }
@@ -2097,12 +2132,14 @@ mod tests {
         guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
         guard.remove("AGENT_BROWSER_NAMESPACE");
         let session = "held";
-        fs::write(get_pid_path(session), "4242").unwrap();
+        let me = std::process::id();
+        fs::write(get_pid_path(session), me.to_string()).unwrap();
+        record_process(me, &get_started_path(session));
 
         let daemon = claim_session(session).expect("nobody holds it yet");
         assert!(claim_session(session).is_none(), "a held session has one holder");
         assert!(session_held(session));
-        assert_eq!(owned_daemon_pid(session), Some(4242));
+        assert_eq!(owned_daemon_pid(session), Some(me));
         cleanup_stale_files(session);
         assert!(get_pid_path(session).exists(), "another process took the holder's file");
 
@@ -2111,6 +2148,42 @@ mod tests {
         assert_eq!(owned_daemon_pid(session), None, "a pid file nobody holds proves nothing");
         cleanup_stale_files(session);
         assert!(!get_pid_path(session).exists());
+    }
+
+    /// A held session proves only that some process holds it (a daemon starting, a CLI cleaning up), not that its
+    /// `.pid` file is still the holder's: a file a dead daemon left names whatever has that number now. Such a process is
+    /// never signalled; the daemon whose number and start the session recorded is.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_pid_file_never_signals_the_process_that_now_has_its_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR", "AGENT_BROWSER_NAMESPACE"]);
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        let session = "reused";
+        // A process that has nothing to do with the session, holding the number a dead daemon wrote.
+        let mut bystander = Command::new("sleep").arg("30").spawn().unwrap();
+        fs::write(get_pid_path(session), bystander.id().to_string()).unwrap();
+        // Another process holds the session meanwhile, as a daemon starting for it does before it writes its own pid.
+        let starting = claim_session(session).expect("the session is free");
+        for record in [None, Some(1u64)] {
+            if let Some(other) = record {
+                fs::write(get_started_path(session), other.to_string()).unwrap();
+            }
+            assert_eq!(owned_daemon_pid(session), None, "the file names a process the session never recorded");
+            kill_stale_daemon(session);
+            assert!(bystander.try_wait().unwrap().is_none(), "the process now holding the number was signalled");
+        }
+        // The session's own daemon, recorded as it starts, is the one stopped.
+        record_process(bystander.id(), &get_started_path(session));
+        assert_eq!(owned_daemon_pid(session), Some(bystander.id()));
+        kill_stale_daemon(session);
+        let stopped = (0..50).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            bystander.try_wait().unwrap().is_some()
+        });
+        assert!(stopped, "the recorded daemon is stopped");
+        drop(starting);
     }
 
     /// The dashboard's files sit beside the sessions', named for it, so no session may have that name.
