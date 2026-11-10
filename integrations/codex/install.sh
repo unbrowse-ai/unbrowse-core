@@ -4,7 +4,7 @@
 # - Adds the node's MCP server to $CODEX_HOME/config.toml (default ~/.codex/config.toml) as [mcp_servers.unbrowse]:
 #   `unbrowse mcp`, which signs each message with the token and never sends it (npm install -g unbrowse puts it on PATH).
 #   The file is only appended to. If it already names an unbrowse server, it is left alone.
-#   It names the agent (`--agent first`), never its token, which `unbrowse mcp` reads from the node's keystore.
+#   It names the agent (`--agent first`), never its token, which `unbrowse mcp` reads from the owner's grant.
 # - Copies the skills into ~/.agents/skills, where Codex reads a user's skills. A folder already there under a skill's
 #   name that isn't this copy is moved aside (to <name>.before-unbrowse-<time>), never deleted.
 #
@@ -138,7 +138,7 @@ done
 
 cat << EOF
 
-Codex starts \`unbrowse mcp --agent first\`, which reads the token of the node's first agent key from the node's
-keystore as it starts: no token is written anywhere. For a key of Codex's own, run \`unbrowse agent new codex\` and
-put the number it shows in place of first in $config.
+Codex starts \`unbrowse mcp --agent first\`, which acts as the node's first agent key once you let it in: run
+\`unbrowse grant first\` once (the node asks you). For a key of Codex's own, run \`unbrowse agent new codex\`, put the
+number it shows in place of first in $config, and run \`unbrowse grant <number>\`.
 EOF

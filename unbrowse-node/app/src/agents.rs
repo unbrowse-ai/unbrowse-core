@@ -247,13 +247,13 @@ fn node_program() -> String {
 }
 
 /// The setup an agent key is shown. It names the agent, never its token: an MCP client is given `unb mcp --agent
-/// <index>`, which reads the token from the node's keystore as it starts, and a shell reads it with `agent token` when
+/// <index>`, which reads the owner's grant for that agent as it starts, and a shell reads it with `agent token` when
 /// the line runs. No setup text, command line or config holds the token.
 fn setup_for(port: u16, index: u32, unb: &str, node: &str) -> String {
     let quote = |p: &str| if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() };
     let (unb, node) = (quote(unb), quote(node));
     format!(
-        "# Claude Code (MCP):\nclaude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:{port} -- {unb} mcp --agent {index}\n\n# Any other agent, or the unb CLI (the token is read from the node's keystore when the line runs):\nexport UNBROWSE_NODE=http://127.0.0.1:{port}\nexport UNBROWSE_AGENT_TOKEN=\"$({node} agent token {index})\""
+        "# Claude Code (MCP):\nclaude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:{port} -- {unb} mcp --agent {index}\n\n# Any other agent, or the unb CLI (the token is read when the line runs; the first time, the owner is asked):\nexport UNBROWSE_NODE=http://127.0.0.1:{port}\nexport UNBROWSE_AGENT_TOKEN=\"$({node} agent token {index})\""
     )
 }
 
@@ -268,6 +268,8 @@ pub fn rekey(keys: &dyn KeyStore) -> Result<(), String> {
         a.tx = None;
         a.payers.clear();
     }
+    // Every token follows the new root key: a grant of the old one opens nothing, and the owner is asked afresh.
+    let _ = std::fs::remove_dir_all(grants_dir());
     save(&all)
 }
 
@@ -523,7 +525,52 @@ fn revoke_quietly(index: u32) -> Result<Agent, String> {
     }
     let out = out.ok_or("no such agent")?;
     save(&all)?;
+    forget_grant(index);
     Ok(out)
+}
+
+// ---- grants: an agent's token, handed out once on the owner's yes ----
+
+/// The folder of grants: for each agent the owner let a client have, an owner-only file holding its token, which
+/// `unb mcp --agent <n>` reads as it starts. Only the owner's yes writes one (`hand_out_token` in `main.rs`).
+pub fn grants_dir() -> std::path::PathBuf {
+    store::home().join("bridges")
+}
+
+/// Agent `index`'s grant: its token, once the owner let a client have it.
+pub fn grant_path(index: u32) -> std::path::PathBuf {
+    grants_dir().join(format!("agent-{index}.token"))
+}
+
+/// Which agent `--agent first` is: the number of the key the node made itself, written beside its grant (not a secret).
+pub fn first_path() -> std::path::PathBuf {
+    grants_dir().join("first")
+}
+
+/// Writes agent `index`'s grant, and, when it is the node's first key, which key that is. The folder and the file are
+/// the owner's alone.
+pub fn write_grant(index: u32, token: &str, first: bool) -> Result<(), String> {
+    let dir = grants_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    crate::agent_user::keep_folder_private(&dir)?;
+    unbrowse_files::private::write(&grant_path(index), token.as_bytes()).map_err(|e| e.to_string())?;
+    if first {
+        unbrowse_files::private::write(&first_path(), index.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Agent `index`'s grant, if the owner gave one.
+pub fn read_grant(index: u32) -> Option<String> {
+    std::fs::read_to_string(grant_path(index)).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// Forgets agent `index`'s grant: its key was revoked.
+pub fn forget_grant(index: u32) {
+    let _ = std::fs::remove_file(grant_path(index));
+    if std::fs::read_to_string(first_path()).ok().and_then(|f| f.trim().parse::<u32>().ok()) == Some(index) {
+        let _ = std::fs::remove_file(first_path());
+    }
 }
 
 /// Compares two strings without stopping at the first difference, so how long it takes says nothing about where two
