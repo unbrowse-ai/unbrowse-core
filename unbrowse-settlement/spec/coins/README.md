@@ -41,7 +41,7 @@ rewritten: where they disagree with this section or with `coins.qnt`, this secti
 | A one-day price average | "3 is good" | `RANK_WINDOW` is 1,440 minutes |
 | The market cap stays, with no payout factor and no clock | "market cap allows us to know if a route is still preferred and alive"; "we dont need to recheck the verifiers job implicitly is to do that" | `S = √(Q · M)`, `M` the fixed supply at the time-weighted price |
 | A coin per body | "we do need coin to follow the hash so that the self repairing bit works by natural selection" | `KEY_BY_ROUTE` stays off: a fix is a new entry with its own coin, and the two compete |
-| The bounty's release by use is capped at 15.5% | "lets do 15.5" | shares follow the USDC the lines paid, at most the platform's and the burn's part of it |
+| The bounty's release by use is capped at 5% | "lets do 15.5" on the 55/30/5/5/5 split, then "ok drop it" once 65/30/5 left only the burn unrecoverable | shares follow the USDC the lines paid, at most the burn's part of it (`USE_MATCH`) |
 | Small networks | "small network is fine" | no longer needed for the rank: nothing reads the network's median record |
 
 `coins_before` is the release candidate before the second round (the 9 Nov split, the opt-in, fixed delays, the 72-hour
@@ -69,18 +69,19 @@ What this accepts, and what is still open:
 - **A broken route keeps the rank of holders who neither call nor sell.** Its users' share goes as their calls fail.
 - **Money held in the coin lifts rank for as long as it is held**, staked or not, through the market cap.
 - **A limit protects only a poster who sets one.**
-- **Release by use releases little** (15.5% of what the lines paid).
+- **Release by use releases little** (5% of what the lines paid); a poster's confirmation releases the rest.
 - **The fee split** is the graph's (`decide.one-part-to-stake`, Lewis, 10 November): the route 65%, the site 30%, the
   burn 5%, nothing to a server or the platform. The route's 65% is paid to earlier stake and buys the coin
   (`FETCH_PAYS`). This spec ran the earlier 55/30/5/5/5 until late on 10 November; every figure below is on 65/30/5.
 - **UNB's price is a pool's.** The "swap" account is a constant-product UNB/USDC pool that opens at one USDC unit per
   UNB unit. A fetch's buy moves it, honest wallets trade in it in the random runs, and `the_swap_pool_never_loses` is an
   invariant. One model fetch is still about a fifth of the lister's launch buy: read the directions, not the sizes.
-- **The release cap of 15.5%** was the platform's and burn's part of the old split. Under 65/30/5 that part is 5%.
-  The number is Lewis's and is kept; whether it follows the split is open (graph `open.use-match-after-split`).
-- **`a_stake_never_lowers_rank` and `a_sale_never_raises_rank`** hold only to within a rounding bound: 3 thousandths
-  of a UNB unit for a stake, and five UNB units of collateral for a sale (the market cap never rises on a sale). The
-  random runs found rises above one unit and none at five; that this is all rounding is not proven.
+- **The release cap is 5%.** It was 15.5%, the platform's and the burn's part of the old split. Under 65/30/5 a washer
+  that owns the site and the stake loses only the burn's 5%, so Lewis dropped the cap to match ("ok drop it").
+- **`a_stake_never_lowers_rank`** holds to within 3 thousandths of a UNB unit, the rounding of two floored quotes.
+- **`a_sale_never_raises_rank`** holds to a stated bound: a sale to the curve lifts collateral by no more than rounding
+  (one unit the curve keeps from the floored payout), and a sale in the pool by no more than that plus the worth of
+  the fee coins it leaves with the position. The market cap never rises on a sale.
 
 `all_invariants` is twenty invariants. There are 42 scenario tests: the 21 of the first round on `coins_before`, and
 21 (`n_`) on `coins_current`, `coins_small_net`, `coins_weighted`, `coins_bounty_dev_buy` and `coins_all_buy` (the
