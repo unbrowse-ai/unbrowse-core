@@ -50,14 +50,15 @@ value is in the answer (the value is searched in the whole reply, so a site that
 
 ## Re-checked after the run (2026-11-11)
 
-The table is the run as it happened. Calling the stored routes again today, four of the thirty-seven no longer answer
-browserlessly, so the reproducible count is **33**:
+The table is the run as it happened. Calling the stored routes again, four of the thirty-seven had drifted; three were
+re-learned from the page's own calls and answer again, so the reproducible count is **36**:
 
 | Site | Today |
 |---|---|
-| asos.com, wp.pl | no route left in the store (a later learn superseded theirs) |
-| marriott.com | `ok: false`, `browser: true`: "the target answered, but not in the recorded shape" (Akamai) |
-| makemytrip.com | `ok: false`, `browser: false`: "a request did not complete" |
+| asos.com | **restored**: re-walked and picked its product search (`e14a8e3d0bc2755c`), `ok: true`, `browser: false`, 1255 ms, `waterproof walking boots` in the answer |
+| marriott.com | **restored**: picked `POST /mi/query/phoenixShopSearchPropertiesByDestination` (`06405ed81ef91d37`), `ok: true`, `browser: false`, 2876 ms, `maldives` in the answer |
+| wp.pl | **restored**: its page's own search call (`14d68301c996dba7`, `cse/element/v1?…&q=`), `ok: true`, `browser: false`, 507 ms, `krakowie` in the answer |
+| makemytrip.com | still out: a plain client cannot reach the site (`curl`: `000`, its home page `403`), so nothing can be learned or replayed |
 
 Six sampled passes still answer: `booking.com` (1048 ms), `google.co.jp` (483 ms), `amazon.co.jp` (1599 ms), `ieee.org`
 (2636 ms), `pypi.org` (482 ms), `huawei.com` (379 ms).
