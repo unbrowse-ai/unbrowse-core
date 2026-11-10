@@ -706,21 +706,30 @@ pub(crate) async fn spent_at(head: &crate::rpc::Head, p: &impl Provider, settlem
 /// The voucher epoch the contract is in at the chain's final block, by more than one RPC's word (`rpc::read_witnessed`):
 /// `None` when that can't be witnessed now. A line is let go as past its window only on a witnessed epoch, and every
 /// witnessed epoch read is kept as the latest seen (`seen_epoch`).
-pub(crate) async fn epoch_witnessed(p: &impl Provider, settlement: Address) -> Result<Option<u64>, String> {
+pub(crate) async fn epoch_witnessed(p: &impl Provider, d: &Deployment) -> Result<Option<u64>, String> {
     match crate::rpc::Head::follow(p).await {
-        Ok(head) => epoch_at(&head, p, settlement).await,
+        Ok(head) => epoch_at(&head, p, d).await,
         Err(e) if crate::rpc::halted().is_some() => Err(e),
         Err(_) => Ok(None),
     }
 }
 
-/// `epoch_witnessed` at `head`, the head of the operation it is part of (`rpc::Head`).
-pub(crate) async fn epoch_at(head: &crate::rpc::Head, p: &impl Provider, settlement: Address) -> Result<Option<u64>, String> {
-    let seen = head.call(p, settlement, &LeanSettlement::epochCall {}).await?;
-    if let Some(e) = seen {
-        note_seen_epoch(e);
-    }
-    Ok(seen)
+/// `epoch_witnessed` at `head`, the head of the operation it is part of (`rpc::Head`). The epoch is what expiries and
+/// windows closing are judged by, where a stale head would help an attacker, so it is the later of the two heads'
+/// (R10-CHAIN-1): the contract's epoch read at the head both RPCs stand behind, or the epoch at the second RPC's own
+/// finalized head (`Head::latest`; the contract's epoch is `block.number / epochBlocks`), whichever is later. The
+/// second's head is within `anchor::HEAD_SKEW` of the agreed one, so it can move the epoch on by one at most.
+pub(crate) async fn epoch_at(head: &crate::rpc::Head, p: &impl Provider, d: &Deployment) -> Result<Option<u64>, String> {
+    let Some(read) = head.call(p, d.settlement, &LeanSettlement::epochCall {}).await? else { return Ok(None) };
+    let e = later_epoch(read, head.latest(), d.blocks_per_epoch());
+    note_seen_epoch(e);
+    Ok(Some(e))
+}
+
+/// The rule for `epoch_at`, on plain values: `read` the epoch at the agreed head, `latest` the more advanced of the two
+/// finalized heads, `blocks` an epoch's length. Never more than one epoch past `read`.
+pub(crate) fn later_epoch(read: u64, latest: Option<u64>, blocks: u64) -> u64 {
+    latest.map_or(read, |n| read.max((n / blocks.max(1)).min(read.saturating_add(1))))
 }
 
 /// The latest voucher epoch a witness stood behind on this chain (by its folder): a cache of `epoch-floor.json`.
@@ -792,7 +801,7 @@ pub fn epoch_floor() -> Result<u64, String> {
 pub async fn witness_epoch(chain: &Chain) -> Result<Option<u64>, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    epoch_witnessed(&p, d.settlement).await
+    epoch_witnessed(&p, &d).await
 }
 
 /// `witness_epoch` at `head`, the head of the operation it is part of: a release follows one head and reads every
@@ -800,7 +809,7 @@ pub async fn witness_epoch(chain: &Chain) -> Result<Option<u64>, String> {
 pub async fn witness_epoch_at(chain: &Chain, head: &crate::rpc::Head) -> Result<Option<u64>, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    epoch_at(head, &p, d.settlement).await
+    epoch_at(head, &p, &d).await
 }
 
 /// Follows the chain's finalized head once, for an operation that reads several witnessed values (`rpc::Head`).

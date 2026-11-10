@@ -180,6 +180,9 @@ pub struct Followed {
     pub anchored: Anchored,
     pub current: bool,
     pub witness: Option<Witness>,
+    /// The second RPC's own finalized block number, as it said it on this call (within `HEAD_SKEW` of the head when
+    /// it stood behind it): the more advanced of the two heads is what an expiry is judged by (R10-CHAIN-1).
+    pub second_head: Option<u64>,
 }
 
 /// Headers as the node's RPC (or the second) serves them, each answer read within its bound (`proof::fetch`).
@@ -216,7 +219,7 @@ pub async fn advance(chain_id: u64) -> Result<Followed, String> {
     }
     let head = match crate::proof::fetch(&url, "eth_getBlockByNumber", serde_json::json!(["finalized", false]), crate::proof::MAX_HEADER_BYTES).await? {
         crate::proof::Answer::Value(v) => serde_json::from_value::<alloy::rpc::types::Block>(v).map_err(|e| format!("the finalized header doesn't read: {e}"))?,
-        _ => return Ok(Followed { anchored: kept, current: false, witness: None }),
+        _ => return Ok(Followed { anchored: kept, current: false, witness: None, second_head: None }),
     };
     let (number, hash) = (head.header.inner.number, head.header.inner.hash_slow());
     if hash != head.header.hash {
@@ -224,11 +227,12 @@ pub async fn advance(chain_id: u64) -> Result<Followed, String> {
         crate::rpc::halt(&why);
         return Err(why);
     }
+    let mut second_head = None;
     let witness = match crate::rpc::second_url()? {
         // The second stands behind the head only as its own: its finalized head within `HEAD_SKEW` of the first's,
         // and the first's block there by the same hash (R9-CHAIN-1). A first that names an old finalized block, which
         // an honest second still has, is no head a witness stands behind now.
-        Some(_) => match crate::rpc::second_finalized().await {
+        Some(_) => match crate::rpc::second_finalized().await.inspect(|theirs| second_head = Some(*theirs)) {
             Ok(theirs) if fresh_for_second(number, theirs) => match crate::rpc::second_agrees_on_block(number, hash).await {
                 Ok(()) => Some(Witness::Second),
                 // A second RPC behind, or not answering, is no witness: the node doesn't follow the chain on the first's
@@ -265,7 +269,7 @@ pub async fn advance(chain_id: u64) -> Result<Followed, String> {
         let _file = crate::store::hold_money_file(&path(), crate::store::MONEY_LOCK_WAIT)?;
         crate::store::write_json(&path(), &unbrowse_files::HEADER_CHAIN, &kept)?;
     }
-    Ok(Followed { anchored: kept, current, witness })
+    Ok(Followed { anchored: kept, current, witness, second_head })
 }
 
 #[cfg(test)]
