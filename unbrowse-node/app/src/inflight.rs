@@ -371,6 +371,7 @@ where
     let p = &call.provider;
     let before = view(p, watch.0, &watch.1).await.map_err(|e| format!("{what}: {e}"))?;
     let (signed, priced) = signed(call, me, wallet).await.map_err(|e| format!("{what}: {e}"))?;
+    rpc::take_sub_budget(priced.most()).map_err(|e| format!("{what}: {e}"))?;
     let spend = rpc::Spend::reserve(&priced).map_err(|e| format!("{what}: {e}"))?;
     let tx = *signed.tx_hash();
     let raw: Bytes = signed.encoded_2718().into();

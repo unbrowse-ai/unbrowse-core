@@ -469,7 +469,7 @@ Arc's gas. Nobody is sent USDC to spend.
   than `rpc::MAX_WRITE_GAS`. A base fee above the cap sends nothing. On a live network every write takes its most cost
   out of `gas_budget_usdc_per_day` (default 5 USDC) before it is signed, brought down to what it cost once its receipt
   is in (`<chain>/gas-spent.json`); a write past the day's budget waits for the next day. A watchtower spends at most
-  `TOWER_GAS_PER_PAYER_USDC` (0.05) an epoch claiming any one payer's lines by itself.
+  `TOWER_GAS_PER_PAYER_USDC` (0.05) an epoch claiming any one payer's lines by itself, by the signed most of every write the claim makes (its gas limit at the most fee a unit it is signed at), taken before each is signed; the payer's whole allowance is set aside on disk before the claim and only what its writes took is counted after, so a restart never gives a payer a fresh one.
 - **The chain.** Every transaction names the chain the node runs on (the live network's own ID, or the devnet's as it
   answered when the node proved it its own), never the RPC's answer, and no write goes out while the RPC says it is
   another chain. The deposit's EIP-3009 domain is computed for that chain and must match USDC's own. The root key signs
