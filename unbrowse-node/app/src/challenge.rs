@@ -208,6 +208,8 @@ impl Page for CdpPage {
     fn click(&mut self, x: f64, y: f64) -> Result<(), String> {
         self.send("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }))?;
         self.send("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 }))?;
+        // A press held for a moment, as a hand's is: widgets that time a gesture read an instant press as a script.
+        std::thread::sleep(std::time::Duration::from_millis(40));
         self.send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 }))?;
         self.settle(300);
         Ok(())
@@ -225,6 +227,8 @@ impl Page for CdpPage {
             self.send("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1 }))?;
             std::thread::sleep(std::time::Duration::from_millis(24));
         }
+        // Held at the end before letting go, as a hand does: a slider that reads the gesture is given one.
+        std::thread::sleep(std::time::Duration::from_millis(150));
         self.send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x1, "y": y1, "button": "left", "buttons": 0, "clickCount": 1 }))?;
         self.settle(300);
         Ok(())
