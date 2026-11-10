@@ -240,10 +240,14 @@ pub async fn exposure(chain: &Chain, payer: Address, held: &[PaidLine], also: Op
     let s = LeanSettlement::new(d.settlement, &p);
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     let mut streams = streams_of(payer, held, also, now);
+    // One snapshot, at the final block: what is claimed and what is left are read together, so neither can be taken
+    // from a block the other wasn't, and the deposit is the less of that and the head's.
     for ((agent, epoch), x) in streams.iter_mut() {
-        x.claimed = s.claimedOf(payer, *agent, *epoch).call().await.map_err(|e| e.to_string())?;
+        x.claimed = s.claimedOf(payer, *agent, *epoch).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())?;
     }
-    Ok((s.spendable(payer).call().await.map_err(|e| e.to_string())?, streams))
+    let settled = s.spendable(payer).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())?;
+    let head = s.spendable(payer).call().await.map_err(|e| e.to_string())?;
+    Ok((settled.min(head), streams))
 }
 
 pub(super) fn owed_path() -> PathBuf {
@@ -539,10 +543,15 @@ pub(super) async fn paid_out(
 }
 
 /// What a payer's lines can still be drawn on for: its deposit less any withdrawal it has asked for.
+/// What `payer` can still spend from its deposit: the less of what the head and the final block say, so a line is
+/// signed, or a body released, only against a deposit a reorg or a lagging RPC can't take back.
 pub async fn spendable(chain: &Chain, payer: Address) -> Result<U256, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    LeanSettlement::new(d.settlement, &p).spendable(payer).call().await.map_err(|e| e.to_string())
+    let s = LeanSettlement::new(d.settlement, &p);
+    let head = s.spendable(payer).call().await.map_err(|e| e.to_string())?;
+    let settled = s.spendable(payer).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())?;
+    Ok(head.min(settled))
 }
 
 /// The same, in whole USDC.

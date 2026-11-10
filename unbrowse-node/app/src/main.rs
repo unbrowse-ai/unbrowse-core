@@ -416,6 +416,12 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
         }
     }
     store::check_claim_gas_share(settings.claim_gas_share)?;
+    if !(settings.max_gas_price_gwei.is_finite() && settings.max_gas_price_gwei > 0.0) {
+        return Err("the most the node pays a unit of gas is a number of gwei above zero".into());
+    }
+    if !(settings.gas_budget_usdc_per_day.is_finite() && settings.gas_budget_usdc_per_day >= 0.0) {
+        return Err("the network fees the node spends a day is a sum of USDC, zero or more".into());
+    }
     store::save_settings(&settings)?;
     unbrowse_learn::egress::allow_private(settings.private_network);
     Ok(settings)

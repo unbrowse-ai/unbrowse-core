@@ -368,22 +368,26 @@ fn outlasts_a_deployment(name: &str) -> bool {
 
 /// Makes `d` the deployment `dir()` holds the state of, recording it in `deployment.json`, on the devnet and on a live
 /// network alike. A deployment restarts the chain's counts: bounty ids, witness rounds and the epochs of a line all
-/// start over under the same names, and a record of the last one would be read as this one's. So state from another
-/// deployment goes to `before-<settlement>-<time>/`, kept for the owner and read by nothing. `fresh` is for a deployment
-/// just made: a devnet whose chain was wiped deploys at the same addresses, so only the deploying says it is new.
+/// start over under the same names, and a record of the last one would be read as this one's: a receipt line already
+/// paid by the last Settlement, signed again into this one's voucher, would be paid again. So state from another
+/// deployment goes to `before-<settlement>-<time>/`, kept for the owner and read by nothing. A folder with no record
+/// can't say whose its state is, so it is another deployment's too. `fresh` is for a deployment just made: a devnet
+/// whose chain was wiped deploys at the same addresses, so only the deploying says it is new.
 fn own_folder(d: &Deployment, fresh: bool) -> Result<(), String> {
     let record = dir().join("deployment.json");
     let kept: Option<Deployment> = store::read_json_opt(&record, &unbrowse_files::DEPLOYMENT);
-    if let Some(old) = kept.filter(|k| fresh || k.settlement != d.settlement) {
-        set_aside(old.settlement)?;
+    match kept {
+        Some(old) if !fresh && old.settlement == d.settlement => {}
+        Some(old) => set_aside(&format!("{:#x}", old.settlement))?,
+        None => set_aside("unrecorded")?,
     }
     store::write_json(&record, &unbrowse_files::DEPLOYMENT, d)
 }
 
-/// Moves what `dir()` holds of the deployment at `settlement` out of the way. Stops at the first file that won't move,
+/// Moves what `dir()` holds of the deployment `whose` names out of the way. Stops at the first file that won't move,
 /// and `own_folder` then records nothing, so the next start finishes the job.
-fn set_aside(settlement: Address) -> Result<(), String> {
-    let to = dir().join(format!("before-{settlement:#x}-{}", store::now()));
+fn set_aside(whose: &str) -> Result<(), String> {
+    let to = dir().join(format!("before-{whose}-{}", store::now()));
     let e = |e: std::io::Error| format!("couldn't set aside the last deployment's files: {e}");
     let mut moved = 0;
     for f in std::fs::read_dir(dir()).map_err(e)?.flatten() {
@@ -404,7 +408,7 @@ fn set_aside(settlement: Address) -> Result<(), String> {
             ms: None,
             unb: None,
             tx: None,
-            note: Some(format!("What this node kept of the last one, at {settlement:#x}, is in {}", to.display())),
+            note: Some(format!("What this node kept of the last one ({whose}) is in {}", to.display())),
         });
     }
     Ok(())
@@ -464,6 +468,19 @@ pub fn live() -> Option<Live> {
 
 fn set_live(l: Option<Live>) {
     *LIVE.writing() = l;
+}
+
+/// The chain ID of the devnet this process started and proved its own (its mark, `devnet_mark`), as it said it then.
+static DEVNET_CHAIN: RwLock<Option<u64>> = RwLock::new(None);
+
+/// The chain ID every transaction and typed signature the node makes names (`rpc::signing_chain`): the live network's
+/// own, from the build's table, or the devnet's as it answered when the node proved it its own. Never what an RPC says
+/// later.
+pub fn signing_chain_id() -> Option<u64> {
+    match live() {
+        Some(l) => Some(l.net.chain_id),
+        None => *DEVNET_CHAIN.reading(),
+    }
 }
 
 /// Back to the devnet, for a test that started a live chain.
@@ -771,6 +788,7 @@ impl Chain {
         match &found {
             Ok(d) => {
                 *self.unavailable.locked() = None;
+                set_line_decimals(d.usdc_decimals);
                 *self.deployment.locked() = Some(d.clone());
             }
             Err(why) => *self.unavailable.locked() = Some(why.why().to_string()),
@@ -845,10 +863,14 @@ impl Chain {
                 port()
             ));
         }
+        // The devnet is proven this node's own: the chain it says it is now is the one every write names from here on.
+        *DEVNET_CHAIN.writing() = Some(probe.get_chain_id().await.map_err(|e| e.to_string())?);
         let saved: Option<Deployment> = store::read_json_opt(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT);
         if let Some(d) = saved {
             let code = probe.get_code_at(d.settlement).await.map_err(|e| e.to_string())?;
-            if !code.is_empty() && d.code == code_hash() {
+            // A record made on another chain is no deployment of this one: its domains would name that chain.
+            if !code.is_empty() && d.code == code_hash() && Some(d.chain_id) == *DEVNET_CHAIN.reading() {
+                set_line_decimals(d.usdc_decimals);
                 *self.deployment.locked() = Some(d.clone());
                 return Ok(d);
             }
@@ -861,6 +883,7 @@ impl Chain {
         }
         let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, DEVNET_EPOCH_BLOCKS, &DEVNET_OPEN, verifier, Progress::default(), &|_: &Progress| Ok(())).await?;
         own_folder(&d, true)?;
+        set_line_decimals(d.usdc_decimals);
         *self.deployment.locked() = Some(d.clone());
         Ok(d)
     }

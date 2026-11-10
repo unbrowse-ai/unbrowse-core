@@ -453,6 +453,32 @@ Arc's gas. Nobody is sent USDC to spend.
   is minted by its deployer (`chain::faucet`).
 - **Not given at all:** the bond. It fills from withheld claims by itself, and listing needs none up front.
 
+**What the node signs, and what bounds it** (security re-audit, 10 November 2026):
+
+- **Allowances.** A token allowance goes only to one of the deployment's own contracts that pull tokens (Settlement,
+  its domain proofs, its bounties), at the addresses the deployment check verified when the node took the deployment
+  (`conform::check`), never at an address an RPC names later. It is for exactly what the one write pulls (a stake, a
+  bounty post, a domain request's deposit), an older unlimited one brought down to it, and whatever the write didn't
+  pull is taken back once the chain has said what became of it (`chain::approve`, `chain::take_back_allowance`). A
+  domain witness keeps one answer deposit allowed while it is on the list, and none off it.
+- **Fees.** Every write's gas and fee are set by the node (`rpc::price`): twice the chain's base fee plus a tip,
+  never more than `max_gas_price_gwei` (default 500 gwei, 25 times Arc's floor) a unit of gas, and no write takes more
+  than `rpc::MAX_WRITE_GAS`. A base fee above the cap sends nothing. On a live network every write takes its most cost
+  out of `gas_budget_usdc_per_day` (default 5 USDC) before it is signed, brought down to what it cost once its receipt
+  is in (`<chain>/gas-spent.json`); a write past the day's budget waits for the next day. A watchtower spends at most
+  `TOWER_GAS_PER_PAYER_USDC` (0.05) an epoch claiming any one payer's lines by itself.
+- **The chain.** Every transaction names the chain the node runs on (the live network's own ID, or the devnet's as it
+  answered when the node proved it its own), never the RPC's answer, and no write goes out while the RPC says it is
+  another chain. The deposit's EIP-3009 domain is computed for that chain and must match USDC's own. The root key signs
+  no hash an RPC hands it: the payer digest of a check is made by the node.
+- **Once-only writes.** A deposit, stake or bounty post kept as out is let go only on a final receipt of a transaction
+  the node signed: its own, or another of the node's at its nonce. If the chain says another transaction took its
+  nonce and none of the node's did (the key used elsewhere), the node never signs it again and tells the owner, who
+  removes its entry from `<chain>/sending.json` once they have checked it never landed.
+- **Settings.** Any change that lets the node spend more, sooner, or on another chain (`store::SPENDING`: every
+  cap, budget, floor and reserve above, the gas cap and budget, the routes listed a day, the chain) is asked in the
+  owner's own dialog.
+
 **Batches.** The calls of one write (the identity's metadata; a withdrawal and its transfer to the owner) go as one
 transaction through Arc's Multicall3From, which keeps the node's key as each call's sender, where the batch runs as a
 call there (`rpc::batch`). On a devnet, which has no Multicall3From, or a devnet forking Arc, which has its code but not

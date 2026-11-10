@@ -1017,6 +1017,14 @@ pub struct Settings {
     /// wallet so the node can still pay its writes.
     #[serde(default = "gas_reserve")]
     pub gas_reserve_usdc: f64,
+    /// The most the node pays a unit of gas, in gwei, on any write it signs (`rpc::price`): a chain whose base fee is
+    /// above it gets no write from this node until it falls, and no fee an RPC suggests is ever paid past it.
+    #[serde(default = "max_gas_price")]
+    pub max_gas_price_gwei: f64,
+    /// The most the node's own key spends on network fees in a day, in USDC, on a live network (`rpc::budget`): a write
+    /// that could take it past this waits for the next day. 0 sends no write at all.
+    #[serde(default = "gas_budget")]
+    pub gas_budget_usdc_per_day: f64,
     /// The most of what a batch of receipt lines pays that its gas may cost before the node claims it by itself
     /// (`chain::claim_due`): 0.1 sends a claim once its gas is a tenth of what it pays. Lines too small to be worth
     /// it still go once their epoch is over, a whole epoch before their window closes, so none is lost by waiting; the
@@ -1066,12 +1074,109 @@ impl Settings {
     }
 }
 
+/// Which change to a setting lets the node spend more, sooner, or somewhere else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loosens {
+    /// A larger number: a cap, a budget, a floor the node fills, a share of a claim gas may take, a count a day.
+    Up,
+    /// A smaller number: what the node keeps back.
+    Down,
+    /// Turning it on.
+    On,
+    /// Any change at all: which chain the node pays on.
+    Any,
+}
+
+/// Every setting that bounds what the node spends, or where, by itself, with what loosens it and what the owner is told
+/// it does. A change that loosens any of these is the owner's to make, asked in their own dialog (`commands`); one that
+/// tightens it isn't asked. A setting added later that bounds spending goes here, and
+/// `every_money_setting_says_which_way_loosens_it` holds the list to the settings' own money fields.
+pub const SPENDING: &[(&str, Loosens, &str)] = &[
+    ("max_fetch_usdc", Loosens::Up, "raise the most one paid call costs"),
+    ("check_budget_usdc", Loosens::Up, "raise the budget for paying for checks"),
+    ("auto_stake_unb", Loosens::Up, "raise the UNB it stakes on routes by itself"),
+    ("deposit_floor_usdc", Loosens::Up, "raise how much of your wallet's USDC it moves into the deposit agents spend from"),
+    ("claim_gas_share", Loosens::Up, "let a claim's network fee take more of what it pays"),
+    ("max_gas_price_gwei", Loosens::Up, "raise the most it pays a unit of gas"),
+    ("gas_budget_usdc_per_day", Loosens::Up, "raise what it spends on network fees a day"),
+    ("list_per_day", Loosens::Up, "list more routes a day, each paying gas"),
+    ("gas_reserve_usdc", Loosens::Down, "keep less USDC back for its own network fees"),
+    ("witness", Loosens::On, "put your stake behind its answers as a domain witness"),
+    ("bounty_auto", Loosens::On, "take bounty steps for you"),
+    ("private_network", Loosens::On, "let routes reach addresses on this computer's own network"),
+    ("chain", Loosens::Any, "move it to another chain, where it pays with that chain's money"),
+];
+
+/// What a settings change from `now` to `to` (both as the settings file holds them; `to` may name only some fields)
+/// loosens, said for the owner: each `SPENDING` setting it moves the loosening way. A value that isn't of the field's
+/// kind counts as loosening: the settings' own checks refuse it, after the owner's answer.
+pub fn loosened(now: &serde_json::Value, to: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, way, what) in SPENDING {
+        let Some(new) = to.get(*k) else { continue };
+        let old = now.get(*k).unwrap_or(&serde_json::Value::Null);
+        // A count with no number set (`list_per_day`: the mode's own) reads as none, so any number set is a change.
+        let num = |v: &serde_json::Value| v.as_f64();
+        let looser = match way {
+            Loosens::Up => match (num(old), num(new)) {
+                (_, None) => !new.is_null() || !old.is_null(),
+                (Some(o), Some(n)) => !n.is_finite() || n > o,
+                (None, Some(_)) => true,
+            },
+            Loosens::Down => match (num(old), num(new)) {
+                (Some(o), Some(n)) => !n.is_finite() || n < o,
+                _ => new != old,
+            },
+            Loosens::On => old.as_bool() != Some(true) && !new.is_null() && new.as_bool() != Some(false),
+            Loosens::Any => new != old,
+        };
+        if looser {
+            out.push(match way {
+                Loosens::Up | Loosens::Down => format!("{what} from {old} to {new}"),
+                Loosens::On => what.to_string(),
+                Loosens::Any => format!("{what}: from {old} to {new}"),
+            });
+        }
+    }
+    out
+}
+
 /// The gas a top-up leaves in the wallet until the owner says otherwise. A top-up never leaves less than a full claim
 /// batch takes at the gas price then (`chain::claim_reserve`, about 0.15 USDC at 25 gwei), whatever this says.
 pub const GAS_RESERVE_USDC: f64 = 0.25;
 
 fn gas_reserve() -> f64 {
     GAS_RESERVE_USDC
+}
+
+/// The most a unit of gas costs the node until its owner says otherwise, in gwei: 25 times Arc's 20 gwei base-fee floor
+/// (`arc::BASE_FEE_FLOOR`), far above what the chain charges when it isn't under attack, and far below what drains a
+/// wallet.
+pub const MAX_GAS_PRICE_GWEI: f64 = 500.0;
+
+fn max_gas_price() -> f64 {
+    MAX_GAS_PRICE_GWEI
+}
+
+/// What the node's key spends on network fees in a day at most until its owner says otherwise, in USDC.
+pub const GAS_BUDGET_USDC_PER_DAY: f64 = 5.0;
+
+fn gas_budget() -> f64 {
+    GAS_BUDGET_USDC_PER_DAY
+}
+
+impl Settings {
+    /// The gas price cap the node holds to, in wei. One that isn't a number above zero (a file edited by hand) is the
+    /// default: a cap the node can't read is never one it pays past.
+    pub fn max_gas_price_wei(&self) -> u128 {
+        let g = if self.max_gas_price_gwei.is_finite() && self.max_gas_price_gwei > 0.0 { self.max_gas_price_gwei } else { MAX_GAS_PRICE_GWEI };
+        (g * 1e9) as u128
+    }
+
+    /// The daily gas budget the node holds to, in USDC; one it can't read is nothing, and nothing is sent.
+    pub fn gas_budget(&self) -> f64 {
+        if self.gas_budget_usdc_per_day.is_finite() && self.gas_budget_usdc_per_day >= 0.0 { self.gas_budget_usdc_per_day } else { 0.0 }
+    }
 }
 
 /// What a node keeps its deposit topped up to from its wallet until its owner says otherwise.
@@ -1224,6 +1329,8 @@ impl Default for Settings {
             auto_stake_unb: 0.0,
             check_budget_usdc: CHECK_BUDGET_USDC,
             gas_reserve_usdc: GAS_RESERVE_USDC,
+            max_gas_price_gwei: MAX_GAS_PRICE_GWEI,
+            gas_budget_usdc_per_day: GAS_BUDGET_USDC_PER_DAY,
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
             witness: false,
             bounty_auto: false,
@@ -1724,6 +1831,26 @@ mod settings_tests {
 
     /// Sharing was a switch before it had modes: on reads as `used`, off as `off`, and a file from before either reads
     /// the build's default. A fresh install takes the build's defaults; a file the owner has keeps what it says.
+    /// Every setting that bounds what the node spends says which change loosens it, so a change that loosens it is the
+    /// owner's to make: each money field of the settings is in `SPENDING`, and a change that only tightens asks nothing.
+    #[test]
+    fn a_change_that_lets_the_node_spend_more_asks_the_owner() {
+        let now = serde_json::to_value(Settings::default()).unwrap();
+        let money = |k: &str| ["_usdc", "_unb", "_gwei", "_share", "per_day"].iter().any(|t| k.contains(t)) || k == "chain";
+        for k in now.as_object().unwrap().keys().filter(|k| money(k)) {
+            assert!(crate::store::SPENDING.iter().any(|(n, _, _)| n == k), "{k} bounds spending and says nothing of which way loosens it");
+        }
+        let with = |k: &str, v: serde_json::Value| serde_json::json!({ k: v });
+        assert_eq!(crate::store::loosened(&now, &with("deposit_floor_usdc", 1_000.into())).len(), 1);
+        assert_eq!(crate::store::loosened(&now, &with("gas_reserve_usdc", 0.into())).len(), 1, "keeping less back loosens");
+        assert_eq!(crate::store::loosened(&now, &with("chain", "arc-mainnet".into())).len(), 1);
+        assert_eq!(crate::store::loosened(&now, &with("list_per_day", 50.into())).len(), 1, "a count set where none was");
+        assert_eq!(crate::store::loosened(&now, &with("max_fetch_usdc", "lots".into())).len(), 1, "a value of the wrong kind counts as loosening");
+        assert!(crate::store::loosened(&now, &with("deposit_floor_usdc", 0.into())).is_empty(), "lowering a floor tightens");
+        assert!(crate::store::loosened(&now, &with("gas_reserve_usdc", 100.into())).is_empty(), "keeping more back tightens");
+        assert!(crate::store::loosened(&now, &now).is_empty(), "the same settings loosen nothing");
+    }
+
     #[test]
     fn old_share_switches_and_fresh_installs_read_as_they_should() {
         let with = |v: &str| -> Settings { serde_json::from_str(&format!(r#"{{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[],"share_routes":{v}}}"#)).unwrap() };

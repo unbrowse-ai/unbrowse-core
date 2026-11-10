@@ -21,7 +21,7 @@ use alloy::consensus::{TxEnvelope, TypedTransaction};
 use alloy::eips::BlockNumberOrTag;
 use alloy::network::{Ethereum, EthereumWallet, NetworkWallet};
 use alloy::primitives::Address;
-use alloy::providers::fillers::BlobGasFiller;
+use alloy::providers::fillers::{BlobGasFiller, ChainIdFiller};
 use alloy::providers::{Provider, WalletProvider};
 use alloy::rpc::types::TransactionReceipt;
 use alloy::signers::local::PrivateKeySigner;
@@ -89,7 +89,7 @@ impl ProviderBuilder {
 
     /// A provider that signs as `key`.
     pub fn wallet(self, key: PrivateKeySigner) -> Signing {
-        Signing(NodeWallet { wallet: EthereumWallet::from(key.clone()), key })
+        Signing(NodeWallet { wallet: EthereumWallet::from(key.clone()), key, chain: None })
     }
 }
 
@@ -98,12 +98,20 @@ impl ProviderBuilder {
 pub struct NodeWallet {
     wallet: EthereumWallet,
     key: PrivateKeySigner,
+    /// The chain every transaction this wallet signs names: the node's own (`signing_chain`) when it signs through the
+    /// node's chain's RPC (`chain::url`), else none, and the RPC's answer, as a test's second chain has it.
+    chain: Option<u64>,
 }
 
 impl NodeWallet {
     /// The key this wallet signs with.
     pub fn key(&self) -> &PrivateKeySigner {
         &self.key
+    }
+
+    /// The chain this wallet's transactions name, when it signs on the node's own chain.
+    pub fn chain(&self) -> Option<u64> {
+        self.chain
     }
 }
 
@@ -131,14 +139,19 @@ pub struct Signing(NodeWallet);
 impl Signing {
     /// alloy's recommended fillers, but the nonce read from the chain for each write rather than counted up from the
     /// first: a provider that sends more than one write would otherwise reuse a nonce another write took between them.
+    /// The chain ID is the one the node runs on (`signing_chain`), never the RPC's answer, and every write's gas and fee
+    /// are set before it reaches these fillers (`send_write`, `price`), so the gas filler only ever fills what a write
+    /// already holds.
     pub fn connect_http(self, url: reqwest::Url) -> impl Provider + WalletProvider<Wallet = NodeWallet> + Clone {
+        let mut wallet = self.0;
+        wallet.chain = (url == crate::chain::url()).then(signing_chain).flatten();
         alloy::providers::ProviderBuilder::new()
             .disable_recommended_fillers()
             .with_gas_estimation()
             .filler(BlobGasFiller::default())
             .with_simple_nonce_management()
-            .fetch_chain_id()
-            .wallet(self.0)
+            .filler(ChainIdFiller::new(wallet.chain))
+            .wallet(wallet)
             .connect_client(client(url))
     }
 }
@@ -178,7 +191,8 @@ macro_rules! mined {
                 use alloy::providers::WalletProvider as _;
                 let payer = call.provider.default_signer_address();
                 let key = call.provider.wallet().key().clone();
-                let receipt = $crate::rpc::send_write(call, payer, &key, &$what.to_string()).await?;
+                let pinned = call.provider.wallet().chain();
+                let receipt = $crate::rpc::send_write(call, payer, &key, pinned, &$what.to_string()).await?;
                 $crate::rpc::finalized(&call.provider, receipt).await.map_err(|e| $crate::rpc::unsettled_error(&$what.to_string(), e))?
             }
         }
@@ -213,15 +227,49 @@ macro_rules! once {
 pub(crate) use once;
 
 /// What `mined!` does once it is the node's turn to write: the signer's own, once it can pay for it.
-pub async fn send_write<P, D>(call: &alloy::contract::CallBuilder<P, D>, payer: Address, _key: &PrivateKeySigner, what: &str) -> Result<TransactionReceipt, String>
+pub async fn send_write<P, D>(call: &alloy::contract::CallBuilder<P, D>, payer: Address, _key: &PrivateKeySigner, pinned: Option<u64>, what: &str) -> Result<TransactionReceipt, String>
 where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
 {
+    same_chain(&call.provider, pinned).await.map_err(|e| format!("{what}: {e}"))?;
     match crate::chain::short_of(call, payer).await.map_err(|e| format!("{what}: {e}"))? {
         None => {
-            let pending = call.send().await.map_err(|e| not_sent(what, e.to_string()))?;
-            pending.with_timeout(Some(RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| unsettled_error(what, e))
+            let gas = match call.as_ref().gas {
+                Some(g) => g,
+                None => call.clone().from(payer).estimate_gas().await.map_err(|e| not_sent(what, e.to_string()))?,
+            };
+            // A fee the node set on the write itself (a replacement outbidding a stuck write) is kept, held to the cap;
+            // any other is the node's own price now.
+            let priced = match (call.as_ref().max_fee_per_gas, call.as_ref().max_priority_fee_per_gas) {
+                (Some(fee), Some(tip)) => held_to_cap(gas, fee, tip, crate::store::load_settings().max_gas_price_wei()).map_err(|e| format!("{what}: {e}"))?,
+                _ => priced(&call.provider, gas).await.map_err(|e| format!("{what}: {e}"))?,
+            };
+            let spend = Spend::reserve(&priced).map_err(|e| format!("{what}: {e}"))?;
+            // The nonce is set here, not by the filler, so the node knows which of its kept writes it rules out.
+            let nonce = match call.as_ref().nonce {
+                Some(n) => n,
+                None => call.provider.get_transaction_count(payer).pending().await.map_err(|e| not_sent(what, e.to_string()))?,
+            };
+            let call = call.clone().nonce(nonce).gas(priced.gas).max_fee_per_gas(priced.max_fee).max_priority_fee_per_gas(priced.tip);
+            let pending = match call.send().await {
+                Ok(p) => {
+                    // A note that can't be kept only leaves a kept write waiting longer: the write is out either way.
+                    let _ = crate::inflight::note_nonce(payer, nonce, *p.tx_hash());
+                    p
+                }
+                Err(e) => {
+                    let e = e.to_string();
+                    // A write the RPC turned away was never sent, unless it says it holds the nonce: then it may be.
+                    if !crate::inflight::holds_nonce(&e) {
+                        spend.release();
+                    }
+                    return Err(not_sent(what, e));
+                }
+            };
+            let receipt = pending.with_timeout(Some(RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| unsettled_error(what, e));
+            spend.settle(receipt.as_ref().ok());
+            receipt
         }
         Some(short) => Err(format!("{what}: {short}")),
     }
@@ -425,14 +473,183 @@ pub async fn replace<P>(p: &P, nonce: u64) -> Result<String, String>
 where
     P: Provider + WalletProvider<Wallet = NodeWallet> + Clone,
 {
-    let fees = p.estimate_eip1559_fees().await.map_err(|e| e.to_string())?;
+    // Twice what the chain asks now, to outbid the write it replaces, and never past the owner's cap (`price`).
+    let fees = priced(p, NO_OP_GAS).await?;
+    let cap = crate::store::load_settings().max_gas_price_wei();
+    let max_fee = fees.max_fee.saturating_mul(2).min(cap);
     let call = alloy::contract::CallBuilder::new_raw(p, alloy::primitives::Bytes::new())
         .to(p.default_signer_address())
         .nonce(nonce)
-        .max_fee_per_gas(fees.max_fee_per_gas.saturating_mul(2))
-        .max_priority_fee_per_gas(fees.max_priority_fee_per_gas.saturating_mul(2));
+        .gas(NO_OP_GAS)
+        .max_fee_per_gas(max_fee)
+        .max_priority_fee_per_gas(fees.tip.saturating_mul(2).min(max_fee));
     let receipt = mined!(call, "clearing a stuck write");
     Ok(format!("{:#x}", receipt.transaction_hash))
+}
+
+/// The gas a no-op transfer to oneself takes.
+pub const NO_OP_GAS: u64 = 21_000;
+
+/// The most gas one write may take: a deploy's largest contract, with room. A write an RPC says needs more is refused.
+pub const MAX_WRITE_GAS: u64 = 16_000_000;
+
+/// The chain ID every transaction and every typed signature the node makes names: the live network it runs on, or
+/// the devnet it started and proved its own (`chain::Chain::start`). `None` only before any chain has started.
+pub fn signing_chain() -> Option<u64> {
+    crate::chain::signing_chain_id()
+}
+
+/// Whether the RPC answers as the chain the node runs on: a write goes out only while it does. An RPC that says it is
+/// another chain is one whose answers (nonces, fees, receipts) are for that chain, and a write signed through it would
+/// be a write there.
+/// `pinned` is the chain the signing wallet names (`NodeWallet::chain`): the node's own on its own chain's RPC.
+pub async fn same_chain<P: Provider>(p: &P, pinned: Option<u64>) -> Result<u64, String> {
+    let said = p.get_chain_id().await.map_err(|e| format!("asking the RPC which chain it is: {e}"))?;
+    // On a live network a write signs only through the network's own RPC, where the wallet names its chain.
+    agrees(pinned, crate::chain::live().is_some(), said)
+}
+
+/// The rule, with the answers as plain values: `want` the chain the node runs on, `live` whether it is a live network.
+pub fn agrees(want: Option<u64>, live: bool, said: u64) -> Result<u64, String> {
+    match want {
+        Some(w) if w == said => Ok(w),
+        Some(w) => Err(format!("the chain's RPC says it is chain {said}, but this node runs on chain {w}: no write goes out until they agree")),
+        None if live => Err("this node hasn't settled which chain it runs on, so no write goes out".into()),
+        None => Ok(said),
+    }
+}
+
+/// A write's gas and fee, as the node signs them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Priced {
+    pub gas: u64,
+    pub max_fee: u128,
+    pub tip: u128,
+}
+
+impl Priced {
+    /// The most the write can cost, in the chain's native units: every unit of gas at the most it pays a unit.
+    pub fn most(&self) -> alloy::primitives::U256 {
+        alloy::primitives::U256::from(self.gas) * alloy::primitives::U256::from(self.max_fee)
+    }
+}
+
+/// A write's gas and fee from the chain's base fee now and the tip suggested, held to the owner's cap on a unit of gas
+/// (`cap`) and to `MAX_WRITE_GAS`: twice the base fee plus the tip, as alloy's estimate is, but never past the cap, and
+/// a tip of no more than the cap leaves above the base fee. A base fee above the cap, or more gas than a write may take,
+/// is refused: whatever an RPC says, the most a write costs is `MAX_WRITE_GAS` at the cap.
+pub fn price(base_fee: u128, suggested_tip: u128, gas: u64, cap: u128) -> Result<Priced, String> {
+    if gas > MAX_WRITE_GAS {
+        return Err(format!("the chain says this write takes {gas} gas, more than any write the node sends ({MAX_WRITE_GAS}), so it isn't sent"));
+    }
+    if base_fee > cap {
+        return Err(format!(
+            "the chain's base fee is {} gwei, above the most you let the node pay a unit of gas ({} gwei, max_gas_price_gwei), so it isn't sent",
+            base_fee / 1_000_000_000,
+            cap / 1_000_000_000
+        ));
+    }
+    let tip = suggested_tip.min(cap - base_fee);
+    let max_fee = base_fee.saturating_mul(2).saturating_add(tip).min(cap);
+    Ok(Priced { gas, max_fee, tip })
+}
+
+/// A fee the node set on a write itself, held to the owner's cap and to `MAX_WRITE_GAS` as `price` holds its own.
+pub fn held_to_cap(gas: u64, fee: u128, tip: u128, cap: u128) -> Result<Priced, String> {
+    if gas > MAX_WRITE_GAS {
+        return Err(format!("this write takes {gas} gas, more than any write the node sends ({MAX_WRITE_GAS}), so it isn't sent"));
+    }
+    let max_fee = fee.min(cap);
+    Ok(Priced { gas, max_fee, tip: tip.min(max_fee) })
+}
+
+/// `price` for a write of `gas` on the chain `p` reaches now: the base fee of its latest block and the tip it suggests,
+/// held to the owner's cap.
+pub async fn priced<P: Provider>(p: &P, gas: u64) -> Result<Priced, String> {
+    let head = p.get_block_by_number(BlockNumberOrTag::Latest).await.map_err(|e| format!("reading the chain's head: {e}"))?;
+    let base = head.and_then(|b| b.header.base_fee_per_gas).map(u128::from).unwrap_or(0);
+    let tip = p.get_max_priority_fee_per_gas().await.unwrap_or(0);
+    price(base, tip, gas, crate::store::load_settings().max_gas_price_wei())
+}
+
+/// What the node's key spent on network fees on `day` (days since the epoch, by this machine's clock), in the chain's
+/// native units.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct GasSpent {
+    pub day: u64,
+    pub spent: alloy::primitives::U256,
+}
+
+static GAS_LEDGER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn gas_spent_path() -> std::path::PathBuf {
+    crate::chain::dir().join("gas-spent.json")
+}
+
+/// Whether a write that could cost `most` fits the day's budget, given what was `spent` today: the budget in native
+/// units. Exactly at the budget fits.
+pub fn fits_budget(spent: alloy::primitives::U256, most: alloy::primitives::U256, budget: alloy::primitives::U256) -> bool {
+    spent.saturating_add(most) <= budget
+}
+
+/// A write's place in the day's gas budget: taken at its most before it is signed, and brought to what it really cost
+/// once its receipt is in (`settle`). Only a live network counts: the devnet's gas is the devnet's own.
+pub struct Spend {
+    most: alloy::primitives::U256,
+    counted: bool,
+}
+
+impl Spend {
+    /// Takes `p`'s most cost out of today's budget, or refuses the write when it doesn't fit.
+    pub fn reserve(p: &Priced) -> Result<Spend, String> {
+        let most = p.most();
+        if crate::chain::live().is_none() {
+            return Ok(Spend { most, counted: false });
+        }
+        let _one = GAS_LEDGER.lock().map_err(|e| e.to_string())?;
+        let budget_usdc = crate::store::load_settings().gas_budget();
+        let budget = crate::chain::gas_units(budget_usdc);
+        let today = crate::store::now() / 86_400;
+        let mut kept: GasSpent = crate::store::read_json_strict(&gas_spent_path(), &unbrowse_files::GAS_SPENT)?;
+        if kept.day != today {
+            kept = GasSpent { day: today, spent: alloy::primitives::U256::ZERO };
+        }
+        if !fits_budget(kept.spent, most, budget) {
+            return Err(format!(
+                "the node has spent {} of the {budget_usdc} USDC a day you allow for network fees (gas_budget_usdc_per_day), and this write could cost up to {}: it waits for tomorrow, or a higher budget",
+                crate::chain::gas_f(kept.spent),
+                crate::chain::gas_f(most)
+            ));
+        }
+        kept.spent = kept.spent.saturating_add(most);
+        crate::store::write_json(&gas_spent_path(), &unbrowse_files::GAS_SPENT, &kept)?;
+        Ok(Spend { most, counted: true })
+    }
+
+    /// Gives the write's place back: it never left the node, so it cost nothing.
+    pub fn release(self) {
+        self.give_back(alloy::primitives::U256::ZERO);
+    }
+
+    /// Brings the day's count to what the write cost: its gas used at its price, once its receipt is in. With none (the
+    /// write may still land), its most stays counted.
+    pub fn settle(self, receipt: Option<&TransactionReceipt>) {
+        let Some(r) = receipt else { return };
+        self.give_back(alloy::primitives::U256::from(r.gas_used) * alloy::primitives::U256::from(r.effective_gas_price));
+    }
+
+    /// Takes off today's count what was reserved past `cost`.
+    fn give_back(self, cost: alloy::primitives::U256) {
+        if !self.counted {
+            return;
+        }
+        let Ok(_one) = GAS_LEDGER.lock() else { return };
+        let Ok(mut kept) = crate::store::read_json_strict::<GasSpent>(&gas_spent_path(), &unbrowse_files::GAS_SPENT) else { return };
+        if kept.day == crate::store::now() / 86_400 {
+            kept.spent = kept.spent.saturating_sub(self.most.saturating_sub(cost));
+            let _ = crate::store::write_json(&gas_spent_path(), &unbrowse_files::GAS_SPENT, &kept);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -489,6 +706,61 @@ pub(crate) mod tests {
         assert_eq!(stuck(first.0, 5, 6, 100 + STUCK_AFTER), (first.0, true));
         assert_eq!(stuck(first.0, 6, 7, 100 + STUCK_AFTER), (Some((6, 100 + STUCK_AFTER)), false), "the chain mined one");
         assert_eq!(stuck(first.0, 6, 6, 100 + STUCK_AFTER), (None, false), "everything went");
+    }
+
+    /// Whatever fee an RPC suggests, a write is signed at no more than the owner's cap a unit of gas, and with no more
+    /// gas than any write takes: a base fee above the cap, or a gas estimate above the most, sends nothing.
+    #[test]
+    fn a_write_is_never_signed_above_the_fee_cap() {
+        let gwei = 1_000_000_000u128;
+        let cap = 500 * gwei;
+        let p = price(30 * gwei, u128::MAX / 4, 100_000, cap).unwrap();
+        assert!(p.max_fee <= cap && p.tip <= cap - 30 * gwei, "a huge suggested tip is held to the cap: {p:?}");
+        assert!(p.max_fee >= 30 * gwei + p.tip, "the fee still pays the base fee and the tip");
+        let ordinary = price(30 * gwei, gwei, 100_000, cap).unwrap();
+        assert_eq!((ordinary.max_fee, ordinary.tip), (61 * gwei, gwei), "twice the base fee and the tip, under the cap");
+        assert!(price(cap + 1, 0, 100_000, cap).is_err(), "a base fee above the cap");
+        assert!(price(30 * gwei, 0, MAX_WRITE_GAS + 1, cap).is_err(), "more gas than any write takes");
+        assert!(price(30 * gwei, gwei, MAX_WRITE_GAS, cap).unwrap().most() <= alloy::primitives::U256::from(MAX_WRITE_GAS) * alloy::primitives::U256::from(cap));
+        // A fee the node set itself (a replacement's) is kept under the cap and held to it above.
+        assert_eq!(held_to_cap(21_000, 100 * gwei, 4 * gwei, cap).unwrap(), Priced { gas: 21_000, max_fee: 100 * gwei, tip: 4 * gwei });
+        assert_eq!(held_to_cap(21_000, 10 * cap, 10 * cap, cap).unwrap(), Priced { gas: 21_000, max_fee: cap, tip: cap });
+        assert!(held_to_cap(MAX_WRITE_GAS + 1, gwei, gwei, cap).is_err());
+    }
+
+    /// A day's writes cost at most the owner's budget: one that could take the day past it isn't sent.
+    #[test]
+    fn gas_spent_a_day_stays_under_the_budget() {
+        let u = alloy::primitives::U256::from;
+        assert!(fits_budget(u(0), u(5), u(5)), "exactly the budget");
+        assert!(fits_budget(u(3), u(2), u(5)));
+        assert!(!fits_budget(u(4), u(2), u(5)), "past it");
+        assert!(!fits_budget(u(0), u(1), u(0)), "a budget of nothing sends nothing");
+        assert!(!fits_budget(alloy::primitives::U256::MAX, u(1), alloy::primitives::U256::MAX - u(1)), "no overflow lets one through");
+    }
+
+    /// Every write names the chain the node runs on: an RPC that says it is another chain gets no write, and a live
+    /// node that hasn't settled its chain sends none.
+    #[test]
+    fn a_write_is_signed_for_the_chosen_chain_whatever_the_rpc_says() {
+        let (testnet, mainnet) = (crate::arc::ARC_TESTNET.chain_id, crate::arc::ARC_MAINNET.chain_id);
+        assert_eq!(agrees(Some(testnet), true, testnet), Ok(testnet));
+        assert!(agrees(Some(testnet), true, mainnet).is_err(), "an RPC that says it is another chain");
+        assert!(agrees(None, true, mainnet).is_err(), "a live node with no chain settled");
+        // USDC's address is the same on both networks, so only the chain ID keeps a deposit's signature to one of them.
+        let usdc = crate::arc::ARC_TESTNET.usdc;
+        assert_eq!(usdc, crate::arc::ARC_MAINNET.usdc);
+        assert_ne!(crate::chain::usdc_domain_for(testnet, usdc), crate::chain::usdc_domain_for(mainnet, usdc));
+    }
+
+    /// The digest the owner's key signs to link its checks is made from values the node holds, so it names the chain
+    /// and the route stakes the node runs on, and an RPC can't hand it another hash to sign.
+    #[test]
+    fn the_root_key_signs_no_digest_an_rpc_hands_it() {
+        let (stakes, me) = (Address::repeat_byte(0x57), Address::repeat_byte(0x01));
+        let d = crate::chain::payer_digest(crate::arc::ARC_TESTNET.chain_id, stakes, me, me);
+        assert_ne!(d, crate::chain::payer_digest(crate::arc::ARC_MAINNET.chain_id, stakes, me, me), "another chain");
+        assert_ne!(d, crate::chain::payer_digest(crate::arc::ARC_TESTNET.chain_id, Address::repeat_byte(0x58), me, me), "other stakes");
     }
 
     /// A write that left the node may still land, and says so, so nobody tells the owner the chain refused it.

@@ -257,13 +257,43 @@ pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) ->
     }
 }
 
-/// Approves the Settlement to pull `amount` of `token` from the owner, if it can't already: UNB, for the bond. A USDC
-/// deposit needs no approval (`deposit`, EIP-3009). UNB has the ERC-20 allowance ABI USDC's binding names.
-pub(crate) async fn approve(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
+/// Whether `spender` may be given an allowance of `token`: one of the deployment's own contracts that pull tokens
+/// (Settlement, its domain proofs, its bounties), each an address the deployment recorded when it was made or checked
+/// (`conform::check`), and one of its two tokens. Nothing else is ever approved, whatever an RPC names.
+pub(crate) fn spender_allowed(d: &Deployment, spender: Address, token: Address) -> bool {
+    let pulls = [Some(d.settlement), Some(d.domains), d.bounties].into_iter().flatten().filter(|a| *a != Address::ZERO);
+    let tokens = [d.unb, d.usdc].into_iter().filter(|a| *a != Address::ZERO);
+    spender != Address::ZERO && pulls.into_iter().any(|a| a == spender) && tokens.into_iter().any(|t| t == token)
+}
+
+/// The allowance to set so that `amount` is exactly what may be pulled: `None` when it already is.
+pub(crate) fn allowance_to_set(allowed: U256, amount: U256) -> Option<U256> {
+    (allowed != amount).then_some(amount)
+}
+
+/// Lets `spender`, one of the deployment's contracts (`spender_allowed`), pull exactly `amount` of `token` from the
+/// owner, for the one write that needs it: an allowance above it, an unlimited one an older node left included, is
+/// brought down to it. The write that pulls it spends it; `take_back_allowance` takes back whatever that write didn't. A USDC
+/// deposit needs none (`deposit`, EIP-3009). UNB has the ERC-20 allowance ABI USDC's binding names.
+pub(crate) async fn approve(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), d: &Deployment, spender: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
+    if !spender_allowed(d, spender, token) {
+        return Err(format!("{spender:#x} isn't one of this deployment's contracts, so no allowance of {token:#x} goes to it"));
+    }
     let t = UNB::new(token, p);
-    let allowed = t.allowance(me, settlement).call().await.map_err(|e| e.to_string())?;
-    if allowed < amount {
-        let _ = send!(t.approve(settlement, U256::MAX), "approving the token");
+    let allowed = t.allowance(me, spender).call().await.map_err(|e| e.to_string())?;
+    if let Some(to) = allowance_to_set(allowed, amount) {
+        let _ = send!(t.approve(spender, to), "approving the token");
+    }
+    Ok(())
+}
+
+/// Takes back what is left of `spender`'s allowance of `token`, once the write it was for is over, landed or not: no
+/// allowance outlives the write it was given for.
+pub(crate) async fn take_back_allowance(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), spender: Address, token: Address, me: Address) -> Result<(), String> {
+    let t = UNB::new(token, p);
+    let allowed = t.allowance(me, spender).call().await.map_err(|e| e.to_string())?;
+    if !allowed.is_zero() {
+        let _ = send!(t.approve(spender, U256::ZERO), "taking back the token's allowance");
     }
     Ok(())
 }
@@ -318,7 +348,7 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     // machine's, where an authorisation timed by the machine's clock has already expired.
     let chain_now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.ok().flatten().map(|b| b.header.timestamp).unwrap_or(0);
     let valid_before = U256::from(store::now().max(chain_now) + DEPOSIT_AUTH_SECS);
-    let domain = Eip3009::new(d.usdc, &p).DOMAIN_SEPARATOR().call().await.map_err(|e| format!("reading USDC's EIP-712 domain: {e}"))?;
+    let domain = usdc_domain(&p, &d).await?;
     let sig = deposit_authorization(p.wallet().key(), domain, d.settlement, me, units, valid_before, salt)?;
     let call = LeanSettlement::depositWithAuthorizationCall { from: me, to: me, amount: units, validBefore: valid_before, salt, sig };
     let call = alloy::contract::CallBuilder::new_raw(&p, Bytes::from(call.abi_encode())).to(d.settlement);
@@ -345,6 +375,24 @@ sol! {
         function DOMAIN_SEPARATOR() external view returns (bytes32);
         function authorizationState(address authorizer, bytes32 nonce) external view returns (bool);
     }
+}
+
+/// USDC's EIP-712 domain separator for the chain the node runs on: its signing domain (`USDC`, version `2`, as
+/// FiatTokenV2 and the devnet's stand-in name it) with this chain's ID and USDC's address, computed here. The token's
+/// own answer must agree, or nothing is signed: a separator read from the RPC alone could be another chain's, where
+/// the same signature would move the same USDC.
+pub(crate) fn usdc_domain_for(chain_id: u64, usdc: Address) -> FixedBytes<32> {
+    alloy::sol_types::eip712_domain! { name: "USDC", version: "2", chain_id: chain_id, verifying_contract: usdc, }.separator()
+}
+
+async fn usdc_domain(p: &impl Provider, d: &Deployment) -> Result<FixedBytes<32>, String> {
+    let chain_id = crate::rpc::signing_chain().ok_or("this node hasn't settled which chain it runs on, so nothing is signed")?;
+    let mine = usdc_domain_for(chain_id, d.usdc);
+    let said = Eip3009::new(d.usdc, p).DOMAIN_SEPARATOR().call().await.map_err(|e| format!("reading USDC's EIP-712 domain: {e}"))?;
+    if said != mine {
+        return Err(format!("USDC at {:#x} doesn't sign under chain {chain_id}'s domain, so no deposit authorisation is signed for it", d.usdc));
+    }
+    Ok(mine)
 }
 
 /// EIP-3009's `ReceiveWithAuthorization` typehash.
@@ -581,4 +629,53 @@ pub async fn withdraw_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Option
     let note = to.map(|w| format!("Sent on to your wallet {w:#x}"));
     log(if to.is_some() { "Withdrew from the deposit to your wallet" } else { "Withdrew from the deposit" }, "withdraw", None, &tx, note);
     Ok(tx)
+}
+
+#[cfg(test)]
+mod allowance_tests {
+    use super::*;
+
+    fn deployment() -> Deployment {
+        Deployment {
+            settlement: Address::repeat_byte(0x5e),
+            domains: Address::repeat_byte(0xd0),
+            bounties: Some(Address::repeat_byte(0xb0)),
+            unb: Address::repeat_byte(0x0b),
+            usdc: Address::repeat_byte(0x0c),
+            ..Default::default()
+        }
+    }
+
+    /// Only the deployment's own contracts, as it recorded them when it was made or checked, are ever given an
+    /// allowance, and only of its own tokens: an address an RPC names later is none of them.
+    #[test]
+    fn a_spender_is_only_an_address_the_check_verified() {
+        let d = deployment();
+        for spender in [d.settlement, d.domains, d.bounties.unwrap()] {
+            assert!(spender_allowed(&d, spender, d.unb) && spender_allowed(&d, spender, d.usdc));
+        }
+        let stranger = Address::repeat_byte(0xee);
+        assert!(!spender_allowed(&d, stranger, d.unb), "an address the deployment doesn't name");
+        assert!(!spender_allowed(&d, d.settlement, stranger), "a token the deployment doesn't name");
+        let none = Deployment { bounties: None, domains: Address::ZERO, ..deployment() };
+        assert!(!spender_allowed(&none, Address::ZERO, none.unb), "a contract the deployment has none of");
+    }
+
+    /// An allowance is set to what the write needs, an unlimited one left from before brought down to it.
+    #[test]
+    fn an_approval_is_for_the_amount_and_no_more() {
+        let five = U256::from(5u8);
+        assert_eq!(allowance_to_set(U256::MAX, five), Some(five), "an unlimited allowance is brought down");
+        assert_eq!(allowance_to_set(U256::ZERO, five), Some(five));
+        assert_eq!(allowance_to_set(five, five), None, "already exactly it");
+    }
+
+    /// The bounties a write approves UNB to are the deployment's recorded ones: no RPC is asked, so none can name others.
+    #[tokio::test]
+    async fn the_bounties_are_the_deployments_recorded_address() {
+        let (url, taken) = crate::rpc::tests::scripted_rpc(vec![]).await;
+        let p = ProviderBuilder::new().connect_http(url);
+        assert_eq!(bounties_named(&p, &deployment()).await.unwrap(), deployment().bounties);
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 0, "the RPC wasn't asked");
+    }
 }

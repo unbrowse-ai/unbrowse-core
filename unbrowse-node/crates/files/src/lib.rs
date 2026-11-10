@@ -346,6 +346,8 @@ pub const WATCHING: Format = items("watching", "<chain>/watching.json");
 /// The writes that must not go twice, from before each is sent until the chain says what became of it
 /// (`app/src/inflight.rs`).
 pub const SENDING: Format = items("sending", "<chain>/sending.json");
+/// What the node's own key spent on network fees today, against the owner's daily budget (`app/src/rpc.rs`).
+pub const GAS_SPENT: Format = fields("gas-spent", "<chain>/gas-spent.json");
 /// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
 pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
 /// What the owner's agent said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec §88).
@@ -416,6 +418,7 @@ pub const ALL: &[&Format] = &[
     &SPENT_VOUCHERS,
     &WATCHING,
     &SENDING,
+    &GAS_SPENT,
     &WITNESS,
     &BOUNTY_AUTO,
     &HANDED,
