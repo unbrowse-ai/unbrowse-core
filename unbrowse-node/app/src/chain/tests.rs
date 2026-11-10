@@ -2082,6 +2082,25 @@ async fn a_new_deployment_inherits_nothing_from_the_last() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The cap and the deposit are judged in the token's units, each line rounded up as its voucher carries it: with a
+/// 6-decimal USDC two lines of 0.0000001 each go on chain as a unit each, so a cap of one unit takes one, though their
+/// whole-token sum is under it.
+#[test]
+fn caps_and_deposits_compare_in_token_units() {
+    let _home = store::scratch_home("token-units");
+    let line = |amount: f64| Receipt { index: 0, route_id: "r".into(), amount, passed: true, claimed: false, at: 0, entry: None, holders: None, bounty: None, lapsed: false };
+    let one_unit = 0.000001;
+    assert!(within_cap_in(6, &[], 0.0, one_unit, 0.0000001).is_ok(), "the first line is one unit");
+    assert!(within_cap_in(6, &[line(0.0000001)], 0.0, one_unit, 0.0000001).is_err(), "the second is a unit past the cap");
+    assert!(within_cap_in(18, &[line(0.0000001)], 0.0, one_unit, 0.0000001).is_ok(), "where units are finer, both fit");
+    let folder = store::home().join("units-receipts");
+    std::fs::create_dir_all(&folder).unwrap();
+    store::write_json(&folder.join("0-10.json"), &unbrowse_files::RECEIPTS, &vec![line(0.0000001)]).unwrap();
+    let none = Default::default();
+    assert!(covered_by_in(6, &folder, 10, 0.0000001, one_unit, &none, |_, _| true).is_err(), "a deposit of one unit covers one line");
+    assert!(covered_by_in(6, &folder, 10, 0.0000001, 2.0 * one_unit, &none, |_, _| true).is_ok());
+}
+
 /// A live network's file naming another Settlement moves the folder on, as a devnet's deploying does. A folder with no
 /// record can't say whose its state is, so it moves on too; the same Settlement moves nothing.
 #[test]

@@ -788,6 +788,7 @@ impl Chain {
         match &found {
             Ok(d) => {
                 *self.unavailable.locked() = None;
+                set_line_decimals(d.usdc_decimals);
                 *self.deployment.locked() = Some(d.clone());
             }
             Err(why) => *self.unavailable.locked() = Some(why.why().to_string()),
@@ -869,6 +870,7 @@ impl Chain {
             let code = probe.get_code_at(d.settlement).await.map_err(|e| e.to_string())?;
             // A record made on another chain is no deployment of this one: its domains would name that chain.
             if !code.is_empty() && d.code == code_hash() && Some(d.chain_id) == *DEVNET_CHAIN.reading() {
+                set_line_decimals(d.usdc_decimals);
                 *self.deployment.locked() = Some(d.clone());
                 return Ok(d);
             }
@@ -881,6 +883,7 @@ impl Chain {
         }
         let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, DEVNET_EPOCH_BLOCKS, &DEVNET_OPEN, verifier, Progress::default(), &|_: &Progress| Ok(())).await?;
         own_folder(&d, true)?;
+        set_line_decimals(d.usdc_decimals);
         *self.deployment.locked() = Some(d.clone());
         Ok(d)
     }
