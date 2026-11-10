@@ -214,7 +214,9 @@ root because it replays the chain from its built-in root. After transition, only
 rotate roles, and targets require a separate 2-of-N threshold; the timestamp role is separate. Compromise of the
 release key alone can no longer publish targets or rotate trust. The empty-key exception expires at 2026-12-15 UTC:
 release builds warn before then and fail on or after that date (or when the exception is `None`). Node status reports
-`update root is a single online key` while that exception is active.
+`update root is a single online key` while that exception is active. After root 2 is built in or held, browser binaries
+and minimum-version policy must come from targets-signed metadata; an online-key legacy manifest cannot restore
+browser download authority or raise the minimum when metadata is missing, expired, rolled back or unavailable.
 
 **Owner ceremony before the transition release.** Generate root, targets and timestamp Ed25519 keys on separate
 offline devices or key stores. Root and targets need at least two distinct public keys; timestamp needs one. Keep all
@@ -252,10 +254,17 @@ node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.jso
 
 Review the root JSON and signatures offline. Then fill the three `OFFLINE_*_KEYS` constants with the matching public
 ids and run the release build/tests: its built-in root is now version 2, so it discards any online-signed root 2 from
-trust.json. Commit root 2 and the public constants together; old binaries can follow root 2, while new binaries start
-at that root directly. Do not commit private keys, public DER intermediates or temporary files. Put `UNBROWSE_TARGETS_KEY`
-and `UNBROWSE_TARGETS_KEY_2` plus `UNBROWSE_TIMESTAMP_KEY` (PEM values) in the protected `release` environment.
-Keep `UNBROWSE_RELEASE_KEY` only while
+trust.json and skips that stale entry when replaying a later offline-signed root 3. It rewrites `trust.json` to the
+verified chain as metadata is kept, without stale entries or duplicates. Commit root 2 and the public constants
+together; old binaries can follow root 2, while new binaries start at that root directly. Do not commit private keys,
+public DER intermediates or temporary files. Put `UNBROWSE_TARGETS_KEY` and `UNBROWSE_TIMESTAMP_KEY` (PEM values) in
+the protected `release` environment. **Do not put `UNBROWSE_TARGETS_KEY_2` in that same environment.** Keep that
+second targets key offline for a human co-signature, or use a separately protected environment with a different
+reviewer set and a separate co-signing job. The repository cannot tell which environment supplied a GitHub secret;
+the update tool rejects duplicate private key material but cannot detect two different keys stored under one
+environment. The existing automated signing job expects the second key when a 2-of-N targets role is active, so the
+owner must add and review the separate co-signing path before activating the offline targets keys. Keep
+`UNBROWSE_RELEASE_KEY` only while
 legacy nodes need the older `manifest.sig`; metadata tooling refuses to use it for targets or timestamp after root 2 is
 current. Remove repository-level copies after any needed secrets are in the environment. The node cannot tell whether
 GitHub has environment reviewers or whether a secret is repository-scoped: those settings are outside the repository.
@@ -755,8 +764,10 @@ Read from the live services on 30 October 2026.
 - **Root 2 still needs the owner ceremony.** Until root 2 (§2) is signed offline, committed and published, metadata
   tooling can use the release key for the initial root's online roles. After root 2 is active, it refuses that fallback.
   Root and targets each use 2-of-N Ed25519 keys, with separate keys for every role; root keys stay offline and never
-  enter CI. Targets keys are release environment secrets (or may be offline delegated) and sign changes; timestamp has
-  one separate key, 7 days, signed daily by `updates.yml`. The release key stops signing metadata roles after root 2;
+  enter CI. Keep one targets key off CI or in a separately protected environment with independent reviewers; the
+  current workflow cannot tell whether two GitHub secrets share one environment, so the owner must add the co-signing
+  step before transition. The timestamp key is separate, valid for 7 days, and signed daily by `updates.yml`. The
+  release key stops signing metadata roles after root 2;
   it remains for the legacy
   `manifest.sig` older nodes read. A stolen targets or timestamp key is revoked by signing root 3 offline; a stolen
   release key can then no longer move a node that has read root 2.
