@@ -250,8 +250,9 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     let host = parsed.host_str().ok_or("the URL has no host")?.to_string();
     crate::browsers::apply();
     let id = id.to_string();
-    let capture_dir = std::env::temp_dir().join("unbrowse-node-walks");
-    let _ = std::fs::create_dir_all(&capture_dir);
+    // The walk's log is read back as what the site said, so it is kept where only the owner can write.
+    let capture_dir = unbrowse_files::private::scratch().map_err(|e| format!("the node's scratch folder: {e}"))?.join("walks");
+    let _ = unbrowse_files::private::dir_at(&capture_dir);
     let session = format!("learn_{id}");
     // The site's profile opens in one browser at a time: a walk works in a browser already running in it, in a tab of
     // its own, else waits for another walk launched in it to end before launching its own.
@@ -2610,7 +2611,9 @@ fn try_the_page(id: &str) {
     let Some(route) = store::load_route(id).filter(|r| !settings.paused && store::excluded_host(r, &settings.excluded).is_none()) else { return };
     let Some(host) = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)) else { return };
     crate::browsers::apply();
-    let dir = std::env::temp_dir().join("unbrowse-node-tries").join(id);
+    // The throwaway profile and the walk's log, where only the owner can write.
+    let Ok(scratch) = unbrowse_files::private::scratch() else { return };
+    let dir = scratch.join("tries").join(id);
     let _ = std::fs::remove_dir_all(&dir);
     let session = format!("try_{id}");
     let mut mint = BrowserMint {
