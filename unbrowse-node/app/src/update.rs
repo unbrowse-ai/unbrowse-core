@@ -478,12 +478,18 @@ const fn roles_disjoint(left: &[&str], right: &[&str]) -> bool {
     }
     true
 }
+const fn offline_roles_empty() -> bool {
+    OFFLINE_ROOT_KEYS.is_empty() && OFFLINE_TARGETS_KEYS.is_empty() && OFFLINE_TIMESTAMP_KEYS.is_empty()
+}
 const _: () = {
     let is_release = match option_env!("UNBROWSE_RELEASE_BUILD") {
         Some(value) => str_eq(value, "1"),
         None => false,
     };
     if is_release && !release_offline_keys_valid() {
+        if !offline_roles_empty() {
+            panic!("release blocked: offline update role keys are partial, malformed, duplicated, or overlapping");
+        }
         match ONLINE_ROOT_ACCEPTED_UNTIL {
             Some(deadline) => match option_env!("UNBROWSE_BUILD_DATE_UTC") {
                 Some(today) if date_before(today, deadline) => (),
@@ -604,6 +610,11 @@ pub fn next_root(trusted: &Root, file: &[u8]) -> Result<Root, String> {
         return Err(
             "successor root keys must be separate from online roles and the release key".into(),
         );
+    }
+    if new.roles.targets.keys.iter().any(|key| {
+        new.roles.timestamp.keys.iter().any(|other| key.eq_ignore_ascii_case(other))
+    }) {
+        return Err("successor targets and timestamp roles must use separate keys".into());
     }
     Ok(new)
 }
