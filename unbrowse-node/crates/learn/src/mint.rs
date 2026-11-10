@@ -407,9 +407,10 @@ impl BrowserMint {
     /// it knows no site, and a page that renders through a real DOM (a framework app) is exactly what a browser is
     /// for. A page with no call at a step's path answers nothing for that step, and the step is walled.
     pub fn signed_page(&self, page_url: &str) -> Vec<(String, crate::sandbox::Signed)> {
-        if url::Url::parse(page_url).ok().and_then(|u| crate::hold::refused_in_a_browser(&u)).is_some() {
+        // The whole visit holds the browser-visit lock, so a checkout hold can't begin while it runs (`hold::visit`).
+        let Some(_visit) = url::Url::parse(page_url).ok().and_then(|u| crate::hold::visit(&u).ok()) else {
             return Vec::new();
-        }
+        };
         // The browser the node already has for this site first (its profile is open in one browser at a time, and that
         // is the one whose cookies the jar came from). A browser that doesn't answer ends the attempt at once; a visit
         // that records nothing is tried once more in a browser of the bridge's own, whose profile nobody else holds.
@@ -514,9 +515,7 @@ impl BrowserMint {
     }
 
     pub fn execute(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, MintError> {
-        if let Some(why) = crate::hold::refused_in_a_browser(&req.url) {
-            return Err(MintError::Browser(why));
-        }
+        let _visit = crate::hold::visit(&req.url).map_err(MintError::Browser)?;
         let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
         let ab = |args: &[&str]| -> Result<String, MintError> {
             let mut cmd = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref())?;
@@ -652,9 +651,8 @@ impl BrowserMint {
     /// warm profile opens the front door; the capture is the site's current
     /// state, which a drifted route is recomputed from.
     pub fn sight(&mut self, root: &str) -> Result<Sighting, MintError> {
-        if let Some(why) = url::Url::parse(root).ok().and_then(|u| crate::hold::refused_in_a_browser(&u)) {
-            return Err(MintError::Browser(why));
-        }
+        let at = url::Url::parse(root).map_err(|e| MintError::Browser(format!("{root}: {e}")))?;
+        let _visit = crate::hold::visit(&at).map_err(MintError::Browser)?;
         let _ = std::fs::remove_dir_all(&self.capture_dir);
         // The linked engine first, as `mint` does: one library call walks the root with capture on. The CLI below is
         // the fallback for a machine where the engine can't launch Chrome.
@@ -1172,9 +1170,7 @@ impl BrowserMint {
 
 impl Mint for BrowserMint {
     fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
-        if let Some(why) = crate::hold::refused_in_a_browser(url) {
-            return Err(MintError::Browser(why));
-        }
+        let _visit = crate::hold::visit(url).map_err(MintError::Browser)?;
         // In-process first: the engine is linked (agent-browser-core), so the
         // mint is a library call — launch, walk, harvest — with no daemon, no
         // socket, and no launch-frozen environment. The CLI path below stays as
