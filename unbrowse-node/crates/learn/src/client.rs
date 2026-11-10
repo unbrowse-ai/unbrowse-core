@@ -574,8 +574,13 @@ impl RouteClient {
 
     /// The node's own proxy, when this route's site is pinned and the proxy is up: the browser and the call then leave
     /// from one public address, so a credential the browser earned is spent by the call that sends it.
+    ///
+    /// The proxy resolves each name under the node's own rule. A route that came from another node is held to more (a
+    /// public address, whatever Settings say), so when the owner's setting lets a public name resolve inside the network
+    /// it never goes through the proxy: it resolves under its own rule, on the address it connects to.
     fn local_proxy(&self) -> Option<String> {
-        self.home().and_then(|(_, host)| crate::proxy::pinned(&host)).and(crate::proxy::local_url())
+        let pinned = self.home().and_then(|(_, host)| crate::proxy::pinned(&host));
+        pinned.filter(|_| resolves_under_its_own_rule(self.egress, crate::egress::private_allowed())).and(crate::proxy::local_url())
     }
 
     /// The route's own place: the scheme and host of its target, whose jar this client holds.
@@ -908,6 +913,13 @@ impl RouteClient {
         });
         (answer, ledger)
     }
+}
+
+/// Whether a call under `egress` may go through the node's local proxy, which resolves names under the node's own rule:
+/// always for the node's own route, and for a route that came from another node only while that rule refuses a public
+/// name resolving inside the network (the owner's setting off), as its own rule does.
+fn resolves_under_its_own_rule(egress: crate::egress::Egress, private_allowed: bool) -> bool {
+    egress == crate::egress::Egress::Own || !private_allowed
 }
 
 /// A throwaway profile, removed with whatever holds it.
@@ -2537,6 +2549,17 @@ mod tests {
         let b = own.browser.as_ref().unwrap();
         assert_eq!(b.profile.as_deref(), Some(owners.as_str()), "the node's own route heals in the site's profile");
         assert_eq!(b.cdp_endpoint, cdp());
+    }
+
+    /// The local proxy resolves names under the node's own rule, which the owner's "Reach private networks" loosens. A
+    /// route that came from another node is held to public addresses whatever Settings say, so with that setting on it
+    /// never goes through the proxy, where a public name could resolve inside the network unchecked by its rule.
+    #[test]
+    fn a_strangers_call_never_resolves_under_a_rule_weaker_than_its_own() {
+        use crate::egress::Egress::{Foreign, Own};
+        assert!(!resolves_under_its_own_rule(Foreign, true), "the owner's setting on: no proxy for someone else's route");
+        assert!(resolves_under_its_own_rule(Foreign, false), "off: the proxy's rule refuses what its own does");
+        assert!(resolves_under_its_own_rule(Own, true) && resolves_under_its_own_rule(Own, false));
     }
 
     /// A session that went stale is re-minted browserless: the route's page is fetched once over the call's own
