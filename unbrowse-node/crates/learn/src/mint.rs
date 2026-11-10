@@ -1265,20 +1265,37 @@ mod tests {
         }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        // The transport may open a connection it doesn't use (a probe), so the fixture answers every connection that
+        // arrives until the test is done, not one: a one-shot server would answer the probe and lose the proof.
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = stopped.clone();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-            let mut head = Vec::new();
-            let mut chunk = [0; 2048];
-            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => head.extend_from_slice(&chunk[..n]),
-                }
+            let mut workers = Vec::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(c) => c,
+                    Err(_) => { std::thread::sleep(std::time::Duration::from_millis(10)); continue; }
+                };
+                workers.push(std::thread::spawn(move || {
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                    let mut head = Vec::new();
+                    let mut chunk = [0; 2048];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_string();
+                    if head.starts_with("POST /verify ") {
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: cf_clearance=earned; Path=/; HttpOnly\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                    } else {
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                    }
+                }));
             }
-            let head = String::from_utf8_lossy(&head).to_string();
-            assert!(head.starts_with("POST /verify "), "{head}");
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: cf_clearance=earned; Path=/; HttpOnly\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+            for worker in workers { let _ = worker.join(); }
         });
         let dir = std::env::temp_dir().join(format!("unbrowse-door-pass-{}", std::process::id()));
         let mut mint = a_mint("in-process".into(), &dir);
@@ -1310,6 +1327,8 @@ mod tests {
         let url = url::Url::parse(&format!("http://{address}/search")).unwrap();
         let clearance = mint.door_clearance_from(&url, &trace).expect("the page's clearance");
         assert_eq!(clearance.cookies.get("cf_clearance").map(String::as_str), Some("earned"), "{:?}", clearance.cookies);
+        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(address);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
