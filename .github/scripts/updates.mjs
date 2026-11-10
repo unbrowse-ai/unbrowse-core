@@ -143,6 +143,21 @@ export function trustedRoot(releaseKey, roots, now, offline = {}) {
   return root;
 }
 
+/** Keep the legacy transition root and the new binary's built-in root identical. */
+export function checkPublishedRoot2(roots, releaseKey, offline) {
+  const file = join(roots, "2.root.json");
+  const hasOffline = [offline.root, offline.targets, offline.timestamp].some((keys) => keys?.length);
+  const hasFile = existsSync(file) && readFileSync(file, "utf8").trim().length > 0;
+  if (!hasOffline && !hasFile) return false;
+  if (!hasOffline || !hasFile) throw new Error("offline root keys and root/2.root.json must be filled together");
+  const published = JSON.parse(readFileSync(file, "utf8")).signed;
+  const expected = builtinRoot(releaseKey, offline);
+  if (published?._type !== "root" || published.version !== 2 || canonical(published.roles) !== canonical(expected.roles)) {
+    throw new Error("root/2.root.json roles do not exactly match the built-in offline root roles");
+  }
+  return true;
+}
+
 /** What to tell the owner of a root near its end, else null. An expired root fails every node's check, and signing the
  *  next takes the offline keys. The root built in has no expiry. */
 export function rootNotice(root, now) {
@@ -186,14 +201,14 @@ function key(name, root) {
   return privateKey(pem);
 }
 
-function roleKeys(name, role, root) {
+function roleKeys(name, role, root, { allowPartial = false } = {}) {
   const roleName = name.includes("TARGETS") ? "targets" : "timestamp";
   const values = [process.env[name], ...Array.from({ length: 15 }, (_, i) => process.env[`${name}_${i + 2}`])].filter(Boolean);
   if (!values.length && root.version === 1 && process.env.UNBROWSE_RELEASE_KEY) values.push(process.env.UNBROWSE_RELEASE_KEY);
   if (!values.length && root.version > 1) throw new Error(`root ${root.version} disables the release-key fallback; set ${name}`);
   const keys = values.map(privateKey);
   if (new Set(keys.map((k) => k.id)).size !== keys.length) throw new Error(`${name} must use distinct private keys`);
-  if (keys.length < role.threshold) throw new Error(`${name} needs ${role.threshold} private keys for root ${root.version}`);
+  if (keys.length < (allowPartial ? 1 : role.threshold)) throw new Error(`${name} needs ${allowPartial ? "at least one" : role.threshold} private keys for root ${root.version}`);
   for (const key of keys) if (!role.keys.includes(key.id)) throw new Error(`${name} key ${key.id} isn't a ${roleName} key root ${root.version} names`);
   return keys;
 }
@@ -290,30 +305,34 @@ export function nextTargets(now, was, change) {
 }
 
 /** Writes the package: the roots, the targets and a timestamp naming them, checked under `root` before anything else. */
-function write(out, root, roots, targets, timestampVersion, now, keys) {
-  const t = text(signWith(targets, keys.targets));
+function write(out, root, roots, targetsFile, timestampVersion, now, keys, { allowPartialTargets = false } = {}) {
+  const t = text(targetsFile);
   const ts = signWith(
-    { _type: "timestamp", version: timestampVersion, expires: now + TIMESTAMP_LIFE, targets: { version: targets.version, sha256: createHash("sha256").update(t).digest("hex") } },
+    { _type: "timestamp", version: timestampVersion, expires: now + TIMESTAMP_LIFE, targets: { version: targetsFile.signed.version, sha256: createHash("sha256").update(t).digest("hex") } },
     keys.timestamp,
   );
-  if (!signedBy(JSON.parse(t), root.roles.targets)) throw new Error(`UNBROWSE_TARGETS_KEY signatures don't meet the targets threshold root ${root.version} names`);
+  if (allowPartialTargets ? !targetsFile.signatures.some((s) => root.roles.targets.keys.some((id) => id.toLowerCase() === s.keyid.toLowerCase()) && verifyBy(s.keyid.toLowerCase(), Buffer.from(canonical(targetsFile.signed)), s.sig)) : !signedBy(targetsFile, root.roles.targets)) throw new Error(`UNBROWSE_TARGETS_KEY signatures don't meet the targets threshold root ${root.version} names`);
   if (!signedBy(ts, root.roles.timestamp)) throw new Error(`UNBROWSE_TIMESTAMP_KEY (${keys.timestamp.id}) isn't a timestamp key root ${root.version} names`);
+  writeSignedPackage(out, roots, JSON.parse(t), ts);
+  return { targets: JSON.parse(t), timestamp: ts };
+}
+
+function writeSignedPackage(out, roots, targets, timestamp) {
   rmSync(out, { recursive: true, force: true });
   mkdirSync(join(out, "root"), { recursive: true });
   for (const f of existsSync(roots) ? readdirSync(roots).filter((f) => /^\d+\.root\.json$/.test(f)) : []) copyFileSync(join(roots, f), join(out, "root", f));
-  writeFileSync(join(out, "targets.json"), t);
-  writeFileSync(join(out, "timestamp.json"), text(ts));
+  writeFileSync(join(out, "targets.json"), text(targets));
+  writeFileSync(join(out, "timestamp.json"), text(timestamp));
   const repository = process.env.GITHUB_REPOSITORY && { type: "git", url: `git+${process.env.GITHUB_SERVER_URL || "https://github.com"}/${process.env.GITHUB_REPOSITORY}.git` };
   const pkg = {
     name: PACKAGE,
-    version: `1.0.${timestampVersion}`,
+    version: `1.0.${timestamp.signed.version}`,
     description: "Unbrowse's signed update metadata: the roots, the releases each channel runs, and a timestamp. Nodes read it to update.",
     license: "Apache-2.0",
     ...(repository && { repository }),
     files: ["root", "targets.json", "timestamp.json"],
   };
   writeFileSync(join(out, "package.json"), text(pkg));
-  return { targets: JSON.parse(t), timestamp: ts };
 }
 
 function option(args, name) {
@@ -338,6 +357,7 @@ export async function main(argv) {
   const args = [...argv];
   const out = option(args, "--out");
   const from = option(args, "--from");
+  const githubOutput = option(args, "--github-output") ?? process.env.GITHUB_OUTPUT;
   const roots = option(args, "--roots") ?? join(repo, "unbrowse-node", "updates", "root");
   const releaseKey = option(args, "--release-key") ?? releaseKeyIn(join(repo, "unbrowse-node", "app", "src", "update.rs"));
   const now = Number(option(args, "--now") ?? Math.floor(Date.now() / 1000));
@@ -374,6 +394,7 @@ export async function main(argv) {
   if (command === "root-check") {
     // From 0, so a root already expired reaches the notice rather than trustedRoot's refusal.
     const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+    checkPublishedRoot2(roots, releaseKey, offline);
     const root = trustedRoot(releaseKey, roots, 0, offline);
     const notice = rootNotice(root, now);
     if (notice) {
@@ -381,6 +402,35 @@ export async function main(argv) {
       throw new Error(notice);
     }
     console.log(`root ${root.version} ${root.expires === undefined ? "never expires" : `has ${Math.floor((root.expires - now) / DAY)} days left`}`);
+    return;
+  }
+
+  if (command === "co-sign") {
+    const [input] = rest;
+    const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+    const root = trustedRoot(releaseKey, roots, now, offline);
+    if (!input || !out) throw new Error("usage: updates.mjs co-sign <partial-package> --out <dir>");
+    const targetsFile = JSON.parse(readFileSync(join(input, "targets.json"), "utf8"));
+    const signer = [key("UNBROWSE_TARGETS_KEY_2", root)];
+    if (!root.roles.targets.keys.some((id) => id.toLowerCase() === signer[0].id.toLowerCase())) throw new Error("UNBROWSE_TARGETS_KEY_2 isn't a targets key named by the trusted root");
+    const priorTimestamp = JSON.parse(readFileSync(join(input, "timestamp.json"), "utf8"));
+    const priorTargetsBytes = readFileSync(join(input, "targets.json"));
+    if (!signedBy(priorTimestamp, root.roles.timestamp) || priorTimestamp.signed.targets?.sha256 !== createHash("sha256").update(priorTargetsBytes).digest("hex")) {
+      throw new Error("partial metadata timestamp is not valid under the trusted root");
+    }
+    const valid = new Set(targetsFile.signatures.filter((s) => root.roles.targets.keys.some((id) => id.toLowerCase() === s.keyid.toLowerCase()) && verifyBy(s.keyid.toLowerCase(), Buffer.from(canonical(targetsFile.signed)), s.sig)).map((s) => s.keyid.toLowerCase()));
+    if (valid.size >= root.roles.targets.threshold) throw new Error("targets already meet the trusted root's threshold");
+    for (const k of signer) {
+      if (valid.has(k.id.toLowerCase())) throw new Error("the co-signer must be distinct from the first targets signer");
+      targetsFile.signatures.push(...signWith(targetsFile.signed, [k]).signatures);
+      valid.add(k.id.toLowerCase());
+    }
+    if (!signedBy(targetsFile, root.roles.targets)) throw new Error(`co-signature does not meet the targets threshold root ${root.version} names`);
+    const timestampKey = key("UNBROWSE_TIMESTAMP_KEY", root);
+    const timestamp = signWith({ ...priorTimestamp.signed, expires: now + TIMESTAMP_LIFE, targets: { version: targetsFile.signed.version, sha256: createHash("sha256").update(text(targetsFile)).digest("hex") } }, [timestampKey]);
+    if (!signedBy(timestamp, root.roles.timestamp)) throw new Error("UNBROWSE_TIMESTAMP_KEY isn't a timestamp key named by the trusted root");
+    writeSignedPackage(out, roots, targetsFile, timestamp);
+    console.log(`co-signed targets ${targetsFile.signed.version} with ${[...valid].join(", ")}`);
     return;
   }
 
@@ -393,9 +443,10 @@ export async function main(argv) {
       throw new Error(`${PACKAGE} now isn't signed by the keys root ${root.version} names: nodes would refuse what follows it`);
     }
   }
-  const keys = { targets: roleKeys("UNBROWSE_TARGETS_KEY", root.roles.targets, root), timestamp: [key("UNBROWSE_TIMESTAMP_KEY", root)] };
+  const keys = { timestamp: [key("UNBROWSE_TIMESTAMP_KEY", root)] };
   const tsVersion = (was?.timestamp.signed.version ?? 0) + 1;
   let targets;
+  let targetsChanged = true;
   switch (command) {
     case "release": {
       const [version, dist] = rest;
@@ -446,12 +497,16 @@ export async function main(argv) {
       targets = due ? nextTargets(now, was.targets, (n) => void (n.channels.stable = n.channels.canary)) : t;
       // Targets close to expiring are signed again with the next timestamp.
       if (!due && t.expires - now < 30 * DAY) targets = nextTargets(now, was.targets, () => {});
+      else if (!due) targetsChanged = false;
       break;
     }
     default:
       throw new Error("usage: updates.mjs release|promote|share|halt|resume|refresh|root-rotate|root-new|root-sign|root-check … (see the top of updates.mjs)");
   }
-  const done = write(out, root, roots, targets, tsVersion, now, keys);
+  const targetFile = targetsChanged ? signWith(targets, roleKeys("UNBROWSE_TARGETS_KEY", root.roles.targets, root, { allowPartial: true })) : was.targets;
+  const done = write(out, root, roots, targetFile, tsVersion, now, keys, { allowPartialTargets: targetsChanged });
+  const cosignRequired = targetsChanged && !signedBy(targetFile, root.roles.targets);
+  if (githubOutput) writeFileSync(githubOutput, `targets_changed=${targetsChanged}\ncosign_required=${cosignRequired}\n`, { flag: "a" });
   const c = done.targets.signed.channels;
   console.log(
     `${PACKAGE} 1.0.${tsVersion}: stable ${c.stable}, canary ${c.canary ?? "none"} (${done.targets.signed.canary_share}%)${done.targets.signed.waiting ? `, ${done.targets.signed.waiting} waiting` : ""}${done.targets.signed.halt ? `, halted: ${done.targets.signed.halt}` : ""}`,
