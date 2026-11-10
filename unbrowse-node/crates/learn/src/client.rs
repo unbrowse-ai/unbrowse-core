@@ -1043,8 +1043,10 @@ impl Fetch for Runner {
             let bundle: crate::sandbox::Bundle = self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect();
             // The cookie this request would carry, in a browser's order: the page is asked with the session the call
             // sends, not with the jar wholesale (a header token is not a cookie).
-            let asked = self.with_session_cookies(req);
-            let cookies = asked.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone()).unwrap_or_default();
+            // The page's own `document.cookie` is the jar the walk left, as the browser's page saw it: a consent
+            // cookie or a flag the page reads before its data layer runs is there. The request still sends only the
+            // session the call carries; the page's view of the cookie jar is the walk's, not the call's.
+            let page_cookies = self.jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
             let html = self.page_html.clone().unwrap_or_default();
             let storage = self.storage.clone();
             let fingerprint = self.fingerprint.clone();
@@ -1077,7 +1079,7 @@ impl Fetch for Runner {
             };
             let mut made_last: Option<HashMap<String, crate::sandbox::Signed>> = None;
             for (attempt, storage) in attempts.iter().enumerate() {
-                match crate::sandbox::sign_page(&bundle, &page, &cookies, storage, &html, &fingerprint, &answers, Some(&mut bridge), &targets) {
+                match crate::sandbox::sign_page(&bundle, &page, &page_cookies, storage, &html, &fingerprint, &answers, Some(&mut bridge), &targets) {
                     Some(calls) => {
                         // One boot signs every step its page makes: keep them all, keyed as the route keys a step.
                         let mut made: HashMap<String, crate::sandbox::Signed> = HashMap::new();

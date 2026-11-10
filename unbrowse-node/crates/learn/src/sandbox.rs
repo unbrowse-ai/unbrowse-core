@@ -98,6 +98,14 @@ const targetSeen = new Set();
 const pathOf = (u) => { const s = String(u || ''); try { return new URL(s, spec.pageUrl).pathname; } catch (e) { return s.split('?')[0]; } };
 const quiet = () => (targets.length && targets.every((t) => targetSeen.has(t.method + ' ' + t.path)) ? Math.min(400, Number(spec.settleMs) || 0) : spec.settleMs);
 const arm = () => { if (settleTimer) clearTimeout(settleTimer); settleTimer = setTimeout(done, quiet()); };
+// A reader's nudge: the browser's own walk scrolls to the end and presses "show more"; a page that lazy-loads on
+// scroll or on the viewport makes its call then. This DOM has no layout, so the scroll is the event, not the geometry.
+const readerNudge = () => {
+  try { const h = (g.document && g.document.documentElement && g.document.documentElement.scrollHeight) || 0; g.scrollTo(0, h); } catch (e) {}
+  const Event = g.Event || function (type) { return { type: type }; };
+  for (const target of [g, g.document]) { try { if (target && target.dispatchEvent) target.dispatchEvent(new Event('scroll')); } catch (e) {} }
+  try { g.dispatchEvent(new Event('resize')); } catch (e) {}
+};
 const noteTarget = (url, method) => {
   if (!targets.length) return;
   targetSeen.add(String(method || 'GET').toUpperCase() + ' ' + pathOf(url));
@@ -975,9 +983,10 @@ const bootOrder = () => {
 };
 vm.createContext(g);
 // The answer is written on the clock, not after the scripts finish: a chunk that never loads must not cost the call
-// its output (what the page did say so far is the answer). The window slides with each call, up to the hard cap.
-arm();
-setTimeout(done, spec.settleMs + 4000);
+// its output (what the page did say so far is the answer). The window slides with each call, up to the hard cap —
+// and it starts after the page has booted, so a slow boot (a page with a hundred chunks) is not cut off mid-way.
+// A backstop covers a boot that hangs (a consent iframe that never answers): the partial page is still an answer.
+const backstop = setTimeout(done, spec.settleMs + 64000);
 (async () => {
   const bootStarted = Date.now();
   let bootRan = 0;
@@ -986,6 +995,8 @@ setTimeout(done, spec.settleMs + 4000);
     try {
       if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[boot] ' + s.url + '\n'); } catch (e) {} }
       noteUsed(s.url);
+      // The page is still booting: keep the answer's quiet window from firing in the middle of its own scripts.
+      if (settleTimer) clearTimeout(settleTimer);
       if (s.module) {
         // A module's scope is its own; its imports link through the same line as the page's fetches.
         await loadModule(String(s.url), String(s.body));
@@ -1002,13 +1013,24 @@ setTimeout(done, spec.settleMs + 4000);
         // A classic run fails on a module (`export`, `import`, `import.meta`), and also on a bundle whose syntax only
         // a module grammar accepts (`Invalid or unexpected token` from a top-level `import`). Try it as one.
         const said = String((e && e.message) || e);
-        if (!/export|import|module|Invalid or unexpected token|Unexpected token/i.test(said)) throw e;
+        if (!/export|import|module|Invalid or unexpected token|Unexpected token/i.test(said)) {
+          // A page's own script threw at runtime — a tag's `insertBefore`, a missing global: that is the page's
+          // business, not the end of the answer. Record it and let the rest of the page boot; a single third-party
+          // tag must not take the app's own scripts with it.
+          errors += 1;
+          if (errs.length < 8) errs.push(s.url + ' :: ' + why(e));
+          continue;
+        }
         await loadModule(s.url, String(s.body));
       } catch (e2) { errors += 1; if (errs.length < 8) errs.push(s.url + ' :: ' + why(e2)); }
     }
   }
   // The document is ready, and then loaded: the events a page's own start-up listens for.
   if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[boot] ran ' + bootRan + ' scripts in ' + (Date.now() - bootStarted) + ' ms\n'); } catch (e) {} }
+  // The page has booted: the quiet window starts now, and a hard cap after it, so a slow boot is answered, not cut off.
+  clearTimeout(backstop);
+  arm();
+  setTimeout(done, spec.settleMs + 4000);
   // The page's first render assumes its declared initial chunks are evaluated: hand it that state, in its own graph's
   // order, before its events run.
   if (!spec.bootAll) warmInitial();
@@ -1018,6 +1040,60 @@ setTimeout(done, spec.settleMs + 4000);
   if (typeof g.onload === 'function') { try { g.onload({ type: 'load' }); } catch (e) { errors += 1; } }
   fire('load');
   if (typeof g.document.onload === 'function') { try { g.document.onload({ type: 'load' }); } catch (e) { errors += 1; } }
+  // The page has booted and its load event has fired: nudge it once now and once after a tick, as a reader scrolling
+  // into view would. A page that fetches on scroll makes its call; the settle window waits for it.
+  readerNudge();
+  setTimeout(readerNudge, 150);
+  // A page in a browser is visible and focused: a data layer gated on visibility or focus runs then, and this page is
+  // as visible as a headless browser's own.
+  try { Object.defineProperty(g.document, 'visibilityState', { get: () => 'visible', configurable: true }); g.document.hidden = false; } catch (e) {}
+  try { if (typeof g.document.hasFocus === 'function') g.document.hasFocus = () => true; } catch (e) {}
+  try { if (typeof g.focus === 'function') g.focus(); } catch (e) {}
+  try {
+    const FocusEvent = g.Event || function (type) { return { type: type }; };
+    g.document.dispatchEvent(new FocusEvent('visibilitychange'));
+    g.dispatchEvent(new FocusEvent('focus'));
+  } catch (e) {}
+  // A standard consent surface: a page gated on a CMP's callback waits for `__tcfapi`/`__gpp`. Report the consent the
+  // walk already had — the cookies the browser's page held — never a new grant: the owner's consent is the walk's, and
+  // a page that was denied stays denied.
+  try {
+    const consentPairs = () => String((g.document && g.document.cookie) || '').split(';').map((p) => { const i = p.indexOf('='); return i > 0 ? [p.slice(0, i).trim(), p.slice(i + 1).trim()] : null; }).filter(Boolean);
+    const consentCookie = (names) => { for (const [k, v] of consentPairs()) { if (names.some((n) => k.toLowerCase().indexOf(n) >= 0)) return v; } return ''; };
+    if (typeof g.__tcfapi !== 'function') {
+      g.__tcfapi = (command, version, callback) => {
+        try {
+          const tc = consentCookie(['euconsent', 'consent', 'optanonconsent']);
+          if (typeof callback === 'function') callback({ cmpStatus: 'loaded', tcString: tc, eventStatus: 'tcloaded', gdprApplies: true, purpose: { consents: {} }, vendor: { consents: {} } }, true);
+        } catch (e) {}
+      };
+    }
+    if (typeof g.__gpp !== 'function') {
+      g.__gpp = (command, callback) => {
+        try {
+          const gpp = consentCookie(['gpp', 'gppstring', 'usnat']);
+          if (typeof callback === 'function') callback({ gppString: gpp, gppVersion: '1.1', gppsid: [], apiVersion: '1.1', eventName: 'signalstatus', data: {}, applicableSections: [] }, true);
+        } catch (e) {}
+      };
+    }
+  } catch (e) {}
+  // What the page is waiting on, when the caller asks: a bounded summary of its own state, for a gate that is not a
+  // missing API but a flag, a root, or a consent string.
+  if (process.env.UNBROWSE_SIGN_DEBUG) {
+    try {
+      const storeKeys = (store) => { const out = []; try { const n = store && store.length || 0; for (let i = 0; i < Math.min(n, 40); i++) { const k = store.key(i); if (k) out.push(k); } } catch (e) {} return out; };
+      const summary = {
+        url: (g.location && g.location.href) || '',
+        visibility: (g.document && g.document.visibilityState) || '',
+        cookies: String((g.document && g.document.cookie) || '').split(';').map((p) => p.split('=')[0].trim()).filter(Boolean).slice(0, 40),
+        local: storeKeys(g.localStorage),
+        session: storeKeys(g.sessionStorage),
+        root: !!(g.document && g.document.getElementById && g.document.getElementById('root')),
+        consent: Object.keys(g).filter((k) => /consent|tcf|gpp|cmp|funding/i.test(k)).slice(0, 20),
+      };
+      process.stderr.write('[page-state] ' + JSON.stringify(summary) + '\n');
+    } catch (e) {}
+  }
 })();
 
 "#;
@@ -1368,7 +1444,9 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let ready_ms = spawned.elapsed().as_millis();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms + 5_000);
+        // The page's boot is part of the answer's budget: a page with a hundred chunks takes longer to boot than it
+        // takes to settle, and the runtime's own deadline must cover both, or the child is killed mid-boot.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms + 70_000);
         let said_out = match (listener, net, token.as_deref()) {
             (Some(l), Some(fetch), Some(tok)) => serve(&mut child, l, &out_path, fetch, tok, deadline),
             _ => wait_out(&mut child, &out_path, deadline),
