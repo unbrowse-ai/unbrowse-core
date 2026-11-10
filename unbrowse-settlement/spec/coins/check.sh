@@ -45,7 +45,7 @@ echo "== 1. the invariants every switch holds: expect ok ($SAMPLES samples, $STE
 # coins_small_net is the same design in a network of ten other entries and wallets (the medians read the network).
 # coins_before is the release candidate before the second round of 10 Nov (the 9 Nov split, opt-in, fixed delays), and
 # coins_weighted the current design with the identity weight still on.
-for m in $MODULES coins_small_net coins_before coins_weighted coins_pays; do run "$m" all_invariants 0x1 "$SAMPLES" "$STEPS" ok; done
+for m in $MODULES coins_small_net coins_before coins_weighted coins_all_buy; do run "$m" all_invariants 0x1 "$SAMPLES" "$STEPS" ok; done
 
 echo "== 2. each invariant that isn't in all_invariants, under each switch"
 # Columns: invariant, then the expected result under current, no_graduation, route_key, dev_buy, fraud_proofs,
@@ -120,6 +120,6 @@ tests() { # main match count
   printf '%-20s %-56s %-16s %4ss%s\n' "$1" "quint test ($3 scenarios)" "${passing:-0} passing" "$(( $(date +%s) - t0 ))" "$mark"
 }
 for m in coins_before coins_before_small; do tests "$m" "$TESTS" 21; done
-for m in coins_current coins_small_net coins_weighted coins_bounty_dev_buy coins_pays; do tests "$m" '^n_' 13; done
+for m in coins_current coins_small_net coins_weighted coins_bounty_dev_buy coins_all_buy; do tests "$m" '^n_' 17; done
 
 exit $bad
