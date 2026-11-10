@@ -2587,6 +2587,7 @@ mod tests {
         assert!(holds_the_credential(&jar, &meta, &door), "a session cookie");
     }
 
+    #[cfg(unix)]
     fn a_walled_site(answer: &str, name: &str) -> (Runner, std::path::PathBuf, std::sync::Arc<std::sync::Mutex<usize>>) {
         use std::os::unix::fs::PermissionsExt;
         struct Walls(std::sync::Arc<std::sync::Mutex<usize>>);

@@ -1224,7 +1224,6 @@ mod tests {
         (program.to_string_lossy().into_owned(), log)
     }
 
-    #[cfg(unix)]
     fn a_mint(browser: String, dir: &std::path::Path) -> BrowserMint {
         BrowserMint {
             browser,
