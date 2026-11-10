@@ -1354,6 +1354,52 @@ mod tests {
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     }
 
+    /// While a checkout on any site waits for the owner, a route that changes state sends nothing, though its host is
+    /// one the checkout never named (where an order may be committed that the node hasn't seen yet); a read route goes.
+    #[test]
+    fn a_route_to_a_host_no_checkout_named_changes_nothing_while_one_waits() {
+        use std::io::{BufRead, Write};
+        store::scratch_home("run-any-hold");
+        crate::payhold::seal_for_tests();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for stream in site.incoming().flatten() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let body = r#"{"ok":true}"#;
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let route = |id: &str, method: &str, write: bool| {
+            let url = format!("http://127.0.0.1:{port}/{id}");
+            let r: store::Route = serde_json::from_value(serde_json::json!({
+                "id": id, "site": "127.0.0.1", "what": id, "method": method, "path": format!("/{id}"),
+                "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "write": write, "provisional": false, "learned_at": 1,
+                "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": method, "status": 200, "url": url, "fields": [], "needs_browser": false }] }
+            }))
+            .unwrap();
+            store::save_route(&r).unwrap();
+        };
+        route("confirm-elsewhere", "POST", true);
+        route("read-elsewhere", "GET", false);
+        crate::payhold::begin("a-checkout.example", &[]).unwrap();
+        let refused = call("confirm-elsewhere", &HashMap::new(), "an agent");
+        let why = match &refused { Ok(c) => c.error.clone().unwrap_or_default(), Err(e) => e.clone() };
+        assert!(refused.as_ref().map(|c| !c.ok).unwrap_or(true) && why.contains("waiting for the owner"), "{why}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the other host");
+        assert!(call("read-elsewhere", &HashMap::new(), "an agent").unwrap().ok, "a read route goes on");
+        crate::payhold::release("a-checkout.example").unwrap();
+        assert!(call("confirm-elsewhere", &HashMap::new(), "an agent").unwrap().ok, "released, the write goes");
+    }
+
     /// A list longer than 25 comes back whole when the answer fits a reply (183 rows of a day's numbers); one too big
     /// for a reply is cut down, and the reply says where, how much of how much, and where the whole of it is.
     #[test]

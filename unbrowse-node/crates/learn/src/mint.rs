@@ -407,7 +407,7 @@ impl BrowserMint {
     /// it knows no site, and a page that renders through a real DOM (a framework app) is exactly what a browser is
     /// for. A page with no call at a step's path answers nothing for that step, and the step is walled.
     pub fn signed_page(&self, page_url: &str) -> Vec<(String, crate::sandbox::Signed)> {
-        if url::Url::parse(page_url).ok().and_then(|u| crate::hold::refused(&u)).is_some() {
+        if url::Url::parse(page_url).ok().and_then(|u| crate::hold::refused_in_a_browser(&u)).is_some() {
             return Vec::new();
         }
         // The browser the node already has for this site first (its profile is open in one browser at a time, and that
@@ -514,7 +514,7 @@ impl BrowserMint {
     }
 
     pub fn execute(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, MintError> {
-        if let Some(why) = crate::hold::refused(&req.url) {
+        if let Some(why) = crate::hold::refused_in_a_browser(&req.url) {
             return Err(MintError::Browser(why));
         }
         let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
@@ -652,7 +652,7 @@ impl BrowserMint {
     /// warm profile opens the front door; the capture is the site's current
     /// state, which a drifted route is recomputed from.
     pub fn sight(&mut self, root: &str) -> Result<Sighting, MintError> {
-        if let Some(why) = url::Url::parse(root).ok().and_then(|u| crate::hold::refused(&u)) {
+        if let Some(why) = url::Url::parse(root).ok().and_then(|u| crate::hold::refused_in_a_browser(&u)) {
             return Err(MintError::Browser(why));
         }
         let _ = std::fs::remove_dir_all(&self.capture_dir);
@@ -1172,7 +1172,7 @@ impl BrowserMint {
 
 impl Mint for BrowserMint {
     fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
-        if let Some(why) = crate::hold::refused(url) {
+        if let Some(why) = crate::hold::refused_in_a_browser(url) {
             return Err(MintError::Browser(why));
         }
         // In-process first: the engine is linked (agent-browser-core), so the

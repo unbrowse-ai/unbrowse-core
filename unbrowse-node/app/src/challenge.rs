@@ -60,8 +60,16 @@ fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>) -> Re
     } else {
         crate::browse::last_site(session).ok_or("no page is open: give url, or open one with unbrowse_browse")?
     };
+    // The step, and the picture after it, are one turn of the site's browser: no card fill or agent command comes
+    // between them, and the gates are read inside it, so a hold begun while it waited is seen.
+    crate::browse::in_the_sites_turn(&site.clone(), || shown(who, &site, session, act))
+}
+
+fn shown(_who: &str, site: &str, session: &str, act: Option<Act>) -> Result<Value, String> {
+    let site = site.to_string();
     // The step, and the picture after it, go to the page only as any agent command would: the card gate, the owner's
-    // hold on the page, the pause and the exclusions decide here as they do for `unbrowse_browse`.
+    // hold on the page, the pause and the exclusions decide here as they do for `unbrowse_browse`. While a checkout
+    // waits anywhere, a step is refused on every site, and a picture only on a site the hold covers.
     let command = act.as_ref().map_or("screenshot", Act::command);
     crate::browse::may_drive_the_page(&site, session, &[command.to_string()])?;
     if act.is_some() {
@@ -329,6 +337,23 @@ mod gate_tests {
     /// The challenge tool's steps and pictures cross the rules every agent command does: where the owner's card sits,
     /// no click, key or picture reaches the page (a picture of a checkout is a read of the card), and nothing is asked of
     /// a browser first.
+    /// While a checkout waits for the owner anywhere, the challenge tool takes no step on any other site (a click, a
+    /// drag, a key, typed text): a page it doesn't own may still commit an order. Its look, a picture and a read,
+    /// passes the gate on an unrelated site (and then needs that site's browser, which this test has none of).
+    #[test]
+    fn while_a_checkout_waits_a_challenge_takes_no_step_on_any_site() {
+        let _home = crate::store::scratch_home("challenge-any-hold");
+        crate::payhold::seal_for_tests();
+        crate::payhold::begin("checkout-waiting.example", &[]).unwrap();
+        for a in [Act::Click(10.0, 10.0), Act::Drag((1.0, 1.0), (50.0, 1.0)), Act::Type("hello".into()), Act::Press("Enter".into())] {
+            let why = act("agent", "unrelated.example", "s1", a).unwrap_err();
+            assert!(why.contains("waiting for the owner"), "{why}");
+        }
+        let looked = look("agent", "unrelated.example", "s1", "").unwrap_err();
+        assert!(!looked.contains("waiting for the owner"), "a look reads another site: {looked}");
+        crate::payhold::release("checkout-waiting.example").unwrap();
+    }
+
     #[test]
     fn a_challenge_step_never_reaches_a_page_where_the_owners_card_sits() {
         let _home = crate::store::scratch_home("challenge-card-gate");
