@@ -38,22 +38,91 @@ pub(crate) struct SignedBy {
 /// What a client that sends its token as a bearer token hears while the owner hasn't allowed it.
 pub(crate) const BEARER_OFF: &str = "this node takes signed requests only, never a bearer token: a client of this release signs each request with its token (the SDKs, `unb`, the window, `unb mcp` for an MCP client). To let an older client send its token, the owner runs `unbrowse agent bearer on`.";
 
-/// The nonces taken, each with when it may be forgotten.
-fn nonces() -> &'static Mutex<HashMap<String, u64>> {
-    static N: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// The nonces a node's home has taken, each with when it may be forgotten, and how many lines its journal holds.
+#[derive(Default)]
+struct Taken {
+    held: HashMap<String, u64>,
+    lines: usize,
+}
+
+/// The nonces taken, by the node home that took them (a test runs many homes in one process; a node, one).
+fn nonces() -> &'static Mutex<HashMap<std::path::PathBuf, Taken>> {
+    static N: OnceLock<Mutex<HashMap<std::path::PathBuf, Taken>>> = OnceLock::new();
     N.get_or_init(Default::default)
 }
 
-/// Takes `nonce` for `key` once: false when it was taken already (a replay) or the node holds too many to be sure.
+/// Where a node keeps the nonces it took, so a restart doesn't forget them: a request captured before it, still inside
+/// its time window after it, is taken no more than once (`restore_nonces`). One line a nonce, `<until> <key>/<nonce>`.
+fn journal() -> std::path::PathBuf {
+    store::home().join("nonces-taken")
+}
+
+/// The journal rewritten with the nonces still held, once it holds this many more lines than that.
+const JOURNAL_SLACK: usize = 10_000;
+
+fn rewrite(path: &std::path::Path, held: &HashMap<String, u64>) -> std::io::Result<()> {
+    let text: String = held.iter().map(|(k, until)| format!("{until} {k}\n")).collect();
+    let fresh = path.with_extension("tmp");
+    unbrowse_files::private::write(&fresh, text.as_bytes())?;
+    std::fs::rename(&fresh, path)
+}
+
+/// Takes `nonce` for `key` once: false when it was taken already (a replay), the node holds too many to be sure, or it
+/// couldn't write the nonce down (a restart would then forget it).
 fn take_nonce(key: &str, nonce: &str, now: u64) -> bool {
-    let mut held = nonces().lock().unwrap_or_else(|e| e.into_inner());
-    if held.len() >= NONCES_HELD / 2 {
-        held.retain(|_, until| *until > now);
+    use std::io::Write;
+    let path = journal();
+    let mut all = nonces().lock().unwrap_or_else(|e| e.into_inner());
+    let taken = all.entry(store::home()).or_default();
+    if taken.held.len() >= NONCES_HELD / 2 {
+        taken.held.retain(|_, until| *until > now);
     }
-    if held.len() >= NONCES_HELD {
+    if taken.held.len() >= NONCES_HELD {
         return false;
     }
-    held.insert(format!("{key}/{nonce}"), now + 2 * signed::WINDOW_SECS).is_none()
+    let id = format!("{key}/{nonce}");
+    if taken.held.contains_key(&id) {
+        return false;
+    }
+    let until = now + 2 * signed::WINDOW_SECS;
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let written = open.open(&path).and_then(|mut f| f.write_all(format!("{until} {id}\n").as_bytes()));
+    if written.is_err() {
+        return false;
+    }
+    taken.held.insert(id, until);
+    taken.lines += 1;
+    if taken.lines > taken.held.len() + JOURNAL_SLACK {
+        taken.held.retain(|_, u| *u > now);
+        if rewrite(&path, &taken.held).is_ok() {
+            taken.lines = taken.held.len();
+        }
+    }
+    true
+}
+
+/// Reads back the nonces this node's home took before it started, those still inside their window, so a request seen
+/// before a restart is not taken after it. Run once, as the node starts serving.
+pub(super) fn restore_nonces() {
+    let path = journal();
+    let now = store::now();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut all = nonces().lock().unwrap_or_else(|e| e.into_inner());
+    let taken = all.entry(store::home()).or_default();
+    for line in text.lines() {
+        if let Some((until, id)) = line.split_once(' ') {
+            if let Ok(until) = until.parse::<u64>() {
+                if until > now {
+                    taken.held.insert(id.to_string(), until);
+                }
+            }
+        }
+    }
+    let _ = rewrite(&path, &taken.held);
+    taken.lines = taken.held.len();
 }
 
 /// The token whose key is `key` (hex): the owner's, or a live agent's. `Err` when the node can't yet tell (locked).
@@ -363,6 +432,22 @@ mod tests {
         assert!(!heard.load(std::sync::atomic::Ordering::SeqCst), "the second address heard nothing");
     }
 
+    /// The node writes down each nonce it takes, and a node starting reads them back: a request captured before a
+    /// restart and sent again inside its time window after it is refused, as it was before the restart.
+    #[tokio::test]
+    async fn a_request_seen_before_a_restart_is_not_taken_after_it() {
+        let (_node, port, token, _) = a_node().await;
+        let (headers, _) = signed_request(&token, "GET", "/v1/whoami", b"");
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &headers, vec![]).await.status(), 200);
+        // A restart: the process forgets what it held, and the node that starts reads its home's journal.
+        nonces().lock().unwrap().remove(&store::home());
+        restore_nonces();
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &headers, vec![]).await.status(), 401, "taken once, restart or not");
+        // A fresh request still goes.
+        let (fresh, _) = signed_request(&token, "GET", "/v1/whoami", b"");
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &fresh, vec![]).await.status(), 200);
+    }
+
     /// A request is signed for the host and port the client believes it is talking to. Signed for another authority
     /// (where a redirect or a relay first took it), it doesn't verify at the node, whatever Host it is sent on with.
     #[tokio::test]
@@ -407,6 +492,7 @@ mod tests {
     /// A nonce is taken once: the same request sent again is refused, another nonce is taken.
     #[test]
     fn a_nonce_is_taken_once() {
+        let _home = store::scratch_home("nonce-once");
         let now = 1_000;
         let n = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
         assert!(take_nonce("k", n, now));
