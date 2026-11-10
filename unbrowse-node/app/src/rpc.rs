@@ -415,6 +415,23 @@ pub enum Signs {
 /// What is held back while a chain reached over the network has no second RPC named, as the owner is told it.
 pub const HELD_BACK: &str = "With only one RPC on a chain reached over the network, the node holds back every write that must not go twice (deposits, stakes, bounty posts, its registration and USDC sends) and gives back no gas it set aside for a write; other writes go on, each checked against that one RPC. Name a second, independent RPC of the same chain, run by another operator (check_rpc in Settings), to let them through.";
 
+/// Where the node stands on a second RPC, for the owner to see (health, chain status): "not needed" on a chain on
+/// this machine, "named", "missing" or "misnamed" on one reached over the network, with what is held back meanwhile.
+pub fn second_rpc_state() -> (&'static str, Option<String>) {
+    second_rpc_state_of(chain_is_here(), second_url().map(|u| u.is_some()))
+}
+
+/// The rule, on plain values: `here` whether the chain is on this machine, `second` whether one is named (or why the
+/// one named can't be used).
+pub fn second_rpc_state_of(here: bool, second: Result<bool, String>) -> (&'static str, Option<String>) {
+    match (here, second) {
+        (true, _) => ("not needed", None),
+        (false, Ok(true)) => ("named", None),
+        (false, Ok(false)) => ("missing", Some(HELD_BACK.to_string())),
+        (false, Err(e)) => ("misnamed", Some(e)),
+    }
+}
+
 /// The rule for where the node signs, on plain values: a chain on this machine (`here`) is the owner's own; on one
 /// reached over the network a write that must not go twice needs a second RPC named (`second`), and an ordinary one
 /// doesn't.
@@ -1244,6 +1261,18 @@ pub(crate) mod tests {
         assert!(once.as_ref().is_err_and(|e| held(e)), "not answering: {once:?}");
         assert!(crate::inflight::all().unwrap().is_empty(), "nothing was signed and kept");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Where the owner looks (health, chain status, the one-time notice), a chain reached over the network with no second
+    /// RPC says so, and says what is held back until one is named; one named wrong says why.
+    #[test]
+    fn a_missing_second_rpc_is_said_where_the_owner_looks() {
+        assert_eq!(second_rpc_state_of(true, Ok(false)), ("not needed", None));
+        assert_eq!(second_rpc_state_of(false, Ok(true)), ("named", None));
+        let (state, held) = second_rpc_state_of(false, Ok(false));
+        assert_eq!(state, "missing");
+        assert!(held.is_some_and(|h| h.contains("deposits, stakes, bounty posts") && h.contains("gives back no gas") && h.contains("check_rpc")));
+        assert_eq!(second_rpc_state_of(false, Err("not a URL".into())), ("misnamed", Some("not a URL".into())));
     }
 
     /// A day's writes cost at most the owner's budget: one that could take the day past it isn't sent.

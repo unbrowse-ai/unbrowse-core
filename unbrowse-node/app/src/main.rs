@@ -1108,6 +1108,11 @@ struct ChainStatus {
     settlement_missing: bool,
     /// Whether payments work (`money::payments`): the windows show this, and work out nothing of their own.
     payments: &'static str,
+    /// The second RPC (`check_rpc`): "not needed" on the devnet or a chain on this machine, else "named", "missing" or
+    /// "misnamed" (`rpc::second_rpc_state`).
+    second_rpc: &'static str,
+    /// What is held back until a second RPC is named, or why the one named can't be used; none when nothing is.
+    held_back: Option<String>,
 }
 
 fn chain_status(node: St) -> ChainStatus {
@@ -1125,7 +1130,8 @@ fn chain_status(node: St) -> ChainStatus {
         None => (chain::DEVNET.to_string(), "Local devnet (Anvil)".into()),
     };
     let payments = money::payments(live, d.is_some(), settlement_missing, error.is_some());
-    ChainStatus { up: d.is_some(), error, rpc, network, deployment: d, settlement_missing, payments }
+    let (second_rpc, held_back) = if live { rpc::second_rpc_state() } else { ("not needed", None) };
+    ChainStatus { up: d.is_some(), error, rpc, network, deployment: d, settlement_missing, payments, second_rpc, held_back }
 }
 
 async fn wallet(node: St<'_>) -> Result<chain::WalletView, String> {
