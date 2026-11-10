@@ -279,7 +279,7 @@ pub(super) async fn deploy_as(
                 // network's pool lives long before its first claim, and the node's claim pass stakes what waited.
                 if loopback(&url()) {
                     let window = UnbPool::new(pool, &p).WINDOW_BLOCKS().call().await.map_err(|e| e.to_string())?;
-                    let blocks = U256::from(2 * u64::from(window) + 1);
+                    let blocks = U256::from(2 * window + 1);
                     let mined: Result<serde_json::Value, _> = p.raw_request("anvil_mine".into(), (blocks,)).await;
                     if let Err(e) = mined {
                         eprintln!("devnet: couldn't mine the pool's first price window ({e}); claims wait for it");
