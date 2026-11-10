@@ -443,7 +443,7 @@ fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> Wa
             c.writes = named
                 && unbrowse_learn::graph::unsourced(trace, index, Some(&c.host))
                     .iter()
-                    .filter_map(|loc| key(loc))
+                    .filter_map(&key)
                     .any(|k| written.contains(&k));
             c
         })
@@ -1442,8 +1442,7 @@ fn repeat_of(trace: &unbrowse_learn::Trace, target: &unbrowse_learn::Exchange) -
         .filter(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path())
         .filter(|e| same_operation(e, target, &asked))
         .filter(|e| e.url != target.url || e.request_body != target.request_body)
-        .filter(|e| e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty()))
-        .next()
+        .find(|e| e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty()))
         .cloned()
 }
 
@@ -4661,7 +4660,6 @@ mod tests {
     /// and the page number is what the caller may move.
     #[test]
     fn a_later_page_that_adds_a_cursor_is_the_same_call() {
-        let root = "https://shop.example/search/lamp";
         let first = walked("GET", "https://shop.example/api/search?query=lamp&page=0", r#"{"results":[{"id":"p1","name":"Lamp one"}]}"#, false);
         let later = walked("GET", "https://shop.example/api/search?query=lamp&page=1&feedSessionId=8f14e45f", r#"{"results":[{"id":"p2","name":"Lamp two"}]}"#, false);
         assert!(same_operation(&later, &first, &["lamp"]), "the later page is the same call");
