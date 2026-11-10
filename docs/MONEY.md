@@ -527,16 +527,31 @@ Arc's gas. Nobody is sent USDC to spend.
       to come is a body released whose payer hasn't sent its line yet: its note in `served.json` is the line's
       reserved place, counted and written in one step under the ledger's lock before the body goes out
       (`network::reserve_served`), and a line is kept only against such a note, which it takes (`chain::owe`), so
-      keeping it never adds to the count and a line already served is never refused for want of room.
+      keeping it never adds to the count and a line already served is never refused for want of room. Within the
+      ceiling, one payer and one agent key may hold at most 500 places each (`MAX_PENDING_PER_PAYER`,
+      `MAX_PENDING_PER_AGENT`): a payer that takes bodies and sends no lines is refused at its share, the owner told
+      which payer and key hold them, and every other payer is still served; its notes settle as its lines come.
     - *Served notes* (`served.json`): the evidence that the node released a body, which its payer's line is kept
       against. Pruned only once a witnessed epoch puts them past their window (`chain::seen_epoch`, the latest epoch
       read through `rpc::call_witnessed`), never on the one RPC's epoch, which could otherwise erase the evidence of
       bodies already served. Nothing.
-    - *Spent vouchers and refusals* (`spent-vouchers.json`, `refused-payers.json`): pruned only by a witnessed epoch.
-      A far-future epoch from the one RPC can neither free a spent voucher to buy a second body once that RPC goes
-      back to the true epoch, nor end a refusal on disk. (While it lies, it can make vouchers look stale or a refusal
-      look over for the checks of that moment: a denial or a served call it then answers for, never a record lost.)
-      Nothing.
+    - *The witnessed epoch floor* (`epoch-floor.json`): the highest voucher epoch a witness stood behind on this
+      deployment, kept on disk so it outlasts a restart, and only ever raised (`chain::epoch_floor`). No body voucher
+      past its window by that floor, or by a witnessed epoch read as it is checked, is served, whatever the one RPC
+      says the epoch is; with a second RPC named, a voucher is served only when a witnessed epoch can be read then,
+      and a contradiction refuses it (`network::voucher_open`). A floor file that doesn't read serves nothing.
+    - *Spent vouchers* (`spent-vouchers.json`): pruned only once the floor is past their window, so a voucher whose
+      entry is gone is refused by the floor: the two together leave no voucher a second body, across restarts too.
+    - *Refusals* (`refused-payers.json`): a refusal stands until the witnessed floor reaches its end, counted from the
+      later of the epoch given and the floor; one for an overdue backstop is lifted early only when its line reads
+      spent with a witness (`chain::line_spent_witnessed`), never on the one RPC's `spentLine`. With one RPC and
+      nothing witnessed, a refusal stands: a denial of that payer, never one ended by a lie. Nothing.
+    - *What the one RPC still decides for a release, in the moment*: whether the payer authorised the agent and its
+      cap and deposit cover the fee (`check_agent`, `agent_room`, `exposure`), whether the listing is posted and live
+      (`listing::verify`), whether a backstop is overdue, and, for a line sent back, its key, entry and fee. A lie
+      there can serve a body whose line the chain won't pay (one body per voucher: the spent set and the floor hold
+      it), or turn a payer or a line away; it clears no record, and a line turned away keeps its note and can be sent
+      again.
     - *Lines it holds as a watchtower* (`watching.json`): a line the one RPC says is spent is kept and not sent until
       a witness reads it spent, and a line goes as past its window only by a witnessed epoch; one only the one RPC
       calls past it is neither tried nor dropped, held within the store's bounds (which refuse new hand-overs, not old
