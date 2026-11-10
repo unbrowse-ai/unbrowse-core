@@ -862,6 +862,51 @@ try {
     g.DOMImplementation = DOMImplementation;
   }
 } catch (e) {}
+// A vendor script that reads a DOM property through its descriptor — `Object.getOwnPropertyDescriptor(Document.prototype,
+// 'implementation').get`, which is how a consent SDK wraps the property — assumes it is on the prototype it names. A
+// library may hold the getter on an *ancestor* instead (happy-dom answers `implementation`, `readyState`, `cookie`,
+// `defaultView` and `currentScript` from `Document.prototype`, while the document's own prototype is
+// `HTMLDocument.prototype`), so the read finds `undefined` and the script throws before the page's own modules run
+// (etsy.com's airgap.js reads them this way, and Node's `ownerDocument` the same). Every prototype the document and an
+// element are made of gets its ancestors' descriptors as its own, each still answered by the ancestor's getter, so the
+// values stay live rather than snapshot.
+try {
+  const doc = g.document;
+  const impl = doc && doc.implementation;
+  const put = (proto, name, value) => {
+    if (!proto || Object.getOwnPropertyDescriptor(proto, name)) return;
+    Object.defineProperty(proto, name, { configurable: true, enumerable: true, get: () => value });
+  };
+  put(g.Document && g.Document.prototype, 'implementation', impl || { createHTMLDocument: (t) => ({ title: t || '', createElement: create }) });
+  put(g.Document && g.Document.prototype, 'cookie', String((doc && doc.cookie) || spec.cookies || ''));
+  const protos = new Set();
+  const el = doc && doc.createElement ? doc.createElement('div') : null;
+  for (const start of [doc, el]) {
+    for (let o = start && Object.getPrototypeOf(start); o && o !== Object.prototype; o = Object.getPrototypeOf(o)) protos.add(o);
+  }
+  for (const proto of protos) {
+    for (let up = Object.getPrototypeOf(proto); up && up !== Object.prototype; up = Object.getPrototypeOf(up)) {
+      for (const name of Object.getOwnPropertyNames(up)) {
+        if (name === 'constructor' || Object.getOwnPropertyDescriptor(proto, name)) continue;
+        const d = Object.getOwnPropertyDescriptor(up, name);
+        try {
+          if (d.get || d.set) {
+            // Both halves: a property the page may write (`element.innerHTML = …`) must stay writable, or the page's own
+            // code throws on a descriptor this harness made.
+            Object.defineProperty(proto, name, {
+              configurable: true,
+              enumerable: d.enumerable,
+              get: d.get && function () { return d.get.call(this); },
+              set: d.set && function (v) { return d.set.call(this, v); },
+            });
+          } else if (d.value !== undefined) {
+            Object.defineProperty(proto, name, { configurable: true, enumerable: d.enumerable, get: () => d.value });
+          }
+        } catch (e) {}
+      }
+    }
+  }
+} catch (e) {}
 try { g.ReadableStream = ReadableStream; g.TextDecoder = TextDecoder; g.TextEncoder = TextEncoder; } catch (e) {}
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;

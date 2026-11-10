@@ -78,7 +78,7 @@ pancakes`) answered both times with `how: called` and `browser: false`, so they 
 | bestbuy.com | gate | a country chooser |
 | pinterest.com | login wall | "Welcome to Pinterest — log in" |
 | mysql.com | the case URL redirects away and loses the query (`curl -L`: `https://www.mysql.com/search/?q=innodb` -> **403** at `https://www.oracle.com/search/results?cat=mysql`); the learned call `POST /api/latest/qsearch` carries `"q":""` and no inputs | the caller's word never reached the site's search, so there was nothing to bind |
-| etsy.com, trip.com | learned, called | `browser: true` on the second ask. The page bridge is what answers: it runs the page's scripts in the sandbox first, and for etsy that run makes **4 calls** (a stylesheet, `tags.js`) where the page makes **273** — the app shell never reaches its API in the sandbox — so the bridge visits the page in the node's browser and takes the call from there (`[sign] the page made 273 calls; including one for POST …/listingCards`). `browser: true` is that visit, honestly reported. The harness's own gap for that page was the first of these: a DOM library that answers `document.implementation` but has no `DOMImplementation` constructor, so the consent script threw before anything else ran. That is closed (the error now moves on to the next missing API), but the shell still stops at 4 calls |
+| etsy.com, trip.com | learned, called | `browser: true` on the second ask. The page bridge is what answers: it runs the page's scripts in the sandbox first, and for etsy that run makes **4 calls** (a stylesheet, `tags.js`) where the page makes **273** — the app shell never reaches its API in the sandbox — so the bridge visits the page in the node's browser and takes the call from there (`[sign] the page made 273 calls; including one for POST …/listingCards`). `browser: true` is that visit, honestly reported. Two harness gaps are closed on the way: `DOMImplementation` (the constructor the consent script asked for) and the DOM *descriptors* a vendor reads through the prototype — every prototype in the document's and an element's chain now carries its ancestors' accessors (get **and** set; without the set, the page's own chunk threw `Cannot set property innerHTML of [object Object] which has only a getter`). The consent script still stops on the next such read (`airgap.js:5:8089`) and the shell still stops at 4 calls |
 
 ## What the second pass found
 
@@ -117,10 +117,14 @@ pancakes`) answered both times with `how: called` and `browser: false`, so they 
   `x-recs-primary-location` from `chunk-b-etsylibs.BxUXH9Tl.js:33802`), so the producer was discovered and stored. At
   call time the bridge boots the page's scripts in the sandbox — which makes **4** calls where the page makes **273**,
   the app shell never reaching its API — and then visits the page in the node's browser, where the call is made
-  (29128 ms, `browser: true`). One harness gap is now closed: the DOM library answers `document.implementation` but
-  has no `DOMImplementation` constructor, and etsy's consent script threw on it before the page's own modules ran
-  (`DOMImplementation is not defined` → now the next missing API, with a test). Making that browserless is sandbox
-  fidelity (module/DOM/fetch coverage for the site's app shell), not a missing producer. `trip.com` is the same shape.
+  (29128 ms, `browser: true`). Two harness gaps are closed: the DOM library answers `document.implementation` but has
+  no `DOMImplementation` constructor (etsy's consent script threw `DOMImplementation is not defined` before the
+  page's modules ran), and it holds the getters a vendor reads *through the prototype* on an ancestor prototype
+  (`Document.prototype`) where the document's own prototype (`HTMLDocument.prototype`) has no descriptor at all. Every
+  prototype in the document's and an element's chain now carries its ancestors' accessors, get and set. The consent
+  script still stops on the next descriptor read (`airgap.js:5:8089`) and the shell still makes 4 calls of the page's
+  273, so the visit — and `browser: true` — stands. Making that browserless is sandbox fidelity (module/DOM/fetch
+  coverage for the site's app shell), not a missing producer. `trip.com` is the same shape.
 - **Four cases cannot pass as written.** `vivo.com.cn` and `chase.com` carry the bank's own note that the URL is a
   404 page; `service.gov.uk` does not resolve; `lazada.com`'s URL 404s.
 - **Two cases are network refusals.** `ebay.de`, `ebay.com`, `hbo.com`, `opentable.sg`, `reddit.com` refuse a plain
