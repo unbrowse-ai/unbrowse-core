@@ -759,8 +759,12 @@ pub struct ClaimGas {
 }
 
 impl ClaimGas {
+    /// The gas a claim of `lines` paying `earners` wallets takes. A claim costs as much paying one wallet as two
+    /// (measured: a line naming no server, 314,594 gas, beside 314,665 for one naming one), since every claim also
+    /// buys the burn and the withheld share through the pool: it is counted at two at least, so a batch is never sized
+    /// for less gas than it takes.
     pub fn of(self, lines: usize, earners: usize) -> u64 {
-        self.call.saturating_add(self.line.saturating_mul(lines as u64)).saturating_add(self.earner.saturating_mul(earners as u64))
+        self.call.saturating_add(self.line.saturating_mul(lines as u64)).saturating_add(self.earner.saturating_mul(earners.max(2) as u64))
     }
 }
 
@@ -830,7 +834,8 @@ pub fn claim_reserve(price: u128) -> U256 {
 /// saying where to get gas when it can't pay for one. The devnet's Anvil tops the signer up, so a full batch there.
 pub(super) async fn claim_size(p: &impl Provider, me: Address, _d: &Deployment, lines: &[LeanSettlement::Line]) -> Result<usize, String> {
     let Some(l) = live() else { return Ok(CLAIM_BATCH.min(lines.len())) };
-    let price = crate::chain::gas_price(&p).await?;
+    // The price now, not one held from before: the batch is sized for a write sent now.
+    let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
     let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
     let first = |n: usize| earners(&lines[..n.min(lines.len())]);
     match claim_fits(have, price, first).min(lines.len()) {
