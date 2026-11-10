@@ -344,7 +344,7 @@ pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: O
 /// the card is in, the page is the owner's to submit.
 async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, card: &vault::CardRef) -> Result<(), Fail> {
     let (named, args2, session2, label) = (site.trim().to_string(), args.to_vec(), session.to_string(), card.label.clone());
-    let locked = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let locked = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, String, u64)>));
     let locked2 = locked.clone();
     let asked = tokio::task::spawn_blocking(move || -> Result<Option<Checkout>, String> {
         let browser = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
@@ -356,8 +356,7 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
         }
         // From before the form is read until the yes lapses, nothing an agent sends changes or submits this tab's
         // page: a request sent while the owner decides can't change what they are shown, nor one sent after.
-        crate::browse::lock_for_a_card(&browser, &session2, store::now() + crate::hands::ASK_WAIT + 60);
-        *locked2.lock().unwrap_or_else(|e| e.into_inner()) = Some(browser.clone());
+        *locked2.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::browse::lock_for_a_card(&browser, &session2, store::now() + crate::hands::ASK_WAIT + 60));
         let form = crate::browse::checkout_form(&browser, &session2)?;
         // The owner's window shows the checkout of the session asking.
         crate::browse::to_front(&browser, &session2);
@@ -372,9 +371,10 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
         Ok(Some(checkout)) => ask_and_check(node, a, session, card, checkout).await,
         Err(e) => Err(e),
     };
-    // No yes: the tab is the agent's again. A yes keeps it locked for as long as it lives.
-    if let (Err(_), Some(browser)) = (&approved, held) {
-        crate::browse::unlock_card(&browser, session);
+    // The lock the ask took goes: with no yes the tab is the agent's again, and a yes took its own for as long as it
+    // lives (`ask_and_check`).
+    if let Some(lock) = held {
+        crate::browse::unlock_card(&lock);
     }
     approved
 }
@@ -404,7 +404,7 @@ async fn ask_and_check(node: &Arc<Node>, a: &Agent, session: &str, card: &vault:
         return Err((StatusCode::CONFLICT, "the checkout changed while the owner decided (it loaded again, or a field changed): ask them again".into()));
     }
     crate::browse::approve_card(&checkout.on, &card.label, session, &checkout.document, &checkout.form);
-    crate::browse::lock_for_a_card(&checkout.browser, session, store::now() + crate::browse::CARD_APPROVAL_LIFE);
+    let _ = crate::browse::lock_for_a_card(&checkout.browser, session, store::now() + crate::browse::CARD_APPROVAL_LIFE);
     Ok(())
 }
 

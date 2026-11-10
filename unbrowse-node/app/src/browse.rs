@@ -1618,18 +1618,23 @@ fn checked_field(said: &serde_json::Value) -> Result<serde_json::Value, String> 
 /// owner's yes can change what they approved. Kept in memory: an approval doesn't outlive the node.
 static CARD_LOCKS: Mutex<Vec<(String, String, u64)>> = Mutex::new(Vec::new());
 
-/// Locks `tab` of `site`'s browser for a card until `until`.
-pub(crate) fn lock_for_a_card(site: &str, session: &str, until: u64) {
-    let tab = tab_of(session);
+/// Locks `session`'s tab of `site`'s browser for a card until `until`, beside any other lock it has, and returns that
+/// lock for [`unlock_card`].
+pub(crate) fn lock_for_a_card(site: &str, session: &str, until: u64) -> (String, String, u64) {
+    let lock = (site.to_string(), tab_of(session), until);
     let mut locks = CARD_LOCKS.locked();
-    locks.retain(|(s, t, u)| !(s == site && *t == tab) && *u > store::now());
-    locks.push((site.to_string(), tab, until));
+    locks.retain(|(.., u)| *u > store::now());
+    locks.push(lock.clone());
+    lock
 }
 
-/// Takes the lock [`lock_for_a_card`] set off `session`'s tab: an approval that didn't come.
-pub(crate) fn unlock_card(site: &str, session: &str) {
-    let tab = tab_of(session);
-    CARD_LOCKS.locked().retain(|(s, t, _)| !(s == site && *t == tab));
+/// Takes off one lock [`lock_for_a_card`] set: an approval that didn't come. Another the tab holds (a live yes for
+/// another card) stands.
+pub(crate) fn unlock_card(lock: &(String, String, u64)) {
+    let mut locks = CARD_LOCKS.locked();
+    if let Some(at) = locks.iter().position(|l| l == lock) {
+        locks.remove(at);
+    }
 }
 
 fn card_locked(site: &str, tab: &str) -> bool {
@@ -3115,12 +3120,16 @@ mod tests {
         }
         // While the owner decides, and while their yes lives, the tab is locked before any page is read: a request sent
         // during the dialog, or after the yes, never reaches the page. Another session's tab isn't.
-        lock_for_a_card("lock.example", "1:pay", store::now() + 60);
+        let asking = lock_for_a_card("lock.example", "1:pay", store::now() + 60);
         let why = no_change_where_a_card_sits("lock.example", &tab_of("1:pay"), &args(&["fill", "@amount", "990"])).unwrap_err();
         assert!(why.contains("ask_owner") && why.contains("submit"), "{why}");
         assert!(no_change_where_a_card_sits("lock.example", &tab_of("1:pay"), &args(&["snapshot", "-i"])).is_ok());
         assert!(no_change_where_a_card_sits("lock.example", &tab_of("1:other"), &args(&["click", "@pay"])).is_ok());
-        unlock_card("lock.example", "1:pay");
+        // An approval that didn't come frees the tab, unless a yes for another card still lives there.
+        let live = lock_for_a_card("lock.example", "1:pay", store::now() + 120);
+        unlock_card(&asking);
+        assert!(no_change_where_a_card_sits("lock.example", &tab_of("1:pay"), &args(&["click", "@pay"])).is_err(), "the other yes still holds it");
+        unlock_card(&live);
         assert!(no_change_where_a_card_sits("lock.example", &tab_of("1:pay"), &args(&["click", "@pay"])).is_ok(), "an approval that didn't come frees the tab");
         lock_for_a_card("lock.example", "1:pay", store::now() - 1);
         assert!(no_change_where_a_card_sits("lock.example", &tab_of("1:pay"), &args(&["click", "@pay"])).is_ok(), "a lapsed one too");
