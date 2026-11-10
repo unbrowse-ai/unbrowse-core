@@ -7,7 +7,7 @@ version.workspace = true
 
 [dependencies]
 agent-browser-core = { path = "../../../unbrowse-browser/core" }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "io-util", "time"] }
 futures-util = "0.3"
 base64 = "0.22"
 percent-encoding = "2"

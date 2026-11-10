@@ -16,6 +16,7 @@ mod build_config;
 mod chain;
 mod checkout;
 mod payhold;
+mod quiet;
 mod commands;
 mod bounty;
 mod erc8004;

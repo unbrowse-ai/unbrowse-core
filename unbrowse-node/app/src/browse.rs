@@ -1650,32 +1650,28 @@ pub(crate) fn site_holds_a_card(site: &str) -> bool {
     crate::payhold::held(site).is_some()
 }
 
-/// Whether a command only reads the page it is sent to: what an agent may still do on a site no hold covers while a
-/// checkout waits for the owner. Default-deny: a read of the page (`snapshot`, `get`, `is`), a picture, a wait on
-/// nothing the agent wrote, and closing its tab. A click, a key, a fill, a choice, a focus, a hover, a scroll, a
-/// navigation, an upload, a `find` (which can act), a script, and any command named later, are steps.
-fn reads_a_page(args: &[String]) -> bool {
-    matches!(args.first().map(String::as_str), Some("snapshot" | "get" | "is" | "screenshot" | "wait" | "close")) && !runs_script(args)
-}
 
 /// The rule every agent command on `site` crosses, from any session and any tab, the node's own heal included: while
 /// a card sits in a page of the site, or the owner is deciding on one, only what [`card_safe`] names goes. `Ok(None)`:
 /// the command goes on to the browser. `Ok(Some(answer))`: the node answered it itself, from the browser's own list of
 /// its tabs. `Err`: refused, nothing sent.
 fn card_gate(site: &str, tab: &str, args: &[String]) -> Result<Option<String>, String> {
-    if !site_holds_a_card(site) {
-        // Another site, while a checkout waits anywhere: its pages are read, but no step is taken in them.
-        if let Some(why) = crate::payhold::waiting().filter(|_| !reads_a_page(args)) {
-            return Err(why);
+    // On a held site, and on every other site while a checkout waits anywhere, only what [`card_safe`] names goes: a
+    // read of a page runs code the page defines (a getter behind `innerText`), and that code can send a request.
+    let why = if site_holds_a_card(site) {
+        CARD_IS_THE_OWNERS.to_string()
+    } else {
+        match crate::payhold::waiting() {
+            Some(why) => why,
+            None => return Ok(None),
         }
-        return Ok(None);
-    }
-    let answer = |field: &str| tab_info(site, tab).and_then(|t| t[field].as_str().map(String::from)).map(|v| Some(unsaid(site, v))).ok_or_else(|| CARD_IS_THE_OWNERS.to_string());
+    };
+    let answer = |field: &str| tab_info(site, tab).and_then(|t| t[field].as_str().map(String::from)).map(|v| Some(unsaid(site, v))).ok_or_else(|| why.clone());
     match card_safe(args) {
         Some(CardSafe::Close) => Ok(None),
         Some(CardSafe::Url) => answer("url"),
         Some(CardSafe::Title) => answer("title"),
-        None => Err(CARD_IS_THE_OWNERS.into()),
+        None => Err(why.clone()),
     }
 }
 
@@ -1732,14 +1728,16 @@ pub(crate) fn scrubbed(site: &str, text: String) -> String {
 /// Refuses, before anything else runs, a command [`card_gate`] would refuse on `site`: the caller does nothing of its
 /// own in the site's pages first.
 pub(crate) fn refuse_where_a_card_sits(site: &str, args: &[String]) -> Result<(), String> {
-    if site_holds_a_card(site) {
-        if card_safe(args).is_none() {
-            return Err(CARD_IS_THE_OWNERS.into());
-        }
-    } else if let Some(why) = crate::payhold::waiting().filter(|_| !reads_a_page(args)) {
-        return Err(why);
+    if card_safe(args).is_some() {
+        return Ok(());
     }
-    Ok(())
+    if site_holds_a_card(site) {
+        return Err(CARD_IS_THE_OWNERS.into());
+    }
+    match crate::payhold::waiting() {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
 }
 
 /// Runs `f` in a turn of `site`'s browser: no agent command (each takes the same turn, `run`) and no card fill (which
@@ -1847,6 +1845,29 @@ pub fn hold_checkout(browser: &str, measured: &crate::checkout::Measured) -> Res
     Ok(())
 }
 
+/// Why a connection from one of the node's browsers (`label`: the site whose own browser it is, `None` for one with no
+/// listener of its own) to `host` may not be made now: while any card checkout waits, a browser reaches only the held
+/// checkout's site and the hosts its hold lists, except the checkout's own browser, which reaches any host (its page,
+/// the owner's, may need its card issuer's or a provider's host the node never saw). Fails closed: a hold record that
+/// can't be trusted refuses every connection.
+pub fn browser_may_connect(label: Option<&str>, host: &str) -> Option<String> {
+    let holds = match crate::payhold::list() {
+        Err(e) => return Some(format!("the node's record of card checkouts can't be trusted ({e}), so its browsers reach nothing until the owner dismisses them all")),
+        Ok(holds) => holds,
+    };
+    if holds.is_empty() {
+        return None;
+    }
+    if label.is_some_and(|l| holds.iter().any(|h| h.site == l)) {
+        return None;
+    }
+    let site = site_of(host);
+    if holds.iter().any(|h| h.covers(&site)) {
+        return None;
+    }
+    Some(format!("a card checkout on {} is waiting for the owner: until they say it is finished or dismissed, the node's other browsers reach only the checkout's hosts, and {host} isn't one", holds[0].site))
+}
+
 /// Sets [`card_holds_host`] as the rule every request the node sends crosses. Once a process is enough.
 pub fn hold_requests_where_a_card_sits() {
     static SET: std::sync::Once = std::sync::Once::new();
@@ -1854,6 +1875,8 @@ pub fn hold_requests_where_a_card_sits() {
         unbrowse_learn::hold::set(card_holds_host);
         // While any checkout waits, nothing that changes state goes anywhere (`payhold::waiting`).
         unbrowse_learn::hold::set_waiting(crate::payhold::waiting);
+        // And the node's browsers reach only what the hold lets them (`browser_may_connect`).
+        unbrowse_learn::hold::set_browser(browser_may_connect);
     });
 }
 
@@ -1968,7 +1991,7 @@ pub fn checkout_of(site: &str, session: &str) -> Result<(String, String, crate::
 /// are the one who submits it and the one who ends the hold; this says what the node could and couldn't check.
 pub fn hand_over_note(site: &str, session: &str) -> Option<String> {
     let hold = crate::payhold::of(site)?;
-    let mut said = vec![format!("The node can't vouch for the amount or the order the page shows: check them on the page before you pay. Held for this checkout: {}. Until you say it is finished or dismissed, the agent can't act on these, and the node changes nothing anywhere.", crate::payhold::shown(&hold))];
+    let mut said = vec![format!("The node can't vouch for the amount or the order the page shows: check them on the page before you pay. Held for this checkout: {}. Until you say it is finished or dismissed, the agent can't act on any site, its other pages are paused, the node calls no route, and the node's other browsers reach only these hosts; this page's own browser reaches any host it needs.", crate::payhold::shown(&hold))];
     let measured = crate::checkout::measure(site, &tab_of(session));
     // What the checkout names now (a host it submitted to since the last look) is held with it too.
     if let Ok(now) = &measured {
@@ -2253,10 +2276,21 @@ fn launch(sockets: &Path, profiles: &Path, site: &str) -> Result<Vec<String>, St
     // agent opens, a redirect or a script can't take it to this machine, the owner's network or a metadata address.
     // The tunnel carries the browser's own TLS, so a site still reads the browser's handshake. No proxy, no browser:
     // the command is refused rather than launched outside the rule.
-    switches.extend(unbrowse_learn::proxy::switches()?);
+    // On a listener of the site's own, so the checkout hold can tell this browser's connections from every other's.
+    switches.extend(unbrowse_learn::proxy::switches_for(&site_of(site))?);
     // The CLI takes one value after `--args`, its switches separated by commas: a second argument after it is read as
     // the command, and every command fails ("Unknown command: --proxy-server=…", 13.16.0).
     Ok(vec!["--profile".into(), profile_of(sockets, profiles, site), "--args".into(), switches.join(",")])
+}
+
+/// The DevTools address of every site's browser the node runs now: what pausing the agent's pages while a checkout
+/// waits reaches (`quiet`).
+pub fn devtools_of_running_browsers() -> Vec<String> {
+    let mut sites: Vec<String> = OPENED.locked().clone();
+    sites.extend(TABS.locked().iter().map(|h| h.site.clone()));
+    sites.sort();
+    sites.dedup();
+    sites.into_iter().filter(|s| running(s)).filter_map(|s| cdp_of(&s)).collect()
 }
 
 /// The profile a site's browser runs in: the one its first page opened in, else the site's own.
@@ -3118,7 +3152,8 @@ mod tests {
         let switches: Vec<&str> = l[3].split(',').collect();
         assert!(switches.iter().all(|s| s.starts_with("--")), "every switch whole, none split by a comma: {switches:?}");
         assert!(switches.contains(&"--disable-blink-features=AutomationControlled"), "{switches:?}");
-        for f in &unbrowse_learn::proxy::switches().expect("the egress proxy starts") {
+        // The site's own listener (`proxy::switches_for`), so the checkout hold can tell this browser's connections.
+        for f in &unbrowse_learn::proxy::switches_for("shop.example").expect("the egress proxy starts") {
             assert!(switches.contains(&f.as_str()), "the egress proxy's {f} goes in --args: {switches:?}");
         }
         let _ = std::fs::remove_dir_all(&sockets);
@@ -3416,23 +3451,40 @@ mod tests {
             })
             .collect();
         names.extend(COMMANDS.iter().map(|c| c.to_string()));
-        names.extend(["focus", "hover", "scroll", "open", "find", "tomorrows_command"].map(String::from));
+        names.extend(["focus", "hover", "scroll", "open", "find", "snapshot", "get", "is", "screenshot", "wait", "tomorrows_command"].map(String::from));
         for name in &names {
-            let a = args(&[name.as_str(), "@e1"]);
-            let read = matches!(name.as_str(), "snapshot" | "get" | "is" | "screenshot" | "wait" | "close");
-            assert_eq!(reads_a_page(&a), read, "{name}");
-            if !read {
+            for a in [args(&[name.as_str()]), args(&[name.as_str(), "text", "body"]), args(&[name.as_str(), "@e1"])] {
+                if card_safe(&a).is_some() {
+                    continue;
+                }
                 let why = card_gate("unrelated.example", &tab, &a).unwrap_err();
-                assert!(why.contains("waiting for the owner"), "{name}: {why}");
-                assert!(refuse_where_a_card_sits("unrelated.example", &a).is_err(), "{name}");
+                assert!(why.contains("waiting for the owner"), "{a:?}: {why}");
+                assert!(refuse_where_a_card_sits("unrelated.example", &a).is_err(), "{a:?}");
             }
         }
+        // A read of a page runs code the page defines (a getter behind innerText): none goes, on any site.
         for read in [&["snapshot", "-i"][..], &["get", "text", "body"], &["is", "visible", "@e2"], &["screenshot"], &["wait", "1000"]] {
-            assert_eq!(card_gate("unrelated.example", &tab, &args(read)), Ok(None), "{read:?} reads another site");
+            assert!(card_gate("unrelated.example", &tab, &args(read)).is_err(), "{read:?} is refused while a checkout waits");
         }
-        assert!(card_gate("unrelated.example", &tab, &args(&["wait", "--fn", "go()"])).is_err(), "a wait on a script is a step");
+        assert_eq!(card_gate("unrelated.example", &tab, &args(&["close"])), Ok(None), "close goes");
         crate::payhold::release("waiting-shop.example").unwrap();
-        assert_eq!(card_gate("unrelated.example", &tab, &args(&["click", "@e1"])), Ok(None), "released, the agent acts again");
+        assert_eq!(card_gate("unrelated.example", &tab, &args(&["get", "text", "body"])), Ok(None), "released, reads go");
+        assert_eq!(card_gate("unrelated.example", &tab, &args(&["click", "@e1"])), Ok(None), "and steps");
+    }
+
+    /// While a checkout waits, the node's browsers reach only the held checkout's site and the hosts its hold lists,
+    /// whatever page or tab asks (a page another session left open, a timer, a worker); the checkout's own browser
+    /// reaches any host its page needs. Released, every browser reaches every host again.
+    #[test]
+    fn a_browser_reaches_only_the_checkouts_hosts_while_it_waits() {
+        crate::payhold::begin("proxy-shop.example", &["proxy-pay.example".into()]).unwrap();
+        assert!(browser_may_connect(Some("unheld-site.example"), "www.unheld-site.example").is_some(), "another site's own browser, to its own site");
+        assert!(browser_may_connect(None, "api.unheld-site.example").is_some(), "a browser with no listener of its own");
+        assert!(browser_may_connect(Some("unheld-site.example"), "checkout.proxy-shop.example").is_none(), "the checkout's site");
+        assert!(browser_may_connect(Some("unheld-site.example"), "js.proxy-pay.example").is_none(), "a host the hold lists");
+        assert!(browser_may_connect(Some("proxy-shop.example"), "acs.card-issuer.example").is_none(), "the checkout's own browser reaches its issuer");
+        crate::payhold::release("proxy-shop.example").unwrap();
+        assert!(browser_may_connect(Some("unheld-site.example"), "www.unheld-site.example").is_none(), "released");
     }
 
     /// A checkout adds at most a few other hosts to its hold, and the owner is shown every one it holds and how many
