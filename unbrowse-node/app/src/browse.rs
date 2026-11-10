@@ -2283,6 +2283,16 @@ fn launch(sockets: &Path, profiles: &Path, site: &str) -> Result<Vec<String>, St
     Ok(vec!["--profile".into(), profile_of(sockets, profiles, site), "--args".into(), switches.join(",")])
 }
 
+/// The DevTools address of every site's browser the node runs now: what pausing the agent's pages while a checkout
+/// waits reaches (`quiet`).
+pub fn devtools_of_running_browsers() -> Vec<String> {
+    let mut sites: Vec<String> = OPENED.locked().clone();
+    sites.extend(TABS.locked().iter().map(|h| h.site.clone()));
+    sites.sort();
+    sites.dedup();
+    sites.into_iter().filter(|s| running(s)).filter_map(|s| cdp_of(&s)).collect()
+}
+
 /// The profile a site's browser runs in: the one its first page opened in, else the site's own.
 fn profile_of(sockets: &Path, profiles: &Path, site: &str) -> String {
     match std::fs::read_to_string(profile_file(sockets, site)) {
