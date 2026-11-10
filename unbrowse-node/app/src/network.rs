@@ -413,23 +413,30 @@ fn served_path() -> PathBuf {
 
 static SERVED: Mutex<()> = Mutex::new(());
 
-/// Notes that `server` released a body under `v` (`epoch` the chain's epoch now): the note is the place the line it
-/// may bring takes in the server's books, reserved here before the body goes out (R7-CHAIN-1). Notes for epochs no
-/// longer claimable are dropped. Refused, and the body not released, when the books are full on a chain only one RPC
-/// can read (`reserve_served_with`), or the note can't be kept.
-pub fn reserve_served(server: Address, v: &BodyVoucher, epoch: u64) -> Result<(), String> {
-    reserve_served_with(server, v, epoch, crate::rpc::witnessed()?)
+/// Notes that `server` released a body under `v`: the note is the place the line it may bring takes in the server's
+/// books, reserved here before the body goes out (R7-CHAIN-1). It is the server's evidence of the release, which its
+/// line is kept against, so notes are dropped only once a witnessed epoch (`chain::seen_epoch`) puts them past their
+/// window, never on the one RPC's word (R7-CHAIN-2). Refused, and the body not released, when the books are full on a
+/// chain only one RPC can read (`reserve_served_with`), or the note can't be kept.
+pub fn reserve_served(server: Address, v: &BodyVoucher) -> Result<(), String> {
+    reserve_served_with(server, v, chain::seen_epoch(), crate::rpc::witnessed()?)
+}
+
+/// Whether a record kept for voucher epoch `epoch` is past its window by `seen`, the latest epoch a witness stood behind:
+/// never when none has (R7-CHAIN-2).
+pub(crate) fn past_by_witness(epoch: u64, seen: Option<u64>) -> bool {
+    seen.is_some_and(|w| epoch.saturating_add(1) < w)
 }
 
 /// `reserve_served`, given whether a witness can read the chain (`witnessed`). Under the ledger's lock (`chain::ledger`,
 /// across processes) and the notes' own, so the count and the note are one step: the lines owed, the lines set aside
 /// and every note still waiting together stay within `chain::MAX_HELD_LINES` where no witness can settle them. A line
 /// is then kept only against a note, which it takes (`chain::owe`), so keeping it never adds to the count.
-pub(crate) fn reserve_served_with(server: Address, v: &BodyVoucher, epoch: u64, witnessed: bool) -> Result<(), String> {
+pub(crate) fn reserve_served_with(server: Address, v: &BodyVoucher, seen: Option<u64>, witnessed: bool) -> Result<(), String> {
     let _ledger = chain::hold_ledger()?;
     let _one = SERVED.locked();
     let mut all = store::read_json_strict::<Vec<Served>>(&served_path(), &unbrowse_files::SERVED)?;
-    all.retain(|n| n.epoch + 1 >= epoch);
+    all.retain(|n| !past_by_witness(n.epoch, seen));
     if !chain::ledger_has_room(chain::held_lines_locked()? + all.len(), witnessed) {
         store::tell_once(&chain::dir().join("unwitnessed.json"), &format!("The node {}.", chain::LEDGER_FULL));
         return Err(chain::LEDGER_FULL.into());
@@ -897,7 +904,7 @@ mod tests {
         let v = signed(&d);
         let (me, other) = (Address::repeat_byte(0x0a), Address::repeat_byte(0x0b));
         assert!(!take_served(me, v.payer, v.agent, v.entry_id), "nothing served yet");
-        reserve_served_with(me, &v, 3, true).unwrap();
+        reserve_served_with(me, &v, None, true).unwrap();
         assert!(!take_served(me, v.payer, v.agent, FixedBytes::repeat_byte(9)), "another entry");
         assert!(!take_served(me, Address::repeat_byte(5), v.agent, v.entry_id), "another payer");
         assert!(!take_served(other, v.payer, v.agent, v.entry_id), "another node served it");
@@ -939,32 +946,56 @@ mod tests {
         std::fs::create_dir_all(chain::dir()).unwrap();
         let held: Vec<chain::PaidLine> = (0..chain::MAX_HELD_LINES as u64 - 3).map(|i| owed_line(&v, 1, 1_000 + i)).collect();
         store::write_json(&chain::dir().join("owed.json"), &unbrowse_files::OWED, &held).unwrap();
-        reserve_served_with(me, &v, 3, false).unwrap();
+        reserve_served_with(me, &v, None, false).unwrap();
         // Three more try at once, with room for two.
         let tries: Vec<_> = (0..3)
             .map(|_| {
                 let (home, v) = (home.clone(), v.clone());
                 std::thread::spawn(move || {
                     crate::store::use_home(&home);
-                    reserve_served_with(me, &v, 3, false).is_ok()
+                    reserve_served_with(me, &v, None, false).is_ok()
                 })
             })
             .collect();
         let took = tries.into_iter().map(|t| t.join().unwrap()).filter(|ok| *ok).count();
         assert_eq!(took, 2, "only the room there is");
         assert_eq!(served_notes().unwrap(), 3);
-        assert_eq!(reserve_served_with(me, &v, 3, false).unwrap_err(), chain::LEDGER_FULL, "pending releases fill the books");
+        assert_eq!(reserve_served_with(me, &v, None, false).unwrap_err(), chain::LEDGER_FULL, "pending releases fill the books");
         assert!(chain::may_take_paid_lines_with(false).is_err(), "and the early check counts them too");
         // The line of a body served comes later: it takes its note and is kept, full or not, and the count is unchanged.
         chain::owe(owed_line(&v, 3, 7), || take_served(me, v.payer, v.agent, v.entry_id)).unwrap();
         assert_eq!(served_notes().unwrap(), 2);
         assert_eq!(chain::held_lines_now().unwrap(), chain::MAX_HELD_LINES);
-        assert!(reserve_served_with(me, &v, 3, false).is_err(), "still full");
+        assert!(reserve_served_with(me, &v, None, false).is_err(), "still full");
         // A line with no note is never kept.
         assert!(chain::owe(owed_line(&v, 3, 8), || take_served(Address::repeat_byte(0x0b), v.payer, v.agent, v.entry_id)).is_err());
         // Where a witness can settle lines, the books drain, and nothing is held back.
-        assert!(reserve_served_with(me, &v, 3, true).is_ok());
+        assert!(reserve_served_with(me, &v, None, true).is_ok());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// R7-CHAIN-2: the note of a body released is the evidence its line is kept against, so it outlives any epoch the
+    /// one RPC claims: a release made while that RPC says the chain is far ahead drops no note, the payer's line is
+    /// still kept and claimable, and only a witnessed epoch past the note's window lets it go.
+    #[test]
+    fn a_far_future_epoch_on_one_rpc_erases_no_served_note() {
+        let _home = crate::store::scratch_home("served-future");
+        let d = domain(5042, Address::repeat_byte(1));
+        let v = signed(&d);
+        let me = Address::repeat_byte(0x0a);
+        std::fs::create_dir_all(chain::dir()).unwrap();
+        reserve_served_with(me, &v, None, false).unwrap();
+        // Another release while the one RPC says epoch 1,000,000: no witnessed epoch, so nothing is pruned.
+        let mut later = v.clone();
+        later.entry_id = FixedBytes::repeat_byte(9);
+        reserve_served_with(me, &later, None, false).unwrap();
+        assert_eq!(served_notes().unwrap(), 2, "the first note is kept");
+        chain::owe(owed_line(&v, v.epoch, 1), || take_served(me, v.payer, v.agent, v.entry_id)).unwrap();
+        assert_eq!(chain::owed_of(v.payer).len(), 1, "and its line is kept to claim");
+        // A witness reads the chain past the other note's window: that one goes.
+        reserve_served_with(me, &v, Some(v.epoch + 2), false).unwrap();
+        assert!(!take_served(me, later.payer, later.agent, later.entry_id), "dropped by a witnessed epoch");
+        assert!(!past_by_witness(v.epoch, None) && !past_by_witness(v.epoch, Some(v.epoch + 1)) && past_by_witness(v.epoch, Some(v.epoch + 2)));
     }
 
     /// A refusal ends with its epochs, and early only when it named a line and that line was paid.

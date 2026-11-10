@@ -1781,9 +1781,9 @@ async fn pays_and_claims(decimals: u8) {
     assert!(crate::network::accept_receipt(&chain, &server, &paid).await.is_err(), "a line for a body the node never served");
     let body = format!("sha256:{}", "ab".repeat(32));
     let fetch = crate::network::sign_body_voucher(&keys, 0, &domain(&d), owner_address(&keys).unwrap(), test_entry("route-r"), &body, d.fee_units(0.25), epoch).unwrap();
-    crate::network::reserve_served(owner_address(&keys).unwrap(), &fetch, epoch).unwrap();
+    crate::network::reserve_served(owner_address(&keys).unwrap(), &fetch).unwrap();
     assert!(crate::network::accept_receipt(&chain, &server, &paid).await.is_err(), "another node served that body");
-    crate::network::reserve_served(s_addr, &fetch, epoch).unwrap();
+    crate::network::reserve_served(s_addr, &fetch).unwrap();
     crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
     crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
     claim_owed(&chain, &server, ClaimWhen::Now).await.unwrap().expect("the served call is claimed");
