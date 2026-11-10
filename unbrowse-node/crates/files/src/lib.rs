@@ -370,6 +370,8 @@ pub const SENDING: Format = items("sending", "<chain>/sending.json");
 pub const GAS_SPENT: Format = fields("gas-spent", "<chain>/gas-spent.json");
 /// Allowances the node set and couldn't confirm taken back, retried before any other approval (`app/src/chain/wallet.rs`).
 /// What the watchtower spent of its own gas claiming each payer's lines this epoch (`app/src/watchtower.rs`).
+/// The finalized heads the node has linked itself, header by header (`app/src/anchor.rs`).
+pub const HEADER_CHAIN: Format = fields("header-chain", "<chain>/headers.json");
 pub const TOWER_GAS: Format = fields("tower-gas", "<chain>/tower-gas.json");
 pub const ALLOWANCE_RESETS: Format = items("allowance-resets", "<chain>/allowance-resets.json");
 /// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
@@ -446,6 +448,7 @@ pub const ALL: &[&Format] = &[
     &GAS_SPENT,
     &ALLOWANCE_RESETS,
     &TOWER_GAS,
+    &HEADER_CHAIN,
     &WITNESS,
     &BOUNTY_AUTO,
     &HANDED,
