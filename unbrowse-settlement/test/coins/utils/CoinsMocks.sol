@@ -5,18 +5,30 @@ import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ICoinGraduation, ICoinSettlement} from "../../../src/coins/ICoins.sol";
 
-/// @notice Settlement as the coins read it: entries with a contributor and a live flag, controllers and an epoch.
+/// @notice Settlement as the coins read it: entries with a contributor, a site and a live flag, controllers and an
+///         epoch (by block, or by timestamp once `setEpochSeconds` is called, as the Quint model counts days).
 contract MockSettlement is ICoinSettlement {
     struct E {
         address contributor;
         bool live;
+        bytes32 site;
     }
 
     mapping(bytes32 => E) private _entries;
     mapping(address => address) private _root;
+    uint256 public epochSeconds;
 
     function setEntry(bytes32 entryId, address contributor, bool live) external {
-        _entries[entryId] = E(contributor, live);
+        bytes32 site = _entries[entryId].site;
+        _entries[entryId] = E(contributor, live, site == bytes32(0) ? keccak256("site") : site);
+    }
+
+    function setSite(bytes32 entryId, bytes32 site) external {
+        _entries[entryId].site = site;
+    }
+
+    function setEpochSeconds(uint256 s) external {
+        epochSeconds = s;
     }
 
     function join(address who, address root) external {
@@ -25,7 +37,7 @@ contract MockSettlement is ICoinSettlement {
 
     function entry(bytes32 entryId) external view returns (address, bytes32, uint256, bool) {
         E memory e = _entries[entryId];
-        return (e.contributor, keccak256("site"), 100, e.live);
+        return (e.contributor, e.site, 100, e.live);
     }
 
     function controllerOf(address who) external view returns (address) {
@@ -34,8 +46,12 @@ contract MockSettlement is ICoinSettlement {
     }
 
     function epoch() external view returns (uint64) {
-        return uint64(block.number / 7200);
+        return epochSeconds == 0 ? uint64(block.number / 7200) : uint64(block.timestamp / epochSeconds);
     }
+}
+
+interface IStakesLike {
+    function addPoolFees(address coin, uint256 unb, uint256 coins) external;
 }
 
 interface IRouteCoinsLike {
@@ -97,6 +113,13 @@ contract MockGraduation is ICoinGraduation {
     }
 
     function collectFees(address) external {}
+
+    /// @dev Stands in for collected pool fees: approves CoinStakes and calls `addPoolFees`, as CoinGraduation will.
+    function payFees(address stakes, address coin, uint256 unbAmount, uint256 coinAmount) external {
+        unb.approve(stakes, unbAmount);
+        IERC20(coin).approve(stakes, coinAmount);
+        IStakesLike(stakes).addPoolFees(coin, unbAmount, coinAmount);
+    }
 
     function priceOf(address coin) public view returns (uint256) {
         return seededUnb[coin] * 1e18 / seededCoins[coin];

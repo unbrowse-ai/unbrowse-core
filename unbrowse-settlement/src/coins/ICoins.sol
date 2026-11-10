@@ -150,6 +150,10 @@ interface IRouteCoins {
     ///         `Bought`/`Sold`. Zero before launch.
     function observe(address coin) external view returns (uint256 cumulative);
 
+    /// @notice The timestamp of the curve's last trade (its launch if none since). The price has not moved since, so a
+    ///         time-weighted price over any window that starts after it is `priceOf`. `CoinFetch` reads it.
+    function lastTradeAt(address coin) external view returns (uint64);
+
     /// @notice Trade fees accrued to `recipient` and not yet withdrawn.
     function feesOf(address recipient) external view returns (uint256);
 
@@ -193,16 +197,18 @@ interface ICoinGraduation {
     function observe(address coin) external view returns (uint256 cumulative);
 }
 
-/// @title Staked coins, checks and holders' earnings (`coin.stake`, `coin.check`, `coin.holders-share`, `coin.claims`)
-/// @notice A wallet's stake in a coin is kept in lots, one per exit delay the wallet chose (`rank.exit-delay`). Each lot
-///         unlocks after its own delay; coins staked for a wallet by the fetch or a bounty go into the lot of the
-///         wallet's own fetch delay and never lengthen another lot. Within a lot, coins staked this epoch wait as
-///         `pending` and earn from the next epoch (`coin.stake`); lots with the same delay and earning epoch are one,
-///         so a wallet has at most `MAX_LOTS` per coin. Nothing takes coins, UNB or USDC from a wallet except at that
-///         wallet's own call: there is no slashing, bond, court or reward for a report (`fraud.none`, `bond.none`).
+/// @title Staked coins, checks and holders' earnings (`coin.stake`, `coin.check`, `coin.holders-share`, `coin.claims`,
+///        `rank.exit-delay`, `rank.counted-stake`)
+/// @notice A wallet's stake in a coin is kept in lots, one per exit delay the wallet chose (`rank.exit-delay`), at most
+///         `MAX_LOTS` per coin. Each lot unlocks after its own delay. Coins the fetch or a bounty stakes for a wallet go
+///         into the lot of the wallet's own fetch delay, so they never lengthen or re-lock a lot the holder chose.
+///         Coins staked this epoch are `pending` and earn from the next epoch (`coin.stake`). Earnings accrue through
+///         one running sum per coin (and per currency) over the fixed supply, which holders pull (`coin.claims`).
+///         Nothing takes coins, UNB or USDC from a wallet except at that wallet's own call: there is no slashing, bond,
+///         court or reward for a report (`fraud.none`, `bond.none`).
 interface ICoinStakes {
-    /// @notice A wallet's lot in one coin: its exit delay, coins earning now, coins earning from `pendingFrom`, and
-    ///         coins asked back, returned at `readyAt`.
+    /// @notice A wallet's lot in one coin: its exit delay, coins earning now, coins staked this epoch and earning from
+    ///         `pendingFrom`, and coins asked back, returned at `readyAt`.
     struct Lot {
         uint64 delay;
         uint256 earning;
@@ -222,46 +228,46 @@ interface ICoinStakes {
     event PoolFeesAdded(address indexed coin, uint256 unb, uint256 coins);
     event Claimed(address indexed coin, address indexed wallet, uint256 usdc, uint256 unb, uint256 coins);
 
-    /// @notice `coin.stake`: stakes `amount` of the caller's coins in its lot of exit `delay`.
+    /// @notice `coin.stake`: stakes `amount` of the caller's coins in its lot of exit `delay` (seconds).
     function stake(address coin, uint256 amount, uint64 delay) external;
 
     /// @notice `coin.fetch-stakes`, `coin.bounty-launch`: the fetch or bounty contract stakes `amount` coins it holds
-    ///         for `wallet`, in `wallet`'s fetch-delay lot. Only those two contracts. Returns false, sending the coins
-    ///         to `wallet` unstaked, when the wallet's lots are full, so a fetch never reverts on it.
+    ///         for `wallet`, in `wallet`'s fetch-delay lot. Only those two contracts. When the wallet already has
+    ///         `MAX_LOTS` other lots it sends the coins to `wallet` unstaked and returns false, so a fetch never fails on
+    ///         it.
     function stakeFor(address coin, address wallet, uint256 amount) external returns (bool staked);
 
-    /// @notice The exit delay a fetch's or a grant's stake for the caller uses (`coin.fetch-stakes`: "the exit delay
-    ///         the payer's client names"); `route_coin.unstake_delay` until set.
+    /// @notice The exit delay a fetch's or a bounty's stake for the caller uses (`coin.fetch-stakes`: "the exit delay
+    ///         the payer's client names"); `DEFAULT_DELAY` (`route_coin.unstake_delay`) until set.
     function setFetchDelay(uint64 delay) external;
 
-    /// @notice `coin.stake`, `rank.exit-delay`: asks `amount` back from the caller's lot of `delay`, newest coins
-    ///         first. They stop earning at once and return after that lot's delay. Asking again restarts that lot's
-    ///         clock only.
+    /// @notice `coin.stake`, `rank.exit-delay`: asks `amount` back from the caller's lot of `delay`, newest coins first.
+    ///         They stop earning at once and return after that lot's delay. Asking again restarts that lot's clock only.
     function requestUnstake(address coin, uint64 delay, uint256 amount) external;
 
     /// @notice Returns the caller's coins asked back from its lot of `delay`, once ready.
     function withdraw(address coin, uint64 delay) external returns (uint256 amount);
 
-    /// @notice `coin.check`, R4.33: Settlement reports a counting line on `entryId` paid by `payer` and served by
-    ///         `server`. The payer is checked when `server` is another identity (`controllerOf`); the server is checked
-    ///         when its own listing of the entry served and `payer` is another identity. Once per wallet and entry,
-    ///         never lapsing. Only Settlement.
-    function check(bytes32 entryId, address payer, address server) external;
-
-    /// @notice `rank.counted-stake`: Settlement records whether `payer`'s claimed paid line of `epoch` on `entryId`
-    ///         passed; an earlier epoch never overwrites a later one. Only Settlement.
-    function noteLine(bytes32 entryId, address payer, uint64 epoch, bool passed) external;
+    /// @notice Settlement's hook for every claimed line on `entryId` paid by `payer` and served by `server`, of the
+    ///         voucher's `epoch`. Only Settlement.
+    ///         - `rank.counted-stake`: a counting passed line sets the payer's latest-passed flag, a failed line clears
+    ///           it; a line of an earlier epoch than the one recorded changes nothing.
+    ///         - `coin.check`, R4.33: a counting passed line served by another identity (`controllerOf`) checks the
+    ///           payer, and checks the server when the server is the entry's credited contributor. Once per wallet and
+    ///           entry, never lapsing.
+    function noteLine(bytes32 entryId, address payer, address server, uint64 epoch, bool passed, bool counting) external;
 
     /// @notice A wallet marks its own latest call on `entryId` failed. It changes only the caller's own flag.
     function reportFailed(bytes32 entryId) external;
 
-    /// @notice `coin.fetch-pays`: of `routeShare` USDC, takes from the caller the part of the staked, checked coins
-    ///         that earn this epoch (their share of the fixed supply), adds it to the coin's running sum, and returns
-    ///         it. The caller buys with the rest. The caller's own money only.
+    /// @notice `coin.fetch-pays`: of `routeShare` USDC, takes from the caller the part of the staked, checked coins that
+    ///         earn this epoch (`⌊routeShare · earning / SUPPLY⌋`) and adds it to the coin's running sum. The caller
+    ///         buys with the rest. The caller's own money only.
     function payHolders(address coin, uint256 routeShare) external returns (uint256 toHolders);
 
     /// @notice `coin.graduate`: the graduation contract adds a pool's collected fees for the coin's staked, checked
-    ///         holders. Only the graduation contract.
+    ///         holders, pulled from it (approve first). With nobody earning, they wait and are shared on a later call.
+    ///         Only the graduation contract.
     function addPoolFees(address coin, uint256 unb, uint256 coins) external;
 
     /// @notice `coin.claims`: pays the caller what its stake in `coin` has earned. Never loops over holders.
@@ -271,9 +277,15 @@ interface ICoinStakes {
     function lotsOf(address coin, address wallet) external view returns (Lot[] memory);
     function checked(bytes32 entryId, address wallet) external view returns (bool);
     function latestPassed(bytes32 entryId, address wallet) external view returns (bool passed, uint64 epoch);
+    /// @notice Coins staked in `coin` and not asked back, by anyone, checked or not.
     function totalStaked(address coin) external view returns (uint256);
+    /// @notice Staked, checked coins of `coin` that earn this epoch: what `payHolders` pays over.
+    function earningOf(address coin) external view returns (uint256);
     function owedOf(address coin, address wallet) external view returns (uint256 usdc, uint256 unb, uint256 coins);
     function fetchDelayOf(address wallet) external view returns (uint64);
+    function DEFAULT_DELAY() external view returns (uint64);
+    function MAX_LOTS() external view returns (uint256);
+    function FETCH() external view returns (address);
 }
 
 /// @title What a claimed line pays the route (`coin.fetch-pays`, `coin.fetch-buys`, `coin.fetch-stakes`, `coin.split`)
@@ -285,14 +297,18 @@ interface ICoinFetch {
     event ContributorPaid(address indexed contributor, uint256 usdc);
 
     /// @notice Settlement has sent `usdc`, the route's share of a claimed line, and calls this. It pays earlier stake
-    ///         (`ICoinStakes.payHolders`), swaps the rest to UNB on the steady quote (`IUnbPool.steadyQuoteUnbOut`),
-    ///         buys the coin and stakes it for `payer`. A swap or buy that can't run now parks the USDC for
-    ///         (coin, payer) and never reverts the claim (brief Q8). An entry with no coin, or a part too small to buy,
-    ///         is owed to the credited contributor (`coin.split`). Only Settlement.
+    ///         (`ICoinStakes.payHolders`), then swaps the rest to UNB on the pool's steady quote and buys the coin for
+    ///         `payer`, staked for it. A swap or buy that can't run now parks the USDC for (coin, payer); an entry with
+    ///         no coin, or a part too small to buy anything, is owed to the credited contributor (`coin.split`). It never
+    ///         reverts on a pool's or a curve's state; it reverts `LowGas` when the claim can't give the buy its gas.
+    ///         Only Settlement.
     function onLine(bytes32 entryId, address payer, uint256 usdc) external;
 
-    /// @notice Anyone completes a parked buy for `payer`, ending staked for it.
+    /// @notice Anyone completes a parked buy for `payer`, ending staked for `payer`; the caller gets nothing.
     function completeBuy(address coin, address payer) external returns (uint256 coins);
+
+    /// @notice Anyone records the coin's time-weighted price anchor, which the fetch's drift bound reads.
+    function poke(address coin) external;
 
     /// @notice A credited contributor takes what `coin.split`'s fallback owes it (pull).
     function withdraw() external returns (uint256 usdc);
@@ -303,13 +319,19 @@ interface ICoinFetch {
 
 /// @title Bounties as limit orders (`coin.bounty-launch`, `-confirm`, `-by-use`, `-limit`, `-no-slicing`)
 interface ICoinBounties {
+    /// @notice A bounty. `amount` is the UNB it still holds for buying; after its deadline, `reserved` of it is set aside
+    ///         for release by use over `useUsdc`, the USDC its site's counting lines paid while it was open.
     struct Bounty {
         address poster;
         bytes32 site; // the domain hash Settlement's `entry` names (`open.coin-bounty-site`)
-        uint256 amount; // UNB not yet spent or refunded
+        uint256 amount;
         uint256 limitPrice; // most paid per coin, fees and tax included, UNB per coin × 1e18; zero: market
         uint64 postedAt;
         uint64 deadline;
+        bool confirmed;
+        bool settled;
+        uint256 reserved;
+        uint256 useUsdc;
     }
 
     event Posted(
@@ -321,28 +343,37 @@ interface ICoinBounties {
         uint64 deadline
     );
     event Released(uint256 indexed id, bytes32 indexed entryId, bool byUse, uint256 unbSpent, uint256 coins);
-    event Refunded(uint256 indexed id, uint256 amount);
+    event Settled(uint256 indexed id, uint256 useUsdc, uint256 reserved);
+    event Refunded(uint256 indexed id, address indexed poster, uint256 amount);
 
     /// @notice `coin.bounty-launch`, `coin.bounty-limit`: posts `amount` of the caller's UNB for `site`.
     function post(bytes32 site, uint256 amount, uint256 limitPrice, uint64 deadline) external returns (uint256 id);
 
     /// @notice `coin.bounty-confirm`: the poster releases bounty `id` to `entryId` once its own paid call on it has
     ///         been claimed as a counting line after posting. Launches the coin or buys at market up to the limit, at
-    ///         once (`coin.bounty-no-slicing`); half the coins staked for the credited contributor, half for the poster
-    ///         (`route_coin.bounty_lister_share`), both checked. `deadline` bounds when the buy may run (CL-03); the
-    ///         limit is its least.
+    ///         once (`coin.bounty-no-slicing`); `route_coin.bounty_lister_share` of the coins is staked for the credited
+    ///         contributor and the rest for the poster. What does not fill is the poster's to take back. `deadline`
+    ///         bounds when the buy may run (CL-03); the limit is its least.
     function confirm(uint256 id, bytes32 entryId, uint256 deadline) external;
 
     /// @notice `coin.bounty-by-use`, R4.33: Settlement reports a counting line on `entryId`, paid by `payer`, of `usdc`.
     ///         Only lines whose payer is another identity than the entry's contributor (`controllerOf`) count.
     function onCountingLine(bytes32 entryId, address payer, uint256 usdc) external;
 
-    /// @notice `coin.bounty-by-use`: after the deadline anyone releases `entryId`'s share of bounty `id`, in proportion
-    ///         to the USDC its counting lines paid since posting, at most `route_coin.bounty_use_cap` of that USDC.
-    function releaseByUse(uint256 id, bytes32 entryId) external;
+    /// @notice After the deadline anyone fixes what an unconfirmed bounty releases by use: at most
+    ///         `route_coin.bounty_use_cap` of the USDC its site's counting lines paid, in UNB at the pool's steady quote,
+    ///         and never more than the bounty. The rest becomes the poster's to take back.
+    function settle(uint256 id) external;
 
-    /// @notice After the deadline the poster takes back what was not released (pull).
+    /// @notice `coin.bounty-by-use`: after `settle`, anyone releases `entryId`'s share of bounty `id`, in proportion to
+    ///         the USDC its counting lines paid while the bounty was open. Once per entry. What does not fill at the
+    ///         limit is the poster's.
+    function releaseByUse(uint256 id, bytes32 entryId) external returns (uint256 coins);
+
+    /// @notice The poster takes back what is its own: what a confirmation did not fill, and after settlement what
+    ///         nobody's use reserved (pull).
     function refund(uint256 id) external returns (uint256 amount);
 
     function bountyOf(uint256 id) external view returns (Bounty memory);
+    function refundableOf(uint256 id) external view returns (uint256);
 }

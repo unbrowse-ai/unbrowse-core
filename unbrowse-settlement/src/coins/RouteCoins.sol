@@ -276,6 +276,11 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     }
 
     /// @inheritdoc IRouteCoins
+    function lastTradeAt(address coin) external view returns (uint64) {
+        return _curves[coin].observedAt;
+    }
+
+    /// @inheritdoc IRouteCoins
     function observe(address coin) external view returns (uint256) {
         Curve storage c = _curves[coin];
         if (c.state == CoinState.Graduated) return c.cumulative + GRADUATION.observe(coin);
