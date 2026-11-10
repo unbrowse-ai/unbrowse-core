@@ -143,6 +143,21 @@ export function trustedRoot(releaseKey, roots, now, offline = {}) {
   return root;
 }
 
+/** Keep the legacy transition root and the new binary's built-in root identical. */
+export function checkPublishedRoot2(roots, releaseKey, offline) {
+  const file = join(roots, "2.root.json");
+  const hasOffline = [offline.root, offline.targets, offline.timestamp].some((keys) => keys?.length);
+  const hasFile = existsSync(file) && readFileSync(file, "utf8").trim().length > 0;
+  if (!hasOffline && !hasFile) return false;
+  if (!hasOffline || !hasFile) throw new Error("offline root keys and root/2.root.json must be filled together");
+  const published = JSON.parse(readFileSync(file, "utf8")).signed;
+  const expected = builtinRoot(releaseKey, offline);
+  if (published?._type !== "root" || published.version !== 2 || canonical(published.roles) !== canonical(expected.roles)) {
+    throw new Error("root/2.root.json roles do not exactly match the built-in offline root roles");
+  }
+  return true;
+}
+
 /** What to tell the owner of a root near its end, else null. An expired root fails every node's check, and signing the
  *  next takes the offline keys. The root built in has no expiry. */
 export function rootNotice(root, now) {
@@ -379,6 +394,7 @@ export async function main(argv) {
   if (command === "root-check") {
     // From 0, so a root already expired reaches the notice rather than trustedRoot's refusal.
     const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+    checkPublishedRoot2(roots, releaseKey, offline);
     const root = trustedRoot(releaseKey, roots, 0, offline);
     const notice = rootNotice(root, now);
     if (notice) {
