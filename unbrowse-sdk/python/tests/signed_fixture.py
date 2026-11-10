@@ -21,8 +21,8 @@ def body_hash(b):
     return hashlib.sha256(b).hexdigest()
 
 
-def request_mac(token, method, target, body, at, nonce):
-    return _mac(token, ("unbrowse/request/v1", method.upper(), target, body_hash(body), str(at), nonce))
+def request_mac(token, method, authority, target, body, at, nonce):
+    return _mac(token, ("unbrowse/request/v2", method.upper(), authority.lower(), target, body_hash(body), str(at), nonce))
 
 
 def reply_mac(token, status, hashed, nonce):
@@ -127,7 +127,7 @@ class Signing:
             token is not None
             and nonce not in Signing._seen
             and abs(time.time() - float(at or 0)) <= 60
-            and hmac.compare_digest(request_mac(token, self.command, self.path, body, at, nonce), sig or "")
+            and hmac.compare_digest(request_mac(token, self.command, self.headers.get("host") or "", self.path, body, at, nonce), sig or "")
         )
         if not good:
             self.send_response(401)

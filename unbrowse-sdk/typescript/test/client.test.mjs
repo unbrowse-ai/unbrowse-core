@@ -671,7 +671,42 @@ test("the signatures are the node's own formula (unbrowse_core::signed)", async 
   const t = "unb_000000000000000000000000000000000000000000000000";
   const n = "00112233445566778899aabbccddeeff";
   const enc = new TextEncoder();
-  assert.equal(await requestMac(t, "post", "/v1/do?x=1", enc.encode('{"goal":"g"}'), 1700000000, n), "c53f2772abecdc66ce6f5a06a0daa76835cd07be70669fa447188b9e93472784");
+  assert.equal(await requestMac(t, "post", "127.0.0.1:7788", "/v1/do?x=1", enc.encode('{"goal":"g"}'), 1700000000, n), "cdcc36e12c9a4077bb5da315826c623c3c3ca50927b0c6bc4b795ba45c03b767");
   assert.equal(await replyMac(t, 200, await bodyHash(enc.encode("{}")), n), "e10b3b799411ad8e80d1811eabe612c092eabc800287749a5f2afbb03b3cb35d");
   assert.equal(await eventMac(t, n, 0, "walk", "{}"), "b6f79d64e0d4bfc35cb04732c0d84ede9d24e945ea2af522a67f11b15128b3fa");
+});
+
+/**
+ * A listener that relays the proof to the real node and answers the signed call with a redirect gets nothing sent on:
+ * the client follows no redirect, for the proof or the call, so neither the second address nor anything there hears the
+ * request, its body or its signature.
+ */
+test("a redirect never carries a signed request to another address", async () => {
+  const heard = [];
+  const second = http.createServer((req, res) => {
+    heard.push(req.url);
+    res.end("{}");
+  });
+  await new Promise((r) => second.listen(0, "127.0.0.1", r));
+  const elsewhere = `http://127.0.0.1:${second.address().port}`;
+  for (const status of [307, 308]) {
+    for (const what of ["call", "proof"]) {
+      const relay = http.createServer((req, res) => {
+        const port = relay.address().port;
+        const proof = proofAnswer(req.url, port, { agents: [TOKEN] });
+        if (proof && what === "call") return res.end(JSON.stringify(proof));
+        res.writeHead(status, { location: `${elsewhere}${req.url}` });
+        res.end();
+      });
+      await new Promise((r) => relay.listen(0, "127.0.0.1", r));
+      try {
+        const client = new UnbrowseNode({ token: TOKEN, baseUrl: `http://127.0.0.1:${relay.address().port}` });
+        await assert.rejects(client.do("buy the thing", { inputs: { card: "4242" } }), `a ${status} on the ${what} is never followed`);
+      } finally {
+        relay.close();
+      }
+    }
+  }
+  assert.deepEqual(heard, [], "the second address heard nothing");
+  second.close();
 });
