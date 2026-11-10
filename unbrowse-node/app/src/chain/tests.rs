@@ -2123,8 +2123,11 @@ async fn a_new_deployment_inherits_nothing_from_the_last() {
     assert!(crate::autobounty::load(me).unwrap().reports.is_empty(), "no word on a report this deployment never showed");
     assert!(receipts(0, epoch).unwrap().is_empty(), "no line of the old contracts in the sums");
     assert!(dir().join("deployer.key").exists() && dir().join("state.json").exists(), "the chain's own files stay");
-    let aside = std::fs::read_dir(dir()).unwrap().flatten().find(|f| f.file_name().to_string_lossy().starts_with("before-")).expect("the old files are kept");
-    assert!(aside.path().join(memory.file_name().unwrap()).exists(), "set aside, not lost");
+    // The deployment before this one's files are set aside, not lost: in the folder named for its Settlement (a first
+    // start may set aside an unrecorded folder too, of what the deploy's own writes left before it was recorded).
+    let aside = std::fs::read_dir(dir()).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with(&format!("before-{:#x}", old.settlement))).collect::<Vec<_>>();
+    assert_eq!(aside.len(), 1, "the old deployment's files are kept, once");
+    assert!(aside[0].path().join(memory.file_name().unwrap()).exists(), "set aside, not lost");
 
     // Starting again on the same deployment moves nothing.
     add_receipt(0, epoch, "route-a", 0.01, true, 0.0, 100.0, 1_000.0).unwrap();

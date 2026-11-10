@@ -489,11 +489,21 @@ Arc's gas. Nobody is sent USDC to spend.
   from one of them. Nothing lands, nothing is let go and no gas is given back without both; a write whose fate can't be
   proven stays kept until a proof comes or the owner lets it go in their own dialog. Every answer a proof reads is
   bounded in size before it is decoded.
-  - **One RPC on a chain reached over the network signs nothing.** Until the owner names a second, independent RPC of
-    the same chain (`check_rpc`), the node signs no write there (`rpc::may_write`) and says so once; a chain on this
-    machine (the devnet, a node of the owner's own) needs none. With a second RPC, the chain ID, every finalized head
-    the node takes, every proven block's hash, and the balances and allowances its writes are judged by are read there
-    too, and any disagreement stops every write until the node restarts.
+  - **A second RPC (`check_rpc`).** With one named, the chain ID, every finalized head the node takes, every proven
+    block's hash, and the balances and allowances its writes are judged by are read there too, and any disagreement
+    stops every write until the node restarts. A write is signed only once the node has followed the chain to its
+    finalized head on that very call with the second RPC standing behind it: a second RPC behind, or not answering,
+    and every write waits, and the owner is told (`rpc::followed_now`). Code can't prove two operators independent: a
+    second RPC under the first's registrable domain, or resolving to any address the first resolves to (another port of
+    the same host, a DNS alias), is refused (`rpc::independent`), and whether the two that remain are really run by
+    different operators is the owner's judgement.
+  - **With one RPC on a chain reached over the network**, the node holds back every write that must not go twice
+    (deposits, stakes, bounty posts, its registration, USDC sends) and gives back no gas it set aside, since whether
+    such a write landed decides whether it is signed again (`rpc::Signs::Once`); it says so once, in its health, and in
+    its chain status (`second_rpc`, `held_back`). Ordinary writes (claims, fees, listing roots, grants, withdrawals,
+    allowances: each harmless made again, or capped by its contract) still go, each proven against the chain the node
+    follows through that one RPC: no weaker than before the node proved anything, when it took that RPC's receipts on
+    its word. A chain on this machine (the devnet, a node of the owner's own) needs no second RPC.
   - **Two RPCs that lie together.** Two RPCs run by one party, or both taken over, from the node's first look on, can
     show the node a chain of their own making. On it they can make a once-only write look landed (the node then sends
     nothing more for it: a delay, never a loss), or look reverted, and the node would sign it again while they hold the
