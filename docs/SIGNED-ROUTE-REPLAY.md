@@ -119,12 +119,16 @@ replay has to keep — not a set of headers to copy.
      The page's code is the site's, and adversarial: it runs **confined**, each layer
      denying on its own. The child process runs under the runtime's permission model
      (no file past the run's own folder, no write, no process, no worker), under the
-     OS sandbox where there is one (a deny-by-default profile on macOS; a network
-     namespace, or a filter refusing internet sockets, on Linux), with an empty
-     environment, a fresh private folder (0700, files 0600, removed after the run),
-     and wall-time, CPU and memory limits the node enforces by killing it. A runtime
-     whose layers don't hold, tried for real once, runs no page code: the step goes
-     to the browser. Inside it the page's realm holds no object of the runtime's
+     OS sandbox (a deny-by-default profile on macOS; on Linux a landlock ruleset for
+     files and a seccomp filter refusing every socket and every new process), with an
+     empty environment, a fresh private folder (0700, files 0600, removed after the
+     run), and wall-time, CPU and memory limits the node enforces by killing it. Each
+     layer is shown to deny by itself before any page code runs: the probe tries a
+     file outside the run, the owner's home, a write anywhere, a process, a TCP, Unix
+     and (Linux) abstract socket, and on macOS a mach service lookup, under the OS
+     layer with the runtime's model off and under the runtime's model with the OS
+     layer off. A platform where a layer can't be shown to hold alone (Windows has no
+     OS layer) runs no page code: the step goes to the browser. Inside it the page's realm holds no object of the runtime's
      (the shim and the platform it offers are made in that realm), so no
      constructor, error or stack frame leads back to the process. Its only way out
      is a line to the node, which fetches for it only the page's own site, over

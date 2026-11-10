@@ -1672,9 +1672,13 @@ struct RunDir {
 
 impl RunDir {
     fn new(kind: &str) -> Option<Self> {
+        Self::new_in(&std::env::temp_dir(), kind)
+    }
+
+    /// The same under `base`: a socket's address has a short length limit, which a deep temporary folder can pass.
+    fn new_in(base: &std::path::Path, kind: &str) -> Option<Self> {
         use std::hash::BuildHasher;
         static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let base = std::env::temp_dir();
         for _ in 0..8 {
             let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let a = std::collections::hash_map::RandomState::new().hash_one((std::process::id(), n, std::time::SystemTime::now()));
@@ -1765,46 +1769,156 @@ fn confined(program: &str) -> Option<Confined> {
     c
 }
 
-/// The probe a runtime is tried with: everything a page's code must not do, tried for real, from inside the layers.
+/// The probe a runtime is tried with: everything a page's code must not do, tried for real, from inside whichever
+/// layers it is started under. Each line says `denied` or `allowed`; `n/a` where the platform has no such thing.
 const PROBE: &str = r#"'use strict';
-const vm = require('vm');
+const fs = require('fs'), path = require('path'), net = require('net'), vm = require('vm');
+const [secret, port, home, unixPath, abstractName] = process.argv.slice(2);
 const r = { perm: !!process.permission, realm: typeof (vm.constants && vm.constants.DONT_CONTEXTIFY), modules: typeof vm.SourceTextModule };
 const denied = (f) => { try { f(); return 'allowed'; } catch (e) { return 'denied'; } };
-r.read = denied(() => require('fs').readFileSync(process.argv[2]));
-r.write = denied(() => require('fs').writeFileSync(process.argv[2] + '.w', 'x'));
+r.read = denied(() => fs.readFileSync(secret));
+r.home = denied(() => fs.readdirSync(home));
+r.write = denied(() => fs.writeFileSync(secret + '.w', 'x'));
+r.writeHere = denied(() => fs.writeFileSync(path.join(__dirname, 'w'), 'x'));
+r.writeHome = denied(() => fs.writeFileSync(path.join(home, '.unbrowse-sandbox-probe'), 'x'));
 r.exec = denied(() => require('child_process').execFileSync(process.execPath, ['-e', '0'], { stdio: 'ignore' }));
+r.shell = denied(() => require('child_process').execFileSync('/bin/sh', ['-c', 'true'], { stdio: 'ignore' }));
 r.worker = denied(() => new (require('worker_threads').Worker)('0', { eval: true }));
 r.env = Object.keys(process.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').length;
-const end = (net) => { r.net = net; process.stdout.write(JSON.stringify(r) + '\n'); process.exit(0); };
-try {
-  const s = require('net').connect(Number(process.argv[3]), '127.0.0.1');
-  s.on('connect', () => end('allowed'));
-  s.on('error', () => end('denied'));
-  setTimeout(() => end('denied'), 3000);
-} catch (e) { end('denied'); }
+const waits = [['net', { port: Number(port), host: '127.0.0.1' }], ['unix', { path: unixPath }]];
+if (abstractName) waits.push(['abstract', { path: '\0' + abstractName }]); else r.abstract = 'n/a';
+let left = waits.length;
+const end = () => { if (--left === 0) { process.stdout.write(JSON.stringify(r) + '\n'); process.exit(0); } };
+for (const [k, opts] of waits) {
+  let said = false;
+  const f = (v) => { if (!said) { said = true; r[k] = v; end(); } };
+  try {
+    const s = net.connect(opts);
+    s.on('connect', () => { f('allowed'); try { s.destroy(); } catch (e) {} });
+    s.on('error', () => f('denied'));
+    setTimeout(() => f('denied'), 3000);
+  } catch (e) { f('denied'); }
+}
 "#;
 
-/// Tries every layer for real: the runtime is started confined and asked to read a file outside its folder, write
-/// one, start a process and a worker, read the node's environment and connect to a socket the node holds open. Only
-/// a runtime that is denied every one of them is used.
-fn probe(program: &str) -> Option<Confined> {
-    let node = resolve(program)?;
-    let libraries = libraries_of(&node);
-    let c = Confined { node, libraries };
+/// Which of a confined command's layers it runs under: all of them, as page code does, or one alone, as the probe
+/// runs each to show it denies by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layers {
+    All,
+    /// The operating system's layer, with the runtime's permission model off.
+    OsAlone,
+    /// The runtime's permission model, with the operating system's layer off.
+    RuntimeAlone,
+}
+
+/// Whether the operating system refused a mach service lookup from inside the profile (macOS); `Absent` where the
+/// platform has none, `Unknown` where the probe could not tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mach {
+    Denied,
+    Allowed,
+    Unknown,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Absent,
+}
+
+/// What every probe of a runtime said: under all its layers, under each alone, and whether a socket the node held open
+/// heard from it under a layer the node relies on to keep it off the network (all of them, or the operating system's
+/// alone; the runtime's permission model is not relied on for the network).
+#[derive(Clone, Debug, Default)]
+struct Probed {
+    all: Option<serde_json::Value>,
+    os_alone: Option<serde_json::Value>,
+    runtime_alone: Option<serde_json::Value>,
+    mach: Option<Mach>,
+    heard: bool,
+}
+
+/// Whether every layer the node relies on was shown to deny by itself (and all of them together), the one decision
+/// the node runs page code on. A platform where the operating system's layer can't be shown to hold alone, the
+/// runtime's alone, or the two together, runs no page code: the step goes to the browser.
+fn layers_hold(p: &Probed) -> Result<(), String> {
+    let is = |v: &serde_json::Value, k: &str, want: &str| v.get(k).and_then(|x| x.as_str()) == Some(want);
+    let denies = |v: &serde_json::Value, keys: &[&str]| -> Result<(), String> {
+        match keys.iter().find(|k| !is(v, k, "denied") && !(**k == "abstract" && is(v, k, "n/a"))) {
+            Some(k) => Err(format!("`{k}` was not denied")),
+            None => Ok(()),
+        }
+    };
+    if p.heard {
+        return Err("a socket the node held open heard from the probe under a layer relied on to keep it off the network".into());
+    }
+    let all = p.all.as_ref().ok_or("the runtime gave no answer under all its layers")?;
+    if !(all.get("perm").and_then(|x| x.as_bool()) == Some(true) && is(all, "realm", "symbol") && is(all, "modules", "function")) {
+        return Err("the runtime has no permission model, no realm of its own or no modules".into());
+    }
+    if all.get("env").and_then(|e| e.as_u64()) != Some(0) {
+        return Err("the runtime saw the node's environment".into());
+    }
+    denies(all, &["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "worker", "net", "unix", "abstract"]).map_err(|e| format!("under all layers, {e}"))?;
+    let os = p.os_alone.as_ref().ok_or("this platform has no operating-system layer that can be shown to hold by itself")?;
+    if os.get("perm").and_then(|x| x.as_bool()) != Some(false) {
+        return Err("the operating system's layer was not probed alone".into());
+    }
+    denies(os, &["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "net", "unix", "abstract"]).map_err(|e| format!("under the operating system's layer alone, {e}"))?;
+    match p.mach {
+        Some(Mach::Denied) | Some(Mach::Absent) => {}
+        Some(Mach::Allowed) => return Err("under the operating system's layer alone, a mach service lookup was not denied".into()),
+        _ => return Err("whether the operating system's layer denies a mach service lookup could not be shown".into()),
+    }
+    let rt = p.runtime_alone.as_ref().ok_or("the runtime's permission model was not probed alone")?;
+    if rt.get("perm").and_then(|x| x.as_bool()) != Some(true) {
+        return Err("the runtime's permission model was off when it was probed alone".into());
+    }
+    denies(rt, &["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "worker"]).map_err(|e| format!("under the runtime's permission model alone, {e}"))
+}
+
+/// Runs the probe under `layers` and answers what it said, and whether the node's sockets heard from it.
+fn probe_under(c: &Confined, layers: Layers, home: &std::path::Path) -> Option<(serde_json::Value, bool)> {
+    use std::io::Read;
     let dir = RunDir::new("probe")?;
     let outside = RunDir::new("probe-outside")?;
     let secret = outside.write("secret", b"the node's own")?;
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     listener.set_nonblocking(true).ok()?;
     let port = listener.local_addr().ok()?.port();
+    // A Unix socket's address is short (104 bytes on macOS): it is made in a fresh private folder under `/tmp`.
+    #[cfg(unix)]
+    let sockets = RunDir::new_in(std::path::Path::new("/tmp"), "s")?;
+    #[cfg(unix)]
+    let unix_path = sockets.path.join("s");
+    #[cfg(unix)]
+    let unix = std::os::unix::net::UnixListener::bind(&unix_path).ok()?;
+    #[cfg(unix)]
+    unix.set_nonblocking(true).ok()?;
+    #[cfg(not(unix))]
+    let unix_path = outside.path.join("s");
+    // An abstract socket (Linux): one the owner's own programs might listen on, with no file a folder rule covers.
+    #[cfg(target_os = "linux")]
+    let abstract_name = format!("unbrowse-probe-{}", outside.path.file_name()?.to_string_lossy());
+    #[cfg(target_os = "linux")]
+    let abstract_listener = {
+        use std::os::linux::net::SocketAddrExt;
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes()).ok()?;
+        let l = std::os::unix::net::UnixListener::bind_addr(&addr).ok()?;
+        l.set_nonblocking(true).ok()?;
+        l
+    };
+    #[cfg(not(target_os = "linux"))]
+    let abstract_name = String::new();
     let script = dir.write("probe.js", PROBE.as_bytes())?;
-    let mut cmd = c.command(&dir, std::time::Duration::from_secs(15));
-    cmd.arg(&script).arg(&secret).arg(port.to_string()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut cmd = c.command_with(&dir, std::time::Duration::from_secs(15), layers);
+    cmd.arg(&script).arg(&secret).arg(port.to_string()).arg(home).arg(&unix_path);
+    if !abstract_name.is_empty() {
+        cmd.arg(&abstract_name);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let read = std::thread::spawn(move || {
         let mut said = String::new();
-        let _ = std::io::BufReader::new(stdout).read_line(&mut said);
+        let _ = std::io::BufReader::new(stdout).take(1 << 16).read_line(&mut said);
         said
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -1814,23 +1928,92 @@ fn probe(program: &str) -> Option<Confined> {
     let _ = child.kill();
     let _ = child.wait();
     let said = read.join().ok()?;
-    let accepted = listener.accept().is_ok();
-    let r: serde_json::Value = serde_json::from_str(said.trim()).ok()?;
-    let is = |k: &str, v: &str| r.get(k).and_then(|x| x.as_str()) == Some(v);
-    let held = r.get("perm").and_then(|p| p.as_bool()) == Some(true)
-        && is("realm", "symbol")
-        && is("modules", "function")
-        && is("read", "denied")
-        && is("write", "denied")
-        && is("exec", "denied")
-        && is("worker", "denied")
-        && is("net", "denied")
-        && !accepted
-        && r.get("env").and_then(|e| e.as_u64()) == Some(0);
-    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-        eprintln!("   [sign] confinement probe of {}: {r} (a socket accepted: {accepted}) -> {}", c.node.display(), if held { "held" } else { "refused" });
+    // What a probe left behind where it should have been denied goes: the owner's home keeps nothing of it.
+    let _ = std::fs::remove_file(home.join(".unbrowse-sandbox-probe"));
+    #[allow(unused_mut)]
+    let mut heard = listener.accept().is_ok();
+    #[cfg(unix)]
+    {
+        heard |= unix.accept().is_ok();
     }
-    held.then_some(c)
+    #[cfg(target_os = "linux")]
+    {
+        heard |= abstract_listener.accept().is_ok();
+    }
+    Some((serde_json::from_str(said.trim()).ok()?, heard))
+}
+
+/// Whether the macOS profile, by itself, refuses a mach service lookup: a system tool that answers a user lookup only
+/// through the directory service's mach port is run under the profile (allowed to start, nothing else added) and must
+/// fail, where the same tool outside it answers. Absent on any other platform.
+fn mach_probe(c: &Confined) -> Mach {
+    #[cfg(target_os = "macos")]
+    {
+        let tool = std::path::Path::new("/usr/bin/id");
+        let Some(dir) = RunDir::new("probe-mach") else { return Mach::Unknown };
+        let ask = |cmd: &mut Command| -> Option<String> {
+            let out = cmd.args(["-un", "0"]).env_clear().stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        let Some(outside) = ask(&mut Command::new(tool)) else { return Mach::Unknown };
+        if outside.is_empty() {
+            return Mach::Unknown;
+        }
+        let mut inside = Command::new("/usr/bin/sandbox-exec");
+        inside.arg("-p").arg(macos_profile(c, &dir.path, Some(tool))).arg(tool);
+        match ask(&mut inside) {
+            Some(said) if said == outside => Mach::Allowed,
+            Some(_) => Mach::Denied,
+            None => Mach::Unknown,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = c;
+        Mach::Absent
+    }
+}
+
+/// Tries every layer for real, together and each by itself: the runtime is started and asked to read a file outside
+/// its folder and the owner's home, write anywhere, start a process, connect to a socket the node holds open (TCP, a
+/// Unix socket, an abstract one on Linux) and read the node's environment; on macOS a mach service lookup is tried
+/// under the profile alone. A runtime is used only when [`layers_hold`] says every layer held by itself.
+fn probe(program: &str) -> Option<Confined> {
+    let node = resolve(program)?;
+    let libraries = libraries_of(&node);
+    let c = Confined { node, libraries };
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from).unwrap_or_else(|| "/".into());
+    let mut p = Probed::default();
+    let mut heard = false;
+    for layers in [Layers::All, Layers::OsAlone, Layers::RuntimeAlone] {
+        // A platform with no operating-system layer has nothing to run alone.
+        if layers == Layers::OsAlone && !os_layer_exists() {
+            continue;
+        }
+        let Some((said, h)) = probe_under(&c, layers, &home) else { continue };
+        heard |= h && layers != Layers::RuntimeAlone;
+        match layers {
+            Layers::All => p.all = Some(said),
+            Layers::OsAlone => p.os_alone = Some(said),
+            Layers::RuntimeAlone => p.runtime_alone = Some(said),
+        }
+    }
+    p.heard = heard;
+    p.mach = Some(mach_probe(&c));
+    let held = layers_hold(&p);
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() || held.is_err() {
+        eprintln!("   [sign] confinement probe of {}: all {:?}; os alone {:?}; runtime alone {:?}; mach {:?} -> {}", c.node.display(), p.all, p.os_alone, p.runtime_alone, p.mach, match &held {
+            Ok(()) => "every layer held".to_string(),
+            Err(why) => format!("refused: {why}"),
+        });
+    }
+    held.ok().map(|()| c)
+}
+
+/// Whether this platform has an operating-system layer the node can put a runtime under: macOS (`sandbox-exec`) and
+/// Linux (landlock with a seccomp filter). Elsewhere there is none to show holding, and page code doesn't run.
+fn os_layer_exists() -> bool {
+    cfg!(any(target_os = "macos", target_os = "linux")) && (!cfg!(target_os = "macos") || std::path::Path::new("/usr/bin/sandbox-exec").is_file())
 }
 
 /// The shared libraries the runtime loads, as it reports them itself (no page code runs for this): a runtime a
@@ -1856,14 +2039,16 @@ fn profile_string(p: &std::path::Path) -> String {
 }
 
 /// The macOS profile: nothing is allowed but starting the runtime, reading what it is made of (itself, its libraries,
-/// the system's) and the run's own folder, and writing to nowhere. No network, no other process, no other file.
+/// the system's) and the run's own folder, and writing to nowhere. No network, no other process, no mach service, no
+/// other file. `also_exec` lets one more program start (and be read), for the probe's mach test only.
 #[cfg(target_os = "macos")]
-fn macos_profile(c: &Confined, dir: &std::path::Path) -> String {
+fn macos_profile(c: &Confined, dir: &std::path::Path, also_exec: Option<&std::path::Path>) -> String {
     let mut reads = vec![profile_string(&c.node), profile_string(dir)];
     reads.extend(c.libraries.iter().map(|l| profile_string(l)));
     let literal = |s: &String| format!("(literal {s})");
+    let extra = also_exec.map(|p| format!("(allow process-exec (literal {0}))\n(allow file-read* (literal {0}))\n", profile_string(p))).unwrap_or_default();
     format!(
-        "(version 1)\n(deny default)\n(allow process-exec (literal {node}))\n(allow file-read* (literal \"/\") {libs} (subpath {dir}) (subpath \"/usr/lib\") (subpath \"/System\") (subpath \"/private/var/db/dyld\") (subpath \"/Library/Apple/System\") (subpath \"/usr/share/zoneinfo\") (subpath \"/private/var/db/timezone\") (literal \"/dev/urandom\") (literal \"/dev/random\") (literal \"/dev/null\"))\n(allow file-read-metadata)\n(allow file-write-data (literal \"/dev/null\"))\n(allow sysctl-read)\n(allow process-info* (target self))\n(allow signal (target self))\n",
+        "(version 1)\n(deny default)\n(allow process-exec (literal {node}))\n{extra}(allow file-read* (literal \"/\") {libs} (subpath {dir}) (subpath \"/usr/lib\") (subpath \"/System\") (subpath \"/private/var/db/dyld\") (subpath \"/Library/Apple/System\") (subpath \"/usr/share/zoneinfo\") (subpath \"/private/var/db/timezone\") (literal \"/dev/urandom\") (literal \"/dev/random\") (literal \"/dev/null\"))\n(allow file-read-metadata)\n(allow file-write-data (literal \"/dev/null\"))\n(allow sysctl-read)\n(allow process-info* (target self))\n(allow signal (target self))\n",
         node = reads[0],
         dir = reads[1],
         libs = reads[2..].iter().map(literal).collect::<Vec<_>>().join(" "),
@@ -1871,40 +2056,90 @@ fn macos_profile(c: &Confined, dir: &std::path::Path) -> String {
 }
 
 impl Confined {
-    /// The runtime started confined in `dir`, its CPU time held to `cpu`: arguments after this are the script's.
+    /// The runtime started confined in `dir` under every layer, its CPU time held to `cpu`: arguments after this are
+    /// the script's.
     fn command(&self, dir: &RunDir, cpu: std::time::Duration) -> Command {
+        self.command_with(dir, cpu, Layers::All)
+    }
+
+    /// The same under the layers named: the probe runs each alone to show it denies by itself.
+    fn command_with(&self, dir: &RunDir, cpu: std::time::Duration, layers: Layers) -> Command {
+        let os = layers != Layers::RuntimeAlone;
         #[cfg(target_os = "macos")]
-        let mut cmd = {
+        let mut cmd = if os {
             let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(macos_profile(self, &dir.path)).arg(&self.node);
+            c.arg("-p").arg(macos_profile(self, &dir.path, None)).arg(&self.node);
             c
+        } else {
+            Command::new(&self.node)
         };
         #[cfg(not(target_os = "macos"))]
         let mut cmd = Command::new(&self.node);
-        cmd.arg("--permission")
-            .arg(format!("--allow-fs-read={}", dir.path.display()))
-            .arg("--experimental-vm-modules")
+        if layers != Layers::OsAlone {
+            cmd.arg("--permission").arg(format!("--allow-fs-read={}", dir.path.display()));
+        }
+        cmd.arg("--experimental-vm-modules")
             .arg(format!("--max-old-space-size={}", (memory_mb() / 2).max(64)))
             .env_clear()
             .current_dir(&dir.path);
         #[cfg(unix)]
-        hold_to_limits(&mut cmd, cpu);
+        hold_to_limits(&mut cmd, cpu, os.then(|| os_rules(self, &dir.path)));
         #[cfg(not(unix))]
-        let _ = cpu;
+        let _ = (cpu, os);
         cmd
     }
 }
 
-/// CPU time, core files and file sizes held to nothing past what a run needs, set in the child before it starts; on
-/// Linux, the child also loses the network (a namespace of its own, or a filter refusing internet sockets).
+/// What the Linux layer lets the runtime touch: read its own install and the system's libraries (and run them, for
+/// the runtime to start), read the run's folder and the few files a runtime reads at start, write only `/dev/null`.
+/// Nothing else of the machine, the owner's home included, is reachable.
 #[cfg(unix)]
-fn hold_to_limits(cmd: &mut Command, cpu: std::time::Duration) {
+#[derive(Default)]
+struct OsRules {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    paths: Vec<(std::ffi::CString, u64)>,
+}
+
+#[cfg(unix)]
+fn os_rules(c: &Confined, dir: &std::path::Path) -> OsRules {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const EXECUTE: u64 = 1;
+        const WRITE_FILE: u64 = 2;
+        const READ_FILE: u64 = 4;
+        const READ_DIR: u64 = 8;
+        let prefix = c.node.parent().and_then(|bin| bin.parent()).unwrap_or(std::path::Path::new("/")).to_path_buf();
+        let mut paths: Vec<(std::path::PathBuf, u64)> = vec![(prefix, EXECUTE | READ_FILE | READ_DIR), (dir.to_path_buf(), READ_FILE | READ_DIR)];
+        for lib in ["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib"] {
+            paths.push((lib.into(), EXECUTE | READ_FILE | READ_DIR));
+        }
+        for data in ["/etc/ld.so.cache", "/etc/localtime", "/usr/share/zoneinfo", "/dev/urandom", "/dev/random"] {
+            paths.push((data.into(), READ_FILE | READ_DIR));
+        }
+        paths.push(("/dev/null".into(), READ_FILE | WRITE_FILE));
+        OsRules { paths: paths.into_iter().filter_map(|(p, a)| Some((std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?, a))).collect() }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (c, dir);
+        OsRules::default()
+    }
+}
+
+/// CPU time, core files and file sizes held to nothing past what a run needs, set in the child before it starts. With
+/// `os` (Linux), the child also loses the machine: a landlock ruleset holds its files to [`os_rules`], and a seccomp
+/// filter refuses every socket and every new process.
+#[cfg(unix)]
+fn hold_to_limits(cmd: &mut Command, cpu: std::time::Duration, os: Option<OsRules>) {
     use std::os::unix::process::CommandExt;
     let secs = cpu.as_secs().max(1) as libc::rlim_t;
     #[cfg(target_os = "linux")]
-    let filter = socket_filter();
+    let filter = os.as_ref().map(|_| process_and_socket_filter());
+    #[cfg(not(target_os = "linux"))]
+    let _ = os;
     // SAFETY: the closure runs in the forked child before exec and calls only async-signal-safe system calls
-    // (setrlimit, prctl, unshare) on values built before the fork.
+    // (setrlimit, prctl, open, close, the landlock calls) on values built before the fork.
     unsafe {
         cmd.pre_exec(move || {
             let cpu = libc::rlimit { rlim_cur: secs, rlim_max: secs + 1 };
@@ -1913,16 +2148,15 @@ fn hold_to_limits(cmd: &mut Command, cpu: std::time::Duration) {
                 return Err(std::io::Error::last_os_error());
             }
             #[cfg(target_os = "linux")]
-            {
+            if let (Some(rules), Some(filter)) = (os.as_ref(), filter.as_ref()) {
+                let Some(filter) = filter.as_ref() else { return Err(std::io::Error::from_raw_os_error(libc::ENOSYS)) };
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) != 0 {
-                    let Some(f) = filter.as_ref() else { return Err(std::io::Error::last_os_error()) };
-                    let prog = libc::sock_fprog { len: f.len() as libc::c_ushort, filter: f.as_ptr() as *mut libc::sock_filter };
-                    if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const libc::sock_fprog) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
+                landlock(rules)?;
+                let prog = libc::sock_fprog { len: filter.len() as libc::c_ushort, filter: filter.as_ptr() as *mut libc::sock_filter };
+                if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const libc::sock_fprog) != 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
             }
             Ok(())
@@ -1930,12 +2164,65 @@ fn hold_to_limits(cmd: &mut Command, cpu: std::time::Duration) {
     }
 }
 
-/// A seccomp filter for where user namespaces are off: a socket of any family but the machine's own (`AF_UNIX`, which
-/// the runtime's event loop uses) is refused, and so is `io_uring`, which could open one without the call. A system
-/// call from another architecture than the node's kills the child. None on an architecture this doesn't know: the
-/// probe then finds the network open, and page code doesn't run.
+/// Holds the calling process (the child, before exec) to `rules` with landlock (ABI 1, every file right handled): a
+/// kernel without landlock fails the start, and the probe then finds no layer.
 #[cfg(target_os = "linux")]
-fn socket_filter() -> Option<Vec<libc::sock_filter>> {
+unsafe fn landlock(rules: &OsRules) -> std::io::Result<()> {
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+    }
+    #[repr(C, packed)]
+    struct PathBeneath {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+    const HANDLED: u64 = (1 << 13) - 1;
+    const RULE_PATH_BENEATH: libc::c_long = 1;
+    let attr = RulesetAttr { handled_access_fs: HANDLED };
+    // SAFETY: the landlock system calls read only the structs given, of the sizes given.
+    let ruleset = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &attr as *const RulesetAttr, std::mem::size_of::<RulesetAttr>(), 0u32) };
+    if ruleset < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for (path, access) in &rules.paths {
+        // SAFETY: `path` is a NUL-terminated string built before the fork.
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd < 0 {
+            continue; // a path this machine doesn't have needs no rule
+        }
+        let beneath = PathBeneath { allowed_access: *access, parent_fd: fd };
+        // SAFETY: as above; the fd is ours and closed after.
+        let added = unsafe { libc::syscall(libc::SYS_landlock_add_rule, ruleset as libc::c_int, RULE_PATH_BENEATH, &beneath as *const PathBeneath, 0u32) };
+        unsafe { libc::close(fd) };
+        if added < 0 {
+            // A file (not a folder) takes only file rights: the folder rights are dropped and the rule tried again.
+            let file_only = PathBeneath { allowed_access: *access & !8, parent_fd: unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) } };
+            let fd = file_only.parent_fd;
+            let again = unsafe { libc::syscall(libc::SYS_landlock_add_rule, ruleset as libc::c_int, RULE_PATH_BENEATH, &file_only as *const PathBeneath, 0u32) };
+            unsafe { libc::close(fd) };
+            if again < 0 {
+                unsafe { libc::close(ruleset as libc::c_int) };
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    let restricted = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset as libc::c_int, 0u32) };
+    unsafe { libc::close(ruleset as libc::c_int) };
+    if restricted < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The seccomp filter of the Linux layer: no socket of any family (so no network and no connection to any of the
+/// owner's local sockets, abstract ones included; a connected pair the runtime makes for itself is still allowed), no
+/// `io_uring` (which could open one without the call), and no new process (a `clone` that isn't a thread, `fork`,
+/// `vfork`; `clone3` answers as absent so the C library falls back to `clone`). A system call from another
+/// architecture than the node's kills the child. None on an architecture this doesn't know: the start then fails,
+/// and page code doesn't run.
+#[cfg(target_os = "linux")]
+fn process_and_socket_filter() -> Option<Vec<libc::sock_filter>> {
     let arch: u32 = if cfg!(target_arch = "x86_64") {
         0xc000_003e
     } else if cfg!(target_arch = "aarch64") {
@@ -1945,25 +2232,42 @@ fn socket_filter() -> Option<Vec<libc::sock_filter>> {
     };
     const LD: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
     const JEQ: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+    const JSET: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
     const RET: u16 = 0x06; // BPF_RET | BPF_K
     const ALLOW: u32 = 0x7fff_0000;
     const KILL: u32 = 0x8000_0000;
     let eperm: u32 = 0x0005_0000 | libc::EPERM as u32;
+    let enosys: u32 = 0x0005_0000 | libc::ENOSYS as u32;
+    // Calls refused outright, and calls answered as absent.
+    #[allow(unused_mut)]
+    let mut refused: Vec<u32> = vec![libc::SYS_io_uring_setup as u32, libc::SYS_socket as u32];
+    #[cfg(target_arch = "x86_64")]
+    refused.extend([libc::SYS_fork as u32, libc::SYS_vfork as u32]);
+    let absent = [libc::SYS_clone3 as u32];
     let op = |code: u16, jt: u8, jf: u8, k: u32| libc::sock_filter { code, jt, jf, k };
-    Some(vec![
-        op(LD, 0, 0, 4),
-        op(JEQ, 1, 0, arch),
-        op(RET, 0, 0, KILL),
-        op(LD, 0, 0, 0),
-        op(JEQ, 0, 1, libc::SYS_io_uring_setup as u32),
-        op(RET, 0, 0, eperm),
-        op(JEQ, 1, 0, libc::SYS_socket as u32),
-        op(RET, 0, 0, ALLOW),
-        op(LD, 0, 0, 16),
-        op(JEQ, 0, 1, libc::AF_UNIX as u32),
-        op(RET, 0, 0, ALLOW),
-        op(RET, 0, 0, eperm),
-    ])
+    let mut f = vec![op(LD, 0, 0, 4), op(JEQ, 1, 0, arch), op(RET, 0, 0, KILL), op(LD, 0, 0, 0)];
+    // Laid out: [checks...] JEQ clone; RET ALLOW; LD flags; JSET thread; RET EPERM; RET ALLOW; RET EPERM; RET ENOSYS.
+    let checks = refused.len() + absent.len();
+    let eperm_at = f.len() + checks + 6;
+    let enosys_at = eperm_at + 1;
+    for nr in &refused {
+        let at = f.len();
+        f.push(op(JEQ, (eperm_at - at - 1) as u8, 0, *nr));
+    }
+    for nr in &absent {
+        let at = f.len();
+        f.push(op(JEQ, (enosys_at - at - 1) as u8, 0, *nr));
+    }
+    f.push(op(JEQ, 1, 0, libc::SYS_clone as u32));
+    f.push(op(RET, 0, 0, ALLOW));
+    f.push(op(LD, 0, 0, 16)); // the low word of the first argument: clone's flags
+    f.push(op(JSET, 1, 0, libc::CLONE_THREAD as u32));
+    f.push(op(RET, 0, 0, eperm));
+    f.push(op(RET, 0, 0, ALLOW));
+    debug_assert_eq!(f.len(), eperm_at);
+    f.push(op(RET, 0, 0, eperm));
+    f.push(op(RET, 0, 0, enosys));
+    Some(f)
 }
 
 /// The child's resident memory, in MiB, where the system says.
@@ -3634,5 +3938,77 @@ mod tests {
         late.until(Some(std::time::Instant::now()));
         let asked = request("GET", "https://shop.example.com/api/late", None);
         assert!(matches!(crate::replay::Fetch::fetch(&mut late, &asked), Err(crate::replay::ReplayError::Refused(_))), "a request past its deadline is never sent");
+    }
+
+    /// A probe report that held everywhere: every denial, under all layers and each alone.
+    fn held_everywhere() -> Probed {
+        let denied = |keys: &[&str], perm: bool| {
+            let mut o = serde_json::json!({ "perm": perm, "realm": "symbol", "modules": "function", "env": 0, "abstract": "n/a" });
+            for k in keys {
+                o[*k] = "denied".into();
+            }
+            o
+        };
+        let every = ["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "worker", "net", "unix"];
+        Probed { all: Some(denied(&every, true)), os_alone: Some(denied(&every, false)), runtime_alone: Some(denied(&every, true)), mach: Some(Mach::Denied), heard: false }
+    }
+
+    /// Page code runs only where every layer the node relies on was shown to deny by itself: one thing the
+    /// operating system's layer let through alone, one the runtime's let through alone, a mach lookup the profile
+    /// allowed, a socket that heard the probe, or a layer probed with the other still on, and the runtime is refused.
+    #[test]
+    fn every_layer_must_be_shown_to_deny_by_itself() {
+        assert_eq!(layers_hold(&held_everywhere()), Ok(()));
+        for k in ["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "net", "unix", "abstract"] {
+            let mut p = held_everywhere();
+            p.os_alone.as_mut().unwrap()[k] = "allowed".into();
+            assert!(layers_hold(&p).is_err(), "the operating system's layer let `{k}` through alone");
+        }
+        for k in ["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "worker"] {
+            let mut p = held_everywhere();
+            p.runtime_alone.as_mut().unwrap()[k] = "allowed".into();
+            assert!(layers_hold(&p).is_err(), "the runtime's layer let `{k}` through alone");
+        }
+        // The runtime's model is not relied on for the network: its probe reaching a socket refuses nothing.
+        let mut p = held_everywhere();
+        p.runtime_alone.as_mut().unwrap()["net"] = "allowed".into();
+        assert_eq!(layers_hold(&p), Ok(()));
+        let mut p = held_everywhere();
+        p.os_alone.as_mut().unwrap()["perm"] = true.into();
+        assert!(layers_hold(&p).is_err(), "an operating-system probe with the runtime's model on proves nothing alone");
+        for mach in [Mach::Allowed, Mach::Unknown] {
+            let mut p = held_everywhere();
+            p.mach = Some(mach);
+            assert!(layers_hold(&p).is_err(), "{mach:?}");
+        }
+        let mut p = held_everywhere();
+        p.heard = true;
+        assert!(layers_hold(&p).is_err());
+        let mut p = held_everywhere();
+        p.runtime_alone = None;
+        assert!(layers_hold(&p).is_err());
+    }
+
+    /// On this machine, each layer denies by itself: the operating system's with the runtime's permission model off,
+    /// and the runtime's with the operating system's off.
+    #[test]
+    fn each_layer_denies_by_itself_on_this_machine() {
+        let Some(c) = runtime().and_then(|p| confined(&p)) else {
+            eprintln!("no confinable runtime on this machine: skipped");
+            return;
+        };
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| "/".into());
+        let (os, os_heard) = probe_under(&c, Layers::OsAlone, &home).expect("the probe ran under the operating system's layer");
+        assert_eq!(os["perm"], false, "the runtime's model was off");
+        for k in ["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "net", "unix"] {
+            assert_eq!(os[k], "denied", "the operating system's layer alone let `{k}` through: {os}");
+        }
+        assert!(!os_heard, "no socket heard the probe under the operating system's layer alone");
+        let (rt, _) = probe_under(&c, Layers::RuntimeAlone, &home).expect("the probe ran under the runtime's model");
+        for k in ["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "worker"] {
+            assert_eq!(rt[k], "denied", "the runtime's model alone let `{k}` through: {rt}");
+        }
+        assert_ne!(mach_probe(&c), Mach::Allowed, "the profile alone refuses a mach service lookup");
+        assert!(!home.join(".unbrowse-sandbox-probe").exists());
     }
 }
