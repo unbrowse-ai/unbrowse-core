@@ -36,6 +36,8 @@ pub struct Control {
     pub empty: bool,
     pub checked: bool,
     pub selected: bool,
+    /// Whether the browser lays the control out where it can be seen: it has a box, and isn't hidden or transparent.
+    pub visible: bool,
 }
 
 /// A checkout page as the browser knows it now.
@@ -52,6 +54,20 @@ pub struct Measured {
     /// The addresses of the frames of other origins the page holds (a payment provider's, say), as the browser
     /// attached them: the sites a payment on this page may be sent through.
     pub frames: Vec<String>,
+    /// The origin of every frame in the page's frame tree, the page's own first, then sorted: how many frames, and
+    /// from where.
+    pub frame_tree: Vec<String>,
+}
+
+/// An address as the owner's checkout is bound to it: without its fragment, which the page changes without loading
+/// anything.
+fn canonical(url: &str) -> &str {
+    url.split('#').next().unwrap_or_default()
+}
+
+/// The origin of `url`, as the frame tree is bound to it.
+fn origin(url: &str) -> String {
+    url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| url.to_string())
 }
 
 /// The key the node's digests of field values are made with, made fresh for each run of the node and never written
@@ -113,6 +129,15 @@ pub fn controls_of(snapshot: &Value) -> Vec<Control> {
             Some(s(&nodes[field]["value"][at]).to_string())
         };
         let rare_bool = |field: &str, i: usize| nodes[field]["index"].as_array().is_some_and(|idx| idx.iter().any(|x| x.as_u64() == Some(i as u64)));
+        // The layout the browser made: a node with a box, and its `visibility` and `opacity` (asked for in that order).
+        let layout = &doc["layout"];
+        let shown = |i: usize| -> bool {
+            let Some(at) = layout["nodeIndex"].as_array().and_then(|idx| idx.iter().position(|x| x.as_u64() == Some(i as u64))) else { return false };
+            let style = &layout["styles"][at];
+            let visibility = s(&style[0]);
+            let opacity: f64 = s(&style[1]).parse().unwrap_or(1.0);
+            !matches!(visibility, "hidden" | "collapse") && opacity > 0.0
+        };
         for (i, n) in names.iter().enumerate() {
             let tag = s(n).to_ascii_uppercase();
             if !matches!(tag.as_str(), "FORM" | "INPUT" | "SELECT" | "OPTION" | "TEXTAREA" | "BUTTON") {
@@ -139,6 +164,7 @@ pub fn controls_of(snapshot: &Value) -> Vec<Control> {
                 empty: value.is_empty(),
                 checked: rare_bool("inputChecked", i),
                 selected: rare_bool("optionSelected", i),
+                visible: shown(i),
             });
         }
     }
@@ -153,6 +179,12 @@ pub fn same_order(approved: &Measured, now: &Measured, card: &[CardControl]) -> 
     if approved.document != now.document || approved.frame != now.frame {
         return Err("the checkout loaded again since the owner approved the card".into());
     }
+    if canonical(&approved.url) != canonical(&now.url) {
+        return Err("the checkout's address changed since the owner approved the card".into());
+    }
+    if approved.frame_tree != now.frame_tree {
+        return Err("the checkout's frames changed since the owner approved the card (one added, removed, or from another origin)".into());
+    }
     if approved.controls.len() != now.controls.len() {
         return Err("the checkout's form gained or lost fields since the owner approved the card".into());
     }
@@ -160,6 +192,9 @@ pub fn same_order(approved: &Measured, now: &Measured, card: &[CardControl]) -> 
     for (n, (a, b)) in approved.controls.iter().zip(&now.controls).enumerate() {
         if a.frame != b.frame || a.tag != b.tag || a.attrs != b.attrs {
             return Err(format!("field {} of the checkout ({}) is another field than the owner was shown", n + 1, b.tag.to_ascii_lowercase()));
+        }
+        if a.visible != b.visible {
+            return Err(format!("a field of the checkout (field {}) was shown or hidden since the owner approved the card", n + 1));
         }
         if a.checked != b.checked || a.selected != b.selected {
             return Err(format!("a choice on the checkout (field {}) changed since the owner approved the card", n + 1));
@@ -218,6 +253,7 @@ async fn measure_with(cdp: &CdpClient, target: &str) -> Result<Measured, String>
     let measured = async {
         let tree = cdp.send_command("Page.getFrameTree", None, Some(&session)).await?;
         let frame = &tree["frameTree"]["frame"];
+        let frame_tree = frame_tree_of(&tree["frameTree"]);
         let document = frame["loaderId"].as_str().filter(|d| !d.is_empty()).ok_or("the browser can't name the checkout's document")?;
         let mut controls = Vec::new();
         let mut events = cdp.subscribe();
@@ -229,7 +265,7 @@ async fn measure_with(cdp: &CdpClient, target: &str) -> Result<Measured, String>
         while at < sessions.len() {
             let (s, depth) = sessions[at].clone();
             at += 1;
-            let snap = cdp.send_command("DOMSnapshot.captureSnapshot", Some(json!({ "computedStyles": [] })), Some(&s)).await?;
+            let snap = cdp.send_command("DOMSnapshot.captureSnapshot", Some(json!({ "computedStyles": ["visibility", "opacity"] })), Some(&s)).await?;
             controls.extend(controls_of(&snap));
             if depth >= FRAMES_DEEPEST {
                 continue;
@@ -250,6 +286,17 @@ async fn measure_with(cdp: &CdpClient, target: &str) -> Result<Measured, String>
             }
             attaching.push(s);
         }
+        // The page's own frame tree leaves out the frames running in a process of their own: each attached one adds its
+        // own tree, so the bound tree has every frame of the page.
+        let mut frame_tree = frame_tree;
+        let mut others: Vec<String> = frame_tree.split_off(1);
+        for child in &children {
+            if let Ok(t) = cdp.send_command("Page.getFrameTree", None, Some(child)).await {
+                others.extend(frame_tree_of(&t["frameTree"]));
+            }
+        }
+        others.sort();
+        frame_tree.extend(others);
         // Turning auto-attach off lets the frames go, so it is turned off only once every one of them is measured.
         for s in attaching.iter().rev() {
             let _ = cdp.send_command("Target.setAutoAttach", Some(json!({ "autoAttach": false, "waitForDebuggerOnStart": false, "flatten": true })), Some(s)).await;
@@ -263,11 +310,28 @@ async fn measure_with(cdp: &CdpClient, target: &str) -> Result<Measured, String>
             url: frame["url"].as_str().unwrap_or_default().to_string(),
             controls,
             frames,
+            frame_tree,
         })
     }
     .await;
     let _ = cdp.send_command("Target.detachFromTarget", Some(json!({ "sessionId": session })), None).await;
     measured
+}
+
+/// The origins of every frame in a `Page.getFrameTree` answer: the page's own first, the rest sorted.
+pub fn frame_tree_of(tree: &Value) -> Vec<String> {
+    fn walk(node: &Value, out: &mut Vec<String>) {
+        for child in node["childFrames"].as_array().into_iter().flatten() {
+            out.push(origin(child["frame"]["url"].as_str().unwrap_or_default()));
+            walk(child, out);
+        }
+    }
+    let mut rest = Vec::new();
+    walk(tree, &mut rest);
+    rest.sort();
+    let mut all = vec![origin(tree["frame"]["url"].as_str().unwrap_or_default())];
+    all.extend(rest);
+    all
 }
 
 /// The checkout `tab` of `site`'s browser shows, as the browser knows it. Blocking. Fails closed: a browser whose
@@ -291,6 +355,7 @@ pub(crate) fn fixture(document: &str, amount: &str, pan: &str) -> Measured {
         empty: value.is_empty(),
         checked: false,
         selected: false,
+        visible: true,
     };
     Measured {
         document: document.into(),
@@ -298,6 +363,7 @@ pub(crate) fn fixture(document: &str, amount: &str, pan: &str) -> Measured {
         url: "https://pay.example/checkout".into(),
         controls: vec![control("INPUT", "amount", amount), control("INPUT", "pan", pan), control("INPUT", "exp", "")],
         frames: vec!["https://js.provider.example/elements".into()],
+        frame_tree: vec!["https://pay.example".into(), "https://js.provider.example".into()],
     }
 }
 
@@ -348,7 +414,7 @@ mod tests {
             ] },
             { "frame": "F2", "nodes": [ { "tag": "INPUT", "attrs": ["name", "tip"], "value": "0" } ] },
         ]));
-        Measured { document: "document:L1".into(), frame: "F1".into(), url: "https://pay.example/checkout".into(), controls: controls_of(&snap), frames: Vec::new() }
+        Measured { document: "document:L1".into(), frame: "F1".into(), url: "https://pay.example/checkout".into(), controls: controls_of(&snap), frames: Vec::new(), frame_tree: vec!["https://pay.example".into()] }
     }
 
     /// The order is what the owner approved, measured from the browser's own snapshot: a card field going from empty to
@@ -382,6 +448,30 @@ mod tests {
         // What comes back says which field, never what it held.
         let why = same_order(&approved, &page("990.00", "", "/pay"), &[]).unwrap_err();
         assert!(!why.contains("990") && !why.contains("10.00"), "{why}");
+    }
+
+    /// What the owner approved is bound beyond the controls: the page's address (a same-document `pushState` to another
+    /// order is caught; a fragment isn't an order), its frame tree (a frame added, removed or from another origin), and
+    /// which controls are shown.
+    #[test]
+    fn the_approval_binds_the_address_the_frames_and_what_is_shown() {
+        let approved = page("10.00", "", "/pay");
+        let mut moved = approved.clone();
+        moved.url = "https://pay.example/checkout?order=2".into();
+        assert!(same_order(&approved, &moved, &[]).unwrap_err().contains("address"));
+        let mut fragment = approved.clone();
+        fragment.url = "https://pay.example/checkout#review".into();
+        assert_eq!(same_order(&approved, &fragment, &[]), Ok(()));
+        let mut framed = approved.clone();
+        framed.frame_tree.push("https://other-pay.example".into());
+        assert!(same_order(&approved, &framed, &[]).unwrap_err().contains("frames"));
+        let mut hidden = approved.clone();
+        hidden.controls[1].visible = !hidden.controls[1].visible;
+        assert!(same_order(&approved, &hidden, &[]).unwrap_err().contains("shown or hidden"));
+        let tree = json!({ "frame": { "url": "https://pay.example/checkout" }, "childFrames": [
+            { "frame": { "url": "https://z.example/a" }, "childFrames": [ { "frame": { "url": "https://a.example/b" } } ] },
+        ] });
+        assert_eq!(frame_tree_of(&tree), ["https://pay.example", "https://a.example", "https://z.example"]);
     }
 
     /// Between two card fields, nothing else on the checkout may change: the expiry goes in only while every other
@@ -499,6 +589,17 @@ mod tests {
             assert!(approved.frames.iter().any(|f| f.starts_with("http://localhost")), "and named: {:?}", approved.frames);
             assert!(approved.document.starts_with("document:") && approved.url.contains("/checkout"));
             assert_eq!(eval(page.clone(), "window.fired").await?, json!(0), "measuring fired none of the page's handlers");
+            assert_eq!(approved.frame_tree.len(), 2, "the page and its one frame: {:?}", approved.frame_tree);
+            // A same-document move to another order's address, a field hidden, a frame added: each caught.
+            eval(page.clone(), "history.pushState({}, '', '/checkout?order=2'); true").await?;
+            assert!(same_order(&approved, &measure_at(&ws, &target).await?, &[]).unwrap_err().contains("address"));
+            eval(page.clone(), "history.pushState({}, '', '/checkout'); document.querySelector('[name=pan]').style.visibility = 'hidden'; true").await?;
+            assert!(same_order(&approved, &measure_at(&ws, &target).await?, &[]).unwrap_err().contains("shown or hidden"));
+            eval(page.clone(), "document.querySelector('[name=pan]').style.visibility = ''; const f = document.createElement('iframe'); f.id = 'extra'; f.src = 'about:blank'; document.body.appendChild(f); true").await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(same_order(&approved, &measure_at(&ws, &target).await?, &[]).unwrap_err().contains("frames"));
+            eval(page.clone(), "document.getElementById('extra').remove(); true").await?;
+            assert_eq!(same_order(&approved, &measure_at(&ws, &target).await?, &[]), Ok(()), "back as approved");
             // The page's own script changes the hidden amount: caught, though every global a page-side digest uses lies.
             eval(page.clone(), "document.querySelector('[name=amount]').setAttribute('value', '990.00'); true").await?;
             let swapped = measure_at(&ws, &target).await?;
