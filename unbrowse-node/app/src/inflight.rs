@@ -28,11 +28,6 @@ use crate::rpc::{self, NodeWallet};
 use crate::store;
 use crate::sync::Locked;
 
-/// How long a write whose nonce another transaction took, or whose bytes the RPC refused, is given before it is read as
-/// gone. A load-balanced RPC can answer the count from a node ahead of the one it asks for the receipt, so one look
-/// isn't enough: by the next pass or two, both have the block.
-const GONE_AFTER: u64 = 180;
-
 /// A write that is out, or about to be.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sending {
@@ -53,6 +48,13 @@ pub struct Sending {
     /// The book that counts it, when one must before the record goes (`autostake`). Nobody's is `pass`'s to clear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub book: Option<String>,
+    /// The node's own other transactions signed at its nonce since (`note_nonce`): once one of them is final, this
+    /// write can never land, and only then is it let go.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<B256>,
+    /// Whether the owner was told that its nonce went to a transaction the node didn't sign.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
 }
 
 /// What a kept write came to, by what the chain says of it now.
@@ -68,15 +70,15 @@ pub enum Seen {
     Waiting,
 }
 
-/// The rule, with the chain's answers as plain values. `mined` is the status of its final receipt, `taken` whether the
-/// signer's count has passed its nonce, `refused` whether the RPC turned its bytes away, `age` seconds since it was
-/// signed. A refused write isn't in that RPC's pool, so what the node sends next takes the same nonce and at most one
-/// of them can land.
-pub fn seen(mined: Option<bool>, taken: bool, refused: bool, age: u64) -> Seen {
+/// The rule, with the chain's answers as plain values. `mined` is the status of its own final receipt, `other_final`
+/// whether another transaction the node signed at its nonce is final. Nothing else lets it go: an RPC that says the
+/// nonce was taken, or that won't take its bytes, says nothing a lying RPC can't, and a write let go on its word would be
+/// signed again at another nonce while the first is still held to land beside it.
+pub fn seen(mined: Option<bool>, other_final: bool) -> Seen {
     match mined {
         Some(true) => Seen::Landed,
         Some(false) => Seen::Reverted,
-        None if (taken || refused) && age >= GONE_AFTER => Seen::Gone,
+        None if other_final => Seen::Gone,
         None => Seen::Waiting,
     }
 }
@@ -149,12 +151,33 @@ pub async fn settle<P: Provider>(p: &P, key: &str) -> Result<Settled, String> {
         },
         None => None,
     };
-    let taken = receipt.is_none() && p.get_transaction_count(s.signer).latest().await.map_err(|e| e.to_string())? > s.nonce;
-    let refused = match receipt.is_none() && !taken {
-        true => p.send_raw_transaction(&s.raw).await.err().is_some_and(|e| e.as_error_resp().is_some_and(|r| !holds_nonce(&r.message))),
-        false => false,
-    };
-    match (seen(receipt.as_ref().map(|r| r.status()), taken, refused, store::now().saturating_sub(s.at)), receipt) {
+    // Another of the node's own transactions at its nonce, final, rules it out for good.
+    let mut other_final = false;
+    if receipt.is_none() {
+        for h in &s.others {
+            if let Some(r) = p.get_transaction_receipt(*h).await.map_err(|e| e.to_string())? {
+                if rpc::finalized(p, r).await.is_ok() {
+                    other_final = true;
+                    break;
+                }
+            }
+        }
+    }
+    if receipt.is_none() && !other_final {
+        let taken = p.get_transaction_count(s.signer).latest().await.map_err(|e| e.to_string())? > s.nonce;
+        if taken {
+            // Its nonce went to a transaction the node didn't sign (the key used elsewhere), or the RPC says so: either
+            // way nothing here proves this write can't land, so it is never signed again. The owner is told once.
+            if !s.told {
+                tell(&s, "waiting", "The chain says another transaction took this write's nonce, and none the node signed: it isn't sent again, since it may still land. If this wallet sent from somewhere else, remove its entry from sending.json once you've checked it never landed");
+                mark_told(key)?;
+            }
+        } else {
+            // Kept alive: the same signed bytes, which can land once at most.
+            let _ = p.send_raw_transaction(&s.raw).await;
+        }
+    }
+    match (seen(receipt.as_ref().map(|r| r.status()), other_final), receipt) {
         (Seen::Landed, Some(r)) => Ok(Settled::Landed(s, r)),
         (Seen::Waiting, _) => Ok(Settled::Waiting(s)),
         (_, _) => {
@@ -163,6 +186,29 @@ pub async fn settle<P: Provider>(p: &P, key: &str) -> Result<Settled, String> {
             Ok(Settled::Clear)
         }
     }
+}
+
+fn mark_told(key: &str) -> Result<(), String> {
+    let _one = FILE.locked();
+    let mut kept = all()?;
+    kept.iter_mut().filter(|s| s.key == key).for_each(|s| s.told = true);
+    store::write_json(&path(), &unbrowse_files::SENDING, &kept)
+}
+
+/// Records that the node signed transaction `tx` at `signer`'s `nonce`: a kept write at that nonce can then be let go
+/// once `tx` is final, since the two can't both land. Called for every write the node sends (`rpc::send_write`).
+pub fn note_nonce(signer: Address, nonce: u64, tx: B256) -> Result<(), String> {
+    let _one = FILE.locked();
+    let mut kept = all()?;
+    let mut changed = false;
+    for s in kept.iter_mut().filter(|s| s.signer == signer && s.nonce == nonce && s.tx != tx && !s.others.contains(&tx)) {
+        s.others.push(tx);
+        changed = true;
+    }
+    if changed {
+        store::write_json(&path(), &unbrowse_files::SENDING, &kept)?;
+    }
+    Ok(())
 }
 
 fn tell(s: &Sending, result: &str, note: &str) {
@@ -195,7 +241,7 @@ pub async fn pass<P: Provider>(p: &P) {
 
 /// `call` as a signed transaction of `me`'s, filled as the node's provider fills every write: the next nonce by the
 /// RPC's pending count, its own gas estimate and its fee estimate.
-async fn signed<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address, wallet: &NodeWallet) -> Result<TxEnvelope, String>
+async fn signed<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address, wallet: &NodeWallet) -> Result<(TxEnvelope, rpc::Priced), String>
 where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
@@ -203,13 +249,16 @@ where
     let p = &call.provider;
     let mut tx: TransactionRequest = call.as_ref().clone();
     tx.from = Some(me);
-    tx.chain_id = Some(p.get_chain_id().await.map_err(|e| e.to_string())?);
+    // The chain the node runs on, which the RPC must agree it is (`rpc::same_chain`), never only its word.
+    tx.chain_id = Some(rpc::same_chain(p, wallet.chain()).await?);
     tx.nonce = Some(p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?);
-    tx.gas = Some(p.estimate_gas(tx.clone()).await.map_err(|e| e.to_string())?);
-    let fees = p.estimate_eip1559_fees().await.map_err(|e| e.to_string())?;
-    tx.max_fee_per_gas = Some(fees.max_fee_per_gas);
-    tx.max_priority_fee_per_gas = Some(fees.max_priority_fee_per_gas);
-    <TransactionRequest as TransactionBuilder<Ethereum>>::build(tx, wallet).await.map_err(|e| e.to_string())
+    let gas = p.estimate_gas(tx.clone()).await.map_err(|e| e.to_string())?;
+    let priced = rpc::priced(p, gas).await?;
+    tx.gas = Some(priced.gas);
+    tx.max_fee_per_gas = Some(priced.max_fee);
+    tx.max_priority_fee_per_gas = Some(priced.tip);
+    let signed = <TransactionRequest as TransactionBuilder<Ethereum>>::build(tx, wallet).await.map_err(|e| e.to_string())?;
+    Ok((signed, priced))
 }
 
 /// What `once!` does on the node's turn to write: signs `call`, keeps it, then sends it and waits, a bounded time, for
@@ -223,15 +272,21 @@ where
     if let Some(short) = crate::chain::short_of(call, me).await.map_err(|e| format!("{what}: {e}"))? {
         return Err(format!("{what}: {short}"));
     }
-    let signed = signed(call, me, wallet).await.map_err(|e| format!("{what}: {e}"))?;
+    let (signed, priced) = signed(call, me, wallet).await.map_err(|e| format!("{what}: {e}"))?;
+    let spend = rpc::Spend::reserve(&priced).map_err(|e| format!("{what}: {e}"))?;
     let tx = *signed.tx_hash();
     let raw: Bytes = signed.encoded_2718().into();
     let nonce = alloy::consensus::Transaction::nonce(&signed);
-    keep(Sending { key: key.into(), what: what.into(), signer: me, nonce, tx, raw: raw.clone(), at: store::now(), amount, book })?;
+    keep(Sending { key: key.into(), what: what.into(), signer: me, nonce, tx, raw: raw.clone(), at: store::now(), amount, book, others: Vec::new(), told: false })?;
     match call.provider.send_raw_transaction(&raw).await {
-        Ok(pending) => pending.with_timeout(Some(rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| rpc::unsettled_error(what, e)),
+        Ok(pending) => {
+            let receipt = pending.with_timeout(Some(rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| rpc::unsettled_error(what, e));
+            spend.settle(receipt.as_ref().ok());
+            receipt
+        }
         Err(e) => match e.as_error_resp() {
             Some(r) if !holds_nonce(&r.message) => {
+                spend.release();
                 done(key)?;
                 Err(format!("{what}: {}", r.message))
             }
@@ -240,33 +295,38 @@ where
     }
 }
 
-/// Makes the kept write of `key` older by `secs`, for a test that can't wait for it.
-#[cfg(test)]
-pub fn age(key: &str, secs: u64) {
-    let _one = FILE.locked();
-    let mut kept = all().unwrap();
-    kept.iter_mut().filter(|s| s.key == key).for_each(|s| s.at -= secs);
-    store::write_json(&path(), &unbrowse_files::SENDING, &kept).unwrap();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sending(key: &str) -> Sending {
-        Sending { key: key.into(), what: "the deposit".into(), signer: Address::ZERO, nonce: 7, tx: B256::ZERO, raw: Bytes::new(), at: 1, amount: 5.0, book: None }
+        Sending { key: key.into(), what: "the deposit".into(), signer: Address::ZERO, nonce: 7, tx: B256::ZERO, raw: Bytes::new(), at: 1, amount: 5.0, book: None, others: Vec::new(), told: false }
     }
 
-    /// Only the chain's own word lets a kept write go: a write with no receipt is waiting however long it has been, until
-    /// its nonce is taken or its bytes refused and that has held past one look.
+    /// A kept write is let go only on a final receipt of a transaction the node signed: its own (it landed or did
+    /// nothing), or another of the node's at its nonce (it can never land). Time, a nonce an RPC says is taken, or bytes
+    /// it won't take never let it go: on that word alone it would be signed again at a fresh nonce while the first can
+    /// still land, and a lying RPC would get both.
     #[test]
-    fn a_write_with_no_receipt_is_waiting_until_it_cannot_land() {
-        assert_eq!(seen(Some(true), true, false, 0), Seen::Landed);
-        assert_eq!(seen(Some(false), true, false, 0), Seen::Reverted);
-        assert_eq!(seen(None, false, false, 1_000_000), Seen::Waiting, "time alone never says a write is gone");
-        assert_eq!(seen(None, true, false, GONE_AFTER - 1), Seen::Waiting, "one look can be a node ahead of another");
-        assert_eq!(seen(None, true, false, GONE_AFTER), Seen::Gone);
-        assert_eq!(seen(None, false, true, GONE_AFTER), Seen::Gone);
+    fn a_once_only_write_is_let_go_only_when_its_nonce_is_spent_by_the_node() {
+        assert_eq!(seen(Some(true), false), Seen::Landed);
+        assert_eq!(seen(Some(false), false), Seen::Reverted);
+        assert_eq!(seen(None, false), Seen::Waiting, "no receipt of the node's own: whatever the RPC says of the nonce");
+        assert_eq!(seen(None, true), Seen::Gone, "another of the node's transactions at its nonce is final");
+    }
+
+    /// Every transaction the node signs at a kept write's nonce is noted on it, once, and only on writes of that
+    /// signer at that nonce.
+    #[test]
+    fn a_transaction_at_a_kept_nonce_is_noted_on_the_write() {
+        let _home = store::scratch_home("sending-nonce");
+        keep(sending("deposit")).unwrap();
+        let other = B256::repeat_byte(9);
+        note_nonce(Address::ZERO, 7, other).unwrap();
+        note_nonce(Address::ZERO, 7, other).unwrap();
+        note_nonce(Address::ZERO, 8, B256::repeat_byte(8)).unwrap();
+        note_nonce(Address::repeat_byte(1), 7, B256::repeat_byte(7)).unwrap();
+        assert_eq!(of("deposit").unwrap().unwrap().others, vec![other]);
     }
 
     /// An RPC that says it holds the nonce hasn't refused the write: that may be the write itself.

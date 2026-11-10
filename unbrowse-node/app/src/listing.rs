@@ -622,17 +622,37 @@ pub(crate) fn contests(by: Address, me: Address, mine: (u64, u64), credited: (u6
 /// Takes back the credit of every body of this node's that the chain credits to a later listing, a copy someone showed
 /// first (R2.18, `Listings.correctCredit`). A copy paid for a window of `CREDIT_FINAL_EPOCHS` becomes final, and readers
 /// hold to the chain's credit, so nothing but this brings the original back. The moves it made.
+/// One listing's failure is that listing's: every other is still looked at, and the failures are said together.
 pub async fn contest(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<u32, String> {
-    let mut moved = 0;
-    for p in load_book(chain).current() {
+    contest_each(load_book(chain).current(), |p| async move {
         let (by, block, leaf) = chain::place_of(chain, p.listing.entry()).await?;
         let me = identity_key(chain, &p.listing.agent_id).await?;
         let mine = (chain::root_block(chain, p.root).await?, p.index);
-        if contests(by, me, mine, (block, leaf)) && chain::correct_credit(chain, keys, &p).await?.is_some() {
-            moved += 1;
+        Ok(contests(by, me, mine, (block, leaf)) && chain::correct_credit(chain, keys, &p).await?.is_some())
+    })
+    .await
+}
+
+/// Runs `one` on each of `listings` whatever the others came to: the credits it moved, or, once all were looked at, the
+/// failures, each named by its listing, beside how many moved.
+pub(crate) async fn contest_each<F, Fut>(listings: Vec<Proven>, one: F) -> Result<u32, String>
+where
+    F: Fn(Proven) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, String>>,
+{
+    let (mut moved, mut failed) = (0, Vec::new());
+    for p in listings {
+        let route = p.listing.route_id.clone();
+        match one(p).await {
+            Ok(true) => moved += 1,
+            Ok(false) => {}
+            Err(e) => failed.push(format!("{route}: {e}")),
         }
     }
-    Ok(moved)
+    match failed.is_empty() {
+        true => Ok(moved),
+        false => Err(format!("{moved} credit(s) taken back; {} listing(s) couldn't be looked at: {}", failed.len(), failed.join("; "))),
+    }
 }
 
 // ---- listings the owner's wallet signs ----
@@ -1029,6 +1049,43 @@ mod tests {
         assert!(!contests(them, me, (11, 0), (10, 9)), "a later root: this listing is the copy");
         assert!(!contests(me, me, (10, 0), (11, 0)), "its own credit");
         assert!(!contests(Address::ZERO, me, (10, 0), (0, 0)), "no credit yet: its first claim credits it");
+    }
+
+    /// A listing whose credit can't be read, or can't be taken back, stops nothing: every other listing of the book is
+    /// still contested before a copy's credit goes final.
+    #[tokio::test]
+    async fn a_failed_contest_does_not_stop_the_next() {
+        let proven = |route: &str| Proven {
+            listing: SignedListing {
+                route_id: route.into(),
+                site: "shop.example".into(),
+                content_id: String::new(),
+                agent_id: String::new(),
+                version: 1,
+                supersedes: None,
+                terms: Terms { description: String::new(), response: None, price: Price::default() },
+                sig: String::new(),
+            },
+            leaf: FixedBytes::ZERO,
+            root: FixedBytes::ZERO,
+            index: 0,
+            proof: vec![],
+        };
+        let looked = std::sync::Mutex::new(Vec::new());
+        let r = contest_each(vec![proven("broken"), proven("copied"), proven("own")], |p| {
+            looked.lock().unwrap().push(p.listing.route_id.clone());
+            async move {
+                match p.listing.route_id.as_str() {
+                    "broken" => Err("its identity doesn't read".to_string()),
+                    "copied" => Ok(true),
+                    _ => Ok(false),
+                }
+            }
+        })
+        .await;
+        assert_eq!(*looked.lock().unwrap(), vec!["broken", "copied", "own"], "every listing was looked at");
+        let e = r.unwrap_err();
+        assert!(e.starts_with("1 credit(s) taken back") && e.contains("broken"), "{e}");
     }
 
     fn wallets() -> (Address, Address, Address) {

@@ -25,6 +25,13 @@ pub(crate) fn fixed(settlement: Address, name: &'static str) -> Option<Address> 
     FIXED.locked().iter().find(|(s, n, _)| *s == settlement && *n == name).map(|(_, _, a)| *a)
 }
 
+/// Records `at` as the deployment's `name`, over anything kept before: what the deployment check verified is the word.
+pub(crate) fn pin_fixed(settlement: Address, name: &'static str, at: Address) {
+    let mut all = FIXED.locked();
+    all.retain(|(s, n, _)| !(*s == settlement && *n == name));
+    all.push((settlement, name, at));
+}
+
 pub(crate) fn keep_fixed(settlement: Address, name: &'static str, at: Address) {
     let mut all = FIXED.locked();
     if !all.iter().any(|(s, n, _)| *s == settlement && *n == name) {
@@ -73,8 +80,16 @@ pub async fn stake_for(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &s
             }
         }
     }
-    approve(&p, d.settlement, d.unb, me, unb_units(amount)).await?;
-    let receipt = crate::rpc::once!(RouteStakes::new(st, &p).stakeOn(route_key(route_id)?, unb_units(amount)), &key, amount, book.clone(), "staking on the route");
+    approve(&p, &d, d.settlement, d.unb, me, unb_units(amount)).await?;
+    let books = RouteStakes::new(st, &p);
+    let call = books.stakeOn(route_key(route_id)?, unb_units(amount));
+    let sent: Result<_, String> = async { Ok(crate::rpc::once!(call, &key, amount, book.clone(), "staking on the route")) }.await;
+    // Whatever the stake didn't pull goes back, once the chain has said what became of it; a write that may still land
+    // keeps the allowance it needs, which is the stake's amount and no more.
+    if sent.as_ref().err().is_none_or(|e| !crate::rpc::unsettled(e)) {
+        take_back_allowance(&p, d.settlement, d.unb, me).await?;
+    }
+    let receipt = sent?;
     if !receipt.status() {
         return Err("staking on the route was reverted".into());
     }

@@ -1326,6 +1326,8 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     auto_stake_unb: float
     check_budget_usdc: float
     gas_reserve_usdc: float
+    max_gas_price_gwei: float
+    gas_budget_usdc_per_day: float
     claim_gas_share: float
     witness: bool
     bounty_auto: bool
@@ -1381,6 +1383,8 @@ class _SettingsRequired(TypedDict):
     auto_stake_unb: float
     check_budget_usdc: float
     gas_reserve_usdc: float
+    max_gas_price_gwei: float
+    gas_budget_usdc_per_day: float
     claim_gas_share: float
     witness: bool
     bounty_auto: bool

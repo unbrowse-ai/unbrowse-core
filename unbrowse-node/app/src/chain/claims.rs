@@ -298,17 +298,55 @@ pub(super) fn unclaimed(folder: &std::path::Path, epoch: u64, counts: impl Fn(u3
     Ok(owed)
 }
 
+/// The decimals of the USDC the deployment the node runs on counts in, as its lines are made in units of it
+/// (`line_of`): what the cap and the deposit are judged in before a line is signed. Set when the deployment is taken.
+static LINE_DECIMALS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(18);
+
+pub(crate) fn set_line_decimals(decimals: u8) {
+    LINE_DECIMALS.store(decimals, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn line_decimals() -> u8 {
+    LINE_DECIMALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the lines of every stream still claimable at `epoch` that `counts` (in `folder`) leave unclaimed, in units of a
+/// USDC of `decimals`, each line rounded as its voucher carries it (`usdc_fee_units`).
+fn unclaimed_units(folder: &std::path::Path, epoch: u64, decimals: u8, counts: impl Fn(u32, u64) -> bool) -> Result<U256, String> {
+    let files = match std::fs::read_dir(folder) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(U256::ZERO),
+        Err(e) => return Err(format!("{} doesn't read ({e})", folder.display())),
+    };
+    let mut owed = U256::ZERO;
+    for f in files {
+        let f = f.map_err(|e| format!("{} doesn't read ({e})", folder.display()))?;
+        if !file_stream(&f.file_name().to_string_lossy()).is_some_and(|(a, e)| claimable(e, epoch) && counts(a, e)) {
+            continue;
+        }
+        let lines: Vec<Receipt> = store::read_json_strict(&f.path(), &unbrowse_files::RECEIPTS)?;
+        owed = lines.iter().filter(|r| !r.claimed).fold(owed, |t, r| t.saturating_add(usdc_fee_units(r.amount, decimals)));
+    }
+    Ok(owed)
+}
+
 /// Whether the payer's deposit still covers one more line of `amount`, on top of every line its agents signed
 /// that can still be claimed (in `folder`) and every place a call in flight holds. A line past the deposit would make
-/// the claim carrying it revert.
+/// the claim carrying it revert. Judged in the token's units, each line rounded as its voucher carries it and the
+/// deposit rounded down, as the contract counts them: whole-token sums can round a line past the deposit under it.
 pub(super) fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, deposit: f64, places: &std::collections::BTreeMap<(u32, u64), f64>, counts: impl Fn(u32, u64) -> bool) -> Result<(), String> {
-    let held: f64 = places.iter().filter(|((a, e), _)| e + 1 >= epoch && counts(*a, *e)).map(|(_, h)| h).sum();
-    let owed = unclaimed(folder, epoch, counts)? + held;
-    if owed + amount > deposit + 1e-9 {
+    covered_by_in(line_decimals(), folder, epoch, amount, deposit, places, counts)
+}
+
+pub(super) fn covered_by_in(decimals: u8, folder: &std::path::Path, epoch: u64, amount: f64, deposit: f64, places: &std::collections::BTreeMap<(u32, u64), f64>, counts: impl Fn(u32, u64) -> bool) -> Result<(), String> {
+    let up = |x: f64| usdc_fee_units(x, decimals);
+    let held = places.iter().filter(|((a, e), _)| e + 1 >= epoch && counts(*a, *e)).fold(U256::ZERO, |t, (_, h)| t.saturating_add(up(*h)));
+    let owed = unclaimed_units(folder, epoch, decimals, &counts)?.saturating_add(held);
+    if owed.saturating_add(up(amount)) > usdc_units(deposit, decimals) {
         return Err(format!(
             "the balance this agent pays from (${}) doesn't cover this call on top of the ${} it already used: the owner adds funds in the Unbrowse app, under Money",
             crate::money::usdc(deposit),
-            crate::money::usdc(owed)
+            crate::money::usdc(usdc_f(owed, decimals))
         ));
     }
     Ok(())
@@ -318,10 +356,16 @@ pub(super) fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, depo
 /// counts, passed or failed, claimed or not, or the contract's `spent` plus the unclaimed ones if that is more (lines
 /// paid that this file doesn't hold). A failed line counts because past the free-failure cap it is charged like a
 /// passed one; a free one only holds room it never spends. A line past the cap is one the contract will never pay.
+/// Judged in the token's units as the contract judges it: each line as its voucher carries it, the cap rounded down.
 pub(super) fn within_cap(all: &[Receipt], spent: f64, cap: f64, extra: f64) -> Result<(), String> {
-    let signed: f64 = all.iter().map(|r| r.amount).sum();
-    let pending: f64 = all.iter().filter(|r| !r.claimed).map(|r| r.amount).sum();
-    if signed.max(spent + pending) + extra > cap + 1e-9 {
+    within_cap_in(line_decimals(), all, spent, cap, extra)
+}
+
+pub(super) fn within_cap_in(decimals: u8, all: &[Receipt], spent: f64, cap: f64, extra: f64) -> Result<(), String> {
+    let up = |x: f64| usdc_fee_units(x, decimals);
+    let signed = all.iter().fold(U256::ZERO, |t, r| t.saturating_add(up(r.amount)));
+    let pending = all.iter().filter(|r| !r.claimed).fold(U256::ZERO, |t, r| t.saturating_add(up(r.amount)));
+    if signed.max(up(spent).saturating_add(pending)).saturating_add(up(extra)) > usdc_units(cap, decimals) {
         return Err(format!("this would pass this agent's daily limit of ${}: the owner can raise it in the Unbrowse app, under Money", crate::money::usdc(cap)));
     }
     Ok(())
@@ -433,7 +477,13 @@ pub async fn check_lines(
     // check and needs none (spec §76.2 item 2): the wallet stakes, and anyone may send its check.
     let staker = v.payer;
     let staker_sig = if staker == me {
-        let digest = court.payerDigest(me, me).call().await.map_err(|e| e.to_string())?;
+        // The digest is made here, from the chain the node runs on and the route stakes the deployment check verified:
+        // the root key signs no hash an RPC hands it, which could be any other authorisation of the wallet's.
+        let chain_id = crate::rpc::signing_chain().ok_or("this node hasn't settled which chain it runs on, so nothing is signed")?;
+        let digest = payer_digest(chain_id, stakes_of(&p, &d).await?, me, me);
+        if court.payerDigest(me, me).call().await.map_err(|e| e.to_string())? != digest {
+            return Err("the fraud court's payer digest isn't the one this node makes for its chain and stakes, so nothing was signed".into());
+        }
         alloy::primitives::Bytes::from(owner_signer(keys)?.sign_hash_sync(&digest).map_err(|e| e.to_string())?.as_bytes().to_vec())
     } else {
         alloy::primitives::Bytes::new()
@@ -582,6 +632,14 @@ impl Claim {
 }
 
 
+/// What a staker signs to link a payer's checks to its stake (`FraudCourt.payerDigest`): the EIP-191 hash of
+/// ("unbrowse/check-payer", chain ID, route stakes, staker, payer), made from values the node holds.
+pub fn payer_digest(chain_id: u64, stakes: Address, staker: Address, payer: Address) -> FixedBytes<32> {
+    use alloy::sol_types::SolValue;
+    let h = keccak256(("unbrowse/check-payer".to_string(), U256::from(chain_id), stakes, staker, payer).abi_encode_params());
+    alloy::primitives::eip191_hash_message(h)
+}
+
 /// The key the contract marks a claimed line spent under (`spentLine`).
 pub fn spent_key(v: &LeanSettlement::Voucher, leaf: FixedBytes<32>) -> FixedBytes<32> {
     use alloy::sol_types::SolValue;
@@ -701,22 +759,26 @@ pub struct ClaimGas {
 }
 
 impl ClaimGas {
+    /// The gas a claim of `lines` paying `earners` wallets takes. A claim costs as much paying one wallet as two
+    /// (measured: a line naming no server, 314,594 gas, beside 314,665 for one naming one), since every claim also
+    /// buys the burn and the withheld share through the pool: it is counted at two at least, so a batch is never sized
+    /// for less gas than it takes.
     pub fn of(self, lines: usize, earners: usize) -> u64 {
-        self.call.saturating_add(self.line.saturating_mul(lines as u64)).saturating_add(self.earner.saturating_mul(earners as u64))
+        self.call.saturating_add(self.line.saturating_mul(lines as u64)).saturating_add(self.earner.saturating_mul(earners.max(2) as u64))
     }
 }
 
 /// The node's claim gas model, measured: the receipts' `gasUsed` of claims the node itself sent on local Anvil
 /// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above
 /// it). One contributor that lists, so each claim withholds half of its share, swaps it and stakes it on the route
-/// (R6.9, spec §85), and one server, each line counted by the free-failure cap (`FailureCap.count`): 302,795 gas for 1
-/// line, 825,715 for 10 and 2,622,144 for 40 (60,100 a line past the twentieth). Ten contributors and one server:
-/// 1,933,241 for 10 lines, some 123,000 for each wallet past the first two (3 November 2026, on the stake-only bond; the
-/// model sits 1% to 5% above each). An earner's very first claim writes its storage fresh and costs about 320,000
+/// (R6.9, spec §85), and one server, each line counted by the free-failure cap (`FailureCap.count`): 314,665 gas for 1
+/// line, 861,015 for 10 and 2,734,261 for 40 (about 62,700 a line past the twentieth). Ten contributors and one
+/// server: 2,068,362 for 10 lines, some 134,000 for each wallet past the first two (10 November 2026; the model sits
+/// 1% to 5% above each). An earner's very first claim writes its storage fresh and costs about 320,000
 /// more, and its next, the first to renew the stake the first withheld onto its route, about 70,000 more, once each
 /// per route; the model leaves those out, and the write's own estimate, checked as it is sent, shrinks a batch that
 /// can't pay for them (`claim`). A first claim that shows a listing (`showAndClaim`) costs more again, once a body.
-pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 10_000, line: 60_500, earner: 122_000 };
+pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 2_000, line: 64_000, earner: 131_500 };
 
 /// The most wallets the lines can pay: each entry's contributor and each server named, counted once each. An entry
 /// is counted as a wallet of its own though two may share a contributor, so this is never below the true number.
@@ -772,7 +834,8 @@ pub fn claim_reserve(price: u128) -> U256 {
 /// saying where to get gas when it can't pay for one. The devnet's Anvil tops the signer up, so a full batch there.
 pub(super) async fn claim_size(p: &impl Provider, me: Address, _d: &Deployment, lines: &[LeanSettlement::Line]) -> Result<usize, String> {
     let Some(l) = live() else { return Ok(CLAIM_BATCH.min(lines.len())) };
-    let price = crate::chain::gas_price(&p).await?;
+    // The price now, not one held from before: the batch is sized for a write sent now.
+    let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
     let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
     let first = |n: usize| earners(&lines[..n.min(lines.len())]);
     match claim_fits(have, price, first).min(lines.len()) {

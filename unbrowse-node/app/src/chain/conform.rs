@@ -123,8 +123,22 @@ fn names<T: PartialEq + std::fmt::Debug>(net: &arc::Network, what: &str, found: 
     }
 }
 
+/// The addresses `check` verified, as it read them: what the node keeps of the deployment and the only ones it ever
+/// approves or pays through. They are never read from the RPC again, so an answer that differs later can't put another
+/// address behind a write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Verified {
+    pub dnssec: Address,
+    pub domains: Address,
+    pub bounties: Option<Address>,
+    pub stakes: Address,
+    pub listings: Address,
+    pub court: Address,
+}
+
 /// Walks the deployment from Settlement: every contract it is made of is this node's code, and they name each other.
-pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment) -> Result<(), Missing> {
+/// What it verified, for the node to keep.
+pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment) -> Result<Verified, Missing> {
     same_code(p, net, "Settlement", "LeanSettlement", d.settlement).await?;
     let me = d.settlement;
     let s = LeanSettlement::new(me, p);
@@ -140,6 +154,7 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
     same_code(p, net, "Settlement's listings", "Listings", at).await?;
     names(net, "The listings' Settlement", read!(net, "the listings' Settlement", NamesSettlement::new(at, p).settlement()), me)?;
     names(net, "The listings' registry", read!(net, "the listings' registry", ListingsLinks::new(at, p).identity()), net.identity)?;
+    let listings = at;
 
     let at = read!(net, "Settlement's failure cap", s.failures());
     same_code(p, net, "Settlement's failure cap", "FailureCap", at).await?;
@@ -177,6 +192,7 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
         same_code(p, net, "The bounties' break reports", "Breaks", breaks).await?;
         names(net, "The break reports' Settlement", read!(net, "the break reports' Settlement", NamesSettlement::new(breaks, p).settlement()), me)?;
     }
+    let verified = Verified { dnssec, domains, bounties: (bounties != Address::ZERO).then_some(bounties), stakes, listings, court };
     if pool != Address::ZERO {
         let code = code_at(p, net, "Settlement's pool", pool).await?;
         if !built_from("UnbPool", &code) && !built_from("V4UnbPool", &code) {
@@ -186,7 +202,7 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
         names(net, "The pool's USDC", read!(net, "the pool's USDC", pair.usdc()), d.usdc)?;
         names(net, "The pool's UNB", read!(net, "the pool's UNB", pair.unb()), unb)?;
     }
-    Ok(())
+    Ok(verified)
 }
 
 #[cfg(test)]

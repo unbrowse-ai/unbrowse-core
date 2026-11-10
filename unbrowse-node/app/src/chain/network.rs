@@ -208,19 +208,23 @@ pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment
         return Err(Missing::Absent(format!("the {} network file names Settlement at {:#x}, but there's no contract there", net.name, d.settlement)));
     }
     // The chain's word, not the file's: what the file records of the code says nothing of what runs there.
-    conform::check(p, net, d).await?;
+    let verified = conform::check(p, net, d).await?;
+    // The contracts a write goes to are the ones checked here, kept for the run, never read from the RPC again.
+    pin_fixed(d.settlement, "stakes", verified.stakes);
+    pin_fixed(d.settlement, "listings", verified.listings);
+    pin_fixed(d.settlement, "court", verified.court);
     // Every amount on it is counted in its USDC's decimals, so they are the token's own word, not the file's: a file
     // written by hand, or before they were recorded, may say none or other ones.
     let usdc_decimals = USDC::new(d.usdc, p).decimals().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's USDC on {}: {e}", net.name)))?;
     // The code covers the verifier, but not the trust anchors it was given: a Settlement on any root but the DNS's own
     // would let whoever signs that root decide every site's escrow.
     let s = LeanSettlement::new(d.settlement, p);
-    let dnssec = s.dnssec().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's DNSSEC verifier on {}: {e}", net.name)))?;
+    let dnssec = verified.dnssec;
     let anchors = DnssecVerifier::new(dnssec, p).anchors().call().await.map_err(|e| Missing::Unreachable(format!("reading its trust anchors on {}: {e}", net.name)))?;
     if anchors.as_ref() != ROOT_ANCHORS {
         return Err(Missing::Absent(format!("Settlement on {} proves domains from other trust anchors than the DNS root's; update the network file", net.name)));
     }
-    let domains = s.domains().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's domain proofs on {}: {e}", net.name)))?;
+    let domains = verified.domains;
     let escrow_wait = Domains::new(domains, p).escrowWait().call().await.map_err(|e| Missing::Unreachable(format!("reading the escrow wait on {}: {e}", net.name)))?;
     // A key's cap is a daily limit because an epoch is a day: a Settlement counting epochs of another length would make
     // every limit the owner sets, and every "today" the node says, wrong. The code can't say (the length is an immutable,
@@ -229,7 +233,6 @@ pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment
     if Some(epoch_blocks_read) != epoch_blocks {
         return Err(Missing::Absent(format!("Settlement on {} counts epochs of {epoch_blocks_read} blocks, and its network file says {epoch_blocks:?}; update the network file", net.name)));
     }
-    // The bounties are Settlement's word too: a file written before they shipped names none.
-    let bounties = s.bounties().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's bounties on {}: {e}", net.name)))?;
-    Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, epoch_blocks: epoch_blocks_read, bounties: (bounties != Address::ZERO).then_some(bounties), ..d.clone() })
+    // The bounties are Settlement's word too (a file written before they shipped names none), as `check` verified it.
+    Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, epoch_blocks: epoch_blocks_read, bounties: verified.bounties, ..d.clone() })
 }

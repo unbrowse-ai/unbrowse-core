@@ -681,6 +681,8 @@ export type Settings = {
   auto_stake_unb: number;
   check_budget_usdc: number;
   gas_reserve_usdc: number;
+  max_gas_price_gwei: number;
+  gas_budget_usdc_per_day: number;
   claim_gas_share: number;
   witness: boolean;
   bounty_auto: boolean;
@@ -1406,6 +1408,8 @@ export interface OwnerCommandTypes {
         auto_stake_unb?: number;
         check_budget_usdc?: number;
         gas_reserve_usdc?: number;
+        max_gas_price_gwei?: number;
+        gas_budget_usdc_per_day?: number;
         claim_gas_share?: number;
         witness?: boolean;
         bounty_auto?: boolean;

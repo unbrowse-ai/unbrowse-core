@@ -968,7 +968,11 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     unbrowse_core::load_or_create(&keys).unwrap();
     let owner = owner_address(&keys).unwrap();
 
-    // No deployment recorded: the node starts, has no Anvil of its own, and says why Settlement can't be used.
+    // No deployment recorded: the node starts, has no Anvil of its own, and says why Settlement can't be used. The
+    // owner's copy of the network's file says so, whatever the built-in one has come to record since.
+    let mut unrecorded = network_file(net).unwrap();
+    unrecorded.deployment = None;
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &unrecorded).unwrap();
     let chain = Chain::default();
     assert!(chain.start().await.expect("the node starts on arc-testnet").is_none());
     assert!(chain.anvil.locked().is_none(), "no Anvil started");
@@ -1067,7 +1071,10 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("smaller batches are claimed");
     let (paid_lines, txs) = (10 - open(), (probe.get_transaction_count(owner).await.unwrap() - sent) as usize);
     assert!(paid_lines > 0, "the gas pays for some");
-    assert!(txs >= paid_lines.div_ceil(3) && txs > 1, "no batch carried more than the gas paid for: {paid_lines} lines in {txs} claims");
+    // Gas for three lines pays at most three, in batches of at most three: the node never sends a batch its gas can't
+    // finish. (Fees are priced as the write is signed, so the batch spends about what it was sized for, and what is left
+    // after it pays no second one.)
+    assert!(paid_lines <= 3 && txs >= paid_lines.div_ceil(3), "no batch carried more than the gas paid for: {paid_lines} lines in {txs} claims");
     let paid = d.usdc_f(s.claimedOf(owner, agent_signer(&keys, 0).unwrap().address(), epoch).call().await.unwrap());
     assert!((paid - 0.5 * (1 + paid_lines) as f64).abs() < 1e-9, "what was claimed was paid: {paid}");
     // With gas for no line, the owner is told where to get it and nothing is sent.
@@ -1097,12 +1104,14 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     assert_eq!(s.pool().call().await.unwrap(), d.pool);
     let pool = UnbPool::new(d.pool, &probe);
     assert_eq!((pool.usdc().call().await.unwrap(), pool.unb().call().await.unwrap()), (d.usdc, d.unb));
-    assert_eq!(pool.reserveUsdc().call().await.unwrap(), usdc_units(1_000.0, 6), "seeded with 1,000 USDC; a claim never swaps to burn");
-    assert_eq!(pool.reserveUnb().call().await.unwrap(), unb_units(1_000.0), "and 1,000 UNB");
+    // Seeded with 1,000 of each. A claim buys UNB through it only with the withheld half of a listing wallet's share
+    // (R6.9), never to burn: USDC goes in and UNB comes out, by what the claims withheld.
+    let (in_usdc, in_unb) = (pool.reserveUsdc().call().await.unwrap(), pool.reserveUnb().call().await.unwrap());
+    assert!(in_usdc >= usdc_units(1_000.0, 6) && in_unb <= unb_units(1_000.0) && in_unb > unb_units(990.0), "seeded with 1,000 of each, then bought from: {in_usdc} USDC units, {in_unb} UNB units");
     assert!(s.burnBuffer().call().await.unwrap() > U256::ZERO, "the claims' burn share waits in the buffer for burnBatch");
 
     // A network whose file names its pool builds Settlement on it: the tokens are the pool's, and nothing but
-    // the leak verifier, the route stakes and Settlement are deployed. One that names a token the pool doesn't trade
+    // the leak verifier, the route stakes, the domain proofs, the bounties and Settlement are deployed. One that names a token the pool doesn't trade
     // is refused before anything is sent.
     let mut named = network_file(net).unwrap();
     named.deployment = None;
@@ -1118,7 +1127,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     let d2 = on_pool.deployment.unwrap();
     assert_eq!((d2.usdc, d2.usdc_decimals, d2.unb, d2.pool), (d.usdc, 6, d.unb, d.pool), "the pool's own pair");
     assert_ne!(d2.settlement, d.settlement);
-    assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 3, "only the leak verifier, the route stakes and Settlement were deployed");
+    assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 5, "only the leak verifier, the route stakes, the domain proofs, the bounties and Settlement were deployed");
     assert_eq!(on_pool.existing, named.existing, "the file keeps what it named");
 
     // An RPC that answers as another chain is never taken for the network.
@@ -1644,7 +1653,9 @@ async fn pays_and_claims(decimals: u8) {
     let scratch = std::env::temp_dir().join(format!("unbrowse-chain-test-{}-{decimals}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     std::env::set_var("UNBROWSE_HOME", &scratch);
-    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port), ("UNBROWSE_DEVNET_USDC_DECIMALS", decimals.to_string())]);
+    // A devnet of its own, forking nothing: it mines fourteen epochs of vesting, which a fork of a live network makes
+    // block by block against that network's RPC, past the node's request bound.
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port), ("UNBROWSE_DEVNET_USDC_DECIMALS", decimals.to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
     let keys = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&keys).unwrap();
     let chain = Chain::default();
@@ -2082,8 +2093,27 @@ async fn a_new_deployment_inherits_nothing_from_the_last() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The cap and the deposit are judged in the token's units, each line rounded up as its voucher carries it: with a
+/// 6-decimal USDC two lines of 0.0000001 each go on chain as a unit each, so a cap of one unit takes one, though their
+/// whole-token sum is under it.
+#[test]
+fn caps_and_deposits_compare_in_token_units() {
+    let _home = store::scratch_home("token-units");
+    let line = |amount: f64| Receipt { index: 0, route_id: "r".into(), amount, passed: true, claimed: false, at: 0, entry: None, holders: None, bounty: None, lapsed: false };
+    let one_unit = 0.000001;
+    assert!(within_cap_in(6, &[], 0.0, one_unit, 0.0000001).is_ok(), "the first line is one unit");
+    assert!(within_cap_in(6, &[line(0.0000001)], 0.0, one_unit, 0.0000001).is_err(), "the second is a unit past the cap");
+    assert!(within_cap_in(18, &[line(0.0000001)], 0.0, one_unit, 0.0000001).is_ok(), "where units are finer, both fit");
+    let folder = store::home().join("units-receipts");
+    std::fs::create_dir_all(&folder).unwrap();
+    store::write_json(&folder.join("0-10.json"), &unbrowse_files::RECEIPTS, &vec![line(0.0000001)]).unwrap();
+    let none = Default::default();
+    assert!(covered_by_in(6, &folder, 10, 0.0000001, one_unit, &none, |_, _| true).is_err(), "a deposit of one unit covers one line");
+    assert!(covered_by_in(6, &folder, 10, 0.0000001, 2.0 * one_unit, &none, |_, _| true).is_ok());
+}
+
 /// A live network's file naming another Settlement moves the folder on, as a devnet's deploying does. A folder with no
-/// record yet can't say what it holds, so it is only stamped, and the same Settlement moves nothing.
+/// record can't say whose its state is, so it moves on too; the same Settlement moves nothing.
 #[test]
 fn a_folder_moves_on_when_its_settlement_changes() {
     let _home = store::scratch_home("own-folder");
@@ -2092,13 +2122,31 @@ fn a_folder_moves_on_when_its_settlement_changes() {
     let kept = dir().join("owed.json");
     std::fs::write(&kept, "[]").unwrap();
     own_folder(&on(1), false).unwrap();
-    assert!(kept.exists(), "nothing says this is another deployment's");
+    assert!(!kept.exists(), "no record says it is this deployment's");
+    std::fs::write(&kept, "[]").unwrap();
     own_folder(&on(1), false).unwrap();
     assert!(kept.exists(), "the same Settlement");
     own_folder(&on(2), false).unwrap();
     assert!(!kept.exists(), "another Settlement");
     let record: Deployment = store::read_json_opt(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT).unwrap();
     assert_eq!(record.settlement, Address::repeat_byte(2), "and the folder says whose it is now");
+}
+
+/// A receipt line written before a folder recorded its deployment (a node that ran before the record was kept) is
+/// never signed into the voucher of the deployment it records next: lines another Settlement already paid would be
+/// paid again from this one's deposit.
+#[test]
+fn a_voucher_never_covers_a_line_written_under_another_settlement() {
+    let _home = store::scratch_home("unrecorded-receipts");
+    std::fs::create_dir_all(dir().join("receipts")).unwrap();
+    add_receipt(0, 7, "route-a", 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    edit_receipts(0, 7, |all| {
+        all[0].claimed = true;
+        Ok(())
+    })
+    .unwrap();
+    own_folder(&Deployment { settlement: Address::repeat_byte(3), ..Deployment::default() }, false).unwrap();
+    assert!(receipts(0, 7).unwrap().is_empty(), "the old deployment's line, claimed there, is no line of this one's");
 }
 
 /// What stays in a chain's folder over a deployment is what belongs to the chain, whatever new file a deployment's
@@ -2548,6 +2596,16 @@ async fn a_registration_that_may_still_land_is_not_made_again() {
     forget_live();
 }
 
+/// Allows `spender` exactly `amount` of UNB ahead of a write, as `approve` would just before it, so a test can hold
+/// back the write itself: an allowance is for one write and goes back after it (CHAIN-1).
+async fn allow_ahead(chain: &Chain, keys: &(dyn KeyStore + Sync), spender: Address, amount: f64) {
+    let d = chain.deployed().unwrap();
+    let signer = owner_signer(keys).unwrap();
+    let me = signer.address();
+    let p = as_signer(signer).await.unwrap();
+    approve(&p, &d, spender, d.unb, me, unb_units(amount)).await.unwrap();
+}
+
 /// A bounty stake goes on twice if the owner asks twice, as an owner whose post timed out would.
 /// `cargo test -p unbrowse-node-app a_bounty_post_that_may_still_land -- --ignored`
 #[tokio::test(flavor = "multi_thread")]
@@ -2557,8 +2615,8 @@ async fn a_bounty_post_that_may_still_land_is_not_sent_again() {
     let (home, _env, chain, keys) = payer_on_a_devnet("bounty-once", 0.01, 1).await;
     let d = chain.deployed().unwrap();
     let me = owner_address(&keys).unwrap();
-    // A first stake, so the token is approved and the write that waits is the post itself.
-    bounty_post(&chain, &keys, "a route for the weather", 1_000.0).await.unwrap();
+    // The post's allowance set ahead, so the write that waits is the post itself.
+    allow_ahead(&chain, &keys, d.bounties.unwrap(), 1_000.0).await;
     let p = ProviderBuilder::new().connect_http(url());
     let before = UNB::new(d.unb, &p).balanceOf(me).call().await.unwrap();
     stop_mining(&p).await;
@@ -2575,7 +2633,8 @@ async fn a_bounty_post_that_may_still_land_is_not_sent_again() {
 }
 
 /// A write priced under the chain's fee stops every write after it. The no-op that takes its nonce clears the way, the
-/// write it replaced can't land, and a kept one reads as gone and goes again, once.
+/// write it replaced can't land, and a kept one reads as gone, since the node's own no-op is final at its nonce, and
+/// goes again, once.
 /// `cargo test -p unbrowse-node-app a_stuck_write_gives_way -- --ignored`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
@@ -2593,9 +2652,7 @@ async fn a_stuck_write_gives_way_and_a_kept_one_goes_again_once() {
     mine_and_go_on(&p).await;
     assert_eq!(p.get_transaction_count(me).latest().await.unwrap(), nonce + 1, "the replacement took the nonce");
     assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before, "and the deposit never landed");
-    assert!(deposit(&chain, &keys, 5.0).await.is_err(), "one look isn't enough to call it gone");
-    crate::inflight::age("deposit", 600);
-    deposit(&chain, &keys, 5.0).await.expect("gone, so it goes again");
+    deposit(&chain, &keys, 5.0).await.expect("the node's own no-op took its nonce, so it is gone and goes again");
     assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before + 5.0);
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
@@ -2629,8 +2686,8 @@ async fn a_pick_that_may_still_land_is_not_staked_again() {
     n.chain.start().await.expect("chain").expect("the devnet's contracts");
     let keys = n.keys.as_ref();
     faucet(&n.chain, keys, 10_000.0).await.unwrap();
-    // A first stake elsewhere, so the token is approved and the write that waits is the stake itself.
-    stake_route(&n.chain, keys, "route-elsewhere", 1.0).await.unwrap();
+    // The stake's allowance set ahead, so the write that waits is the stake itself.
+    allow_ahead(&n.chain, keys, n.chain.deployed().unwrap().settlement, 100.0).await;
     let mut s = store::load_settings();
     s.auto_stake_unb = 1_000.0;
     s.check_budget_usdc = 0.0;
@@ -2656,8 +2713,8 @@ async fn a_pick_that_may_still_land_is_not_staked_again() {
 async fn an_owners_stake_that_may_still_land_is_not_staked_again() {
     let _one = crate::testchain::one_at_a_time().await;
     let (home, _env, chain, keys) = payer_on_a_devnet("stake-once", 0.01, 1).await;
-    // A first stake elsewhere, so the token is approved and the write that waits is the stake itself.
-    stake_route(&chain, &keys, "route-elsewhere", 1.0).await.unwrap();
+    // The stake's allowance set ahead, so the write that waits is the stake itself.
+    allow_ahead(&chain, &keys, chain.deployed().unwrap().settlement, 100.0).await;
     let p = ProviderBuilder::new().connect_http(url());
     stop_mining(&p).await;
     assert!(tokio::time::timeout(GIVES_UP, stake_route(&chain, &keys, "route-a", 100.0)).await.is_err(), "the stake waits to be mined");

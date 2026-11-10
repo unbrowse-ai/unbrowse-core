@@ -178,10 +178,11 @@ pub async fn bounties_of(p: &impl Provider, d: &Deployment) -> Result<Address, S
     bounties_named(p, d).await?.ok_or_else(|| "this network has no bounties: its Settlement was deployed naming none, before bounties shipped in every deployment (spec §80, R8.11)".into())
 }
 
-/// The same, none when Settlement names none: the network has no bounties, which is no error.
-pub async fn bounties_named(p: &impl Provider, d: &Deployment) -> Result<Option<Address>, String> {
-    let b = LeanSettlement::new(d.settlement, p).bounties().call().await.map_err(|e| e.to_string())?;
-    Ok((b != Address::ZERO).then_some(b))
+/// The same, none when Settlement names none: the network has no bounties, which is no error. The address is the one
+/// the deployment recorded when it was made or checked (`conform::check`), never read from the RPC again: the node
+/// approves UNB to it, so an answer that named another address would hand that address the owner's UNB.
+pub async fn bounties_named(_p: &impl Provider, d: &Deployment) -> Result<Option<Address>, String> {
+    Ok(d.bounties.filter(|b| *b != Address::ZERO))
 }
 
 /// Posts `amount` UNB, a whole number of 1,000, as a bounty stake on `intent`, from the owner's wallet: no fee, no
@@ -204,8 +205,15 @@ pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), intent: &s
         crate::inflight::Settled::Waiting(s) => return Err(format!("posting this stake ({:#x}) isn't mined yet, so nothing more was sent: the node looks at it again each pass", s.tx)),
         crate::inflight::Settled::Landed(_, receipt) => receipt,
         crate::inflight::Settled::Clear => {
-            approve(&p, b, d.unb, me, units).await?;
-            crate::rpc::once!(Bounties::new(b, &p).post(intent.to_string(), units), &key, amount, None, "posting the bounty stake")
+            approve(&p, &d, b, d.unb, me, units).await?;
+            let bt = Bounties::new(b, &p);
+            let call = bt.post(intent.to_string(), units);
+            let sent: Result<_, String> = async { Ok(crate::rpc::once!(call, &key, amount, None, "posting the bounty stake")) }.await;
+            // What the post didn't pull goes back once its fate is known; one that may still land keeps exactly its own.
+            if sent.as_ref().err().is_none_or(|e| !crate::rpc::unsettled(e)) {
+                take_back_allowance(&p, b, d.unb, me).await?;
+            }
+            sent?
         }
     };
     if !receipt.status() {
