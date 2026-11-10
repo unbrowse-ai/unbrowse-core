@@ -53,6 +53,12 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertNotIn("actions/cache/restore", text, str(path))
             self.assertNotIn("Swatinem/rust-cache", text, str(path))
 
+    def test_bank_does_not_run_secret_bearing_agent_on_pull_request_code(self):
+        bank = (ROOT / ".github/workflows/bank.yml").read_text()
+        writes = bank.split("      - name: Writes\n", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("if: github.event_name != 'pull_request'", writes)
+        self.assertIn('if [ "$EVENT_NAME" != pull_request ]; then', bank)
+
 
 if __name__ == "__main__":
     unittest.main()
