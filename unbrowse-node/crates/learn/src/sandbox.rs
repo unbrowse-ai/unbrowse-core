@@ -917,12 +917,17 @@ const bootOrder = () => {
     const type = String(t.attrs.type || '').toLowerCase().split(';')[0].trim();
     const runs = !type || /javascript|ecmascript|module/.test(type);
     if (!runs) continue;
+    // A `<script type="module">` runs as a module, with its own scope and its imports linked: a bundler's shared
+    // vendor chunk is a module with no `export` of its own, and running it as a classic script puts its bindings in
+    // the page's global where they are undefined (Etsy's `chunk-a-vendor` read `p.createElement` and stopped the app).
+    const asModule = /module/.test(type);
     if (t.attrs.src) {
       let abs = String(t.attrs.src);
       try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
-      if (byUrl.has(abs) && !seen.has(abs)) { seen.add(abs); named = true; list.push({ url: abs, body: byUrl.get(abs) }); }
+      if (byUrl.has(abs) && !seen.has(abs)) { seen.add(abs); named = true; list.push({ url: abs, body: byUrl.get(abs), module: asModule }); }
     } else if (t.close < spec.html.length && spec.html.slice(t.end, t.close).trim()) {
-      list.push({ url: 'inline:' + list.length, body: spec.html.slice(t.end, t.close) });
+      const url = asModule ? spec.pageUrl + '#inline-' + list.length : 'inline:' + list.length;
+      list.push({ url, body: spec.html.slice(t.end, t.close), module: asModule });
     }
   }
   // A script the document does not name is a lazy chunk, and a browser runs it only when the page asks for it. Run it
@@ -949,6 +954,12 @@ setTimeout(done, spec.settleMs + 4000);
     try {
       if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[boot] ' + s.url + '\n'); } catch (e) {} }
       noteUsed(s.url);
+      if (s.module) {
+        // A module's scope is its own; its imports link through the same line as the page's fetches.
+        await loadModule(String(s.url), String(s.body));
+        watchChunks();
+        continue;
+      }
       // `import()` is a keyword a script cannot be parsed with, and `import.meta` a module's. Both become calls this
       // harness answers: the chunk comes over the same line as a fetch, and runs here.
       const body = String(s.body).replace(/\bimport\s*\(/g, '__ubImport(').replace(/\bimport\.meta\b/g, '__ubMeta');
@@ -1897,7 +1908,39 @@ mod tests {
         assert_eq!(paths, vec!["one", "two"], "both signed steps come from one boot: {:?}", calls.iter().map(|c| &c.url).collect::<Vec<_>>());
     }
 
-    /// A page that reads a server-sent stream the way Trip's does (`response.body.getReader()`) and makes the call that
+    /// A `<script type="module">` runs as a module, not as a classic script: its top-level bindings are its own and
+    /// its imports link through the page's line. A bundler's vendor chunk is a module with no exports of its own, and
+    /// running it as a classic script leaves its bindings undefined (Etsy's vendor read a document alias it never got).
+    #[test]
+    fn a_module_script_runs_in_its_own_scope_and_links_its_imports() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://shop.example/one.js".into(), r#"
+            import { x } from '/two.js';
+            const document = undefined;
+            fetch('/api/search', { method: 'POST', headers: { 'x-module': x }, body: '{}' });
+        "#.into())];
+        let html = r#"<html><head><script type="module" src="/one.js"></script></head><body>page</body></html>"#;
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/two.js" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "text/javascript".into())],
+                    response_body: Some("export const x = 'm';".into()), response_mime: "text/javascript".into(),
+                    resource_type: None, main_frame: None,
+                })
+            } else {
+                Err("not asked".into())
+            }
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the module's signed call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-module")).map(|(_, v)| v.as_str());
+        assert_eq!(got, Some("m"), "{:?}", signed.headers);
+    }
+
     /// A challenge page's own proof: its script computes a value, sends it, and writes the clearance the site answers
     /// with into its cookie jar. A door pass reads the page's scripts and hands back the cookie it earned.
     #[test]
@@ -1929,6 +1972,7 @@ mod tests {
         assert!(run.cookies.iter().any(|(k, v)| k == "cf_clearance" && v == "earned"), "{:?}", run.cookies);
     }
 
+    /// A page that reads a server-sent stream the way Trip's does (`response.body.getReader()`) and makes the call that
     /// follows it. The bridge answer may lose the content-type; the body says what it is, and the stream is readable.
     #[test]
     fn a_page_can_read_a_server_sent_stream_and_make_the_call_after_it() {
