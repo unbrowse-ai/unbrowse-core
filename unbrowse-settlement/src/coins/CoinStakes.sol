@@ -108,6 +108,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     error NothingOwed();
     error AmountNotReceived(uint256 expected, uint256 received);
     error NotWired(address named);
+    error MoreThanSupply(uint256 amount);
 
     constructor(IRouteCoins coins, IERC20 usdc, ICoinSettlement settlement, address fetch, uint64 defaultDelay) {
         if (
@@ -346,6 +347,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     // ─────────────────────────────────────────────────────────────── internals
 
     function _stake(address coin, address wallet, address from, uint256 amount, uint64 delay) private {
+        if (amount > SUPPLY) revert MoreThanSupply(amount);
         uint64 ep = _epoch();
         Book storage b = _book(coin, ep);
         Position storage p = _positions[coin][wallet];

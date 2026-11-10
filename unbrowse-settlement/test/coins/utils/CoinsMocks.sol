@@ -17,6 +17,18 @@ contract MockSettlement is ICoinSettlement {
     mapping(bytes32 => E) private _entries;
     mapping(address => address) private _root;
     uint256 public epochSeconds;
+    // A hostile Settlement's lies: an epoch of its choosing (it may run backwards), and one controller for everyone.
+    bool public forcing;
+    uint64 public forcedEpoch;
+    address public everyone;
+
+    function forceEpoch(uint64 e) external {
+        (forcing, forcedEpoch) = (true, e);
+    }
+
+    function joinEveryone(address root) external {
+        everyone = root;
+    }
 
     function setEntry(bytes32 entryId, address contributor, bool live) external {
         bytes32 site = _entries[entryId].site;
@@ -41,11 +53,13 @@ contract MockSettlement is ICoinSettlement {
     }
 
     function controllerOf(address who) external view returns (address) {
+        if (everyone != address(0)) return everyone;
         address r = _root[who];
         return r == address(0) ? who : r;
     }
 
     function epoch() external view returns (uint64) {
+        if (forcing) return forcedEpoch;
         return epochSeconds == 0 ? uint64(block.number / 7200) : uint64(block.timestamp / epochSeconds);
     }
 }
