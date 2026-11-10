@@ -192,6 +192,7 @@ function roleKeys(name, role, root) {
   if (!values.length && root.version === 1 && process.env.UNBROWSE_RELEASE_KEY) values.push(process.env.UNBROWSE_RELEASE_KEY);
   if (!values.length && root.version > 1) throw new Error(`root ${root.version} disables the release-key fallback; set ${name}`);
   const keys = values.map(privateKey);
+  if (new Set(keys.map((k) => k.id)).size !== keys.length) throw new Error(`${name} must use distinct private keys`);
   if (keys.length < role.threshold) throw new Error(`${name} needs ${role.threshold} private keys for root ${root.version}`);
   for (const key of keys) if (!role.keys.includes(key.id)) throw new Error(`${name} key ${key.id} isn't a ${roleName} key root ${root.version} names`);
   return keys;

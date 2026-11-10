@@ -104,6 +104,16 @@ test("a targets or timestamp key the trusted root doesn't name is refused before
   assert.ok(stranger.id);
 });
 
+test("targets signatures refuse duplicate key material", async () => {
+  const { dir, opts, empty } = await world();
+  process.env.UNBROWSE_TARGETS_KEY_2 = pem(4);
+  await assert.rejects(
+    main(["release", "13.5.0", dist(dir, "13.5.0"), "--from", empty, "--out", join(dir, "duplicate-target-key"), ...opts]),
+    /UNBROWSE_TARGETS_KEY must use distinct private keys/,
+  );
+  delete process.env.UNBROWSE_TARGETS_KEY_2;
+});
+
 test("root rotation requires distinct threshold root keys and disables release-key fallback", async () => {
   const { dir, opts, empty } = await world();
   const roots = opts[1];
