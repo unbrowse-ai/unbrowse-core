@@ -51,15 +51,15 @@ average, the weight), and the 21 scenario tests of the first round are stated fo
 
 | Scenario | Result |
 |---|---|
-| Three more wallets fetch a route (`use_report`) | each fetch lifts rank about 9% (798,781 to 1,023,559); the lister's coins go from 302 to 331 in value; each later user gets fewer coins for the same fee |
+| Three more wallets fetch a route (`use_report`) | each fetch lifts rank 9 to 11% (811,638 to 1,072,224); the lister's coins go from 303 to 337 in value; each later user gets fewer coins for the same fee |
 | A quiet working route | rank unchanged a day and three more days later |
-| A route breaks and its four users' calls fail, nobody sells (`selection_report`) | −20%: the users' stake stops counting; the lister who stays keeps the rest |
-| A fix is listed with 30 staked and the same four users fetch it | 0, then 350,228, 459,804, 554,560 and 641,299, against the broken route's 816,340. The model has no more wallets to reach the crossover |
-| The same with fetched coins left unstaked (`coins_fetch_unstaked`) | the broken route loses 7%, and the fix stalls: 206,116 after one fetch, 216,939 after four |
-| A lister launches ahead of a 3,000 bounty (`limit_report`) | with no limit it nets 2,330; with a limit of twice the opening price nothing fills, the poster keeps 3,000 and the lister loses 21 |
-| The same stake with an exit of an hour, a day, a week (`exit_report`) | 373,224, 798,781, 1,006,716 |
-| An unstaked buy of 3,000, held a day (`day_pump_report`) | +89% while held, back to where it was a day after it sells, for 61 in fees |
-| 100 wash lines against buying and staking the same coins (`wash_or_buy_report`) | the same rank; the wash spends 9,500 USDC units for coins worth 5,389, the buy 5,500 UNB units |
+| A route breaks and its four users' calls fail, nobody sells (`selection_report`) | −22% (1,072,224 to 832,945): the users' stake stops counting; the lister who stays keeps the rest |
+| A fix is listed with 30 staked and the same four users fetch it | 0, then 370,079, 492,579, 598,695 and 696,260, against the broken route's 832,945. Two more fetches cross it (below) |
+| The same with fetched coins left unstaked (`coins_fetch_unstaked`) | the broken route loses 8%, and the fix stalls: 206,710 after one fetch, 219,345 after four |
+| A lister launches ahead of a 3,000 bounty (`limit_report`) | with no limit it nets 2,337; with a limit of twice the opening price nothing fills, the poster keeps 3,000 and the lister loses 14 |
+| The same stake with an exit of an hour, a day, a week (`exit_report`) | 394,994, 811,638, 1,018,403 |
+| An unstaked buy of 3,000, held a day (`day_pump_report`) | +88% while held, back to where it was a day after it sells, for 61 in fees |
+| 100 wash lines against buying and staking the same coins (`wash_or_buy_report`) | the wash ranks 8% lower; it spends 10,000 USDC units for coins worth 5,965, the buy 6,500 UNB units for coins worth 6,369 |
 | A rival's 900 wash lines in a network of 10 | no effect (with the weight on, `coins_weighted_small`: −95%) |
 
 What this accepts, and what is still open:
