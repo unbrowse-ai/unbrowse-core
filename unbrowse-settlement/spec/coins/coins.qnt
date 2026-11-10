@@ -102,7 +102,8 @@ module coins {
   pure val route_coin_platform_cut = 0   // superseded by `decide.one-part-to-stake`
   /// `param.route_coin.bounty_lister_share` (0.5), in bps.
   pure val route_coin_bounty_lister_share = 5000
-  /// `param.rank.price_window` (72 hours), in minutes. `coins_current` runs `RANK_WINDOW = 1440` (one day) in its place.
+  /// The fork's `param.rank.price_window` (72 hours), in minutes; the first-round scenarios and two finding invariants
+  /// still wait this long. The parameter is 24 hours since 11 Nov 2026: `coins_current` prices rank over `RANK_WINDOW = 1440`.
   pure val rank_price_window = 4320
   /// `param.rank.stake_age` (72 hours), in minutes.
   pure val rank_stake_age = 4320
