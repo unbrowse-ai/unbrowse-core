@@ -1711,6 +1711,15 @@ fn card_gate(site: &str, tab: &str, args: &[String]) -> Result<Option<String>, S
     }
 }
 
+/// Refuses, before anything else runs, a command [`card_gate`] would refuse on `site`: the caller does nothing of its
+/// own in the site's pages first.
+pub(crate) fn refuse_where_a_card_sits(site: &str, args: &[String]) -> Result<(), String> {
+    if card_safe(args).is_none() && site_holds_a_card(site) {
+        return Err(CARD_IS_THE_OWNERS.into());
+    }
+    Ok(())
+}
+
 /// Why a request the node would send to `host` waits (`unbrowse_learn::hold`): a card sits in a page of its site, or
 /// the owner is deciding on one. The payment is theirs to submit, so no route, heal, shared route or signing page of
 /// the node's reaches the site meanwhile.
@@ -3210,6 +3219,23 @@ mod tests {
         unlock_card(&live);
         let _ = lock_for_a_card("gate.example", "1:pay", store::now() - 1);
         assert_eq!(card_gate("gate.example", &tab_of("1:pay"), &args(&["scroll", "down"])), Ok(None), "a lapsed lock");
+    }
+
+    /// The agent API refuses a command on a site a card sits in before the node does anything of its own in its pages
+    /// (its passkey guard, a look before a click), so what `act` would refuse sets off no page code first; the three
+    /// safe commands and the card's own approved fill go on to their gates.
+    #[test]
+    fn nothing_runs_in_a_held_site_before_its_refusal() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let lock = lock_for_a_card("early.example", "1:pay", store::now() + 60);
+        for refused in [&["snapshot", "-i"][..], &["click", "@pay"], &["scroll", "down"], &["focus", "@pan"], &["get", "text", "body"]] {
+            assert_eq!(refuse_where_a_card_sits("early.example", &args(refused)), Err(CARD_IS_THE_OWNERS.to_string()), "{refused:?}");
+        }
+        for safe in [&["close"][..], &["get", "url"], &["get", "title"]] {
+            assert!(refuse_where_a_card_sits("early.example", &args(safe)).is_ok(), "{safe:?}");
+        }
+        unlock_card(&lock);
+        assert!(refuse_where_a_card_sits("early.example", &args(&["click", "@pay"])).is_ok());
     }
 
     #[test]
