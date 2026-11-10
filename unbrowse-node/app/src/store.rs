@@ -1027,8 +1027,11 @@ pub struct Settings {
     pub gas_budget_usdc_per_day: f64,
     /// A second RPC of the same chain the node checks the first against (`rpc::second`), named by the owner: every
     /// receipt it acts on, the blocks they are in, the chain's ID, and the balances its writes are judged by are read
-    /// there too, and a different answer stops every write (`rpc::halt`). None by default: one RPC, whose receipts the
-    /// node proves against their blocks where it can (`proof`).
+    /// there too, and a different answer stops every write (`rpc::halt`); while it is behind or not answering, writes
+    /// wait. It must be run by another operator than the first: the node refuses one under the first's registrable
+    /// domain or resolving to any of its addresses (`rpc::independent`), but code can't prove two operators independent,
+    /// and that they are is the owner's judgement. None by default: with one RPC on a chain reached over the network the
+    /// node holds back every write that must not go twice and gives back no gas it set aside (`rpc::HELD_BACK`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_rpc: Option<String>,
     /// The most of what a batch of receipt lines pays that its gas may cost before the node claims it by itself
@@ -1118,7 +1121,7 @@ pub const SPENDING: &[(&str, Loosens, &str)] = &[
     ("bounty_auto", Loosens::On, "take bounty steps for you"),
     ("private_network", Loosens::On, "let routes reach addresses on this computer's own network"),
     ("chain", Loosens::Any, "move it to another chain, where it pays with that chain's money"),
-    ("check_rpc", Loosens::Any, "change the second RPC it checks every receipt and balance against"),
+    ("check_rpc", Loosens::Any, "change the second RPC it checks every receipt and balance against (it must be another operator's: endpoints of one provider, under one domain or on one address, are refused, and whether two are truly independent is your judgement)"),
 ];
 
 /// What a settings change from `now` to `to` (both as the settings file holds them; `to` may name only some fields)

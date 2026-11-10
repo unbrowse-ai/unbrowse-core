@@ -441,7 +441,7 @@ pub fn followed_now(current: bool, second_named: bool, witness: Option<crate::an
 
 /// Whether the node may sign a write now, and the chain it names: writes aren't stopped (`halted`), the RPC is the
 /// chain the node runs on (`same_chain`), a write that must not go twice has a second RPC named on a chain reached
-/// over the network (`may_write`), and the chain was
+/// over the network (`may_write`), a second RPC named is no alias of the first (`independent`), and the chain was
 /// followed to its finalized head on this very call (`followed_now`), which also starts a run of checkpoints before any
 /// block this write can land in. Every write the node signs passes here (`send_write`, `inflight::send`).
 pub async fn write_gate<P: Provider>(p: &P, pinned: Option<u64>, signs: Signs) -> Result<u64, String> {
@@ -455,12 +455,65 @@ pub async fn write_gate<P: Provider>(p: &P, pinned: Option<u64>, signs: Signs) -
         crate::store::tell_once(&crate::chain::dir().join("no-second-rpc"), &why);
         return Err(why);
     }
+    if let (false, Some(s)) = (here, &second) {
+        independent(&crate::chain::url(), s).await?;
+    }
     let followed = crate::anchor::advance(chain_id).await?;
     if let Err(why) = followed_now(followed.current, second.is_some(), followed.witness) {
         crate::store::tell_once(&crate::chain::dir().join("not-followed"), &format!("Writes wait: {why}. They go once it is back."));
         return Err(why);
     }
     Ok(chain_id)
+}
+
+/// Whether two host names share a registrable domain (the name a registrant controls, by the public suffix list):
+/// two endpoints under one are one operator's. An address, or a name with no public suffix, is compared whole.
+pub fn same_registrable(a: &str, b: &str) -> bool {
+    let reg = |h: &str| {
+        let h = h.trim_end_matches('.').to_ascii_lowercase();
+        psl::domain_str(&h).map(str::to_string).unwrap_or(h)
+    };
+    reg(a) == reg(b)
+}
+
+/// Whether two sets of addresses share one.
+pub fn shares_address(a: &[std::net::IpAddr], b: &[std::net::IpAddr]) -> bool {
+    a.iter().any(|x| b.contains(x))
+}
+
+async fn addresses(url: &reqwest::Url) -> Result<Vec<std::net::IpAddr>, String> {
+    let host = url.host_str().ok_or_else(|| format!("{url} names no host"))?.trim_matches(['[', ']']).to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let found = tokio::net::lookup_host((host.as_str(), port)).await.map_err(|e| format!("{host} doesn't resolve: {e}"))?;
+    Ok(found.map(|a| a.ip()).collect())
+}
+
+/// Whether the second RPC the owner named can stand as a second witness to the first: not under the same registrable
+/// domain, and resolving to no address the first resolves to (a DNS alias, another port of the same host). Code can't
+/// prove two operators independent; it refuses only what is plainly one, and that the rest are independent is the
+/// owner's judgement (`check_rpc`). A host that doesn't resolve is refused too. Kept for ten minutes.
+pub async fn independent(first: &reqwest::Url, second: &reqwest::Url) -> Result<(), String> {
+    use crate::sync::Locked;
+    static SEEN: std::sync::Mutex<Option<(String, String, u64, Result<(), String>)>> = std::sync::Mutex::new(None);
+    let (a, b, now) = (first.to_string(), second.to_string(), crate::store::now());
+    if let Some((x, y, at, r)) = SEEN.locked().clone() {
+        if x == a && y == b && now.saturating_sub(at) < 600 {
+            return r;
+        }
+    }
+    let r = async {
+        let (fh, sh) = (first.host_str().unwrap_or_default(), second.host_str().unwrap_or_default());
+        if same_registrable(fh, sh) {
+            return Err(format!("the second RPC ({sh}) is under the same domain as the first ({fh}): two endpoints of one operator are one witness, so no write goes out until another operator's is named"));
+        }
+        if shares_address(&addresses(first).await?, &addresses(second).await?) {
+            return Err(format!("the second RPC ({sh}) resolves to an address the first ({fh}) resolves to: one server under two names is one witness, so no write goes out until another operator's is named"));
+        }
+        Ok(())
+    }
+    .await;
+    *SEEN.locked() = Some((a, b, now, r.clone()));
+    r
 }
 
 /// Why the node stopped writing, once an RPC's answers contradicted themselves or the owner's second RPC: from then on
@@ -1134,6 +1187,20 @@ pub(crate) mod tests {
         assert!(may_write(false, false, Signs::Ordinary).is_ok(), "an ordinary write goes, checked against the one RPC");
         assert!(may_write(false, true, Signs::Once).is_ok());
         assert!(may_write(true, false, Signs::Once).is_ok());
+    }
+
+    /// Two endpoints of one operator are one witness: the same host on another port, a name under the same registrable
+    /// domain, a DNS alias of the same address. Code refuses what is plainly one; the rest is the owner's judgement.
+    #[tokio::test]
+    async fn one_operators_endpoints_are_not_two_witnesses() {
+        let u = |s: &str| s.parse::<reqwest::Url>().unwrap();
+        assert!(independent(&u("https://rpc.example.com/"), &u("https://rpc.example.com:8443/")).await.is_err(), "the same host on another port");
+        assert!(independent(&u("https://a.example.com/v1"), &u("https://b.example.com/v2")).await.is_err(), "two names under one domain");
+        assert!(same_registrable("rpc.example.co.uk", "other.example.co.uk") && !same_registrable("example.co.uk", "other.co.uk"), "by the public suffix list, not two labels");
+        assert!(independent(&u("http://127.0.0.1:8545/"), &u("http://localhost:9545/")).await.is_err(), "a name that resolves to the first's address");
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert!(shares_address(&[ip("10.0.0.1"), ip("10.0.0.2")], &[ip("10.0.0.2")]));
+        assert!(!shares_address(&[ip("10.0.0.1")], &[ip("10.0.0.3")]));
     }
 
     /// A write is signed only when the chain was followed to its finalized head on this very call, and with a second RPC
