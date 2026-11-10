@@ -336,70 +336,34 @@ pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: O
     }
 }
 
-/// A card payment that went without asking, in the activity the owner reads: nothing about it is silent.
-pub(super) fn paid_within_limit(node: &Arc<Node>, a: &Agent, card: &str, site: &str, amount: Option<f64>) {
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: a.name.clone(),
-        site: site.to_string(),
-        what: format!("Paid {} with {card} on {site}, within your limit", amount.map(|x| x.to_string()).unwrap_or_default()),
-        kind: "vault".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: None,
-    });
-    node.events.emit("activity", ());
-}
-
-/// A card goes into a checkout page only once the owner approved paying with it there. One approval covers the
-/// checkout's fields (number, expiry, code, name) on that page's site, in the asking session's own tab, for
-/// `browse::CARD_GRANT_SECS`; a later purchase, or another session's checkout, asks again.
+/// A card fill is individually approved. The browser does not expose a generic, trustworthy binding between page text
+/// and the charge sent by a later checkout action, so limits cannot authorize a fill from a caller-stated number.
 async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, card: &vault::CardRef) -> Result<(), Fail> {
     let (named, args2, session2) = (site.trim().to_string(), args.to_vec(), session.to_string());
-    let (browser, on) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+    let (browser, on, page, checkout) = tokio::task::spawn_blocking(move || -> Result<(String, String, String, String), String> {
         let browser = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
-        let (on, _) = crate::browse::checkout_site(&browser, &session2)?;
+        let (on, page) = crate::browse::checkout_site(&browser, &session2)?;
+        let checkout = crate::browse::checkout_fingerprint(&browser, &session2)?;
         // The owner's window shows the checkout of the session asking.
         crate::browse::to_front(&browser, &session2);
-        Ok((browser, on))
+        Ok((browser, on, page, checkout))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    if crate::browse::card_granted(&on, &card.label, session) {
-        return Ok(());
-    }
     let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    // Within the owner's limit nothing asks (spec §103): the amount the agent states has to be on the page, so an agent
-    // can't state one the page never shows. Anything else asks, and says why.
-    let amount = crate::browse::card_amount(args);
-    let shows = match amount {
-        Some(x) => {
-            let (b, s) = (browser.clone(), session.to_string());
-            tokio::task::spawn_blocking(move || crate::browse::checkout_shows(&b, &s, x)).await.unwrap_or(false)
-        }
-        None => false,
-    };
-    let keys = node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let over = match amount.filter(|_| !shows) {
-        Some(x) if vault::card_limits(&keep).iter().any(|l| l.card == card.label && l.site == on) => Err(Some(format!("the agent says this costs {x}, and the page doesn't show that"))),
-        _ => vault::take_from_limit(&keep, &card.label, &on, amount, store::now()),
-    };
-    let over = match over {
-        Ok(()) => {
-            paid_within_limit(node, a, &shown, &on, amount);
-            crate::browse::grant_card(&on, &card.label, session);
-            return Ok(());
-        }
-        Err(why) => why,
-    };
+    let over = Some("the amount and currency are not bound to the charge sent by the page; check the live checkout".into());
     ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new(), over }).await?;
-    // The approval is for this session's checkout, the one the owner was shown: another session's on the same site
-    // asks again.
-    crate::browse::grant_card(&on, &card.label, session);
+    let (browser2, session2) = (browser.clone(), session.to_string());
+    let after = tokio::task::spawn_blocking(move || {
+        let (on_after, page_after) = crate::browse::checkout_site(&browser2, &session2)?;
+        let fingerprint = crate::browse::checkout_fingerprint(&browser2, &session2)?;
+        Ok::<_, String>((on_after, page_after, fingerprint))
+    }).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(|e| (StatusCode::CONFLICT, e))?;
+    if after.0 != on || after.1 != page || after.2 != checkout {
+        return Err((StatusCode::CONFLICT, "checkout changed while approval was pending; ask the owner again".into()));
+    }
+    crate::browse::approve_card_fill(&on, &card.label, session, &page, &checkout, &args[1], card.field);
     Ok(())
 }
 
