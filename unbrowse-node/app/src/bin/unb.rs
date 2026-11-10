@@ -14,10 +14,11 @@
 //!                                           (`--session`, else `UNB_SESSION`) has its own tab of a site's browser;
 //!                                           commands naming none share the key's own
 //!   unb challenge look [--url <page>] [--site <site>] [--session <name>]
-//!              [click x y | drag x y to_x to_y | type --text <words> | press --key Enter | wait --ms 2000 | done]
+//!              [click x y | drag x y to_x to_y | type --text - | press --key Enter | wait --ms 2000 | done]
 //!                                           a page that asks for a person, shown as a picture: read it, take one
 //!                                           step, and the reply is the page again (image is a path; asks is the
-//!                                           page's answer)
+//!                                           page's answer). What `type` types comes on stdin (`--text -`), never
+//!                                           the command line, which other programs can read
 //!   unb open <unbrowse://link>              what a link names, from the network and the chain: calls nothing, pays nothing
 //!   unb logins                              the vault's logins, by reference (never a password)
 //!   unb whoami
@@ -72,10 +73,14 @@ fn main() -> ExitCode {
         eprintln!("set UNBROWSE_AGENT_TOKEN, or run `unbrowse connect`: add an agent in the Unbrowse app (Money, Agents) to get its setup");
         return ExitCode::from(2);
     };
+    if let Some(why) = text_on_command_line(&args) {
+        eprintln!("{why}");
+        return ExitCode::from(2);
+    }
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--intent <intent id> | --bounty <id> --report <id>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--intent <intent id> | --bounty <id> --report <id>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = signed_client::plain(std::time::Duration::from_secs(330));
@@ -198,9 +203,36 @@ enum Req {
     Post(String, Value),
 }
 
+/// Why a command is refused before anything is read or sent: `unb challenge --text <words>` puts what is typed (a
+/// code, a password) on the command line, where other programs read it while unb runs. The words come on stdin.
+fn text_on_command_line(args: &[String]) -> Option<String> {
+    if args.first().map(String::as_str) != Some("challenge") {
+        return None;
+    }
+    let at = args.iter().position(|a| a == "--text")?;
+    (args.get(at + 1).map(String::as_str) != Some("-")).then(|| {
+        "unb challenge: what is typed is read from stdin, never the command line, where other programs can read it: \
+         printf '%s' \"$WORDS\" | unb challenge type --text -"
+            .to_string()
+    })
+}
+
+/// All of stdin, without the one line end a shell's `echo` leaves.
+fn stdin_text() -> Option<String> {
+    use std::io::Read;
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s).ok()?;
+    Some(s.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(&s).to_string())
+}
+
 /// The request a command makes, or none for a command unb doesn't know. Each of the node's primitives
 /// (`agent-api.json`) has its command here: `every_primitive_has_its_command`.
 fn request(args: &[String]) -> Option<Req> {
+    request_with(args, &mut stdin_text)
+}
+
+/// [`request`], with what `--text -` reads from stdin given by `stdin`.
+fn request_with(args: &[String], stdin: &mut dyn FnMut() -> Option<String>) -> Option<Req> {
     Some(match args.first().map(String::as_str) {
         Some("whoami") => Req::Get("/v1/whoami".into(), None),
         Some("verify-candidates") => Req::Get("/v1/verify".into(), None),
@@ -233,7 +265,11 @@ fn request(args: &[String]) -> Option<Req> {
                     "--url" => url = rest.next().cloned().unwrap_or_default(),
                     "--site" => site = rest.next().cloned().unwrap_or_default(),
                     "--session" => session = rest.next().cloned().unwrap_or_default(),
-                    "--text" => text = rest.next().cloned(),
+                    // Only from stdin (`text_on_command_line`): words on the command line are refused.
+                    "--text" => match rest.next().map(String::as_str) {
+                        Some("-") => text = Some(stdin()?),
+                        _ => return None,
+                    },
                     "--key" => key = rest.next().cloned(),
                     "--ms" => ms = rest.next().and_then(|v| v.parse().ok()),
                     other if other.starts_with("--") => return None,
@@ -645,6 +681,22 @@ mod tests {
                 None => panic!("unb has no command {cli} for {}", p["tool"]),
             }
         }
+    }
+
+    /// What a challenge types comes from stdin: `--text -` sends what stdin held, and words given on the command line
+    /// are refused before anything is read or sent.
+    #[test]
+    fn challenge_text_comes_from_stdin_never_the_command_line() {
+        let args: Vec<String> = ["challenge", "type", "--text", "-"].iter().map(|s| s.to_string()).collect();
+        assert!(text_on_command_line(&args).is_none());
+        let Some(Req::Post(path, body)) = request_with(&args, &mut || Some("4417 code".into())) else { panic!("a step is a POST") };
+        assert_eq!((path.as_str(), body["action"].as_str(), body["text"].as_str()), ("/v1/challenge", Some("type"), Some("4417 code")));
+        for words in [&["challenge", "type", "--text", "hunter2"][..], &["challenge", "type", "--text"][..]] {
+            let args: Vec<String> = words.iter().map(|s| s.to_string()).collect();
+            assert!(text_on_command_line(&args).is_some_and(|why| why.contains("stdin")), "{words:?}");
+            assert!(request_with(&args, &mut || panic!("stdin is never read for words on the command line")).is_none());
+        }
+        assert!(text_on_command_line(&["browse".into(), "--text".into(), "x".into()]).is_none(), "only the challenge's text");
     }
 
     /// A browse names the session it runs in, so two scripts on one key each keep their own page.
