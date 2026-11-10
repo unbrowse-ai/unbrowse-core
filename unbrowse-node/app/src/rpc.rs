@@ -341,7 +341,8 @@ pub async fn settle_proven<P: Provider>(p: &P, spend: Spend, tx: alloy::primitiv
             Err(why)
         }
         Ok(crate::proof::Inclusion::Unprovable(why)) => {
-            sut_sometimes!(true, "a write's receipt couldn't be proven", &serde_json::json!({ "why": why }));
+            // Its most stays counted; the owner hears once that this chain's receipts can't be proven here.
+            crate::store::tell_once(&crate::chain::dir().join("unprovable"), &format!("The node can't prove its writes' receipts on this chain ({why}): it counts each write's gas at its most, and lets a kept write go only on the slower rules"));
             Ok(None)
         }
         Err(e) => {
