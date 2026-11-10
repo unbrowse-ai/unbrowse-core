@@ -2250,65 +2250,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// A first RPC that lies only about where the chain is: every request goes on to `real`, but the chain's head tags
-    /// (`latest`, `safe`, `finalized`, `pending`) and `eth_blockNumber` are answered as of `behind` blocks before the
-    /// real finalized head. Its blocks and state are the real ones, so a second RPC holds the same block it names.
-    async fn stale_primary(real: reqwest::Url, behind: std::sync::Arc<std::sync::atomic::AtomicU64>) -> reqwest::Url {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
-        tokio::spawn(async move {
-            let client = reqwest::Client::new();
-            while let Ok((mut conn, _)) = listener.accept().await {
-                let (client, real, behind) = (client.clone(), real.clone(), behind.clone());
-                tokio::spawn(async move {
-                    let mut got = Vec::new();
-                    let mut buf = vec![0u8; 64 * 1024];
-                    let body = loop {
-                        let n = conn.read(&mut buf).await.unwrap_or(0);
-                        if n == 0 {
-                            return;
-                        }
-                        got.extend_from_slice(&buf[..n]);
-                        let text = String::from_utf8_lossy(&got).to_string();
-                        if let Some(end) = text.find("\r\n\r\n") {
-                            let len = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
-                            if got.len() >= end + 4 + len {
-                                break got[end + 4..end + 4 + len].to_vec();
-                            }
-                        }
-                    };
-                    let ask = |req: serde_json::Value| {
-                        let (client, real) = (client.clone(), real.clone());
-                        async move { client.post(real).json(&req).send().await.unwrap().json::<serde_json::Value>().await.unwrap() }
-                    };
-                    let fin = ask(serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "eth_getBlockByNumber", "params": ["finalized", false]})).await;
-                    let fin = u64::from_str_radix(fin["result"]["number"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
-                    let stale = format!("{:#x}", fin.saturating_sub(behind.load(std::sync::atomic::Ordering::SeqCst)));
-                    let mut req: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    let reply = if req["method"] == "eth_blockNumber" {
-                        serde_json::json!({"jsonrpc": "2.0", "id": req["id"].clone(), "result": stale})
-                    } else {
-                        if let Some(params) = req["params"].as_array_mut() {
-                            for v in params.iter_mut() {
-                                if matches!(v.as_str(), Some("latest" | "safe" | "finalized" | "pending")) {
-                                    *v = serde_json::Value::String(stale.clone());
-                                }
-                            }
-                        }
-                        ask(req).await
-                    };
-                    let out = reply.to_string();
-                    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", out.len());
-                    let _ = conn.write_all(head.as_bytes()).await;
-                    let _ = conn.write_all(out.as_bytes()).await;
-                    let _ = conn.shutdown().await;
-                });
-            }
-        });
-        url
-    }
-
     /// R9-CHAIN-1 and R10-CHAIN-1, through a whole release: the honest second RPC is the devnet itself, and the first
     /// a proxy of it that says the chain is further back than it is. 150 blocks back, the second stands behind no head
     /// the first names and nothing paid is served. 20 blocks back, across an epoch boundary, the two agree on a head in
@@ -2355,7 +2296,7 @@ mod tests {
 
         // The second RPC is the devnet; the node's own RPC is the lying proxy.
         let behind = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(150));
-        let first = stale_primary(real.clone(), behind.clone()).await;
+        let first = crate::testchain::lying_rpc(real.clone(), behind.clone(), None).await;
         let _proxy = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
         store::save_settings(&store::Settings { check_rpc: Some(real.to_string()), ..store::load_settings() }).unwrap();
         let peer = PeerId::random();
