@@ -1134,6 +1134,16 @@ fn save_table(path: &std::path::Path, table: &[(PeerId, Vec<Multiaddr>)]) {
     let _ = unbrowse_files::PEER_TABLE.write_at(path, &saved);
 }
 
+/// How many registry reads, each judging one peer's hello, the node runs at once. Every peer with a key of its own can
+/// say hello, and keys cost nothing: without a bound, as many reads as peers could connect at once would run against the
+/// registry. Past it a peer waits, unjudged and unadmitted, and is asked again (`UNREAD_RETRY`).
+const REGISTRY_LOOKUPS: usize = 8;
+
+/// A place among the registry reads running now, if one is free.
+fn lookup_permit(lookups: &std::sync::Arc<tokio::sync::Semaphore>) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    lookups.clone().try_acquire_owned().ok()
+}
+
 struct State {
     /// The node's own key, which signs its leaving notices.
     key: Keypair,
@@ -1142,6 +1152,8 @@ struct State {
     admission_ttl: Duration,
     refusal_ttl: Duration,
     registry_timeout: Duration,
+    /// The registry reads hellos may run at once, across every peer (`REGISTRY_LOOKUPS`).
+    lookups: std::sync::Arc<tokio::sync::Semaphore>,
     announce_listen: bool,
     announce: Vec<Multiaddr>,
     serve: Serve,
@@ -1233,6 +1245,7 @@ impl State {
             admission_ttl: cfg.admission_ttl,
             refusal_ttl: cfg.refusal_ttl,
             registry_timeout: cfg.registry_timeout,
+            lookups: std::sync::Arc::new(tokio::sync::Semaphore::new(REGISTRY_LOOKUPS)),
             announce_listen: cfg.announce_listen,
             announce: cfg.announce.clone(),
             serve: cfg.serve,
@@ -2230,7 +2243,14 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
             // as being asked nor refused as unregistered.
             request_response::Message::Response { response: claim, .. } => {
                 let (registry, itx, rules, wait) = (registry.clone(), itx.clone(), st.rules, st.registry_timeout);
+                // At most REGISTRY_LOOKUPS reads at once, however many peers say hello: one past them is left unjudged,
+                // never admitted, and asked again later, as one whose read failed is.
+                let Some(permit) = lookup_permit(&st.lookups) else {
+                    let _ = itx.send(Inner::Unread(peer));
+                    return;
+                };
                 tokio::spawn(async move {
+                    let _permit = permit;
                     match tokio::time::timeout(wait, registry.identity(&claim.identity)).await {
                         Ok(Ok(identity)) => {
                             let verdict = admission::admit(&peer, &claim, identity.as_ref(), rules);
@@ -2417,6 +2437,17 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::Unbounded
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Peers saying hello all at once start at most REGISTRY_LOOKUPS registry reads: the next waits, unjudged, until one
+    /// ends, however many keys say hello.
+    #[test]
+    fn registry_reads_for_hellos_are_capped_across_peers() {
+        let lookups = std::sync::Arc::new(tokio::sync::Semaphore::new(REGISTRY_LOOKUPS));
+        let held: Vec<_> = (0..REGISTRY_LOOKUPS).map(|_| lookup_permit(&lookups).expect("a place")).collect();
+        assert!(lookup_permit(&lookups).is_none(), "one past the cap waits");
+        drop(held);
+        assert!(lookup_permit(&lookups).is_some(), "a place frees as a read ends");
+    }
 
     /// A node nobody can dial holds reservations, and AutoNAT losing its answer doesn't end them. Only a node reachable
     /// without them, or one that never needed any, goes without.
