@@ -479,7 +479,9 @@ const fn roles_disjoint(left: &[&str], right: &[&str]) -> bool {
     true
 }
 const fn offline_roles_empty() -> bool {
-    OFFLINE_ROOT_KEYS.is_empty() && OFFLINE_TARGETS_KEYS.is_empty() && OFFLINE_TIMESTAMP_KEYS.is_empty()
+    OFFLINE_ROOT_KEYS.is_empty()
+        && OFFLINE_TARGETS_KEYS.is_empty()
+        && OFFLINE_TIMESTAMP_KEYS.is_empty()
 }
 const _: () = {
     let is_release = match option_env!("UNBROWSE_RELEASE_BUILD") {
@@ -612,7 +614,11 @@ pub fn next_root(trusted: &Root, file: &[u8]) -> Result<Root, String> {
         );
     }
     if new.roles.targets.keys.iter().any(|key| {
-        new.roles.timestamp.keys.iter().any(|other| key.eq_ignore_ascii_case(other))
+        new.roles
+            .timestamp
+            .keys
+            .iter()
+            .any(|other| key.eq_ignore_ascii_case(other))
     }) {
         return Err("successor targets and timestamp roles must use separate keys".into());
     }

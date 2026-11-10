@@ -187,11 +187,13 @@ function key(name, root) {
 }
 
 function roleKeys(name, role, root) {
+  const roleName = name.includes("TARGETS") ? "targets" : "timestamp";
   const values = [process.env[name], ...Array.from({ length: 15 }, (_, i) => process.env[`${name}_${i + 2}`])].filter(Boolean);
   if (!values.length && root.version === 1 && process.env.UNBROWSE_RELEASE_KEY) values.push(process.env.UNBROWSE_RELEASE_KEY);
+  if (!values.length && root.version > 1) throw new Error(`root ${root.version} disables the release-key fallback; set ${name}`);
   const keys = values.map(privateKey);
   if (keys.length < role.threshold) throw new Error(`${name} needs ${role.threshold} private keys for root ${root.version}`);
-  for (const key of keys) if (!role.keys.includes(key.id)) throw new Error(`${name} key ${key.id} is not named by root ${root.version}`);
+  for (const key of keys) if (!role.keys.includes(key.id)) throw new Error(`${name} key ${key.id} isn't a ${roleName} key root ${root.version} names`);
   return keys;
 }
 
