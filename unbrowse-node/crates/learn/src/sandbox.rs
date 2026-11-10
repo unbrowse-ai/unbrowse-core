@@ -1801,6 +1801,10 @@ fn serve(child: &mut std::process::Child, listener: std::net::TcpListener, out: 
         }
         match listener.accept() {
             Ok((mut s, _)) => {
+                // The listener polls; the connection it hands over must wait for its line. Where an accepted socket
+                // inherits the listener's mode (macOS, the BSDs), a read before the line arrives fails at once and
+                // the page's fetch is dropped unanswered.
+                let _ = s.set_nonblocking(false);
                 let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
                 let mut line = String::new();
                 let cloned = s.try_clone().ok();
