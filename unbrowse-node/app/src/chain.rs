@@ -466,6 +466,19 @@ fn set_live(l: Option<Live>) {
     *LIVE.writing() = l;
 }
 
+/// The chain ID of the devnet this process started and proved its own (its mark, `devnet_mark`), as it said it then.
+static DEVNET_CHAIN: RwLock<Option<u64>> = RwLock::new(None);
+
+/// The chain ID every transaction and typed signature the node makes names (`rpc::signing_chain`): the live network's
+/// own, from the build's table, or the devnet's as it answered when the node proved it its own. Never what an RPC says
+/// later.
+pub fn signing_chain_id() -> Option<u64> {
+    match live() {
+        Some(l) => Some(l.net.chain_id),
+        None => *DEVNET_CHAIN.reading(),
+    }
+}
+
 /// Back to the devnet, for a test that started a live chain.
 #[cfg(test)]
 pub fn forget_live() {
@@ -845,10 +858,13 @@ impl Chain {
                 port()
             ));
         }
+        // The devnet is proven this node's own: the chain it says it is now is the one every write names from here on.
+        *DEVNET_CHAIN.writing() = Some(probe.get_chain_id().await.map_err(|e| e.to_string())?);
         let saved: Option<Deployment> = store::read_json_opt(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT);
         if let Some(d) = saved {
             let code = probe.get_code_at(d.settlement).await.map_err(|e| e.to_string())?;
-            if !code.is_empty() && d.code == code_hash() {
+            // A record made on another chain is no deployment of this one: its domains would name that chain.
+            if !code.is_empty() && d.code == code_hash() && Some(d.chain_id) == *DEVNET_CHAIN.reading() {
                 *self.deployment.locked() = Some(d.clone());
                 return Ok(d);
             }

@@ -1011,6 +1011,14 @@ pub struct Settings {
     /// wallet so the node can still pay its writes.
     #[serde(default = "gas_reserve")]
     pub gas_reserve_usdc: f64,
+    /// The most the node pays a unit of gas, in gwei, on any write it signs (`rpc::price`): a chain whose base fee is
+    /// above it gets no write from this node until it falls, and no fee an RPC suggests is ever paid past it.
+    #[serde(default = "max_gas_price")]
+    pub max_gas_price_gwei: f64,
+    /// The most the node's own key spends on network fees in a day, in USDC, on a live network (`rpc::budget`): a write
+    /// that could take it past this waits for the next day. 0 sends no write at all.
+    #[serde(default = "gas_budget")]
+    pub gas_budget_usdc_per_day: f64,
     /// The most of what a batch of receipt lines pays that its gas may cost before the node claims it by itself
     /// (`chain::claim_due`): 0.1 sends a claim once its gas is a tenth of what it pays. Lines too small to be worth
     /// it still go once their epoch is over, a whole epoch before their window closes, so none is lost by waiting; the
@@ -1066,6 +1074,36 @@ pub const GAS_RESERVE_USDC: f64 = 0.25;
 
 fn gas_reserve() -> f64 {
     GAS_RESERVE_USDC
+}
+
+/// The most a unit of gas costs the node until its owner says otherwise, in gwei: 25 times Arc's 20 gwei base-fee floor
+/// (`arc::BASE_FEE_FLOOR`), far above what the chain charges when it isn't under attack, and far below what drains a
+/// wallet.
+pub const MAX_GAS_PRICE_GWEI: f64 = 500.0;
+
+fn max_gas_price() -> f64 {
+    MAX_GAS_PRICE_GWEI
+}
+
+/// What the node's key spends on network fees in a day at most until its owner says otherwise, in USDC.
+pub const GAS_BUDGET_USDC_PER_DAY: f64 = 5.0;
+
+fn gas_budget() -> f64 {
+    GAS_BUDGET_USDC_PER_DAY
+}
+
+impl Settings {
+    /// The gas price cap the node holds to, in wei. One that isn't a number above zero (a file edited by hand) is the
+    /// default: a cap the node can't read is never one it pays past.
+    pub fn max_gas_price_wei(&self) -> u128 {
+        let g = if self.max_gas_price_gwei.is_finite() && self.max_gas_price_gwei > 0.0 { self.max_gas_price_gwei } else { MAX_GAS_PRICE_GWEI };
+        (g * 1e9) as u128
+    }
+
+    /// The daily gas budget the node holds to, in USDC; one it can't read is nothing, and nothing is sent.
+    pub fn gas_budget(&self) -> f64 {
+        if self.gas_budget_usdc_per_day.is_finite() && self.gas_budget_usdc_per_day >= 0.0 { self.gas_budget_usdc_per_day } else { 0.0 }
+    }
 }
 
 /// What a node keeps its deposit topped up to from its wallet until its owner says otherwise.
@@ -1217,6 +1255,8 @@ impl Default for Settings {
             auto_stake_unb: 0.0,
             check_budget_usdc: CHECK_BUDGET_USDC,
             gas_reserve_usdc: GAS_RESERVE_USDC,
+            max_gas_price_gwei: MAX_GAS_PRICE_GWEI,
+            gas_budget_usdc_per_day: GAS_BUDGET_USDC_PER_DAY,
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
             witness: false,
             bounty_auto: false,

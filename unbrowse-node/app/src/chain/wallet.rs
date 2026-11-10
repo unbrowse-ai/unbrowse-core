@@ -348,7 +348,7 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     // machine's, where an authorisation timed by the machine's clock has already expired.
     let chain_now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.ok().flatten().map(|b| b.header.timestamp).unwrap_or(0);
     let valid_before = U256::from(store::now().max(chain_now) + DEPOSIT_AUTH_SECS);
-    let domain = Eip3009::new(d.usdc, &p).DOMAIN_SEPARATOR().call().await.map_err(|e| format!("reading USDC's EIP-712 domain: {e}"))?;
+    let domain = usdc_domain(&p, &d).await?;
     let sig = deposit_authorization(p.wallet().key(), domain, d.settlement, me, units, valid_before, salt)?;
     let call = LeanSettlement::depositWithAuthorizationCall { from: me, to: me, amount: units, validBefore: valid_before, salt, sig };
     let call = alloy::contract::CallBuilder::new_raw(&p, Bytes::from(call.abi_encode())).to(d.settlement);
@@ -375,6 +375,24 @@ sol! {
         function DOMAIN_SEPARATOR() external view returns (bytes32);
         function authorizationState(address authorizer, bytes32 nonce) external view returns (bool);
     }
+}
+
+/// USDC's EIP-712 domain separator for the chain the node runs on: its signing domain (`USDC`, version `2`, as
+/// FiatTokenV2 and the devnet's stand-in name it) with this chain's ID and USDC's address, computed here. The token's
+/// own answer must agree, or nothing is signed: a separator read from the RPC alone could be another chain's, where
+/// the same signature would move the same USDC.
+pub(crate) fn usdc_domain_for(chain_id: u64, usdc: Address) -> FixedBytes<32> {
+    alloy::sol_types::eip712_domain! { name: "USDC", version: "2", chain_id: chain_id, verifying_contract: usdc, }.separator()
+}
+
+async fn usdc_domain(p: &impl Provider, d: &Deployment) -> Result<FixedBytes<32>, String> {
+    let chain_id = crate::rpc::signing_chain().ok_or("this node hasn't settled which chain it runs on, so nothing is signed")?;
+    let mine = usdc_domain_for(chain_id, d.usdc);
+    let said = Eip3009::new(d.usdc, p).DOMAIN_SEPARATOR().call().await.map_err(|e| format!("reading USDC's EIP-712 domain: {e}"))?;
+    if said != mine {
+        return Err(format!("USDC at {:#x} doesn't sign under chain {chain_id}'s domain, so no deposit authorisation is signed for it", d.usdc));
+    }
+    Ok(mine)
 }
 
 /// EIP-3009's `ReceiveWithAuthorization` typehash.
