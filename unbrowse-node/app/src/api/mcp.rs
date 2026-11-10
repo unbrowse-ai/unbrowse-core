@@ -60,7 +60,8 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
     // The reply, with the page's picture as an image content block when it carries one (`image`, a path the node
     // wrote): the agent's own model sees the page as a picture, beside the JSON that names it.
     let shot = |v: Value| {
-        let bytes = v.get("image").and_then(|i| i.as_str()).and_then(|p| std::fs::read(p).ok());
+        // Only a picture the node's challenge tool took: a reply's `image` naming any other file reads nothing.
+        let bytes = v.get("image").and_then(|i| i.as_str()).and_then(crate::challenge::picture);
         let Some(bytes) = bytes else { return text(v, false) };
         let mime = v.get("mime").and_then(|m| m.as_str()).unwrap_or("image/png").to_string();
         let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);

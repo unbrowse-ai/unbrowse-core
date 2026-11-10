@@ -1664,6 +1664,26 @@ fn card_gate(site: &str, tab: &str, args: &[String]) -> Result<Option<String>, S
     }
 }
 
+/// The rules every agent command crosses before it reaches a page of `site`, for a command that drives the page by
+/// another way than [`act`] (the challenge tool's own clicks, keys and pictures): the session's tab is still its own,
+/// the owner hasn't taken the page, the node isn't paused, the site isn't excluded, and where a card sits only what
+/// [`card_safe`] names goes (a picture of the page is a read of it, and is refused there as any read is). `args` is the
+/// command as `act` would have it, so one rule decides for both.
+pub(crate) fn may_drive_the_page(site: &str, session: &str, args: &[String]) -> Result<(), String> {
+    if let Some(why) = tab_taken_from(&tab_of(session), args) {
+        return Err(why);
+    }
+    if let Some(why) = crate::hands::busy(site) {
+        return Err(why);
+    }
+    let settings = store::load_settings();
+    if settings.paused {
+        return Err("the node is paused by its owner".into());
+    }
+    excluded(&settings, site)?;
+    refuse_where_a_card_sits(site, args)
+}
+
 /// Refuses, before anything else runs, a command [`card_gate`] would refuse on `site`: the caller does nothing of its
 /// own in the site's pages first.
 pub(crate) fn refuse_where_a_card_sits(site: &str, args: &[String]) -> Result<(), String> {
