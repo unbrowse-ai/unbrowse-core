@@ -583,7 +583,15 @@ const runScript = async (node) => {
   }
 };
 const inserted = (c) => {
-  if (c && String(c.tagName || '').toUpperCase() === 'SCRIPT') { setTimeout(() => runScript(c), 0); }
+  if (!c) return c;
+  const tag = String(c.tagName || '').toUpperCase();
+  if (tag === 'SCRIPT') { setTimeout(() => runScript(c), 0); return c; }
+  // A stylesheet is a chunk of its own to a bundler, and the chunk's `load` is what the page waits on before it
+  // renders the next thing. This sandbox loads no CSS, so the event is answered here (trip.com's flight list stopped on
+  // `ChunkLoadError: Loading CSS chunk list-csr-gateway-flight-list failed`, 2026-11-11).
+  if (tag === 'LINK' || tag === 'STYLE') {
+    setTimeout(() => { try { if (typeof c.onload === 'function') c.onload({ type: 'load', target: c }); if (c.dispatchEvent) c.dispatchEvent({ type: 'load', target: c }); } catch (e) {} }, 0);
+  }
   return c;
 };
 const textNode = (t) => ({ nodeType: 3, textContent: text(t), data: text(t) });
@@ -782,9 +790,29 @@ if (HD) {
     // source, so it never fetches one.
     const kick = (node) => {
       try {
-        if (node && String(node.tagName || '').toUpperCase() === 'SCRIPT' && !node.__ub_loaded) {
+        const tag = String((node && node.tagName) || '').toUpperCase();
+        if (tag === 'SCRIPT' && !node.__ub_loaded) {
           node.__ub_loaded = true;
           setTimeout(() => runScript(node), 0);
+          return;
+        }
+        // A stylesheet the page inserts is a chunk of its own to a bundler, and the chunk's `load` is what the app
+        // waits on before it renders the next thing. This sandbox loads no CSS, so the event is answered here, with a
+        // sheet to read: unanswered, the page aborts on a CSS chunk it believes failed (trip.com's flight list:
+        // `ChunkLoadError: Loading CSS chunk list-csr-gateway-flight-list failed`, 2026-11-11).
+        if ((tag === 'LINK' || tag === 'STYLE') && !node.__ub_style) {
+          node.__ub_style = true;
+          try {
+            if (tag === 'LINK' && !node.sheet) {
+              Object.defineProperty(node, 'sheet', { configurable: true, get: () => ({ cssRules: [], insertRule() { return 0; }, deleteRule() {}, disabled: false }) });
+            }
+          } catch (e) {}
+          setTimeout(() => {
+            try {
+              if (typeof node.onload === 'function') node.onload({ type: 'load', target: node });
+              if (node.dispatchEvent) node.dispatchEvent({ type: 'load', target: node });
+            } catch (e) {}
+          }, 0);
         }
       } catch (e) {}
     };
@@ -2286,6 +2314,33 @@ mod tests {
         let run = door_pass(&bundle, "https://shop.example/", "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page ran");
         assert!(asked, "the page's proof was sent: {:?}", run.calls.iter().map(|c| c.url.clone()).collect::<Vec<_>>());
         assert!(run.cookies.iter().any(|(k, v)| k == "cf_clearance" && v == "earned"), "{:?}", run.cookies);
+    }
+
+    /// A stylesheet the page inserts answers its `load`: a bundler treats a CSS chunk like a script chunk and waits on
+    /// it before rendering the next thing, so an unanswered `<link>` aborts the page's own data call (trip.com's
+    /// flight list stopped on `ChunkLoadError: Loading CSS chunk list-csr-gateway-flight-list failed`, 2026-11-11).
+    #[test]
+    fn a_stylesheet_the_page_inserts_answers_its_load() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (function () {
+                var link = document.createElement('link');
+                link.rel = 'stylesheet';
+                link.href = '/chunk.css';
+                link.onload = function () {
+                    fetch('/api/call', { method: 'POST', headers: { 'x-css': 'loaded' }, body: '{}' });
+                };
+                document.head.appendChild(link);
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/call", Some("{}"));
+        let mut net = |_r: &Request| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let said = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-css")).map(|(_, v)| v.as_str());
+        assert_eq!(said, Some("loaded"), "the stylesheet's load let the page go on: {:?}", signed.headers);
     }
 
     /// A tracker that wraps the XHR answer by descriptor (`Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,
