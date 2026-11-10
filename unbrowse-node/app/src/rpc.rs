@@ -230,9 +230,18 @@ where
             };
             let priced = priced(&call.provider, gas).await.map_err(|e| format!("{what}: {e}"))?;
             let spend = Spend::reserve(&priced).map_err(|e| format!("{what}: {e}"))?;
-            let call = call.clone().gas(priced.gas).max_fee_per_gas(priced.max_fee).max_priority_fee_per_gas(priced.tip);
+            // The nonce is set here, not by the filler, so the node knows which of its kept writes it rules out.
+            let nonce = match call.as_ref().nonce {
+                Some(n) => n,
+                None => call.provider.get_transaction_count(payer).pending().await.map_err(|e| not_sent(what, e.to_string()))?,
+            };
+            let call = call.clone().nonce(nonce).gas(priced.gas).max_fee_per_gas(priced.max_fee).max_priority_fee_per_gas(priced.tip);
             let pending = match call.send().await {
-                Ok(p) => p,
+                Ok(p) => {
+                    // A note that can't be kept only leaves a kept write waiting longer: the write is out either way.
+                    let _ = crate::inflight::note_nonce(payer, nonce, *p.tx_hash());
+                    p
+                }
                 Err(e) => {
                     let e = e.to_string();
                     // A write the RPC turned away was never sent, unless it says it holds the nonce: then it may be.
