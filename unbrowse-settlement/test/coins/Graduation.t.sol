@@ -642,6 +642,14 @@ contract GraduationTest is GraduationBase {
         cfg = _freshWiring();
         cfg.hookSalt = bytes32(uint256(cfg.hookSalt) + 1);
         _expectDeployRevert(cfg, "");
+        // The stakes contract it pays fees to names another graduation, or reads another curve.
+        cfg = _freshWiring(stranger, address(0));
+        _expectDeployRevert(cfg, abi.encodeWithSelector(CoinGraduation.NotWired.selector, stranger));
+        cfg = _freshWiring(address(0), stranger);
+        _expectDeployRevert(cfg, abi.encodeWithSelector(CoinGraduation.NotWired.selector, stranger));
+        // Wired right, it deploys.
+        cfg = _freshWiring();
+        assertGt(address(new CoinGraduation(cfg)).code.length, 0);
     }
 
     /// @notice A deployment whose curves would sell out at reserves no pool can take is refused at construction, so
@@ -804,7 +812,15 @@ contract GraduationTest is GraduationBase {
 
     /// @dev A fresh RouteCoins naming the next deployment, and a graduation config with a salt mined for it.
     function _freshWiring() internal returns (CoinGraduation.Config memory cfg) {
-        address predicted = _freshStakes();
+        return _freshWiring(address(0), address(0));
+    }
+
+    /// @dev `_freshWiring` with a stakes contract naming `otherGraduation` or `otherCoins` wherever one is non-zero.
+    function _freshWiring(address otherGraduation, address otherCoins)
+        internal
+        returns (CoinGraduation.Config memory cfg)
+    {
+        address predicted = _freshStakes(otherGraduation, otherCoins);
         rc = new RouteCoins(
             RouteCoins.Config({
                 unb: unb,

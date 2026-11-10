@@ -110,9 +110,18 @@ abstract contract GraduationBase is Test {
     /// @dev A stakes mock naming the RouteCoins and graduation the next two creates make (top-level calls bump the
     ///      test contract's nonce, so nothing may be called between them). Returns the graduation's address.
     function _freshStakes() internal returns (address graduationAt) {
+        return _freshStakes(address(0), address(0));
+    }
+
+    /// @dev `_freshStakes`, but the mock names `otherGraduation` or `otherCoins` instead wherever one is non-zero.
+    function _freshStakes(address otherGraduation, address otherCoins) internal returns (address graduationAt) {
         uint256 n = vm.getNonce(address(this));
         graduationAt = vm.computeCreateAddress(address(this), n + 2);
-        stakes = new GradStakesMock(graduationAt, vm.computeCreateAddress(address(this), n + 1));
+        address coinsAt = vm.computeCreateAddress(address(this), n + 1);
+        stakes = new GradStakesMock(
+            otherGraduation == address(0) ? graduationAt : otherGraduation,
+            otherCoins == address(0) ? coinsAt : otherCoins
+        );
     }
 
     function _gradConfig(bytes32 salt) internal view returns (CoinGraduation.Config memory) {
