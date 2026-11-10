@@ -7,7 +7,7 @@ and earnings, and registers exactly one **ERC-8004** identity on Arc. The identi
 peer IDs and addresses, so other nodes can find them and check who they are. There are no accounts, passwords or user
 database; any wallet will do (spec §1.2, R1.12 to R1.15). The node joins on its own wallet, with no sign-in, and
 needs a few cents of USDC on Arc once, to register. Each passed fetch then buys and stakes the route's coin for that
-wallet; it buys, stakes or sells more only when its owner asks ([Payments and UNB](payments-and-unb.md#route-coins)).
+wallet; beyond that, the node buys, stakes or sells a coin only when its owner asks ([Payments and UNB](payments-and-unb.md#route-coins)).
 Rule names are those of the current spec, `protocol/spec/` in unbrowse-papers.
 
 The node's **root key** is the seed of everything else secret: agent keys, the vault key and derived passwords are all
