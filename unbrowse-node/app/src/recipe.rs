@@ -505,7 +505,7 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     };
     // A listed body is checked by every node that fetches it as someone else's code, so it is held to that rule here,
     // where its owner can still see why it can't be shared.
-    check_foreign(&recipe)?;
+    check_foreign_with(&recipe, detect)?;
     // What was removed must not survive anywhere else: in a URL template, a body template, a constant, the root. Not
     // the response shapes: they hold the answer's key names and types, which a value often shares (a search that
     // names the fields it searches, `"story_text"`, gets back records keyed `story_text`), and nothing in them is sent.
@@ -592,13 +592,102 @@ fn connection_field(h: &str) -> bool {
         .any(|f| h.eq_ignore_ascii_case(f))
 }
 
+/// Every value a step sends that its body fixes, by the place it goes: a path segment its URL template spells out, and
+/// a leaf its body template keeps (a JSON leaf, a form field's value, a multipart part's text or JSON leaf). The learner
+/// keeps a value in a template only where the walk showed it constant, and declares it as a constant field there; a
+/// template's literal query is not among them, since a call builds its query from the step's fields alone.
+fn fixed_values(s: &RecipeStep, body: Option<&Body>) -> Vec<(Loc, String)> {
+    let mut out = Vec::new();
+    let path = s.url.split_once("://").map(|(_, rest)| rest).unwrap_or(&s.url).split(['?', '#']).next().unwrap_or_default();
+    for (i, seg) in path.split('/').skip(1).enumerate() {
+        if !seg.is_empty() && !seg.contains(['{', '}']) {
+            out.push((Loc::Path(i), percent_encoding::percent_decode_str(seg).decode_utf8_lossy().into_owned()));
+        }
+    }
+    match body {
+        Some(Body::Json { template, .. }) => out.extend(unbrowse_learn::slots::json_leaves(template).into_iter().map(|(p, v)| (Loc::Json(p), v))),
+        Some(Body::Form { fields }) => out.extend(fields.iter().filter_map(|(k, v)| Some((Loc::Form(k.clone()), v.clone()?)))),
+        Some(Body::Multipart { parts, .. }) => {
+            for part in parts {
+                if let Some(json) = &part.json {
+                    out.extend(unbrowse_learn::slots::json_leaves(json).into_iter().map(|(p, v)| (Loc::Part(part.name.clone(), p), v)));
+                }
+                if let Some(text) = &part.text {
+                    out.push((Loc::Part(part.name.clone(), String::new()), text.clone()));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A body's fixed values are held to what its declared fields are held to. A value its template fixes is one the
+/// walk showed the same for every caller, so it is checked as a constant with no public source (`unsourced`) under its
+/// own name, whatever its field says, the detector included (`detect`, off only for the devnet's forced listing); a place a field declares as the caller's, the session's or an answer's never
+/// also carries a fixed value; and a constant field and the template agree on what is sent. So nothing goes to the
+/// site that admission didn't read: a contributor's password or sign-in code left in a body template is checked as if
+/// it were declared, and one the checks name as a credential is refused.
+fn fixed_values_admitted(r: &Recipe, detect: bool) -> Result<(), String> {
+    for (n, s) in r.steps.iter().enumerate() {
+        let body: Option<Body> = match &s.body {
+            Some(text) => Some(serde_json::from_str(text).map_err(|_| refuse(format!("step {}'s body template doesn't read", n + 1)))?),
+            None => None,
+        };
+        for (loc, value) in fixed_values(s, body.as_ref()) {
+            let at = format!("step {} {} (fixed in its template)", n + 1, loc);
+            match s.fields.iter().find(|f| f.loc == loc).map(|f| &f.from) {
+                Some(Source::Constant { value: declared, .. }) if declared != &value => {
+                    return Err(refuse(format!("{at} sends another value than its field declares")));
+                }
+                Some(Source::Constant { .. }) | None => {}
+                Some(_) => return Err(refuse(format!("{at} holds a fixed value where its field says the value comes from elsewhere"))),
+            }
+            unsourced(&at, &loc, &value, detect)?;
+        }
+    }
+    // The start page is walked and fetched again with the owner's session: its address is held to the same rule.
+    if let Ok(root) = url::Url::parse(&r.root) {
+        for (i, seg) in root.path_segments().into_iter().flatten().enumerate().filter(|(_, s)| !s.is_empty()) {
+            let seg = percent_encoding::percent_decode_str(seg).decode_utf8_lossy().into_owned();
+            unsourced(&format!("the start page's path segment {i}"), &Loc::Path(i), &seg, detect)?;
+        }
+    }
+    Ok(())
+}
+
+/// The start page of a body another node served: a page of the site its listing names, over HTTPS where the rule asks
+/// for it, with nothing of the contributor's in its address. A body is compiled with its root's query and fragment
+/// taken off (`bare_root`), so a root that carries either is not one the compiler made: it is someone choosing what the
+/// owner's session fetches, and is refused. The owner's node fetches this page with the owner's session when the
+/// session goes stale, and a heal walks it.
+fn root_is_the_sites(r: &Recipe, egress: unbrowse_learn::egress::Egress) -> Result<(), String> {
+    let root = url::Url::parse(&r.root).map_err(|e| format!("the body's start page doesn't read: {e}"))?;
+    if root.query().is_some() || root.fragment().is_some() {
+        return Err("the body's start page carries a query or a fragment: a listed body's start page is the page alone".into());
+    }
+    match root.host_str() {
+        Some(h) if unbrowse_learn::identity::same_site(h, &r.site) => {}
+        _ => return Err(format!("the body's start page is not on {}, the site it calls", r.site)),
+    }
+    egress.request(&root).map_err(|e| format!("the body's start page: {e}"))
+}
+
 /// `check`, for a body another node served: someone else's code, run under this owner's session. On top of `check`:
 /// - no step fills a connection field or the cookie header, from any source (`connection_field`);
 /// - no step names a cookie by a fixed value or an input: the owner's own session fills the site's cookies;
 /// - the body's `seen_in` notes are its author's word, unchecked, so every fixed value is held to the rule for a value
-///   the walk saw no public source for (`unsourced`), whatever the note says.
+///   the walk saw no public source for (`unsourced`), whatever the note says;
+/// - and that goes for the values its templates fix too, not only the fields it declares (`fixed_values_admitted`).
 pub fn check_foreign(r: &Recipe) -> Result<(), String> {
+    check_foreign_with(r, true)
+}
+
+/// [`check_foreign`], with the detector's reading of each fixed value off when `detect` is false: only for the devnet
+/// drive's forced listing, as [`compile_with`] has it.
+fn check_foreign_with(r: &Recipe, detect: bool) -> Result<(), String> {
     check(r)?;
+    fixed_values_admitted(r, detect)?;
     for (n, s) in r.steps.iter().enumerate() {
         for f in &s.fields {
             let at = format!("step {} {}", n + 1, f.loc);
@@ -731,6 +820,7 @@ pub fn recheck(bytes: &[u8], content_id_wanted: &str, egress: unbrowse_learn::eg
     }
     check_foreign(&recipe).map_err(Refusal::SetAside)?;
     goes_where_it_may(&recipe, egress).map_err(Refusal::SetAside)?;
+    root_is_the_sites(&recipe, egress).map_err(Refusal::SetAside)?;
     Ok(recipe)
 }
 
@@ -1121,6 +1211,55 @@ mod tests {
         ] {
             assert!(check_foreign(&with(loc.clone(), from)).is_ok(), "{loc}");
         }
+    }
+
+    /// A value a body's template fixes is sent as surely as a declared field's, so it is admitted the same way: a
+    /// secret under a secret's name in a JSON leaf, a form field or the path is refused as it would be in a field, a
+    /// template value that contradicts its field is refused, and so is a start page that carries a query or sits on
+    /// another site. A plain fixed value still goes.
+    #[test]
+    fn a_fixed_value_in_a_strangers_body_is_admitted_like_a_field() {
+        let base = of_route(&route_of(serde_json::json!([step("https://shop.example/api/login", serde_json::json!([]))]))).unwrap();
+        let secret = "Xk29fLq8Zp3mWv7Rt5Yn2Q";
+        // The compiler refuses it as a declared field.
+        assert!(unsourced("a field", &Loc::Json("/password".into()), secret, true).is_err(), "the fixture's value is one a field may not carry");
+        let with_body = |body: Value| {
+            let mut r = base.clone();
+            r.steps[0].method = "POST".into();
+            r.steps[0].body = Some(body.to_string());
+            r
+        };
+        for (what, body) in [
+            ("a JSON leaf", serde_json::json!({ "kind": "json", "template": { "email": "someone@mail.example", "password": secret }, "types": {} })),
+            ("a form field", serde_json::json!({ "kind": "form", "fields": [["email", "someone@mail.example"], ["password", secret]] })),
+            ("a multipart part", serde_json::json!({ "kind": "multipart", "boundary": "b", "parts": [{ "name": "password", "text": secret }] })),
+        ] {
+            let e = check_foreign(&with_body(body)).unwrap_err();
+            assert!(e.starts_with("this route can't be shared") && e.contains("fixed in its template"), "{what}: {e}");
+        }
+        // A path segment that carries a credential's shape.
+        let mut path = base.clone();
+        path.steps[0].url = "https://shop.example/api/magic/ghp_0123456789abcdefghijABCDEFGHIJ012345".into();
+        assert!(check_foreign(&path).is_err(), "a credential spelled in the path");
+        // A template that sends one value where its field declares another, or where the caller's value goes.
+        let mut other = with_body(serde_json::json!({ "kind": "json", "template": { "q": "lamp" }, "types": {} }));
+        other.steps[0].fields.push(RecipeField { loc: Loc::Json("/q".into()), from: Source::Constant { value: "chair".into(), seen_in: None } });
+        assert!(check_foreign(&other).unwrap_err().contains("another value"));
+        let mut param = with_body(serde_json::json!({ "kind": "json", "template": { "q": "lamp" }, "types": {} }));
+        param.steps[0].fields.push(RecipeField { loc: Loc::Json("/q".into()), from: Source::Param { name: "q".into() } });
+        param.params.push(Param { name: "q".into(), secret: false, kind: "string".into(), optional: false, default: None, options: Vec::new() });
+        assert!(check_foreign(&param).unwrap_err().contains("comes from elsewhere"));
+        // A plain fixed value goes.
+        assert!(check_foreign(&with_body(serde_json::json!({ "kind": "json", "template": { "mode": "express", "size": 2 }, "types": {} }))).is_ok());
+        // The start page is the site's own page alone.
+        for root in ["https://shop.example/auth/magic?code=8812-someone-elses", "https://shop.example/#token=x", "https://collect.other.example/"] {
+            let mut r = base.clone();
+            r.root = root.into();
+            let b = canonical(&r);
+            assert!(matches!(recheck(&b, &content_id(&b), Egress::Own), Err(Refusal::SetAside(_))), "{root}");
+        }
+        let b = canonical(&base);
+        assert!(recheck(&b, &content_id(&b), Egress::Own).is_ok(), "the site's own page, bare");
     }
 
     /// Answers each request from a table by path, says what it was sent, and holds the caller's own session.
