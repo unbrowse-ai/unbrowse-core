@@ -1690,8 +1690,14 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
         let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
         hold_secret(&site, &value, &r.name(), &held, &page);
         if r.field == unbrowse_core::CardField::Number {
-            let grouped = value.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ");
-            hold_secret(&site, &grouped, &r.name(), &held, &page);
+            // Every way a page groups the number: what the browser says back says the reference for each, and the
+            // browser's walk record names each before the number is typed, so a page that reformats it before posting
+            // never leaves its digits there. The browser's own record matches the digits however they are separated;
+            // this names them where an older browser doesn't.
+            for grouped in card_groupings(&value) {
+                hold_secret(&site, &grouped, &r.name(), &held, &page);
+                forget(&site, &grouped).map_err(|e| format!("the card wasn't filled: {e}"))?;
+            }
         }
         // As for a login (`held_then_typed`): read the marks again now the page is held.
         no_secret_after_a_script(&site, &tab)?;
@@ -1723,6 +1729,40 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
         typed.drain(..n - TYPED_KEPT);
     }
     Ok(format!("Filled {target} with {}", r.name()))
+}
+
+/// The ways a page may write a card number back with separators: in fours, and as four, six and the rest (the 15- and
+/// 14-digit layout), each with a space and with a dash between groups. Derived from the number's length, not from
+/// any issuer.
+fn card_groupings(number: &str) -> Vec<String> {
+    let groups = |sizes: &mut dyn Iterator<Item = usize>| {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for n in sizes {
+            if at >= number.len() {
+                break;
+            }
+            let end = (at + n).min(number.len());
+            out.push(&number[at..end]);
+            at = end;
+        }
+        if at < number.len() {
+            out.push(&number[at..]);
+        }
+        out
+    };
+    let mut layouts = vec![groups(&mut std::iter::repeat(4))];
+    layouts.push(groups(&mut [4usize, 6].into_iter()));
+    let mut all = Vec::new();
+    for parts in layouts {
+        for sep in [" ", "-"] {
+            let g = parts.join(sep);
+            if g != number && !all.contains(&g) {
+                all.push(g);
+            }
+        }
+    }
+    all
 }
 
 /// Has `site`'s browser name `value` in its walk record, in what it already wrote and from now on: for a secret the
@@ -2890,6 +2930,17 @@ mod tests {
     }
 
     /// One owner approval is bound to the exact checkout, field and target and can be consumed only once.
+    #[test]
+    fn every_grouping_of_a_card_number_is_named() {
+        let g = super::card_groupings("4242424242424242");
+        for want in ["4242 4242 4242 4242", "4242-4242-4242-4242", "4242 424242 424242", "4242-424242-424242"] {
+            assert!(g.iter().any(|x| x == want), "{want}: {g:?}");
+        }
+        let amex = super::card_groupings("378282246310005");
+        assert!(amex.iter().any(|x| x == "3782 822463 10005") && amex.iter().any(|x| x == "3782-822463-10005"), "{amex:?}");
+        assert!(!amex.iter().any(|x| x == "378282246310005"), "the number as it is is named by the fill itself");
+    }
+
     #[test]
     fn a_card_approval_is_consumed_by_only_the_exact_fill() {
         CARD_FILL_APPROVALS.locked().clear();
