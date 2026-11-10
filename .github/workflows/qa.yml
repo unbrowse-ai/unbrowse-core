@@ -122,8 +122,9 @@ jobs:
           [ -n "$using" ] || { echo "::error::the node has no browser"; cat "$RUNNER_TEMP/node.log"; exit 1; }
           echo "Browsing in $using"
 
-          jq -n --arg auth "Bearer $token" \
-            '{mcpServers: {unbrowse: {type: "http", url: "http://127.0.0.1:7788/mcp", headers: {Authorization: $auth}}}}' \
+          # The node's MCP server as a shipped setup gives it: `unb mcp`, which signs each message.
+          jq -n --arg unb "$unb" --arg token "$token" \
+            '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: "http://127.0.0.1:7788", UNBROWSE_AGENT_TOKEN: $token}}}}' \
             > "$RUNNER_TEMP/mcp.json"
 
       # Whether an agent reaches for the node when nothing tells it to: the QA below turns every other web tool off, so it
@@ -147,8 +148,8 @@ jobs:
           echo "::add-mask::$(cat "$scratch/token")"
           printf 'SuperSecretPassword!\n' | env -i HOME="$scratch/home" UNBROWSE_HOME="$scratch/home/node" PATH=/usr/bin:/bin \
             unbrowse-node/target/debug/unbrowse-node vault add the-internet.herokuapp.com tomsmith --stored
-          jq -n --arg auth "Bearer $(cat "$scratch/token")" \
-            '{mcpServers: {unbrowse: {type: "http", url: "http://127.0.0.1:17820/mcp", headers: {Authorization: $auth}}}}' \
+          jq -n --arg unb "$UNB" --arg token "$(cat "$scratch/token")" \
+            '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: "http://127.0.0.1:17820", UNBROWSE_AGENT_TOKEN: $token}}}}' \
             > "$scratch/mcp.json"
           python3 .github/qa/tool_choice.py --mcp-config "$scratch/mcp.json" --out "$RUNNER_TEMP/tool-choice" \
             --claude "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude"
