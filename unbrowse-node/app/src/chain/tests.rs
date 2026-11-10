@@ -3088,3 +3088,19 @@ async fn a_revoke_owed_is_cleared_only_by_a_witnessed_grant_read() {
     assert!(!crate::agents::revoke_settled(Ok(Some(true))));
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// R6-CHAIN-1: with no witnessed `claimedOf`, a closed stream's lines are marked neither lapsed nor paid: kept
+/// unwitnessed, still picked by the next look; once a witness reads the stream, the same record settles.
+#[test]
+fn one_rpc_claimed_of_cannot_lapse_or_hide_paid_receipts() {
+    let mut lines = vec![line(4.0, true, false), line(3.0, true, false), line(1.0, true, true)];
+    settle_lapsed(&mut lines, None);
+    assert!(lines[..2].iter().all(|r| !r.lapsed && !r.claimed && r.unwitnessed), "neither lapsed nor paid on one RPC's word");
+    assert!(lines.iter().any(|r| r.passed && !r.claimed && !r.lapsed), "looked at again");
+    let mut paid = lines.clone();
+    settle_lapsed(&mut paid, Some(0.0));
+    assert!(paid.iter().all(|r| r.claimed && !r.unwitnessed && !r.lapsed), "a witness reads them paid: claimed");
+    settle_lapsed(&mut lines, Some(3.0));
+    assert!(lines[..2].iter().all(|r| r.lapsed && !r.claimed), "a witness reads them unpaid: lapsed");
+    assert!(lines[2].claimed && !lines[2].lapsed, "a claimed line is left alone");
+}
