@@ -150,6 +150,24 @@ pub fn vote_step(now: u64, case: Option<CaseState>) -> VoteStep {
     }
 }
 
+/// The stakes' epoch, the court's case `pair` and, for `commitment`, the epoch it was committed in, all read with a
+/// witness at the final block (`rpc::call_witnessed`): `None` when none stood behind them. A vote or case leaves the
+/// book only when the step these give says so too (R7 sweep): the book holds a juror's salt and a reporter's proof,
+/// which the one RPC's word must never make the node forget.
+async fn witnessed_view(p: &impl Provider, st: Address, court: Address, pair: FixedBytes<32>, commitment: Option<FixedBytes<32>>) -> Result<Option<(u64, Option<CaseState>, Option<u64>)>, String> {
+    let Some(now) = crate::rpc::call_witnessed(p, st, &RouteStakes::epochCall {}).await? else { return Ok(None) };
+    let Some(c) = crate::rpc::call_witnessed(p, court, &FraudCourt::casesCall { pair }).await? else { return Ok(None) };
+    let case = (c.fraudster != Address::ZERO).then_some(CaseState { opened: c.opened, decided: c.decided, closed: c.closed });
+    let committed = match commitment {
+        Some(k) => match crate::rpc::call_witnessed(p, court, &FraudCourt::commitsCall { c: k }).await? {
+            Some(m) => (m.blockNumber != 0).then_some(m.epoch),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    Ok(Some((now, case, committed)))
+}
+
 /// What the court holds of `pair`, `None` while no reveal has opened it.
 async fn case_of(court: &FraudCourt::FraudCourtInstance<&impl Provider>, pair: FixedBytes<32>) -> Result<Option<(CaseState, FixedBytes<32>, u32)>, String> {
     let c = court.cases(pair).call().await.map_err(|e| e.to_string())?;
@@ -251,14 +269,16 @@ pub async fn cases_pass(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<(
         let state = case_of(&court, pair).await?.map(|c| c.0);
         match vote_step(now, state) {
             VoteStep::Wait => {}
+            // A reveal's receipt is one RPC's word: the vote stays in the book until a witness reads its epoch gone.
             VoteStep::Reveal => match vote_reveal(chain, keys, &id, v.accidental, &v.salt).await {
-                Ok(tx) => {
-                    log("Revealed a juror's vote", "bond", None, &tx, None);
-                    edit_book(|b| drop(b.votes.remove(&id)))?;
-                }
+                Ok(tx) => log("Revealed a juror's vote", "bond", None, &tx, None),
                 Err(e) => eprintln!("court: revealing the vote on {id}: {e}"),
             },
-            VoteStep::Gone => edit_book(|b| drop(b.votes.remove(&id)))?,
+            VoteStep::Gone => {
+                if witnessed_view(&p, st_addr, *court.address(), pair, None).await?.is_some_and(|(now, case, _)| vote_step(now, case) == VoteStep::Gone) {
+                    edit_book(|b| drop(b.votes.remove(&id)))?;
+                }
+            }
         }
     }
     for (id, c) in book.cases {
@@ -273,8 +293,13 @@ pub async fn cases_pass(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<(
             CaseStep::Wait => Ok(()),
             CaseStep::Reveal => fraud_reveal(chain, keys, &c.proof).await.map(drop),
             CaseStep::Void => {
-                log("A fraud proof's commitment lapsed", "bond", None, "", Some("It was never revealed in its window, so its reporter's share is gone".into()));
-                edit_book(|b| drop(b.cases.remove(&id)))
+                let seen = witnessed_view(&p, st_addr, *court.address(), pair, Some(commitment)).await?;
+                if seen.is_some_and(|(now, case, committed)| case_step(now, c.at, c.revealed, committed, case) == CaseStep::Void) {
+                    log("A fraud proof's commitment lapsed", "bond", None, "", Some("It was never revealed in its window, so its reporter's share is gone".into()));
+                    edit_book(|b| drop(b.cases.remove(&id)))
+                } else {
+                    Ok(())
+                }
             }
             CaseStep::Register => match open {
                 Some((_, route, _)) => register_backers(chain, keys, &format!("{route:#x}")).await.map(drop),
@@ -295,7 +320,12 @@ pub async fn cases_pass(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<(
             },
         };
         match done {
-            Ok(()) if step == CaseStep::Done => edit_book(|b| drop(b.cases.remove(&id)))?,
+            Ok(()) if step == CaseStep::Done => {
+                let seen = witnessed_view(&p, st_addr, *court.address(), pair, Some(commitment)).await?;
+                if seen.is_some_and(|(now, case, committed)| case_step(now, c.at, c.revealed, committed, case) == CaseStep::Done) {
+                    edit_book(|b| drop(b.cases.remove(&id)))?;
+                }
+            }
             Ok(()) => {}
             Err(e) => eprintln!("court: case {id}: {e}"),
         }

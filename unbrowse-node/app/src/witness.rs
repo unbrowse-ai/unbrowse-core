@@ -194,6 +194,12 @@ enum Turn {
     Wait,
 }
 
+/// Whether a round, as a witness read it (`state`, the seats whose deposit it still `held`), is over for the seat `bit`:
+/// done, with nothing of that seat's held.
+fn round_let_go(state: u8, held: u8, bit: u8) -> bool {
+    state == DONE && held & bit == 0
+}
+
 /// Whether a witness sets the allowance its answer deposit is drawn by: when it is `on` and `listed` (enlisted, or
 /// wrote this pass), and only where the commit that spends it may be signed (`may_commit`, `rpc::once_allowed`),
 /// checked before the allowance as a stake's and a bounty's are. Otherwise the allowance is taken back.
@@ -359,8 +365,17 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
                         still.push(id);
                     }
                 }
+                // A round this wallet has a stake in (its seat, its answer, its own request) is let go of, answer and
+                // all, only when a witness reads it done with nothing of this wallet's held (R7 sweep): one RPC that
+                // says so would otherwise make it forget an answer or a deposit still owed back.
                 if !still.contains(&id) {
-                    duty.answers.remove(&id);
+                    let ours = bit != 0 || mine || duty.answers.contains_key(&id);
+                    let seen = if ours { crate::rpc::call_witnessed(&p, d.domains, &Domains::roundOfCall { id: rid }).await? } else { None };
+                    if !ours || seen.is_some_and(|w| round_let_go(w.state, w.held, bit)) {
+                        duty.answers.remove(&id);
+                    } else {
+                        still.push(id);
+                    }
                 }
             }
             _ => {}
@@ -671,6 +686,16 @@ pub(crate) mod tests {
 
     /// An answer deposit is money a commit moves: where that write can't be signed, as a stake can't with one RPC on a
     /// chain over the network, no allowance is set for it (audit R5, approvals).
+    /// A round is let go of, with its answer, only on a witnessed reading that it is done and holds nothing of this
+    /// seat's: done with a deposit still held keeps it (R7 sweep).
+    #[test]
+    fn a_round_is_let_go_only_when_a_witness_reads_it_done_and_paid_back() {
+        assert!(round_let_go(DONE, 0, 1));
+        assert!(round_let_go(DONE, 2, 1), "another seat's deposit");
+        assert!(!round_let_go(DONE, 1, 1), "this seat's deposit still held");
+        assert!(!round_let_go(DONE - 1, 0, 1), "not done");
+    }
+
     #[test]
     fn a_witness_allows_no_deposit_where_its_commit_cant_be_signed() {
         assert!(allows_deposit(true, true, true));

@@ -705,11 +705,42 @@ pub(crate) async fn spent_witnessed(p: &impl Provider, settlement: Address, key:
 }
 
 /// The voucher epoch the contract is in at the chain's final block, by more than one RPC's word (`rpc::read_witnessed`):
-/// `None` when that can't be witnessed now. A line is let go as past its window only on a witnessed epoch.
+/// `None` when that can't be witnessed now. A line is let go as past its window only on a witnessed epoch, and every
+/// witnessed epoch read is kept as the latest seen (`seen_epoch`).
 pub(crate) async fn epoch_witnessed(p: &impl Provider, settlement: Address) -> Result<Option<u64>, String> {
-    use alloy::sol_types::SolCall;
-    let Some(got) = crate::rpc::read_witnessed(p, settlement, LeanSettlement::epochCall {}.abi_encode().into()).await? else { return Ok(None) };
-    LeanSettlement::epochCall::abi_decode_returns(&got).map(Some).map_err(|e| e.to_string())
+    let seen = crate::rpc::call_witnessed(p, settlement, &LeanSettlement::epochCall {}).await?;
+    if let Some(e) = seen {
+        note_seen_epoch(e);
+    }
+    Ok(seen)
+}
+
+/// The latest voucher epoch a witness stood behind on this chain (by its folder), as `epoch_witnessed` last read it.
+static SEEN_EPOCH: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+
+pub(crate) fn note_seen_epoch(e: u64) {
+    let mut seen = SEEN_EPOCH.locked();
+    let here = dir();
+    match seen.as_mut() {
+        Some((d, at)) if *d == here => *at = (*at).max(e),
+        _ => *seen = Some((here, e)),
+    }
+}
+
+/// The latest voucher epoch a witness stood behind on this chain, if one has been read: what every record kept by the
+/// epoch (served notes, spent vouchers, refusals, a tower's lines) is pruned by, never the one RPC's word (R7-CHAIN-2).
+/// It may lag the chain, which only keeps a record longer.
+pub fn seen_epoch() -> Option<u64> {
+    SEEN_EPOCH.locked().as_ref().filter(|(d, _)| *d == dir()).map(|(_, e)| *e)
+}
+
+/// Reads the epoch with a witness, for a pass about to prune by it (`seen_epoch`): a reading that fails keeps what was
+/// seen before.
+pub async fn witness_epoch(chain: &Chain) -> Option<u64> {
+    let d = chain.deployed().ok()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let _ = epoch_witnessed(&p, d.settlement).await;
+    seen_epoch()
 }
 
 /// Whether `proof` takes `leaf` to `root` in a sorted-pair tree, as OpenZeppelin's `MerkleProof` checks it.
