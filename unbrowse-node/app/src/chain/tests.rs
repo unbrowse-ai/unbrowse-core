@@ -3104,3 +3104,38 @@ fn one_rpc_claimed_of_cannot_lapse_or_hide_paid_receipts() {
     assert!(lines[..2].iter().all(|r| r.lapsed && !r.claimed), "a witness reads them unpaid: lapsed");
     assert!(lines[2].claimed && !lines[2].lapsed, "a claimed line is left alone");
 }
+
+/// R6-CHAIN-3: the served lines a node holds where only its one RPC can read them are bounded by taking on no more
+/// (never by dropping one), and putting set-aside lines back is linear in them, each line once by its key.
+#[test]
+fn unwitnessed_ledger_has_a_hard_bound_and_restores_linearly() {
+    assert!(ledger_has_room(MAX_HELD_LINES - 1, false));
+    assert!(!ledger_has_room(MAX_HELD_LINES, false), "full: no more paid calls on one RPC");
+    assert!(ledger_has_room(MAX_HELD_LINES * 10, true), "a witness settles them, so the books drain");
+    let line = |epoch: u64, index: u64| PaidLine {
+        payer: Address::repeat_byte(1),
+        agent: Address::repeat_byte(2),
+        epoch,
+        cumulative: U256::from(100u64),
+        lines: 0,
+        passed_lines: 0,
+        receipts_root: FixedBytes::ZERO,
+        signature: Bytes::new(),
+        index: U256::from(index),
+        entry_id: FixedBytes::ZERO,
+        amount: U256::from(1u64),
+        passed: true,
+        holders: vec![],
+        bounty: U256::ZERO,
+        proof: vec![],
+    };
+    let n = 40_000u64;
+    let mut owed: Vec<PaidLine> = (0..n).map(|i| line(i % 97, i)).collect();
+    let aside: Vec<PaidLine> = (n / 2..n + n / 2).map(|i| line(i % 97, i)).collect();
+    let t = std::time::Instant::now();
+    add_once(&mut owed, aside);
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "linear, not a search a line: {:?}", t.elapsed());
+    assert_eq!(owed.len() as u64, n + n / 2, "every line kept, each once");
+    let keys: std::collections::HashSet<_> = owed.iter().map(owed_key).collect();
+    assert_eq!(keys.len(), owed.len());
+}
