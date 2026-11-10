@@ -46,10 +46,17 @@ fn chain_up(n: &Node) -> Result<String, String> {
     }
     match (n.chain.network(), n.chain.deployed()) {
         // The second RPC's state too, loudly when one is missing: never its address, which can carry a provider's key.
-        (Some(net), _) => Ok(match crate::rpc::second_rpc_state() {
-            (state, Some(held)) => format!("{} (second RPC {state}: {held})", net.name),
-            (state, None) => format!("{} (second RPC {state})", net.name),
-        }),
+        (Some(net), _) => {
+            let line = match crate::rpc::second_rpc_state() {
+                (state, Some(held)) => format!("{} (second RPC {state}: {held})", net.name),
+                (state, None) => format!("{} (second RPC {state})", net.name),
+            };
+            // While the two RPCs' logs disagree, the owner sees it here for as long as it lasts (R11-CHAIN-3).
+            Ok(match crate::chain::ranking_disagrees() {
+                Some(why) => format!("{line}; route reputation isn't read on while the RPCs disagree: {why}"),
+                None => line,
+            })
+        }
         (None, Ok(_)) => Ok("the devnet".to_string()),
         (None, Err(_)) => Err("the chain is still starting".into()),
     }

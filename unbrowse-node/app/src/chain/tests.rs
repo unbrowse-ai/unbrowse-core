@@ -3140,10 +3140,12 @@ fn unwitnessed_ledger_has_a_hard_bound_and_restores_linearly() {
     assert_eq!(keys.len(), owed.len());
 }
 
-/// R10-CHAIN-2: reputation is read only up to the head the node followed, every log checked against the second RPC's
-/// over the same blocks. A first RPC that adds a forged `Claimed(passed)` for an entry nobody used, while an honest
-/// second (the devnet) has no such log, moves nothing: the ranking stays on the record read before, the record isn't
-/// read on, and reading on stops, the owner told. `cargo test -p unbrowse-node-app forged -- --ignored`
+/// R10-CHAIN-2 and R11-CHAIN-3: reputation is read only up to the head the node followed, every log checked against
+/// the second RPC's over the same blocks. A first RPC that adds a forged `Claimed(passed)` for an entry nobody used,
+/// while an honest second (the devnet) has no such log, moves nothing: the ranking stays on the record read before and
+/// the owner is told. Once the two agree again, the next read due goes on from there, with no restart. A disagreement
+/// that lasts past `STALE_AFTER` sets the ranking aside: unavailable, and nothing stale presented as current.
+/// `cargo test -p unbrowse-node-app forged -- --ignored`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
 async fn forged_logs_from_the_first_rpc_never_reach_the_ranking() {
@@ -3169,7 +3171,8 @@ async fn forged_logs_from_the_first_rpc_never_reach_the_ranking() {
         "blockHash": FixedBytes::<32>::repeat_byte(9), "transactionHash": FixedBytes::<32>::repeat_byte(8),
         "transactionIndex": "0x0", "logIndex": "0x0", "removed": false
     });
-    let first = crate::testchain::lying_rpc(real.clone(), std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), Some(log)).await;
+    let forge = std::sync::Arc::new(std::sync::Mutex::new(Some(log)));
+    let first = crate::testchain::lying_rpc(real.clone(), std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), forge.clone()).await;
     let _proxy = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
     store::save_settings(&store::Settings { check_rpc: Some(real.to_string()), ..store::load_settings() }).unwrap();
 
@@ -3177,9 +3180,35 @@ async fn forged_logs_from_the_first_rpc_never_reach_the_ranking() {
     assert!(!after.uses.iter().any(|u| u.entry == test_entry("route-forged")), "the forged use never reaches the ranking");
     assert_eq!(after.uses.len(), before.uses.len());
     assert_eq!(read_to(&*super::reputation::RECORD.lock().await), kept_to, "the record isn't read on past the disagreement");
-    assert!(ranking_halted().is_some_and(|w| w.contains("logs differ")), "reading on stops, and the owner is told");
+    assert!(ranking_disagrees().is_some_and(|w| w.contains("logs differ")), "reading on waits, and the owner is told");
     assert!(crate::rpc::halted().is_none(), "writes are another matter");
-    super::reputation::unhalt_ranking();
+    // Not tried again before its backoff: still the record read before.
+    reputation_history(&d).await.unwrap();
+    assert_eq!(read_to(&*super::reputation::RECORD.lock().await), kept_to);
+
+    // The two agree again: the next read due goes on, with no restart.
+    *forge.lock().unwrap() = None;
+    super::reputation::retry_now();
+    let resumed = reputation_history(&d).await.expect("read on");
+    assert!(ranking_disagrees().is_none(), "reading goes on once they agree");
+    assert!(read_to(&*super::reputation::RECORD.lock().await) > kept_to, "the record is read on from where it stopped");
+    assert!(!resumed.uses.iter().any(|u| u.entry == test_entry("route-forged")));
+    let resumed_to = read_to(&*super::reputation::RECORD.lock().await);
+
+    // They disagree again, for longer than the ranking is kept: it is set aside, not presented as current.
+    *forge.lock().unwrap() = Some(serde_json::json!({
+        "address": d.settlement, "topics": data.topics(), "data": data.data, "blockNumber": format!("{:#x}", at + 30),
+        "blockHash": FixedBytes::<32>::repeat_byte(7), "transactionHash": FixedBytes::<32>::repeat_byte(6),
+        "transactionIndex": "0x0", "logIndex": "0x0", "removed": false
+    }));
+    let _: serde_json::Value = p.raw_request("anvil_mine".into(), (U256::from(20u64),)).await.unwrap();
+    reputation_history(&d).await.unwrap();
+    assert!(ranking_disagrees().is_some());
+    super::reputation::age_disagreement(super::reputation::STALE_AFTER);
+    let why = standings(d.clone()).await.expect_err("past an hour of disagreement, no ranking");
+    assert!(why.contains("unavailable"), "{why}");
+    assert_eq!(read_to(&*super::reputation::RECORD.lock().await), resumed_to, "the last agreed record is kept");
+    super::reputation::forget_disagreement();
     let _ = std::fs::remove_dir_all(&home);
 }
 

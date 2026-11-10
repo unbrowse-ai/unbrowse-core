@@ -2315,7 +2315,7 @@ mod tests {
         let finalized = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap().header.number;
         let _: serde_json::Value = p.raw_request("anvil_mine".into(), (alloy::primitives::U256::from(2 * length - 5 + (latest - finalized) - latest),)).await.unwrap();
         let behind = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let first = crate::testchain::lying_rpc(real.clone(), behind.clone(), None).await;
+        let first = crate::testchain::lying_rpc(real.clone(), behind.clone(), Default::default()).await;
         let _proxy = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
         store::save_settings(&store::Settings { check_rpc: Some(real.to_string()), ..store::load_settings() }).unwrap();
 
@@ -2381,7 +2381,7 @@ mod tests {
 
         // The second RPC is the devnet; the node's own RPC is the lying proxy.
         let behind = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(150));
-        let first = crate::testchain::lying_rpc(real.clone(), behind.clone(), None).await;
+        let first = crate::testchain::lying_rpc(real.clone(), behind.clone(), Default::default()).await;
         let _proxy = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
         store::save_settings(&store::Settings { check_rpc: Some(real.to_string()), ..store::load_settings() }).unwrap();
         let peer = PeerId::random();

@@ -94,27 +94,94 @@ pub(super) async fn history_head(p: &impl Provider) -> Result<Option<u64>, Strin
     })
 }
 
-/// Why reputation stopped being read on, once the second RPC's logs differed from the first's: from then on the
-/// ranking stands on what was read before, until the node starts again and the owner has looked (R10-CHAIN-2).
-static RANKING_HALTED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// A disagreement between the two RPCs' logs (or a read over the caps) that keeps reputation from being read on: since
+/// when, when it is tried again, how often it has been, and why (R11-CHAIN-3). The last agreed record stands meanwhile.
+#[derive(Clone, Debug)]
+struct Disagreement {
+    since: std::time::Instant,
+    next: std::time::Instant,
+    tries: u32,
+    why: String,
+}
 
-fn halt_ranking(why: &str) {
-    let mut h = RANKING_HALTED.locked();
-    if h.is_none() {
-        crate::store::tell_once(&dir().join("ranking-halted"), &format!("The node stopped reading routes' reputation from the chain: {why}. Its ranking stands on what it read before; check the RPCs, then restart the node."));
-        *h = Some(why.to_string());
+static DISAGREEING: std::sync::Mutex<Option<Disagreement>> = std::sync::Mutex::new(None);
+
+/// How long a disagreement waits before the same range is read again, after `tries` tries: from 30 seconds, doubling,
+/// to 15 minutes at most.
+pub(crate) fn retry_after(tries: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((30u64 << tries.min(5)).min(15 * 60))
+}
+
+/// How long the ranking stands on the last agreed record while the RPCs keep disagreeing before it is said to be
+/// unavailable, and candidates are ordered with no reputation at all (`ranking_unavailable`).
+pub(crate) const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+fn note_disagreement(why: &str) {
+    let now = std::time::Instant::now();
+    let mut d = DISAGREEING.locked();
+    let (since, tries) = d.as_ref().map_or((now, 0), |d| (d.since, d.tries + 1));
+    if d.is_none() {
+        crate::store::log_activity(&crate::store::Activity {
+            at: crate::store::now(),
+            who: "Node".into(),
+            site: "Settlement".into(),
+            what: "Stopped reading routes' reputation on".into(),
+            kind: "chain".into(),
+            result: "failed".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some(format!("{why}. The ranking stands on what both RPCs agreed before, the same blocks are read again in a while, and reading goes on once they agree; past an hour the ranking is set aside and routes are ordered without it. Check the RPCs.")),
+        });
+    }
+    *d = Some(Disagreement { since, next: now + retry_after(tries), tries, why: why.to_string() });
+}
+
+fn note_agreement() {
+    if DISAGREEING.locked().take().is_some() {
+        crate::store::log_activity(&crate::store::Activity {
+            at: crate::store::now(),
+            who: "Node".into(),
+            site: "Settlement".into(),
+            what: "Reading routes' reputation on again".into(),
+            kind: "chain".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some("Both RPCs' logs agree again, so the ranking is read on from where it stopped".into()),
+        });
     }
 }
 
-/// Why reputation isn't read on, if it isn't.
-pub fn ranking_halted() -> Option<String> {
-    RANKING_HALTED.locked().clone()
+/// Why reputation isn't being read on now, while the RPCs disagree (the owner's warning stands as long as this does).
+pub fn ranking_disagrees() -> Option<String> {
+    DISAGREEING.locked().as_ref().map(|d| d.why.clone())
 }
 
-/// Lets ranking be read on again, for a test that stopped it.
+/// Why the ranking is unavailable, once the RPCs have disagreed for longer than `STALE_AFTER`: the last agreed record
+/// is then too old to present as current, and routes are ordered with no reputation (the fee and payer caps still bound
+/// what a call can spend).
+pub fn ranking_unavailable() -> Option<String> {
+    DISAGREEING.locked().as_ref().filter(|d| d.since.elapsed() >= STALE_AFTER).map(|d| format!("reputation is unavailable: the RPCs have disagreed for over an hour ({})", d.why))
+}
+
+/// For a test: forget a disagreement, make its retry due now, or age it by `by`.
 #[cfg(test)]
-pub(crate) fn unhalt_ranking() {
-    *RANKING_HALTED.locked() = None;
+pub(crate) fn forget_disagreement() {
+    *DISAGREEING.locked() = None;
+}
+#[cfg(test)]
+pub(crate) fn retry_now() {
+    if let Some(d) = DISAGREEING.locked().as_mut() {
+        d.next = std::time::Instant::now();
+    }
+}
+#[cfg(test)]
+pub(crate) fn age_disagreement(by: std::time::Duration) {
+    if let Some(d) = DISAGREEING.locked().as_mut() {
+        d.since = d.since.checked_sub(by).unwrap_or(d.since);
+    }
 }
 
 /// What the chain shows for reputation, up to the block every node agrees on: entries as listed, delisted and left;
@@ -136,9 +203,11 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
         }
     };
     // Read on only to the head the node just followed (agreed by the second RPC when one is named), every log checked
-    // against the second's over the same blocks, into a copy kept only once the whole read agrees (R10-CHAIN-2): a
-    // disagreement stops reading on, and the ranking stands on what was read before.
-    if ranking_halted().is_none() {
+    // against the second's over the same blocks, into a copy kept only once the whole read agrees (R10-CHAIN-2). A
+    // disagreement keeps the last agreed record and tries the same blocks again after a backoff; reading goes on once
+    // the two agree (R11-CHAIN-3).
+    let due = DISAGREEING.locked().as_ref().is_none_or(|d| std::time::Instant::now() >= d.next);
+    if due {
         let to = match history_head(&p).await {
             Ok(to) => to,
             Err(e) => {
@@ -149,14 +218,22 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
         if let Some(to) = to.filter(|to| *to > kept.to) {
             let mut next = kept.clone();
             match read_on(&mut next, &p, d, to).await {
-                Ok(()) => kept = next,
-                Err(e) if e.starts_with(LOGS_DISAGREE) => halt_ranking(&e),
+                Ok(()) => {
+                    kept = next;
+                    note_agreement();
+                }
+                // The last agreed record stands, and the same blocks are read again after a while (R11-CHAIN-3).
+                Err(e) if e.starts_with(LOGS_DISAGREE) || e.starts_with(LOGS_OVER_CAP) => note_disagreement(&e),
                 Err(e) => {
                     *held = Some(kept);
                     return Err(e);
                 }
             }
         }
+    }
+    if let Some(why) = ranking_unavailable() {
+        *held = Some(kept);
+        return Err(why);
     }
     let r = &mut kept;
 
@@ -299,6 +376,18 @@ pub async fn standings(d: Deployment) -> Result<crate::rank::reputation::Standin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disagreement is tried again from 30 seconds on, doubling, never more than 15 minutes apart, and the ranking is
+    /// set aside only after `STALE_AFTER` (R11-CHAIN-3).
+    #[test]
+    fn a_disagreement_is_tried_again_with_a_bounded_backoff() {
+        assert_eq!(retry_after(0).as_secs(), 30);
+        assert_eq!(retry_after(1).as_secs(), 60);
+        assert_eq!(retry_after(4).as_secs(), 480);
+        assert_eq!(retry_after(5).as_secs(), 900);
+        assert_eq!(retry_after(40).as_secs(), 900, "never more than 15 minutes");
+        assert!(STALE_AFTER > retry_after(40), "the ranking is set aside only after several tries");
+    }
 
     /// A credit is read once, and the entry's listing can come later: the next read names the entry after it. A name
     /// the record has already stays.
