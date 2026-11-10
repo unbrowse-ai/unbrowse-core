@@ -41,8 +41,10 @@ contract BreaksTest is BountiesBase {
         x = _sign(who, _agentOf[who], entry, _price(), false, 0);
     }
 
+    /// `who` pays for a passed line on `entry`, claimed at once: a void's evidence is a call that paid.
     function _pass(address who, bytes32 entry) internal returns (Paid memory x) {
         x = _sign(who, _agentOf[who], entry, _price(), true, 0);
+        _claim(x);
     }
 
     function _reportWith(address who, Paid memory x) internal returns (uint256) {
@@ -133,6 +135,9 @@ contract BreaksTest is BountiesBase {
         uint256 brk = _reportWith(stranger, failed);
         Paid memory passed = _pass(poster, ENTRY_A);
         _void(brk, passed);
+        vm.prank(stranger);
+        vm.expectRevert(Breaks.EvidenceUsed.selector);
+        k.reportBreak(failed.v, failed.sig, failed.line, new bytes32[](0));
         _back(poster, EXIT);
         _exit(poster);
         uint256 second = _reportWith(poster, _fail(poster, ENTRY_A));
@@ -140,14 +145,82 @@ contract BreaksTest is BountiesBase {
         _void(second, passed);
     }
 
+    /// A report puts `FALSE_REPORT_SLASH_BPS` of its exit at risk the moment it is filed: it leaves the reporter's bond
+    /// and cooling at once and is held by the reports; a void burns it.
     function test_false_break_report_has_at_risk_bond() public {
-        uint256 brk = _report();
-        uint256 beforeFilled = s.filledOf(stranger);
+        _back(stranger, EXIT);
+        _exit(stranger);
+        uint256 supply = unb.totalSupply();
+        uint256 brk = _reportWith(stranger, _fail(stranger, ENTRY_A));
         uint256 risk = k.breakOf(brk).risk;
         assertEq(risk, EXIT * k.FALSE_REPORT_SLASH_BPS() / 10_000);
-        _void(brk, _pass(poster, ENTRY_A));
-        assertEq(s.filledOf(stranger), beforeFilled - risk);
+        assertEq(s.filledOf(stranger), EXIT - risk, "held at filing");
         assertEq(st.cooling(stranger), EXIT - risk);
+        assertEq(unb.balanceOf(address(k)), risk);
+        _void(brk, _pass(poster, ENTRY_A));
+        assertEq(unb.balanceOf(address(k)), 0);
+        assertEq(supply - unb.totalSupply(), risk, "burned");
+        assertEq(k.breakOf(brk).risk, 0);
+        assertEq(s.filledOf(stranger), EXIT - risk);
+    }
+
+    /// The reporter can't take its risk back before a void: what is at risk left its cooling stake when it filed, so
+    /// releasing the rest once it has cooled leaves the void working, and the void still burns it. (Charged at the void,
+    /// a report filed just before its exit finished cooling could release the stake and make every void revert.)
+    function test_a_reporter_cannot_release_its_risk_before_a_void() public {
+        _back(stranger, EXIT);
+        _exit(stranger);
+        _warp(UNBOND - 1);
+        uint256 brk = _reportWith(stranger, _fail(stranger, ENTRY_A));
+        uint256 risk = k.breakOf(brk).risk;
+        _warp(1);
+        vm.prank(stranger);
+        st.release(ROUTE_A);
+        assertEq(st.cooling(stranger), 0, "the rest cooled and left");
+        _void(brk, _pass(poster, ENTRY_A));
+        assertTrue(k.breakOf(brk).voided);
+        assertEq(unb.balanceOf(address(k)), 0, "burned");
+        vm.prank(stranger);
+        s.unbond(EXIT - risk);
+        assertEq(unb.balanceOf(stranger), EXIT - risk, "the reporter keeps only what was never at risk");
+    }
+
+    /// A report no one voids within its window gets its risk back: anyone may return it, once, to the reporter.
+    function test_an_unvoided_report_gets_its_risk_back() public {
+        uint256 brk = _report();
+        uint256 risk = k.breakOf(brk).risk;
+        vm.expectRevert(Breaks.StillAtRisk.selector);
+        k.returnRisk(brk);
+        _warp(k.VOID_WINDOW() + 1);
+        k.returnRisk(brk);
+        assertEq(unb.balanceOf(stranger), risk);
+        k.returnRisk(brk); // nothing left: a no-op
+        assertEq(unb.balanceOf(stranger), risk);
+        assertTrue(k.standing(brk), "returning the risk lifts nothing");
+    }
+
+    /// A void is a call that paid: a passed line signed and never claimed costs its payer nothing, so it voids nothing.
+    function test_a_void_must_be_a_paid_call() public {
+        uint256 brk = _report();
+        Paid memory x = _sign(poster, _agentOf[poster], ENTRY_A, _price(), true, 0);
+        vm.expectRevert(Breaks.NotPaid.selector);
+        _void(brk, x);
+        _claim(x);
+        _void(brk, x);
+        assertTrue(k.breakOf(brk).voided);
+    }
+
+    /// The contributor can't cut its fee to make a void cheap: a void pays at least the fee the entry had when the
+    /// report was filed.
+    function test_a_fee_cut_after_a_report_does_not_cheapen_its_void() public {
+        uint256 brk = _report();
+        vm.prank(builder);
+        s.setFee(1);
+        Paid memory x = _sign(poster, _agentOf[poster], ENTRY_A, 1, true, 0);
+        _claim(x);
+        vm.expectRevert(Breaks.NotCounting.selector);
+        _void(brk, x);
+        assertTrue(k.standing(brk));
     }
 
     function test_aStakerStillOnTheRouteCannotReport() public {
@@ -324,10 +397,12 @@ contract BreaksTest is BountiesBase {
     function test_aPassAfterTheVoidWindowLiftsTheReportWithoutVoidingIt() public {
         uint256 brk = _report();
         _warp(k.VOID_WINDOW() + 1);
+        Paid memory lift = _pass(poster, ENTRY_A);
         vm.expectEmit(true, true, false, true, address(k));
         emit Breaks.BreakLifted(brk, ENTRY_A, poster);
-        _void(brk, _pass(poster, ENTRY_A));
+        _void(brk, lift);
         assertFalse(k.standing(brk), "clients stop demoting");
+        assertEq(unb.balanceOf(stranger), EXIT * k.FALSE_REPORT_SLASH_BPS() / 10_000, "a lift returns the risk");
         assertEq(k.openOn(ENTRY_A), 0);
         assertFalse(k.breakOf(brk).voided, "not a void");
         Paid memory again = _pass(poster, ENTRY_A);
@@ -480,7 +555,11 @@ contract BreaksTest is BountiesBase {
         assertEq(unb.balanceOf(poster), x, "the poster gets its stake back whole");
         // The owner got no UNB from the bounty: the reporter holds only its own exit, the builder no bounty stake.
         assertEq(unb.balanceOf(stranger), 0);
-        assertEq(_filled(stranger), EXIT, "the reporter has only its own stake back");
+        assertEq(
+            _filled(stranger),
+            EXIT - EXIT * k.FALSE_REPORT_SLASH_BPS() / 10_000,
+            "the voided report forfeits its bounded cooling-stake risk"
+        );
         assertEq(b.held(), 0);
     }
 

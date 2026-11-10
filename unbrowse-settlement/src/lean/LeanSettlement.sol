@@ -305,6 +305,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         builder's part as its ordinary stake (R8.10) and the poster's rest as bounty stake (R8.27). Each claimed
     ///         line whose `bounty` field is set is told to them (`named`), which is how a named call releases a stake.
     address public immutable bounties;
+    /// @notice The break reports the bounties made (`Bounties.breaks`), zero with no bounties: the one caller of
+    ///         `holdBreakRisk`.
     address public immutable breakReports;
     /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
     ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
@@ -419,7 +421,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error NotAuthorized();
     error BadParam();
     error AboveFilled();
-    error NotBreakReports();
     error EntryNotLive();
     error UnknownEntry();
     error NotContributor();
@@ -799,13 +800,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return stakes.bounty(who, 0, to, amount);
     }
 
-    /// @notice Break reports may forfeit only their reporter's specified cooling exit stake.
-    function slashFalseBreak(address who, bytes32 route, uint256 amount) external {
-        if (msg.sender != breakReports) revert NotBreakReports();
-        if (amount == 0 || amount > _bond[who].filled) revert AboveFilled();
+    /// @notice Only `breaks`: moves `amount` of `who`'s stake still cooling off `route` to it, the part of a break
+    ///         report's exit at risk while the report can be voided (R8.36). It leaves `who`'s bond here at once, so the
+    ///         reporter can neither release it first nor have a void wait on it; `breaks` burns it on a void and returns
+    ///         it otherwise.
+    function holdBreakRisk(address who, bytes32 route, uint256 amount) external {
+        if (msg.sender != breakReports) revert NotAuthorized();
         stakes.forfeitCooling(route, who, amount);
         _bond[who].filled -= amount;
-        _burnUnb(amount);
+        unb.safeTransfer(msg.sender, amount);
     }
 
     /// @notice Withdraws `amount` of the caller's own UNB that is out of its bond: stake that has finished cooling off a
