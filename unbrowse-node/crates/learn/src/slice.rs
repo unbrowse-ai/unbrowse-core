@@ -128,54 +128,39 @@ pub fn of(scripts: &[(&str, &str)], producer: &Producer) -> Slice {
 /// The slice from the parser helper: acorn parses the scripts, finds the write site, and reads its free names to their
 /// definitions. None when no runtime is on the machine or the helper can't answer, and the scanner below carries on.
 fn parsed(scripts: &[(&str, &str)], producer: &Producer) -> Option<Slice> {
-    let runtime = crate::sandbox::runtime()?;
-    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("unbrowse-slice-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
-    let answer = (|| -> Option<Slice> {
-        std::fs::write(dir.join("acorn.js"), ACORN).ok()?;
-        std::fs::write(dir.join("helper.js"), AST_HELPER).ok()?;
-        let spec = serde_json::json!({
-            "scripts": scripts.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect::<Vec<_>>(),
-            "script": producer.script,
-            "at": producer.at,
-        });
-        std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
-        let out = std::process::Command::new(&runtime)
-            .arg(dir.join("helper.js"))
-            .arg(dir.join("spec.json"))
-            .current_dir(&dir)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+    // The scripts are the page's, so the parser runs where page code runs: confined, bounded, in a private run folder
+    // made fresh for it (`sandbox::run_helper`), never in a shared folder by a name someone could plant first.
+    let spec = serde_json::json!({
+        "scripts": scripts.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect::<Vec<_>>(),
+        "script": producer.script,
+        "at": producer.at,
+    })
+    .to_string();
+    let files: [(&str, &[u8]); 3] = [("acorn.js", ACORN.as_bytes()), ("helper.js", AST_HELPER.as_bytes()), ("spec.json", spec.as_bytes())];
+    let out = crate::sandbox::run_helper("slice", &files, "helper.js", &["spec.json"], HELPER_WALL)?;
+    let said: serde_json::Value = serde_json::from_slice(&out).ok()?;
+    let mut slice = Slice::default();
+    for p in said.get("pieces")?.as_array()? {
+        let url = p.get("url")?.as_str()?;
+        let from = p.get("from")?.as_u64()? as usize;
+        let to = p.get("to")?.as_u64()? as usize;
+        let name = p.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+        let Some((_, body)) = scripts.iter().find(|(u, _)| *u == url) else { continue };
+        if from <= to && to <= body.len() && body.is_char_boundary(from) && body.is_char_boundary(to) {
+            slice.push(url, (from, to), body[from..to].to_string(), name);
         }
-        let said: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-        let mut slice = Slice::default();
-        for p in said.get("pieces")?.as_array()? {
-            let url = p.get("url")?.as_str()?;
-            let from = p.get("from")?.as_u64()? as usize;
-            let to = p.get("to")?.as_u64()? as usize;
-            let name = p.get("name").and_then(|n| n.as_str()).unwrap_or_default();
-            let Some((_, body)) = scripts.iter().find(|(u, _)| *u == url) else { continue };
-            if from <= to && to <= body.len() && body.is_char_boundary(from) && body.is_char_boundary(to) {
-                slice.push(url, (from, to), body[from..to].to_string(), name);
-            }
-        }
-        slice.call = said.get("call").and_then(|c| {
-            let request = c.get("request")?.as_str()?.to_string();
-            let source = c.get("source").and_then(|s| s.as_str()).unwrap_or(&request).to_string();
-            let params = c.get("params")?.as_array()?.iter().filter_map(|p| p.as_str().map(String::from)).collect();
-            Some(Call { request, source, params })
-        });
-        (!slice.pieces.is_empty()).then_some(slice)
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    answer
+    }
+    slice.call = said.get("call").and_then(|c| {
+        let request = c.get("request")?.as_str()?.to_string();
+        let source = c.get("source").and_then(|s| s.as_str()).unwrap_or(&request).to_string();
+        let params = c.get("params")?.as_array()?.iter().filter_map(|p| p.as_str().map(String::from)).collect();
+        Some(Call { request, source, params })
+    });
+    (!slice.pieces.is_empty()).then_some(slice)
 }
+
+/// How long the parser helper may take over one producer's scripts before it is killed and the scanner carries on.
+const HELPER_WALL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The function or statement `at` sits in, as (from, to, source). A function whose braces enclose `at` is the unit;
 /// without one, the statement between `;`/`,` at the same depth; failing that, the line.
@@ -596,6 +581,36 @@ mod tests {
         assert!(text.contains("function md5"), "the hash the encoder calls: {text}");
         assert!(!text.contains("tracker"), "a function the value never touches is not carried: {text}");
         assert!(slice.bytes > 0 && slice.bytes <= CAP);
+    }
+
+    /// The parser helper reads the page's scripts, so it never works in a folder someone else could make first. A
+    /// local user who plants the names the helper once used (`<temp>/unbrowse-slice-<pid>-<n>`, a leaf linked to a file
+    /// of the owner's) finds nothing written through them: the victim's bytes stay, and the helper still answers from
+    /// its own private run folder when the machine can confine its runtime.
+    #[test]
+    fn slice_helper_never_follows_preplanted_paths() {
+        let victim = std::env::temp_dir().join(format!("slice-victim-{}", std::process::id()));
+        std::fs::write(&victim, b"the owner's own bytes").unwrap();
+        let planted: Vec<std::path::PathBuf> = (0..64).map(|n| std::env::temp_dir().join(format!("unbrowse-slice-{}-{n}", std::process::id()))).collect();
+        for dir in &planted {
+            let _ = std::fs::create_dir_all(dir);
+            #[cfg(unix)]
+            for leaf in ["spec.json", "helper.js", "acorn.js"] {
+                let _ = std::os::unix::fs::symlink(&victim, dir.join(leaf));
+            }
+        }
+        let site = r#"(function(){var t=this;t.headers["w-sig"]=sign(t.body)})();function sign(b){return b.length}"#;
+        let scripts = vec![("https://cdn.example/app.js", site)];
+        let answered = parsed(&scripts, &producer("https://cdn.example/app.js", site.find("w-sig").unwrap()));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"the owner's own bytes", "nothing was written through a planted path");
+        if crate::sandbox::available() {
+            let slice = answered.expect("the confined helper answers");
+            assert!(slice.text().contains("w-sig"), "{}", slice.text());
+        }
+        for dir in &planted {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = std::fs::remove_file(&victim);
     }
 
     /// Braces inside strings and comments are not the function's: the slice ends where the function does.
