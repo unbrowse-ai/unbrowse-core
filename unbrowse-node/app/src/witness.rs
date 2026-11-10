@@ -783,7 +783,11 @@ pub(crate) mod tests {
             };
             let sig = agent.sign_hash_sync(&voucher_digest(d, &v)).unwrap();
             async {
-                let r = crate::rpc::mined!(LeanSettlement::new(d.settlement, &pp).claimBatch(vec![v], vec![alloy::primitives::Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]), "serving a witness's route");
+                // Sent as the node sends a claim: the estimate and room for the pool's first change in its block.
+                let s = LeanSettlement::new(d.settlement, &pp);
+                let c = s.claimBatch(vec![v], vec![alloy::primitives::Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]);
+                let c = match crate::chain::gas::swap_limit(&c).await { Some(g) => c.gas(g), None => c };
+                let r = crate::rpc::mined!(c, "serving a witness's route");
                 assert!(r.status(), "the line is claimed");
                 Ok::<(), String>(())
             }
@@ -904,7 +908,10 @@ pub(crate) mod tests {
         let sig = agent.sign_hash_sync(&voucher_digest(&d, &v)).unwrap();
         let pp = as_signer(payer_key).await.unwrap();
         async {
-            let _ = crate::rpc::mined!(LeanSettlement::new(d.settlement, &pp).claimBatch(vec![v], vec![alloy::primitives::Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]), "claiming");
+            let s = LeanSettlement::new(d.settlement, &pp);
+            let c = s.claimBatch(vec![v], vec![alloy::primitives::Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]);
+            let c = match crate::chain::gas::swap_limit(&c).await { Some(g) => c.gas(g), None => c };
+            let _ = crate::rpc::mined!(c, "claiming");
             Ok::<(), String>(())
         }
         .await

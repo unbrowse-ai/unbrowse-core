@@ -273,6 +273,18 @@ pub(super) async fn deploy_as(
                 let _ = send!(UnbPool::new(pool, &p).addLiquidity(u, b, U256::ZERO, me), "seeding the pool");
                 so_far.seeded = true;
                 keep(&so_far)?;
+                // Settlement swaps through a pool only once its price has a mean over a whole window
+                // (`UnbPool.WINDOW_BLOCKS`): until then a claim's withheld half waits as USDC for `stakeHeld`. A devnet
+                // on this machine mines the window at once, so its first claim stakes like any later one; a shared
+                // network's pool lives long before its first claim, and the node's claim pass stakes what waited.
+                if loopback(&url()) {
+                    let window = UnbPool::new(pool, &p).WINDOW_BLOCKS().call().await.map_err(|e| e.to_string())?;
+                    let blocks = U256::from(2 * window + 1);
+                    let mined: Result<serde_json::Value, _> = p.raw_request("anvil_mine".into(), (blocks,)).await;
+                    if let Err(e) = mined {
+                        eprintln!("devnet: couldn't mine the pool's first price window ({e}); claims wait for it");
+                    }
+                }
             }
             pool
         }
