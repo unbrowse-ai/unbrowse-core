@@ -2126,6 +2126,34 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
             held.retain(|(_, _, i, _)| shape(*i) != "words");
         }
     }
+    // Another site's call is never this page's answer while the site's own page or a call of its own is held. An ad
+    // exchange or a recommendation strip carries a copy of the value and answers with something else entirely
+    // (asos.com's pick was `d.eu.criteo.com/delivery/retailmedia`). A site's own API on a subdomain is on the site.
+    // A vendor's search service may be another site's host, so an off-site call is only dropped when its *answer*
+    // never names the value: a JSONP results feed does, an ad exchange's banner set does not.
+    let on_site = |i: usize| view.candidates.iter().find(|c| c.index == i).is_some_and(|c| unbrowse_learn::identity::on_site(&c.host, &view.site));
+    let names_value = |i: usize| query_values.iter().any(|v| carries_text(answer_of(&trace.exchanges[i]).as_ref(), v));
+    if held.iter().any(|(_, _, i, _)| on_site(*i)) {
+        held.retain(|(_, _, i, _)| on_site(*i) || names_value(*i));
+    }
+    let bytes_of = |i: usize| view.candidates.iter().find(|c| c.index == i).map(|c| c.bytes).unwrap_or(0);
+    let shape_of = |i: usize| view.candidates.iter().find(|c| c.index == i).map(|c| c.shape.as_str()).unwrap_or("");
+    // A page whose own markup says the value is the answer's home; a few-hundred-byte answer beside it says nothing of
+    // the value and is no answer at all (booking.com kept a 333-byte recommendation call over the page that lists the
+    // hotels). Only a page of real size counts: a tiny page is one line the call beside it may be filling.
+    // A page's own size is its markup, not its embedded state: `answer_of` reports a page by the state it carries, and
+    // a page that renders its results server-side carries none.
+    let big_page = trace.exchanges.iter().any(|e| {
+        e.is_main_document()
+            && e.response_body.as_deref().unwrap_or_default().len() >= 4096
+            && query_values.iter().any(|v| carries_text(e.response_body.as_deref().unwrap_or_default(), v))
+    });
+    // And a call that answers in a few hundred bytes with no list is a lookup — an echo of the ask, a recommendation
+    // strip, an ad slot — where the walk holds a call whose answer carries records (booking.com's pick was a 333-byte
+    // recommendation call beside the site's own search).
+    if big_page || held.iter().any(|(_, _, i, _)| shape_of(*i) == "records" && bytes_of(*i) >= 4096) {
+        held.retain(|(_, _, i, _)| !(bytes_of(*i) < 1024 && shape_of(*i) != "page"));
+    }
     // A call that sends what the page was asked as a value of its own (`query: "cats"`) asks the site for it; one that
     // carries it only inside the page's own address (`uri: "/search/cats/videos"`) asks about the page. Where the walk
     // holds the first, the second answers nothing asked.
@@ -4582,6 +4610,38 @@ mod tests {
         let picked = trace.exchanges[1].clone();
         let (target, _) = first_of_repeats(&trace, &picked);
         assert!(target.url.query_pairs().any(|(k, v)| k == "page" && v == "0"), "the first page is the route: {}", target.url);
+    }
+
+    /// A page that says the value itself is an answer; a call beside it whose own answer says nothing of it is not
+    /// better than the page (booking.com kept a recommendation call over the page listing the hotels found).
+    #[test]
+    fn a_page_that_says_the_value_beats_a_call_that_says_nothing() {
+        let url = "https://hotels.example/search?ss=paris";
+        let hotels: String = (0..60).map(|n| format!("<a href='/h/{n}'>Hotel Paris {n}</a><p>Paris, {n} rue de Rivoli, from 120 EUR a night</p>")).collect();
+        let page = walked("GET", url, &format!("<html><body><h1>Paris</h1>{hotels}</body></html>"), true);
+        let recommend = walked("POST", "https://hotels.example/dml/graphql?ss=paris", r#"{"data":{"recommendationPlatform":{"crossProductRecommendedSearches":{"latency":{"ms":45},"items":[]}}}}"#, false);
+        assert_eq!(picked(url, "search hotels in paris", vec![page, recommend]).unwrap(), "GET /search", "the page that names Paris");
+    }
+
+    /// Another site's call never answers this page while the site's own page or a call of its own is held: an ad
+    /// exchange carries a copy of the value and answers with a banner (asos.com's pick was criteo's retailmedia).
+    #[test]
+    fn another_sites_call_never_answers_the_page() {
+        let url = "https://shop.example/search?q=lamp";
+        let page = walked("GET", url, "<html><body><h1>Lamps</h1><a href='/i/1'>Lamp one</a><a href='/i/2'>Lamp two</a><a href='/i/3'>Lamp three</a></body></html>", true);
+        let ad = walked("GET", "https://ads.example/delivery/retailmedia?q=lamp", r#"{"slots":[{"id":"1","name":"Banner"},{"id":"2","name":"Rail"},{"id":"3","name":"Footer"}]}"#, false);
+        assert_eq!(picked(url, "search the shop for lamps", vec![page, ad]).unwrap(), "GET /search", "the site's own page, not the ad exchange's");
+    }
+
+    /// A few-hundred-byte answer with no list is a lookup beside a call whose answer carries records: an echo, a
+    /// recommendation strip, an ad slot. Booking.com's pick was a 333-byte recommendation call.
+    #[test]
+    fn a_tiny_answer_never_beats_the_call_that_holds_records() {
+        let url = "https://shop.example/search?q=lamp";
+        let results: Vec<serde_json::Value> = (0..30).map(|i| serde_json::json!({"id": i, "name": format!("Lamp {i}"), "price": 10 + i})).collect();
+        let big = walked("GET", "https://shop.example/api/search?q=lamp", &serde_json::json!({"results": results}).to_string(), false);
+        let tiny = walked("GET", "https://shop.example/api/recommend?q=lamp", r#"{"latency":{"ms":45,"at":"2026-11-10"},"echo":"lamp"}"#, false);
+        assert_eq!(picked(url, "search the shop for lamps", vec![big, tiny]).unwrap(), "GET /api/search");
     }
 
     /// A list of words is a hint, not the answer. A search's suggestions repeat the query in strings while the call
