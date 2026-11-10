@@ -845,6 +845,49 @@ fn shell_owner_yes(keys: &dyn KeyStore, key_in_file: bool, question: &str) -> Re
     owner_dialog::ask_blocking(keys, question)
 }
 
+/// The owner command a shell's write is, with its arguments, for every shell write that changes what the owner's
+/// window would ask about (`commands::asks_the_owner`): a setting through `save_settings` with the settings it would
+/// leave, the rest by their own command. `None` for anything else. One table, so a shell write can't miss its question.
+fn shell_write(argv: &[&str]) -> Option<(&'static str, serde_json::Value)> {
+    use serde_json::json;
+    let settings = |change: &dyn Fn(&mut store::Settings)| {
+        let mut s = store::load_settings();
+        change(&mut s);
+        Some(("save_settings", json!({ "settings": s })))
+    };
+    let budget = |unb: &str| unb.trim().parse::<f64>().ok();
+    match argv {
+        ["auto-stake", "on"] => Some(("earn_from_use", json!({ "on": true, "budget_unb": null }))),
+        ["auto-stake", "on", unb] => Some(("earn_from_use", json!({ "on": true, "budget_unb": budget(unb) }))),
+        ["auto-stake", unb] if !matches!(*unb, "off" | "0") => Some(("earn_from_use", json!({ "on": true, "budget_unb": budget(unb) }))),
+        ["share", mode] => build_config::share_mode(Some(mode)).and_then(|m| settings(&|s| s.share_routes = m)),
+        ["update", "channel", which] if *which == "auto" || update::Channel::parse(which).is_some() => {
+            settings(&|s| s.update_channel = update::Channel::parse(which).map(|c| c.name().to_string()))
+        }
+        ["network", "kept", "on"] => settings(&|s| s.serve_kept = true),
+        ["passkey", "on"] => settings(&|s| s.passkeys = true),
+        ["passkey", "remove", id] => Some(("passkey_remove", json!({ "id": id }))),
+        ["session", "import", host] => Some(("import_session", json!({ "host": host }))),
+        ["session", "import", host, "--from", file] => Some(("import_session", json!({ "host": host, "from": if *file == "-" { "what was typed in" } else { file } }))),
+        ["vault", "remove", site, account] => Some(("vault_remove", json!({ "site": site, "account": account }))),
+        ["vault", "rotate", site, account] => Some(("vault_rotate", json!({ "site": site, "account": account }))),
+        ["vault", "card", "remove", card] => Some(("vault_card_remove", json!({ "card": card }))),
+        // The money settings and the chain are asked about as the window's `save_settings` asks.
+        ["max-fetch", usdc] => usdc.trim().parse::<f64>().ok().and_then(|m| settings(&|s| s.max_fetch_usdc = m)),
+        ["chain", name] if chain::names().contains(name) => settings(&|s| s.chain = (*name).into()),
+        _ => None,
+    }
+}
+
+/// The owner's yes for a shell's write (`shell_write`), asked as the window's command asks it (`shell_owner_yes`):
+/// nothing to ask, nothing asked.
+fn shell_write_allowed(argv: &[&str]) -> Result<(), String> {
+    let Some((cmd, a)) = shell_write(argv) else { return Ok(()) };
+    let Some(question) = commands::asks_the_owner(cmd, &a) else { return Ok(()) };
+    let keys = root_store()?;
+    shell_owner_yes(keys.as_ref(), root_in_file(), &question)
+}
+
 /// `wallet restore`, from a shell: the key the words make, in the node's key's place, on the owner's yes.
 fn restore_from_shell(keys: &dyn KeyStore, key_in_file: bool, words: &str) -> Result<RestoreView, String> {
     shell_owner_yes(keys, key_in_file, "Something on this computer is asking Unbrowse to replace this node's key with the one some recovery words make: the node would then earn and pay as that key. Allow it only if you ran `unbrowse-node wallet restore` yourself just now.")?;
@@ -3908,6 +3951,12 @@ fn main() {
     #[cfg(feature = "antithesis")]
     antithesis_sdk::antithesis_init();
     let args: Vec<String> = std::env::args().collect();
+    // A shell's write the window's command would ask about is asked the same way, before it runs: an agent can reach a
+    // shell, and the owner's yes is what the window's path asks for.
+    if let Err(e) = shell_write_allowed(&args.iter().skip(1).map(String::as_str).collect::<Vec<_>>()) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("new") {
         std::process::exit(agent_new(&args[3..]));
     }
@@ -4216,6 +4265,45 @@ mod tests {
             let made = unbrowse_core::seed::key_of(&words).unwrap();
             assert_eq!(made.as_slice(), keys.get().unwrap().unwrap().as_slice(), "round {round}: the words make the key beside them");
         }
+    }
+
+    /// Every shell write that changes what the owner's window asks about maps to that command, and the owner is asked
+    /// the same question: turning stake by use on, sharing more, a canary channel, a session from a file, deleting or
+    /// moving a login, a card or a passkey, passkeys and kept routes on, a higher per-fetch maximum. The ones that only
+    /// take away (off, lower) ask nothing, and a read asks nothing.
+    #[test]
+    fn every_cli_write_asks_what_its_owner_command_asks() {
+        let _home = store::scratch_home("cli-asks");
+        let mut s = store::load_settings();
+        s.share_routes = store::ShareMode::Off;
+        s.passkeys = false;
+        store::save_settings(&s).unwrap();
+        let asks = |argv: &[&str]| shell_write(argv).and_then(|(cmd, a)| commands::asks_the_owner(cmd, &a));
+        for argv in [
+            &["auto-stake", "on", "500"][..],
+            &["auto-stake", "500"],
+            &["auto-stake", "on"],
+            &["share", "used"],
+            &["share", "all"],
+            &["update", "channel", "canary"],
+            &["network", "kept", "on"],
+            &["passkey", "on"],
+            &["passkey", "remove", "pk1"],
+            &["session", "import", "shop.example"],
+            &["session", "import", "shop.example", "--from", "cookies.txt"],
+            &["vault", "remove", "shop.example", "me@x.example"],
+            &["vault", "rotate", "shop.example", "me@x.example"],
+            &["vault", "card", "remove", "visa"],
+            &["max-fetch", "1000"],
+        ] {
+            assert!(asks(argv).is_some(), "{argv:?} asks the owner");
+        }
+        assert!(asks(&["session", "import", "shop.example", "--from", "cookies.txt"]).is_some_and(|q| q.contains("may not be you")));
+        for argv in [&["auto-stake", "off"][..], &["share", "off"], &["update", "channel", "stable"], &["network", "kept", "off"], &["passkey", "off"], &["max-fetch", "0"], &["vault", "list"], &["share"], &["update"]] {
+            assert!(asks(argv).is_none(), "{argv:?} takes away or reads, and asks nothing");
+        }
+        // The chain is a setting, asked about as the window's own `save_settings` asks it.
+        assert_eq!(shell_write(&["chain", chain::names()[0]]).map(|(cmd, _)| cmd), Some("save_settings"));
     }
 
     /// A live route's record is what its entry names, so deleting it would strand the entry on the chain. It delists first.
