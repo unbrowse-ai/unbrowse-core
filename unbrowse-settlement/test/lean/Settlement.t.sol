@@ -199,8 +199,8 @@ contract LeanSettlementTest is Test {
         unb.approve(address(p), type(uint256).max);
         p.addLiquidity(usdcIn, unbIn, 0, lp);
         vm.stopPrank();
-        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
-        vm.roll(vm.getBlockNumber() + 1);
+        // Settlement swaps through a pool once its price has a mean over a whole window (`UnbPool.WINDOW_BLOCKS`).
+        vm.roll(vm.getBlockNumber() + 2 * 900);
     }
 
     /// USDC the burn share has taken so far: a claim puts it in the burn buffer, and only `burnBatch` swaps it.
@@ -906,8 +906,8 @@ contract LeanSettlementTest is Test {
         unb.approve(address(empty), type(uint256).max);
         empty.addLiquidity(usd(SEED), SEED, 0, lp);
         vm.stopPrank();
-        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
-        vm.roll(vm.getBlockNumber() + 1);
+        // Settlement swaps through a pool once its price has a mean over a whole window (`UnbPool.WINDOW_BLOCKS`).
+        vm.roll(vm.getBlockNumber() + 2 * 900);
         vm.prank(w);
         s.stakeHeld(route);
         (uint256 staked,,) = s.stakes().stakeOf(route, w);
@@ -2657,8 +2657,9 @@ contract LeanSettlementTest is Test {
         uint256 inSum;
         uint256 outSum;
         for (uint256 i; s.heldOn(w, route) != 0; ++i) {
-            // A block apart: within one block the pool's steady quote holds Settlement's swaps to 1% of drift in all.
-            vm.roll(vm.getBlockNumber() + 1);
+            // Two windows apart: the pool's steady quote holds Settlement's swaps to 1% under the price's mean over a
+            // window (`UnbPool.WINDOW_BLOCKS`), and with nobody trading back the mean catches up only as blocks pass.
+            vm.roll(vm.getBlockNumber() + 2 * 900);
             uint256 reserve = thin.reserveUsdc();
             vm.prank(w);
             (uint256 usdcIn, uint256 unbOut) = s.stakeHeld(route);
@@ -2716,8 +2717,8 @@ contract LeanSettlementTest is Test {
         unb.approve(address(empty), type(uint256).max);
         empty.addLiquidity(usd(SEED), SEED, 0, lp);
         vm.stopPrank();
-        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
-        vm.roll(vm.getBlockNumber() + 1);
+        // Settlement swaps through a pool once its price has a mean over a whole window (`UnbPool.WINDOW_BLOCKS`).
+        vm.roll(vm.getBlockNumber() + 2 * 900);
         vm.prank(w);
         (uint256 usdcIn, uint256 unbOut) = s.stakeHeld(route);
         assertEq(usdcIn, usd(2.75 ether));
@@ -2862,6 +2863,32 @@ contract LeanSettlementTest is Test {
         assertEq(pool.steadyReserveUsdc(), startUsdc, "what a transaction adds isn't counted until the next block");
     }
 
+    /// A price pushed in one block is not the next block's reference (R2-CONTRACTS-1). The steady quote is held to the
+    /// price's mean over `WINDOW_BLOCKS`, each block at the price it began at, so a push in block N leaves a claim's swap
+    /// in N+1 refused (the withheld half waits) and a burn batch refused. Only after the push is held most of a window
+    /// does the mean follow it: what moving the reference costs is holding the price there that long, against every
+    /// arbitrage in between.
+    function test_settlement_swap_rejects_cross_block_price_manipulation() public {
+        address mev = makeAddr("mev");
+        uint256 push = usd(SEED) / 50; // the price of UNB up about 4%
+        usdc.faucet(mev, push);
+        vm.startPrank(mev);
+        usdc.approve(address(pool), push);
+        pool.swapUsdcForUnb(push, 0, mev);
+        vm.stopPrank();
+        vm.roll(vm.getBlockNumber() + 1); // the claim lands in the next block, the pushed price its block's start
+        assertEq(pool.steadyQuoteUnbOut(usd(1 ether)), 0, "held to the window's mean, not the last block's price");
+        _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
+        assertEq(s.heldOn(contributor, ROUTE_A), usd(2.75 ether), "the withheld half waits as USDC");
+        vm.expectRevert(abi.encodeWithSelector(LeanSettlement.Refused.selector, LeanSettlement.NoSwap.NoLiquidity));
+        s.burnBatch();
+        // Held for half the window, the push is still refused; held for the whole window, it is the price.
+        vm.roll(vm.getBlockNumber() + 450);
+        assertEq(pool.steadyQuoteUnbOut(usd(1 ether)), 0, "half a window held moves the mean about half way");
+        vm.roll(vm.getBlockNumber() + 2 * 900);
+        assertGt(pool.steadyQuoteUnbOut(usd(1 ether)), 0, "held two windows, the pushed price is the mean");
+    }
+
     function test_burnBatchSwapsTheBufferForUnbAndBurnsIt() public {
         _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
         uint256 bought = pool.quoteUnbOut(usd(1 ether));
@@ -2965,8 +2992,8 @@ contract LeanSettlementTest is Test {
         unb.approve(address(empty), type(uint256).max);
         empty.addLiquidity(usd(SEED), SEED, 0, lp);
         vm.stopPrank();
-        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
-        vm.roll(vm.getBlockNumber() + 1);
+        // Settlement swaps through a pool once its price has a mean over a whole window (`UnbPool.WINDOW_BLOCKS`).
+        vm.roll(vm.getBlockNumber() + 2 * 900);
         s.burnBatch();
         assertLt(s.burnBuffer(), usd(1 ether), "once the pool can swap, the same epoch's batch runs");
         assertEq(s.nextBurnEpoch(), s.epoch() + 1);
@@ -3085,8 +3112,8 @@ contract LeanSettlementTest is Test {
         usdc.approve(address(p), usd(SEED));
         plain.approve(address(p), SEED);
         p.addLiquidity(usd(SEED), SEED, 0, address(this));
-        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
-        vm.roll(vm.getBlockNumber() + 1);
+        // Settlement swaps through a pool once its price has a mean over a whole window (`UnbPool.WINDOW_BLOCKS`).
+        vm.roll(vm.getBlockNumber() + 2 * 900);
         (RouteStakes books, Domains d) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         s = new LeanSettlement(
             usdc, IERC20(address(plain)), EPOCH, UNBOND, platform, p, IIdentityRegistry(address(0)), books, d, address(0)

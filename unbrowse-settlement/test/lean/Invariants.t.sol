@@ -919,8 +919,8 @@ contract SettlementInvariants is Test {
         usdc.approve(address(pool), type(uint256).max);
         unb.approve(address(pool), type(uint256).max);
         pool.addLiquidity(5_000 * one, 5_000 ether, 0, address(this));
-        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
-        vm.roll(vm.getBlockNumber() + 1);
+        // Settlement swaps through a pool once its price has a mean over a whole window (`UnbPool.WINDOW_BLOCKS`).
+        vm.roll(vm.getBlockNumber() + 2 * 900);
         (RouteStakes books, Domains dm) = booksFor(address(this), 1 days, TestZone.anchors(), 14);
         s = new LeanSettlement(usdc, unb, 1 days, 30, makeAddr("inv-platform"), pool, IIdentityRegistry(address(0)), books, dm, address(0));
         h = new SettlementHandler(s, unb, usdc, pool);

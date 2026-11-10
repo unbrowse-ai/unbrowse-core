@@ -256,3 +256,19 @@ its burn batch can't swap and the adapter's last sighting is more than a twenty-
   `controllerOf` returns the root; `Domains.draw`, `FailureCap._apart` and every party test compare roots. A wallet that
   signed its own vouchers first no longer escapes the join, and a join is never undone (revoking or expiring the key
   clears `linked`, not the set). No claim reverts for it. LeanSettlement grew to 24,342 bytes (234 to spare).
+- **Swaps are held to a price averaged over a window (R2-CONTRACTS-1).** The one-block reference let a price pushed at
+  the end of block N be block N+1's reference, and `poke` could record a pushed price. `Twap.sol` keeps a running sum of
+  price times blocks with two anchors a window apart. `UnbPool` notes, at the first change of each block, the price that
+  block began at, held since the last change: exact. `V4UnbPool` notes samples (construction, its swaps, `poke`); the
+  blocks between two samples count at the better of the two for a buyer, and the blocks since the last at the better of
+  the last two, so one sample taken at a pushed price weighs nothing. `steadyQuoteUnbOut` is zero when the price now
+  gives a buyer of UNB more than `MAX_DRIFT_BPS` (1%) less than the mean over `WINDOW_BLOCKS` (900), or there is no mean
+  yet (a pool is priced a whole window before Settlement swaps through it). New views: `meanPrice` on both pools,
+  `sampleDue` and `SAMPLE_BLOCKS` (112) on the adapter. The node samples the v4 pool on every claim pass once a sample is
+  due (`chain::claims::note_pool_price`). What moving the reference costs: a price pushed against a buyer by `d` and
+  held `k` of the window's blocks moves the mean by about `d·k/900`, so it passes only once held about `(1 − 1%/d)` of
+  900 blocks, re-pushed against every arbitrage trade meanwhile. Accepted limit, v4 only: the adapter sees the pool's
+  price only when called, so a party that can order every sample in a window (sandwich each sample with a push and its
+  undo) can move the mean without holding the price, at a round trip's fees per sample, two windows' worth (about 16)
+  before it gains, for a profit of at most `d` times one capped swap. A buyer-favourable push sampled once can raise the
+  mean and refuse Settlement's swaps for up to a window: liveness only (the withheld half waits, the batch waits).

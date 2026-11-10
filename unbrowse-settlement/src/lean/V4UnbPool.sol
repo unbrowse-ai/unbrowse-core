@@ -10,6 +10,7 @@ import {FullMath} from "./v4/FullMath.sol";
 import {ProtocolFeeLibrary} from "./v4/ProtocolFeeLibrary.sol";
 import {SwapMath} from "./v4/SwapMath.sol";
 import {TickMath} from "./v4/TickMath.sol";
+import {Twap} from "./Twap.sol";
 
 /// @notice A Uniswap v4 pool's key, laid out as v4's `PoolKey` (its `Currency` and `IHooks` are addresses).
 struct V4PoolKey {
@@ -53,6 +54,7 @@ interface IV4PoolManager {
 contract V4UnbPool is IUnbPool {
     using SafeERC20 for IERC20;
     using ProtocolFeeLibrary for uint24;
+    using Twap for Twap.State;
 
     uint256 private constant BPS = 10_000;
     /// @dev v4's `StateLibrary.POOLS_SLOT` and the offsets of a pool's fields in `Pool.State`.
@@ -85,9 +87,18 @@ contract V4UnbPool is IUnbPool {
     error NotManager();
     error PartialFill();
 
-    /// @notice The most the price may have moved against a buyer of UNB since the reference for `steadyQuoteUnbOut` to
-    ///         quote, in basis points (OPEN, owner-tunable; 1%, the impact Settlement's own swaps are held to).
+    /// @notice The most the price now may be below its mean over the window, against a buyer of UNB, for
+    ///         `steadyQuoteUnbOut` to quote, in basis points (OPEN, owner-tunable; 1%, the impact Settlement's own swaps
+    ///         are held to).
     uint256 public constant MAX_DRIFT_BPS = 100;
+    /// @notice The blocks the reference price is averaged over (OPEN, owner-tunable).
+    uint64 public constant WINDOW_BLOCKS = 900;
+    /// @notice How old the last sample may grow before a new one is due (`sampleDue`): an eighth of the window.
+    uint64 public constant SAMPLE_BLOCKS = WINDOW_BLOCKS / 8;
+    /// @dev The adapter's samples of the pool's price (UNB per USDC, a 96-bit fraction), summed over blocks: the
+    ///      blocks between two samples count at the better of the two for a buyer (`Twap.note`), so a sample taken at a
+    ///      pushed price weighs nothing unless the price is held to the next one.
+    Twap.State private _twap;
 
     /// @notice The pool's price and active liquidity as this adapter last saw them, in block `at`.
     struct Seen {
@@ -130,9 +141,10 @@ contract V4UnbPool is IUnbPool {
 
     // ─────────────────────────────────────────────────────────────── the reference price
 
-    /// @notice Notes the pool's price and liquidity now, the reference for quotes in the blocks after this one. Anyone
-    ///         may; a swap through this adapter does it too. A price pushed and noted in one block holds Settlement's
-    ///         quotes only from the next, so moving it costs holding the position across a block.
+    /// @notice Samples the pool's price and liquidity now. Anyone may; a swap through this adapter does it too, and a
+    ///         node does once a sample is due (`sampleDue`). A sample alone can't move the reference: the blocks around
+    ///         it count at the better price for a buyer of it and its neighbours, so a price pushed for one sample and let
+    ///         go weighs nothing; only a price held across samples, at arbitrage risk, moves the mean (`Twap`).
     function poke() external {
         _see();
     }
@@ -142,7 +154,26 @@ contract V4UnbPool is IUnbPool {
         uint128 l = _liquidity();
         if (_last.at < block.number) _prior = _last;
         _last = Seen(sqrtP, uint64(block.number), l);
+        _twap.note(_unbPerUsdc(sqrtP), WINDOW_BLOCKS, false);
         emit Seen_(sqrtP, l);
+    }
+
+    /// @dev UNB a USDC buys at `sqrtP`, a 96-bit fraction: `P` with USDC as currency0, `1/P` as currency1.
+    function _unbPerUsdc(uint160 sqrtP) private view returns (uint256) {
+        uint256 p = FullMath.mulDiv(sqrtP, sqrtP, FixedPoint96.Q96);
+        if (_usdcIs0) return p;
+        return p == 0 ? type(uint160).max : FullMath.mulDiv(FixedPoint96.Q96, FixedPoint96.Q96, p);
+    }
+
+    /// @notice Whether the last sample is `SAMPLE_BLOCKS` old or more: what a node reads before it pokes.
+    function sampleDue() external view returns (bool) {
+        return block.number - _twap.last >= SAMPLE_BLOCKS;
+    }
+
+    /// @notice The samples' mean over the last `WINDOW_BLOCKS` blocks or a little more (UNB per USDC, a 96-bit
+    ///         fraction); zero until a window has passed since construction.
+    function meanPrice() public view returns (uint256) {
+        return _twap.mean(_twap.trailingSample(), WINDOW_BLOCKS);
     }
 
     /// @notice The reference: the latest sighting from a block before this one (zero `at`: none).
@@ -165,19 +196,13 @@ contract V4UnbPool is IUnbPool {
         return then < now_ ? then : now_;
     }
 
-    /// @notice `quoteUnbOut`, or zero when the price now gives a buyer of UNB less than the reference did by more than
-    ///         MAX_DRIFT_BPS, or there is no reference yet. Buying UNB with USDC as currency0 lowers √P (UNB per USDC);
-    ///         with USDC as currency1 it raises it (USDC per UNB).
+    /// @notice `quoteUnbOut`, or zero when the price now gives a buyer of UNB less than the samples' mean over the
+    ///         window (`meanPrice`) by more than MAX_DRIFT_BPS, or there is no mean yet.
     function steadyQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
-        (uint160 ref,,) = seenBefore();
-        if (ref == 0) return 0;
+        uint256 m = meanPrice();
         (uint160 nowP,,) = _slot0();
-        uint256 pNow = FullMath.mulDiv(nowP, nowP, FixedPoint96.Q96);
-        uint256 pRef = FullMath.mulDiv(ref, ref, FixedPoint96.Q96);
-        bool worse = _usdcIs0
-            ? pNow * BPS < pRef * (BPS - MAX_DRIFT_BPS)
-            : pNow * (BPS - MAX_DRIFT_BPS) > pRef * BPS;
-        return worse ? 0 : quoteUnbOut(usdcIn);
+        if (m == 0 || _unbPerUsdc(nowP) * BPS < m * (BPS - MAX_DRIFT_BPS)) return 0;
+        return quoteUnbOut(usdcIn);
     }
 
     /// @notice The pool's key, as given at construction.

@@ -91,8 +91,8 @@ abstract contract ListingsBase is Test {
         usdc.approve(address(pool), type(uint256).max);
         unb.approve(address(pool), type(uint256).max);
         pool.addLiquidity(SEED, SEED, 0, address(this));
-        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
-        vm.roll(vm.getBlockNumber() + 1);
+        // Settlement swaps through a pool once its price has a mean over a whole window (`UnbPool.WINDOW_BLOCKS`).
+        vm.roll(vm.getBlockNumber() + 2 * 900);
         IIdentityRegistry registry = _registry();
         (RouteStakes books, Domains dm) = _books();
         s = new LeanSettlement(usdc, unb, EPOCH, UNBOND, platform, pool, registry, books, dm, address(0));
