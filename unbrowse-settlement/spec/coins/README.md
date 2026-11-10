@@ -32,7 +32,8 @@ rewritten: where they disagree with this section or with `coins.qnt`, this secti
 
 | Decision | Lewis's words | In the spec |
 |---|---|---|
-| The first fetch buys the coin | "yes first fetch buys the coin. lets do that" | `FETCH_BUYS`: the contributor share of a paid line is swapped to UNB and buys the entry's coin for the payer, on the curve or in the pool. The lister cut, the platform's cut of that share and the holders' USDC payout are gone |
+| The first fetch buys the coin | "yes first fetch buys the coin. lets do that" | `FETCH_BUYS`: the contributor share of a paid line is swapped to UNB and buys the entry's coin for the payer, on the curve or in the pool. The lister cut and the platform's cut of that share are gone |
+| A fetch pays the stake before it, then buys | "pay stakers in usdc AND buy the coin? whats a clean design", then "i loike the design yes" | `FETCH_PAYS`: every coin of the fixed supply earns the same part of the contributor share. Staked, checked coins staked before this epoch are paid their part in USDC; the part of every other coin buys the coin for the payer. No lister cut: the lister earns as a staker |
 | What a fetch buys is staked for the payer | "okay lets go with that" (the session's proposal that every user be a staker) | `FETCH_STAKES`: staked at once with a day's exit delay. Its stake counts while its own latest call passed (`rank.counted-stake`) and stops the moment one fails |
 | No identity weight | the same answer | `NO_WEIGHT`: `Q` is the last-out value of the counted stake, whoever holds it. `coins_weighted` keeps the 9 Nov weight for comparison |
 | A bounty is a limit order | "3 is good" | `BOUNTY_LIMIT`: the poster names the most it pays per coin; a buy above that doesn't fill. The opt-in and the locked launch coins go |
@@ -69,15 +70,17 @@ What this accepts, and what is still open:
 - **Money held in the coin lifts rank for as long as it is held**, staked or not, through the market cap.
 - **A limit protects only a poster who sets one.**
 - **Release by use releases little** (15.5% of what the lines paid).
-- **The fee split is modelled, not decided**: the site, server, platform and burn shares are paid in USDC as adopted
-  (30/5/5/5), and the 55% contributor share buys the coin. UNB is priced at one USDC unit per UNB unit through a "swap"
-  account, so one model fetch is a sixth of the lister's launch buy: read the directions, not the sizes.
+- **The fee split**: the site, server, platform and burn shares are paid in USDC as adopted (30/5/5/5). The 55%
+  contributor share is paid to earlier stake and buys the coin (`FETCH_PAYS`, Lewis's word of 10 November; steefpls is
+  asked on graph PR 6). UNB is priced at one USDC unit per UNB unit through a "swap" account, so one model fetch is a
+  sixth of the lister's launch buy: read the directions, not the sizes.
 - **`a_stake_never_lowers_rank` and `a_sale_never_raises_rank`** hold only to within a rounding bound: 3 thousandths
   of a UNB unit for a stake, and five UNB units of collateral for a sale (the market cap never rises on a sale). The
   random runs found rises above one unit and none at five; that this is all rounding is not proven.
 
-`all_invariants` is eighteen invariants. There are 34 scenario tests: the 21 of the first round on `coins_before`, and
-13 (`n_`) on `coins_current`, `coins_small_net`, `coins_weighted`, `coins_bounty_dev_buy` and `coins_pays`.
+`all_invariants` is eighteen invariants. There are 38 scenario tests: the 21 of the first round on `coins_before`, and
+17 (`n_`) on `coins_current`, `coins_small_net`, `coins_weighted`, `coins_bounty_dev_buy` and `coins_all_buy` (the
+design with the whole share buying).
 
 ### The fix overtakes the broken route
 
@@ -92,13 +95,14 @@ user's fetch counts as the first user's second does, so four wallets stand for a
 The seventh fetch crosses, and it crosses the same with the fetches a day apart. The count is this scenario's: it moves
 with how much the stayer holds against the size of a fetch.
 
-### Proposed, not decided: a fetch pays the stake before it, then buys (`FETCH_PAYS`, `coins_pays`)
+### A fetch pays the stake before it, then buys (`FETCH_PAYS`)
 
-Lewis asked on 10 November for a clean way to pay stakers in USDC and buy the coin. The switch `FETCH_PAYS` models one,
-and `coins_pays` is `coins_current` with it on. Every coin of the fixed supply earns the same part of the contributor
-share of a paid line. Staked, checked coins that were staked before this epoch are paid their part in USDC. The part of
-every other coin (unsold on the curve, held unstaked, staked too recently) buys the coin for the payer, staked as
-before. No lister cut and no platform cut of the share: the lister earns as a staker of its own coin.
+Lewis asked on 10 November for a clean way to pay stakers in USDC and buy the coin, and took this one ("i loike the
+design yes"). `coins_current` has it on; `coins_all_buy` is the design with the whole share buying. Every coin of the
+fixed supply earns the same part of the contributor share of a paid line. Staked, checked coins that were staked before
+this epoch are paid their part in USDC. The part of every other coin (unsold on the curve, held unstaked, staked too
+recently) buys the coin for the payer, staked as before. It sets no new number: the split is the staked part of the
+supply.
 
 | Fetches so far, one a day | 1 | 4 | 16 | 48 |
 |---|---|---|---|---|
@@ -106,9 +110,17 @@ before. No lister cut and no platform cut of the share: the lister earns as a st
 | Of the next fetch's share of 55: paid to stakers in USDC | 1 | 4 | 12 | 23 |
 | Coins the next fetch buys (with all 55 buying) | 17,866 (18,198) | 15,297 (16,440) | 9,415 (11,454) | 4,111 (5,517) |
 
-It sets no new number: the split is the staked part of the supply. All 13 `n_` tests pass on `coins_pays`, and
-`all_invariants` holds on it at 2,000 runs of 20 steps on three seeds. It changes the fee split, so it needs Lewis's
-word and then steefpls's.
+Four scenarios state what it does:
+
+| Test | What it shows |
+|---|---|
+| `n_a_fetch_pays_those_before_it_and_not_its_payer` | Of a ten-line fetch's share of 550, the lister's stake is paid 53 and the payer nothing; the next fetch pays that payer 66 and 127 in all |
+| `n_a_broken_route_pays_its_stakers_nothing` | After the break ten failed lines pay no staker and cost the caller nothing |
+| `n_a_wash_gets_back_only_its_part_of_the_supply` | A washer holding 11% of the supply staked pays 10,000 and gets 624 back as a staker, 500 as the server and coins worth 4,776: it loses 4,100, the site, platform and burn shares |
+| `n_a_majority_holder_buys_rank_and_nothing_else` | A holder staking 3,000 on a rival route (ten times the lister's stake) outranks it six to one. When its route breaks, the callers it draws lose nothing, it earns nothing, and its 3,000 sells for 2,979 |
+
+The majority holder is the accepted cost of a rank with no identity weight: rank is what is locked. What the model
+shows is that the rank is all it buys.
 
 ## Files
 
