@@ -72,11 +72,14 @@ static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 /// save its state, which on a busy machine can take far longer than a request to a chain should.
 const DEVNET_CHEAT_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Sends `method` with `params` to the devnet the node runs (`chain::url`), with its own longer bound. Only the devnet:
-/// on a live network it is refused, since no cheat exists there.
+/// Sends `method` with `params` to the chain the node runs (`chain::url`), with its own longer bound, when that chain
+/// runs on this machine (an Anvil on loopback, the node's devnet or a test's stand-in for a network): a chain reached
+/// over the network has no such cheat, and is refused.
 pub async fn devnet_cheat(method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
-    if crate::chain::live().is_some() {
-        return Err(format!("{method} is a devnet's own: a live network has no such thing"));
+    let url = crate::chain::url();
+    let here = url.host_str().is_some_and(|h| h == "localhost" || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
+    if !here {
+        return Err(format!("{method} is a local chain's own: the chain at {url} isn't on this machine"));
     }
     static SLOW: LazyLock<reqwest::Client> = LazyLock::new(|| reqwest::Client::builder().timeout(DEVNET_CHEAT_TIMEOUT).connect_timeout(CONNECT_TIMEOUT).build().unwrap_or_else(|_| reqwest::Client::new()));
     let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
