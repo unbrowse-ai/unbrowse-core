@@ -252,10 +252,7 @@ where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
 {
-    if let Some(why) = halted() {
-        return Err(format!("{what}: {why}"));
-    }
-    let chain_id = same_chain(&call.provider, pinned).await.map_err(|e| format!("{what}: {e}"))?;
+    let chain_id = write_gate(&call.provider, pinned).await.map_err(|e| format!("{what}: {e}"))?;
     if let Some(short) = crate::chain::short_of(call, payer).await.map_err(|e| format!("{what}: {e}"))? {
         return Err(format!("{what}: {short}"));
     }
@@ -269,6 +266,7 @@ where
         (Some(fee), Some(tip)) => held_to_cap(gas, fee, tip, crate::store::load_settings().max_gas_price_wei()).map_err(|e| format!("{what}: {e}"))?,
         _ => priced(&call.provider, gas).await.map_err(|e| format!("{what}: {e}"))?,
     };
+    take_sub_budget(priced.most()).map_err(|e| format!("{what}: {e}"))?;
     let spend = Spend::reserve(&priced).map_err(|e| format!("{what}: {e}"))?;
     // The nonce is set here, not by a filler, so the node knows which of its kept writes it rules out.
     let nonce = match call.as_ref().nonce {
@@ -299,18 +297,26 @@ where
     let raw = alloy::eips::eip2718::Encodable2718::encoded_2718(&signed);
     if let Err(e) = call.provider.send_raw_transaction(&raw).await {
         let e = e.to_string();
-        // A write the RPC turned away was never sent, unless it says it holds the nonce: then it may be.
+        // Turned away, by the RPC's word: the signed bytes have left the node all the same, and an RPC that says it
+        // refused them may have passed them on, so the write's most stays in the day's count (`Spend`), as a write's
+        // cost is never given back on an RPC's word. Unless the RPC says it holds the nonce, the caller may try again.
         if !crate::inflight::holds_nonce(&e) {
-            spend.release();
+            // `spend` is left as it is: its most stays counted.
             return Err(not_sent(what, e));
         }
+        // It says it holds the nonce: this write may be the one that took it, and is waited for as any other.
     }
     // A note that can't be kept only leaves a kept write waiting longer: the write is out either way.
     let _ = crate::inflight::note_nonce(payer, nonce, ours);
     let mined = receipt_of(&call.provider, ours, RECEIPT_TIMEOUT).await.map_err(|e| unsettled_error(what, e))?;
     let receipt = finalized(&call.provider, mined).await.map_err(|e| unsettled_error(what, e))?;
-    settle_proven(&call.provider, spend, ours, &receipt, Some(crate::proof::signed_fee(&signed))).await.map_err(|e| unsettled_error(what, e))?;
-    Ok(receipt)
+    let proven = settle_proven(&call.provider, spend, ours, &receipt, Some(crate::proof::signed_fee(&signed))).await.map_err(|e| unsettled_error(what, e))?;
+    // Nothing a write did is taken on its receipt alone: a receipt the block can't be shown to hold leaves the write
+    // as one that may still land (`unsettled`), whatever it says.
+    match crate::inflight::verdict(receipt.status(), proven.map(|p| p.ran)) {
+        crate::inflight::Verdict::Landed | crate::inflight::Verdict::Reverted => Ok(receipt),
+        crate::inflight::Verdict::Waiting | crate::inflight::Verdict::Contradicted => Err(unsettled_error(what, "its receipt can't be proven against its block yet")),
+    }
 }
 
 /// The receipt of the node's transaction `tx`, once the RPC has one, waited for at most `wait`.
@@ -355,6 +361,71 @@ pub async fn settle_proven<P: Provider>(p: &P, spend: Spend, tx: alloy::primitiv
     }
 }
 
+tokio::task_local! {
+    /// What the writes of the task running within `within_budget` may still cost, in the chain's native units.
+    static SUB_BUDGET: std::sync::Arc<std::sync::Mutex<alloy::primitives::U256>>;
+}
+
+/// Runs `work` with every write it signs held to `budget` in all, by each write's signed most (its gas limit at the
+/// most fee a unit it is signed at: what it can cost whatever it does), taken at the one place writes are signed
+/// (`take_sub_budget`): a write that doesn't fit what is left isn't signed. What `work` gave, and what of the budget its
+/// writes took.
+pub async fn within_budget<F: std::future::Future>(budget: alloy::primitives::U256, work: F) -> (F::Output, alloy::primitives::U256) {
+    let left = std::sync::Arc::new(std::sync::Mutex::new(budget));
+    let out = SUB_BUDGET.scope(left.clone(), work).await;
+    let rest = *left.lock().unwrap_or_else(|e| e.into_inner());
+    (out, budget.saturating_sub(rest))
+}
+
+/// Takes a write's signed `most` out of the budget of the task it runs in (`within_budget`), if it runs in one: an
+/// error when it doesn't fit, and the write isn't signed.
+pub fn take_sub_budget(most: alloy::primitives::U256) -> Result<(), String> {
+    SUB_BUDGET
+        .try_with(|left| {
+            let mut left = left.lock().unwrap_or_else(|e| e.into_inner());
+            if most > *left {
+                return Err(format!("this write could cost up to {}, more than the {} left of the budget it is held to", crate::chain::gas_f(most), crate::chain::gas_f(*left)));
+            }
+            *left -= most;
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+}
+
+/// Whether the chain the node runs on answers on this machine (an Anvil on loopback, the node's devnet, or a node of
+/// the owner's own): its RPC is the owner's, not a stranger's on the network.
+pub fn chain_is_here() -> bool {
+    let url = crate::chain::url();
+    url.host_str().is_some_and(|h| h == "localhost" || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+}
+
+/// The rule for where the node signs at all, on plain values: a chain on this machine (`here`) is the owner's own; one
+/// reached over the network only with a second RPC named (`second`).
+pub fn may_write(here: bool, second: bool) -> Result<(), String> {
+    if here || second {
+        return Ok(());
+    }
+    Err("on a chain reached over the network the node signs no write until you name a second, independent RPC of the same chain (check_rpc in Settings): one RPC alone could make up the receipts and blocks the node's money rests on".into())
+}
+
+/// Whether the node may sign a write now, and the chain it names: writes aren't stopped (`halted`), the RPC is the
+/// chain the node runs on (`same_chain`), and a chain reached over the network has a second RPC named (`check_rpc`)
+/// to check its receipts and their blocks against, since one RPC alone can make up both (`anchor`). The finalized
+/// chain the node follows is brought up to date first (`anchor::advance`), so a run of its checkpoints starts before
+/// any block this write can land in. Every write the node signs passes here (`send_write`, `inflight::send`).
+pub async fn write_gate<P: Provider>(p: &P, pinned: Option<u64>) -> Result<u64, String> {
+    if let Some(why) = halted() {
+        return Err(why);
+    }
+    let chain_id = same_chain(p, pinned).await?;
+    if let Err(why) = may_write(chain_is_here(), second_url()?.is_some()) {
+        crate::store::tell_once(&crate::chain::dir().join("no-second-rpc"), &why);
+        return Err(why);
+    }
+    crate::anchor::advance(chain_id).await?;
+    Ok(chain_id)
+}
+
 /// Why the node stopped writing, once an RPC's answers contradicted themselves or the owner's second RPC: from then on
 /// no write is signed until the node starts again and the owner has looked.
 static HALTED: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
@@ -383,33 +454,51 @@ pub fn halted() -> Option<String> {
     HALTED.reading().clone()
 }
 
-/// The second RPC the owner named to check the first against (`check_rpc`), if any.
-pub fn second() -> Option<impl Provider + Clone> {
-    let url: reqwest::Url = crate::store::load_settings().check_rpc?.trim().parse().ok()?;
-    Some(ProviderBuilder::new().connect_http(url))
+/// The URL of the second RPC the owner named to check the first against (`check_rpc`), if any. A value that isn't an
+/// http(s) URL, or names the node's own RPC, is an error, never taken as no second RPC: a second check the owner
+/// asked for is never quietly dropped.
+pub fn second_url() -> Result<Option<reqwest::Url>, String> {
+    let Some(named) = crate::store::load_settings().check_rpc.filter(|v| !v.trim().is_empty()) else { return Ok(None) };
+    let url: reqwest::Url = named.trim().parse().map_err(|e| format!("the second RPC named in check_rpc, {named:?}, isn't a URL ({e}): no write goes out until it is one"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("the second RPC named in check_rpc, {named:?}, isn't http or https: no write goes out until it is"));
+    }
+    let own = crate::chain::url();
+    if url.host_str() == own.host_str() && url.port_or_known_default() == own.port_or_known_default() {
+        return Err(format!("the second RPC named in check_rpc, {named:?}, is the node's own RPC: name another endpoint, or no write goes out"));
+    }
+    Ok(Some(url))
+}
+
+/// The second RPC the owner named, as a provider (`second_url`).
+pub fn second() -> Result<Option<impl Provider + Clone>, String> {
+    Ok(second_url()?.map(|url| ProviderBuilder::new().connect_http(url)))
 }
 
 /// Whether the second RPC, when the owner named one, has block `number` at `hash`: one that has another is a
 /// contradiction, and stops every write (`halt`); one that hasn't reached it yet is an error that says so, and the
 /// caller waits.
 pub async fn second_agrees_on_block(number: u64, hash: alloy::primitives::B256) -> Result<(), String> {
-    let Some(s) = second() else { return Ok(()) };
-    match s.get_block_by_number(number.into()).await {
-        Ok(Some(b)) if b.header.hash == hash => Ok(()),
-        Ok(Some(b)) => {
-            let why = format!("the second RPC has block {number} at {:#x}, the first at {hash:#x}", b.header.hash);
+    let Some(url) = second_url()? else { return Ok(()) };
+    let theirs = match crate::proof::fetch(&url, "eth_getBlockByNumber", serde_json::json!([format!("{number:#x}"), false]), crate::proof::MAX_HEADER_BYTES).await {
+        Ok(crate::proof::Answer::Value(v)) => v.get("hash").and_then(|h| h.as_str()).and_then(|h| h.parse::<alloy::primitives::B256>().ok()),
+        Ok(crate::proof::Answer::Null) => return Err(format!("the second RPC hasn't reached block {number} yet")),
+        Ok(crate::proof::Answer::Refused(e)) | Err(e) => return Err(format!("the second RPC didn't answer: {e}")),
+    };
+    match theirs {
+        Some(h) if h == hash => Ok(()),
+        other => {
+            let why = format!("the second RPC has block {number} at {other:?}, the first at {hash:#x}");
             halt(&why);
             Err(why)
         }
-        Ok(None) => Err(format!("the second RPC hasn't reached block {number} yet")),
-        Err(e) => Err(format!("the second RPC didn't answer: {e}")),
     }
 }
 
 /// The first RPC's final block, and what the second, when the owner named one, says the balance of `who` is there: the
 /// two must agree, or every write stops (`second_agrees`). Nothing to check with no second RPC.
 pub async fn second_agrees_on_balance<P: Provider>(p: &P, who: Address) -> Result<(), String> {
-    let Some(q) = second() else { return Ok(()) };
+    let Some(q) = second()? else { return Ok(()) };
     let at = p.get_block_number_by_id(SETTLED).await.map_err(|e| e.to_string())?.ok_or("the RPC has no final block")?;
     let ours = p.get_balance(who).number(at).await.map_err(|e| e.to_string())?;
     let theirs = q.get_balance(who).number(at).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
@@ -422,7 +511,7 @@ pub async fn read_agreed<P: Provider>(p: &P, to: Address, data: alloy::primitive
     let at = p.get_block_number_by_id(SETTLED).await.map_err(|e| e.to_string())?.ok_or("the RPC has no final block")?;
     let req = alloy::rpc::types::TransactionRequest::default().to(to).input(data.into());
     let ours = p.call(req.clone()).block(at.into()).await.map_err(|e| e.to_string())?;
-    if let Some(q) = second() {
+    if let Some(q) = second()? {
         let theirs = q.call(req).block(at.into()).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
         second_agrees(&format!("a read of {to:#x}"), at, &ours, &theirs)?;
     }
@@ -683,7 +772,7 @@ pub fn signing_chain() -> Option<u64> {
 /// `pinned` is the chain the signing wallet names (`NodeWallet::chain`): the node's own on its own chain's RPC.
 pub async fn same_chain<P: Provider>(p: &P, pinned: Option<u64>) -> Result<u64, String> {
     let said = p.get_chain_id().await.map_err(|e| format!("asking the RPC which chain it is: {e}"))?;
-    if let (Some(s), Some(want)) = (second(), pinned) {
+    if let (Some(s), Some(want)) = (second()?, pinned) {
         let theirs = s.get_chain_id().await.map_err(|e| format!("asking the second RPC which chain it is: {e}"))?;
         if theirs != want {
             let why = format!("the second RPC says it is chain {theirs}, not {want}");
@@ -979,6 +1068,50 @@ pub(crate) mod tests {
         assert!(e.contains("hasn't reached") && halted().is_none(), "a second RPC behind only makes the caller wait: {e}");
     }
 
+    /// A second RPC the owner named and that can't be used (not a URL, not http, the node's own RPC again) is an error
+    /// every caller meets, never taken as no second RPC.
+    #[test]
+    fn a_second_rpc_named_wrong_is_an_error_never_none() {
+        let _home = crate::store::scratch_home("second-rpc-named");
+        let named = |v: &str| crate::store::save_settings(&crate::store::Settings { check_rpc: Some(v.into()), ..crate::store::Settings::default() }).unwrap();
+        named("not a url");
+        assert!(second_url().is_err());
+        named("ftp://elsewhere.example/");
+        assert!(second_url().is_err());
+        named(crate::chain::url().as_str());
+        assert!(second_url().is_err_and(|e| e.contains("node's own RPC")));
+        named("https://elsewhere.example/");
+        assert!(second_url().unwrap().is_some());
+        named("");
+        assert!(second_url().unwrap().is_none(), "nothing named is no second RPC");
+    }
+
+    /// On a chain reached over the network the node signs nothing with one RPC: a second must be named. A chain on this
+    /// machine is the owner's own.
+    #[test]
+    fn a_networked_chain_with_one_rpc_gets_no_write() {
+        assert!(may_write(false, false).is_err_and(|e| e.contains("second, independent RPC")));
+        assert!(may_write(false, true).is_ok());
+        assert!(may_write(true, false).is_ok());
+    }
+
+    /// A task's writes are held to its budget by each write's signed most, at the one place writes are signed: a write
+    /// that doesn't fit what is left isn't signed, and what was taken is said; outside such a task nothing is held.
+    #[tokio::test]
+    async fn a_writes_signed_most_is_taken_from_the_budget_it_runs_within() {
+        let u = alloy::primitives::U256::from;
+        let (outcome, used) = within_budget(u(100), async {
+            let first = take_sub_budget(u(60));
+            let second = take_sub_budget(u(60));
+            let third = take_sub_budget(u(40));
+            (first.is_ok(), second.is_err(), third.is_ok())
+        })
+        .await;
+        assert_eq!(outcome, (true, true, true), "60 fits, another 60 doesn't, 40 does");
+        assert_eq!(used, u(100));
+        assert!(take_sub_budget(u(1_000_000)).is_ok(), "no budget outside one");
+    }
+
     /// A day's writes cost at most the owner's budget: one that could take the day past it isn't sent.
     #[test]
     fn gas_spent_a_day_stays_under_the_budget() {
@@ -1088,6 +1221,9 @@ pub(crate) mod tests {
         use alloy::sol_types::SolCall;
         let _one = crate::testchain::one_at_a_time().await;
         let anvil = crate::testchain::Anvil::start(crate::arc::LOCAL_CHAIN_ID).await;
+        // The test's Anvil is the node's chain: what a write is proven against is the node's own chain (`proof`).
+        let home = crate::testchain::home("batched");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", anvil.port.to_string())]);
         let key = PrivateKeySigner::random();
         let me = key.address();
         anvil.fund(me).await;
@@ -1118,6 +1254,7 @@ pub(crate) mod tests {
         let receipts = batch(&p, vec![mint(3), mint(4)], "two mints").await.unwrap();
         assert_eq!((receipts.len(), receipts[0].status(), receipts[0].to), (1, true, Some(crate::arc::MULTICALL3_FROM)), "one transaction, to Multicall3From");
         assert_eq!(sent().await, before + 1);
+        let _ = std::fs::remove_dir_all(&home);
         Ok(())
     }
 

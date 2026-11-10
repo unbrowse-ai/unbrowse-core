@@ -69,23 +69,35 @@ pub struct Watch {
     pub before: Bytes,
 }
 
-/// How long a kept write the node can't prove the fate of waits before it may be let go on the chain's word alone
-/// (`may_release_unproven`): a day, by which a write an RPC held back has had every chance to land.
-pub const RELEASE_AFTER: u64 = 86_400;
-
-/// The rule for letting a kept write go when nothing about it is proven (`proof`): only after `RELEASE_AFTER`, with its
-/// nonce read as used at the final block, the state it changes read back as it was before it was signed (`watch`),
-/// and the second RPC, when the owner named one, saying the same. Anything unknown keeps it. The RPC whose word it would
-/// be let go on is then the RPC that would have to have held the write back a day, used its nonce for something else
-/// and kept the chain state as it was.
-pub fn may_release_unproven(age: u64, nonce_used: bool, unchanged: Option<bool>, second_agrees: Option<bool>) -> bool {
-    age >= RELEASE_AFTER && nonce_used && unchanged == Some(true) && second_agrees != Some(false)
-}
-
 /// Whether what an RPC answered to a signed write means it holds that nonce already: the write isn't refused, it may
 /// be the one that took it.
 pub fn holds_nonce(said: &str) -> bool {
     ["nonce too low", "replacement transaction underpriced", "already known", "already imported"].iter().any(|w| said.contains(w))
+}
+
+/// What a kept write's own receipt and its proof (`proof::prove_on`) come to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Proven to have run: it landed.
+    Landed,
+    /// Proven to have done nothing: it may be let go.
+    Reverted,
+    /// Nothing proven: it may still land, and nothing of its key is sent.
+    Waiting,
+    /// The RPC's receipt says one thing and the proof another: every write stops.
+    Contradicted,
+}
+
+/// The rule, on plain values: `said` is what the RPC's receipt says (it ran or not), `proven` what the block proves
+/// (`Some(ran)`), or `None` when nothing could be proven. Nothing lands, and nothing is let go, on the RPC's word alone:
+/// an unprovable receipt that says it ran is no more a landing than one that says it didn't.
+pub fn verdict(said: bool, proven: Option<bool>) -> Verdict {
+    match proven {
+        Some(ran) if ran != said => Verdict::Contradicted,
+        Some(true) => Verdict::Landed,
+        Some(false) => Verdict::Reverted,
+        None => Verdict::Waiting,
+    }
 }
 
 /// What `settle` found.
@@ -143,37 +155,43 @@ pub fn done(key: &str) -> Result<(), String> {
 /// A write that came to nothing is let go here, and the owner told, so `Clear` is all the caller sees of it. One that
 /// may still land is sent again as it was signed, in case the chain never had it.
 ///
-/// It is let go only on what is proven (`proof::prove_on`): its own receipt, proven to have reverted, or the receipt
-/// of another transaction of the node's at its nonce, proven final. A receipt only the RPC's word stands for may say it
-/// landed (then nothing is signed again on it), never that it is gone: that waits for `may_release_unproven`. An RPC
-/// whose answers contradict a proof stops every write (`rpc::halt`).
+/// It lands, or is let go, only on what is proven (`proof::prove_on`, `verdict`): its own receipt, proven to have run
+/// or reverted, or the receipt of another transaction of the node's at its nonce, proven final. Nothing the RPC says
+/// alone, and no length of time, does either; the owner, who has looked at the chain, may let it go
+/// (`let_go_by_owner`). An RPC whose answers contradict a proof stops every write (`rpc::halt`).
 pub async fn settle<P: Provider>(p: &P, key: &str) -> Result<Settled, String> {
     let Some(s) = of(key)? else { return Ok(Settled::Clear) };
     if let Some(r) = p.get_transaction_receipt(s.tx).await.map_err(|e| e.to_string())? {
         // A block that isn't final yet can still drop it, so it counts as waiting.
         let Ok(r) = rpc::finalized(p, r).await else { return Ok(Settled::Waiting(s)) };
         let at = r.block_number.ok_or("the receipt names no block")?;
-        match crate::proof::prove_on(p, s.tx, at, None).await {
-            Ok(crate::proof::Inclusion::Proven(proven)) if proven.ran == r.status() => {
-                if proven.ran {
-                    return Ok(Settled::Landed(s, r));
-                }
-                done(key)?;
-                tell(&s, "failed", "It never took effect (its block proves it reverted): nothing moved, and the node sends it again if it is still wanted");
-                return Ok(Settled::Clear);
-            }
-            Ok(crate::proof::Inclusion::Proven(proven)) => {
-                rpc::halt(&format!("the RPC's receipt for {:#x} says {} and its block says {}", s.tx, r.status(), proven.ran));
-                return Ok(Settled::Waiting(s));
-            }
+        let proven = match crate::proof::prove_on(p, s.tx, at, None).await {
+            Ok(crate::proof::Inclusion::Proven(proven)) => Some(proven.ran),
+            Ok(crate::proof::Inclusion::Unprovable(_)) => None,
             Err(e) => {
                 rpc::halt(&e);
                 return Ok(Settled::Waiting(s));
             }
-            // The RPC's word that it landed: nothing is signed again on it, so the most it costs is a write taken for
-            // done that the chain never took.
-            Ok(crate::proof::Inclusion::Unprovable(_)) if r.status() => return Ok(Settled::Landed(s, r)),
-            Ok(crate::proof::Inclusion::Unprovable(_)) => {}
+        };
+        match verdict(r.status(), proven) {
+            Verdict::Landed => return Ok(Settled::Landed(s, r)),
+            Verdict::Reverted => {
+                done(key)?;
+                tell(&s, "failed", "It never took effect (its block proves it reverted): nothing moved, and the node sends it again if it is still wanted");
+                return Ok(Settled::Clear);
+            }
+            Verdict::Contradicted => {
+                rpc::halt(&format!("the RPC's receipt for {:#x} says {} and its block says otherwise", s.tx, r.status()));
+                return Ok(Settled::Waiting(s));
+            }
+            // A receipt the block can't be shown to hold, whatever it says: the write may still land, or may not have.
+            Verdict::Waiting => {
+                if !s.told {
+                    tell(&s, "waiting", "Its receipt can't be proven against its block, so it isn't taken as landed or gone: nothing of it is sent again. The owner can let it go (`unbrowse-node chain kept`) once they have checked the chain");
+                    mark_told(key)?;
+                }
+                return Ok(Settled::Waiting(s));
+            }
         }
     }
     // Another of the node's own transactions at its nonce, proven final, rules it out for good.
@@ -201,18 +219,11 @@ pub async fn settle<P: Provider>(p: &P, key: &str) -> Result<Settled, String> {
         let _ = p.send_raw_transaction(&s.raw).await;
         return Ok(Settled::Waiting(s));
     }
-    let unchanged = match &s.watch {
-        Some(w) => Some(view(p, w.to, &w.data).await? == w.before),
-        None => None,
-    };
-    let second = second_says_gone(&s).await?;
-    if may_release_unproven(store::now().saturating_sub(s.at), used, unchanged, second) {
-        done(key)?;
-        tell(&s, "failed", "Let go a day after it was sent: its nonce is used and what it would have changed is as it was, so it never took effect. The node sends it again if it is still wanted");
-        return Ok(Settled::Clear);
-    }
+    // Its nonce went to a transaction nothing proves is the node's: this write may still land, or may never have. Only a
+    // proof, or the owner who has looked at the chain (`let_go_by_owner`), lets it go: never time, and never one RPC's
+    // word that its nonce is used and nothing changed.
     if !s.told {
-        tell(&s, "waiting", "The chain says another transaction took this write's nonce, and nothing proves which: it isn't sent again while it may still land, and is let go a day after it was sent if what it would have changed is as it was. If this wallet sent from somewhere else, that is the transaction");
+        tell(&s, "waiting", "The chain says another transaction took this write's nonce, and nothing proves which: it isn't sent again while it may still land. Once you have checked on the chain that it never landed, let it go with `unbrowse-node chain kept release <key>`, which asks you first");
         mark_told(key)?;
     }
     Ok(Settled::Waiting(s))
@@ -223,25 +234,47 @@ pub async fn view<P: Provider>(p: &P, to: Address, data: &Bytes) -> Result<Bytes
     p.call(TransactionRequest::default().to(to).input(data.clone().into())).block(rpc::SETTLED).await.map_err(|e| format!("reading what a kept write changes: {e}"))
 }
 
-/// What the owner's second RPC, when there is one, says of the kept write `s` at its final block: whether it too has no
-/// receipt of it that ran, its nonce used and what it would change as it was (`Some(true)`), or not (`Some(false)`, which
-/// stops every write). None when no second RPC is named.
-async fn second_says_gone(s: &Sending) -> Result<Option<bool>, String> {
-    let Some(q) = rpc::second() else { return Ok(None) };
-    let ran = match q.get_transaction_receipt(s.tx).await.map_err(|e| format!("the second RPC didn't answer: {e}"))? {
-        Some(r) => r.status(),
-        None => false,
-    };
-    let used = q.get_transaction_count(s.signer).block_id(rpc::SETTLED).await.map_err(|e| format!("the second RPC didn't answer: {e}"))? > s.nonce;
-    let unchanged = match &s.watch {
-        Some(w) => view(&q, w.to, &w.data).await? == w.before,
-        None => false,
-    };
-    let gone = !ran && used && unchanged;
-    if !gone {
-        rpc::halt(&format!("the second RPC doesn't say the kept write {:#x} is gone: it ran {ran}, its nonce used {used}, what it changes as it was {unchanged}", s.tx));
+/// Keeps `s` as a test's write.
+#[cfg(test)]
+pub fn keep_for_test(s: Sending) {
+    keep(s).unwrap();
+}
+
+/// Lets the kept write of `key` go on the owner's word, after they have looked at the chain: the one way other than a
+/// proof (`settle`). Asked in the owner's dialog (`commands::asks_the_owner`), since a write let go that may still land
+/// can be signed again and paid twice.
+pub fn let_go_by_owner(key: &str) -> Result<Sending, String> {
+    let s = of(key)?.ok_or_else(|| format!("no write of {key} is kept"))?;
+    done(key)?;
+    tell(&s, "failed", "Let go by the owner, who checked the chain: the node sends it again if it is still wanted");
+    Ok(s)
+}
+
+/// A kept write as the owner is shown it.
+#[derive(Clone, Debug, Serialize)]
+pub struct KeptView {
+    pub key: String,
+    pub what: String,
+    pub tx: String,
+    pub nonce: u64,
+    pub signed_at: u64,
+    pub amount: f64,
+    /// Whether what it would change reads otherwise at the final block than before it was signed, as the node's RPC
+    /// reads it: a hint, never a proof. None when it can't be read, or the write names nothing to read.
+    pub changed: Option<bool>,
+}
+
+/// Every kept write, with what its RPC reads of what it would change.
+pub async fn kept_views<P: Provider>(p: &P) -> Result<Vec<KeptView>, String> {
+    let mut out = Vec::new();
+    for s in all()? {
+        let changed = match &s.watch {
+            Some(w) => view(p, w.to, &w.data).await.ok().map(|now| now != w.before),
+            None => None,
+        };
+        out.push(KeptView { key: s.key, what: s.what, tx: format!("{:#x}", s.tx), nonce: s.nonce, signed_at: s.at, amount: s.amount, changed });
     }
-    Ok(Some(gone))
+    Ok(out)
 }
 
 fn mark_told(key: &str) -> Result<(), String> {
@@ -331,15 +364,14 @@ where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
 {
-    if let Some(why) = rpc::halted() {
-        return Err(format!("{what}: {why}"));
-    }
+    rpc::write_gate(&call.provider, wallet.chain()).await.map_err(|e| format!("{what}: {e}"))?;
     if let Some(short) = crate::chain::short_of(call, me).await.map_err(|e| format!("{what}: {e}"))? {
         return Err(format!("{what}: {short}"));
     }
     let p = &call.provider;
     let before = view(p, watch.0, &watch.1).await.map_err(|e| format!("{what}: {e}"))?;
     let (signed, priced) = signed(call, me, wallet).await.map_err(|e| format!("{what}: {e}"))?;
+    rpc::take_sub_budget(priced.most()).map_err(|e| format!("{what}: {e}"))?;
     let spend = rpc::Spend::reserve(&priced).map_err(|e| format!("{what}: {e}"))?;
     let tx = *signed.tx_hash();
     let raw: Bytes = signed.encoded_2718().into();
@@ -356,10 +388,15 @@ where
     let mined = rpc::receipt_of(p, tx, rpc::RECEIPT_TIMEOUT).await.map_err(|e| rpc::unsettled_error(what, e))?;
     let receipt = rpc::finalized(p, mined).await.map_err(|e| rpc::unsettled_error(what, e))?;
     let proven = rpc::settle_proven(p, spend, tx, &receipt, Some(crate::proof::signed_fee(&signed))).await.map_err(|e| rpc::unsettled_error(what, e))?;
-    if proven.is_some_and(|p| !p.ran) {
-        done(key)?;
+    match verdict(receipt.status(), proven.map(|p| p.ran)) {
+        Verdict::Landed => Ok(receipt),
+        Verdict::Reverted => {
+            done(key)?;
+            Ok(receipt)
+        }
+        // Kept: what the receipt says isn't taken until its block shows it (`settle`).
+        Verdict::Waiting | Verdict::Contradicted => Err(rpc::unsettled_error(what, "its receipt can't be proven against its block yet")),
     }
-    Ok(receipt)
 }
 
 #[cfg(test)]
@@ -370,19 +407,16 @@ mod tests {
         Sending { key: key.into(), what: "the deposit".into(), signer: Address::ZERO, nonce: 7, tx: B256::ZERO, raw: Bytes::new(), at: 1, amount: 5.0, book: None, others: Vec::new(), told: false, watch: None }
     }
 
-    /// A kept write the node can't prove the fate of is let go on the chain's word only after a day, with its nonce
-    /// used, what it changes read back as it was, and the second RPC (when named) saying the same: an RPC that
-    /// forges a receipt, or says the nonce went elsewhere, gets no second copy signed on that alone.
+    /// Nothing lands, and nothing is let go, on an RPC's receipt alone: a receipt the block can't be shown to hold leaves
+    /// the write waiting whether it says it ran or not, a proof decides, and a proof against the receipt stops writes.
     #[test]
-    fn a_once_only_write_let_go_on_an_rpcs_word_waits_and_needs_its_effect_absent() {
-        let day = RELEASE_AFTER;
-        assert!(may_release_unproven(day, true, Some(true), None), "a day on, its nonce used, nothing changed");
-        assert!(may_release_unproven(day, true, Some(true), Some(true)), "and the second RPC agrees");
-        assert!(!may_release_unproven(day - 1, true, Some(true), None), "before the day is out");
-        assert!(!may_release_unproven(day, false, Some(true), None), "its nonce not used: it can still land");
-        assert!(!may_release_unproven(day, true, Some(false), None), "what it changes has changed: it may have landed");
-        assert!(!may_release_unproven(day, true, None, None), "nothing to read what it changes by");
-        assert!(!may_release_unproven(day, true, Some(true), Some(false)), "the second RPC says otherwise");
+    fn an_unproven_receipt_never_lands_a_once_only_write() {
+        assert_eq!(verdict(true, None), Verdict::Waiting, "a receipt that says it ran, with nothing to prove it");
+        assert_eq!(verdict(false, None), Verdict::Waiting, "or that it didn't");
+        assert_eq!(verdict(true, Some(true)), Verdict::Landed);
+        assert_eq!(verdict(false, Some(false)), Verdict::Reverted);
+        assert_eq!(verdict(true, Some(false)), Verdict::Contradicted);
+        assert_eq!(verdict(false, Some(true)), Verdict::Contradicted);
     }
 
     /// Every transaction the node signs at a kept write's nonce is noted on it, once, and only on writes of that

@@ -18,7 +18,6 @@ use std::sync::RwLock;
 
 use alloy::consensus::{proofs, Transaction as _, TxEnvelope};
 use alloy::eips::eip2718::Encodable2718;
-use alloy::eips::BlockNumberOrTag;
 use alloy::primitives::{keccak256, B256, U256};
 use alloy::providers::Provider;
 use alloy::rpc::types::BlockTransactions;
@@ -74,16 +73,89 @@ pub enum Inclusion {
     Unprovable(String),
 }
 
-/// Proves the node's transaction `ours`, mined in block `number` per its receipt, against what the RPC `p` serves of
-/// that block (and, when the owner names one, what a second RPC says its hash is). An error is an answer that
-/// contradicts itself or the second RPC: the writes stop (`rpc::halt`).
+/// The most bytes one answer a proof reads may hold: a full block with its transactions, or its receipts, is read up to
+/// this and refused past it, before any of it is decoded, so an RPC can't make a proof take the node's memory.
+pub const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
+/// The most bytes a header alone may take.
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// The most transactions a block a proof reads may hold; its receipts must be as many.
+pub const MAX_BLOCK_TXS: usize = 20_000;
+
+/// What a bounded read (`fetch`) got: the answer, none (`null`), or the RPC's refusal of the method.
+#[derive(Debug)]
+pub enum Answer {
+    Value(serde_json::Value),
+    Null,
+    Refused(String),
+}
+
+/// Sends `method` with `params` to `url` and reads its answer, at most `cap` bytes: a body said to be larger, or that
+/// grows past it as it streams in, is refused there, and nothing of it is decoded.
+pub async fn fetch(url: &reqwest_url::Url, method: &str, params: serde_json::Value, cap: usize) -> Result<Answer, String> {
+    use alloy::transports::http::reqwest;
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder().timeout(crate::rpc::REQUEST_TIMEOUT).build().unwrap_or_else(|_| reqwest::Client::new())
+    });
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let mut resp = CLIENT.post(url.clone()).json(&body).send().await.map_err(|e| format!("{method}: {e}"))?;
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(format!("{method}: the RPC's answer is more than {cap} bytes, so it wasn't read"));
+    }
+    let mut got = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{method}: {e}"))? {
+        if got.len() + chunk.len() > cap {
+            return Err(format!("{method}: the RPC's answer is more than {cap} bytes, so it wasn't read"));
+        }
+        got.extend_from_slice(&chunk);
+    }
+    let reply: serde_json::Value = serde_json::from_slice(&got).map_err(|e| format!("{method}: {e}"))?;
+    if let Some(e) = reply.get("error") {
+        return Ok(Answer::Refused(e.to_string()));
+    }
+    Ok(match reply.get("result") {
+        None | Some(serde_json::Value::Null) => Answer::Null,
+        Some(v) => Answer::Value(v.clone()),
+    })
+}
+
+mod reqwest_url {
+    pub use alloy::transports::http::reqwest::Url;
+}
+pub use reqwest_url::Url;
+
+/// Whether a block of `txs` transactions and `receipts` receipts is one a proof reads: at most `MAX_BLOCK_TXS`, and as
+/// many receipts as transactions.
+pub fn within_counts(txs: usize, receipts: usize) -> Result<(), String> {
+    if txs > MAX_BLOCK_TXS {
+        return Err(format!("the block holds {txs} transactions, more than a proof reads ({MAX_BLOCK_TXS})"));
+    }
+    if receipts != txs {
+        return Err(format!("the block holds {txs} transactions and {receipts} receipts"));
+    }
+    Ok(())
+}
+
+/// A block read through `fetch`, decoded once it is in.
+async fn read_block(url: &Url, number: serde_json::Value, full: bool, cap: usize) -> Result<Option<alloy::rpc::types::Block>, String> {
+    match fetch(url, "eth_getBlockByNumber", serde_json::json!([number, full]), cap).await? {
+        Answer::Value(v) => serde_json::from_value(v).map(Some).map_err(|e| format!("the block doesn't read: {e}")),
+        Answer::Null => Ok(None),
+        Answer::Refused(e) => Err(e),
+    }
+}
+
+/// Proves the node's transaction `ours`, mined in block `number` per its receipt, against what the node's RPC
+/// (`chain::url`) serves of that block (and, when the owner names one, what a second RPC says its hash is), every answer
+/// read through `fetch`'s bound. An error is an answer that contradicts itself or the second RPC: the writes stop
+/// (`rpc::halt`).
 pub async fn prove_on<P: Provider>(p: &P, ours: B256, number: u64, signed: Option<(u128, u128)>) -> Result<Inclusion, String> {
+    let url = crate::chain::url();
     let chain = p.get_chain_id().await.map_err(|e| e.to_string())?;
     let known = *HEADERS.reading();
     let rehashes = match known {
         Some((c, ok)) if c == chain => ok,
         _ => {
-            let Some(b) = p.get_block_by_number(BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())? else {
+            let Some(b) = read_block(&url, serde_json::json!("latest"), false, MAX_HEADER_BYTES).await? else {
                 return Ok(Inclusion::Unprovable("the RPC has no latest block".into()));
             };
             let ok = b.header.inner.hash_slow() == b.header.hash;
@@ -94,22 +166,33 @@ pub async fn prove_on<P: Provider>(p: &P, ours: B256, number: u64, signed: Optio
     if !rehashes {
         return Ok(Inclusion::Unprovable("this chain's block headers don't rehash in this build".into()));
     }
-    let Some(block) = p.get_block_by_number(number.into()).full().await.map_err(|e| e.to_string())? else {
+    let Some(block) = read_block(&url, serde_json::json!(format!("{number:#x}")), true, MAX_PROOF_BYTES).await? else {
         return Ok(Inclusion::Unprovable(format!("the RPC has no block {number}")));
     };
     let BlockTransactions::Full(full) = &block.transactions else {
         return Ok(Inclusion::Unprovable("the RPC gave the block without its transactions".into()));
     };
+    if full.len() > MAX_BLOCK_TXS {
+        return Ok(Inclusion::Unprovable(format!("block {number} holds more transactions than a proof reads")));
+    }
     let txs: Vec<TxEnvelope> = full.iter().map(|t| t.inner.inner().clone()).collect();
-    let receipts = match p.get_block_receipts(number.into()).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return Ok(Inclusion::Unprovable(format!("the RPC has no receipts for block {number}"))),
-        Err(e) if e.as_error_resp().is_some() => return Ok(Inclusion::Unprovable(format!("the RPC serves no block receipts: {e}"))),
-        Err(e) => return Err(e.to_string()),
+    let receipts: Vec<alloy::rpc::types::TransactionReceipt> = match fetch(&url, "eth_getBlockReceipts", serde_json::json!([format!("{number:#x}")]), MAX_PROOF_BYTES).await? {
+        Answer::Value(v) => serde_json::from_value(v).map_err(|e| format!("the block's receipts don't read: {e}"))?,
+        Answer::Null => return Ok(Inclusion::Unprovable(format!("the RPC has no receipts for block {number}"))),
+        Answer::Refused(e) => return Ok(Inclusion::Unprovable(format!("the RPC serves no block receipts: {e}"))),
     };
+    if let Err(e) = within_counts(txs.len(), receipts.len()) {
+        return Ok(Inclusion::Unprovable(format!("block {number}: {e}")));
+    }
     let receipts: Vec<_> = receipts.into_iter().map(|r| r.inner.into_primitives_receipt()).collect();
     let proven = prove(&block.header.inner, block.header.hash, &txs, &receipts, ours, signed).map_err(|e| format!("block {number}: {e}"))?;
     crate::rpc::second_agrees_on_block(number, proven.block_hash).await?;
+    // A block that holds the write is not yet the chain's: it must be on the finalized chain the node has followed
+    // itself, header by header (`anchor`).
+    let followed = crate::anchor::advance(chain).await?;
+    if !crate::anchor::anchored(&followed, number, proven.block_hash, &crate::anchor::FromRpc(url)).await? {
+        return Ok(Inclusion::Unprovable(format!("block {number} isn't on the finalized chain the node has followed (before it began, in a gap it couldn't link, or not final yet)")));
+    }
     Ok(Inclusion::Proven(proven))
 }
 
@@ -146,6 +229,21 @@ mod tests {
             receipts_root: proofs::calculate_receipt_root(receipts),
             ..Default::default()
         }
+    }
+
+    /// An answer a proof reads is read up to its cap and refused past it, before any of it is decoded: a body said to be
+    /// larger, or one that streams in larger, is never held whole; a block with more transactions than a proof reads,
+    /// or receipts not one a transaction, is refused too.
+    #[tokio::test]
+    async fn a_proof_read_past_its_byte_cap_is_refused_before_it_is_read_whole() {
+        let big = format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{}"}}"#, "a".repeat(10_000));
+        let (url, _) = crate::rpc::tests::scripted_rpc(vec![(200, big.clone()), (200, big)]).await;
+        let e = fetch(&url, "eth_getBlockReceipts", serde_json::json!([]), 1_024).await.unwrap_err();
+        assert!(e.contains("more than 1024 bytes"), "{e}");
+        assert!(matches!(fetch(&url, "eth_getBlockReceipts", serde_json::json!([]), 20_000).await, Ok(Answer::Value(_))), "under its cap, it reads");
+        assert!(within_counts(MAX_BLOCK_TXS + 1, MAX_BLOCK_TXS + 1).is_err(), "more transactions than a proof reads");
+        assert!(within_counts(3, 2).is_err(), "a receipt short");
+        assert!(within_counts(3, 3).is_ok());
     }
 
     /// A receipt the node acts on is the block's: proven against the header's roots, at the place of the very bytes
