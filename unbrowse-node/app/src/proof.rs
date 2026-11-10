@@ -16,7 +16,7 @@
 
 use std::sync::RwLock;
 
-use alloy::consensus::{proofs, Transaction as _, TxEnvelope, TxReceipt};
+use alloy::consensus::{proofs, Transaction as _, TxEnvelope};
 use alloy::eips::eip2718::Encodable2718;
 use alloy::eips::BlockNumberOrTag;
 use alloy::primitives::{keccak256, B256, U256};
