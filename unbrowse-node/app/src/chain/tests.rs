@@ -2083,7 +2083,7 @@ async fn a_new_deployment_inherits_nothing_from_the_last() {
 }
 
 /// A live network's file naming another Settlement moves the folder on, as a devnet's deploying does. A folder with no
-/// record yet can't say what it holds, so it is only stamped, and the same Settlement moves nothing.
+/// record can't say whose its state is, so it moves on too; the same Settlement moves nothing.
 #[test]
 fn a_folder_moves_on_when_its_settlement_changes() {
     let _home = store::scratch_home("own-folder");
@@ -2092,13 +2092,31 @@ fn a_folder_moves_on_when_its_settlement_changes() {
     let kept = dir().join("owed.json");
     std::fs::write(&kept, "[]").unwrap();
     own_folder(&on(1), false).unwrap();
-    assert!(kept.exists(), "nothing says this is another deployment's");
+    assert!(!kept.exists(), "no record says it is this deployment's");
+    std::fs::write(&kept, "[]").unwrap();
     own_folder(&on(1), false).unwrap();
     assert!(kept.exists(), "the same Settlement");
     own_folder(&on(2), false).unwrap();
     assert!(!kept.exists(), "another Settlement");
     let record: Deployment = store::read_json_opt(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT).unwrap();
     assert_eq!(record.settlement, Address::repeat_byte(2), "and the folder says whose it is now");
+}
+
+/// A receipt line written before a folder recorded its deployment (a node that ran before the record was kept) is
+/// never signed into the voucher of the deployment it records next: lines another Settlement already paid would be
+/// paid again from this one's deposit.
+#[test]
+fn a_voucher_never_covers_a_line_written_under_another_settlement() {
+    let _home = store::scratch_home("unrecorded-receipts");
+    std::fs::create_dir_all(dir().join("receipts")).unwrap();
+    add_receipt(0, 7, "route-a", 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    edit_receipts(0, 7, |all| {
+        all[0].claimed = true;
+        Ok(())
+    })
+    .unwrap();
+    own_folder(&Deployment { settlement: Address::repeat_byte(3), ..Deployment::default() }, false).unwrap();
+    assert!(receipts(0, 7).unwrap().is_empty(), "the old deployment's line, claimed there, is no line of this one's");
 }
 
 /// What stays in a chain's folder over a deployment is what belongs to the chain, whatever new file a deployment's
