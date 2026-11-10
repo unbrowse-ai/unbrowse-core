@@ -452,6 +452,13 @@ fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> Wa
     WalkView { walk: id.to_string(), url: url.to_string(), site: site.to_string(), exchanges: trace.exchanges.len(), cookies, gates, candidates }
 }
 
+/// The goal's words that ask for something, without the site's own name: every call of a site may carry its name, and a
+/// path that spells it (`/mysql`) earns the points a search's path earns. "search MySQL site" asks for the search.
+fn goal_words_of(goal: &str, site: &str) -> Vec<String> {
+    let labels: Vec<String> = site.split('.').map(|p| p.to_lowercase()).filter(|p| p != "www" && p != "com" && !p.is_empty()).collect();
+    words(goal).into_iter().filter(|w| !labels.iter().any(|l| l == w)).collect()
+}
+
 /// What a call answers with as data: a page's is the state embedded in it, never its markup and scripts (an app
 /// shell is hundreds of KB of HTML that holds nothing the page shows).
 fn answer_of(e: &Exchange) -> std::borrow::Cow<'_, str> {
@@ -1506,7 +1513,7 @@ fn model_stands(model: Option<usize>, top: Option<(f64, usize)>, score_of: impl 
 /// much of the goal it carries, in its path, its answer's keys and its answer's text, how much data it answers
 /// with, and whether it is the site's own call; noise never wins. Every candidate, best first, with the reasons.
 fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String], read: &[String]) -> Vec<(f64, usize, bool, Vec<String>)> {
-    let goal_words = words(goal);
+    let goal_words = goal_words_of(goal, &view.site);
     let read = read_words(read, &goal_words);
     let page = page_address(&view.url);
     // A call that asks for the page's value, or answers with it, is the one the page's reader came for. When one
@@ -4631,6 +4638,17 @@ mod tests {
         let picked = trace.exchanges[1].clone();
         let (target, _) = first_of_repeats(&trace, &picked);
         assert!(target.url.query_pairs().any(|(k, v)| k == "page" && v == "0"), "the first page is the route: {}", target.url);
+    }
+
+    /// The site's own name is not a goal word: "search MySQL site" asks for the search, and a path that spells the name
+    /// (`/mysql`, 838 bytes of suggestions) otherwise earns the points a search's path earns over the API with the results.
+    #[test]
+    fn the_sites_own_name_is_not_a_goal_word() {
+        let asked = goal_words_of("search MySQL site", "www.mysql.com");
+        assert!(!asked.contains(&"mysql".to_string()), "the site's name: {asked:?}");
+        assert!(asked.contains(&"search".to_string()), "{asked:?}");
+        let pypi = goal_words_of("search PyPI packages", "pypi.org");
+        assert!(!pypi.contains(&"pypi".to_string()) && !pypi.contains(&"org".to_string()), "{pypi:?}");
     }
 
     /// A page that says the value itself is an answer; a call beside it whose own answer says nothing of it is not
