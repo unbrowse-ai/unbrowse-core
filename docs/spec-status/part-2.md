@@ -1,5 +1,11 @@
 # Spec status, part 2: §6 to §11, Annex A and Annex C
 
+> **Status, 11 November 2026.** This page describes the contracts and node as they are built and deployed: the
+> five-way fee split, the entry bond and the route pool. A route-coin design is proposed to replace that economy
+> (unbrowse-papers PR 105; modelled in Quint in [`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)).
+> It is not adopted and nothing here implements it. `papers/` in this repository is a copy of the papers as merged, so
+> it changes only when that PR merges.
+
 Where the code on unbrowse-core main stands against the protocol specification, [`papers/protocol.md`](../../papers/protocol.md) (draft of
 29 October 2026), for the entry bond, serving, bounties, supply, the constitution and launch, and for every parameter
 in Annex A and every open item in Annex C. Part 1 covers §0 to §5.

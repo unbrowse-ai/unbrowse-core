@@ -1,5 +1,11 @@
 # Unbrowse Settlement
 
+> **Status, 11 November 2026.** This page describes the contracts and node as they are built and deployed: the
+> five-way fee split, the entry bond and the route pool. A route-coin design is proposed to replace that economy
+> (unbrowse-papers PR 105; modelled in Quint in [`unbrowse-settlement/spec/coins/`](../unbrowse-settlement/spec/coins/README.md)).
+> It is not adopted and nothing here implements it. `papers/` in this repository is a copy of the papers as merged, so
+> it changes only when that PR merges.
+
 The contracts a node deploys and calls. Payers deposit USDC, their agent keys sign running vouchers off chain, and
 whoever a receipt line pays claims it on chain. Each fee splits five ways, and the contributor's share splits again
 between the entry that served and the stake on its route. A contributor's and a server's share fills their UNB entry

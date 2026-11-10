@@ -1,5 +1,11 @@
 # Spec status, part 1: §0 to §5
 
+> **Status, 11 November 2026.** This page describes the contracts and node as they are built and deployed: the
+> five-way fee split, the entry bond and the route pool. A route-coin design is proposed to replace that economy
+> (unbrowse-papers PR 105; modelled in Quint in [`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)).
+> It is not adopted and nothing here implements it. `papers/` in this repository is a copy of the papers as merged, so
+> it changes only when that PR merges.
+
 Where the code stands against every numbered rule in chapters 0 to 5 of the protocol specification
 ([`papers/protocol.md`](../../papers/protocol.md), the draft of 29 October 2026): conventions, roles and keys, routes and listing, calling and
 paying, fees and the split, and reports and ranking. Chapters 6 to 11 and the annexes are part 2.
