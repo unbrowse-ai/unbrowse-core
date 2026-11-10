@@ -81,6 +81,25 @@ pub async fn own_grant(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) 
     Ok((Some((d.usdc_f(a.capPerEpoch), expiry_time(&p, &d, a.expiry).await?)), false))
 }
 
+/// Whether the chain still pays `agent` from `payer`, by a reading of `agentOf` at the final block that a witness
+/// stands behind (`rpc::read_witnessed`): `Some(false)` when its grant is revoked or holds nothing, `None` when no
+/// witness stands behind the reading now. A revoke owed is let go of only on this value (R6-CHAIN-2), never on
+/// whether a witness is configured.
+pub async fn grant_pays_witnessed(p: &impl Provider, settlement: Address, payer: Address, agent: Address) -> Result<Option<bool>, String> {
+    use alloy::sol_types::SolCall;
+    let call = LeanSettlement::agentOfCall { payer, agent };
+    let Some(got) = crate::rpc::read_witnessed(p, settlement, call.abi_encode().into()).await? else { return Ok(None) };
+    let a = LeanSettlement::agentOfCall::abi_decode_returns(&got).map_err(|e| e.to_string())?;
+    Ok(Some(!a.capPerEpoch.is_zero() && !a.revoked))
+}
+
+/// `grant_pays_witnessed` for this node's own agent key `index`, granted by the node's own wallet.
+pub async fn own_grant_pays_witnessed(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) -> Result<Option<bool>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    grant_pays_witnessed(&p, d.settlement, owner_signer(keys)?.address(), agent_signer(keys, index)?.address()).await
+}
+
 /// `payer`'s grant to `agent`, as `agent_grant` reads it: the owner's wallet's grant to one of this node's keys.
 pub async fn grant_of(chain: &Chain, payer: Address, agent: Address) -> Result<Option<(f64, u64)>, String> {
     let d = chain.deployed()?;

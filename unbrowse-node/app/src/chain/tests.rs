@@ -3046,3 +3046,96 @@ fn a_window_closed_on_one_rpcs_word_forgets_no_line() {
     assert_eq!(window_of(5, 9, None, true), Window::Wait, "a witness that hasn't answered yet");
     assert_eq!(window_of(9, 5, None, false), Window::SetAside, "an epoch ahead of the RPC's");
 }
+
+/// R6-CHAIN-2: a revoke owed is let go of only on a grant reading a witness stood behind. A first RPC that says the
+/// key is revoked while a named, honest second reads it still paid leaves the revoke owed (and stops writes); a second
+/// RPC merely named never stands in for the reading.
+#[tokio::test]
+async fn a_revoke_owed_is_cleared_only_by_a_witnessed_grant_read() {
+    use crate::rpc::tests::scripted_rpc;
+    let _one = crate::testchain::one_at_a_time().await;
+    let home = crate::testchain::home("revoke-witnessed");
+    let head = alloy::consensus::Header { number: 9, ..Default::default() };
+    let block = serde_json::to_string(&alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::new(alloy::rpc::types::Header::new(head), alloy::rpc::types::BlockTransactions::Hashes(vec![]))).unwrap();
+    let ok = |v: &str| (200, format!(r#"{{"jsonrpc":"2.0","id":0,"result":{v}}}"#));
+    let grant = |cap: u64, revoked: bool| {
+        let r = LeanSettlement::agentOfReturn { capPerEpoch: U256::from(cap), expiry: 0, revoked, spentThisEpoch: U256::ZERO };
+        format!("\"{}\"", alloy::primitives::hex::encode_prefixed(<LeanSettlement::agentOfCall as alloy::sol_types::SolCall>::abi_encode_returns(&r)))
+    };
+    let (settlement, payer, agent) = (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3));
+    // The first lies: revoked. The honest second reads the grant still paid.
+    let (first, _) = scripted_rpc(vec![ok(&block), ok(&grant(5, true))]).await;
+    let (second, _) = scripted_rpc(vec![ok(&grant(5, false))]).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+    store::save_settings(&store::Settings { check_rpc: Some(second.to_string()), ..store::Settings::default() }).unwrap();
+    let p = ProviderBuilder::new().connect_http(first.clone());
+    let read = grant_pays_witnessed(&p, settlement, payer, agent).await;
+    assert!(read.is_err(), "the two disagree: {read:?}");
+    assert!(!crate::agents::revoke_settled(read), "the revoke stays owed");
+    assert!(crate::rpc::halted().is_some(), "and writes stop");
+    crate::rpc::unhalt();
+    // Both read it revoked: settled.
+    let (first, _) = scripted_rpc(vec![ok(&block), ok(&grant(5, true))]).await;
+    let (second, _) = scripted_rpc(vec![ok(&grant(5, true))]).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+    store::save_settings(&store::Settings { check_rpc: Some(second.to_string()), ..store::Settings::default() }).unwrap();
+    let p = ProviderBuilder::new().connect_http(first.clone());
+    let read = grant_pays_witnessed(&p, settlement, payer, agent).await;
+    assert_eq!(read, Ok(Some(false)));
+    assert!(crate::agents::revoke_settled(read));
+    // No witnessed reading, or one that says the key is still paid, settles nothing.
+    assert!(!crate::agents::revoke_settled(Ok(None)));
+    assert!(!crate::agents::revoke_settled(Ok(Some(true))));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// R6-CHAIN-1: with no witnessed `claimedOf`, a closed stream's lines are marked neither lapsed nor paid: kept
+/// unwitnessed, still picked by the next look; once a witness reads the stream, the same record settles.
+#[test]
+fn one_rpc_claimed_of_cannot_lapse_or_hide_paid_receipts() {
+    let mut lines = vec![line(4.0, true, false), line(3.0, true, false), line(1.0, true, true)];
+    settle_lapsed(&mut lines, None);
+    assert!(lines[..2].iter().all(|r| !r.lapsed && !r.claimed && r.unwitnessed), "neither lapsed nor paid on one RPC's word");
+    assert!(lines.iter().any(|r| r.passed && !r.claimed && !r.lapsed), "looked at again");
+    let mut paid = lines.clone();
+    settle_lapsed(&mut paid, Some(0.0));
+    assert!(paid.iter().all(|r| r.claimed && !r.unwitnessed && !r.lapsed), "a witness reads them paid: claimed");
+    settle_lapsed(&mut lines, Some(3.0));
+    assert!(lines[..2].iter().all(|r| r.lapsed && !r.claimed), "a witness reads them unpaid: lapsed");
+    assert!(lines[2].claimed && !lines[2].lapsed, "a claimed line is left alone");
+}
+
+/// R6-CHAIN-3: the served lines a node holds where only its one RPC can read them are bounded by taking on no more
+/// (never by dropping one), and putting set-aside lines back is linear in them, each line once by its key.
+#[test]
+fn unwitnessed_ledger_has_a_hard_bound_and_restores_linearly() {
+    assert!(ledger_has_room(MAX_HELD_LINES - 1, false));
+    assert!(!ledger_has_room(MAX_HELD_LINES, false), "full: no more paid calls on one RPC");
+    assert!(ledger_has_room(MAX_HELD_LINES * 10, true), "a witness settles them, so the books drain");
+    let line = |epoch: u64, index: u64| PaidLine {
+        payer: Address::repeat_byte(1),
+        agent: Address::repeat_byte(2),
+        epoch,
+        cumulative: U256::from(100u64),
+        lines: 0,
+        passed_lines: 0,
+        receipts_root: FixedBytes::ZERO,
+        signature: Bytes::new(),
+        index: U256::from(index),
+        entry_id: FixedBytes::ZERO,
+        amount: U256::from(1u64),
+        passed: true,
+        holders: vec![],
+        bounty: U256::ZERO,
+        proof: vec![],
+    };
+    let n = 40_000u64;
+    let mut owed: Vec<PaidLine> = (0..n).map(|i| line(i % 97, i)).collect();
+    let aside: Vec<PaidLine> = (n / 2..n + n / 2).map(|i| line(i % 97, i)).collect();
+    let t = std::time::Instant::now();
+    add_once(&mut owed, aside);
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "linear, not a search a line: {:?}", t.elapsed());
+    assert_eq!(owed.len() as u64, n + n / 2, "every line kept, each once");
+    let keys: std::collections::HashSet<_> = owed.iter().map(owed_key).collect();
+    assert_eq!(keys.len(), owed.len());
+}
