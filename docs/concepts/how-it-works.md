@@ -40,7 +40,9 @@ removes the class instead of patching each case ([AGENTS.md](../../AGENTS.md)).
 
 - **`unbrowse do "<goal>" --url <page>`**: say what you want and a page that does it. The node calls a route it holds
   that does it, or one another node listed for the site, or walks the page once, keeps the call that answers your
-  goal, and calls that. You get JSON back. This is the common path.
+  goal, and calls that. You get JSON back. This is the common path. A route another node listed costs its fee once, in
+  USDC; in the design that passed fetch also buys the route's coin for you and stakes it
+  ([Payments and UNB](payments-and-unb.md#route-coins)). Running a route is free.
 - **`unbrowse browse <command…>`**: when a task needs clicks and typing (a form, a sign-in), drive the node's browser
   directly. It learns from every step, so what needed a browser today is a route tomorrow.
 
@@ -67,9 +69,11 @@ relearning is the network's own redundancy (spec R7.17).
   engine's own command-line tool, one browser session per site.
 - The order `do` tries things in: the node's own routes, then other contributors' listings for the page's site, then
   the walk (`app/src/api/goal.rs` `network_goal`, R3.1). The agent API is on `127.0.0.1:7788`
-  ([CLI.md §5](../CLI.md#5-the-agent-api-and-mcp-tools)).
+  ([CLI.md §5](../CLI.md#5-the-agent-api-and-mcp-tools)). A fee paid for another node's listing is split by the
+  earlier economy's contracts, not route coins, which are specified and modelled but not built: see
+  [Payments and UNB](payments-and-unb.md#in-the-code-today).
 
-**Differs from the papers.**
+**Differs from the design.**
 
 - The spec has a value only page code computes stored as a sandboxed derivation of the site's script, recomputed at call
   time (R2.9). The code marks such a value `browser` and makes it in the caller's browser at call time
