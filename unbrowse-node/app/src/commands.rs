@@ -116,7 +116,7 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         // Taking a limit away only makes the node ask more.
         "card_limit" if a.get("per_payment").and_then(Value::as_f64) == Some(0.0) => None,
         "card_limit" => Some(format!(
-            "Something on this computer is asking Unbrowse to let agents pay up to {} a payment and {} a day with the card {} on {} without asking you. The node can't see what a checkout really charges, so it goes by what the agent says. {only}",
+            "Something on this computer is asking Unbrowse to save per-payment {} and per-day {} limits for card {} on {}. These limits do not authorize a card action: each use still needs your approval because the node cannot bind the amount and currency to the outgoing charge. {only}",
             number("per_payment"), number("per_day"), said("card"), said("site"))),
         "agent_set_cap" => Some(format!("Something on this computer is asking Unbrowse to let agent key {} spend up to {} USDC an epoch. {only}", number("index"), number("cap_usdc"))),
         "agent_create" => Some(format!(
