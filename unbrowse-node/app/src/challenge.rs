@@ -412,9 +412,8 @@ mod gate_tests {
     /// The challenge tool's steps and pictures cross the rules every agent command does: where the owner's card sits,
     /// no click, key or picture reaches the page (a picture of a checkout is a read of the card), and nothing is asked of
     /// a browser first.
-    /// While a checkout waits for the owner anywhere, the challenge tool takes no step on any other site (a click, a
-    /// drag, a key, typed text): a page it doesn't own may still commit an order. Its look, a picture and a read,
-    /// passes the gate on an unrelated site (and then needs that site's browser, which this test has none of).
+    /// While a checkout waits for the owner anywhere, the challenge tool takes no step and no look on any site: a step
+    /// may commit an order, and a look reads the page with code the page defines.
     #[test]
     fn while_a_checkout_waits_a_challenge_takes_no_step_on_any_site() {
         let _home = crate::store::scratch_home("challenge-any-hold");
@@ -425,7 +424,7 @@ mod gate_tests {
             assert!(why.contains("waiting for the owner"), "{why}");
         }
         let looked = look("agent", "unrelated.example", "s1", "").unwrap_err();
-        assert!(!looked.contains("waiting for the owner"), "a look reads another site: {looked}");
+        assert!(looked.contains("waiting for the owner"), "a look runs page code too, and waits: {looked}");
         crate::payhold::release("checkout-waiting.example").unwrap();
     }
 
