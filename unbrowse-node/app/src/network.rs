@@ -458,12 +458,49 @@ pub(crate) fn reserve_served_with(server: Address, v: &BodyVoucher, seen: Option
     let _one = SERVED.locked();
     let mut all = store::read_json_strict::<Vec<Served>>(&served_path(), &unbrowse_files::SERVED)?;
     all.retain(|n| !past_by_witness(n.epoch, seen));
+    // One payer, or one agent key, holds at most its share of the places no witness can free (R8-CHAIN-1): a peer that
+    // takes bodies and sends no lines fills its own share, never every other payer's.
+    if !witnessed {
+        if let Err(e) = pending_room(&all, v.payer, v.agent) {
+            store::tell_once(&chain::dir().join(format!("pinned-{:#x}", v.payer)), &format!("Payer {:#x} (agent {:#x}) {e}. It is refused paid bodies until its lines come or a second RPC (check_rpc in Settings) lets its notes age out; every other payer is still served.", v.payer, v.agent));
+            return Err(format!("this server doesn't serve {:#x} now: it {e}", v.payer));
+        }
+    }
     if !chain::ledger_has_room(chain::held_lines_locked()? + all.len(), witnessed) {
-        store::tell_once(&chain::dir().join("unwitnessed.json"), &format!("The node {}.", chain::LEDGER_FULL));
+        let most = most_pending(&all).map(|(p, n)| format!(" The payer holding the most places is {p:#x}, with {n}.")).unwrap_or_default();
+        store::tell_once(&chain::dir().join("unwitnessed.json"), &format!("The node {}.{most}", chain::LEDGER_FULL));
         return Err(chain::LEDGER_FULL.into());
     }
     all.push(Served { server, payer: v.payer, agent: v.agent, entry: v.entry_id, epoch: v.epoch });
     store::write_json(&served_path(), &unbrowse_files::SERVED, &all)
+}
+
+/// The most places, of `chain::MAX_HELD_LINES`, one payer's bodies awaiting their lines may hold where no witness can
+/// free them; and the same for one agent key, which may spend for more than one payer (R8-CHAIN-1).
+pub const MAX_PENDING_PER_PAYER: usize = 500;
+pub const MAX_PENDING_PER_AGENT: usize = 500;
+
+/// Whether one more body may be released to `payer`'s `agent` beside the notes `all` still waiting: an error naming
+/// what it holds when its payer or its key is at its share.
+pub(crate) fn pending_room(all: &[Served], payer: Address, agent: Address) -> Result<(), String> {
+    let by_payer = all.iter().filter(|n| n.payer == payer).count();
+    if by_payer >= MAX_PENDING_PER_PAYER {
+        return Err(format!("holds {by_payer} bodies whose lines never came, its share of what this node keeps"));
+    }
+    let by_agent = all.iter().filter(|n| n.agent == agent).count();
+    if by_agent >= MAX_PENDING_PER_AGENT {
+        return Err(format!("has an agent key holding {by_agent} bodies whose lines never came, its share of what this node keeps"));
+    }
+    Ok(())
+}
+
+/// The payer whose bodies hold the most places, and how many.
+fn most_pending(all: &[Served]) -> Option<(Address, usize)> {
+    let mut by: std::collections::HashMap<Address, usize> = std::collections::HashMap::new();
+    for n in all {
+        *by.entry(n.payer).or_default() += 1;
+    }
+    by.into_iter().max_by_key(|(_, n)| *n)
 }
 
 /// How many served notes wait for their lines.
@@ -1023,6 +1060,45 @@ mod tests {
         // Where a witness can settle lines, the books drain, and nothing is held back.
         assert!(reserve_served_with(me, &v, None, true).is_ok());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// R8-CHAIN-1: one payer, or one agent key, can hold only its share of the places no witness can free: at its
+    /// share it is refused while other payers are still served, its notes settle as its lines come, and the global
+    /// ceiling stays hard.
+    #[test]
+    fn one_payer_can_pin_only_its_share_of_the_pending_places() {
+        let _home = crate::store::scratch_home("pinned-share");
+        let d = domain(5042, Address::repeat_byte(1));
+        let v = signed(&d);
+        let me = Address::repeat_byte(0x0a);
+        std::fs::create_dir_all(chain::dir()).unwrap();
+        let note = |payer: Address, agent: Address, i: u8| Served { server: me, payer, agent, entry: FixedBytes::repeat_byte(i), epoch: 3 };
+        let mut pinned: Vec<Served> = (0..MAX_PENDING_PER_PAYER).map(|i| note(v.payer, v.agent, (i % 250) as u8)).collect();
+        store::write_json(&served_path(), &unbrowse_files::SERVED, &pinned).unwrap();
+        assert!(reserve_served_with(me, &v, None, false).unwrap_err().contains("never came"), "the payer at its share is refused");
+        let mut other = v.clone();
+        other.payer = Address::repeat_byte(0x55);
+        other.agent = Address::repeat_byte(0x56);
+        reserve_served_with(me, &other, None, false).expect("another payer is still served");
+        // The same agent key spending for another payer is held to the key's share too.
+        let mut same_key = v.clone();
+        same_key.payer = Address::repeat_byte(0x57);
+        assert!(reserve_served_with(me, &same_key, None, false).is_err(), "one key can't pin past its share either");
+        // A line comes and takes its note: the payer has room again.
+        assert!(take_served(me, v.payer, v.agent, FixedBytes::repeat_byte(0)));
+        reserve_served_with(me, &v, None, false).expect("its notes settle, and it is served again");
+        // With a witness, notes age out and nothing is held back.
+        assert!(reserve_served_with(me, &v, None, true).is_ok());
+        // And the global ceiling stays hard: many payers, each under its share, fill it.
+        pinned.clear();
+        for i in 0..chain::MAX_HELD_LINES {
+            pinned.push(note(Address::with_last_byte((i / MAX_PENDING_PER_PAYER) as u8), Address::with_last_byte((i / MAX_PENDING_PER_AGENT) as u8), 1));
+        }
+        store::write_json(&served_path(), &unbrowse_files::SERVED, &pinned).unwrap();
+        let mut fresh = v.clone();
+        fresh.payer = Address::repeat_byte(0x77);
+        fresh.agent = Address::repeat_byte(0x78);
+        assert_eq!(reserve_served_with(me, &fresh, None, false).unwrap_err(), chain::LEDGER_FULL);
     }
 
     /// R7-CHAIN-2: the note of a body released is the evidence its line is kept against, so it outlives any epoch the
