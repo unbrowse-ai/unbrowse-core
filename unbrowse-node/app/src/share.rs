@@ -597,8 +597,7 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     // A body callers pay for is one the store keeps longest.
     recipe::used_body(content_id, std::time::SystemTime::now());
     // The line's place in the books, reserved before the body goes out (R7-CHAIN-1): refused, nothing is released.
-    // Old notes go only by a witnessed epoch, read here when one can be (R7-CHAIN-2).
-    chain::witness_epoch(&node.chain).await;
+    // Old notes go only by a witnessed epoch (R7-CHAIN-2), read with the voucher just now (`verify_body_voucher`).
     network::reserve_served(me, &v)?;
     // Whether the payer's next failure would be free (R4.21, R7.5): what the server takes on if the use fails. It serves
     // either way: the cap is never a ban (R4.24), and past it a failed line pays in full.

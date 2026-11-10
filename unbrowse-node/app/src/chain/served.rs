@@ -164,11 +164,12 @@ pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<(S
     Ok(None)
 }
 
-/// Whether the line with spent key `key` has been paid.
-pub async fn line_spent(chain: &Chain, key: FixedBytes<32>) -> Result<bool, String> {
+/// Whether line `key` is spent, read with a witness at the final block (`spent_witnessed`): `None` when none stood
+/// behind the reading. What lifts a payer's refusal early (R8-CHAIN-3).
+pub async fn line_spent_witnessed(chain: &Chain, key: FixedBytes<32>) -> Result<Option<bool>, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    LeanSettlement::new(d.settlement, &p).spentLine(key).call().await.map_err(|e| e.to_string())
+    spent_witnessed(&p, d.settlement, key).await
 }
 
 /// One stream of a payer's (its agent and voucher epoch) that this server holds lines of, as far as the payer's
