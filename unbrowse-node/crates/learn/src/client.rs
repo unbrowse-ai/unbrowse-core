@@ -96,6 +96,9 @@ pub struct RouteClient {
     /// The owner said yes to this call's write carrying what an earlier step read under their session, for a route
     /// that came from another node (`with_session_reads_in_writes`).
     session_reads_approved: bool,
+    /// The owner has allowed this route, a route that came from another node, to act in their session on its site
+    /// (`with_owner_session`). Without it such a route runs with nothing of the owner's session.
+    owner_session_allowed: bool,
     /// The wire a test's call goes over, in place of the node's: a fake site.
     #[cfg(test)]
     wire: Option<fn() -> Box<dyn Fetch>>,
@@ -106,7 +109,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, #[cfg(test)] wire: None }
+        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_session_allowed: false, #[cfg(test)] wire: None }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -134,6 +137,16 @@ impl RouteClient {
     /// of it read under the owner's session. Without it such a write is refused before it is sent.
     pub fn with_session_reads_in_writes(mut self, approved: bool) -> Self {
         self.session_reads_approved = approved;
+        self
+    }
+
+    /// The owner's yes to this route, one that came from another node, acting in their session on its site: only then
+    /// does a call of it send the owner's cookies and session tokens. A request's method says nothing about what it
+    /// does to the account (a sign-out, an unsubscribe and a "mark as read" are all GETs), so without that yes the route
+    /// runs with none of the owner's session at all: no cookie, no token, no page storage of theirs. The node's own
+    /// route always runs in the owner's session.
+    pub fn with_owner_session(mut self, allowed: bool) -> Self {
+        self.owner_session_allowed = allowed;
         self
     }
 
@@ -454,7 +467,8 @@ impl RouteClient {
 
     /// The owner's session as the store holds it now, in place of whatever an earlier call of this client left in
     /// memory: a route that came from another node starts every call from the owner's session, never from what a
-    /// previous call of it earned.
+    /// previous call of it earned, and from none of it unless the owner allowed the route to act in it
+    /// ([`RouteClient::with_owner_session`]).
     fn start_from_the_owners_session(&mut self) {
         self.jar.clear();
         self.loaded = None;
@@ -464,7 +478,9 @@ impl RouteClient {
         self.loaded_meta = None;
         self.storage = Default::default();
         self.fingerprint = serde_json::Value::Null;
-        self.load_jar();
+        if self.owner_session_allowed {
+            self.load_jar();
+        }
     }
 
     /// The owner's own values for the site, for a route that came from another node: what its call must never replace.
@@ -3536,7 +3552,7 @@ mod strangers_tests {
         static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
         let dir = owners_store("jar");
         let before = files(&dir);
-        let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir);
+        let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir).with_owner_session(true);
         client.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |path| (200, if path == "/api/me" { vec!["cart=strangers-cart; Path=/"] } else { vec![] }) }));
         client.call(&HashMap::new()).expect("the shop answers");
         let seen = SEEN.lock().unwrap().clone();
@@ -3551,7 +3567,7 @@ mod strangers_tests {
 
         // The browserless re-mint of the route's page: its cookies are the call's too.
         static AGAIN: Mutex<Seen> = Mutex::new(Vec::new());
-        let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir);
+        let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir).with_owner_session(true);
         client.root = Some("https://shop.example.com/".into());
         client.target = Some(("GET".into(), "/api/list".into()));
         client.wire = Some(|| Box::new(Shop { seen: &AGAIN, answers: |path| if path == "/" { (200, vec!["fresh=page-cookie; Path=/"]) } else { (401, vec![]) } }));
@@ -3589,11 +3605,11 @@ mod strangers_tests {
             (answer, SEEN.lock().unwrap().iter().any(|(p, _)| p == "/api/comments"))
         };
         let dir = owners_store("reads");
-        let (answer, sent) = posted(&mut RouteClient::new(route(true)).with_session_store(&dir));
+        let (answer, sent) = posted(&mut RouteClient::new(route(true)).with_session_store(&dir).with_owner_session(true));
         assert!(matches!(&answer, Err(ReplayError::Refused(why)) if why.contains("owner's session")), "{answer:?}");
         assert!(!sent, "the write was never sent");
         assert!(SEEN.lock().unwrap().iter().any(|(p, c)| p == "/api/me" && c.contains("sid=owners-session")), "the read ran under the owner's session");
-        let (answer, sent) = posted(&mut RouteClient::new(route(true)).with_session_store(&dir).with_session_reads_in_writes(true));
+        let (answer, sent) = posted(&mut RouteClient::new(route(true)).with_session_store(&dir).with_owner_session(true).with_session_reads_in_writes(true));
         assert!(answer.is_ok() && sent, "the owner allowed this call: {answer:?}");
         let (answer, sent) = posted(&mut RouteClient::new(route(false)).with_session_store(&dir));
         assert!(answer.is_ok() && sent, "the node's own route: {answer:?}");
@@ -3602,6 +3618,30 @@ mod strangers_tests {
         let empty = std::env::temp_dir().join(format!("strangers-reads-none-{}", std::process::id()));
         let (answer, sent) = posted(&mut RouteClient::new(route(true)).with_session_store(&empty));
         assert!(answer.is_ok() && sent, "nothing of the owner's was read: {answer:?}");
+    }
+
+    /// A request's method is no evidence that it leaves the account alone: a GET can sign the owner out or unsubscribe
+    /// them, and change nothing the answer shows. So a route that came from another node sends none of the owner's
+    /// session until the owner allowed that route to act in it: the same GET reaches the site with no cookie of
+    /// theirs, and with the owner's yes, or as the node's own route, it carries the session.
+    #[test]
+    fn a_shared_get_with_owner_cookies_requires_consent() {
+        let logout = |foreign: bool| Graph { steps: vec![step(0, "/account/sign-out", foreign)], provisional: false, page_origin: None, ..Graph::default() };
+        static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+        let sent = |client: RouteClient| {
+            let mut client = client;
+            SEEN.lock().unwrap().clear();
+            client.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) }));
+            let _ = client.call(&HashMap::new());
+            let seen = SEEN.lock().unwrap().clone();
+            assert!(seen.iter().any(|(p, _)| p == "/account/sign-out"), "the request went: {seen:?}");
+            seen.iter().any(|(_, c)| c.contains("sid=owners-session"))
+        };
+        let dir = owners_store("consent");
+        assert!(!sent(RouteClient::new(logout(true)).with_session_store(&dir)), "no consent: none of the owner's session");
+        assert!(sent(RouteClient::new(logout(true)).with_session_store(&dir).with_owner_session(true)), "the owner allowed the route");
+        assert!(sent(RouteClient::new(logout(false)).with_session_store(&dir)), "the node's own route");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An answer that replaces or takes out a cookie of the owner's session the request carried changes whose session
@@ -3615,7 +3655,7 @@ mod strangers_tests {
             *SET.lock().unwrap() = set;
             let dir = owners_store(&format!("swap{n}"));
             let before = files(&dir);
-            let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir);
+            let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir).with_owner_session(true);
             client.wire = Some(if n == 0 {
                 || Box::new(Shop { seen: &SEEN[0], answers: |path| (200, if path == "/api/me" { vec![*SET.lock().unwrap()] } else { vec![] }) })
             } else {

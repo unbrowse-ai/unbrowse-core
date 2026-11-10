@@ -186,8 +186,16 @@ When the owner's Reach private networks setting is on, a call of such a route al
 local proxy for a pinned site: the proxy resolves names under the node's own rule, which that setting loosens
 (`client::resolves_under_its_own_rule`).
 
-**Someone else's route reads the owner's session and never writes it.** It runs under the owner's session for its site,
-and nothing it earns is kept:
+**Someone else's route acts in the owner's session only with the owner's yes to that route.** A request's method says
+nothing about what it does to the account: a GET can sign the owner out or unsubscribe them. So a route this node didn't
+learn sends none of the owner's session (no cookie, no token, no page storage of theirs) until the owner allows that
+route to act in their session on its site. The owner is asked once per route, in the owner dialog, which no agent or
+local process answers (`run::owner_session_for`). The yes is kept in `shared-sessions.json` under a hash of the body's
+content identifier and the graph the route runs, so another version or a heal is asked about again. A no runs the route
+with none of the owner's session. A route that could use no session (the owner holds none for its site, and none of its
+steps names a session value or is answered with a cookie) isn't asked about.
+
+With that yes, it runs under the owner's session for its site, and nothing it earns is kept:
 
 - **No write to the jar.** Cookies and tokens its answers set live for its call alone. That covers each step, its
   redirects, the browserless re-mint of its start page, its heal and the page code's own fetches. They are never saved
