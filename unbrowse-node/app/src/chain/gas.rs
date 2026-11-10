@@ -53,11 +53,11 @@ pub async fn unstick(keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, Str
     crate::rpc::unstick(&as_signer(owner_signer(keys)?).await?).await
 }
 
-/// Whether `me` can pay for the write `call` on a live network: its own estimate, at twice the gas price the node's
-/// fee estimates go up to. Checked as each write is sent (`rpc::mined!`), so a write is refused and the owner told where
-/// to get gas only when it is that write the node can't pay for. A write whose
-/// estimate fails is left to fail as it is sent, with the chain's own reason. Nothing is checked on the devnet, where
-/// Anvil tops the signer up. What the node is short of, said as the owner is told it; `None` when it can pay.
+/// Whether `me` can pay for the write `call` on a live network: its own estimate (or the gas it was set to send with,
+/// if more), at the most the node signs a unit of gas for now (`rpc::priced`). Checked as each write is sent
+/// (`rpc::mined!`), so a write is refused and the owner told where to get gas only when it is that write the node
+/// can't pay for. A write whose estimate fails is left to fail as it is sent, with the chain's own reason. Nothing is
+/// checked on the devnet, where Anvil tops the signer up. What the node is short of, said as the owner is told it; `None` when it can pay.
 pub(crate) async fn short_of<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address) -> Result<Option<String>, String>
 where
     P: Provider + Clone,
@@ -66,8 +66,9 @@ where
     let Some(l) = live() else { return Ok(None) };
     let Ok(gas) = call.clone().from(me).estimate_gas().await else { return Ok(None) };
     let p = &call.provider;
-    let price = crate::chain::gas_price(&p).await?;
-    let need = U256::from(price) * U256::from(gas) * U256::from(2u64);
+    // What the chain holds the balance to: the write's gas at the most a unit costs, as the node signs it now
+    // (`rpc::priced`), never a price held from before, which can be far from the one the write is signed at.
+    let need = crate::rpc::priced(p, gas.max(call.as_ref().gas.unwrap_or(0))).await?.most();
     let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
     Ok((have < need).then(|| needs_gas(l.net, me, have, need)))
 }

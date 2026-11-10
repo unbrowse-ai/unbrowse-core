@@ -169,15 +169,25 @@ pub async fn advance_day(chain: &Chain) -> Result<(), String> {
 }
 
 /// Mines `epochs` of `blocks` each on a devnet: a day passes as blocks do (R1.28). The clock moves with them, at
-/// `EPOCH` an epoch, for what is wall time on any chain (a USDC authorisation, a DNSSEC signature). One epoch a request:
-/// ninety in one (a binding's seasoning) outlasts the RPC's timeout.
+/// `EPOCH` an epoch, for what is wall time on any chain (a USDC authorisation, a DNSSEC signature). At most
+/// `MINE_PER_REQUEST` blocks a request: a devnet's Anvil slows as its chain grows (it saves its whole state every few
+/// seconds), and an epoch in one request, ninety epochs into a binding's seasoning on a busy machine, outlasted the RPC's
+/// timeout (`rpc::REQUEST_TIMEOUT`).
 pub(crate) async fn mine_epochs(p: &impl Provider, blocks: u64, epochs: u64) -> Result<(), String> {
-    let (count, gap) = (U256::from(blocks), U256::from((EPOCH / blocks.max(1)).max(1)));
+    let gap = U256::from((EPOCH / blocks.max(1)).max(1));
     for _ in 0..epochs {
-        let _: serde_json::Value = p.raw_request("anvil_mine".into(), (count, gap)).await.map_err(|e| e.to_string())?;
+        let mut left = blocks;
+        while left > 0 {
+            let n = left.min(MINE_PER_REQUEST);
+            let _: serde_json::Value = p.raw_request("anvil_mine".into(), (U256::from(n), gap)).await.map_err(|e| e.to_string())?;
+            left -= n;
+        }
     }
     Ok(())
 }
+
+/// The most blocks one `anvil_mine` request makes (`mine_epochs`).
+const MINE_PER_REQUEST: u64 = 1_440;
 
 pub async fn current_epoch(chain: &Chain) -> Result<u64, String> {
     let d = chain.deployed()?;
