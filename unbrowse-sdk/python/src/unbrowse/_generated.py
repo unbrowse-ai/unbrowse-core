@@ -390,17 +390,21 @@ class ChallengeArgs(_ChallengeArgsRequired, total=False):
     """How long a wait is, up to 20000. 1000 by default."""
 
 
-class ChallengeReply(TypedDict):
+class _ChallengeReplyRequired(TypedDict):
     site: str
     url: str
     title: str
     text: str
     asks: bool
+    image: Optional[str]
+    said: List[str]
+
+
+class ChallengeReply(_ChallengeReplyRequired, total=False):
     w: float
     h: float
-    image: str
     mime: str
-    said: List[str]
+    note: str
 
 
 class Checked(TypedDict):

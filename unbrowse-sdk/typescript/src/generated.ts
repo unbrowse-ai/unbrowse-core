@@ -241,11 +241,12 @@ export type ChallengeReply = {
   title: string;
   text: string;
   asks: boolean;
-  w: number;
-  h: number;
-  image: string;
-  mime: string;
+  w?: number;
+  h?: number;
+  image: string | null;
+  mime?: string;
   said: string[];
+  note?: string;
 };
 export type Checked = { route: string; entry: string; claim: string | null; stake: RouteStake };
 export type Cut = { at: string; kept: number; total: number; unit: "items" | "chars" };

@@ -4244,6 +4244,8 @@ fn main() {
     // A checkout hold outlives a restart: read back before anything is sent.
     payhold::seal_from(|| root_store().ok().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).ok()));
     payhold::restore();
+    // The challenge tool's pictures left beyond their bound by the last run.
+    challenge::tidy_shots();
     browse::hold_requests_where_a_card_sits();
     browse::find_browsers();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
