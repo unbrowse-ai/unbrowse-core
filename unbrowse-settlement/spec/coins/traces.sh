@@ -11,9 +11,9 @@ out=../../test/coins/fixtures/quint
 tmp=$(mktemp -d)
 mkdir -p "$out"
 
-# name  witness (or "-" for a random run)  seed
-while read -r name witness seed; do
-  args=(--main=coins_current --max-steps=30 --seed="$seed" --n-threads=1 --out-itf="$tmp/$name.itf.json")
+# name  witness (or "-" for a random run)  seed  [module, coins_current unless named: holders are paid USDC only in coins_before]
+while read -r name witness seed main; do
+  args=(--main="${main:-coins_current}" --max-steps=30 --seed="$seed" --n-threads=1 --out-itf="$tmp/$name.itf.json")
   if [ "$witness" != "-" ]; then args+=(--max-samples=20000 --invariant="$witness"); else args+=(--max-samples=1); fi
   quint run "${args[@]}" coins.qnt > "$tmp/$name.log" 2>&1 || true
   # strip colour codes: a terminal that forces colour (FORCE_COLOR) puts them before the verdict
@@ -27,8 +27,9 @@ bounty_buys_trading  witness_never_a_bounty_buys_a_trading_coin   0x6102
 snipe                witness_never_a_snipe                        0x6103
 graduation           witness_never_a_graduation                   0x6104
 pool_trade           witness_never_a_pool_trade                   0x6105
-holders_paid         witness_never_holders_paid                   0x6106
-holder_claims        witness_never_a_holder_claims                0x6107
+holders_paid         witness_never_holders_paid                   0x6106  coins_before
+holder_claims        witness_never_a_holder_claims                0x6107  coins_before
+fetch_buys           witness_never_a_fetch_buys                   0x6113
 unstake_withdrawn    witness_never_an_unstake_withdrawn           0x6108
 failed_paid_call     witness_never_a_failed_paid_call             0x6109
 bounty_refunded      witness_never_a_bounty_refunded              0x610a
