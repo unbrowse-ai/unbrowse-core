@@ -57,7 +57,10 @@ const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 // page's framework mounts only on a DOM that is one, and the hand-built shim is not. Optional: without either the shim
 // runs. The fallback is what keeps a wipe of the temporary directory from quietly changing how every page boots.
 let HD = null;
-const domPaths = [process.env.UNBROWSE_DOM_MODULE, ((process.env.HOME || '') + '/.unbrowse/dom/node_modules/happy-dom')].filter(Boolean);
+// `shim` is how a caller asks for the hand-built shim even where a DOM is installed: the unit tests are written against
+// it (its canvas has a WebGL answer, a DOM library's does not), and a bank run may want the same.
+const shimOnly = process.env.UNBROWSE_DOM_MODULE === 'shim';
+const domPaths = shimOnly ? [] : [process.env.UNBROWSE_DOM_MODULE, ((process.env.HOME || '') + '/.unbrowse/dom/node_modules/happy-dom')].filter(Boolean);
 for (const path of domPaths) {
   try { HD = require(path); break; }
   catch (e) {
@@ -296,20 +299,28 @@ const loadModule = async (abs, src) => {
     // A module the route does not carry is asked of the site. When that answer is not a file, the specifier and the
     // base that resolved to it are the only way to tell a stale carried page from a wrong resolution.
     if (process.env.UNBROWSE_SIGN_DEBUG) {
-      try { process.stderr.write('[module] ' + String(specifier) + ' from ' + String(base) + (carried.has(String(base)) ? ' [carried]' : ' [asked]') + ' -> ' + dep + (held != null ? ' (carried)' : ' (asked)') + '\n'); } catch (e) {}
+      try {
+        const pb = carried.get(String(base));
+        process.stderr.write('[module] ' + String(specifier) + ' from ' + String(base) + (pb != null ? ' [carried]' : ' [asked]') + ' -> ' + dep + (held != null ? ' (carried)' : ' (asked)') + '\n');
+      } catch (e) {}
     }
     const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
     if (!r || !r.status) throw new Error('import: ' + dep);
     return loadModule(dep, r.body);
   };
+  // A specifier is resolved against the module that declared it. `link` and `importModuleDynamically` both say which
+  // module that is (the referencing module); the captured `abs` is the module being loaded, which is the same thing
+  // only while one module links at a time. Etsy's ESM graph asked for a chunk under a sibling's path because a
+  // concurrently linking module's specifier was resolved against this one.
+  const referrer = (r) => (r && r.identifier) || abs;
   const mod = new vm.SourceTextModule(src, {
     identifier: abs,
     context: g,
     initializeImportMeta: (meta) => { meta.url = abs; },
-    importModuleDynamically: async (specifier) => heldModule(specifier, abs),
+    importModuleDynamically: async (specifier, r) => heldModule(specifier, referrer(r)),
   });
   moduleCache.set(abs, mod);
-  await mod.link((specifier) => heldModule(specifier, abs));
+  await mod.link((specifier, r) => heldModule(specifier, referrer(r)));
   await mod.evaluate();
   arm();
   return mod;
@@ -716,6 +727,14 @@ if (HD) {
     // The DOM only: this harness runs the page's scripts itself, so happy-dom must not evaluate or fetch any.
     const w = new HD.Window({ url: spec.pageUrl, settings: { enableJavaScriptEvaluation: false, disableJavaScriptFileLoading: true, disableCSSFileLoading: true } });
     w.document.write(spec.html || '');
+    if (process.env.UNBROWSE_SIGN_DEBUG) {
+      // A page that empties its own document takes the markup away from every script that comes after it; the count is
+      // what tells that apart from a page that never got the markup.
+      try {
+        const b = () => (w.document.body && w.document.body.children && w.document.body.children.length) || 0;
+        process.stderr.write('[doc] wrote html, body=' + b() + '\n');
+      } catch (e) {}
+    }
     w.fetch = g.fetch;
     w.XMLHttpRequest = g.XMLHttpRequest;
     const nav = w.navigator;
@@ -732,6 +751,13 @@ if (HD) {
     // page's scripts and bare globals then share one global object, as in a browser.
     for (const k of Object.keys(g)) {
       if (!(k in w)) { try { w[k] = g[k]; } catch (e) {} }
+    }
+    // A DOM library's observers are registered and never fire: no visibility change, no intersection, ever. A page that
+    // renders on intersection — islands, a lazy list, a results card below the fold — then never renders, and its data
+    // layer never fetches (Etsy's search hydrates every island on an IntersectionObserver). This sandbox's page is
+    // visible, focused and scrolled, so the harness's observers, which answer, go on the real window.
+    for (const k of ['IntersectionObserver', 'ResizeObserver', 'MutationObserver', 'PerformanceObserver']) {
+      if (g[k]) { try { w[k] = g[k]; } catch (e) {} }
     }
     w.crypto = g.crypto; w.Buffer = g.Buffer; w.console = g.console;
     // happy-dom is the DOM here, never a second loader. Its own script loader starts a fetch for every script the
@@ -1087,6 +1113,26 @@ const backstop = setTimeout(done, spec.settleMs + 64000);
       };
     }
   } catch (e) {}
+  // A consent manager registers the page's callbacks on `ready(fn)` and runs them when its own third-party bundle
+  // answers, usually through an iframe this sandbox has no channel to. The queue then waits forever, and a data layer
+  // that only fetches once consent is up never fetches (Etsy's search: one callback queued, none run). Running them is
+  // what `ready` means — the CMP is up — not a grant: the consent reported beside it is still the walk's own, and
+  // nothing optional is set. A callback the page cannot take is swallowed, never counted as the page's error.
+  const drainGates = () => {
+    for (const k of Object.keys(g)) {
+      if (!/consent|tcf|gpp|cmp|funding|airgap/i.test(k)) continue;
+      let gate; try { gate = g[k]; } catch (e) { continue; }
+      if (!gate || typeof gate.ready !== 'function') continue;
+      let q; try { q = gate.readyQueue || gate.queue || gate.waiting; } catch (e) { continue; }
+      if (!Array.isArray(q) || !q.length) continue;
+      const waiting = q.splice(0, q.length);
+      for (const f of waiting) { try { f(); } catch (e) { if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[gate] ' + k + ' callback threw: ' + String((e && e.message) || e) + '\n'); } catch (_) {} } } }
+      if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[gate] ran ' + waiting.length + ' callback(s) queued on ' + k + '\n'); } catch (e) {} }
+    }
+  };
+  drainGates();
+  setTimeout(drainGates, 50);
+  setTimeout(drainGates, 400);
   // What the page is waiting on, when the caller asks: a bounded summary of its own state, for a gate that is not a
   // missing API but a flag, a root, or a consent string.
   if (process.env.UNBROWSE_SIGN_DEBUG) {
@@ -1129,6 +1175,23 @@ const backstop = setTimeout(done, spec.settleMs + 64000);
 })();
 
 "#;
+
+/// The DOM module a sandbox child should load. Resolved here, in the node's environment, because the child's own HOME
+/// may be a scratch one (the bank runs the node with its home in a temporary directory, and a child looking for
+/// `$HOME/.unbrowse/dom` there finds nothing and silently boots on the shim).
+pub(crate) fn dom_module() -> Option<String> {
+    let mut paths: Vec<String> = Vec::new();
+    if let Ok(p) = std::env::var("UNBROWSE_DOM_MODULE") {
+        if !p.trim().is_empty() {
+            paths.push(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        paths.push(format!("{home}/.unbrowse/dom/node_modules/happy-dom"));
+        paths.push(format!("{home}/.local/share/unbrowse/dom/node_modules/happy-dom"));
+    }
+    paths.into_iter().find(|p| std::path::Path::new(p).is_dir())
+}
 
 pub(crate) fn runtime() -> Option<String> {
     std::env::var("SIGNING_PROGRAM").ok().filter(|p| !p.trim().is_empty()).or_else(|| {
@@ -1310,6 +1373,7 @@ pub fn run_program(program: &str, ctx: &serde_json::Value, fingerprint: &serde_j
         let out_path = dir.join("out.json");
         let stdout = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(&runtime);
+        if let Some(dom) = dom_module() { cmd.env("UNBROWSE_DOM_MODULE", dom); }
         cmd.arg(dir.join("harness.js"))
             .arg(dir.join("program.js"))
             .arg(dir.join("spec.json"))
@@ -1457,6 +1521,7 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
         if program.rsplit(['/', '\\']).next().is_some_and(|p| p.eq_ignore_ascii_case("node") || p.eq_ignore_ascii_case("node.exe")) {
             cmd.arg("--experimental-vm-modules");
         }
+        if let Some(dom) = dom_module() { cmd.env("UNBROWSE_DOM_MODULE", dom); }
         cmd.arg(dir.join("harness.js"))
             .arg(dir.join("spec.json"))
             .arg(dir.join("scripts.json"))
@@ -1467,7 +1532,7 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
         // The unit tests exercise the hand-built shim: a DOM module in the environment (the bank's, a developer's)
         // would change the page they were written against. The child never sees it; the bank's node is its own process.
         #[cfg(test)]
-        cmd.env_remove("UNBROWSE_DOM_MODULE");
+        cmd.env("UNBROWSE_DOM_MODULE", "shim");
         let mut child = cmd.spawn().ok()?;
         let boot_started = std::time::Instant::now();
         // The clock starts when the harness says it is running: a cold or loaded runtime is not the page's silence.
