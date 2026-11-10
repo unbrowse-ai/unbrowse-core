@@ -1,5 +1,11 @@
 # Payments and UNB
 
+> **Status, 11 November 2026.** This page describes the contracts and node as they are built and deployed: the
+> five-way fee split, the entry bond and the route pool. A route-coin design is proposed to replace that economy
+> (unbrowse-papers PR 105; modelled in Quint in [`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)).
+> It is not adopted and nothing here implements it. `papers/` in this repository is a copy of the papers as merged, so
+> it changes only when that PR merges.
+
 Agents pay for routes in dollars (USDC, a dollar stablecoin), never in UNB. UNB is a fixed-supply token with three jobs
 in the papers: the bond a wallet that lists routes owes, the currency bounties pay builders in, and what a share of
 every fee buys and burns. Paying for use in dollars and for growth in UNB is the subject of
