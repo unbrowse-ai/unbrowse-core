@@ -205,6 +205,8 @@ pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), intent: &s
         crate::inflight::Settled::Waiting(s) => return Err(format!("posting this stake ({:#x}) isn't mined yet, so nothing more was sent: the node looks at it again each pass", s.tx)),
         crate::inflight::Settled::Landed(_, receipt) => receipt,
         crate::inflight::Settled::Clear => {
+            // A post must not go twice: where it can't be signed, nothing is sent for it, its allowance included.
+            crate::rpc::once_allowed()?;
             approve(&p, &d, b, d.unb, me, units).await?;
             let bt = Bounties::new(b, &p);
             let call = bt.post(intent.to_string(), units);

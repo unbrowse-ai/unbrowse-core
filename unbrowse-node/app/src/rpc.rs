@@ -432,6 +432,12 @@ pub fn second_rpc_state_of(here: bool, second: Result<bool, String>) -> (&'stati
     }
 }
 
+/// Whether a write that must not go twice may be signed on this chain now (`may_write` for `Signs::Once`): asked
+/// before anything that prepares one (its allowance), so nothing is sent for a write that would then be refused.
+pub fn once_allowed() -> Result<(), String> {
+    may_write(chain_is_here(), second_url()?.is_some(), Signs::Once)
+}
+
 /// The rule for where the node signs, on plain values: a chain on this machine (`here`) is the owner's own; on one
 /// reached over the network a write that must not go twice needs a second RPC named (`second`), and an ordinary one
 /// doesn't.
