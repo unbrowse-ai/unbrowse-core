@@ -965,7 +965,16 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
     let walked = trace;
     // An asset is never where a value comes from, and a page's scripts can run to megabytes: the graph is built
     // without them.
-    let lean = Trace { exchanges: trace.exchanges.iter().filter(|e| !e.is_asset() || (e.method == picked.method && e.url == picked.url)).cloned().collect(), inputs: trace.inputs.clone() };
+    let mut lean = Trace { exchanges: trace.exchanges.iter().filter(|e| !e.is_asset() || (e.method == picked.method && e.url == picked.url)).cloned().collect(), inputs: trace.inputs.clone() };
+    // The values the page's address carries into its own calls (`/search/climate` -> `?query=climate`) are the
+    // caller's: the walk reached the page by the address, not by typing, and the same rule that names a path piece
+    // for the decision names it for the route. A typed value already in the walk is left as it is.
+    for (name, value) in path_inputs(root, what, &lean).0 {
+        if lean.inputs.iter().any(|i| i.value == value || (i.name == name && i.value != value)) {
+            continue;
+        }
+        lean.inputs.push(Input::new(&name, &value));
+    }
     let trace = &lean;
     let (target, readings) = first_of_repeats(trace, &picked);
     let mut graph = unbrowse_learn::build(std::slice::from_ref(trace), |e| {
@@ -4293,6 +4302,25 @@ mod tests {
         assert!(seen > 0, "the route sent no placeholder, so this test held nothing: {:?}", route.graph.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
         assert!(unproduced.is_empty(), "a placeholder no input fills: {unproduced:?} (inputs {:?})", route.inputs);
         assert!(route.inputs.iter().any(|i| i.name == "q"), "the search is an input: {:?}", route.inputs);
+    }
+
+    /// A page reached by its address (`/search/lamp`) hands that value to its own call (`?query=lamp`): the value is
+    /// the caller's, so the route asks for it instead of freezing the walk's. Without this a search page opened by
+    /// URL can never answer another search.
+    #[test]
+    fn a_path_value_the_page_hands_to_its_call_is_an_input() {
+        let root = "https://shop.example/search/lamp";
+        let page = walked("GET", root, "<html><body>a shop</body></html>", true);
+        let api = walked("GET", "https://shop.example/api/search?query=lamp", r#"{"results":[{"id":"p1","name":"Lamp","description":"a bright desk lamp with a warm shade"}]}"#, false);
+        let trace = Trace { exchanges: vec![page, api], inputs: walk_inputs(root, &[]) };
+        let route = route_of(&trace, 1, "search the shop for lamps", root, true, &[], &[]).unwrap();
+        assert!(route.inputs.iter().any(|i| i.default.as_deref() == Some("lamp")), "the path value is an input: {:?}", route.inputs);
+        let step = route.graph.steps.last().unwrap();
+        assert!(
+            step.fields.iter().any(|f| matches!(&f.class, unbrowse_learn::graph::Class::Input { name, .. } if name == "search")),
+            "the call asks for the path's value: {:?}",
+            step.fields
+        );
     }
 
     fn walked(method: &str, url: &str, body: &str, doc: bool) -> Exchange {
