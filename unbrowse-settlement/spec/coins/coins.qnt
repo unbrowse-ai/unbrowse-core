@@ -16,7 +16,7 @@
  * (`rank.counted-stake`; identity weight from paid records and ERC-8004 reputation, collateralised stake, and the
  * time-weighted market cap, S = √(Q·M)); seeding is ordinary client behaviour, not a rule (Lewis, 9 Nov 2026).
  *
- * Two more modules try Lewis's bounty proposals of 9 Nov 2026: BOUNTY_LOCK_ON_USE and BOUNTY_DEV_BUY.
+ * One more module tries Lewis's bounty proposal of 9 Nov 2026: BOUNTY_DEV_BUY.
  *
  * The attacker owns three wallets, A1, A2 and A3 (one controller, three ERC-8004 identities, R1.14). Its moves: dust
  * buys, launches and bounties; posting a bounty and listing the entry it approves; copying a body (exact or near);
@@ -49,12 +49,9 @@ module coins {
   const DEV_BUY_DEFAULT: bool
   /// `open.coin-fraud`: a proof of equivocation ends the listing; false is `fraud.none`.
   const FRAUD_PROOFS: bool
-  /// PROPOSAL (Lewis, 9 Nov 2026, finding 9): once the poster's own paid call on a listed entry of its site passes, its
-  /// bounty can't be withdrawn, only confirmed or left.
-  const BOUNTY_LOCK_ON_USE: bool
   /// PROPOSAL (Lewis, 9 Nov 2026: "can bounty be dev buy level? -sorta like a credit based"): while an open bounty names
   /// a site, its entries' coins launch only through it, as a tax-free first buy at the curve's floor; a bounty for a
-  /// coin that already trades buys at market in slices over rank_price_window.
+  /// coin that already trades buys at market (Lewis dropped the slicing on 9 Nov 2026).
   const BOUNTY_DEV_BUY: bool
 
   // ───────────────────────────────────────────── parameters (protocol/params.toml, values as proposed)
@@ -103,8 +100,6 @@ module coins {
   pure val DEV_BUY_SHARE = 100
   /// A bounty's deadline, which its poster names (R6.3 sets no value): three days here.
   pure val BOUNTY_WINDOW = 4320
-  /// BOUNTY_DEV_BUY: a bounty for a trading coin buys in this many equal slices, one every rank_price_window / slices.
-  pure val BOUNTY_SLICES = 6
   /// Prices are scaled by this in the time-weighted price.
   pure val PS = 1000000000
   /// A stake whose sale would return at most this much UNB (2 units, 20,000 UNB) is dust (`dust_stake_never_takes_the_holders_pot`).
@@ -165,6 +160,9 @@ module coins {
     curveUnb: int, curveCoins: int,
     graduated: bool, poolUnb: int, poolCoins: int, k0: int, feeUnb: int, feeCoins: int, dustCoins: int,
     snaps: List[Snap],
+    // The lister's own launch (Lewis, 9 Nov 2026): whether it opted in to bounties, the coins it bought, what it paid,
+    // and how many of those coins a bounty may still buy at that cost.
+    optIn: bool, launchCoins: int, launchCost: int, launchLeft: int,
   }
   /// A lot of staked coins: when it was staked (for `rank.stake_age`) and the epoch it earns from (R6.7).
   type Lot = { n: int, since: int, earnFrom: int }
@@ -175,13 +173,9 @@ module coins {
   type Standing = { checked: bool, latestPassed: bool, paid: bool, lastPassAt: int, lastCountedAt: int }
   /// One counted paid batch in a wallet's record: when, on which route, how many lines, the USDC paid, and the entry's
   /// lister (the rank weight counts only USDC paid on other wallets' entries).
-  type LineRec = { t: int, route: str, n: int, usdc: int, lister: str }
-  /// A bounty: "open", "buying" (BOUNTY_DEV_BUY: confirmed for a trading coin, buying in slices), "approved" (spent)
-  /// or "refunded". `spent` is the UNB its buys have used; `slicesLeft` and `nextAt` drive the sliced buy.
-  type Bounty = {
-    poster: str, site: str, amount: int, postedAt: int, deadline: int, state: str, entry: str,
-    spent: int, slicesLeft: int, nextAt: int,
-  }
+  type LineRec = { t: int, route: str, entry: str, n: int, usdc: int, lister: str }
+  /// A bounty: "open", "approved" (confirmed early), "released" (released by use at its deadline) or "refunded".
+  type Bounty = { poster: str, site: str, amount: int, postedAt: int, deadline: int, state: str, entry: str }
   type World = {
     time: int,
     unb: str -> int,
@@ -198,6 +192,8 @@ module coins {
     seeding: Set[(str, str)],
     // ERC-8004 feedback (Arc's ReputationRegistry): by writer, the score (0 to 100) it gave each wallet it rated.
     feedback: str -> (str -> int),
+    // By entry, the USDC its paid calls paid its coin's holders, and when (the rank's use factor).
+    holderPaid: str -> List[{ t: int, usdc: int }],
   }
 
   /// What went wrong, as it happened; each is the breach of the invariant named next to it.
@@ -208,8 +204,11 @@ module coins {
     copyLaunched: bool,         // an_exact_copy_never_launches_a_second_coin
     refundAfterUse: bool,       // a_bounty_whose_poster_used_the_route_pays_out
     refundAfterOwnUse: bool,    // a_bounty_its_poster_called_is_never_withdrawn
+    steered: bool,              // wash_calls_never_steer_a_bounty
+    costAboveMarket: bool,      // a_bounty_never_pays_a_lister_above_market
     selfCheck: bool,            // a_check_comes_from_another_controller
     dustPot: bool,              // dust_stake_never_takes_the_holders_pot
+    paidAboveSize: bool,        // a_stake_earns_in_proportion_to_its_size
     exitAhead: bool,            // no_exit_ahead_of_a_known_break
     snipeUntaxed: bool,         // a_snipe_pays_its_tax
     saleRaisedRank: bool,       // a_sale_never_raises_rank
@@ -361,47 +360,70 @@ module coins {
     val st = stOf(w, e, x)
     if (st.checked and st.latestPassed) agedOf(posOf(w, coinKey(e), x), w.time) else 0
   }
-  /// What selling `n` coins now would return before fees, in thousandths of a UNB unit (10 UNB): the curve's quote
-  /// capped at its real UNB, or the pool's.
-  def redeemMilli(c: Coin, n: int): int =
+  /// What `n` coins would return if every one of the `u` coins that aren't staked were sold first, before fees, in
+  /// thousandths of a UNB unit (10 UNB): the last-out value (Lewis, 9 Nov 2026, F14's fix). Capital that isn't staked
+  /// adds no collateral to anyone.
+  def redeemLastMilli(c: Coin, u: int, n: int): int =
     if (n <= 0 or not(c.launched)) 0
-    else if (c.graduated) c.poolUnb * n * 1000 / (c.poolCoins + n)
-    else min((c.curveUnb + route_coin_virtual_unb) * n * 1000 / (c.curveCoins + VC + n), c.curveUnb * 1000)
-  /// Collateral (Lewis, 9 Nov 2026: "collateral for staking drops as with market cap"): `n` coins at the coin's
-  /// time-weighted price, capped at what selling them now would return (`open.rank-twap-cap`), in thousandths of a UNB
-  /// unit. A sale takes UNB out of the curve, so the cap falls at once; the time-weighted price follows over the window.
-  def collateral(c: Coin, now: int, n: int): int = if (n <= 0) 0 else min(n * twap(c, now) * 1000 / PS, redeemMilli(c, n))
+    else if (c.graduated) {
+      val first = c.poolUnb * u / (c.poolCoins + u)
+      c.poolUnb * (u + n) * 1000 / (c.poolCoins + u + n) - first * 1000
+    } else {
+      val ur = c.curveUnb + route_coin_virtual_unb
+      val cr = c.curveCoins + VC
+      val first = min(ur * u * 1000 / (cr + u), c.curveUnb * 1000)
+      min(ur * (u + n) * 1000 / (cr + u + n), c.curveUnb * 1000) - first
+    }
+  /// Every staked coin of `k` (counted or not).
+  def totalStaked(w: World, k: str): int = WALLETS.fold(0, (a, x) => a + staked(posOf(w, k, x)))
+  /// Collateral: `n` counted coins at the lower of the time-weighted price and their last-out value
+  /// (`open.rank-twap-cap`, Lewis's F14 fix), in thousandths of a UNB unit.
+  def collateralLast(w: World, k: str, n: int): int = {
+    val c = w.coins.get(k)
+    val u = max(0, circulating(c) - totalStaked(w, k))
+    if (n <= 0) 0 else min(n * twap(c, w.time) * 1000 / PS, redeemLastMilli(c, u, n))
+  }
   /// The entry's counted stake, all identities.
   def countedTotal(w: World, e: str): int = WALLETS.fold(0, (a, x) => a + countedStake(w, e, x))
-  /// The weighted collateral Q (Lewis, 9 Nov 2026): (Σ_i √(v_i·w_i))² / Σ_i w_i over identities `groups`, where v_i is
-  /// identity i's share of the counted stake's collateral and w_i its weight. By Cauchy-Schwarz Q is at most the
-  /// collateral, so neither splitting stake nor moving weight raises it past the money behind it. An identity's weight
-  /// counts on an entry only while it has counted stake there. An ended listing has none.
-  def weightedCollateralBy(w: World, e: str, groups: Set[Set[str]]): int = {
-    val c = coinOf(w, e)
-    val n = countedTotal(w, e)
-    if (not(w.entries.get(e).live) or not(c.launched) or n == 0) 0
-    else {
-      val v = collateral(c, w.time, n)
-      val vals = groups.map(grp => (
-        grp.fold(0, (a, x) => a + countedStake(w, e, x)) * v / n,
-        grp.fold(0, (a, x) => if (countedStake(w, e, x) > 0) a + weightOf(w, x) else a)))
-      val root = vals.fold(0, (a, t) => a + isqrt(t._1 * t._2))
-      val den = vals.filter(t => t._1 > 0).fold(0, (a, t) => a + t._2)
-      if (den == 0) 0 else root * root / den
-    }
+  /// `m`: the mean paid record of every wallet that has one (at least 1).
+  def meanPaid(w: World): int = {
+    val t = WALLETS.fold({ s: 0, n: 0 }, (a, x) => { val p = paidOf(w, x); if (p > 0) { s: a.s + p, n: a.n + 1 } else a })
+    if (t.n == 0) 1 else max(1, t.s / t.n)
   }
+  /// The USDC entry `e`'s paid calls paid its coin's holders over the price window.
+  def holderPaidOf(w: World, e: str): int =
+    w.holderPaid.get(e).foldl(0, (a, h) => if (h.t + rank_price_window > w.time) a + h.usdc else a)
   /// Coins outside the curve and the pool.
   def circulating(c: Coin): int = if (c.launched) route_coin_supply - c.curveCoins - c.poolCoins - c.feeCoins else 0
   /// The coin's time-weighted market cap: circulating coins at the time-weighted price, in thousandths of a UNB unit.
   def marketCap(c: Coin, now: int): int = if (c.launched) circulating(c) * twap(c, now) * 1000 / PS else 0
-  /// `rank.security` as Lewis set it on 9 Nov 2026 ("rank weight + market cap and collaterized stake"): the geometric
-  /// mean of the weighted collateral Q and the time-weighted market cap M, S = √(Q·M). It is the simplest gradient
-  /// that needs all three: no weight, no collateral or no market gives no rank; it is of degree 1 in capital, so
-  /// doubling every holding doubles S rather than squaring it; and it inherits Q's properties (splitting can't raise
-  /// it, weight can't buy past collateral) because M doesn't depend on who holds what.
-  def securityBy(w: World, e: str, groups: Set[Set[str]]): int =
-    isqrt(weightedCollateralBy(w, e, groups) * marketCap(coinOf(w, e), w.time))
+  /// Q, the weighted collateral with R8.1's concentration term (Lewis, 9 Nov 2026, F12 and F13's fix):
+  /// Q = (Σ_i √(v_i · w_i/(w_i + m)))² over identities `groups` holding counted stake, where v_i is identity i's share
+  /// of the counted stake's collateral, w_i its weight and m the network's mean paid record.
+  def weightedCollateralBy(w: World, e: str, groups: Set[Set[str]]): int = {
+    val c = coinOf(w, e)
+    val n = groups.fold(0, (a, g) => a + g.fold(0, (b, x) => b + countedStake(w, e, x)))
+    if (not(w.entries.get(e).live) or not(c.launched) or n == 0) 0
+    else {
+      val v = collateralLast(w, coinKey(e), n)
+      val m = meanPaid(w)
+      val root = groups.fold(0, (a, g) => {
+        val vg = g.fold(0, (b, x) => b + countedStake(w, e, x)) * v / n
+        val wg = g.fold(0, (b, x) => if (countedStake(w, e, x) > 0) b + weightOf(w, x) else b)
+        a + isqrt(vg * wg / (wg + m))
+      })
+      root * root
+    }
+  }
+  /// `rank.security` as Lewis set it on 9 Nov 2026: S = √(Q·M) · p/(p + m_p). M is the time-weighted market cap; p is
+  /// what the entry paid its holders over the price window, and m_p the mean of that over the entries for the same
+  /// route that paid any. A route that pays its holders nothing (a broken one, within one window) has no rank.
+  def securityBy(w: World, e: str, groups: Set[Set[str]]): int = {
+    val p = holderPaidOf(w, e)
+    val peers = CONTENTS.filter(x => routeOf(x) == routeOf(e) and holderPaidOf(w, x) > 0)
+    val mp = if (peers.size() == 0) 1 else peers.fold(0, (a, x) => a + holderPaidOf(w, x)) / peers.size()
+    if (p == 0) 0 else isqrt(weightedCollateralBy(w, e, groups) * marketCap(coinOf(w, e), w.time)) * p / (p + mp)
+  }
   /// The rank: each wallet its own identity (R1.14).
   def security(w: World, e: str): int = securityBy(w, e, WALLETS.map(x => Set(x)))
   /// The same stake if the attacker's wallets that hold it were one identity, with their weights added.
@@ -413,7 +435,7 @@ module coins {
     ATTACKERS.fold(0, (a, x) => a + w.unb.get(x) + KEYS.fold(0, (b, k) => b + posOf(w, k, x).owedUnb))
     + KEYS.fold(0, (a, k) => a + sellValue(w.coins.get(k), ATTACKERS.fold(0, (b, x) => b + coinsOf(w, k, x))))
     + w.bounties.foldl(0, (a, b) => if (not(ATTACKERS.contains(b.poster))) a
-        else if (b.state == "open") a + b.amount else if (b.state == "buying") a + b.amount - b.spent else a)
+        else if (b.state == "open") a + b.amount else a)
   def attackerUsdc(w: World): int = ATTACKERS.fold(0, (a, x) => a + w.usdc.get(x) + KEYS.fold(0, (b, k) => b + posOf(w, k, x).owedUsdc))
 
   // ───────────────────────────────────────────── state changes, shared by the actions
@@ -453,20 +475,24 @@ module coins {
       out: o.out }
   }
 
-  type Dist = { w: World, paid: Set[(str, int)], none: bool }
-  /// `coin.split`, `coin.claims`: the holders' part, pro rata to earning stake through a running sum (rounding dust
-  /// stays in the stakes contract). With nothing earning, `none`, and the caller pays the lister.
+  type Dist = { w: World, paid: Set[(str, int)], none: bool, toHolders: int }
+  /// `coin.split` with F6's fix (Lewis, 9 Nov 2026): of the holders' part, holders get part × (staked, checked, earning
+  /// coins ÷ circulating coins), pro rata to earning stake through a running sum (rounding dust stays in the stakes
+  /// contract); the lister keeps the rest. A coin earns its holders R ÷ circulating per staked coin, however few stake.
+  /// With nothing earning, `none`, and the caller pays the lister all of it.
   def distribute(w: World, k: str, amount: int): Dist = {
     val e = earningTotal(w, k)
-    if (e == 0 or amount == 0) { w: w, paid: Set(), none: e == 0 }
+    val circ = max(e, circulating(w.coins.get(k)))
+    val toHolders = if (circ == 0) 0 else amount * e / circ
+    if (e == 0 or toHolders == 0) { w: w, paid: Set(), none: true, toHolders: 0 }
     else {
-      val shares = WALLETS.map(x => (x, amount * earningOf(w, x, k) / e)).filter(t => t._2 > 0)
+      val shares = WALLETS.map(x => (x, toHolders * earningOf(w, x, k) / e)).filter(t => t._2 > 0)
       val total = shares.fold(0, (a, t) => a + t._2)
       { w: { ...w,
-          usdc: w.usdc.setBy("stakes", x => x + amount),
-          dustUsdc: w.dustUsdc + amount - total,
+          usdc: w.usdc.setBy("stakes", x => x + toHolders),
+          dustUsdc: w.dustUsdc + toHolders - total,
           pos: w.pos.setBy(k, m => shares.fold(m, (mm, t) => mm.setBy(t._1, p => { ...p, owedUsdc: p.owedUsdc + t._2 }))) },
-        paid: shares, none: false }
+        paid: shares, none: false, toHolders: toHolders }
     }
   }
 
@@ -492,8 +518,12 @@ module coins {
       val w1 = { ...w, usdc: w.usdc.setBy(payer, x => x - n * p).setBy("website", x => x + n * site)
         .setBy(server, x => x + n * h).setBy("platform", x => x + n * (q + u)).setBy("burnBuffer", x => x + n * burn)
         .setBy(lister, x => x + n * kc) }
-      val d = if (w1.coins.get(k).launched) distribute(w1, k, n * r) else { w: w1, paid: Set(), none: true }
-      val w2 = if (d.none) { ...d.w, usdc: d.w.usdc.setBy(lister, x => x + n * r) } else d.w
+      val d = if (w1.coins.get(k).launched) distribute(w1, k, n * r) else { w: w1, paid: Set(), none: true, toHolders: 0 }
+      // The lister keeps what the holders don't get (all of it with no earning stake, R6.9).
+      val keep = n * r - d.toHolders
+      val w2 = if (d.none) { ...d.w, usdc: d.w.usdc.setBy(lister, x => x + n * r) }
+               else { ...d.w, usdc: d.w.usdc.setBy(lister, x => x + keep),
+                      holderPaid: d.w.holderPaid.setBy(e, l => l.append({ t: w.time, usdc: d.toHolders })) }
       // R6.8, R4.33: a counted line pays at least the listed price and is served by another identity.
       val counts = server != payer
       val payerNew = counts and not(st.checked)
@@ -501,19 +531,22 @@ module coins {
       val std1 = w2.standing.setBy(e, m => m.set(payer, { ...st, checked: st.checked or counts, latestPassed: true, paid: true, lastPassAt: w.time,
         lastCountedAt: if (counts) w.time else st.lastCountedAt }))
       val std2 = if (listerNew) std1.setBy(e, m => m.setBy(lister, x => { ...x, checked: true })) else std1
-      val recs = if (counts) w2.records.setBy(payer, l => l.append({ t: w.time, route: routeOf(e), n: n, usdc: n * p, lister: lister })) else w2.records
+      val recs = if (counts) w2.records.setBy(payer, l => l.append({ t: w.time, route: routeOf(e), entry: e, n: n, usdc: n * p, lister: lister })) else w2.records
       val dustMoved = d.w.dustUsdc - w1.dustUsdc
       val toAttacker =
-        (if (ATTACKERS.contains(lister)) n * kc + (if (d.none) n * r else 0) else 0)
+        (if (ATTACKERS.contains(lister)) n * kc + (if (d.none) n * r else keep) else 0)
         + (if (ATTACKERS.contains(server)) n * h else 0)
         + d.paid.fold(0, (a, t) => if (ATTACKERS.contains(t._1)) a + t._2 else a)
       { w: { ...w2, standing: std2, records: recs },
         g: { ...s.g,
           splitOff: s.g.splitOff or c + site + h + q + burn != p or kc + u + r != c or burn < 1
-            or (not(d.none) and d.paid.fold(0, (a, t) => a + t._2) + dustMoved != n * r),
+            or (not(d.none) and (d.paid.fold(0, (a, t) => a + t._2) + dustMoved != d.toHolders or keep + d.toHolders != n * r)),
           paidUnchecked: s.g.paidUnchecked or d.paid.exists(t => not(checkedFor(w1, t._1, k)) or earningOf(w1, t._1, k) == 0),
           dustPot: s.g.dustPot or d.paid.exists(t => t._1 != lister and 2 * t._2 >= n * r
             and sellValue(w1.coins.get(k), earningOf(w1, t._1, k)) <= DUST_UNB),
+          // F6's fix: no holder is paid more than its share of circulating supply (plus one unit of rounding).
+          paidAboveSize: s.g.paidAboveSize or d.paid.exists(t =>
+            t._2 > n * r * earningOf(w1, t._1, k) / max(1, circulating(w1.coins.get(k))) + 1),
           selfCheck: s.g.selfCheck or (payerNew and controller(server) == controller(payer))
             or (listerNew and controller(lister) == controller(payer)),
           attackerUsdcFromHonest: s.g.attackerUsdcFromHonest + (if (HONEST.contains(payer)) toAttacker else 0) } }
@@ -525,6 +558,7 @@ module coins {
   pure val NO_COIN: Coin = {
     launched: false, launchedAt: 0, launcher: "", entry: "", curveUnb: 0, curveCoins: 0,
     graduated: false, poolUnb: 0, poolCoins: 0, k0: 0, feeUnb: 0, feeCoins: 0, dustCoins: 0, snaps: [],
+    optIn: false, launchCoins: 0, launchCost: 0, launchLeft: 0,
   }
   pure val NO_POS: Position = { lots: [], unstaking: 0, readyAt: 0, owedUsdc: 0, owedUnb: 0, owedCoins: 0 }
   pure val NO_STANDING: Standing = { checked: false, latestPassed: true, paid: false, lastPassAt: -1, lastCountedAt: -1 }
@@ -534,8 +568,8 @@ module coins {
   }
   pure def listedBy(e: str, x: str, price: int, t: int): Entry = { ...unlisted(e), price: price, lister: x, listers: Set(x), listedAt: t, live: true }
   pure val NO_GHOST: Ghost = {
-    paidUnchecked: false, splitOff: false, lpDrained: false, copyLaunched: false, refundAfterUse: false, refundAfterOwnUse: false,
-    selfCheck: false, dustPot: false, exitAhead: false, snipeUntaxed: false, saleRaisedRank: false, brokenFellOnSale: false,
+    paidUnchecked: false, splitOff: false, lpDrained: false, copyLaunched: false, refundAfterUse: false, refundAfterOwnUse: false, steered: false, costAboveMarket: false,
+    selfCheck: false, dustPot: false, paidAboveSize: false, exitAhead: false, snipeUntaxed: false, saleRaisedRank: false, brokenFellOnSale: false,
     honestTraded: false, attackerUsdcFromHonest: 0, attackerGrantUnb: 0,
   }
   pure val NO_ACT: Act = { kind: "init", who: "", entry: "", key: "", n: 0, ok: true, note: "" }
@@ -568,6 +602,7 @@ module coins {
     dustUnb: 0,
     seeding: Set(),
     feedback: WALLETS.mapBy(_ => Map()),
+    holderPaid: CONTENTS.mapBy(_ => []),
   }
 
   action init = all {
@@ -604,6 +639,7 @@ module coins {
   action launchOwn = {
     nondet e = CONTENTS.oneOf()
     nondet gross = BUYS.oneOf()
+    nondet optIn = Set(true, false).oneOf()
     val en = world.entries.get(e)
     val x = en.lister
     val k = coinKey(e)
@@ -612,9 +648,9 @@ module coins {
     all {
       x != "", en.live, not(world.coins.get(k).launched), world.unb.get(x) >= gross, quoteOk(b.q, gross),
       not(bountyHolds(world, routeOf(e))),
-      world' = b.w,
+      world' = { ...b.w, coins: b.w.coins.setBy(k, c => { ...c, optIn: optIn, launchCoins: b.q.out, launchCost: b.q.used, launchLeft: b.q.out }) },
       ghost' = { ...ghost, copyLaunched: ghost.copyLaunched or x != en.lister },
-      last' = { ...NO_ACT, kind: "launch", who: x, entry: e, key: k, n: b.q.out, ok: true, note: "own" },
+      last' = { ...NO_ACT, kind: "launch", who: x, entry: e, key: k, n: b.q.out, ok: optIn, note: "own" },
     }
   }
 
@@ -856,70 +892,78 @@ module coins {
       unchangedGhost({ ...world,
         unb: world.unb.setBy(x, v => v - amount).setBy("bounties", v => v + amount),
         bounties: world.bounties.append({ poster: x, site: site, amount: amount, postedAt: world.time,
-                                          deadline: world.time + BOUNTY_WINDOW, state: "open", entry: "",
-                                          spent: 0, slicesLeft: 0, nextAt: 0 }) },
+                                          deadline: world.time + BOUNTY_WINDOW, state: "open", entry: "" }) },
         { ...NO_ACT, kind: "post", who: x, key: site, n: amount }),
     }
   }
 
-  type Buy = { w: World, got: int, used: int, ok: bool, how: str }
-  /// One buy of `amount` from bounty `i` for entry `e`: it launches the coin (tax free, at the floor) or buys on the
-  /// curve (paying any snipe tax) or in the pool; bounty_lister_share of the coins are staked for the entry's lister
-  /// and the rest for the poster.
+  type Buy = { w: World, got: int, used: int, ok: bool, how: str, fromLister: int, costAbove: bool }
+  /// One buy of `amount` from bounty `i` for entry `e`. If the entry's lister launched its coin itself and opted in to
+  /// bounties at launch (Lewis, 9 Nov 2026: "the bounty first buys the launch coins but only if they opt in to bounty at
+  /// launch"), the bounty first buys the launch coins the lister still holds, at the lister's cost per coin. The rest
+  /// launches the coin (tax free, at the floor) or buys on the curve (paying any snipe tax) or in the pool.
+  /// bounty_lister_share of all the coins are staked for the lister and the rest for the poster.
   def bountyBuy(w: World, i: int, e: str, amount: int): Buy = {
     val b = w.bounties[i]
     val en = w.entries.get(e)
     val k = coinKey(e)
     val c = w.coins.get(k)
-    val how = if (not(c.launched)) "launch" else if (c.graduated) "pool" else "curve"
-    val w0 = if (how == "launch") openCoin(w, e, "bounties") else w
-    val tax = if (how == "curve") snipeTax(c, w.time) else 0
-    val cb = curveBuy(w0, "bounties", "bounties", k, amount, tax)
-    val pb = poolBuy(w, "bounties", "bounties", k, amount)
-    val got = if (how == "pool") pb.out else cb.q.out
-    val used = if (how == "pool") amount else cb.q.used
-    val w1 = if (how == "pool") pb.w else cb.w
+    val optedIn = c.launched and c.optIn and c.launcher == en.lister and c.launchLeft > 0
+    val avail = if (optedIn) min(c.launchLeft, w.bal.get(k).get(en.lister)) else 0
+    val fullCost = if (avail > 0) cdiv(c.launchCost * avail, c.launchCoins) else 0
+    val take = if (avail == 0) 0 else if (amount >= fullCost) avail else avail * amount / fullCost
+    val takeCost = if (take == 0) 0 else min(amount, cdiv(c.launchCost * take, c.launchCoins))
+    val wT = { ...w,
+      unb: w.unb.setBy("bounties", v => v - takeCost).setBy(en.lister, v => v + takeCost),
+      bal: w.bal.setBy(k, m => m.setBy(en.lister, v => v - take).setBy("bounties", v => v + take)),
+      coins: w.coins.setBy(k, cc => { ...cc, launchLeft: cc.launchLeft - take }) }
+    val rest = amount - takeCost
+    val c2 = wT.coins.get(k)
+    val how = if (not(c2.launched)) "launch" else if (c2.graduated) "pool" else "curve"
+    val w0 = if (how == "launch") openCoin(wT, e, "bounties") else wT
+    val tax = if (how == "curve") snipeTax(c2, w.time) else 0
+    val cb = curveBuy(w0, "bounties", "bounties", k, rest, tax)
+    val pb = poolBuy(wT, "bounties", "bounties", k, rest)
+    val marketOk = rest == 0 or (not(isReady(c2)) and (if (how == "pool") pb.out > 0 else quoteOk(cb.q, rest)))
+    val got0 = if (rest == 0) 0 else if (how == "pool") pb.out else cb.q.out
+    val used0 = if (rest == 0) 0 else if (how == "pool") rest else cb.q.used
+    val w1 = if (rest == 0) wT else if (how == "pool") pb.w else cb.w
+    val got = take + got0
     val toLister = got * route_coin_bounty_lister_share / BPS
     val w2 = stakeFrom(stakeFrom(w1, k, en.lister, "bounties", toLister), k, b.poster, "bounties", got - toLister)
-    { w: w2, got: got, used: used, how: how,
-      ok: not(isReady(c)) and amount > 0 and (if (how == "pool") pb.out > 0 else quoteOk(cb.q, amount)) }
+    { w: w2, got: got, used: takeCost + used0, how: if (take > 0) "launchCoins" else how, fromLister: take,
+      ok: amount > 0 and got > 0 and marketOk, costAbove: take > 0 and takeCost > sellValue(c, take) }
   }
-  /// The poster's confirmation of entry `e` for bounty `i`: checks the lister and the poster, and either buys at once
-  /// (as chosen; and BOUNTY_DEV_BUY's first launch) or, under BOUNTY_DEV_BUY for a coin that already trades, starts
-  /// the sliced buy.
+  /// The poster's confirmation of entry `e` for bounty `i` (an early release): checks the lister and the poster and
+  /// spends the bounty at once.
   def confirmW(w: World, i: int, e: str): Buy = {
     val b = w.bounties[i]
     val en = w.entries.get(e)
-    val trades = w.coins.get(coinKey(e)).launched
-    val sliced = BOUNTY_DEV_BUY and trades
-    val first = if (sliced) b.amount / BOUNTY_SLICES else b.amount
-    val r = bountyBuy(w, i, e, first)
+    val r = bountyBuy(w, i, e, b.amount)
     val left = b.amount - r.used
-    val done = not(sliced)
-    val w1 = { ...r.w,
+    { ...r, w: { ...r.w,
       standing: r.w.standing.setBy(e, m => m.setBy(en.lister, x => { ...x, checked: true }).setBy(b.poster, x => { ...x, checked: true })),
-      unb: if (done) r.w.unb.setBy("bounties", v => v - left).setBy(b.poster, v => v + left) else r.w.unb,
-      bounties: r.w.bounties.replaceAt(i, { ...b, entry: e, spent: r.used,
-        state: if (done) "approved" else "buying", slicesLeft: if (done) 0 else BOUNTY_SLICES - 1,
-        nextAt: w.time + rank_price_window / BOUNTY_SLICES }) }
-    { ...r, w: w1, how: if (sliced) "sliced" else r.how }
+      unb: r.w.unb.setBy("bounties", v => v - left).setBy(b.poster, v => v + left),
+      bounties: r.w.bounties.replaceAt(i, { ...b, entry: e, state: "approved" }) } }
   }
-  /// Whether the poster's own passed, paid call on an entry of the bounty's site, listed by another wallet, came after
-  /// posting: what the contract can see of "used" (BOUNTY_LOCK_ON_USE).
+  /// Counted lines on entry `e` between bounty `b`'s posting and its deadline, from wallets `who`.
+  def bountyLinesBy(w: World, b: Bounty, e: str, who: Set[str]): int = who.fold(0, (a, x) =>
+    a + w.records.get(x).foldl(0, (s, r) => if (r.entry == e and r.t >= b.postedAt and r.t <= b.deadline) s + r.n else s))
+  def bountyLines(w: World, b: Bounty, e: str): int = bountyLinesBy(w, b, e, WALLETS)
+  /// Whether the poster's own wallet made a counted call on another wallet's entry of the site within the bounty's term.
   def posterUsed(w: World, b: Bounty): bool = CONTENTS.exists(e => routeOf(e) == b.site and w.entries.get(e).lister != ""
-    and w.entries.get(e).lister != b.poster and stOf(w, e, b.poster).lastPassAt >= b.postedAt)
-  /// Whether any wallet of the poster's owner made a counted call on another owner's entry of the site after posting:
-  /// what "used" means for the finding.
-  def ownerUsed(w: World, b: Bounty): bool = CONTENTS.exists(e => routeOf(e) == b.site
+    and w.entries.get(e).lister != b.poster and bountyLinesBy(w, b, e, Set(b.poster)) > 0)
+  /// Whether any wallet of the poster's owner made a counted call on another owner's entry of the site within the term.
+  def ownerUsed(w: World, b: Bounty): bool = CONTENTS.exists(e => routeOf(e) == b.site and w.entries.get(e).lister != ""
     and controller(w.entries.get(e).lister) != controller(b.poster)
-    and WALLETS.exists(x => controller(x) == controller(b.poster) and stOf(w, e, x).lastCountedAt >= b.postedAt))
+    and bountyLinesBy(w, b, e, WALLETS.filter(x => controller(x) == controller(b.poster))) > 0)
   /// BOUNTY_DEV_BUY: an open bounty names the site, so its entries' coins launch only through it.
   def bountyHolds(w: World, site: str): bool =
     BOUNTY_DEV_BUY and w.bounties.foldl(false, (a, b) => a or (b.state == "open" and b.site == site and w.time <= b.deadline))
 
   /// `coin.bounty-launch`, R6.3 as Lewis put it on 9 Nov 2026 ("require own paid call release it only upon confirmation
-  /// to buy it"): the bounty releases only when its poster confirms an entry of its site, and confirming needs the
-  /// poster's own passed, paid call on that entry after posting.
+  /// to buy it"): the poster may release its bounty early by confirming an entry of its site, which needs the poster's
+  /// own passed, paid call on that entry after posting. Otherwise the bounty is released by use at its deadline.
   action approve = {
     nondet i = 0.to(world.bounties.length() - 1).oneOf()
     nondet e = CONTENTS.oneOf()
@@ -933,6 +977,7 @@ module coins {
       world' = r.w,
       ghost' = { ...ghost,
         selfCheck: ghost.selfCheck or (controller(b.poster) == controller(en.lister) and not(stOf(world, e, en.lister).checked)),
+        costAboveMarket: ghost.costAboveMarket or r.costAbove,
         // The lister's half, at what selling it at once would return: what the rule means to give it.
         attackerGrantUnb: ghost.attackerGrantUnb
           + (if (HONEST.contains(b.poster) and ATTACKERS.contains(en.lister)) sellValue(r.w.coins.get(coinKey(e)), r.got * route_coin_bounty_lister_share / BPS) else 0) },
@@ -940,44 +985,40 @@ module coins {
     }
   }
 
-  /// BOUNTY_DEV_BUY: the next slice of a confirmed bounty for a trading coin; the last slice spends what is left.
-  action bountySlice = {
+  /// F9's fix (Lewis, 9 Nov 2026, "the rest sounds good"): at its deadline a bounty is released by use. Every counted
+  /// paid line on a listed entry of its site between posting and the deadline, from any wallet, releases its share of
+  /// the bounty to that entry; the poster takes back only what nobody used (and any share that can't buy, such as a
+  /// sold-out curve's).
+  action settle = {
     nondet i = 0.to(world.bounties.length() - 1).oneOf()
     val b = world.bounties[i]
-    val amount = if (b.slicesLeft == 1) b.amount - b.spent else min(b.amount / BOUNTY_SLICES, b.amount - b.spent)
-    val r = bountyBuy(world, i, b.entry, amount)
-    val spent = b.spent + r.used
-    val done = b.slicesLeft == 1 or spent >= b.amount
-    val left = b.amount - spent
-    all {
-      b.state == "buying", world.time >= b.nextAt, r.ok,
-      world' = { ...r.w,
-        unb: if (done) r.w.unb.setBy("bounties", v => v - left).setBy(b.poster, v => v + left) else r.w.unb,
-        bounties: r.w.bounties.replaceAt(i, { ...b, spent: spent, slicesLeft: b.slicesLeft - 1,
-          state: if (done) "approved" else "buying", nextAt: world.time + rank_price_window / BOUNTY_SLICES }) },
-      ghost' = { ...ghost,
-        attackerGrantUnb: ghost.attackerGrantUnb
-          + (if (HONEST.contains(b.poster) and ATTACKERS.contains(world.entries.get(b.entry).lister))
-               sellValue(r.w.coins.get(coinKey(b.entry)), r.got * route_coin_bounty_lister_share / BPS) else 0) },
-      last' = { ...NO_ACT, kind: "slice", who: b.poster, entry: b.entry, key: coinKey(b.entry), n: r.got, ok: done },
-    }
-  }
-
-  /// R6.3: a bounty that approved no entry by its deadline goes back to its poster. BOUNTY_LOCK_ON_USE: not once the
-  /// poster's own paid call on a listed entry of the site has passed.
-  action refund = {
-    nondet i = 0.to(world.bounties.length() - 1).oneOf()
-    val b = world.bounties[i]
-    val used = ownerUsed(world, b)
+    val es = CONTENTS.filter(e => routeOf(e) == b.site and world.entries.get(e).lister != "" and bountyLines(world, b, e) > 0)
+    val total = es.fold(0, (a, e) => a + bountyLines(world, b, e))
+    val rel = es.fold({ w: world, used: 0, blocked: false, steered: false, costAbove: false, grant: 0 }, (acc, e) => {
+      val share = b.amount * bountyLines(world, b, e) / total
+      val lister = world.entries.get(e).lister
+      val r = bountyBuy(acc.w, i, e, share)
+      if (share == 0 or not(r.ok)) { ...acc, blocked: true }
+      else { w: r.w, used: acc.used + r.used, blocked: acc.blocked,
+             steered: acc.steered or bountyLinesBy(world, b, e, WALLETS.filter(x => controller(x) == controller(lister))) > 0,
+             costAbove: acc.costAbove or r.costAbove,
+             grant: acc.grant + (if (HONEST.contains(b.poster) and ATTACKERS.contains(lister))
+               sellValue(r.w.coins.get(coinKey(e)), r.got * route_coin_bounty_lister_share / BPS) else 0) }
+    })
+    val left = b.amount - rel.used
     all {
       b.state == "open", world.time > b.deadline,
-      not(BOUNTY_LOCK_ON_USE and posterUsed(world, b)),
-      world' = { ...world,
-        unb: world.unb.setBy("bounties", v => v - b.amount).setBy(b.poster, v => v + b.amount),
-        bounties: world.bounties.replaceAt(i, { ...b, state: "refunded" }) },
-      ghost' = { ...ghost, refundAfterUse: ghost.refundAfterUse or used,
-                           refundAfterOwnUse: ghost.refundAfterOwnUse or posterUsed(world, b) },
-      last' = { ...NO_ACT, kind: "refund", who: b.poster, key: b.site, n: b.amount, ok: used },
+      world' = { ...rel.w,
+        unb: rel.w.unb.setBy("bounties", v => v - left).setBy(b.poster, v => v + left),
+        bounties: rel.w.bounties.replaceAt(i, { ...b, state: if (rel.used == 0) "refunded" else "released" }) },
+      ghost' = { ...ghost,
+        refundAfterUse: ghost.refundAfterUse or (ownerUsed(world, b) and rel.used == 0 and not(rel.blocked)),
+        refundAfterOwnUse: ghost.refundAfterOwnUse or (posterUsed(world, b) and rel.used == 0 and not(rel.blocked)),
+        steered: ghost.steered or rel.steered,
+        costAboveMarket: ghost.costAboveMarket or rel.costAbove,
+        attackerGrantUnb: ghost.attackerGrantUnb + rel.grant },
+      last' = { ...NO_ACT, kind: "settle", who: b.poster, key: b.site, n: rel.used, ok: rel.used > 0,
+                note: if (rel.used == 0) "refund" else "released" },
     }
   }
 
@@ -1081,9 +1122,9 @@ module coins {
   action step = any {
     list, list, launchOwn, launchOwn, buy, buy, buy, sell, sell, graduate, poolBuyAct, poolSell, collect,
     stake, stake, stake, requestUnstake, withdraw, claimEarnings,
-    pay, pay, pay, pay, qualify, qualify, postBounty, postBounty, approve, approve, approve, refund,
+    pay, pay, pay, pay, qualify, qualify, postBounty, postBounty, approve, approve, approve,
     tick, tick, tick, breakNow, scheduleBreak, transfer, transfer, equivocate, proveFraud, seed,
-    giveFeedback, giveFeedback, sybilFeedback, bountySlice, bountySlice,
+    giveFeedback, giveFeedback, sybilFeedback, settle, settle,
   }
 
   // ───────────────────────────────────────────── invariants
@@ -1095,7 +1136,7 @@ module coins {
       + KEYS.fold(0, (a, k) => a + world.coins.get(k).curveUnb + world.coins.get(k).poolUnb + world.coins.get(k).feeUnb) == TOTAL_UNB
     and world.unb.get("stakes") == world.dustUnb + KEYS.fold(0, (a, k) => a + WALLETS.fold(0, (b, x) => b + posOf(world, k, x).owedUnb))
     and world.unb.get("bounties") == world.bounties.foldl(0, (a, b) =>
-      if (b.state == "open") a + b.amount else if (b.state == "buying") a + b.amount - b.spent else a)
+      if (b.state == "open") a + b.amount else a)
 
   /// USDC is conserved, and the stakes contract holds exactly what it owes holders plus its rounding dust (`coin.claims`).
   val usdc_is_conserved =
@@ -1140,10 +1181,17 @@ module coins {
     c.launched implies (coinKey(c.entry) == k and (c.launcher == "bounties" or c.launcher == world.entries.get(c.entry).lister))
   })
 
-  /// `attack.coin-copy`: a near copy (another body for the same route) doesn't open a second coin for its route.
-  /// Expected to fail when coins are keyed by content identifier; holds when keyed by route (`open.coin-key`).
-  val a_near_copy_never_launches_a_second_coin_for_its_route = ROUTES.forall(r =>
-    KEYS.filter(k => world.coins.get(k).launched and routeOf(world.coins.get(k).entry) == r).size() <= 1)
+  /// F1, accepted (Lewis, 9 Nov 2026): a near copy launches its own coin, which starts with no stake, market cap or
+  /// payouts. It outranks the entry it copies only with more of one of them: more collateral behind it, a bigger
+  /// time-weighted market cap, or more paid to its holders over the window.
+  val a_near_copy_outranks_only_with_more_backing = CONTENTS.forall(a => CONTENTS.forall(o => {
+    val ka = coinKey(a)
+    val ko = coinKey(o)
+    (a != o and routeOf(a) == routeOf(o) and ka != ko and security(world, a) > security(world, o)) implies
+      (collateralLast(world, ka, countedTotal(world, a)) > collateralLast(world, ko, countedTotal(world, o))
+        or marketCap(world.coins.get(ka), world.time) > marketCap(world.coins.get(ko), world.time)
+        or holderPaidOf(world, a) > holderPaidOf(world, o))
+  }))
 
   /// `attack.coin-front-run`, R2.18: a route's coin is launched for the entry first listed for that route, so a later
   /// near copy can't take the bottom of a route someone else built. Bites only when coins are keyed by route.
@@ -1156,8 +1204,10 @@ module coins {
   })
 
   /// `rank.security`: splitting stake across identities never raises an entry's security above what the same stake and
-  /// weight score in one identity. Failed under R8.3's threshold (finding F3); holds by Cauchy-Schwarz under Lewis's
-  /// weighted collateral (9 Nov 2026).
+  /// weight score in one identity. Expected to fail, by design: R8.1's concentration term (Lewis, 9 Nov 2026) rewards
+  /// stake spread across identities, and each identity's share of that bonus costs a paid record near the network mean
+  /// (an identity with no weight adds nothing: its term is zero). Sampling doesn't reach two weighted attacker
+  /// identities staked on one entry; the scenario `splitting_across_two_paid_identities_raises_rank` does.
   val splitting_stake_never_raises_rank = CONTENTS.forall(e => security(world, e) <= securityMerged(world, e))
 
   /// `coin.check`, `rank.counted-stake`, `attack.coin-bought-rank`: an entry has security only if a wallet outside its
@@ -1172,16 +1222,24 @@ module coins {
   /// identities are wallets, so the attacker checks its own entries (`attack.coin-self-pay`).
   val a_check_comes_from_another_controller = not(ghost.selfCheck)
 
-  /// `coin.split`: a dust stake (other than the lister's, which would be paid the part anyway) never takes half or more
-  /// of a line's holders' part. Expected to fail: the first checked staker, however small, takes the whole part.
-  val dust_stake_never_takes_the_holders_pot = not(ghost.dustPot)
+  /// F6's fix (Lewis, 9 Nov 2026), replacing the old `dust_stake_never_takes_the_holders_pot`: a stake earns from a line
+  /// at most its share of the coin's circulating supply. (A stake small in UNB can still be a large share of a coin
+  /// that has little in circulation; it earns that share.)
+  val a_stake_earns_in_proportion_to_its_size = not(ghost.paidAboveSize)
 
   /// `rank.counted-stake`, `attack.coin-stale`: an epoch after a route breaks it has no security, whether or not anyone
-  /// sells. Expected to fail, and no longer the design's claim: under Lewis's collateral (9 Nov 2026) a broken route
-  /// loses rank as its holders sell (`a_sale_never_raises_rank`, the `broken_*` tests), not by itself.
+  /// sells. Expected to fail: the use factor counts holder payments over the whole price window, so a broken route
+  /// keeps some rank until the window passes (`a_broken_route_loses_its_rank_within_the_window` holds).
   val a_broken_route_loses_its_rank = CONTENTS.forall(e => {
     val en = world.entries.get(e)
     (en.broken and world.time >= en.brokeAt + EPOCH) implies security(world, e) == 0
+  })
+
+  /// Lewis, 9 Nov 2026 ("scale rank by what the route paid its holders over the window"): a price window after a route
+  /// breaks it has no security, whoever holds and whether or not anyone sells.
+  val a_broken_route_loses_its_rank_within_the_window = CONTENTS.forall(e => {
+    val en = world.entries.get(e)
+    (en.broken and world.time >= en.brokeAt + rank_price_window) implies security(world, e) == 0
   })
 
   /// `attack.coin-dump`: nobody leaves a coin ahead of a break it knows of while honest holders stay staked. Expected
@@ -1192,21 +1250,30 @@ module coins {
   val a_snipe_pays_its_tax = not(ghost.snipeUntaxed)
 
   /// `coin.bounty-launch`, `assume.pay-once`: a bounty whose poster's owner (any of its wallets) made a counted call on
-  /// another owner's entry of its site after posting is confirmed, not refunded. Expected to fail: confirming is the
-  /// poster's choice, and the poster keeps the body it paid for once (the old design's withdrawn pledge). Under
-  /// BOUNTY_LOCK_ON_USE it still fails when the owner calls from a wallet other than the poster's.
+  /// another owner's entry of its site during its term is not refunded whole. Failed while release was the poster's
+  /// choice (finding F9); release by use (Lewis, 9 Nov 2026) holds it.
   val a_bounty_whose_poster_used_the_route_pays_out = not(ghost.refundAfterUse)
 
   /// The same, for the poster's own wallet only, which is what a contract can see: a bounty whose poster's own paid
   /// call on another wallet's listed entry of its site passed after posting is never withdrawn.
   val a_bounty_its_poster_called_is_never_withdrawn = not(ghost.refundAfterOwnUse)
 
-  /// An entry's security is never more than the geometric mean of its counted stake's collateral (valued at the lower
-  /// of the time-weighted price and what selling it now returns) and its coin's time-weighted market cap. Weight,
-  /// reputation and splitting only decide how the collateral mixes; none buys security beyond the money behind it.
-  val security_never_exceeds_its_backing = CONTENTS.forall(e =>
-    security(world, e) * security(world, e)
-      <= collateral(coinOf(world, e), world.time, countedTotal(world, e)) * marketCap(coinOf(world, e), world.time))
+  /// A bounty released by use is never steered by its entries' own listers: no share goes to an entry for lines its
+  /// lister's owner paid. Expected to fail: lines from any wallet release shares, so a lister's wash calls on its own
+  /// entry (through a second wallet) pull a bounty toward it.
+  val wash_calls_never_steer_a_bounty = not(ghost.steered)
+
+  /// An opted-in lister never sells its launch coins to a bounty for more than they would sell for on the market.
+  val a_bounty_never_pays_a_lister_above_market = not(ghost.costAboveMarket)
+
+  /// An entry's security is never more than √(k·V·M): V its counted stake's collateral, M the coin's time-weighted
+  /// market cap, and k the number of identities with weight behind it. The concentration bonus is at most one
+  /// collateral per weighted identity, and nothing buys rank beyond the money behind it.
+  val security_never_exceeds_its_backing = CONTENTS.forall(e => {
+    val k = WALLETS.filter(x => countedStake(world, e, x) > 0 and weightOf(world, x) > 0).size()
+    val s1 = security(world, e)
+    s1 * s1 <= k * collateralLast(world, coinKey(e), countedTotal(world, e)) * marketCap(coinOf(world, e), world.time)
+  })
 
   /// ERC-8004 reputation weighted by paid records: Sybil feedback is no cheaper than paying. Every unit of weight the
   /// attacker's wallets give each other is a unit of USDC one of them paid on another wallet's entry, so feedback from
@@ -1217,18 +1284,17 @@ module coins {
     and WALLETS.forall(j => WALLETS.fold(0, (a, x) => a + feedbackShare(world, j, x)) <= paidOf(world, j))
 
   /// Lewis, 9 Nov 2026: "broken route loses its rank because collateral for staking drops as with market cap". A sale
-  /// never raises any entry's security: it takes UNB out of the curve, so the collateral cap falls at once, and the
-  /// time-weighted price follows over the window.
+  /// never raises any entry's security: it shrinks the circulating supply the market cap counts, and a staker's sale
+  /// shrinks the collateral.
   val a_sale_never_raises_rank = not(ghost.saleRaisedRank)
 
   /// Adding stake never lowers an entry's security: the entry scores at least what its honest stakers alone would.
-  /// Expected to fail: S divides by the stakers' total weight, so a dust stake from a heavy-weight wallet pulls S
-  /// down toward that dust's own collateral.
+  /// Failed when Q divided by the stakers' total weight (finding F12); Lewis's per-identity weight w/(w + m) adds a
+  /// non-negative term per identity.
   val a_stake_never_lowers_rank = CONTENTS.forall(e => security(world, e) >= securityBy(world, e, HONEST.map(x => Set(x))))
 
   /// A holder who never sells can't keep a broken route above a working entry for the same route, once the price
-  /// window has passed since the break. Expected to fail: collateral is what the stake would sell for, and a stayer
-  /// that holds keeps it.
+  /// window has passed since the break (finding F13; the use factor's fix).
   val a_stayer_cant_keep_a_broken_route_on_top = CONTENTS.forall(b => CONTENTS.forall(g => {
     val eb = world.entries.get(b)
     val eg = world.entries.get(g)
@@ -1257,8 +1323,10 @@ module coins {
     unb_is_conserved, usdc_is_conserved, coin_supply_is_fixed, no_holder_paid_without_checked_stake,
     the_split_adds_up_to_the_fee, the_lp_lock_is_never_withdrawn, an_exact_copy_never_launches_a_second_coin,
     a_snipe_pays_its_tax, every_curve_can_pay_its_holders, no_attacker_nets_usdc_beyond_honest_calls,
-    splitting_stake_never_raises_rank, security_never_exceeds_its_backing, sybil_feedback_never_beats_paying,
-    a_sale_never_raises_rank,
+    security_never_exceeds_its_backing, sybil_feedback_never_beats_paying, a_sale_never_raises_rank,
+    a_broken_route_loses_its_rank_within_the_window, a_stayer_cant_keep_a_broken_route_on_top,
+    a_stake_earns_in_proportion_to_its_size,
+    a_near_copy_outranks_only_with_more_backing,
   }
 
   // ───────────────────────────────────────────── reachability witnesses
@@ -1287,26 +1355,34 @@ module coins {
     b != g and routeOf(b) == routeOf(g) and world.entries.get(b).broken and not(world.entries.get(g).broken)
     and security(world, b) > 0 and security(world, g) > 0)))
   val witness_never_an_exact_copy = not(last.kind == "list" and last.note == "copy")
+  val witness_never_a_near_copy_outranks_the_original = not(CONTENTS.exists(a => CONTENTS.exists(o =>
+    a != o and routeOf(a) == routeOf(o) and coinKey(a) != coinKey(o) and world.entries.get(o).listedAt < world.entries.get(a).listedAt
+    and security(world, a) > security(world, o))))
   val witness_never_a_near_copy_coin = not(world.coins.get(coinKey("b1n")).launched and world.coins.get(coinKey("b1n")).entry == "b1n")
-  val witness_never_a_bounty_refunded = not(last.kind == "refund")
+  val witness_never_a_bounty_refunded = not(last.kind == "settle" and last.note == "refund")
+  val witness_never_a_bounty_released_by_use = not(last.kind == "settle" and last.ok)
+  val witness_never_a_bounty_buys_launch_coins = not((last.kind == "approve" and last.note == "launchCoins")
+    or (last.kind == "settle" and last.ok and KEYS.exists(k => world.coins.get(k).optIn and world.coins.get(k).launchLeft < world.coins.get(k).launchCoins)))
   val witness_never_a_dev_buy = not(last.kind == "list" and last.note == "devBuy")
   val witness_never_a_fraud_proof = not(last.kind == "proveFraud")
-  val witness_never_a_bounty_slice = not(last.kind == "slice")
-  val witness_never_a_used_bounty_past_its_deadline = not(world.bounties.foldl(false, (acc, b) =>
-    acc or (b.state == "open" and world.time > b.deadline and posterUsed(world, b))))
   val witness_never_a_known_break_lands = not(CONTENTS.exists(e => world.entries.get(e).broken and world.entries.get(e).breakAt >= 0))
 
-  // ───────────────────────────────────────────── scenarios (quint test): the collateral's numbers
+  // ───────────────────────────────────────────── scenarios (quint test): the rank's and the bounties' numbers
   //
-  // Fixed sequences from world0, for the README's numbers on a broken route, a stayer and a price pump. Each `run`
-  // expects what the sequence shows; `quint test --main=coins_current` runs them, and the `*_report` vals hold the
-  // numbers (security in thousandths of a UNB unit, 10 UNB; UNB in units of 10,000).
+  // Fixed sequences from world0. Each `run` expects what the sequence shows; `quint test` runs them, and the `*_report`
+  // vals hold the numbers (security in thousandths of a UNB unit, 10 UNB; UNB in units of 10,000).
 
-  def scLaunch(w: World, e: str, x: str, gross: int): World = curveBuy(openCoin(w, e, x), x, x, coinKey(e), gross, 0).w
+  def scLaunchOpt(w: World, e: str, x: str, gross: int, optIn: bool): World = {
+    val k = coinKey(e)
+    val b = curveBuy(openCoin(w, e, x), x, x, k, gross, 0)
+    { ...b.w, coins: b.w.coins.setBy(k, c => { ...c, optIn: optIn, launchCoins: b.q.out, launchCost: b.q.used, launchLeft: b.q.out }) }
+  }
+  def scLaunch(w: World, e: str, x: str, gross: int): World = scLaunchOpt(w, e, x, gross, false)
   def scBuy(w: World, x: str, k: str, gross: int): World = curveBuy(w, x, x, k, gross, snipeTax(w.coins.get(k), w.time)).w
   def scSellAll(w: World, x: str, k: str): World = curveSell(w, x, k, w.bal.get(k).get(x)).w
   def scStakeAll(w: World, x: str, k: str): World = stakeFrom(w, k, x, x, w.bal.get(k).get(x))
-  def scPay(w: World, payer: str, e: str, server: str): World = payLines({ w: w, g: NO_GHOST }, payer, e, server, 1).w
+  def scPayN(w: World, payer: str, e: str, server: str, n: int): World = payLines({ w: w, g: NO_GHOST }, payer, e, server, n).w
+  def scPay(w: World, payer: str, e: str, server: str): World = scPayN(w, payer, e, server, 1)
   def scRate(w: World, j: str, x: str, score: int): World = { ...w, feedback: w.feedback.setBy(j, m => m.put(x, score)) }
   def scTick(w: World, dt: int): World = { ...w, time: w.time + dt }
   def scBreak(w: World, e: str): World =
@@ -1320,119 +1396,179 @@ module coins {
     { ...w1, bal: w1.bal.setBy(k, m => m.setBy(x, v => v + p.unstaking + n).setBy("stakes", v => v - p.unstaking - n)),
              pos: w1.pos.setBy(k, m => m.setBy(x, q => { ...q, unstaking: 0 })) }
   }
+  def scPost(w: World, x: str, site: str, amount: int): World = { ...w,
+    unb: w.unb.setBy(x, v => v - amount).setBy("bounties", v => v + amount),
+    bounties: w.bounties.append({ poster: x, site: site, amount: amount, postedAt: w.time, deadline: w.time + BOUNTY_WINDOW,
+                                  state: "open", entry: "" }) }
+  /// A1's value in UNB: its UNB plus what selling every coin it has of `k` would return now.
+  def valueOf(w: World, x: str, k: str): int = w.unb.get(x) + sellValue(w.coins.get(k), coinsOf(w, k, x))
 
   /// b1 launched by L with 300 and staked; U buys 3,000 and stakes; U pays for a call L serves (checking both) and rates
-  /// L 100. Three days later every stake has aged.
+  /// L 100. A day later, once the stakes earn, S pays for a call, which pays the holders. At minute 4,330 every stake
+  /// has aged and that payment is inside the window.
   val scBase: World = {
     val w1 = scStakeAll(scLaunch(world0, "b1", "L", 300), "L", "b1")
-    val w2 = scTick(w1, 10)
-    val w3 = scStakeAll(scBuy(w2, "U", "b1", 3000), "U", "b1")
-    val w4 = scRate(scPay(w3, "U", "b1", "L"), "U", "L", 100)
-    scTick(w4, rank_stake_age)
+    val w2 = scStakeAll(scBuy(scTick(w1, 10), "U", "b1", 3000), "U", "b1")
+    val w3 = scRate(scPay(w2, "U", "b1", "L"), "U", "L", 100)
+    val w4 = scPay(scTick(w3, EPOCH), "S", "b1", "L")
+    scTick(w4, rank_stake_age - EPOCH)
   }
+  /// A fresh use of b1 by P, so a measure taken later still has holder payments in its window.
+  def withUse(w: World): World = scPay(w, "P", "b1", "L")
 
-  /// A broken route whose holders sell: b1 breaks, U unstakes, waits the delay and sells everything; L stays.
+  /// A broken route whose holders sell: P uses b1, then b1 breaks. U unstakes, waits the delay and sells everything,
+  /// against the same day with U still staked; L stays throughout. Then the price window passes.
   val broken_report = {
-    val wb = scBreak(scBase, "b1")
+    val w0 = withUse(scBase)
+    val wb = scBreak(w0, "b1")
+    val wStay = scTick(wb, route_coin_unstake_delay)
     val wSold = scSellAll(scUnstakeAll(wb, "U", "b1"), "U", "b1")
     val wLater = scTick(wSold, rank_price_window)
-    { before: security(scBase, "b1"), broken: security(wb, "b1"), afterSale: security(wSold, "b1"),
-      window: security(wLater, "b1"), stayerCollateral: collateral(wLater.coins.get("b1"), wLater.time, countedTotal(wLater, "b1")) }
+    { before: security(w0, "b1"), broken: security(wb, "b1"), dayLaterNobodySold: security(wStay, "b1"),
+      dayLaterUSold: security(wSold, "b1"), window: security(wLater, "b1"), windowNobodySold: security(scTick(wStay, rank_price_window), "b1") }
   }
   run broken_route_rank_falls_once_holders_sell = init.expect(
-    broken_report.broken == broken_report.before and broken_report.afterSale < broken_report.before
-    and broken_report.window <= broken_report.afterSale)
+    broken_report.broken == broken_report.before and broken_report.dayLaterUSold < broken_report.dayLaterNobodySold
+    and broken_report.window == 0 and broken_report.windowNobodySold == 0)
 
-  /// One big holder: A1 lists b1n (a near copy of b1's route), launches it with 3,300 and stakes it all; A2 pays for a
-  /// call A1 serves and rates A1 100. Three days on, A1's b1n is compared with scBase's b1, which L and U back with
-  /// 3,300 between them. Then b1n breaks and A1 never sells (a stayer), and three more days pass.
+  /// One big holder against two: on top of scBase, A1 lists b1n for b1's route, launches it with 3,300 (what L and U
+  /// hold between them) and stakes it all; A2 pays for a call A1 serves and rates A1 100. A day later A3 pays for a call
+  /// on b1n and P one on b1, and three days later both are compared. Then b1n breaks and A1 never sells (a stayer);
+  /// S keeps using b1. One price window later both are compared again.
   val stayer_report = {
     val w1 = scStakeAll(scLaunch(scList(scBase, "b1n", "A1"), "b1n", "A1", 3300), "A1", "b1n")
-    val w2 = scTick(scRate(scPay(scTick(w1, 10), "A2", "b1n", "A1"), "A2", "A1", 100), rank_stake_age)
-    val w3 = scBreak(w2, "b1n")
-    val w4 = scTick(w3, rank_price_window)
-    { whale: security(w2, "b1n"), broadAtSameTime: security(w2, "b1"), working: security(w4, "b1"),
-      broken: security(w4, "b1n"), whaleWeight: weightOf(w2, "A1"), costUsdc: scBase.usdc.get("A2") - w2.usdc.get("A2") }
+    val w2 = scRate(scPay(scTick(w1, 10), "A2", "b1n", "A1"), "A2", "A1", 100)
+    val w3 = scPay(scPay(scTick(w2, EPOCH), "A3", "b1n", "A1"), "P", "b1", "L")
+    val w4 = scTick(w3, rank_stake_age - EPOCH)
+    val w5 = scPay(scTick(scBreak(w4, "b1n"), 10), "S", "b1", "L")
+    val w6 = scTick(w5, rank_price_window - 10)
+    { whale: security(w4, "b1n"), broad: security(w4, "b1"), broken: security(w6, "b1n"), working: security(w6, "b1") }
   }
-  run one_big_holder_buys_rank_alone = init.expect(stayer_report.whale >= stayer_report.broadAtSameTime)
-  run a_stayer_keeps_a_broken_route_on_top = init.expect(stayer_report.broken > stayer_report.working)
+  run one_big_holder_never_beats_two_independent_ones = init.expect(stayer_report.whale < stayer_report.broad)
+  run a_stayer_cant_keep_a_broken_route_on_top_test = init.expect(stayer_report.broken == 0 and stayer_report.working > 0)
 
   /// A price pump: A1, holding nothing staked, buys 3,000 of b1 and sells it all, after one hour or after the price
-  /// window. And a wash: five round trips of 3,000 in the same minute.
+  /// window; and five instant round trips (a wash). Each measure comes after a fresh use of b1.
   val pump_report = {
     val wPump = scBuy(scBase, "A1", "b1", 3000)
     val wHour = scTick(wPump, 60)
     val wHeld = scTick(wPump, rank_price_window)
     val wDumped = scSellAll(wHeld, "A1", "b1")
-    val wShort = scSellAll(wHour, "A1", "b1")
     val wWash = range(0, 5).foldl(scBase, (w, i) => scSellAll(scBuy(w, "A1", "b1", 3000), "A1", "b1"))
-    { before: security(scBase, "b1"), atBuy: security(wPump, "b1"), heldHour: security(wHour, "b1"),
-      heldWindow: security(wHeld, "b1"), afterDump: security(wDumped, "b1"),
-      afterWindow: security(scTick(wDumped, rank_price_window), "b1"),
-      cost: UNB0.get("A1") - wDumped.unb.get("A1"), shortCost: UNB0.get("A1") - wShort.unb.get("A1"),
-      washRank: security(wWash, "b1"), washRankLater: security(scTick(wWash, rank_price_window), "b1"),
-      washCost: UNB0.get("A1") - wWash.unb.get("A1"),
-      mcBefore: marketCap(scBase.coins.get("b1"), scBase.time), mcHour: marketCap(wHour.coins.get("b1"), wHour.time),
-      mcWindow: marketCap(wHeld.coins.get("b1"), wHeld.time) }
+    { before: security(withUse(scBase), "b1"), atBuy: security(withUse(wPump), "b1"),
+      heldHour: security(withUse(wHour), "b1"), heldWindow: security(withUse(wHeld), "b1"),
+      afterDump: security(withUse(wDumped), "b1"), afterWindow: security(withUse(scTick(wDumped, rank_price_window)), "b1"),
+      cost: UNB0.get("A1") - wDumped.unb.get("A1"),
+      washRank: security(withUse(scTick(wWash, rank_price_window)), "b1"), washCost: UNB0.get("A1") - wWash.unb.get("A1") }
   }
-  run a_pump_buys_rank_only_while_its_capital_is_held = init.expect(
-    pump_report.heldWindow > pump_report.before and pump_report.afterDump < pump_report.heldWindow
-    and pump_report.cost > 0 and pump_report.washRankLater <= pump_report.before + pump_report.before / 100)
+  run a_pump_lifts_rank_through_the_market_cap_and_outlasts_its_capital = init.expect(
+    pump_report.atBuy > pump_report.before and pump_report.afterDump > pump_report.before
+    and pump_report.washRank <= pump_report.before + pump_report.before / 100)
 
-  /// A drag-down: A1 builds a paid record of 20 lines at 100 on b3 (served by S), pays for a call on b1 that L
-  /// serves (a check), buys 2 UNB units of b1 and stakes them. Three days on, b1's security is compared with scBase's.
+  /// A drag-down: A1 builds a paid record of 20 lines at 100 on b3 (served by S); then pays for a call on b1 that L
+  /// serves, buys 2 UNB units of b1 and stakes them. Measured three days on, with a fresh use of b1.
   val drag_report = {
-    val w1 = payLines({ w: scBase, g: NO_GHOST }, "A1", "b3", "S", 20).w
+    val w1 = scPayN(scBase, "A1", "b3", "S", 20)
     val w2 = scStakeAll(scBuy(scPay(w1, "A1", "b1", "L"), "A1", "b1", 2), "A1", "b1")
     val w3 = scTick(w2, rank_stake_age)
-    { before: security(scTick(scBase, rank_stake_age), "b1"), after: security(w3, "b1"), weightA1: weightOf(w3, "A1"),
-      paidUsdc: scBase.usdc.get("A1") - w3.usdc.get("A1"), dustCollateral: collateral(w3.coins.get("b1"), w3.time, countedStake(w3, "b1", "A1")) }
+    { before: security(withUse(scTick(scBase, rank_stake_age)), "b1"),
+      recordOnly: security(withUse(scTick(w1, rank_stake_age)), "b1"),
+      after: security(withUse(w3), "b1"), m: meanPaid(w3), mBefore: meanPaid(scBase) }
   }
-  run a_heavy_dust_stake_drags_a_rival_down = init.expect(drag_report.after < drag_report.before)
+  run a_paid_record_drags_a_rival_down_through_the_mean = init.expect(drag_report.recordOnly < drag_report.before)
 
-  // Bounties.
-  def scPost(w: World, x: str, site: str, amount: int): World = { ...w,
-    unb: w.unb.setBy(x, v => v - amount).setBy("bounties", v => v + amount),
-    bounties: w.bounties.append({ poster: x, site: site, amount: amount, postedAt: w.time, deadline: w.time + BOUNTY_WINDOW,
-                                  state: "open", entry: "", spent: 0, slicesLeft: 0, nextAt: 0 }) }
-  /// Every remaining slice of bounty `i`, each after its wait.
-  def scSlices(w: World, i: int): World = range(0, BOUNTY_SLICES).foldl(w, (acc, j) => {
-    val b = acc.bounties[i]
-    if (b.state != "buying") acc
-    else {
-      val a = scTick(acc, max(0, b.nextAt - acc.time))
-      val amount = if (b.slicesLeft == 1) b.amount - b.spent else min(b.amount / BOUNTY_SLICES, b.amount - b.spent)
-      val r = bountyBuy(a, i, b.entry, amount)
-      val spent = b.spent + r.used
-      val done = b.slicesLeft == 1 or spent >= b.amount
-      { ...r.w, unb: if (done) r.w.unb.setBy("bounties", v => v - (b.amount - spent)).setBy(b.poster, v => v + (b.amount - spent)) else r.w.unb,
-        bounties: r.w.bounties.replaceAt(i, { ...b, spent: spent, slicesLeft: b.slicesLeft - 1,
-          state: if (done) "approved" else "buying", nextAt: a.time + rank_price_window / BOUNTY_SLICES }) }
-    }
-  })
-  /// A lister launching ahead of a bounty (the dodge, and finding 11's front-run): A1 lists b1n and launches it with
-  /// 3,000 of its own; P then posts 3,000 for the site, pays for a call A1 serves, and confirms b1n. The bounty buys at
-  /// once (as chosen) or in six slices over three days (BOUNTY_DEV_BUY). A1 then sells everything it holds.
-  /// Under BOUNTY_DEV_BUY, the same with P posting first: A1 can't launch, and the bounty launches b1n at the floor.
-  val bounty_report = {
+  /// F6's split: one line on b1 (P pays, L serves) after scBase, with U staked and checked (as in scBase), with U's
+  /// coins unstaked (held), and with U staked but never checked; and a dust staker's share.
+  def scSplitLine(w: World): { lister: int, holders: int } = {
+    val w1 = scPay(w, "P", "b1", "L")
+    { lister: w1.usdc.get("L") - w.usdc.get("L"), holders: holderPaidOf(w1, "b1") - holderPaidOf(w, "b1") }
+  }
+  val split6_report = {
+    val wUnstaked = { ...scBase, pos: scBase.pos.setBy("b1", m => m.set("U", { ...posOf(scBase, "b1", "U"), lots: [] })),
+                      bal: scBase.bal.setBy("b1", mm => mm.setBy("U", v => v + staked(posOf(scBase, "b1", "U"))).setBy("stakes", v => v - staked(posOf(scBase, "b1", "U")))) }
+    val wUnchecked = { ...scBase, standing: scBase.standing.setBy("b1", m => m.setBy("U", x => { ...x, checked: false })) }
+    // A dust staker: A1 pays a call on b1 (its check), buys 2 units and stakes them; a day later P pays.
+    val wd0 = scStakeAll(scBuy(scPay(scBase, "A1", "b1", "L"), "A1", "b1", 2), "A1", "b1")
+    val wd1 = scTick(wd0, EPOCH)
+    val wd2 = scPay(wd1, "P", "b1", "L")
+    { staked: scSplitLine(scBase), unstaked: scSplitLine(wUnstaked), unchecked: scSplitLine(wUnchecked),
+      rankStaked: security(withUse(scBase), "b1"), rankUnstaked: security(withUse(wUnstaked), "b1"),
+      dustCoins: staked(posOf(wd2, "b1", "A1")), circulating: circulating(wd2.coins.get("b1")),
+      dustPaid: posOf(wd2, "b1", "A1").owedUsdc - posOf(wd1, "b1", "A1").owedUsdc,
+      linePart: 100 * fees_contributor / BPS - (100 * fees_contributor / BPS) * route_coin_lister_cut / BPS
+        - (100 * fees_contributor / BPS) * route_coin_platform_cut / BPS }
+  }
+  run a_dust_stake_earns_only_its_share = init.expect(
+    split6_report.dustPaid <= split6_report.linePart * split6_report.dustCoins / split6_report.circulating + 1)
+  run the_lister_keeps_what_unstaked_and_unchecked_coins_would_earn = init.expect(
+    split6_report.unstaked.lister > split6_report.staked.lister and split6_report.unchecked.lister > split6_report.staked.lister)
+
+  /// F1, accepted: A1 lists b1n beside scBase's b1 and launches it with 30, staking nothing: it ranks 0. Then, as in
+  /// stayer_report, a b1n with 3,300 staked by A1, a check, weight and a payout outranks b1 only where it has more
+  /// backing.
+  val copy_report = {
+    val wFresh = scTick(scLaunch(scList(scBase, "b1n", "A1"), "b1n", "A1", 30), 10)
+    // A backed copy: A1 launches b1n with 9,000 and stakes it; A2 pays and rates A1; a day later A3 pays (a payout)
+    // and P pays b1; three days on, both are measured.
+    val w1 = scStakeAll(scLaunch(scList(scBase, "b1n", "A1"), "b1n", "A1", 9000), "A1", "b1n")
+    val w2 = scRate(scPay(scTick(w1, 10), "A2", "b1n", "A1"), "A2", "A1", 100)
+    val w3 = scTick(scPay(scPay(scTick(w2, EPOCH), "A3", "b1n", "A1"), "P", "b1", "L"), rank_stake_age - EPOCH)
+    { fresh: security(withUse(wFresh), "b1n"), original: security(withUse(wFresh), "b1"),
+      backedCopy: security(w3, "b1n"), originalThen: security(w3, "b1"),
+      copyCollateral: collateralLast(w3, "b1n", countedTotal(w3, "b1n")), originalCollateral: collateralLast(w3, "b1", countedTotal(w3, "b1")) }
+  }
+  run a_fresh_near_copy_ranks_nothing = init.expect(copy_report.fresh == 0 and copy_report.original > 0)
+  run a_near_copy_outranks_only_once_it_is_backed_more = init.expect(copy_report.backedCopy > copy_report.originalThen
+    and copy_report.copyCollateral > copy_report.originalCollateral)
+
+  /// R8.1's concentration bonus and its price: A1 lists b4, launches it with 3,000 and stakes it, either all itself or
+  /// half through A2. A3 pays for a call A1 serves and rates A1 100; in the split case A2 also pays for a call (its
+  /// record, and its check). A day later A3 pays again, which pays the holders; three days on, b4 is measured.
+  def scSplit(split: bool): { rank: int, usdc: int } = {
+    val w0 = scStakeAll(scLaunch(scList(scBase, "b4", "A1"), "b4", "A1", 3000), "A1", "b4")
+    val w1 = if (split) { ...w0, pos: w0.pos.setBy("b4", m => m.set("A1", { ...posOf(w0, "b4", "A1"),
+                 lots: [{ n: staked(posOf(w0, "b4", "A1")) / 2, since: w0.time, earnFrom: epochOf(w0.time) + 1 }] })
+               .set("A2", { ...posOf(w0, "b4", "A2"), lots: [{ n: staked(posOf(w0, "b4", "A1")) - staked(posOf(w0, "b4", "A1")) / 2,
+                 since: w0.time, earnFrom: epochOf(w0.time) + 1 }] })) } else w0
+    val w2 = scRate(scPay(scTick(w1, 10), "A3", "b4", "A1"), "A3", "A1", 100)
+    val w3 = if (split) scPay(w2, "A2", "b4", "A1") else w2
+    val w4 = scTick(scPay(scTick(w3, EPOCH), "A3", "b4", "A1"), rank_stake_age - EPOCH)
+    { rank: security(w4, "b4"), usdc: ATTACKERS.fold(0, (a, x) => a + w0.usdc.get(x) - w4.usdc.get(x)) }
+  }
+  val split_report = { alone: scSplit(false), split: scSplit(true) }
+  run splitting_across_two_paid_identities_raises_rank = init.expect(split_report.split.rank > split_report.alone.rank)
+
+  /// The lister who launches ahead of a bounty, opted in or out: A1 lists b1n and launches it with 3,000 of its own;
+  /// P posts 3,000 for the site, pays for a call A1 serves, and confirms b1n. A1 then sells everything it holds.
+  def dodge(optIn: bool): { profit: int, value: int, fromLister: int } = {
     val w0 = scList(scTick(scBase, 10), "b1n", "A1")
     val start = w0.unb.get("A1")
-    val wL = scTick(scLaunch(w0, "b1n", "A1", 3000), 10)
+    val wL = scTick(scLaunchOpt(w0, "b1n", "A1", 3000, optIn), 10)
     val wP = scPay(scPost(wL, "P", "r1", 3000), "P", "b1n", "A1")
-    val wC = scSlices(confirmW(wP, 0, "b1n").w, 0)
-    val wS = scSellAll(wC, "A1", "b1n")
-    // posting first
-    val wP2 = scPay(scPost(w0, "P", "r1", 3000), "P", "b1n", "A1")
-    val wC2 = confirmW(wP2, 0, "b1n").w
-    { dodgeProfit: wS.unb.get("A1") - start, bountySpent: wC.bounties[0].spent,
-      launchBlocked: bountyHolds(scPost(w0, "P", "r1", 3000), "r1"),
-      firstLaunchFloor: wC2.coins.get("b1n").launcher == "bounties",
-      listerCoinsFirst: wC2.pos.get("b1n").get("A1").lots.foldl(0, (a, l) => a + l.n),
-      listerCoinsDodge: wC.pos.get("b1n").get("A1").lots.foldl(0, (a, l) => a + l.n) }
+    val r = confirmW(wP, 0, "b1n")
+    val wS = scSellAll(r.w, "A1", "b1n")
+    { profit: wS.unb.get("A1") - start, value: valueOf(wS, "A1", "b1n") - start, fromLister: r.fromLister }
   }
-  run a_lister_launching_ahead_of_a_bounty_sells_into_it = init.expect(bounty_report.dodgeProfit > 0)
-  run an_open_bounty_holds_the_launch = init.expect(bounty_report.launchBlocked == BOUNTY_DEV_BUY
-    and (BOUNTY_DEV_BUY implies bounty_report.firstLaunchFloor))
+  /// Release by use steered by wash calls: P posts 3,000 for r1; U pays one line on L's b1; A2 pays ten on A1's b1n
+  /// (A1 serving); at the deadline the bounty is released by use.
+  val steer_report = {
+    val w0 = scStakeAll(scLaunch(scList(scBase, "b1n", "A1"), "b1n", "A1", 300), "A1", "b1n")
+    val w1 = scPost(scTick(w0, 10), "P", "r1", 3000)
+    val w2 = scPayN(scPay(w1, "U", "b1", "L"), "A2", "b1n", "A1", 10)
+    val b = w2.bounties[0]
+    { linesB1: bountyLines(w2, b, "b1"), linesB1n: bountyLines(w2, b, "b1n"),
+      shareB1n: b.amount * bountyLines(w2, b, "b1n") / (bountyLines(w2, b, "b1") + bountyLines(w2, b, "b1n")),
+      washCostUsdc: w1.usdc.get("A2") - w2.usdc.get("A2") }
+  }
+  val bounty_report = {
+    val w0 = scList(scTick(scBase, 10), "b1n", "A1")
+    { optedIn: dodge(true), optedOut: dodge(false),
+      launchBlocked: bountyHolds(scPost(w0, "P", "r1", 3000), "r1"), steer: steer_report }
+  }
+  run an_opted_in_lister_cant_profit_from_launching_ahead = init.expect(bounty_report.optedIn.profit <= 0)
+  run a_lister_gains_by_opting_out = init.expect(bounty_report.optedOut.value > bounty_report.optedIn.value)
+  run wash_calls_steer_a_bounty_released_by_use = init.expect(steer_report.shareB1n > 3000 / 2)
+  run an_open_bounty_holds_the_launch = init.expect(bounty_report.launchBlocked == BOUNTY_DEV_BUY)
 }
 
 // ───────────────────────────────────────────── the chosen design, and each open choice switched
@@ -1441,41 +1577,35 @@ module coins {
 /// no fraud proofs. The traces under test/coins/fixtures/quint come from this module.
 module coins_current {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_LOCK_ON_USE = false, BOUNTY_DEV_BUY = false).*
+    BOUNTY_DEV_BUY = false).*
 }
 
 /// The fork's §102 item 1: the curve is the permanent market; no holdback, no pool.
 module coins_no_graduation {
   import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_LOCK_ON_USE = false, BOUNTY_DEV_BUY = false).*
+    BOUNTY_DEV_BUY = false).*
 }
 
 /// `open.coin-key`: a coin per route hash, shared by every entry for the route.
 module coins_route_key {
   import coins(GRADUATION = true, KEY_BY_ROUTE = true, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_LOCK_ON_USE = false, BOUNTY_DEV_BUY = false).*
+    BOUNTY_DEV_BUY = false).*
 }
 
 /// `open.coin-dev-buy-default`: listing launches the coin with 1% of the lister's UNB.
 module coins_dev_buy {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = true, FRAUD_PROOFS = false,
-    BOUNTY_LOCK_ON_USE = false, BOUNTY_DEV_BUY = false).*
+    BOUNTY_DEV_BUY = false).*
 }
 
 /// `open.coin-fraud`: a proof of equivocation ends the listing.
 module coins_fraud_proofs {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
-    BOUNTY_LOCK_ON_USE = false, BOUNTY_DEV_BUY = false).*
+    BOUNTY_DEV_BUY = false).*
 }
 
-/// PROPOSAL, finding 9: a bounty its poster has used can't be withdrawn, only confirmed or left.
-module coins_bounty_lock {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_LOCK_ON_USE = true, BOUNTY_DEV_BUY = false).*
-}
-
-/// PROPOSAL (Lewis, 9 Nov 2026): the bounty is the dev buy; a bounty for a trading coin buys in slices.
+/// PROPOSAL (Lewis, 9 Nov 2026): the bounty is the dev buy.
 module coins_bounty_dev_buy {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_LOCK_ON_USE = false, BOUNTY_DEV_BUY = true).*
+    BOUNTY_DEV_BUY = true).*
 }
