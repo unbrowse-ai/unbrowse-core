@@ -764,8 +764,13 @@ fn kept_manifest(key: &str, dir: &Path) -> Option<Manifest> {
 /// The oldest version the network takes, as `dir`'s newest checked metadata says: the kept targets', else the higher
 /// of that and the manifest an older release kept, so moving to the metadata never lowers it.
 fn min_version_in(builtin: &Root, key: &str, dir: &Path) -> Option<String> {
-    let from_targets = trusted_in(builtin, dir).targets.map(|t| t.min_version);
-    let from_manifest = kept_manifest(key, dir).map(|m| m.min_version);
+    let trusted = trusted_in(builtin, dir);
+    let from_targets = trusted.targets.map(|t| t.min_version);
+    // The online-key manifest remains only for nodes that have not reached an offline root; after transition it
+    // cannot impose a minimum that bypasses targets signatures.
+    let from_manifest = (trusted.root.version == 1)
+        .then(|| kept_manifest(key, dir).map(|m| m.min_version))
+        .flatten();
     match (from_targets, from_manifest) {
         (Some(a), Some(b)) => Some(if newer(&b, &a) { b } else { a }),
         (a, b) => a.or(b),
@@ -1473,6 +1478,10 @@ pub fn browser_tarball(
     versions: &Path,
     now: u64,
 ) -> Result<Vec<u8>, String> {
+    // Legacy manifests are signed by the online release key. Permit that path only before the built-in or held root
+    // has transitioned away from online root 1; a metadata outage must never restore that key's browser authority.
+    let allow_legacy_manifest =
+        builtin.version == 1 && trusted_in(builtin, versions).root.version == 1;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()
@@ -1516,7 +1525,17 @@ pub fn browser_tarball(
     };
     let p = match from_metadata() {
         Ok(Some(p)) => p,
-        Ok(None) | Err(_) => from_manifest()?,
+        Ok(None) | Err(_) if allow_legacy_manifest => from_manifest()?,
+        Ok(None) => {
+            return Err(
+                "offline update root requires browser metadata signed by its targets role".into(),
+            )
+        }
+        Err(error) => {
+            return Err(format!(
+                "offline update root requires valid browser metadata signed by its targets role: {error}"
+            ));
+        }
     };
     tarball(&client, reg, &p.name, version, Some(&p.integrity))
 }
@@ -3098,6 +3117,61 @@ mod tests {
         .unwrap_err()
         .contains("no browser for linux-x64"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn after_the_transition_a_browser_is_installed_only_from_signed_targets() {
+        let (release, release_pub) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[5]);
+        let (_root_a, root_a_pub) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[0]);
+        let (_, root_b_pub) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[1]);
+        let (_, targets_a) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[2]);
+        let (_, targets_b) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[3]);
+        let (_, timestamp) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[4]);
+        let offline_builtin = builtin_root_with_roles_and_roles(
+            &[&root_a_pub, &root_b_pub],
+            &[&targets_a, &targets_b],
+            &[&timestamp],
+        );
+        assert_ne!(offline_builtin.version, 1);
+
+        let browser = tgz(&[("package/bin/agent-browser", b"browser", 0o755)]);
+        let manifest = serde_json::to_vec(&json!({
+            "version": "13.1.0", "min_version": "13.0.0", "platforms": {},
+            "browsers": { "linux-x64": { "name": "@unbrowse/browser-linux-x64", "integrity": integrity(&browser) } }
+        })).unwrap();
+        let signature = hex::encode(release.sign(&manifest).to_bytes());
+        let package = tgz(&[
+            ("package/manifest.json", manifest.as_slice(), 0o644),
+            ("package/manifest.sig", signature.as_bytes(), 0o644),
+        ]);
+        let reg = serve(vec![
+            ("unbrowse", "13.1.0", package),
+            ("@unbrowse/browser-linux-x64", "13.1.0", browser),
+        ]);
+        let home = scratch("offline-browser-no-manifest-fallback");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("manifest.json"), &manifest).unwrap();
+        std::fs::write(home.join("manifest.sig"), &signature).unwrap();
+        assert_eq!(min_version_in(&offline_builtin, &release_pub, &home), None);
+        assert_eq!(
+            min_version_in(&builtin_root_of(&release_pub), &release_pub, &home).as_deref(),
+            Some("13.0.0"),
+            "legacy minimum metadata remains available only before root transition"
+        );
+        let result = browser_tarball(
+            &reg,
+            &offline_builtin,
+            &release_pub,
+            "13.1.0",
+            "linux-x64",
+            &home,
+            NOW,
+        );
+        assert!(
+            result.unwrap_err().contains("offline update root requires"),
+            "an online-key manifest must not supply a browser after the offline root transition"
+        );
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// An install with the browser keeps it across an update into a release that carries none beside its node: the
