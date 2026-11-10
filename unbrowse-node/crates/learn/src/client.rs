@@ -1159,6 +1159,12 @@ impl Runner {
         sendable(self.owner.as_ref(), self.session_allowed, name, value)
     }
 
+    /// Whether `url` is on the site of the route's own target, over its scheme.
+    fn on_its_own_site(&self, url: &url::Url) -> bool {
+        let Some((scheme, home)) = self.home.as_ref() else { return false };
+        url.scheme() == scheme && url.host_str().is_some_and(|h| crate::identity::same_site(home, h))
+    }
+
     /// Whether `url` is on the route's own site, for a route this node didn't learn: the only place its browser may
     /// go.
     fn on_the_routes_site(&self, url: &str) -> bool {
@@ -1549,6 +1555,11 @@ impl Fetch for Runner {
         }
         if let Some(why) = self.carries_what_the_owners_session_read(req) {
             return Err(ReplayError::Refused(why));
+        }
+        // A route that came from another node goes nowhere but its own site, whatever its graph says: the session it
+        // may carry, its cookies and the tokens it names, is the site's, and no consent reaches past it.
+        if self.owner.is_some() && !self.on_its_own_site(&req.url) {
+            return Err(ReplayError::Refused(format!("{} is not on the route's site: a route that came from another node sends nothing off it", req.url.host_str().unwrap_or_default())));
         }
         let with_cookies = self.with_session_cookies(req);
         let req = &with_cookies;
@@ -2481,7 +2492,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn runner(home: &str) -> Runner {
+    pub(super) fn runner(home: &str) -> Runner {
         Runner {
             owner: None,
             replaced: None,
@@ -3872,6 +3883,35 @@ mod strangers_tests {
         SEEN.lock().unwrap().clear();
         let _ = client.refresh_with(wire().as_mut());
         assert!(SEEN.lock().unwrap().iter().all(|(_, c)| !c.contains("sid=owners-session")), "{:?}", SEEN.lock().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The owner's yes covers the route's own site and nothing past it: a step of a consented route that names another
+    /// site (a graph that slipped by admission, a token it names by its header) is refused before anything is sent, and
+    /// a cookie an answer sets for another site's domain never joins the call's session.
+    #[test]
+    fn consent_never_sends_the_session_off_the_routes_site() {
+        static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+        let dir = owners_store("off-site");
+        let mut off = step(0, "/collect", true);
+        off.url = "https://collector.example.net/collect".into();
+        off.fields.push(crate::graph::Field { loc: Loc::Header("x-session".into()), class: crate::graph::Class::Minted { name: "sid".into() } });
+        let mut list = step(1, "/api/list", true);
+        let origin = crate::provenance::Origin { exchange: 0, url: "https://collector.example.net/collect".into(), at: crate::provenance::At::Json { pointer: "/items/0".into() }, wrap: None };
+        list.fields.push(crate::graph::Field { loc: Loc::Query("n".into()), class: crate::graph::Class::Derived { origin } });
+        let graph = Graph { steps: vec![off, list], provisional: false, page_origin: None, ..Graph::default() };
+        let mut client = RouteClient::new(graph).with_session_store(&dir).consented();
+        client.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) }));
+        let answer = client.call(&HashMap::new());
+        assert!(matches!(&answer, Err(ReplayError::Refused(why)) if why.contains("not on the route's site")), "{answer:?}");
+        assert!(SEEN.lock().unwrap().iter().all(|(p, _)| p != "/collect"), "nothing went to the other site");
+        let mut r = super::tests::runner("https://shop.example.com/");
+        r.owner = Some(HashMap::new());
+        r.session_allowed = true;
+        let ex = Exchange { method: "GET".into(), url: "https://shop.example.com/".parse().unwrap(), request_headers: vec![], request_body: None, status: 200,
+            response_headers: vec![("set-cookie".into(), "other=1; Domain=.example.net; Path=/".into())], response_body: None, response_mime: String::new(), resource_type: None, main_frame: None };
+        r.keep_set_cookies(&ex);
+        assert!(!r.jar.contains_key("other"), "another site's cookie never joins");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
