@@ -88,6 +88,20 @@ the node; it doesn't keep the token safe by itself (a process that relays the ch
 is why the token is never sent at all. Every request must also name the node's own host and port (`api.rs`
 `own_host_only`), so a web page in a browser can't reach it by another name.
 
+### Which agent a client acts as
+
+An MCP entry names an agent (`unb mcp --agent <n>`, or `--agent first`), never its token. The bridge reads that agent's
+grant: a file the node writes the first time the owner lets that agent's client in (`unbrowse grant <n>`, `unbrowse
+connect`, or the setup line's `agent token`). While the node's root key is in the OS keystore, that first time asks the
+owner in the node's dialog, naming the agent, and each agent is asked about apart, the node's first key too: a process
+that has one agent's grant gets no other agent's token without the owner's yes. Revoking a key removes its grant.
+
+What remains, by design: a grant is a file of this OS user's, 0600 in `~/.unbrowse/bridges`, so any program running as
+this user (an agent with a shell included) can read the grants the owner has given; it can't make a new one. A node whose
+root key is kept in a plain file (`~/.unbrowse/root.key`, a Linux machine with no keystore, or a dev build) asks nothing
+at all, since this user's programs read that key already. To keep an agent from other agents' keys entirely, run it as
+an OS user of its own ([agents-os-user.md](agents-os-user.md)).
+
 ### Bearer tokens, for an older client
 
 `unbrowse agent bearer on` lets the node take a token sent as a plain `Authorization: Bearer` header, from a client of a

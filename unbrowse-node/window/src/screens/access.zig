@@ -38,7 +38,8 @@ pub fn view(a: *App, c: *ui.Context) void {
 /// How an agent connects, for the screen to show and copy: Claude Code starts `unb mcp`, which signs each request with
 /// the token, so no example hands the token to an HTTP MCP client (which would send it to whatever answers there).
 pub const example_fmt =
-    \\# Claude Code: names the agent (its number, or first); unb mcp reads its token from the node's keystore:
+    \\# Claude Code: names the agent (its number, or first); let it in once, then add it (you are asked once):
+    \\unb grant first
     \\claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:{d} -- unb mcp --agent first
     \\
     \\# Any agent, or a script (the token is read as the line runs, never written down):

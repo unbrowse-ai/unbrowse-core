@@ -1906,27 +1906,69 @@ fn agent_token_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
+    let keys = match root_store() {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("couldn't read the node's root key: {e}");
+            return 1;
+        }
+    };
+    match hand_out_token(keys.as_ref(), root_in_file(), index) {
+        Ok(token) => {
+            println!("{token}");
+            0
+        }
+        Err(Handout::NoKey(why)) => {
+            eprintln!("{why}");
+            3
+        }
+        Err(Handout::Refused(why)) => {
+            eprintln!("{why}");
+            1
+        }
+    }
+}
+
+/// Why an agent's token wasn't handed out.
+#[derive(Debug)]
+enum Handout {
+    /// No live key by that number (or none yet): exit 3, which `unb connect` waits on while a node makes its first.
+    NoKey(String),
+    /// The owner said no, or the root key couldn't be read.
+    Refused(String),
+}
+
+/// Agent `index`'s token (else the node's first key's), for a client of the owner's: the one way it leaves the node's
+/// keystore outside the node. While the root key is in the OS keystore, which other programs of this user can't read,
+/// the owner is asked the first time, in the node's dialog, naming the agent; the yes is kept as that agent's grant
+/// (`agents::write_grant`, owner-only), which `unb mcp --agent <n>` reads and this returns from then on without asking,
+/// until the key is revoked. Any other agent, the node's first key included, is asked about apart, so a process that
+/// holds one agent's grant gets no other agent's token without the owner. A root key kept in a plain file is this
+/// user's to read already: nothing is asked then, as for every command that uses it (`shell_owner_yes`).
+fn hand_out_token(keys: &dyn unbrowse_core::KeyStore, key_in_file: bool, index: Option<u32>) -> Result<String, Handout> {
     let now = store::now();
     let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now).collect();
     let Some(agent) = (match index {
         Some(i) => live.iter().find(|a| a.index == i),
         None => live.iter().find(|a| a.auto).or_else(|| live.first()),
     }) else {
-        match index {
-            Some(i) => eprintln!("no live agent key {i}: add an agent in the Unbrowse app (Money, Agents) or with `unbrowse agent new <name>`"),
-            None => eprintln!("no live agent key yet: the node makes its first one once it has started"),
-        }
-        return 3;
+        return Err(Handout::NoKey(match index {
+            Some(i) => format!("no live agent key {i}: add an agent in the Unbrowse app (Money, Agents) or with `unbrowse agent new <name>`"),
+            None => "no live agent key yet: the node makes its first one once it has started".into(),
+        }));
     };
-    let root = match root_store().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).map_err(|e| e.to_string())) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("couldn't read the node's root key: {e}");
-            return 1;
-        }
-    };
-    println!("{}", agents::token_of(&root, agent));
-    0
+    if let Some(token) = agents::read_grant(agent.index) {
+        return Ok(token);
+    }
+    let question = format!(
+        "Something on this computer is asking for the key of the agent \"{}\" (number {}), to act as that agent on this node and spend within its limit. Allow it only if you are setting that agent up just now (`unbrowse connect`, `unbrowse grant`, or its setup line).",
+        agent.name, agent.index
+    );
+    shell_owner_yes(keys, key_in_file, &question).map_err(Handout::Refused)?;
+    let root = unbrowse_core::RootKey::load(keys).map_err(|e| Handout::Refused(format!("couldn't read the node's root key: {e}")))?;
+    let token = agents::token_of(&root, agent);
+    agents::write_grant(agent.index, &token, index.is_none() || agent.auto).map_err(|e| Handout::Refused(format!("couldn't keep the grant: {e}")))?;
+    Ok(token)
 }
 
 /// `unbrowse-node browser …`: the browser add-on, from a shell. The node needs it only to learn a page or to browse
@@ -4369,6 +4411,47 @@ async fn stop_asked() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// While the root key is in the OS keystore, an agent's token leaves it only on the owner's yes, asked apart for each
+    /// agent, the node's first key included: a no leaves nothing behind, a yes is kept as that agent's grant and isn't
+    /// asked again, and holding one agent's grant gets no other agent's token. A revoked key's grant goes. A root key in
+    /// a plain file is this user's already, and nothing is asked.
+    #[test]
+    fn agent_token_requires_owner_for_other_key() {
+        let _home = store::scratch_home("handout");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let first = agents::ensure_first(&keys, 7788).unwrap().expect("the node's first key");
+        let (other, _) = agents::create(&keys, "other", 1.0, 30, 7788).unwrap();
+
+        owner_dialog::answer_in_test(Some(false));
+        assert!(matches!(hand_out_token(&keys, false, Some(other.index)), Err(Handout::Refused(_))));
+        assert!(agents::read_grant(other.index).is_none(), "a no keeps nothing");
+        assert!(owner_dialog::asked_in_test().last().unwrap().contains("\"other\""), "the question names the agent");
+
+        owner_dialog::answer_in_test(Some(true));
+        let token = hand_out_token(&keys, false, Some(other.index)).unwrap();
+        assert_eq!(agents::read_grant(other.index).as_deref(), Some(token.as_str()), "a yes is kept as the agent's grant");
+        let asked = owner_dialog::asked_in_test().len();
+        assert_eq!(hand_out_token(&keys, false, Some(other.index)).unwrap(), token);
+        assert_eq!(owner_dialog::asked_in_test().len(), asked, "a granted agent isn't asked about again");
+
+        // Holding one agent's grant gets no other: the node's first key, by number or as the first, is asked about apart.
+        owner_dialog::answer_in_test(Some(false));
+        assert!(hand_out_token(&keys, false, Some(first.index)).is_err());
+        assert!(hand_out_token(&keys, false, None).is_err());
+        assert!(agents::read_grant(first.index).is_none() && !agents::first_path().exists());
+
+        agents::revoke(other.index).unwrap();
+        assert!(agents::read_grant(other.index).is_none(), "a revoked key's grant goes");
+
+        // A root key in a plain file: this user's programs read it already, and the answer doesn't change that.
+        owner_dialog::answer_in_test(Some(false));
+        assert!(hand_out_token(&keys, true, None).is_ok());
+        assert!(agents::first_path().exists(), "the first key's grant says which key it is");
+    }
+
     /// Two first runs at once make one key, with its own seed words: whoever waited takes the key the other made.
     #[test]
     fn two_first_runs_make_one_key_with_its_words() {
@@ -4598,8 +4681,6 @@ mod tests {
         assert!(restart_for(&took(Some(false)), "0xabc", false, true).is_some(), "light from now on");
         assert_eq!(restart_for(&took(None), "0xabc", false, true), None, "it joins light by itself");
     }
-
-    use super::*;
 
     #[test]
     fn a_settings_save_from_a_window_never_changes_the_acknowledgement() {
