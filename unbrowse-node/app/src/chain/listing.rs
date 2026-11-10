@@ -15,7 +15,12 @@ pub fn content_entry_id(content_id: &str) -> FixedBytes<32> {
 
 /// The `Listings` contract Settlement made (`listings()`).
 pub async fn listings_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
-    LeanSettlement::new(d.settlement, p).listings().call().await.map_err(|e| e.to_string())
+    if let Some(a) = fixed(d.settlement, "listings") {
+        return Ok(a);
+    }
+    let a = LeanSettlement::new(d.settlement, p).listings().call().await.map_err(|e| e.to_string())?;
+    keep_fixed(d.settlement, "listings", a);
+    Ok(a)
 }
 
 /// A wallet's detail fee on the chain (`feeOf`): zero for one that never set it, as a wallet that lists with no gas

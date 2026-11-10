@@ -249,9 +249,14 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
     }
 
     // Its answer deposits come from the wallet's own UNB, which Domains may take when it commits: a draw passes over a
-    // wallet that hasn't allowed it. Sent only when the allowance is short.
+    // wallet that hasn't allowed one. The allowance is one answer deposit, no more, set again each pass a commit spent
+    // it; off the list, it goes back to nothing, so no allowance outlives the duty it was for.
     if on && (enlisted || writes > 0) {
-        chain::approve(&p, d.domains, d.unb, me, U256::MAX).await?;
+        let pledge = dm.witnessOf(me).call().await.map_err(e)?.pledge;
+        let deposit = dm.answerDeposit(pledge).call().await.map_err(e)?;
+        chain::approve(&p, d, d.domains, d.unb, me, deposit).await?;
+    } else {
+        chain::take_back_allowance(&p, d.domains, d.unb, me).await?;
     }
     let _one = DUTY.lock().await;
     let mut duty = load(me);
@@ -420,9 +425,15 @@ pub async fn request(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), domain
     let dm = Domains::new(d.domains, &p);
     let deposit = deposit_units(&d).await?;
     if !deposit.is_zero() {
-        chain::approve(&p, d.domains, d.usdc, me, deposit).await?;
+        chain::approve(&p, &d, d.domains, d.usdc, me, deposit).await?;
     }
-    let r = crate::rpc::mined!(dm.requestDomain(domain.to_string(), me), "asking for the domain by HTTP witnesses");
+    let call = dm.requestDomain(domain.to_string(), me);
+    let sent: Result<_, String> = async { Ok(crate::rpc::mined!(call, "asking for the domain by HTTP witnesses")) }.await;
+    // What the request didn't pull goes back once its fate is known.
+    if !deposit.is_zero() && sent.as_ref().err().is_none_or(|e| !crate::rpc::unsettled(e)) {
+        chain::take_back_allowance(&p, d.domains, d.usdc, me).await?;
+    }
+    let r = sent?;
     if !r.status() {
         return Err("the domain request was reverted".into());
     }
