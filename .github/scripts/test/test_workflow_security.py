@@ -5,6 +5,26 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class WorkflowSecurityTest(unittest.TestCase):
+    def test_no_step_with_a_model_secret_runs_pull_request_scripts_or_unlocked_installs(self):
+        workflows = [
+            *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
+            *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml")),
+        ]
+        secret_names = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+        for workflow in workflows:
+            for step in workflow.read_text().split("      - ")[1:]:
+                if not any(f"secrets.{name}" in step for name in secret_names):
+                    continue
+                self.assertNotRegex(step, r"(?m)^\s*run:.*(?:test-banks/|\.github/qa/|npm install)", str(workflow))
+                self.assertNotIn("npm install", step, str(workflow))
+        qa = (ROOT / ".github/workflows/qa.yml").read_text()
+        self.assertIn("npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli", qa)
+        self.assertIn("name: Run tool choice sessions", qa)
+        model_step = qa.split("      - name: Run tool choice sessions\n", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("secrets.ANTHROPIC_API_KEY", model_step)
+        self.assertNotIn("python3", model_step)
+        self.assertNotIn("test-banks/", model_step)
+
     def test_sdk_polish_dependency_scripts_cannot_read_write_credentials(self):
         workflow = (ROOT / ".github/workflows/sdk-polish.yml").read_text()
         polish = workflow.split("  polish:\n", 1)[1]
