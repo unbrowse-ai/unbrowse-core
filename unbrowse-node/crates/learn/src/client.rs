@@ -317,17 +317,26 @@ impl RouteClient {
             Some(dir) => dir.0.to_string_lossy().into_owned(),
             None => unbrowse_files::private::home().join("profiles").join(host.as_deref().unwrap_or("site")).to_string_lossy().into_owned(),
         };
-        self.browser = host.map(|host| BrowserMint {
+        // A browser already holding the site's own profile is the one to sign in: connecting to it skips the 20–30 s
+        // launch per call and keeps the page's own state. Only for the owner's own route in the owner's profile: someone
+        // else's route never reaches a running browser (it walks in a fresh profile, above).
+        let cdp = match (foreign, &self.scratch_profile) {
+            (false, None) => self.cdp.clone().or_else(|| crate::mint::live_endpoint_of(&profile)),
+            _ => self.cdp.clone(),
+        };
+        self.browser = host.map(|host| {
+            BrowserMint {
             try_controls: false,
             frames: self.frames.clone(),
             seed: Vec::new(),
             browser: browser.to_string(),
-            cdp_endpoint: self.cdp.clone(),
+            cdp_endpoint: cdp,
             user_agent: Some("unbrowse-node/0.1.0".to_string()),
             capture_dir: scratch.join(format!("{own}-capture")),
             session: own,
             profile: Some(profile),
             _host: host,
+            }
         });
         self.walk_in_the_roots_profile();
         self
@@ -975,7 +984,18 @@ impl RouteClient {
             let like = like.filter(|_| !graph.steps.last().is_some_and(|s| s.reads_page));
             let asked: Vec<&str> = inputs.values().map(String::as_str).collect();
             let (answer, read) = crate::page::answer_like(body, &run.target.url, like, &asked);
-            if let Some(why) = read.then(|| crate::page::a_check_not_the_page(&answer, &asked)).flatten() {
+            // A page that says nothing now is the site's answer to a value it found nothing for, when the page the
+            // route was learned on said something: usatoday's nonsense query answers a 22-character "search -
+            // usatoday.com", and the route's own page read (its walks' HTML) is a page of results. A walk that met a
+            // block page never had such a page, so the check still refuses it at learn time.
+            let walked_said = graph.page_html.as_deref().is_some_and(|h| {
+                let page = crate::page::read(h, &run.target.url);
+                page["links"].as_array().map_or(0, Vec::len) > 0 || page["text"].as_str().map_or(0, str::len) > 200
+            });
+            // ...and only a reply that says *something* is that answer: a reply with no title and no text at all is a
+            // stub the site served instead of a page (amazon.co.jp's client gets an empty body), not "nothing found".
+            let said_something = answer["title"].as_str().is_some_and(|t| !t.trim().is_empty()) || answer["text"].as_str().is_some_and(|t| !t.trim().is_empty());
+            if let Some(why) = read.then(|| crate::page::a_check_not_the_page(&answer, &asked)).flatten().filter(|_| !(walked_said && said_something)) {
                 return (Err(ReplayError::NotAnAnswer { status: run.target.status, why, challenge: true }), ledger);
             }
             // A page served as 404 that said back what was asked (`answer::found_nothing`) says so beside what it shows.
@@ -1442,7 +1462,12 @@ impl Fetch for Runner {
     fn sign_request(&mut self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
         let Some(page) = self.page.as_deref() else { eprintln!("   [sign] no page on the route"); return None };
         if self.scripts.is_empty() { eprintln!("   [sign] no scripts on the route"); }
+        let walked_page = page.to_string();
         let page = page_with(page, inputs);
+        // A page opened for a value the walk never asked: the data the walk's page read is that page's (its own city,
+        // its own query), and handing it back would have the page's code sign the walked value again. Ask the site for
+        // what this page reads instead (trip.com's flight list answered the walked city for every value before this).
+        let for_another_value = page != walked_page;
         let key = format!("{} {}", req.method.to_uppercase(), req.url.path());
         if let Some(found) = self.signed.borrow().get(&key) {
             return Some(found.clone());
@@ -1479,7 +1504,7 @@ impl Fetch for Runner {
             // redirect hop). The page's code is the site's, not the owner's: it never reaches the owner's machine or
             // network through the node, and the sandbox refuses an address off the page's own site before it gets here
             // (`sandbox::page_may_ask`). A host off the route's site is refused, as it is for any other step.
-            let answers = self.answers.clone();
+            let answers = if for_another_value { Vec::new() } else { self.answers.clone() };
             let targets = self.signing_targets.clone();
             let foreign = self.egress == crate::egress::Egress::Foreign;
             let mut page_net = crate::http::ChromeFetch::held_to(crate::egress::Egress::Foreign).ok().map(|t| t.with_client_hints(crate::http::ClientHints::of(&fingerprint)));

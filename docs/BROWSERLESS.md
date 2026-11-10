@@ -17,7 +17,7 @@ on the call path, and the order to remove it, with a measurable exit for each ph
 | calls one browser visit buys on a walled site | 1 credential until its `Max-Age` | **hundreds**, bounded only by the credential's life |
 | sites that never answer without a browser | none measured so far: eBay's and OpenTable's refusals were address shapes (`/` vs `/sch/…`, `/s?` vs `/s/?`), not clients. A site that refuses every shape is still the wall | the wall costs one headed visit, or nothing |
 
-"Browserless" never means "spoof the client". It means the node is the client: a Chrome-shaped transport, the
+"Browserless" means the node is the client: a Chrome-shaped transport, the
 session a real browser earned, and the page's own producers re-run with the page's own state.
 
 ## 2. The three kinds of consistency

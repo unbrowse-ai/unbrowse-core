@@ -930,7 +930,10 @@ pub(super) fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<Strin
     let segments = pieces(url);
     let root = url::Url::parse(&route.root).ok().filter(|r| r.host_str() == url.host_str()).map(|r| pieces(&r));
     for step in &route.graph.steps {
-        let Ok(at) = url::Url::parse(&step.url) else { continue };
+        // A step's address carries its holes as `{q}`/`{path[1]}`, which a URL parser refuses: read them as their
+        // percent-encoded form, as the call's own address reader does. Without this a path taken from the caller never
+        // matched (foodnetwork re-learned on a browser for every value of its search).
+        let Ok(at) = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")) else { continue };
         if at.host_str() != url.host_str() {
             continue;
         }

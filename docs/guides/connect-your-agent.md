@@ -34,6 +34,7 @@ allows it (below). Both surfaces are made from one list, `PRIMITIVES` in
 |---|---|---|
 | `unbrowse_do` | `POST /v1/do` | Say what you want with the URL of a page that does it. The node calls the route that does it, tries other nodes' routes for the site, or learns one from the page and calls that |
 | `unbrowse_browse` | `POST /v1/browse` | Drive the node's browser when a page needs clicks or typing; the node learns a route from the steps. `ask_owner` hands the page to the owner |
+| `unbrowse_challenge` | `POST /v1/challenge` | A page that asks for a person, as a picture: `look`, then `click`/`drag`/`type`/`press`/`wait`/`done`, each answering the page again. Your own model reads the picture |
 | `unbrowse_search` | `GET /v1/routes?q=` | The routes this node knows and those other nodes list, ranked together |
 | `unbrowse_call` | `POST /v1/routes/{id}/call` | Call a route by its id with new inputs |
 | `unbrowse_open` | `GET /v1/open?q=` | What an `unbrowse://` link names, from the network and the chain. Calls nothing, pays nothing |

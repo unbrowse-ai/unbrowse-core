@@ -992,6 +992,12 @@ fn handed_over(a: &Trace, i: usize) -> Option<Origin> {
     })
 }
 
+/// Whether the walk's browser held a cookie of this name with this value by exchange `i`: the session's own value, which
+/// the jar carries from the walk and a call sends, rather than one the page's code makes.
+fn held_under(a: &Trace, i: usize, name: &str, value: &str) -> bool {
+    a.exchanges.iter().take(i + 1).rev().any(|e| e.cookies().iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value))
+}
+
 fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>, walk: &Walk) -> Vec<Field> {
     let b_slots: Option<Vec<Slot>> = b.map(|b| j.map(|j| slots(&b.exchanges[j])).unwrap_or_default());
     let all = slots(&a.exchanges[i]);
@@ -1025,6 +1031,17 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
                 Class::Constant { value: slot.value.clone(), origin: None }
             } else {
                 classify_value(a, i, &slot.value, other, host)
+            };
+            // A value the walk's own browser held under this same name — a cookie `x-detected-locale` for the header
+            // of that name — is the session's. The jar carries the walk's cookies, so replay sends it from there: one
+            // sighting with no source is no signature when the session already holds that exact value. This is the
+            // header that made Etsy's search route need the page's code, for a locale the browser sent all along.
+            let class = match (&slot.loc, &class) {
+                (loc, Class::Unconfirmed { .. }) => match key_of(loc).filter(|k| held_under(a, i, k, &slot.value)) {
+                    Some(name) => Class::Minted { name },
+                    None => class,
+                },
+                _ => class,
             };
             // A URL path segment traced to page text is an address component,
             // not page data: the segment spells the route ("sistic", "api"),
@@ -1246,6 +1263,49 @@ fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Clas
     }
 }
 
+/// The values of the call at `i` that the walk cannot source: no earlier answer, no static text of the page, no piece
+/// of what the caller sent. The page's own code is what made them, so a route on this call computes them in the
+/// sandbox — this is the reading `build` makes of every field, asked of one call so a candidate can say whether the
+/// browserless path can close it. Cookies are the jar's, and the caller's own values are theirs; neither is the page's
+/// to compute.
+pub fn unsourced(a: &Trace, i: usize, host: Option<&str>) -> Vec<Loc> {
+    let all = slots(&a.exchanges[i]);
+    all.iter()
+        .filter(|s| !matches!(s.loc, Loc::Cookie(_)))
+        // The browser's own shape is the walk's, not the page's: its client hints, fetch metadata, priority and
+        // languages are the transport's word about itself, and nothing on the page computes them.
+        .filter(|s| !matches!(&s.loc, Loc::Header(h) if {
+            let h = h.to_ascii_lowercase();
+            // The request line itself (`:path`, `:authority`) is the call's own address, not a value it carries.
+            h.starts_with(':') || crate::slots::is_browser_header(&h) || crate::slots::is_carried_browser_header(&h)
+        }))
+        .filter(|s| !a.inputs.iter().any(|inp| inp.value == s.value && !by_key_only(inp)))
+        // The jar and the page's storage are sources too: a value one of them holds is the session's, not one the
+        // page's code has to make.
+        .filter(|s| !key_of(&s.loc).is_some_and(|k| held_under(a, i, &k, &s.value)))
+        .filter(|s| matches!(classify_single(a, i, &s.value, host), Class::Computed | Class::Unconfirmed { .. }))
+        .map(|s| s.loc.clone())
+        .collect()
+}
+
+/// The values the page kept in its own storage under the same name a request sends: the session's, as a header the
+/// page filled from `localStorage` is. A route stores no storage (nothing at replay reads it), so the jar carries the
+/// values beside the cookies, and a call sends what the page would have read.
+pub fn session_storage(graph: &mut Graph, storage: &crate::sandbox::Storage) -> Vec<(String, String)> {
+    let look = |k: &str| storage.local.get(k).or_else(|| storage.session.get(k)).cloned();
+    let mut moved: Vec<(String, String)> = Vec::new();
+    for f in graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+        let Class::Unconfirmed { value } = &f.class else { continue };
+        let Some(name) = key_of(&f.loc) else { continue };
+        let held = value.clone();
+        if look(&name).is_some_and(|stored| stored == held) {
+            f.class = Class::Minted { name: name.clone() };
+            moved.push((name, held));
+        }
+    }
+    moved
+}
+
 /// Moves the header values seen once with no source out of the graph, for the session jar to keep. Such a value is
 /// one the page carried in from its own state (a bearer token, an API key it stored), the same kind of thing as a
 /// cookie: the jar is where the session lives, and the graph, which rides to disk and may be listed for others,
@@ -1326,6 +1386,63 @@ pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)
 #[cfg(test)]
 mod session_header_tests {
     use super::*;
+
+    /// A header the page fills from a cookie the browser holds under the same name is the session's: the jar carries
+    /// the walk's cookies, so replay sends it, and the route needs no page boot for it. A header of that name with a
+    /// value no cookie holds is still the page's.
+    #[test]
+    fn a_header_a_cookie_holds_is_the_sessions() {
+        let call = |held: &str| Exchange {
+            method: "POST".into(),
+            url: "https://www.example.com/api/search".parse().unwrap(),
+            request_headers: vec![("cookie".into(), "x-detected-locale=en-GB-7; other=1".into()), ("x-detected-locale".into(), held.into())],
+            request_body: Some("{}".into()),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{\"ok\":true}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        // A value of six characters or more is the only kind a source is looked for: `en-GB` is a plain setting of the
+        // call's, like `page=2`, and never needed one. The rule is about values a site's cookie actually held.
+        let graph = build(&[Trace { exchanges: vec![call("en-GB-7")], inputs: vec![] }], |e| e.url.path() == "/api/search").expect("a graph");
+        let field = graph.steps.iter().flat_map(|s| &s.fields).find(|f| matches!(&f.loc, Loc::Header(h) if h == "x-detected-locale")).expect("the header is a field");
+        assert!(matches!(field.class, Class::Minted { ref name } if name == "x-detected-locale"), "{:?}", field.class);
+
+        let graph = build(&[Trace { exchanges: vec![call("fr-FR-9")], inputs: vec![] }], |e| e.url.path() == "/api/search").expect("a graph");
+        let field = graph.steps.iter().flat_map(|s| &s.fields).find(|f| matches!(&f.loc, Loc::Header(h) if h == "x-detected-locale")).expect("the header is a field");
+        assert!(matches!(field.class, Class::Unconfirmed { .. }), "a value no cookie holds is the page's: {:?}", field.class);
+    }
+
+    /// A value the page kept in its storage under the same name a request sends is the session's too: the page read
+    /// that storage, and the jar carries what it read. A name the page did not keep is still the page's.
+    #[test]
+    fn a_value_the_page_kept_in_its_storage_is_the_sessions() {
+        let call = |recs: &str| Exchange {
+            method: "POST".into(),
+            url: "https://www.example.com/api/search".parse().unwrap(),
+            request_headers: vec![("x-recs-primary-location".into(), recs.into())],
+            request_body: Some("{}".into()),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{\"ok\":true}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        let mut graph = build(&[Trace { exchanges: vec![call("114188912")], inputs: vec![] }], |e| e.url.path() == "/api/search").expect("a graph");
+        let mut storage = crate::sandbox::Storage::default();
+        storage.local.insert("x-recs-primary-location".into(), "114188912".into());
+        assert_eq!(session_storage(&mut graph, &storage), vec![("x-recs-primary-location".to_string(), "114188912".to_string())]);
+        let field = graph.steps.iter().flat_map(|s| &s.fields).find(|f| matches!(&f.loc, Loc::Header(h) if h == "x-recs-primary-location")).expect("the header is a field");
+        assert!(matches!(field.class, Class::Minted { .. }), "{:?}", field.class);
+
+        let mut graph = build(&[Trace { exchanges: vec![call("114188912")], inputs: vec![] }], |e| e.url.path() == "/api/search").expect("a graph");
+        let mut other = crate::sandbox::Storage::default();
+        other.local.insert("x-recs-primary-location".into(), "999999999".into());
+        assert!(session_storage(&mut graph, &other).is_empty());
+    }
 
     /// A header whose value changed between the walk's requests is the page's to compute (a signature), and stays in
     /// the graph: a per-call value frozen into the jar is a stale signature. One whose value held is the session's.
@@ -1409,7 +1526,19 @@ fn align(a: &Trace, b: &Trace) -> HashMap<usize, usize> {
 }
 
 fn url_template(ex: &Exchange, fields: &[Field]) -> String {
-    let variable = |loc: &Loc| fields.iter().any(|f| &f.loc == loc && !matches!(f.class, Class::Constant { .. }));
+    // A hole is a value the *caller* (or an earlier answer) fills. A piece the page's own code makes stays as the page
+    // made it: a route step that is page-signed is found by the address the page called, and a template hole there sends
+    // the signer looking for a URL the page never asks (trip.com's `/restapi/soa2/37106/%7Bpath[3]%7D`, which none of the
+    // page's 402 calls was), so the whole chain failed on a step before the target.
+    let variable = |loc: &Loc| {
+        fields.iter().any(|f| {
+            &f.loc == loc
+                && matches!(
+                    f.class,
+                    Class::Input { .. } | Class::Derived { .. } | Class::Piece { .. } | Class::Fresh { .. } | Class::Minted { .. }
+                )
+        })
+    };
     let mut url = format!("{}://{}", ex.url.scheme(), ex.url.host_str().unwrap_or_default());
     if let Some(port) = ex.url.port() {
         url.push_str(&format!(":{port}"));
@@ -1768,6 +1897,87 @@ mod tests {
         for name in ["user-agent", "cookie", "content-length"] {
             assert!(!step.fields.iter().any(|f| f.loc == Loc::Header(name.into())), "{name} is not the route's to carry");
         }
+    }
+
+    /// The page a call was made from rides with it: the walked `referer` is the route's constant, and the caller's word
+    /// inside it is swapped like any other value (IEEE Xplore's `/rest/search` wants the search page's address, which
+    /// the generic `https://host/` is not).
+    #[test]
+    fn the_page_a_call_was_made_from_rides_with_it() {
+        let page = walked("GET", "https://ieeexplore.ieee.org/search/searchresult.jsp?queryText=antenna", &[], None, "<html></html>");
+        let mut call = walked(
+            "POST",
+            "https://ieeexplore.ieee.org/rest/search",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/plain, */*"),
+                ("referer", "https://ieeexplore.ieee.org/search/searchresult.jsp?queryText=antenna"),
+                ("x-security-request", "required"),
+            ],
+            None,
+            r#"{"records":[{"title":"antenna"}]}"#,
+        );
+        call.request_body = Some(r#"{"queryText":"antenna","highlight":true}"#.into());
+        let walk = Trace { exchanges: vec![page, call], inputs: vec![crate::trace::Input::new("queryText", "antenna")] };
+        let g = build(&[walk], |e| e.url.path() == "/rest/search").unwrap();
+        let step = g.steps.last().unwrap();
+        let referer = step.fields.iter().find(|f| f.loc == Loc::Header("referer".into())).expect("the page it was made from");
+        assert!(matches!(referer.class, Class::Constant { .. }), "{:?}", referer.class);
+        let held = step.held.iter().find(|h| h.loc == Loc::Header("referer".into()) && h.input == "queryText");
+        assert!(held.is_some(), "the caller's word inside the address: {:?}", step.held);
+    }
+
+    /// A caller's word that the site's own call carries *inside* a longer value is the caller's too, and is written
+    /// into that value for the next call: a search's word rides in a GraphQL `variables` JSON in the query string
+    /// (`?operationName=SearchQuery&variables={"query":"gaza"}`), so the route keeps the JSON and swaps the word,
+    /// rather than freezing the walk's search as the route's (`Step::held`).
+    #[test]
+    fn a_word_inside_a_json_in_a_query_is_the_callers_word() {
+        let page = walked("GET", "https://www.news.example/search/gaza", &[], None, "<html></html>");
+        let variables = r#"{"query":"gaza","start":1,"sort":"relevance"}"#;
+        let url = format!(
+            "https://www.news.example/graphql?wp-site=aje&operationName=SearchQuery&variables={}&extensions={{}}",
+            url::form_urlencoded::byte_serialize(variables.as_bytes()).collect::<String>()
+        );
+        let call = walked("GET", &url, &[("accept", "*/*")], None, r#"{"data":{"searchPosts":[]}}"#);
+        let walk = Trace { exchanges: vec![page, call], inputs: vec![crate::trace::Input::new("q", "gaza")] };
+        let g = build(&[walk], |e| e.url.path() == "/graphql").unwrap();
+        let step = g.steps.last().unwrap();
+        let held = step.held.iter().find(|h| h.input == "q").unwrap_or_else(|| panic!("no held word: {:?}", step.held));
+        assert_eq!(held.sits, "gaza");
+        assert_eq!(held.loc, Loc::Query("variables".into()));
+        assert_eq!(held.written, Written::Json);
+        // The route's own address keeps the JSON as it was walked, with the word inside it, not blanked or frozen.
+        assert!(step.url.contains("variables="), "{}", step.url);
+    }
+
+    /// A caller's word that the site's own call carries in a POST JSON body is the caller's input, not the walk's
+    /// constant: a search API that takes its query in the body (`{"q":"innodb"}`, mysql.com's Oracle search) is asked
+    /// for another word by the same route. The body template blanks it and the replay writes what the caller sends.
+    #[test]
+    fn a_value_in_a_json_body_is_the_callers_input() {
+        let page = walked("GET", "https://www.mysql.com/search/?q=innodb", &[], None, "<html></html>");
+        let mut call = walked(
+            "POST",
+            "https://search-api.oracle.com/api/latest/qsearch",
+            &[("content-type", "application/json"), ("accept", "application/json, text/plain, */*")],
+            None,
+            r#"{"searchQuery":"innodb","total":42}"#,
+        );
+        call.request_body = Some(r#"{"q":"innodb","size":10,"offset":0}"#.into());
+        call.response_mime = "application/json".into();
+        let walk = Trace { exchanges: vec![page, call], inputs: vec![crate::trace::Input::new("q", "innodb")] };
+        let g = build(&[walk], |e| e.url.path().contains("qsearch")).unwrap();
+        let step = g.steps.last().unwrap();
+        let field = step.fields.iter().find(|f| f.loc == Loc::Json("/q".into())).expect("the body's q is a field");
+        assert!(matches!(field.class, Class::Input { .. }), "the caller's word, not the walk's: {:?}", field.class);
+        let template = match step.body.as_ref().expect("a body") {
+            Body::Json { template, .. } => template.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(template.pointer("/q"), Some(&Value::Null), "the walk's word is not sent: {template}");
+        // The other body values are still the call's own settings.
+        assert_eq!(template.pointer("/size"), Some(&serde_json::json!(10)));
     }
 
     fn walked(method: &str, url: &str, sent: &[(&str, &str)], set_cookie: Option<&str>, body: &str) -> Exchange {
@@ -2397,7 +2607,9 @@ mod held_tests {
         // and the state does, so the state is the answer.
         let menu: String = (0..80).map(|i| format!("<a href=\"/help/{i}\">Help topic {i}</a> ")).collect();
         let state = r#"<script type="application/json">{"results":[{"name":"Riverside loft","city":"Bangkok","price":"S$ 120"}]}</script>"#;
-        let mut frame = exchange("GET", "https://www.stay.example/s/Bangkok/homes", None, vec![], &format!("<html><body>{state}<nav>{menu}</nav></body></html>"));
+        // The menu is the page's own content here, not chrome: a page's answer is its text, and the nav/header/footer
+        // elements are read as chrome and left out.
+        let mut frame = exchange("GET", "https://www.stay.example/s/Bangkok/homes", None, vec![], &format!("<html><body>{state}<div>{menu}</div></body></html>"));
         (frame.resource_type, frame.response_mime) = (Some("Document".into()), "text/html".into());
         assert!(reads_page(&frame, &[]), "asked nothing, the frame's text reads as the page");
         let asked = [crate::trace::Input::new("s", "Bangkok")];

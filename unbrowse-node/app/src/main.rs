@@ -50,6 +50,7 @@ mod run;
 mod setups;
 mod share;
 mod socket;
+mod challenge;
 mod store;
 mod telemetry;
 mod terms;

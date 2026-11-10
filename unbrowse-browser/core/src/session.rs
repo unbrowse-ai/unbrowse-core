@@ -488,7 +488,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("core-cookies-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let walk = [
-            serde_json::json!({"type": "request", "requestId": "1", "method": "POST", "url": "https://sg.example/api/search", "headers": {"content-type": "application/json"}, "resourceType": "Fetch", "frameId": "MAIN"}),
+            serde_json::json!({"type": "request", "requestId": "1", "method": "POST", "url": "https://sg.example/api/search", "headers": {"content-type": "application/json", "Accept": "application/json, text/plain, */*"}, "resourceType": "Fetch", "frameId": "MAIN"}),
             serde_json::json!({"type": "request_extra", "requestId": "1", "headers": {"Cookie": "_RF1=abc; DUID=d-7", "Accept": "*/*"}}),
             serde_json::json!({"type": "response", "requestId": "1", "url": "https://sg.example/api/search", "status": 200, "mimeType": "application/json", "headers": {}, "body": "{}"}),
         ];
@@ -500,6 +500,10 @@ mod tests {
         assert_eq!(header("cookie").as_deref(), Some("_RF1=abc; DUID=d-7"), "the cookie as the browser sent it");
         assert_eq!(header("accept").as_deref(), Some("*/*"), "and the rest of the extra info");
         assert_eq!(header("content-type").as_deref(), Some("application/json"), "the request's own stay");
+        // The header the event announced and the one the extra info sent are one header, in the casing the wire uses: a
+        // browser sends `accept` once, and a route carrying both sent it twice.
+        let accepts = entry.iter().filter(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("accept"))).count();
+        assert_eq!(accepts, 1, "{entry:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2215,8 +2219,16 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                 let mut sent = req.get("headers").cloned().unwrap_or_default();
                 if let (Some(sent), Some(extra)) = (sent.as_object_mut(), extras.get(v.get("requestId").and_then(|r| r.as_str()).unwrap_or_default()).and_then(|e| e.as_object())) {
                     for (k, val) in extra {
-                        // Header names are case-insensitive, and the HAR's are Chrome's own (lowercase).
-                        sent.insert(k.to_ascii_lowercase(), val.clone());
+                        // Header names are case-insensitive, and the HAR's are Chrome's own (lowercase). The extra info is
+                        // the same request's headers as they went out, so it replaces what the event announced under any
+                        // casing: one entry per name, as a browser sends. Left both, a route carried `accept` and
+                        // `referer` twice and sent each twice — not a shape any browser has (ieeexplore, 2026-11-11).
+                        let lower = k.to_ascii_lowercase();
+                        let same: Vec<String> = sent.keys().filter(|n| n.eq_ignore_ascii_case(&lower)).cloned().collect();
+                        for n in same {
+                            sent.remove(&n);
+                        }
+                        sent.insert(lower, val.clone());
                     }
                 }
                 entries.push(serde_json::json!({

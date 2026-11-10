@@ -57,6 +57,18 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
     let ok = |result: Value| (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id.clone(), "result": result })));
     let err = |code: i64, message: String| (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id.clone(), "error": { "code": code, "message": message } })));
     let text = |v: Value, is_error: bool| json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }], "isError": is_error });
+    // The reply, with the page's picture as an image content block when it carries one (`image`, a path the node
+    // wrote): the agent's own model sees the page as a picture, beside the JSON that names it.
+    let shot = |v: Value| {
+        let bytes = v.get("image").and_then(|i| i.as_str()).and_then(|p| std::fs::read(p).ok());
+        let Some(bytes) = bytes else { return text(v, false) };
+        let mime = v.get("mime").and_then(|m| m.as_str()).unwrap_or("image/png").to_string();
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+        json!({ "content": [
+            { "type": "image", "data": data, "mimeType": mime },
+            { "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }
+        ], "isError": false })
+    };
 
     match method {
         "initialize" => ok(json!({
@@ -80,7 +92,9 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
             }
             let r = run_primitive(p, &node, &a, args, p.tool).await;
             match r {
-                Ok(v) => ok(text(v, false)),
+                // A reply that carries a picture of a page is given to the agent as an MCP image content block beside
+                // its text: the agent's own model looks at it (`unbrowse_challenge`).
+                Ok(v) => ok(shot(v)),
                 Err((s, m)) => ok(text(answer_of(s, &m).1, true)),
             }
         }

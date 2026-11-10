@@ -13,6 +13,11 @@
 //!                                           its one-time code with `vault:code:<site>:<account>`. Each session
 //!                                           (`--session`, else `UNB_SESSION`) has its own tab of a site's browser;
 //!                                           commands naming none share the key's own
+//!   unb challenge look [--url <page>] [--site <site>] [--session <name>]
+//!              [click x y | drag x y to_x to_y | type --text <words> | press --key Enter | wait --ms 2000 | done]
+//!                                           a page that asks for a person, shown as a picture: read it, take one
+//!                                           step, and the reply is the page again (image is a path; asks is the
+//!                                           page's answer)
 //!   unb open <unbrowse://link>              what a link names, from the network and the chain: calls nothing, pays nothing
 //!   unb logins                              the vault's logins, by reference (never a password)
 //!   unb whoami
@@ -70,7 +75,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--intent <intent id> | --bounty <id> --report <id>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--intent <intent id> | --bounty <id> --report <id>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = signed_client::plain(std::time::Duration::from_secs(330));
@@ -216,6 +221,37 @@ fn request(args: &[String]) -> Option<Req> {
                 }
             }
             Req::Post("/v1/browse".into(), json!({ "do": steps, "site": site, "goal": goal, "session": session }))
+        }
+        Some("challenge") if args.len() >= 2 => {
+            let (mut url, mut site, mut session) = (String::new(), String::new(), env_session());
+            let (mut x, mut y, mut to_x, mut to_y, mut text, mut key, mut ms): (Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<String>, Option<String>, Option<u64>) =
+                (None, None, None, None, None, None, None);
+            let mut action = args[1].clone();
+            let mut rest = args[2..].iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--url" => url = rest.next().cloned().unwrap_or_default(),
+                    "--site" => site = rest.next().cloned().unwrap_or_default(),
+                    "--session" => session = rest.next().cloned().unwrap_or_default(),
+                    "--text" => text = rest.next().cloned(),
+                    "--key" => key = rest.next().cloned(),
+                    "--ms" => ms = rest.next().and_then(|v| v.parse().ok()),
+                    other if other.starts_with("--") => return None,
+                    other if action == "look" => action = other.to_string(),
+                    other => {
+                        // The four numbers a click or a drag takes, in order: x y [to_x to_y].
+                        let v: Option<f64> = other.parse().ok();
+                        match (x, y, to_x) {
+                            (None, _, _) => x = v,
+                            (Some(_), None, _) => y = v,
+                            (_, Some(_), None) => to_x = v,
+                            _ => to_y = v,
+                        }
+                    }
+                }
+            }
+            let body = json!({ "action": action, "url": url, "site": site, "session": session, "x": x, "y": y, "to_x": to_x, "to_y": to_y, "text": text, "key": key, "ms": ms });
+            Req::Post("/v1/challenge".into(), body)
         }
         Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
         Some("inspect") if args.len() >= 2 => Req::Get(format!("/v1/routes/{}/inspect", args[1]), None),

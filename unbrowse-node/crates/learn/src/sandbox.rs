@@ -98,6 +98,8 @@ let timerIds = 0;
 const contexts = new WeakSet();
 const modules = new Map();
 let moduleIds = 0;
+// A module's identifier, as a string, or '' where there is none: all the shim learns of the host's module object.
+const identifierOf = (m) => { try { return String((m && m.identifier) || ''); } catch (e) { return ''; } };
 const moduleOf = (w) => { let id = 0; try { id = Number(w && w._ubModule); } catch (e) {} return modules.get(id); };
 const pending = new Map();
 let netIds = 0;
@@ -175,10 +177,12 @@ Object.assign(H, {
       identifier: String(identifier || ('module:' + id)),
       context,
       initializeImportMeta: (meta) => { if (typeof initMeta === 'function') initMeta(meta); },
-      importModuleDynamically: async (specifier) => {
+      // The module that asked is named to the shim by its identifier, a string: the host's module object never
+      // crosses into the realm.
+      importModuleDynamically: async (specifier, referrer) => {
         if (typeof dynamic !== 'function') noImport();
         let w;
-        try { w = await dynamic(String(specifier)); } catch (e) { throw inRealm(e); }
+        try { w = await dynamic(String(specifier), identifierOf(referrer)); } catch (e) { throw inRealm(e); }
         const m = moduleOf(w);
         if (!m) throw realmError('Error', 'import: ' + String(specifier));
         return m;
@@ -191,9 +195,9 @@ Object.assign(H, {
   link: guard((id, resolver, ok, fail) => {
     const m = modules.get(Number(id));
     if (!m) { fail(realmError('Error', 'no such module')); return; }
-    m.link(async (specifier) => {
+    m.link(async (specifier, referencing) => {
       let w;
-      try { w = await resolver(String(specifier)); } catch (e) { throw inRealm(e); }
+      try { w = await resolver(String(specifier), identifierOf(referencing)); } catch (e) { throw inRealm(e); }
       const dep = moduleOf(w);
       if (!dep) throw realmError('Error', 'import: ' + String(specifier));
       return dep;
@@ -713,7 +717,7 @@ let settleTimer = null;
 // loader asked for. A route can keep only what the call touched, and a generator can see the module list it is in.
 const used = [];
 const noteUsed = (url) => { try { if (used.indexOf(url) < 0) used.push(url); } catch (e) {} };
-const done = () => { let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} let global; try { if (spec.readGlobal) { const v = g[spec.readGlobal]; global = v == null ? '' : String(v); } } catch (e) { global = ''; } let cookies = []; try { cookies = Array.from(jar.entries()); } catch (e) {} process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values, global, cookies, targets: spec.targets || [], seen: Array.from(targetSeen) })); process.exit(0); };
+const done = () => { let values = []; try { values = (typeof g !== 'undefined' && g.__ub_values) ? g.__ub_values : []; } catch (e) {} let global; try { if (spec.readGlobal) { const v = g[spec.readGlobal]; global = v == null ? '' : String(v); } } catch (e) { global = ''; } let cookies = []; try { cookies = Array.from(jar.entries()); } catch (e) {} if (process.env.UNBROWSE_SIGN_DEBUG) { try { const uniq = Array.from(new Set(typeof descMissing !== 'undefined' ? descMissing : [])); process.stderr.write('[desc] ' + uniq.join(' ') + '\n'); } catch (e) {} } process.stdout.write(JSON.stringify({ requests: out, errors, errs, lookups, modules: used, values, global, cookies, targets: spec.targets || [], seen: Array.from(targetSeen) })); process.exit(0); };
 // The call(s) the route asks about: once the page has made them all, a short grace is enough. A call after that is
 // not the signature this boot was for, and waiting the whole quiet window for it is time the caller pays. The window
 // is armed in many places (a fetch in flight, a chunk, the page's own answer); every arm reads this, so no later
@@ -771,7 +775,7 @@ const record = (url, init) => {
 };
 const response = () => ({ ok: true, status: 200, headers: { get: () => null, forEach: () => {} }, body: streamOf('{}'), bodyUsed: false, text: async () => '{}', json: async () => ({}), clone() { return this; } });
 class XHR {
-  constructor() { this._h = {}; this._rh = []; this._u = ''; this._m = 'GET'; this._b = null; this.readyState = 0; this.status = 200; this.statusText = ''; this.responseText = '{}'; this.response = '{}'; }
+  constructor() { this._h = {}; this._rh = []; this._u = ''; this._m = 'GET'; this._b = null; this.readyState = 0; this.status = 200; this.statusText = ''; this.responseText = '{}'; this.response = '{}'; this.responseType = ''; this.responseURL = ''; this.timeout = 0; this.withCredentials = false; this.upload = { addEventListener() {}, removeEventListener() {} }; this.onreadystatechange = null; this.onload = null; this.onerror = null; this.onabort = null; this.ontimeout = null; this.onprogress = null; }
   open(m, u) { this._m = m; this._u = u; }
   setRequestHeader(k, v) { this._h[k] = v; }
   send(b) {
@@ -799,6 +803,18 @@ class XHR {
   getAllResponseHeaders() { return this._rh.map(([a, b]) => a + ': ' + b).join('\r\n'); }
   abort() { this._aborted = true; }
   addEventListener(t, f) { if (t === 'readystatechange') this.onreadystatechange = f; if (t === 'load') this.onload = f; if (t === 'error') this.onerror = f; }
+}
+// A page's interceptor wraps the answer's properties by descriptor (`Object.getOwnPropertyDescriptor(XMLHttpRequest
+// .prototype, 'response').get`), which finds nothing when they are plain fields on each instance — and the tracker
+// throws before the page's own modules run. They are accessors on the prototype here, over the same fields.
+for (const name of ['readyState', 'status', 'statusText', 'responseText', 'response', 'responseURL', 'responseType', 'timeout', 'withCredentials', 'upload', 'onreadystatechange', 'onload', 'onerror', 'onabort', 'ontimeout', 'onprogress']) {
+  if (Object.getOwnPropertyDescriptor(XHR.prototype, name)) continue;
+  Object.defineProperty(XHR.prototype, name, {
+    configurable: true,
+    enumerable: true,
+    get() { return this['_' + name]; },
+    set(v) { this['_' + name] = v; },
+  });
 }
 const F = spec.fingerprint || {};
 // A page's code often starts its work on the page events, not at parse: keep the listeners and fire them, in the
@@ -900,24 +916,39 @@ const loadModule = async (abs, src) => {
   }
   if (settleTimer) clearTimeout(settleTimer);
   if (typeof vm.SourceTextModule !== 'function') throw new Error('import: this runtime has no module support');
+  // A module's dependency is the route's own script when the route carries it: the linker asks for it by name, and a
+  // carried body answers without a line to the site. Fetching each one over the bridge made a hundred-chunk graph
+  // take longer to link than the answer's whole budget (Etsy's boot never finished).
+  const heldModule = async (specifier, base) => {
+    let dep = String(specifier);
+    try { dep = new URL(specifier, base).href; } catch (e) {}
+    const held = carried.get(dep);
+    if (held != null) return loadModule(dep, held);
+    // A module the route does not carry is asked of the site. When that answer is not a file, the specifier and the
+    // base that resolved to it are the only way to tell a stale carried page from a wrong resolution.
+    if (process.env.UNBROWSE_SIGN_DEBUG) {
+      try {
+        const pb = carried.get(String(base));
+        process.stderr.write('[module] ' + String(specifier) + ' from ' + String(base) + (pb != null ? ' [carried]' : ' [asked]') + ' -> ' + dep + (held != null ? ' (carried)' : ' (asked)') + '\n');
+      } catch (e) {}
+    }
+    const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
+    if (!r || !r.status) throw new Error('import: ' + dep);
+    return loadModule(dep, r.body);
+  };
+  // A specifier is resolved against the module that declared it. `link` and `importModuleDynamically` both say which
+  // module that is (the referencing module); the captured `abs` is the module being loaded, which is the same thing
+  // only while one module links at a time. Etsy's ESM graph asked for a chunk under a sibling's path because a
+  // concurrently linking module's specifier was resolved against this one.
+  const referrer = (r) => (typeof r === 'string' && r) || (r && typeof r === 'object' && r.identifier) || abs;
   const mod = new vm.SourceTextModule(src, {
     identifier: abs,
     context: g,
     initializeImportMeta: (meta) => { meta.url = abs; },
-    importModuleDynamically: async (specifier) => {
-      const dep = new URL(specifier, abs).href;
-      const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
-      if (!r || !r.status) throw new Error('import: ' + dep);
-      return loadModule(dep, r.body);
-    },
+    importModuleDynamically: async (specifier, r) => heldModule(specifier, referrer(r)),
   });
   moduleCache.set(abs, mod);
-  await mod.link(async (specifier) => {
-    const dep = new URL(specifier, abs).href;
-    const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
-    if (!r || !r.status) throw new Error('import: ' + dep);
-    return loadModule(dep, r.body);
-  });
+  await mod.link((specifier, r) => heldModule(specifier, referrer(r)));
   await mod.evaluate();
   arm();
   return mod;
@@ -1168,7 +1199,15 @@ const runScript = async (node) => {
   }
 };
 const inserted = (c) => {
-  if (c && String(c.tagName || '').toUpperCase() === 'SCRIPT') { setTimeout(() => runScript(c), 0); }
+  if (!c) return c;
+  const tag = String(c.tagName || '').toUpperCase();
+  if (tag === 'SCRIPT') { setTimeout(() => runScript(c), 0); return c; }
+  // A stylesheet is a chunk of its own to a bundler, and the chunk's `load` is what the page waits on before it
+  // renders the next thing. This sandbox loads no CSS, so the event is answered here (trip.com's flight list stopped on
+  // `ChunkLoadError: Loading CSS chunk list-csr-gateway-flight-list failed`, 2026-11-11).
+  if (tag === 'LINK' || tag === 'STYLE') {
+    setTimeout(() => { try { if (typeof c.onload === 'function') c.onload({ type: 'load', target: c }); if (c.dispatchEvent) c.dispatchEvent({ type: 'load', target: c }); } catch (e) {} }, 0);
+  }
   return c;
 };
 const textNode = (t) => ({ nodeType: 3, textContent: text(t), data: text(t) });
@@ -1246,7 +1285,10 @@ let g = {
   // createHash/createHmac, and the page's own code never does. The capability is the runtime's, not a site's.
   crypto: webCrypto,
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
-  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; }, createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa,       getElementById: (id) => { const e = q('#' + id); if (lookups.length < 24) lookups.push([String(id), !!e, e ? String(e.textContent || '').length : -1]); return e; }, getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [] },
+  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; }, createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa,       getElementById: (id) => { const e = q('#' + id); if (lookups.length < 24) lookups.push([String(id), !!e, e ? String(e.textContent || '').length : -1]); return e; }, getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [],
+    // The implementation a page's code asks the document for (`new DOMImplementation().createHTMLDocument`): a
+    // document of its own, so a script that builds one to parse or to measure finds something that behaves.
+    implementation: { createHTMLDocument: (t) => ({ title: t || '', body: el(), documentElement: el(), querySelector: q, querySelectorAll: qa, createElement: create }) } },
   navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 },
     // The client hints the browser reported: a producer that reads the platform or the brand list from the high-
     // entropy API gets the walk's own answer, not a made-up one.
@@ -1326,6 +1368,64 @@ g.Storage.prototype = { getItem: () => null, setItem: noop, removeItem: noop, cl
 for (const name of ['DOMTokenList', 'AbortController', 'AbortSignal', 'Headers', 'Request', 'Response', 'FormData', 'Blob', 'File', 'DOMParser', 'XMLSerializer', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'ReadableStream', 'WritableStream', 'TransformStream', 'EventTarget', 'CustomEvent', 'Event', 'DOMException']) {
   try { if (typeof g[name] === 'undefined') g[name] = web[name] || function () {}; } catch (e) {}
 }
+// A DOM library may have the object and not the constructor that names it: happy-dom 21 answers
+// `document.implementation` and leaves `DOMImplementation` undefined, and a page's consent or polyfill script that
+// asks `new DOMImplementation()` throws "DOMImplementation is not defined" — which aborts the script before the page's
+// own module graph does anything (etsy.com's airgap.js, 2026-11-11). The document's own implementation answers, so the
+// constructor is the instance's own, with its prototype.
+try {
+  if (typeof g.DOMImplementation === 'undefined' && g.document && g.document.implementation) {
+    const impl = g.document.implementation;
+    const DOMImplementation = function DOMImplementation() { return impl; };
+    DOMImplementation.prototype = Object.getPrototypeOf(impl) || Object.prototype;
+    g.DOMImplementation = DOMImplementation;
+  }
+} catch (e) {}
+// A vendor script that reads a DOM property through its descriptor — `Object.getOwnPropertyDescriptor(Document.prototype,
+// 'implementation').get`, which is how a consent SDK wraps the property — assumes it is on the prototype it names. A
+// library may hold the getter on an *ancestor* instead (happy-dom answers `implementation`, `readyState`, `cookie`,
+// `defaultView` and `currentScript` from `Document.prototype`, while the document's own prototype is
+// `HTMLDocument.prototype`), so the read finds `undefined` and the script throws before the page's own modules run
+// (etsy.com's airgap.js reads them this way, and Node's `ownerDocument` the same). Every prototype the document and an
+// element are made of gets its ancestors' descriptors as its own, each still answered by the ancestor's getter, so the
+// values stay live rather than snapshot.
+try {
+  const doc = g.document;
+  const impl = doc && doc.implementation;
+  const put = (proto, name, value) => {
+    if (!proto || Object.getOwnPropertyDescriptor(proto, name)) return;
+    Object.defineProperty(proto, name, { configurable: true, enumerable: true, get: () => value });
+  };
+  put(g.Document && g.Document.prototype, 'implementation', impl || { createHTMLDocument: (t) => ({ title: t || '', createElement: create }) });
+  put(g.Document && g.Document.prototype, 'cookie', String((doc && doc.cookie) || spec.cookies || ''));
+  const protos = new Set();
+  const el = doc && doc.createElement ? doc.createElement('div') : null;
+  for (const start of [doc, el]) {
+    for (let o = start && Object.getPrototypeOf(start); o && o !== Object.prototype; o = Object.getPrototypeOf(o)) protos.add(o);
+  }
+  for (const proto of protos) {
+    for (let up = Object.getPrototypeOf(proto); up && up !== Object.prototype; up = Object.getPrototypeOf(up)) {
+      for (const name of Object.getOwnPropertyNames(up)) {
+        if (name === 'constructor' || Object.getOwnPropertyDescriptor(proto, name)) continue;
+        const d = Object.getOwnPropertyDescriptor(up, name);
+        try {
+          if (d.get || d.set) {
+            // Both halves: a property the page may write (`element.innerHTML = …`) must stay writable, or the page's own
+            // code throws on a descriptor this harness made.
+            Object.defineProperty(proto, name, {
+              configurable: true,
+              enumerable: d.enumerable,
+              get: d.get && function () { return d.get.call(this); },
+              set: d.set && function (v) { return d.set.call(this, v); },
+            });
+          } else if (d.value !== undefined) {
+            Object.defineProperty(proto, name, { configurable: true, enumerable: d.enumerable, get: () => d.value });
+          }
+        } catch (e) {}
+      }
+    }
+  }
+} catch (e) {}
 try { g.ReadableStream = ReadableStream; g.TextDecoder = TextDecoder; g.TextEncoder = TextEncoder; } catch (e) {}
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;
@@ -1498,6 +1598,38 @@ const bootOrder = () => {
   return list;
 };
 vm.createContext(g);
+// What a page's script asks of a prototype it cannot see the property on: `Object.getOwnPropertyDescriptor(Proto, 'x')`
+// answering undefined. A DOM library may hold the accessor one prototype up (happy-dom keeps `currentScript` on
+// `Document.prototype` while the document's own prototype is `HTMLDocument.prototype`), and a vendor that wraps a
+// property reads the descriptor rather than the value — so it throws on the first one and the page's own modules never
+// run. Wrapped inside the page's own realm (its `Object` is not this one), one run names every such read and answers it
+// from the prototype it lives on, so the page keeps going instead of stopping at the first.
+let descMissing = [];
+try {
+  const seen = vm.runInContext(`(() => {
+    const gopd = Object.getOwnPropertyDescriptor;
+    const missing = [];
+    Object.getOwnPropertyDescriptor = function (obj, name) {
+      const d = gopd.call(Object, obj, name);
+      if (d !== undefined) return d;
+      const who = String((obj && obj.constructor && obj.constructor.name) || typeof obj);
+      // A page that instruments DOM *constructors* asks the constructor for a property its instances have
+      // (Object.getOwnPropertyDescriptor(HTMLDocument, 'currentScript')): the answer is on the constructor's
+      // prototype, so that is searched too, before the read is given up on.
+      const holders = [];
+      for (let p = obj && Object.getPrototypeOf(obj); p; p = Object.getPrototypeOf(p)) holders.push(p);
+      try { if (typeof obj === 'function' && obj.prototype) for (let p = obj.prototype; p; p = Object.getPrototypeOf(p)) holders.push(p); } catch (e) {}
+      for (const p of holders) {
+        const up = gopd.call(Object, p, name);
+        if (up !== undefined) { missing.push(who + '.' + String(name)); return up; }
+      }
+      if (obj && typeof obj === 'object' && name in obj) missing.push(who + '.' + String(name) + '(inherited)');
+      return undefined;
+    };
+    return missing;
+  })()`, g);
+  descMissing = seen || [];
+} catch (e) {}
 // The answer is written on the clock, not after the scripts finish: a chunk that never loads must not cost the call
 // its output (what the page did say so far is the answer). The window slides with each call, up to the hard cap —
 // and it starts after the page has booted, so a slow boot (a page with a hundred chunks) is not cut off mid-way.
@@ -1593,11 +1725,42 @@ const backstop = setTimeout(done, spec.settleMs + 64000);
       };
     }
   } catch (e) {}
+  // A consent manager registers the page's callbacks on `ready(fn)` and runs them when its own third-party bundle
+  // answers, usually through an iframe this sandbox has no channel to. The queue then waits forever, and a data layer
+  // that only fetches once consent is up never fetches (Etsy's search: one callback queued, none run). Running them is
+  // what `ready` means — the CMP is up — not a grant: the consent reported beside it is still the walk's own, and
+  // nothing optional is set. A callback the page cannot take is swallowed, never counted as the page's error.
+  const drainGates = () => {
+    for (const k of Object.keys(g)) {
+      if (!/consent|tcf|gpp|cmp|funding|airgap/i.test(k)) continue;
+      let gate; try { gate = g[k]; } catch (e) { continue; }
+      if (!gate || typeof gate.ready !== 'function') continue;
+      let q; try { q = gate.readyQueue || gate.queue || gate.waiting; } catch (e) { continue; }
+      if (!Array.isArray(q) || !q.length) continue;
+      const waiting = q.splice(0, q.length);
+      for (const f of waiting) { try { f(); } catch (e) { if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[gate] ' + k + ' callback threw: ' + String((e && e.message) || e) + '\n'); } catch (_) {} } } }
+      if (process.env.UNBROWSE_SIGN_DEBUG) { try { process.stderr.write('[gate] ran ' + waiting.length + ' callback(s) queued on ' + k + '\n'); } catch (e) {} }
+    }
+  };
+  drainGates();
+  setTimeout(drainGates, 50);
+  setTimeout(drainGates, 400);
   // What the page is waiting on, when the caller asks: a bounded summary of its own state, for a gate that is not a
   // missing API but a flag, a root, or a consent string.
   if (process.env.UNBROWSE_SIGN_DEBUG) {
     try {
       const storeKeys = (store) => { const out = []; try { const n = store && store.length || 0; for (let i = 0; i < Math.min(n, 40); i++) { const k = store.key(i); if (k) out.push(k); } } catch (e) {} return out; };
+      // What the page has and what it is waiting on: the elements at the top of the body, and the consent globals a
+      // gate registers (one that exposes `ready` is where a page's boot waits for a third party). The body's shape says
+      // whether the carried markup kept the mount the page's app renders into; nothing here names a site.
+      const gated = Object.keys(g).filter((k) => /consent|tcf|gpp|cmp|funding|airgap/i.test(k)).slice(0, 20);
+      const kids = [];
+      try {
+        const body = g.document.body;
+        const first = body && body.children;
+        const n = first && first.length || 0;
+        for (let i = 0; i < Math.min(n, 12); i++) { const el = first[i]; if (el) kids.push(String(el.tagName || '?').toLowerCase() + (el.id ? '#' + el.id : '')); }
+      } catch (e) {}
       const summary = {
         url: (g.location && g.location.href) || '',
         visibility: (g.document && g.document.visibilityState) || '',
@@ -1605,7 +1768,18 @@ const backstop = setTimeout(done, spec.settleMs + 64000);
         local: storeKeys(g.localStorage),
         session: storeKeys(g.sessionStorage),
         root: !!(g.document && g.document.getElementById && g.document.getElementById('root')),
-        consent: Object.keys(g).filter((k) => /consent|tcf|gpp|cmp|funding/i.test(k)).slice(0, 20),
+        bodyKids: kids,
+        consent: gated,
+        // A gate that takes callbacks and has not run them: the page's boot is waiting on a third party (a consent
+        // iframe, a challenge widget) that this sandbox has no way to answer. The count is what tells a queued boot
+        // from a page that simply has the global.
+        waitingOn: gated.filter((k) => { try { return typeof g[k].ready === 'function'; } catch (e) { return false; } })
+          .map((k) => {
+            try {
+              const q = g[k] && (g[k].readyQueue || g[k].queue || g[k].waiting);
+              return Array.isArray(q) ? k + ':' + q.length : k + ':?';
+            } catch (e) { return k + ':?'; }
+          }),
       };
       process.stderr.write('[page-state] ' + JSON.stringify(summary) + '\n');
     } catch (e) {}
@@ -2927,7 +3101,7 @@ pub(crate) struct DoorRun {
 /// Boots a challenge page's own scripts, with the session the walk had and a line to the node for its calls, and
 /// returns what it made and what it wrote. Not a route and not a site's data: the page's own proof, run in the
 /// page-shaped sandbox so a clearance the page earns is the site's, honestly computed. A page that asks for a
-/// person's act (a slider, a captcha) writes nothing, and the caller leaves the door to them.
+/// person's act (a slider, a captcha) writes nothing here; the agent or the owner meets that door instead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn door_pass(scripts: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<DoorRun> {
     let program = runtime()?;
@@ -3385,6 +3559,100 @@ mod tests {
         assert!(run.cookies.iter().any(|(k, v)| k == "cf_clearance" && v == "earned"), "{:?}", run.cookies);
     }
 
+    /// A stylesheet the page inserts answers its `load`: a bundler treats a CSS chunk like a script chunk and waits on
+    /// it before rendering the next thing, so an unanswered `<link>` aborts the page's own data call (trip.com's
+    /// flight list stopped on `ChunkLoadError: Loading CSS chunk list-csr-gateway-flight-list failed`, 2026-11-11).
+    #[test]
+    fn a_stylesheet_the_page_inserts_answers_its_load() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            (function () {
+                var link = document.createElement('link');
+                link.rel = 'stylesheet';
+                link.href = '/chunk.css';
+                link.onload = function () {
+                    fetch('/api/call', { method: 'POST', headers: { 'x-css': 'loaded' }, body: '{}' });
+                };
+                document.head.appendChild(link);
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example.com/api/call", Some("{}"));
+        let mut net = |_r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let said = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-css")).map(|(_, v)| v.as_str());
+        assert_eq!(said, Some("loaded"), "the stylesheet's load let the page go on: {:?}", signed.headers);
+    }
+
+    /// A tracker that wraps the XHR answer by descriptor (`Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,
+    /// 'response')`) finds both halves — and the page still works through them. Etsy's consent script stopped on
+    /// exactly this read when the answer's fields were plain instance properties (2026-11-11).
+    #[test]
+    fn a_page_that_wraps_the_xhr_answer_finds_its_accessors() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            (function () {
+                var proto = XMLHttpRequest.prototype;
+                ['readyState', 'status', 'responseText', 'response', 'responseType'].forEach(function (n) {
+                    var d = Object.getOwnPropertyDescriptor(proto, n);
+                    if (!d || typeof d.get !== 'function' || typeof d.set !== 'function') throw new Error(n + ' is not an accessor');
+                });
+                var x = new XMLHttpRequest();
+                x.open('GET', '/warm');
+                // The wrapper's own write path: a value set through the accessor reads back through it.
+                x.responseType = 'json';
+                if (x.responseType !== 'json') throw new Error('responseType did not round-trip: ' + x.responseType);
+                x.send(null);
+                fetch('/api/call', { method: 'POST', headers: { 'x-answer': String(x.responseType) }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example.com/api/call", Some("{}"));
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/warm" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some("{\"warm\":true}".into()), response_mime: "application/json".into(),
+                    resource_type: None, main_frame: None,
+                })
+            } else {
+                Err("not asked".into())
+            }
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let said = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-answer")).map(|(_, v)| v.as_str());
+        assert_eq!(said, Some("json"), "the wrapper wrote and read the answer through its accessors: {:?}", signed.headers);
+    }
+
+    /// A page's script that asks for a document of its own (`new DOMImplementation().createHTMLDocument`) gets one and
+    /// goes on to its call: a consent or polyfill script that throws on the constructor aborts the page's boot before
+    /// its own module graph runs (etsy.com's airgap.js, 2026-11-11).
+    #[test]
+    fn a_page_that_asks_for_a_dom_implementation_gets_one() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            (function () {
+                var doc = new DOMImplementation().createHTMLDocument('probe');
+                if (!doc || !doc.createElement) throw new Error('no document from the implementation');
+                doc.createElement('div');
+                fetch('/api/call', { method: 'POST', headers: { 'x-implementation': doc.title }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example.com/api/call", Some("{}"));
+        let mut net = |_r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let said = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-implementation")).map(|(_, v)| v.as_str());
+        assert_eq!(said, Some("probe"), "the document the page made is a document: {:?}", signed.headers);
+    }
+
     /// A page that reads a server-sent stream the way Trip's does (`response.body.getReader()`) and makes the call that
     /// follows it. The bridge answer may lose the content-type; the body says what it is, and the stream is readable.
     #[test]
@@ -3604,6 +3872,10 @@ mod tests {
             via('URL', new URL('https://shop.example.com/')); via('document', document); via('xhr', new XMLHttpRequest()); via('crypto', crypto);
             via('subtle', crypto.subtle); via('digest', crypto.subtle.digest); via('storage', localStorage); via('wasm', WebAssembly);
             via('encoder', new TextEncoder()); via('stream', new ReadableStream({})); via('headers', new Headers()); via('blob', new Blob(['x']));
+            // What the shim grew since: a DOM implementation, the XHR answer's accessors, the page's own descriptor reader.
+            via('implementation', document.implementation); try { via('DOMImplementation', new DOMImplementation()); } catch (e) {}
+            try { via('xhr-getter', Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'response').get); } catch (e) {}
+            via('gopd', Object.getOwnPropertyDescriptor); try { via('created', document.implementation.createHTMLDocument('t')); } catch (e) {}
             // A function the shim calls back (a chunk array's `push` it wraps): every caller above it, and what each was
             // called with.
             var walk = function (name, c) { for (var i = 0; c && i < 16; i++) { via(name, c); try { var a = c.arguments; if (a) for (var k = 0; k < a.length; k++) via(name + '-arg', a[k]); } catch (x) {} try { c = c.caller; } catch (x) { c = null; } } };

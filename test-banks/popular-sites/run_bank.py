@@ -98,6 +98,8 @@ NO_RESULTS = (
 )
 ECHO = ("results for", "result for", "search results", "you searched", "your search", "searching for", "showing results", "suche nach", "search for", "search:")
 TITLE_KEYS = ("title", "name", "headline", "label", "displayName", "display_name", "text", "description")
+# Emphasis a search answer puts inside a highlighted title.
+PLAIN_MARKUP = re.compile(r"</?(?:mark|em|strong|b|i)(?:\s[^>]*)?>", re.I)
 # Paths a read test must not replay without a person looking, whatever the route's write label says.
 WRITE_WORDS = re.compile(r"(^|[/_\-.])(add|cart|basket|checkout|order|pay|payment|subscribe|unsubscribe|signup|sign-up|register|login|logout|delete|update|create|vote|follow|like|comment|post|submit|send)([/_\-.?]|$)", re.I)
 # A call that suggests is not the search, however well its names match: only its own path says so.
@@ -187,9 +189,11 @@ def word_stems(value):
     return out or [normal(value)]
 
 
-def mentions(text, value):
+def mentions(text, value, aliases=()):
+    """Whether an answer's line names the value — itself, or a word the case says it stands for (`bjs` is Beijing: a
+    flight list names airports, never IATA codes)."""
     plain = normal(text)
-    return any(stem in plain for stem in word_stems(value))
+    return any(stem in plain for stem in word_stems(value)) or any(normal(a) in plain for a in aliases if a)
 
 
 def is_echo(line, value):
@@ -227,8 +231,15 @@ def keyed_title(record, depth=3):
         found, following = {}, []
         for node in level:
             for key, value in node.items():
-                if key in TITLE_KEYS and isinstance(value, str) and value.strip():
-                    found.setdefault(key, value)
+                # A key's own last segment names it: `title.default` is a title, `product_description.title` too. And a
+                # title is often a highlighted list — `highlight: {title: ["<mark>Domains</mark>"]}` — so a list of
+                # strings names a record as its first entry does, with the emphasis taken off.
+                stem = str(key).rsplit(".", 1)[-1].rsplit("_", 1)[-1]
+                if isinstance(value, list):
+                    first = next((v for v in value if isinstance(v, str) and v.strip()), "")
+                    value = PLAIN_MARKUP.sub("", first) if first else value
+                if (key in TITLE_KEYS or stem in TITLE_KEYS) and isinstance(value, str) and value.strip():
+                    found.setdefault(stem if key not in TITLE_KEYS else key, value)
                 elif isinstance(value, dict):
                     following.append(value)
         if found:
@@ -265,7 +276,7 @@ def largest_records(value):
     words comes before one known only by ids, whatever their lengths: an id says nothing of what was asked. Of two as
     long, the one whose records name themselves: a layout can list as many slots, holding only ids, as the results it
     lays out."""
-    best, best_rank = [], (False, 0, 0)
+    best, best_rank = [], (False, 0, 0, 0)
     stack = [value]
     while stack:
         node = stack.pop()
@@ -275,8 +286,12 @@ def largest_records(value):
             objects = [n for n in node if isinstance(n, dict) and record_title(n).strip()]
             named = sum(1 for n in objects if keyed_title(n))
             words = len(objects) >= 3 and sum(says_words(record_title(n)) for n in objects) * 2 >= len(objects)
-            if (words, len(objects), named) > best_rank:
-                best, best_rank = objects, (words, len(objects), named)
+            # Distinct names before a longer list of the same one: an answer that repeats a site's own name ten times
+            # beside ten results is a menu, and its lines would read the same whatever was asked (WordPress.com's
+            # search nests its titles and repeats `blog_name` in another list).
+            distinct = len({record_title(n).strip() for n in objects})
+            if (words, distinct, len(objects), named) > best_rank:
+                best, best_rank = objects, (words, distinct, len(objects), named)
             stack.extend(node)
     return best
 
@@ -320,15 +335,32 @@ def no_results_in(lines):
     return any(any(normal(p) in normal(l) for p in NO_RESULTS) or ZERO_FOUND.search(l) or EMPTY_LIST.search(l) for l in lines)
 
 
-def compare(answers):
+def compare(answers, aliases=None):
     """Each answer's own lines: those no other value's answer holds. `answers` maps a step to (value, read_answer)."""
     held = {step: set(a["lines"]) for step, (_, a) in answers.items()}
     out = {}
     for step, (value, answer) in answers.items():
         others = set().union(*[lines for other, lines in held.items() if other != step]) if len(held) > 1 else set()
         own = [l for l in dict.fromkeys(answer["lines"]) if l not in others]
-        results = [l for l in own if not is_echo(l, value) and not (answer["kind"] == "object" and carries_the_query(l, value))]
-        hits = [l for l in results if mentions(l, value)]
+        # An object answer that only carries the query back (its own search box, a breadcrumb) says nothing about it.
+        carried = lambda l: answer["kind"] == "object" and carries_the_query(l, value)
+        results = [l for l in own if not is_echo(l, value) and not carried(l)]
+        # A hit is a line of the answer that names the value, shared with the other answers or not: an answer that names
+        # many things (a flight list of every airport a route touches) leaves few lines of its own, and the query's own
+        # name is still in it. Echoes are not hits (`is_echo`).
+        # A hit is a line of the answer that names the value — but a line every answer shares names the page, not the
+        # query. Where this answer names the value in more lines than any other does, the naming is the answer's own
+        # (a flight list names the city it departs from and also every airport its route touches); where it names it no
+        # more than the others, only lines of its own count.
+        words = (aliases or {}).get(value, ())
+        mine = [l for l in dict.fromkeys(answer["lines"]) if not is_echo(l, value) and not carried(l) and mentions(l, value, words)]
+        # How many times an answer names the value, echo lines aside: a flight list says `Beijing` 160 times for `bjs`
+        # and `Shanghai` 28, and the reverse for `sha` — while a menu line both answers share says it once each.
+        def named(a):
+            plain = [normal(l) for l in dict.fromkeys(a["lines"]) if not is_echo(l, value)]
+            return sum(p.count(normal(value)) + sum(p.count(normal(w)) for w in words if w) for p in plain)
+        theirs = max((named(a) for other, a in answers.values() if other != step), default=0)
+        hits = mine if named(answer) > theirs else [l for l in mine if l in own]
         out[step] = {"own_lines": len(results), "hits": len(hits), "titles": [shorten(l) for l in (hits or results)[:3]], "_own": results}
     return out
 
@@ -339,7 +371,7 @@ def overlap(a, b):
     return len(first & second) / max(1, min(len(first), len(second)))
 
 
-def judge_check(step, value, read, own, ok):
+def judge_check(step, value, read, own, ok, aliases=None):
     """What a check's answer suggests. `own` is its entry from `compare`."""
     door = door_in(read["head"])
     # A short page's footer can say "sign in": a page that says it found nothing is no login wall.
@@ -1101,6 +1133,9 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
     its seconds are kept beside its answer. `browser_program` times the same URL in a real browser once, which is what
     a warm call has to beat to have been worth learning."""
     site, goal, values = case["site"], case["goal"], case["values"]
+    # What a case's values stand for, when an answer never says them itself (`bjs` is Beijing: a flight list names
+    # airports and never IATA codes). A case may say so with `aliases`; without it the value must be said.
+    aliases = {k: list(v) for k, v in (case.get("aliases") or {}).items()}
     prefix = "after_judge_" if after_judge else ""
     checks, kept, calls, errors = [], {}, [0], {}
     retried = False
@@ -1216,7 +1251,7 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             time.sleep(gap)
 
     answers = {s: kept[s] for s in kept if s != "recheck"}
-    compared = compare(answers)
+    compared = compare(answers, aliases)
     for check in checks:
         step = check["step"]
         if check.get("outcome"):
@@ -1256,7 +1291,7 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             else:
                 check["outcome"], check["why"] = "fail", words
         else:
-            check["outcome"], check["why"] = judge_check(step, value, read, own, ok)
+            check["outcome"], check["why"] = judge_check(step, value, read, own, ok, aliases.get(value, ()))
         check["evidence"]["prices"] = read["prices"]
         if step in ("first", "replay", "call_unrelated"):
             # A value the answer has no reason to say (a city code, for a list of flights): the list itself is the read.

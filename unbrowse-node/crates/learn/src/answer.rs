@@ -253,6 +253,12 @@ pub fn replayed_not_an_answer(step: &Step, asked: &url::Url, got: &Exchange) -> 
             return Some(why);
         }
     }
+    // A page that runs code and says nothing is a gate, whatever its status: a site may answer a navigation `202`
+    // with a script-only stub and serve the page once the code has run (Booking.com does). Answering that stub is
+    // answering nothing; the page needs its own browser.
+    if got.is_main_document() && crate::page::a_door(got.status, got.response_body.as_deref().unwrap_or_default(), &got.url) {
+        return Some(format!("the site answered {} with a page that runs code and says nothing: the page needs its own browser", got.status));
+    }
     if detour(asked, &got.url) {
         return Some(format!("the site sent it to another page ({}) that names this one to come back to: a sign-in or a wall", got.url.path()));
     }
