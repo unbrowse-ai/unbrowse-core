@@ -6131,27 +6131,17 @@ async fn e2e_inspect() {
     let url = data["url"]
         .as_str()
         .expect("inspect url should be a string");
-    assert!(
-        url.starts_with("http://127.0.0.1:"),
-        "Inspect URL should be http://127.0.0.1:<port>, got: {}",
-        url
-    );
-
-    // Verify the HTTP redirect serves a 302 to the DevTools frontend
-    let http_resp = reqwest::get(url).await;
-    match http_resp {
-        Ok(r) => {
-            let final_url = r.url().to_string();
-            assert!(
-                final_url.contains("devtools/devtools_app.html"),
-                "Redirect should point to DevTools frontend, got: {}",
-                final_url
-            );
-        }
-        Err(e) => {
-            panic!("HTTP GET to inspect URL failed: {}", e);
-        }
-    }
+    // A launched browser's debugger is on a pipe, with no HTTP server to serve DevTools from: DevTools opens as a tab of
+    // that browser, from the copy it carries, pointed at the daemon's inspect proxy.
+    let proxy = url
+        .strip_prefix("devtools://devtools/bundled/devtools_app.html?ws=")
+        .unwrap_or_else(|| panic!("Inspect URL should be the browser's own DevTools, got: {url}"));
+    assert!(proxy.starts_with("127.0.0.1:"), "{url}");
+    let (_ws, _) = tokio_tungstenite::connect_async(format!("ws://{proxy}"))
+        .await
+        .expect("the inspect proxy DevTools is pointed at answers");
+    let targets = state.browser.as_ref().unwrap().client.send_command("Target.getTargets", None, None).await.unwrap();
+    assert!(targets.to_string().contains("devtools://devtools/bundled/devtools_app.html"), "DevTools opened as a tab: {targets}");
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     assert_success(&resp);

@@ -6477,8 +6477,19 @@ async fn handle_inspect(state: &mut DaemonState) -> Result<Value, String> {
     let proxy_handle = mgr.client.inspect_handle();
 
     let server = InspectServer::start(proxy_handle, target_id, chrome_hp).await?;
-    let url = server.url();
-    open_url_in_browser(&url);
+    let url = if mgr.debugger_serves_http() {
+        let url = server.url();
+        open_url_in_browser(&url);
+        url
+    } else {
+        // A browser this daemon launched keeps its debugger on a pipe, with no HTTP server to serve DevTools from:
+        // DevTools opens as a tab of that browser, from the copy it carries.
+        let url = server.frontend_in_browser();
+        mgr.client
+            .send_command("Target.createTarget", Some(json!({ "url": url })), None)
+            .await?;
+        url
+    };
 
     state.inspect_server = Some(server);
     Ok(json!({ "opened": true, "url": url }))
