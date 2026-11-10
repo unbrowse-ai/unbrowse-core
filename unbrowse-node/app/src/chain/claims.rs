@@ -11,6 +11,9 @@ use super::*;
 /// `Worth`, as in the claim loop, the node waits a share of the epoch drawn from its own address, so the network's
 /// nodes don't all send it at the epoch's first minute; the first to send runs it and the rest find it run.
 pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: ClaimWhen) -> Result<Option<String>, String> {
+    // Over a v4 pool Settlement's swaps are held to the mean of the adapter's samples; a sample is due every eighth of
+    // its window, whether or not a batch runs, and costs only its gas.
+    let _ = note_pool_price(chain, keys).await;
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
@@ -37,9 +40,6 @@ pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
     // takes once mined. The limit is set instead: what isn't used isn't paid.
     let call = s.burnBatch().gas(BURN_BATCH_GAS);
     if call.call().await.is_err() {
-        // Over a v4 pool, Settlement's swaps are held to the price the adapter last saw in an earlier block: once the
-        // price has moved past its drift with no swap through it, every swap waits until the price is noted again.
-        let _ = note_pool_price(chain, keys).await;
         return Ok(None);
     }
     if short_of(&call, me).await?.is_some() {
@@ -50,10 +50,10 @@ pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
     Ok(Some(tx))
 }
 
-/// Notes the v4 pool's price and liquidity on its adapter (`V4UnbPool.poke`) when the adapter's last sighting is more
-/// than a twenty-fourth of an epoch old: Settlement's swaps through it read the latest sighting from an earlier block
-/// (`steadyQuoteUnbOut`), so a price that moved with no swap through the adapter holds every swap until someone notes
-/// it. The stand-in pool reads its own block's start and has no `seenBefore`: nothing is sent.
+/// Samples the v4 pool's price on its adapter (`V4UnbPool.poke`) once a sample is due (`sampleDue`, an eighth of the
+/// adapter's averaging window since the last): Settlement's swaps through it are held to the samples' mean
+/// (`steadyQuoteUnbOut`), so a node keeps the samples coming. The stand-in pool sees every change to its own price and
+/// has no `sampleDue`: nothing is sent.
 async fn note_pool_price(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
     let d = chain.deployed()?;
     if d.pool == Address::ZERO {
@@ -61,9 +61,7 @@ async fn note_pool_price(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<
     }
     let p = as_signer(owner_signer(keys)?).await?;
     let a = V4UnbPool::new(d.pool, &p);
-    let Ok(seen) = a.seenBefore().call().await else { return Ok(None) };
-    let at = p.get_block_number().await.map_err(|e| e.to_string())?;
-    if seen.at + (d.blocks_per_epoch() / 24).max(1) > at {
+    if !a.sampleDue().call().await.unwrap_or(false) {
         return Ok(None);
     }
     let call = a.poke();

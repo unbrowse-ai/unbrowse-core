@@ -560,7 +560,7 @@ contract V4QuoteGasTest is Test {
         V4PoolKey memory k = V4PoolKey(USDC_, UNB_, 3000, spacing, address(0));
         m = new DenseTicksManager(k, 1e24);
         a = new V4UnbPool(IV4PoolManager(address(m)), k, USDC_, 0, 3000);
-        vm.roll(block.number + 1); // the reference is the construction's sighting, from an earlier block
+        vm.roll(block.number + 2 * 900); // a mean needs a whole window of samples since construction
     }
 
     /// `poolBuy` quotes twice (the swap and its sliver) before it swaps. A buy that moves the price 1%, all the impact
@@ -589,8 +589,8 @@ contract V4QuoteGasTest is Test {
         emit log_named_uint("two steady quotes, spacing 1, gas", used1);
     }
 
-    /// A price pushed against a buyer by more than `MAX_DRIFT_BPS` since the reference quotes nothing; a quote in the
-    /// block the price was noted in has no reference yet; a price that moved in the buyer's favour quotes as usual.
+    /// A price pushed against a buyer by more than `MAX_DRIFT_BPS` under the samples' mean quotes nothing; a price that
+    /// moved in the buyer's favour quotes as usual.
     function test_aPricePushedAgainstABuyerQuotesNothing() public {
         (V4UnbPool a, DenseTicksManager m) = _adapter(60);
         assertGt(a.steadyQuoteUnbOut(1e18), 0);
@@ -600,9 +600,35 @@ contract V4QuoteGasTest is Test {
         assertGt(a.quoteUnbOut(1e18), 0, "the plain quote still reads the pool as it stands");
         m.setPrice(uint160(uint256(1 << 96) * 10_100 / 10_000));
         assertGt(a.steadyQuoteUnbOut(1e18), 0, "moved the buyer's way");
+    }
+
+    /// `poke` can't move the reference by itself (R2-CONTRACTS-1): a price pushed in block N, sampled by anyone and let
+    /// go, weighs nothing in the mean, since the blocks around a sample count at the better price of it and its
+    /// neighbours. A push held across samples moves the mean only as it is held: half a window isn't enough, two are.
+    function test_settlement_swap_rejects_cross_block_price_manipulation_v4() public {
+        (V4UnbPool a, DenseTicksManager m) = _adapter(60);
+        uint160 honest = m.sqrtP();
+        uint160 pushed = uint160(uint256(honest) * 9_800 / 10_000); // about 4% against a buyer
+        // Pushed and sampled in block N, let go after.
+        m.setPrice(pushed);
         a.poke();
-        assertGt(a.steadyQuoteUnbOut(1e18), 0, "a poke in this block holds quotes only from the next");
-        (, uint64 at,) = a.seenBefore();
-        assertLt(at, block.number);
+        m.setPrice(honest);
+        vm.roll(block.number + 1);
+        a.poke();
+        // Pushed again in N+2, the target swap's block: the mean is the honest price.
+        vm.roll(block.number + 1);
+        m.setPrice(pushed);
+        assertEq(a.steadyQuoteUnbOut(1e18), 0, "a sample of a pushed price doesn't make it the reference");
+        // Held, and sampled every eighth of the window as a node does: half a window isn't enough.
+        for (uint256 i; i < 4; ++i) {
+            vm.roll(block.number + a.SAMPLE_BLOCKS());
+            a.poke();
+        }
+        assertEq(a.steadyQuoteUnbOut(1e18), 0, "held half a window, still refused");
+        for (uint256 i; i < 16; ++i) {
+            vm.roll(block.number + a.SAMPLE_BLOCKS());
+            a.poke();
+        }
+        assertGt(a.steadyQuoteUnbOut(1e18), 0, "held two windows, it is the price");
     }
 }

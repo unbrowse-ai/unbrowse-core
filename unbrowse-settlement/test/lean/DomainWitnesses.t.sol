@@ -196,6 +196,83 @@ contract DomainWitnessesTest is BountiesBase {
         }
     }
 
+    /// `key` (a wallet with its own key) becomes `payer`'s agent key: `payer` grants it and it signs a voucher of
+    /// `payer`'s that is claimed, so both sides signed for the join.
+    function _keyOf(address payer, address key) internal {
+        usdc.faucet(payer, 100 ether);
+        vm.startPrank(payer);
+        usdc.approve(address(s), type(uint256).max);
+        s.deposit(100 ether);
+        s.authorizeAgent(key, 10 ether, 0);
+        vm.stopPrank();
+        _pay(payer, _ownerKeys[key], ENTRY_A);
+    }
+
+    /// Whatever the seed, the wallets in `group` hold at most one seat between them, and over the seeds they hold one.
+    function _oneSeat(address[] memory group, string memory tag) internal {
+        uint256 held;
+        for (uint256 j; j < 8; ++j) {
+            uint256 snap = vm.snapshotState();
+            uint256 rid = _requestSeeded(keccak256(abi.encode(tag, j)));
+            (,,,, Domains.State state,,,, address[5] memory drawn,,,,,) = d.roundOf(rid);
+            assertEq(uint8(state), uint8(Domains.State.Drawn), "enough parties fill five seats");
+            uint256 seats;
+            for (uint256 i; i < 5; ++i) {
+                for (uint256 g; g < group.length; ++g) {
+                    if (drawn[i] == group[g]) ++seats;
+                }
+            }
+            assertLe(seats, 1, "one controller, one seat");
+            held += seats;
+            vm.revertToState(snap);
+        }
+        assertGt(held, 0, "the set is drawn at all");
+    }
+
+    /// The controller is the canonical root of the set the agent keys join, not a pointer one hop away. Two wallets that
+    /// grant each other and each sign for the other, and a chain A <- B <- C (B a key of A, C a key of B, joined in
+    /// the order that once left B and C apart from A), are one controller each: one witness seat per set, with five
+    /// other witnesses enlisted.
+    function test_witness_draw_rejects_reciprocal_and_transitive_agent_controllers() public {
+        _enlist(9);
+        // ws[0] and ws[1], each the other's key.
+        _keyOf(ws[0], ws[1]);
+        _keyOf(ws[1], ws[0]);
+        assertEq(s.controllerOf(ws[0]), s.controllerOf(ws[1]), "reciprocal keys: one controller");
+        // ws[2] <- ws[3] <- ws[4]: the key of a key, joined from the far end first.
+        _keyOf(ws[3], ws[4]);
+        _keyOf(ws[2], ws[3]);
+        assertEq(s.controllerOf(ws[4]), s.controllerOf(ws[2]), "a chain: one controller");
+        assertEq(s.controllerOf(ws[3]), s.controllerOf(ws[2]));
+        address[] memory pair = new address[](2);
+        (pair[0], pair[1]) = (ws[0], ws[1]);
+        _oneSeat(pair, "reciprocal");
+        address[] memory chain = new address[](3);
+        (chain[0], chain[1], chain[2]) = (ws[2], ws[3], ws[4]);
+        _oneSeat(chain, "chain");
+        // And joining the two sets by one more key leaves one controller for all five.
+        _keyOf(ws[1], ws[2]);
+        for (uint256 i; i < 5; ++i) {
+            assertEq(s.controllerOf(ws[i]), s.controllerOf(ws[0]), "one set, one root");
+        }
+    }
+
+    /// FailureCap counts only paid use the chain can't link to the payer, by the canonical controller: a payer's line to
+    /// the entry of a wallet at the far end of a key chain is its own use, and counts nothing.
+    function test_failure_cap_links_transitive_agent_controllers() public {
+        _enlist(3);
+        _keyOf(ws[1], ws[2]); // ws[2] a key of ws[1]
+        _keyOf(ws[0], ws[1]); // ws[1] a key of ws[0]
+        bytes32 far = _id("wit2"); // ws[2]'s own entry
+        uint64 e = s.epoch();
+        vm.prank(ws[0]);
+        s.authorizeAgent(vm.addr(0xFA11), 10 ether, 0);
+        _pay(ws[0], 0xFA11, far);
+        _warp(2);
+        (uint256 lines,,) = s.failures().countsOf(ws[0], e + 2);
+        assertEq(lines, 1, "only the line to the builder's entry (`_keyOf`) counts: one to its own set's entry is no paid use");
+    }
+
     /// A witness the token won't pay (its issuer blocks the wallet) can't keep the round from ending: its fee burns and
     /// the round settles. A transfer that reverted used to revert `settle` for good, holding the binding, the deposit
     /// and every answer deposit with it.
