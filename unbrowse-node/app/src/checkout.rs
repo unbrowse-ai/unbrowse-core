@@ -118,7 +118,7 @@ pub fn controls_of(snapshot: &Value) -> Vec<Control> {
             if !matches!(tag.as_str(), "FORM" | "INPUT" | "SELECT" | "OPTION" | "TEXTAREA" | "BUTTON") {
                 continue;
             }
-            let raw: Vec<&str> = nodes["attributes"][i].as_array().map(|a| a.iter().map(|x| s(x)).collect()).unwrap_or_default();
+            let raw: Vec<&str> = nodes["attributes"][i].as_array().map(|a| a.iter().map(&s).collect()).unwrap_or_default();
             let mut attrs: Vec<(String, String)> = raw
                 .chunks(2)
                 .filter_map(|kv| {
@@ -371,7 +371,7 @@ mod tests {
         reloaded.document = "document:L2".into();
         assert!(same_order(&approved, &reloaded, &[]).is_err(), "the page loaded again");
         // An amount that was set can't become "the card": only an empty field takes the card.
-        let filled_amount = page(&"4242424242424242".to_string(), "", "/pay");
+        let filled_amount = page("4242424242424242", "", "/pay");
         assert!(same_order(&page("10.00", "", "/pay"), &filled_amount, &typed).is_err());
         // A card's value in a field the node didn't fill it into (an empty tip box given the card's year) is no card.
         let mut empty_amount = page("", "", "/pay");
@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(typed.len(), 1, "the number went into its one field");
         assert_eq!(same_order(&approved, &after_number, &typed), Ok(()));
         // A value the page doesn't mark as a card's, filled where the browser didn't hold it to a card input: no card.
-        assert!(filled_by(&page("10.00", "", "/pay"), &page("10.00", "2028", "/pay"), "2028", false).is_empty() == false, "the field marks itself cc-number");
+        assert!(!filled_by(&page("10.00", "", "/pay"), &page("10.00", "2028", "/pay"), "2028", false).is_empty(), "the field marks itself cc-number");
         let mut tip_before = page("10.00", "", "/pay");
         let mut tip_after = page("10.00", "", "/pay");
         for m in [&mut tip_before, &mut tip_after] {
