@@ -813,6 +813,12 @@ impl BrowserMint {
                 if e.starts_with("mint unresolved (") {
                     return Err(MintError::Browser(e));
                 }
+                // The site's profile is open in a browser already — this node's own signing browser, left open for the
+                // next call, or someone browsing. No second browser can open it, and the CLI path can't either: say so
+                // rather than walk nothing and answer an empty list of calls (trip.com's walk came back with none).
+                if e.contains("already open in a running browser") {
+                    return Err(MintError::Browser(format!("the site's browser is open, so this walk can't open it: {e}")));
+                }
                 eprintln!("[mint] in-process engine: {e}");
                 return Ok(None);
             }
