@@ -1514,7 +1514,19 @@ fn align(a: &Trace, b: &Trace) -> HashMap<usize, usize> {
 }
 
 fn url_template(ex: &Exchange, fields: &[Field]) -> String {
-    let variable = |loc: &Loc| fields.iter().any(|f| &f.loc == loc && !matches!(f.class, Class::Constant { .. }));
+    // A hole is a value the *caller* (or an earlier answer) fills. A piece the page's own code makes stays as the page
+    // made it: a route step that is page-signed is found by the address the page called, and a template hole there sends
+    // the signer looking for a URL the page never asks (trip.com's `/restapi/soa2/37106/%7Bpath[3]%7D`, which none of the
+    // page's 402 calls was), so the whole chain failed on a step before the target.
+    let variable = |loc: &Loc| {
+        fields.iter().any(|f| {
+            &f.loc == loc
+                && matches!(
+                    f.class,
+                    Class::Input { .. } | Class::Derived { .. } | Class::Piece { .. } | Class::Fresh { .. } | Class::Minted { .. }
+                )
+        })
+    };
     let mut url = format!("{}://{}", ex.url.scheme(), ex.url.host_str().unwrap_or_default());
     if let Some(port) = ex.url.port() {
         url.push_str(&format!(":{port}"));
