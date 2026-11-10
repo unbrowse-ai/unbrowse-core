@@ -120,6 +120,13 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         let (goal, session) = (goal2, session2);
         let named = Some(site.as_str()).filter(|s| !s.is_empty());
         let on = crate::browse::site(&args, named, &session)?;
+        // A site a card sits in is refused here, before the node does anything of its own in its pages (its passkey
+        // guard, a look before a click): what `act` would refuse sets nothing off first. A card's own approved fill
+        // goes on, held to the measurement (`browse::fill_card`).
+        if crate::browse::card_fill(&args).is_none() {
+            crate::browse::refuse_where_a_card_sits(&on, &args)?;
+        }
+        let card_held = crate::browse::site_holds_a_card(&on);
         // A goal names the flow it was given in. One given with a page to open is that page's: the flow being left
         // keeps its own, and is learned under it below.
         if !goal.trim().is_empty() && !leaves {
@@ -141,7 +148,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // A site with a passkey in the vault gets the node's authenticator before the page can ask for it, and again
         // once a command has started its browser.
         if let Ok(keys) = n.key() {
-            crate::passkey::on_browse(&on, keys);
+            // The node's passkey guard is script it puts in the site's pages: none goes into a site a card sits in.
+            if !card_held {
+                crate::passkey::on_browse(&on, keys);
+            }
             // A page may show a vault password before any is filled: the reply hides it all the same.
             crate::browse::know_vault(&on, keys)?;
         }
@@ -157,7 +167,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         if let Some(leaving) = leaving {
             leaving.over(done.is_ok());
         }
-        if let (Ok(_), Ok(keys)) = (&done, n.key()) {
+        if let (Ok(_), Ok(keys), false) = (&done, n.key(), card_held) {
             crate::passkey::on_browse(&on, keys);
             // A vault login filled is an *agent's* sign-in, and a passkey one could make would be a credential
             // stronger than the agent's own key: this arms nothing (`passkey::SignIn`). The owner's own sign-in
