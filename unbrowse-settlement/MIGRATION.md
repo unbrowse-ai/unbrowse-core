@@ -222,3 +222,13 @@ the owner may change, which is a new deployment.
   revealed. A drawn witness that never committed is taken off the list (`Unenlisted`). A first round that fails
   without `MAJORITY` reveals against its wallet returns the requester's deposit less the fees (it burned before); a
   re-check that stands without `MAJORITY` naming the wallet returns the challenger's UNB.
+- **Swaps read a price the transaction can't move (R4.6, R6.9, R9.27).** `IUnbPool` gained `steadyReserveUsdc()`
+  and `steadyQuoteUnbOut(usdcIn)`, and Settlement's cap, quote and impact guard read only those. `UnbPool` snapshots
+  its reserves at the first change of each block (`startOfBlock`): the steady quote is zero when the price now gives a
+  buyer of UNB less than at the block's start by more than `MAX_DRIFT_BPS` (100), or the pool was empty then, and the
+  steady reserve is the lower of the two. `V4UnbPool` notes the pool's price and liquidity at construction, after each
+  of its swaps and on `poke()` (anyone), and holds quotes to the latest sighting from an earlier block (`seenBefore`).
+  A claim whose swap a transaction pushed waits as held USDC (`WithholdHeld`), a burn batch reverts
+  `Refused(NoLiquidity)`. Owner step: after a price move of more than 1% with no swap through the adapter, anyone
+  (the node, or a burn-batch caller) calls `poke()` a block before the next swap. A new pool is swapped through from
+  the block after it is seeded.

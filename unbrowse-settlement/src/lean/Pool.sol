@@ -32,6 +32,15 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
     uint256 public reserveUsdc;
     uint256 public reserveUnb;
 
+    /// @notice The most the price may have moved against a buyer of UNB since the block began for `steadyQuoteUnbOut`
+    ///         to quote, in basis points (OPEN, owner-tunable; 1%, the impact Settlement's own swaps are held to).
+    uint256 public constant MAX_DRIFT_BPS = 100;
+    /// @dev The reserves as the block `_startBlock` began: taken at the first change of each block, so a transaction
+    ///      can't move what Settlement's quotes are held to.
+    uint256 private _startUsdc;
+    uint256 private _startUnb;
+    uint256 private _startBlock;
+
     event LiquidityAdded(address indexed provider, address indexed to, uint256 usdcIn, uint256 unbIn, uint256 shares);
     event LiquidityRemoved(
         address indexed provider, address indexed to, uint256 usdcOut, uint256 unbOut, uint256 shares
@@ -70,6 +79,7 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
         returns (uint256 shares, uint256 usdcIn, uint256 unbIn)
     {
         if (to == address(0)) revert ZeroAddress();
+        _snap();
         uint256 supply = totalSupply();
         if (supply == 0) {
             (usdcIn, unbIn) = (usdcMax, unbMax);
@@ -101,6 +111,7 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
     {
         if (to == address(0)) revert ZeroAddress();
         if (shares == 0) revert ZeroAmount();
+        _snap();
         uint256 supply = totalSupply();
         usdcOut = shares * reserveUsdc / supply;
         unbOut = shares * reserveUnb / supply;
@@ -111,6 +122,33 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
         _usdc.safeTransfer(to, usdcOut);
         _unb.safeTransfer(to, unbOut);
         emit LiquidityRemoved(msg.sender, to, usdcOut, unbOut, shares);
+    }
+
+    // ─────────────────────────────────────────────────────────────── the block's start
+
+    /// @dev Keeps the reserves as this block began, before its first change.
+    function _snap() private {
+        if (_startBlock != block.number) (_startUsdc, _startUnb, _startBlock) = (reserveUsdc, reserveUnb, block.number);
+    }
+
+    /// @notice The reserves as this block began.
+    function startOfBlock() public view returns (uint256 usdcReserve, uint256 unbReserve) {
+        return _startBlock == block.number ? (_startUsdc, _startUnb) : (reserveUsdc, reserveUnb);
+    }
+
+    function steadyReserveUsdc() external view returns (uint256) {
+        (uint256 u,) = startOfBlock();
+        return u < reserveUsdc ? u : reserveUsdc;
+    }
+
+    /// @notice `quoteUnbOut`, or zero when the price now gives a buyer of UNB less than it did as the block began, by
+    ///         more than MAX_DRIFT_BPS, or the pool was empty then.
+    function steadyQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        (uint256 u, uint256 n) = startOfBlock();
+        if (u == 0 || n == 0) return 0;
+        // UNB a unit of USDC buys, now against then: rUnb/rUsdc ≥ (1 − drift)·n/u.
+        if (reserveUnb * u * BPS < n * reserveUsdc * (BPS - MAX_DRIFT_BPS)) return 0;
+        return _out(usdcIn, reserveUsdc, reserveUnb);
     }
 
     // ─────────────────────────────────────────────────────────────── quotes
@@ -169,6 +207,7 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
     {
         if (to == address(0)) revert ZeroAddress();
         if (amountIn == 0) revert ZeroAmount();
+        _snap();
         (uint256 rIn, uint256 rOut) = usdcForUnb ? (reserveUsdc, reserveUnb) : (reserveUnb, reserveUsdc);
         amountOut = _out(amountIn, rIn, rOut);
         if (amountOut == 0) revert NoLiquidity();

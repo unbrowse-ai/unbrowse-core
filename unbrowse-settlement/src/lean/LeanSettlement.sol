@@ -230,8 +230,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     address private constant BURN = 0x000000000000000000000000000000000000dEaD;
     /// @notice The most a swap's own size may cost it against the pool's price, in basis points. The guard reads no
     ///         price feed (R10.17): it compares the swap's quote with a sliver of it quoted on the same reserves, so it
-    ///         bounds how far the swap moves the pool. With the 4% fee charged on each leg of a sandwich, a trade that
-    ///         moves the price by about twice this can't be sandwiched at a profit, wherever the price was pushed first.
+    ///         bounds how far the swap moves the pool. Both quotes are the pool's steady ones (`steadyQuoteUnbOut`),
+    ///         zero when the price has moved against a buyer since an earlier block by more than the pool's drift, and
+    ///         the burn batch's cap reads the reserve as it stood then (`steadyReserveUsdc`): a transaction that moves
+    ///         the pool first can neither push the price Settlement buys at nor raise how much it buys.
     uint256 private constant MAX_IMPACT_BPS = 100;
     /// @notice The sliver is the swap divided by this.
     uint256 private constant IMPACT_PROBE = 100;
@@ -510,7 +512,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         usdcIn = usdcMax;
         if (capped) {
             // At most BURN_BATCH_BPS of the pool's USDC (R4.6), well inside MAX_IMPACT_BPS on a constant-product pool.
-            uint256 most = p.reserveUsdc() * BURN_BATCH_BPS / Bond.BPS;
+            uint256 most = p.steadyReserveUsdc() * BURN_BATCH_BPS / Bond.BPS;
             if (most < usdcIn) usdcIn = most;
         }
         unbOut = usdcIn == 0 ? 0 : _quote(p, usdcIn);
@@ -537,7 +539,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///      compiler writes a call's encoding, checks and decoding out again at every place it is made, so one place
     ///      for each keeps the contract inside EIP-170's 24,576 bytes, with room for the fixes still to come.
     function _quote(IUnbPool p, uint256 usdcIn) private view returns (uint256) {
-        return p.quoteUnbOut(usdcIn);
+        return p.steadyQuoteUnbOut(usdcIn);
     }
 
     /// @dev This contract's balance of `t`: one place for the call (`_quote`).

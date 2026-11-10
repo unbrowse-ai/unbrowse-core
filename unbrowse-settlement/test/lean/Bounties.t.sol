@@ -64,6 +64,8 @@ abstract contract BountiesBase is Test {
         usdc.approve(address(pool), SEED);
         unb.approve(address(pool), SEED);
         pool.addLiquidity(SEED, SEED, 0, address(this));
+        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
+        vm.roll(vm.getBlockNumber() + 1);
         _deploy();
     }
 

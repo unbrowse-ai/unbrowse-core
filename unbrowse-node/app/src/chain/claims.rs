@@ -36,11 +36,42 @@ pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
     // A gas estimate runs at a base fee of zero too, skips the repayment's transfer, and comes in short of what the batch
     // takes once mined. The limit is set instead: what isn't used isn't paid.
     let call = s.burnBatch().gas(BURN_BATCH_GAS);
-    if call.call().await.is_err() || short_of(&call, me).await?.is_some() {
+    if call.call().await.is_err() {
+        // Over a v4 pool, Settlement's swaps are held to the price the adapter last saw in an earlier block: once the
+        // price has moved past its drift with no swap through it, every swap waits until the price is noted again.
+        let _ = note_pool_price(chain, keys).await;
+        return Ok(None);
+    }
+    if short_of(&call, me).await?.is_some() {
         return Ok(None);
     }
     let tx = send!(call, "the burn batch");
     log("Ran the burn batch", "claim", None, &tx, Some("repaid its gas from the burn buffer".into()));
+    Ok(Some(tx))
+}
+
+/// Notes the v4 pool's price and liquidity on its adapter (`V4UnbPool.poke`) when the adapter's last sighting is more
+/// than a twenty-fourth of an epoch old: Settlement's swaps through it read the latest sighting from an earlier block
+/// (`steadyQuoteUnbOut`), so a price that moved with no swap through the adapter holds every swap until someone notes
+/// it. The stand-in pool reads its own block's start and has no `seenBefore`: nothing is sent.
+async fn note_pool_price(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
+    let d = chain.deployed()?;
+    if d.pool == Address::ZERO {
+        return Ok(None);
+    }
+    let p = as_signer(owner_signer(keys)?).await?;
+    let a = V4UnbPool::new(d.pool, &p);
+    let Ok(seen) = a.seenBefore().call().await else { return Ok(None) };
+    let at = p.get_block_number().await.map_err(|e| e.to_string())?;
+    if seen.at + (d.blocks_per_epoch() / 24).max(1) > at {
+        return Ok(None);
+    }
+    let call = a.poke();
+    if call.call().await.is_err() {
+        return Ok(None);
+    }
+    let tx = send!(call, "noting the pool's price");
+    log("Noted the v4 pool's price", "claim", None, &tx, Some("so Settlement's next swap through it can read it".into()));
     Ok(Some(tx))
 }
 

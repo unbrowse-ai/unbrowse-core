@@ -61,6 +61,14 @@ contract BrokenPool is IUnbPool {
         return honest.quoteUnbOut(usdcIn);
     }
 
+    function steadyReserveUsdc() external view returns (uint256) {
+        return honest.steadyReserveUsdc();
+    }
+
+    function steadyQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        return honest.steadyQuoteUnbOut(usdcIn);
+    }
+
     function quoteUsdcIn(uint256 unbOut) external view returns (uint256) {
         return honest.quoteUsdcIn(unbOut);
     }
@@ -191,6 +199,8 @@ contract LeanSettlementTest is Test {
         unb.approve(address(p), type(uint256).max);
         p.addLiquidity(usdcIn, unbIn, 0, lp);
         vm.stopPrank();
+        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
+        vm.roll(vm.getBlockNumber() + 1);
     }
 
     /// USDC the burn share has taken so far: a claim puts it in the burn buffer, and only `burnBatch` swaps it.
@@ -896,6 +906,8 @@ contract LeanSettlementTest is Test {
         unb.approve(address(empty), type(uint256).max);
         empty.addLiquidity(usd(SEED), SEED, 0, lp);
         vm.stopPrank();
+        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
+        vm.roll(vm.getBlockNumber() + 1);
         vm.prank(w);
         s.stakeHeld(route);
         (uint256 staked,,) = s.stakes().stakeOf(route, w);
@@ -2645,6 +2657,8 @@ contract LeanSettlementTest is Test {
         uint256 inSum;
         uint256 outSum;
         for (uint256 i; s.heldOn(w, route) != 0; ++i) {
+            // A block apart: within one block the pool's steady quote holds Settlement's swaps to 1% of drift in all.
+            vm.roll(vm.getBlockNumber() + 1);
             uint256 reserve = thin.reserveUsdc();
             vm.prank(w);
             (uint256 usdcIn, uint256 unbOut) = s.stakeHeld(route);
@@ -2702,6 +2716,8 @@ contract LeanSettlementTest is Test {
         unb.approve(address(empty), type(uint256).max);
         empty.addLiquidity(usd(SEED), SEED, 0, lp);
         vm.stopPrank();
+        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
+        vm.roll(vm.getBlockNumber() + 1);
         vm.prank(w);
         (uint256 usdcIn, uint256 unbOut) = s.stakeHeld(route);
         assertEq(usdcIn, usd(2.75 ether));
@@ -2815,6 +2831,37 @@ contract LeanSettlementTest is Test {
         assertEq(usdc.balanceOf(BURN), 0);
     }
 
+    /// A transaction that pushes the pool's price up first can't have Settlement buy into it: Settlement's quotes are
+    /// the pool's steady ones, held to the price as the block began, so the claim's withheld half waits as USDC and a
+    /// burn batch is refused; and liquidity added in the same block doesn't raise what a batch may swap. Holding the
+    /// pushed price into the next block is what moving the reference costs.
+    function test_a_sandwich_in_one_transaction_buys_nothing() public {
+        address mev = makeAddr("mev");
+        uint256 push = usd(SEED) / 50; // 2% of the USDC reserve: the price of UNB rises about 4%
+        usdc.faucet(mev, push);
+        vm.startPrank(mev);
+        usdc.approve(address(pool), push);
+        pool.swapUsdcForUnb(push, 0, mev);
+        vm.stopPrank();
+        _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
+        assertEq(s.heldOn(contributor, ROUTE_A), usd(2.75 ether), "the withheld half waits as USDC");
+        (uint256 staked,,) = s.stakes().stakeOf(ROUTE_A, contributor);
+        assertEq(staked, 0, "nothing was bought at the pushed price");
+        vm.expectRevert(abi.encodeWithSelector(LeanSettlement.Refused.selector, LeanSettlement.NoSwap.NoLiquidity));
+        s.burnBatch();
+        // Liquidity added now doesn't raise the batch's cap: the reserve is read as the block began.
+        (uint256 startUsdc,) = pool.startOfBlock();
+        usdc.faucet(lp, usd(SEED));
+        unb.faucet(lp, SEED * 2);
+        vm.startPrank(lp);
+        usdc.approve(address(pool), type(uint256).max);
+        unb.approve(address(pool), type(uint256).max);
+        pool.addLiquidity(usd(SEED), SEED * 2, 0, lp);
+        vm.stopPrank();
+        assertGt(pool.reserveUsdc(), startUsdc);
+        assertEq(pool.steadyReserveUsdc(), startUsdc, "what a transaction adds isn't counted until the next block");
+    }
+
     function test_burnBatchSwapsTheBufferForUnbAndBurnsIt() public {
         _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
         uint256 bought = pool.quoteUnbOut(usd(1 ether));
@@ -2918,6 +2965,8 @@ contract LeanSettlementTest is Test {
         unb.approve(address(empty), type(uint256).max);
         empty.addLiquidity(usd(SEED), SEED, 0, lp);
         vm.stopPrank();
+        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
+        vm.roll(vm.getBlockNumber() + 1);
         s.burnBatch();
         assertLt(s.burnBuffer(), usd(1 ether), "once the pool can swap, the same epoch's batch runs");
         assertEq(s.nextBurnEpoch(), s.epoch() + 1);
@@ -3036,6 +3085,8 @@ contract LeanSettlementTest is Test {
         usdc.approve(address(p), usd(SEED));
         plain.approve(address(p), SEED);
         p.addLiquidity(usd(SEED), SEED, 0, address(this));
+        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
+        vm.roll(vm.getBlockNumber() + 1);
         (RouteStakes books, Domains d) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         s = new LeanSettlement(
             usdc, IERC20(address(plain)), EPOCH, UNBOND, platform, p, IIdentityRegistry(address(0)), books, d, address(0)
@@ -4583,9 +4634,9 @@ contract LeanSettlementTest is Test {
         return _stake() * MINORITY_LOSS / 10_000;
     }
 
-    /// A first round binds on three reveals; the one that named another wallet loses `domain.minority_loss` of its
-    /// answer deposit, burned, and has the rest back; the one that found no file, and the one that didn't answer, lose
-    /// nothing (spec §87).
+    /// A first round binds on three reveals; the one that named another wallet and the one that found no file are on
+    /// the other side, and each loses `domain.minority_loss` of its answer deposit, burned, and has the rest back
+    /// (spec §87, as the 10 November 2026 fixes have it: every answer is at risk the same way).
     function test_http_aRevealOffTheSettledAnswerBurnsItsMinorityLoss() public {
         _enlist(5);
         uint256 id = _request(DOMAIN, siteWallet, claimant);
@@ -4631,8 +4682,9 @@ contract LeanSettlementTest is Test {
         assertEq(unb.balanceOf(address(dm)), 0);
     }
 
-    /// With no wallet named by three reveals there is no settled answer, and nobody loses anything.
-    function test_http_withNoSettledAnswerNoRevealLoses() public {
+    /// With no wallet named by three reveals but three against the wallet asked for, the request fails: the two that
+    /// named it are the losing side and lose their share; the three against it, whatever they found, lose nothing.
+    function test_http_threeAnswersAgainstTheWalletMakeItsNamersTheMinority() public {
         _enlist(5);
         uint256 id = _request(DOMAIN, siteWallet, claimant);
         _draw(id, keccak256("split answers"));
