@@ -151,6 +151,15 @@ pub fn types() -> Map<String, Value> {
                 &["site", "output"],
             ),
         ),
+        // A challenge the agent met with its own eyes (`unbrowse_challenge`): the picture it was shown, what the page
+        // says, and whether the page still asks. `asks` is the page's answer, never the node's.
+        (
+            "ChallengeReply",
+            obj(
+                json!({ "site": s(), "url": s(), "title": s(), "text": s(), "asks": yes(), "w": num(), "h": num(), "image": s(), "mime": s(), "said": list(s()) }),
+                &["site", "url", "title", "text", "asks", "w", "h", "image", "mime", "said"],
+            ),
+        ),
         // `browser` and `browser_fetch` are absent from a node older than the browser add-on.
         ("Whoami", obj(json!({ "agent": s(), "address": s(), "node": s(), "browser": r("BrowserState"), "browser_fetch": yes() }), &["agent", "address", "node"])),
         ("BrowserState", one_of(&["present", "missing", "installing"])),

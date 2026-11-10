@@ -5,8 +5,8 @@
 //! that passes the door and hands back the session. Backends:
 //!
 //! - [`BrowserMint`]: the fork's browser loads the page, challenge included, and
-//!   the jar that came out is the session. Honest (spec §12): a real browser,
-//!   no stealth.
+//!   the jar that came out is the session: a real browser, carrying the
+//!   transport's own shape.
 //! - A human handoff (the PRD's approval pattern) is the third backend an app
 //!   adds; it needs UI, so it lives above this crate.
 
@@ -908,9 +908,9 @@ fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
 }
 
 /// Whether the page asks a person for an act a script cannot make (a slider, a captcha, an attestation). Such a door
-/// is the owner's by design; running its scripts in a sandbox earns nothing and must not pretend to. A person's act is
-/// shown in a frame of another site, and the walk's own traffic or the page's own markup says so: no vendor is named,
-/// because the frame is the page's evidence.
+/// needs the browser, the agent or the owner; running its scripts in a sandbox earns nothing and must not pretend to. A
+/// person's act is shown in a frame of another site, and the walk's own traffic or the page's own markup says so: no
+/// vendor is named, because the frame is the page's evidence.
 fn asks_a_person(html: &str, trace: &crate::trace::Trace, at: &url::Url) -> bool {
     let elsewhere = |u: &url::Url| u.host_str().is_some_and(|h| at.host_str().is_some_and(|here| !crate::identity::same_site(h, here)));
     if trace.exchanges.iter().any(|e| e.main_frame == Some(false) && elsewhere(&e.url)) {
@@ -955,7 +955,7 @@ impl BrowserMint {
         };
         let html = page.response_body.clone()?;
         if asks_a_person(&html, trace, &page.url) {
-            eprintln!("   [door] {} asks a person; the browser or the owner meets it", page.url);
+            eprintln!("   [door] {} asks a person; the browser, the agent or the owner meets it", page.url);
             return None;
         }
         let at = if page.url.origin() == url.origin() { page.url.as_str().to_string() } else { url.to_string() };
@@ -1253,8 +1253,8 @@ mod tests {
         assert!(door_fingerprint(page)["ua"].as_str().unwrap().contains("Chrome/156"));
     }
 
-    /// A door that asks a person (a slider, a captcha) is theirs: the sandbox does not run it and does not pretend a
-    /// script can finish it.
+    /// A door that asks a person (a slider, a captcha) is not something the sandbox runs: it does not pretend a
+    /// script can finish it, and the agent or the owner meets that door instead.
     #[test]
     fn a_door_that_asks_a_person_is_left_to_them() {
         let url = url::Url::parse("https://www.etsy.com/search").unwrap();

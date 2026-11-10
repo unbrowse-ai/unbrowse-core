@@ -233,6 +233,18 @@ export type ChainStatus = {
   settlement_missing: boolean;
   payments: string;
 };
+export type ChallengeReply = {
+  site: string;
+  url: string;
+  title: string;
+  text: string;
+  asks: boolean;
+  w: number;
+  h: number;
+  image: string;
+  mime: string;
+  said: string[];
+};
 export type Checked = { route: string; entry: string; claim: string | null; stake: RouteStake };
 export type Cut = { at: string; kept: number; total: number; unit: "items" | "chars" };
 export type Deployment = {
@@ -818,6 +830,10 @@ export interface AgentPrimitives {
         bytes: number;
         keys: string[];
         page: boolean;
+        /** What the answer holds, read from its own shape: records (a list of objects with fields: what a reader came for), words (a list of plain strings: a search's suggestions), object, text, empty, or page. */
+        shape: string;
+        /** One of the call's request keys is a name in the page's own scripts, and its value is one the walk cannot source: the page's own code made it, so a route on this call computes it in the sandbox and needs no browser for it. */
+        writes: boolean;
       }[];
       /** The route kept from pick, as unbrowse_do's route. */
       route?: Record<string, unknown>;
@@ -835,6 +851,33 @@ export interface AgentPrimitives {
       session?: string;
     };
     result: BrowseReply;
+  };
+  unbrowse_challenge: {
+    args: {
+      /** The step: look (show the page), click, drag, type, press, wait, or done (the page should have stopped asking). */
+      action: "look" | "click" | "drag" | "type" | "press" | "wait" | "done";
+      /** A page to open in the session before looking, e.g. https://example.com/verify. Leave it out to meet the page already open. */
+      url?: string;
+      /** Which site's browser, when several are open; defaults to the last one used. */
+      site?: string;
+      /** Which of your browsing sessions this is (as for unbrowse_browse). */
+      session?: string;
+      /** The click's, or the drag's start, x in CSS pixels of the picture. */
+      x?: number;
+      /** The click's, or the drag's start, y. */
+      y?: number;
+      /** The drag's end x. */
+      to_x?: number;
+      /** The drag's end y. */
+      to_y?: number;
+      /** What to type into the focused field. */
+      text?: string;
+      /** The key to press. */
+      key?: "Enter" | "Tab" | "Escape" | "Backspace";
+      /** How long a wait is, up to 20000. 1000 by default. */
+      ms?: number;
+    };
+    result: ChallengeReply;
   };
   unbrowse_observe: {
     args: {
@@ -980,6 +1023,7 @@ export const PRIMITIVES = {
   unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "fields", "goal", "inputs", "pages", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
   unbrowse_walk: { tool: "unbrowse_walk", method: "POST", path: "/v1/walk", renamed: [], args: ["goal", "pick", "session", "url", "what"], required: ["url"], sdk: ["walk"], cli: "walk" },
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
+  unbrowse_challenge: { tool: "unbrowse_challenge", method: "POST", path: "/v1/challenge", renamed: [], args: ["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], required: ["action"], sdk: ["challenge"], cli: "challenge" },
   unbrowse_observe: { tool: "unbrowse_observe", method: "POST", path: "/v1/observe", renamed: [], args: ["goal", "session", "site"], required: [], sdk: ["observe"], cli: "observe" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_open: { tool: "unbrowse_open", method: "GET", path: "/v1/open", renamed: [{ http: "q", tool: "link" }], args: ["link"], required: ["link"], sdk: ["open"], cli: "open" },

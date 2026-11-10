@@ -294,33 +294,12 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         scope.spawn(|| follow(&log, &id, &site_of(&host), page.as_deref(), &done, eye));
         scope.spawn(|| pictures.into_iter().for_each(|f| eye(Eye::Frame(walks.1.put(&id, f)))));
         let mut jar = mint.mint(&parsed);
-        // An interactive door the engine left open in a window is met here: a vision model, when the owner configured
-        // one, solves it first and the walk resumes in that same browser; what the model does not finish is the
-        // owner's to pass, and the walk waits for them in that browser too. A bank with no window never reaches here.
+        // An interactive door the engine left open in a window is the owner's to pass. The walk waits for them and
+        // resumes in that same browser: the accepted session is theirs, and the route is learned from it. A bank with
+        // no window never reaches here.
         if let Err(e) = &jar {
-            let said = e.to_string();
-            // A browser the walk launched names its endpoint; one the walk attached to is already this mint's, and the
-            // engine leaves it open for whoever holds it.
-            let launched = handoff_endpoint(&said);
-            let attached = said.contains("attached browser left open");
-            if let Some(endpoint) = launched.clone().or_else(|| attached.then(|| mint.cdp_endpoint.clone()).flatten()) {
-                if crate::solve::configured() {
-                    eprintln!("   [mint] the door asks for a person: the vision solver meets it");
-                    match crate::solve::at_endpoint(&endpoint, 10) {
-                        Ok(out) if out.get("solved").and_then(|s| s.as_bool()) == Some(true) => {
-                            mint.cdp_endpoint = Some(endpoint.clone());
-                            jar = mint.mint(&parsed);
-                        }
-                        Ok(out) => eprintln!(
-                            "   [mint] the solver did not pass it: {}",
-                            out.get("why").and_then(|w| w.as_str()).unwrap_or("no answer")
-                        ),
-                        Err(why) => eprintln!("   [mint] the solver: {why}"),
-                    }
-                }
-                // A browser the walk launched is the owner's to finish in; one it attached to is someone else's and
-                // the walk never waits on it.
-                if jar.is_err() && launched.is_some() && !crate::browsers::headless_only() {
+            if !crate::browsers::headless_only() {
+                if let Some(endpoint) = handoff_endpoint(&e.to_string()) {
                     eprintln!("   [mint] the door is open in a window: pass it; the walk resumes in that browser");
                     std::thread::sleep(HANDOFF_WAIT);
                     mint.cdp_endpoint = Some(endpoint);

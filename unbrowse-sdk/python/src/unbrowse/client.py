@@ -303,6 +303,29 @@ class UnbrowseNode:
         paid. Use the same ``site`` and ``session`` with :meth:`browse`."""
         return self._primitive("unbrowse_observe", {"site": site, "session": session, "goal": goal})
 
+    def challenge(
+        self,
+        action: str,
+        url: str = "",
+        site: str = "",
+        session: str = "",
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        to_x: Optional[float] = None,
+        to_y: Optional[float] = None,
+        text: Optional[str] = None,
+        key: Optional[str] = None,
+        ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """A page that asks for a person, met with your own eyes: ``look`` shows it as a picture (``image``, at ``w`` x
+        ``h`` CSS pixels) with its text and ``asks`` (whether it still asks), and ``click``, ``drag``, ``type``,
+        ``press``, ``wait`` or ``done`` take one step. Every reply is the page again, so you see what your step did;
+        ``asks`` is the page's own answer."""
+        return self._primitive(
+            "unbrowse_challenge",
+            {"action": action, "url": url, "site": site, "session": session, "x": x, "y": y, "to_x": to_x, "to_y": to_y, "text": text, "key": key, "ms": ms},
+        )
+
     def inspect(self, route_id: str) -> Dict[str, Any]:
         """A route's values before you call or change it: each step, each field's class and where it comes from,
         whether a step needs a browser, the scripts the route carries, and its own description. Nothing is called and
