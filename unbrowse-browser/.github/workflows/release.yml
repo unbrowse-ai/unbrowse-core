@@ -309,17 +309,12 @@ jobs:
           name: npm-packages
           path: packages/*.tgz
           if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: npm-cli
-          path: .github/tools/npm/node_modules/npm
-          if-no-files-found: error
-
   publish-packages:
     name: Publish prepared packages to npm
     needs: [check-release, prepare-packages]
     if: >-
       always() &&
+      github.ref == 'refs/heads/main' &&
       needs.check-release.result == 'success' &&
       needs.prepare-packages.result == 'success'
     runs-on: ubuntu-24.04
@@ -328,6 +323,15 @@ jobs:
     permissions:
       id-token: write
     steps:
+      - name: Checkout trusted release files
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/artifact-hashes.py
+            .github/scripts/npm-publish.sh
+            .github/tools/npm
+          sparse-checkout-cone-mode: false
       - name: Download the prepared packages
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -340,11 +344,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13.18"
-      - name: Download lockfile-verified npm CLI
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: npm-cli
-          path: .github/tools/npm/node_modules/npm
+      - name: Install lockfile-pinned npm without lifecycle scripts
+        run: npm ci --ignore-scripts --prefix .github/tools/npm
       - name: Verify prepared package bytes
         env:
           EXPECTED_HASHES: ${{ needs.prepare-packages.outputs.hashes }}
@@ -356,7 +357,7 @@ jobs:
           SHOULD_PUBLISH_EVE: ${{ needs.check-release.outputs.should_publish_eve }}
           VERSION: ${{ needs.check-release.outputs.version }}
         run: |
-          export PATH="$GITHUB_WORKSPACE/.github/tools/npm/node_modules/npm/bin:$PATH"
+          export PATH="$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin:$PATH"
           publish_if_new() {
             package=$1
             tarball=$2
