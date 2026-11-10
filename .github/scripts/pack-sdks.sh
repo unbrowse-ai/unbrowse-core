@@ -62,14 +62,14 @@ case $version in
 esac
 sed -i.bak "s/^version = \".*\"/version = \"$pyversion\"/" "$py/pyproject.toml" && rm "$py/pyproject.toml.bak"
 grep -qx "version = \"$pyversion\"" "$py/pyproject.toml"
-python3 -m pip install --quiet build
-python3 -m build --outdir "$out" "$py"
+python3 -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$root/.github/scripts/requirements-release.txt"
+python3 -m build --no-isolation --outdir "$out" "$py"
 while read -r platform tag; do
   mkdir "$stage/$platform"
   tar -xzf "$out/unbrowse-$platform-$version.tgz" -C "$stage/$platform"
   what=bin; [ -d "$stage/$platform/package/Unbrowse.app" ] && what=Unbrowse.app
   cp -Rp "$stage/$platform/package/$what" "$py/src/unbrowse/$what"
-  UNBROWSE_WHEEL_TAG="py3-none-$tag" python3 -m build --wheel --outdir "$out" "$py"
+  UNBROWSE_WHEEL_TAG="py3-none-$tag" python3 -m build --no-isolation --wheel --outdir "$out" "$py"
   rm -rf "$py/src/unbrowse/$what"
 done < "$stage/machines"
 
