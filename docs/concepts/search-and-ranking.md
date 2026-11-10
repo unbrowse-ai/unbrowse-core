@@ -16,9 +16,9 @@ are those of the current spec, `protocol/spec/` in unbrowse-papers.
   (`rank.score`).
   - `Q`, **counted stake**: coins staked by wallets that have checked the route and whose own latest paid call on it
     passed. Each stake counts in proportion to the exit delay its holder chose. It is valued at the lower of the coin's
-    time-weighted price over 72 hours and what selling it now would return, as if every unstaked coin had been sold
+    time-weighted price over 24 hours and what selling it now would return, as if every unstaked coin had been sold
     first, so capital that isn't staked adds nothing (`rank.counted-stake`, `rank.collateral`, `rank.last-out`).
-  - `M`, **market cap**: the coin's fixed supply (1,000,000,000) times its time-weighted price over 72 hours.
+  - `M`, **market cap**: the coin's fixed supply (1,000,000,000) times its time-weighted price over 24 hours.
 - **The pick.** A client picks among an intent's entries in proportion to rank: a route with twice the rank is picked
   about twice as often. The pass rate on paid use is still computed and shown, but it doesn't pick (`rank.pick`).
 - **A newcomer's share.** 5% of picks go to unverified entries (fewer than 30 counted uses), so a new entry can earn a
