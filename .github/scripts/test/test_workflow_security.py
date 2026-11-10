@@ -157,6 +157,8 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertIn("updates.mjs co-sign", body, str(path))
             self.assertIn("actions/download-artifact@", body, str(path))
             self.assertIn("actions/upload-artifact@", body, str(path))
+            checkout = next(step for step in cosign["steps"] if str(step.get("uses", "")).startswith("actions/checkout@"))
+            self.assertEqual(checkout.get("with", {}).get("ref"), "main", f"{path}:{cosign_name} uses the trusted verifier ref")
             consumer = jobs[packer]
             self.assertIn(cosign_name, consumer.get("needs", []), str(path))
             self.assertIn("updates-cosigned", str(consumer), str(path))

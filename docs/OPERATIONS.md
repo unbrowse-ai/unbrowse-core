@@ -261,14 +261,22 @@ public DER intermediates or temporary files. Put `UNBROWSE_TARGETS_KEY` and `UNB
 the protected `release` environment. **Do not put `UNBROWSE_TARGETS_KEY_2` in that same environment.** Keep that
 second targets key offline for a human co-signature, or put it in the separately protected `targets-cosign` environment
 with a different reviewer set. Both the daily update workflow and release workflow now upload the first signature as
-data; when targets change, the co-sign job adds the independent second signature and re-signs the timestamp before
-packaging. Timestamp-only refreshes skip the co-sign job and need only the timestamp key. Put
+data; when targets change, the co-sign job independently fetches the currently published signed update metadata,
+recomputes the requested change, verifies the target payload and role signatures, then adds the second signature and
+re-signs the timestamp. For releases it also verifies the release-signed manifest, each platform package integrity, and
+the signed artifact inventory against the downloaded package hashes. It runs the verifier from protected `main`, not the
+first signing job's ref. Timestamp-only refreshes skip the co-sign job and need only the timestamp key. Put
 `UNBROWSE_TARGETS_KEY_2` and `UNBROWSE_TIMESTAMP_KEY` in `targets-cosign`; never put the second key in `release`.
 The repository cannot tell which environment supplied a GitHub secret; the tool rejects duplicate private key material
 but cannot detect two different keys stored under one environment. Before the transition, create `targets-cosign`,
 require a different reviewer set, add the two secrets there, and verify both workflows' co-sign jobs can publish a
-changed target package. Keep
-`UNBROWSE_RELEASE_KEY` only while
+changed target package. The `targets-cosign` environment reviewer approves the target change shown in the run summary.
+Before signing, the job has checked that the current published package's timestamp and target hash are valid; that the
+first target signature is valid and distinct; and that the proposed target payload exactly matches a recomputation from
+the requested action. For a release, it has also checked the manifest signature and package integrity values against the
+signed artifact inventory and actual package bytes. Review the human-readable target diff before approving. The release
+workflow's co-signer uses the verifier on protected `main`, so merge this verifier to `main` before activating a 2-of-N
+targets role. `root-check` also runs in PR CI and before update metadata signing. Keep `UNBROWSE_RELEASE_KEY` only while
 legacy nodes need the older `manifest.sig`; metadata tooling refuses to use it for targets or timestamp after root 2 is
 current. Remove repository-level copies after any needed secrets are in the environment. The node cannot tell whether
 GitHub has environment reviewers or whether a secret is repository-scoped: those settings are outside the repository.

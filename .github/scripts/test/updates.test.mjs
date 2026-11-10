@@ -3,8 +3,8 @@
 // (unbrowse-node/app/tests/fixtures/updates, `the_node_reads_the_metadata_the_release_script_signs` in update.rs), so the
 // two can't drift apart. `UNBROWSE_WRITE_FIXTURES=1 node --test .github/scripts/test/` writes the fixture again.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { createHash, sign as signBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -118,13 +118,16 @@ test("targets signatures refuse duplicate key material", async () => {
 test("refresh_without_a_targets_change_needs_only_the_timestamp_key", async () => {
   const { dir, opts, empty } = await world(`${targetsKey.id},${targetsKey2.id}:2`);
   process.env.UNBROWSE_TARGETS_KEY = pem(4);
-  delete process.env.UNBROWSE_TARGETS_KEY_2;
+  process.env.UNBROWSE_TARGETS_KEY_2 = pem(7);
   const first = join(dir, "first");
   await main(["release", "13.5.0", dist(dir, "13.5.0"), "--from", empty, "--out", first, ...opts]);
+  delete process.env.UNBROWSE_TARGETS_KEY_2;
+  const partial = join(dir, "partial");
+  await main(["halt", "planned maintenance", "--from", first, "--out", partial, ...opts]);
   const signed = join(dir, "signed");
   delete process.env.UNBROWSE_TARGETS_KEY;
   process.env.UNBROWSE_TARGETS_KEY_2 = pem(7);
-  await main(["co-sign", first, "--out", signed, ...opts]);
+  await main(["co-sign", partial, "--action", "halt", "--value", "planned maintenance", "--from", first, "--out", signed, ...opts.slice(0, -2), "--now", String(NOW + 1)]);
   assert.ok(signedBy(read(signed, "targets.json"), { keys: [targetsKey.id, targetsKey2.id], threshold: 2 }));
   delete process.env.UNBROWSE_TARGETS_KEY;
   delete process.env.UNBROWSE_TARGETS_KEY_2;
@@ -132,6 +135,80 @@ test("refresh_without_a_targets_change_needs_only_the_timestamp_key", async () =
   await main(["refresh", "--from", signed, "--out", refreshed, ...opts]);
   assert.deepEqual(read(refreshed, "targets.json"), read(signed, "targets.json"));
   assert.equal(read(refreshed, "timestamp.json").signed.targets.sha256, createHash("sha256").update(readFileSync(join(refreshed, "targets.json"))).digest("hex"));
+});
+
+test("the_co_signer_refuses_targets_that_differ_from_the_change_it_recomputes", async () => {
+  const { dir, opts, empty } = await world(`${targetsKey.id},${targetsKey2.id}:2`);
+  process.env.UNBROWSE_TARGETS_KEY = pem(4);
+  process.env.UNBROWSE_TARGETS_KEY_2 = pem(7);
+  const base = join(dir, "base");
+  await main(["release", "13.5.0", dist(dir, "13.5.0"), "--from", empty, "--out", base, ...opts]);
+  delete process.env.UNBROWSE_TARGETS_KEY_2;
+  const partial = join(dir, "partial");
+  await main(["halt", "planned maintenance", "--from", base, "--out", partial, ...opts]);
+
+  const targets = read(partial, "targets.json");
+  targets.signed.halt = "attacker changed the requested halt";
+  targets.signatures = signWith(targets.signed, [targetsKey]).signatures;
+  const targetsBytes = Buffer.from(`${JSON.stringify(targets, null, 2)}\n`);
+  writeFileSync(join(partial, "targets.json"), targetsBytes);
+  const timestamp = read(partial, "timestamp.json");
+  timestamp.signed.targets.sha256 = createHash("sha256").update(targetsBytes).digest("hex");
+  writeFileSync(join(partial, "timestamp.json"), `${JSON.stringify(signWith(timestamp.signed, [timestampKey]), null, 2)}\n`);
+
+  process.env.UNBROWSE_TARGETS_KEY_2 = pem(7);
+  await assert.rejects(
+    main(["co-sign", partial, "--action", "halt", "--value", "planned maintenance", "--from", base, "--out", join(dir, "rejected"), ...opts.slice(0, -2), "--now", String(NOW + 1)]),
+    /partial targets differ from the independently recomputed requested change/,
+  );
+  delete process.env.UNBROWSE_TARGETS_KEY;
+  delete process.env.UNBROWSE_TARGETS_KEY_2;
+});
+
+test("the release co-signer recomputes targets from the signed manifest and package inventory", async () => {
+  const { dir, opts, empty } = await world(`${targetsKey.id},${targetsKey2.id}:2`);
+  process.env.UNBROWSE_TARGETS_KEY = pem(4);
+  process.env.UNBROWSE_TARGETS_KEY_2 = pem(7);
+  const base = join(dir, "base");
+  await main(["release", "13.4.0", dist(dir, "13.4.0"), "--from", empty, "--out", base, ...opts]);
+
+  const manifestDir = join(dir, "release-input");
+  const inventoryDir = join(dir, "inventory");
+  mkdirSync(manifestDir);
+  mkdirSync(inventoryDir);
+  const bytes = new Map([
+    ["unbrowse-linux-x64-13.5.0.tgz", Buffer.from("platform package")],
+    ["unbrowse-browser-linux-x64-13.5.0.tgz", Buffer.from("browser package")],
+    ["unbrowse-typescript-13.5.0.tgz", Buffer.from("typescript package")],
+    ["unbrowse-python-13.5.0-py3-none-any.whl", Buffer.from("python package")],
+  ]);
+  for (const [name, data] of bytes) writeFileSync(join(manifestDir, name), data);
+  const integrity = (name) => `sha512-${createHash("sha512").update(bytes.get(name)).digest("base64")}`;
+  const manifest = {
+    version: "13.5.0",
+    min_version: "13.0.0",
+    platforms: { "linux-x64": { name: "@unbrowse/linux-x64", integrity: integrity("unbrowse-linux-x64-13.5.0.tgz") } },
+    browsers: { "linux-x64": { name: "@unbrowse/browser-linux-x64", integrity: integrity("unbrowse-browser-linux-x64-13.5.0.tgz") } },
+  };
+  const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+  writeFileSync(join(manifestDir, "manifest.json"), manifestBytes);
+  writeFileSync(join(manifestDir, "manifest.sig"), signBytes(null, manifestBytes, release.key).toString("hex"));
+  const artifacts = Object.fromEntries([...bytes].map(([name, data]) => [name, createHash("sha256").update(data).digest("hex")]));
+  writeFileSync(join(inventoryDir, "release-artifacts.json"), `${JSON.stringify(signWith({ _type: "release-artifacts", version: "13.5.0", artifacts }, [release]), null, 2)}\n`);
+
+  delete process.env.UNBROWSE_TARGETS_KEY_2;
+  const partial = join(dir, "partial-release");
+  await main(["release", "13.5.0", manifestDir, "--from", base, "--out", partial, ...opts]);
+  process.env.UNBROWSE_TARGETS_KEY_2 = pem(7);
+  const result = join(dir, "release-cosigned");
+  await main([
+    "co-sign", partial, "--action", "release", "--release-version", "13.5.0",
+    "--manifest-dir", manifestDir, "--inventory-dir", inventoryDir, "--from", base,
+    "--out", result, ...opts.slice(0, -2), "--now", String(NOW + 1),
+  ]);
+  assert.ok(signedBy(read(result, "targets.json"), { keys: [targetsKey.id, targetsKey2.id], threshold: 2 }));
+  delete process.env.UNBROWSE_TARGETS_KEY;
+  delete process.env.UNBROWSE_TARGETS_KEY_2;
 });
 
 
@@ -429,11 +506,37 @@ test("the_published_root_2_names_the_builtin_offline_roles", async () => {
   writeFileSync(join(dir, "2.root.json"), JSON.stringify({ signed: { _type: "root", version: 2, roles } }));
   await assert.rejects(main(["root-check", "--roots", dir, "--release-key", release.id, "--now", String(NOW)]), /must be filled together/);
   assert.equal(checkPublishedRoot2(dir, release.id, offline), true);
+  const reordered = structuredClone(roles);
+  for (const role of Object.values(reordered)) role.keys.reverse();
+  writeFileSync(join(dir, "2.root.json"), JSON.stringify({ signed: { _type: "root", version: 2, roles: reordered } }));
+  assert.equal(checkPublishedRoot2(dir, release.id, offline), true, "key array ordering does not change the role's key set");
   const mismatch = structuredClone(roles);
   mismatch.targets.threshold = 1;
   writeFileSync(join(dir, "2.root.json"), JSON.stringify({ signed: { _type: "root", version: 2, roles: mismatch } }));
   assert.throws(() => checkPublishedRoot2(dir, release.id, offline), /do not exactly match/);
   assert.throws(() => checkPublishedRoot2(dir, release.id, { root: [], targets: [], timestamp: [] }), /must be filled together/);
+});
+
+test("a_release_refuses_to_sign_while_root_2_and_the_constants_disagree", async () => {
+  const { dir, empty } = await world();
+  const roots = join(repo, "unbrowse-node", "updates", "root");
+  const file = join(roots, "2.root.json");
+  const hadFile = existsSync(file);
+  const prior = hadFile ? readFileSync(file) : null;
+  mkdirSync(roots, { recursive: true });
+  writeFileSync(file, JSON.stringify({ signed: { _type: "root", version: 2, roles: {} } }));
+  try {
+    await assert.rejects(
+      main(["release", "13.5.0", dist(dir, "13.5.0"), "--from", empty, "--release-key", release.id, "--out", join(dir, "rejected"), "--now", String(NOW)]),
+      /root\/2\.root\.json/,
+    );
+  } finally {
+    if (hadFile) writeFileSync(file, prior);
+    else {
+      rmSync(file, { force: true });
+      try { rmSync(roots); } catch { /* A pre-existing root chain may keep the folder nonempty. */ }
+    }
+  }
 });
 
 
