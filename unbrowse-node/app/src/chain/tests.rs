@@ -968,7 +968,11 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     unbrowse_core::load_or_create(&keys).unwrap();
     let owner = owner_address(&keys).unwrap();
 
-    // No deployment recorded: the node starts, has no Anvil of its own, and says why Settlement can't be used.
+    // No deployment recorded: the node starts, has no Anvil of its own, and says why Settlement can't be used. The
+    // owner's copy of the network's file says so, whatever the built-in one has come to record since.
+    let mut unrecorded = network_file(net).unwrap();
+    unrecorded.deployment = None;
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &unrecorded).unwrap();
     let chain = Chain::default();
     assert!(chain.start().await.expect("the node starts on arc-testnet").is_none());
     assert!(chain.anvil.locked().is_none(), "no Anvil started");
@@ -1067,7 +1071,10 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("smaller batches are claimed");
     let (paid_lines, txs) = (10 - open(), (probe.get_transaction_count(owner).await.unwrap() - sent) as usize);
     assert!(paid_lines > 0, "the gas pays for some");
-    assert!(txs >= paid_lines.div_ceil(3) && txs > 1, "no batch carried more than the gas paid for: {paid_lines} lines in {txs} claims");
+    // Gas for three lines pays at most three, in batches of at most three: the node never sends a batch its gas can't
+    // finish. (Fees are priced as the write is signed, so the batch spends about what it was sized for, and what is left
+    // after it pays no second one.)
+    assert!(paid_lines <= 3 && txs >= paid_lines.div_ceil(3), "no batch carried more than the gas paid for: {paid_lines} lines in {txs} claims");
     let paid = d.usdc_f(s.claimedOf(owner, agent_signer(&keys, 0).unwrap().address(), epoch).call().await.unwrap());
     assert!((paid - 0.5 * (1 + paid_lines) as f64).abs() < 1e-9, "what was claimed was paid: {paid}");
     // With gas for no line, the owner is told where to get it and nothing is sent.
@@ -1097,12 +1104,14 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     assert_eq!(s.pool().call().await.unwrap(), d.pool);
     let pool = UnbPool::new(d.pool, &probe);
     assert_eq!((pool.usdc().call().await.unwrap(), pool.unb().call().await.unwrap()), (d.usdc, d.unb));
-    assert_eq!(pool.reserveUsdc().call().await.unwrap(), usdc_units(1_000.0, 6), "seeded with 1,000 USDC; a claim never swaps to burn");
-    assert_eq!(pool.reserveUnb().call().await.unwrap(), unb_units(1_000.0), "and 1,000 UNB");
+    // Seeded with 1,000 of each. A claim buys UNB through it only with the withheld half of a listing wallet's share
+    // (R6.9), never to burn: USDC goes in and UNB comes out, by what the claims withheld.
+    let (in_usdc, in_unb) = (pool.reserveUsdc().call().await.unwrap(), pool.reserveUnb().call().await.unwrap());
+    assert!(in_usdc >= usdc_units(1_000.0, 6) && in_unb <= unb_units(1_000.0) && in_unb > unb_units(990.0), "seeded with 1,000 of each, then bought from: {in_usdc} USDC units, {in_unb} UNB units");
     assert!(s.burnBuffer().call().await.unwrap() > U256::ZERO, "the claims' burn share waits in the buffer for burnBatch");
 
     // A network whose file names its pool builds Settlement on it: the tokens are the pool's, and nothing but
-    // the leak verifier, the route stakes and Settlement are deployed. One that names a token the pool doesn't trade
+    // the leak verifier, the route stakes, the domain proofs, the bounties and Settlement are deployed. One that names a token the pool doesn't trade
     // is refused before anything is sent.
     let mut named = network_file(net).unwrap();
     named.deployment = None;
@@ -1118,7 +1127,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     let d2 = on_pool.deployment.unwrap();
     assert_eq!((d2.usdc, d2.usdc_decimals, d2.unb, d2.pool), (d.usdc, 6, d.unb, d.pool), "the pool's own pair");
     assert_ne!(d2.settlement, d.settlement);
-    assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 3, "only the leak verifier, the route stakes and Settlement were deployed");
+    assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 5, "only the leak verifier, the route stakes, the domain proofs, the bounties and Settlement were deployed");
     assert_eq!(on_pool.existing, named.existing, "the file keeps what it named");
 
     // An RPC that answers as another chain is never taken for the network.
