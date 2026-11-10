@@ -798,6 +798,14 @@ contract SettlementHandler is Test {
             vm.prank(trader);
             try pool.swapUnbForUsdc(amount, 0, trader) {} catch {}
         }
+        _nextBlock();
+    }
+
+    /// A third party's pool activity lands in a block of its own: Settlement's swaps are held to the price a block's
+    /// start left (the pool's steady quotes), so what moved it in the same block refuses them (R4.6), and the next
+    /// block's withholding swaps at the moved price.
+    function _nextBlock() private {
+        vm.roll(vm.getBlockNumber() + 1);
     }
 
     function addLiquidity(uint256 amount) external {
@@ -806,6 +814,7 @@ contract SettlementHandler is Test {
         unb.faucet(lp, amount * pool.reserveUnb() / pool.reserveUsdc() + 1);
         vm.prank(lp);
         try pool.addLiquidity(amount, type(uint256).max, 0, lp) {} catch {}
+        _nextBlock();
     }
 
     function removeLiquidity(uint256 shares) external {
@@ -813,6 +822,7 @@ contract SettlementHandler is Test {
         if (mine == 0) return;
         vm.prank(lp);
         pool.removeLiquidity(bound(shares, 1, mine), 0, 0, lp);
+        _nextBlock();
     }
 
     // ─────────────────────────────────────────── what the contract owes
