@@ -340,7 +340,7 @@ pub fn types() -> Map<String, Value> {
                 &["index", "name", "address", "cap_usdc", "cap_unb", "expires", "created", "revoked", "tx"],
             ),
         ),
-        ("NewAgent", all(json!({ "agent": r("Agent"), "setup": s() }))),
+        ("NewAgent", all(json!({ "agent": r("Agent"), "setup": s(), "token": s() }))),
         ("AgentSpend", all(json!({ "index": int(), "spent": num(), "cap": num() }))),
         (
             "VaultLogin",

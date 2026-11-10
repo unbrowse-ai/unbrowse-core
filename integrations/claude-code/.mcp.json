@@ -2,10 +2,13 @@
   "mcpServers": {
     "unbrowse": {
       "command": "unbrowse",
-      "args": ["mcp"],
+      "args": [
+        "mcp",
+        "--agent",
+        "${user_config.agent}"
+      ],
       "env": {
-        "UNBROWSE_NODE": "${user_config.node_url}",
-        "UNBROWSE_AGENT_TOKEN": "${user_config.agent_token}"
+        "UNBROWSE_NODE": "${user_config.node_url}"
       },
       "timeout": 330000
     }

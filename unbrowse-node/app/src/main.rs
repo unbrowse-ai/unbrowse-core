@@ -502,17 +502,27 @@ fn agents_list() -> Vec<agents::Agent> {
 #[derive(Serialize)]
 struct NewAgent {
     agent: agents::Agent,
-    /// Shown once: the agent's address on this node and its token.
+    /// Shown once: how an agent connects. It names the agent, never its token (`agents::setup_for`).
     setup: String,
+    /// The key's token, for a program of the owner's that hands it on itself (the SDK's `newAgent`, a test harness):
+    /// only on this signed answer to the owner's token, never in `setup` and never shown by the window.
+    token: String,
+}
+
+/// The token of agent `index`, read from the root key, for the one answer that hands it to the owner.
+fn token_of_new(node: St<'_>, agent: &agents::Agent) -> Result<String, String> {
+    let root = unbrowse_core::RootKey::load(node.key()?).map_err(|e| e.to_string())?;
+    Ok(agents::token_of(&root, agent))
 }
 
 /// Creates the key and, once the node is on the network, sets its cap and expiry on the chain (authorizeAgent), so the
 /// contract enforces them too. A local node writes nothing to the chain: joining grants it (`agents::keep_granted`).
 async fn agent_create(node: St<'_>, name: String, cap_usdc: f64, days: u64) -> Result<NewAgent, String> {
     let (mut agent, setup) = agents::create(node.key()?, &name, cap_usdc, days, node.info.api_port)?;
+    let token = token_of_new(node, &agent)?;
     if link::on_network(node).is_none() {
         node.events.emit("activity", ());
-        return Ok(NewAgent { agent, setup });
+        return Ok(NewAgent { agent, setup, token });
     }
     match chain::authorize(&node.chain, node.key()?, agent.index, cap_usdc, agent.expires).await {
         Ok(tx) => {
@@ -522,7 +532,7 @@ async fn agent_create(node: St<'_>, name: String, cap_usdc: f64, days: u64) -> R
         Err(e) => eprintln!("authorising {}: {e}", agent.name),
     }
     node.events.emit("activity", ());
-    Ok(NewAgent { agent, setup })
+    Ok(NewAgent { agent, setup, token })
 }
 
 /// Sets an agent key's cap (under Advanced), then grants it on the chain at once if the owner has signed in.

@@ -25,7 +25,7 @@ sending it, so the token must be set where Codex starts. `unbrowse agent token` 
 first run; the owner makes another with `unbrowse agent new <name>` or in the app (Money, Add agent):
 
 ```sh
-export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
+export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
 ```
 
 `codex mcp list` (or `/mcp` in a session) shows the server. Use the `unbrowse_*` tools rather than `unb` in the shell:

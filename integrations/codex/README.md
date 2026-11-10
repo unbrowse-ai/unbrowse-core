@@ -19,7 +19,8 @@ first agent key itself on its first run, and `unbrowse agent token` prints that 
 `unbrowse agent new codex` (or the window's Money, Add agent) makes one and prints its setup once:
 
 ```sh
-export UNBROWSE_AGENT_TOKEN=<token>   # what `unbrowse agent token` prints, or the token `unbrowse agent new codex` shows
+# Nothing to set: the plugin starts `unbrowse mcp --agent first`, which reads the first key's token from the node's
+# keystore as it starts. For a key of Codex's own, `unbrowse agent new codex` shows its number: put it in place of first.
 ```
 
 Then add the repository as a marketplace and install the plugin:

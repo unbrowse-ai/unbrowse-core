@@ -49,7 +49,7 @@ relays Claude's MCP messages to the node, each signed with the token, so Claude 
 prints the same with `unb mcp` (the `unb` beside the node):
 
 ```sh
-claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 --env UNBROWSE_AGENT_TOKEN=<token> -- unb mcp
+claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 -- unb mcp --agent first
 ```
 
 Or let `unb` do it without the token passing through a terminal: `unbrowse connect [agent index]` starts the node
