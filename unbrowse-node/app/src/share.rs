@@ -566,6 +566,10 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     // One head followed for the whole release (`rpc::Head`): one `anchor::advance`, every reading made at it.
     let head = chain::follow_head(&node.chain).await?;
     let seen = chain::witness_epoch_at(&node.chain, &head).await?;
+    // With a second RPC named and no head it stands behind now, nothing paid is served: fail closed before any work.
+    if seen.is_none() && crate::rpc::second_url()?.is_some() {
+        return Err("no finalized head the second RPC stands behind can be followed now, so no paid body is served; try again".into());
+    }
     // A line this node couldn't keep would be dropped: with its books full, it takes on none (R6-CHAIN-3). Checked here
     // first, so a full node spends no voucher; the place itself is reserved below, as the body goes out.
     chain::may_take_paid_lines(seen.is_some())?;

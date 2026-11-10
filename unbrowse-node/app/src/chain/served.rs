@@ -429,7 +429,7 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
     {
         let d = chain.deployed()?;
         let p = ProviderBuilder::new().connect_http(url());
-        if epoch_witnessed(&p, d.settlement).await?.is_some() {
+        if epoch_witnessed(&p, &d).await?.is_some() {
             bring_back_owed()?;
         }
     }
@@ -542,7 +542,7 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     // Whether a witness stands behind the chain now is this reading's result, never configuration (R9-CHAIN-1).
     // One head for the screening below (`rpc::Head`): one `anchor::advance`, every witnessed reading of it there.
     let head = crate::rpc::Head::follow(&p).await?;
-    let seen_now = epoch_at(&head, &p, d.settlement).await?;
+    let seen_now = epoch_at(&head, &p, &d).await?;
     let witnessed = seen_now.is_some();
     let (mut todo, mut gone, mut set_aside) = (Vec::new(), Vec::new(), Vec::new());
     // Failed lines each voucher may still charge, read the first time one of its failed lines comes up: a failed line

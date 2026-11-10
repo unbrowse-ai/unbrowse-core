@@ -621,12 +621,14 @@ pub async fn second_finalized() -> Result<u64, String> {
 
 /// The head one operation reads at (R9-CHAIN-1): the chain's finalized head as the node followed and anchored it on
 /// this very call (`anchor::advance`), never a block number the first RPC names on its own, with who stood behind it
-/// then. Followed once per operation (a release, a claim pass) and passed
+/// then and the second RPC's own finalized head. Followed once per operation (a release, a claim pass) and passed
 /// down, so every witnessed reading of that operation is made at that one head: one `anchor::advance`, not one a read.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Head {
     /// The block followed and who stood behind it; `None` when the node couldn't follow the chain to its head just now.
     pub followed: Option<(u64, crate::anchor::Witness)>,
+    /// The second RPC's own finalized block, when it gave one (`anchor::Followed::second_head`).
+    pub second_at: Option<u64>,
 }
 
 impl Head {
@@ -641,13 +643,23 @@ impl Head {
             return Ok(Head::default());
         }
         let at = followed.anchored.head().zip(followed.witness).map(|((n, _), w)| (n, w));
-        Ok(Head { followed: at })
+        Ok(Head { followed: at, second_at: followed.second_head })
     }
 
     /// The block a witnessed reading is made at: the head, when more than the one RPC's word stands behind it (a
     /// chain on this machine, or the second RPC standing behind it as its own head).
     pub fn witnessed_at(&self) -> Option<(u64, crate::anchor::Witness)> {
         self.followed.filter(|(_, w)| w.agrees())
+    }
+
+    /// The more advanced of the two finalized heads, for what staleness would help an attacker with: an expiry, a
+    /// window closing (R10-CHAIN-1). Only for a witnessed head, where the second's is within `anchor::HEAD_SKEW` of it.
+    /// The rule: where a stale head would help an attacker (an epoch that lets an old voucher in, a window not yet
+    /// closed), the more advanced of the two witnessed heads is taken; where being behind is the conservative side
+    /// (room under a cap, a deposit), the smaller reading is.
+    pub fn latest(&self) -> Option<u64> {
+        let (at, _) = self.witnessed_at()?;
+        Some(self.second_at.map_or(at, |s| s.max(at)))
     }
 
     /// The block a reading that must agree is made at: with a second RPC named, only a head it stood behind as its
@@ -1374,6 +1386,44 @@ pub(crate) mod tests {
         let once = crate::inflight::send(&call, key.address(), &wallet, "gate-test", 1.0, None, (Address::repeat_byte(7), alloy::primitives::Bytes::new()), "a once-only write").await;
         assert!(once.as_ref().is_err_and(|e| held(e)), "not answering: {once:?}");
         assert!(crate::inflight::all().unwrap().is_empty(), "nothing was signed and kept");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// R10-CHAIN-1: near an epoch boundary, a first RPC up to `HEAD_SKEW` blocks behind still agrees with the second,
+    /// but the epoch an expiry is judged by is the later of the two heads': with the first in the last blocks of epoch
+    /// 5 and the second's own head in epoch 6, the witnessed epoch (and the floor) is 6, and a voucher of epoch 4 is
+    /// refused though the first's epoch would let it in.
+    #[tokio::test]
+    async fn an_expiry_is_judged_by_the_later_of_the_two_heads() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("later-head");
+        let block = |n: u64| {
+            let head = alloy::consensus::Header { number: n, ..Default::default() };
+            serde_json::to_string(&alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::new(alloy::rpc::types::Header::new(head), alloy::rpc::types::BlockTransactions::Hashes(vec![]))).unwrap()
+        };
+        let ok = |v: &str| (200, format!(r#"{{"jsonrpc":"2.0","id":0,"result":{v}}}"#));
+        let epoch = |e: u8| format!("\"0x{}\"", hex::encode(alloy::primitives::U256::from(e).to_be_bytes::<32>()));
+        let length = 14_400u64;
+        let (first_at, second_at) = (6 * length - 10, 6 * length + 10);
+        let (first, _) = scripted_rpc(vec![ok("\"0x539\""), ok(&block(first_at)), ok(&epoch(5))]).await;
+        let (second, _) = scripted_rpc(vec![ok(&block(second_at)), ok(&block(first_at)), ok(&epoch(5))]).await;
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+        crate::store::save_settings(&crate::store::Settings { check_rpc: Some(second.to_string()), ..crate::store::Settings::default() }).unwrap();
+        let p = ProviderBuilder::new().connect_http(first.clone());
+        let head = Head::follow(&p).await.unwrap();
+        assert_eq!(head.witnessed_at().map(|(n, _)| n), Some(first_at), "the second stands behind the first's head: 20 blocks apart");
+        assert_eq!(head.latest(), Some(second_at));
+        let d = crate::chain::Deployment { settlement: Address::repeat_byte(1), epoch_blocks: length, ..Default::default() };
+        let seen = crate::chain::epoch_at(&head, &p, &d).await.unwrap();
+        assert_eq!(seen, Some(6), "the later epoch of the two heads");
+        assert_eq!(crate::chain::epoch_floor().unwrap(), 6, "and the floor rises to it");
+        assert!(crate::network::voucher_open(4, 5, seen, 0, true).is_err(), "a voucher of epoch 4 is two epochs old at the second's head");
+        assert!(crate::network::voucher_open(5, 5, seen, 0, true).is_ok(), "one of epoch 5 is still in its window");
+        // The rule on plain values: never more than one epoch past what the agreed head read.
+        assert_eq!(crate::chain::later_epoch(5, Some(6 * length + 10), length), 6);
+        assert_eq!(crate::chain::later_epoch(5, Some(90 * length), length), 6, "a second's head can move it one epoch at most");
+        assert_eq!(crate::chain::later_epoch(5, Some(5 * length + 3), length), 5);
+        assert_eq!(crate::chain::later_epoch(5, None, length), 5);
         let _ = std::fs::remove_dir_all(&home);
     }
 
