@@ -40,7 +40,7 @@ jobs:
         run: gh workflow run sdk-polish.yml --repo "$GITHUB_REPOSITORY" --ref staging -f before="$BEFORE"
 
   polish:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/staging'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write # to push the pull request's branch
