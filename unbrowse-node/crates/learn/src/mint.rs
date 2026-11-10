@@ -1000,8 +1000,9 @@ impl BrowserMint {
         // redirect hop), and the sandbox keeps them on the page's own site. The page never reaches the owner's machine
         // or network through the node.
         let mut fetch = crate::http::ChromeFetch::held_to(crate::egress::Egress::Foreign).ok()?.with_identity(&ua).with_client_hints(crate::http::ClientHints::of(&fingerprint));
-        self.door_clearance_with(&page.url, &html, &bundle, &at, &fingerprint, &site, &seed, |req| {
+        self.door_clearance_with(&page.url, &html, &bundle, &at, &fingerprint, &site, &seed, |req, until| {
             use crate::replay::Fetch;
+            fetch.until(Some(until));
             fetch.fetch(req).map_err(|e| e.to_string())
         })
     }
@@ -1019,7 +1020,7 @@ impl BrowserMint {
         fingerprint: &serde_json::Value,
         site: &str,
         seed: &[(String, String, Option<String>)],
-        mut fetch: impl FnMut(&crate::replay::Request) -> Result<crate::trace::Exchange, String>,
+        mut fetch: impl FnMut(&crate::replay::Request, std::time::Instant) -> Result<crate::trace::Exchange, String>,
     ) -> Option<MintedSession> {
         let jar = seed.to_vec();
         let cookie_header = |jar: &[(String, String, Option<String>)], host: &str| -> String {
@@ -1033,7 +1034,7 @@ impl BrowserMint {
                 .join("; ")
         };
         let mut earned: Vec<(String, String, Option<String>)> = Vec::new();
-        let mut net = |req: &crate::replay::Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |req: &crate::replay::Request, until: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             let mut req = req.clone();
             let host = req.url.host_str().unwrap_or_default().to_string();
             if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
@@ -1042,7 +1043,7 @@ impl BrowserMint {
                     req.headers.push(("cookie".to_string(), cookies));
                 }
             }
-            let ex = fetch(&req)?;
+            let ex = fetch(&req, until)?;
             // A cookie is earned only from the site whose door this is: another host's answer sets nothing here.
             let own = ex.url.host_str().is_some_and(|h| crate::identity::same_site(h, site));
             for (name, value) in ex.response_headers.iter().filter(|_| own) {
@@ -1351,7 +1352,7 @@ mod tests {
         let fingerprint = door_fingerprint(document);
         let dir = std::env::temp_dir().join(format!("unbrowse-door-pass-{}", std::process::id()));
         let mint = a_mint("in-process".into(), &dir);
-        let mut net = |r: &crate::replay::Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &crate::replay::Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             if r.url.path() != "/verify" {
                 return Err("not asked".into());
             }
@@ -1414,7 +1415,7 @@ mod tests {
         let fingerprint = door_fingerprint(document);
         let dir = std::env::temp_dir().join(format!("unbrowse-door-other-site-{}", std::process::id()));
         let mint = a_mint("in-process".into(), &dir);
-        let mut net = |r: &crate::replay::Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &crate::replay::Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             if r.url.path() != "/verify" {
                 return Err("not asked".into());
             }

@@ -1654,11 +1654,13 @@ struct Limits {
     ready: std::time::Duration,
     wall: std::time::Duration,
     memory_mb: u64,
+    /// The most a run may say to the node in all, every line counted: past it the run is cut.
+    said_bytes: usize,
 }
 
 impl Limits {
     fn new(wall: std::time::Duration) -> Self {
-        Self { ready: std::time::Duration::from_secs(20), wall, memory_mb: memory_mb() }
+        Self { ready: std::time::Duration::from_secs(20), wall, memory_mb: memory_mb(), said_bytes: RUN_SAID_MAX }
     }
 }
 
@@ -1992,6 +1994,11 @@ fn resident_mb(pid: u32) -> Option<u64> {
 /// The most one line from a run may be, the most calls one run may make through the node, and the most a request
 /// body from the page may be.
 const LINE_MAX: usize = 64 << 20;
+/// The most a run may say in all, its answer and every request counted together.
+const RUN_SAID_MAX: usize = 128 << 20;
+/// How many lines the reader holds for the node at once: a run that says more waits for the node to take them, so
+/// what it says is never queued in the node's memory faster than the node reads it.
+const LINES_HELD: usize = 1;
 const PAGE_CALLS_MAX: usize = 256;
 const PAGE_BODY_MAX: usize = 1 << 20;
 
@@ -2002,14 +2009,17 @@ fn converse(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, page
     use std::io::{Read, Write};
     let stdout = child.stdout.take()?;
     let mut stdin = child.stdin.take();
-    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(LINES_HELD);
+    let budget = limits.said_bytes;
     let reader = std::thread::spawn(move || {
         let mut r = std::io::BufReader::new(stdout);
+        let mut said = 0usize;
         loop {
             let mut buf = Vec::new();
-            let got = (&mut r).take(LINE_MAX as u64 + 1).read_until(b'\n', &mut buf);
+            let got = (&mut r).take(LINE_MAX.min(budget.saturating_sub(said)) as u64 + 1).read_until(b'\n', &mut buf);
+            said += buf.len();
             match got {
-                Ok(n) if n > 0 && buf.len() <= LINE_MAX && buf.ends_with(b"\n") => {
+                Ok(n) if n > 0 && buf.len() <= LINE_MAX && said <= budget && buf.ends_with(b"\n") => {
                     if tx.send(Some(String::from_utf8_lossy(&buf).into_owned())).is_err() {
                         return;
                     }
@@ -2054,7 +2064,7 @@ fn converse(child: &mut std::process::Child, mut net: Option<&mut Net<'_>>, page
                 let req = said.get("req").cloned().unwrap_or_default();
                 let mut reply = match net.as_deref_mut() {
                     Some(_) if calls > PAGE_CALLS_MAX => refused(&format!("the page made more than {PAGE_CALLS_MAX} calls in one run")),
-                    Some(n) => answer(&req, n, page),
+                    Some(n) => answer(&req, n, page, deadline),
                     None => refused("this run has no line to the node"),
                 };
                 reply["id"] = serde_json::Value::from(id);
@@ -2116,7 +2126,10 @@ fn forbidden_header(name: &str) -> bool {
 /// input: the method is a word, a header is a token with a value on one line, the body is bounded, and a header the
 /// browser keeps for itself is dropped. The answer never carries the cookies the site set: a page's script never reads
 /// them in a browser either.
-fn answer(v: &serde_json::Value, net: &mut Net<'_>, page: Option<&url::Url>) -> serde_json::Value {
+fn answer(v: &serde_json::Value, net: &mut Net<'_>, page: Option<&url::Url>, deadline: std::time::Instant) -> serde_json::Value {
+    if std::time::Instant::now() >= deadline {
+        return refused("the run's time is up");
+    }
     let debug = std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some();
     let Some(url) = v.get("url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok()) else { return refused("not a web address") };
     if let Err(why) = page_may_ask(page, &url) {
@@ -2146,7 +2159,7 @@ fn answer(v: &serde_json::Value, net: &mut Net<'_>, page: Option<&url::Url>) -> 
     }
     let req = Request { method, url, exchange: usize::MAX, headers, body };
     let asked_at = std::time::Instant::now();
-    match net(&req) {
+    match net(&req, deadline) {
         Ok(ex) => {
             if debug {
                 eprintln!("   [sign] page call {} {} -> {} in {} ms", req.method, req.url, ex.status, asked_at.elapsed().as_millis());
@@ -2445,7 +2458,10 @@ struct Run {
 /// A fetch a page's script makes while it signs, served by the caller: the node answers it with the call's session,
 /// its transport and its rule, so the script's network is the client the token is bound to. A sandbox that fetched by
 /// itself would leave from another address and without the jar.
-pub type Net<'a> = dyn FnMut(&Request) -> Result<crate::trace::Exchange, String> + 'a;
+///
+/// The second argument is the run's deadline: the fetch is made by then or not at all, so a slow site never holds a
+/// run past its time.
+pub type Net<'a> = dyn FnMut(&Request, std::time::Instant) -> Result<crate::trace::Exchange, String> + 'a;
 
 /// The request the page's scripts make when booted at `page_url`, read as the answer to `asked`: the call at the same
 /// method and path. Its body is the page's own (a signature is bound to it, and the page's ids are in it), so the
@@ -2767,7 +2783,7 @@ mod tests {
         "#.into())];
         let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let seen = std::cell::RefCell::new(Vec::new());
-        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             seen.borrow_mut().push(r.url.path().to_string());
             if r.url.path() == "/api/config" {
                 Ok(crate::trace::Exchange {
@@ -2824,7 +2840,7 @@ mod tests {
         let html = r#"<html><head><script src="/boot.js"></script></head><body></body></html>"#;
         let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let seen = std::cell::RefCell::new(Vec::new());
-        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             seen.borrow_mut().push(r.url.path().to_string());
             Err("the route carries every chunk the page names".into())
         };
@@ -2874,7 +2890,7 @@ mod tests {
             })();
         "#.into())];
         let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
-        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             if r.url.path() == "/producer.js" {
                 Ok(crate::trace::Exchange {
                     method: "GET".into(),
@@ -2915,7 +2931,7 @@ mod tests {
             })();
         "#.into())];
         let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
-        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             if r.url.path() == "/producer.mjs" {
                 Ok(crate::trace::Exchange {
                     method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
@@ -2965,7 +2981,7 @@ mod tests {
         </body></html>"#;
         let bundle: Bundle = vec![];
         let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
-        let mut net = |_: &Request| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
+        let mut net = |_: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
         let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
         let warm = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-warm")).map(|(_, v)| v.as_str());
         assert_eq!(warm, Some("yes"), "{:?}", signed.headers);
@@ -2984,7 +3000,7 @@ mod tests {
             fetch('/api/two', { method: 'POST', body: '{}' });
         "#.into())];
         let targets = vec![("POST".to_string(), "/api/one".to_string()), ("POST".to_string(), "/api/two".to_string())];
-        let mut net = |_: &Request| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
+        let mut net = |_: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
         let calls = sign_page(&bundle, "https://shop.example.com/search", "", &Storage::default(), "", &serde_json::Value::Null, &[], Some(&mut net), &targets).expect("one boot");
         let mut paths: Vec<&str> = calls.iter().map(|c| c.url.rsplit('/').next().unwrap_or_default()).collect();
         paths.sort();
@@ -3007,7 +3023,7 @@ mod tests {
         "#.into())];
         let html = r#"<html><head><script type="module" src="/one.js"></script></head><body>page</body></html>"#;
         let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
-        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             if r.url.path() == "/two.js" {
                 Ok(crate::trace::Exchange {
                     method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
@@ -3038,7 +3054,7 @@ mod tests {
         "#.into())];
         let html = r#"<html><head><script src="/check.js"></script></head><body>Verifying you are human</body></html>"#;
         let mut asked = false;
-        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             if r.url.path() == "/verify" {
                 asked = true;
                 Ok(crate::trace::Exchange {
@@ -3074,7 +3090,7 @@ mod tests {
             })();
         "#.into())];
         let asked = request("POST", "https://shop.example.com/api/call", Some("{}"));
-        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             if r.url.path() == "/sse" {
                 Ok(crate::trace::Exchange {
                     method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
@@ -3109,7 +3125,7 @@ mod tests {
             })();
         "#.into())];
         let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
-        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             if r.url.path() == "/worker.js" {
                 Ok(crate::trace::Exchange {
                     method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
@@ -3142,7 +3158,7 @@ mod tests {
             })();
         "#.into())];
         let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
-        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             let body = match r.url.path() {
                 "/worker.js" => "importScripts('/lib-a.js', '/lib-b.js'); self.onmessage = function () { self.postMessage(self.order + '|' + self.extra); };",
                 "/lib-a.js" => "self.order = 'a';",
@@ -3204,7 +3220,7 @@ mod tests {
             body: r#"{"sig":"cfg-1","head":{"ClientID":"cid-9"}}"#.into(),
         }];
         let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
-        let mut net = |_r: &Request| -> Result<crate::trace::Exchange, String> { Err("the line is not used".into()) };
+        let mut net = |_r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> { Err("the line is not used".into()) };
         let signed = run(Some("node"), 600, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, &answers, Some(&mut net), false).expect("the page's signed call");
         let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
         assert_eq!(got("x-sig"), Some("cfg-1"));
@@ -3374,7 +3390,7 @@ mod tests {
         "#.into())];
         let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let mut fetched: Vec<String> = Vec::new();
-        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             fetched.push(r.url.to_string());
             Ok(crate::trace::Exchange { method: r.method.clone(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![("set-cookie".into(), "sid=secret".into())], response_body: Some("{}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
         };
@@ -3401,7 +3417,7 @@ mod tests {
         "#.into())];
         let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
         let mut fetched: Vec<String> = Vec::new();
-        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
             fetched.push(r.url.to_string());
             Err("not asked".into())
         };
@@ -3419,7 +3435,7 @@ mod tests {
             return;
         }
         let spin: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), "setTimeout(function () { for (;;) {} }, 0);".into())];
-        let limits = Limits { ready: std::time::Duration::from_secs(20), wall: std::time::Duration::from_secs(2), memory_mb: 1024 };
+        let limits = Limits { ready: std::time::Duration::from_secs(20), wall: std::time::Duration::from_secs(2), memory_mb: 1024, said_bytes: RUN_SAID_MAX };
         let began = std::time::Instant::now();
         let run = run_all_held(Some("node"), 400, &spin, "https://shop.example.com/", "", &Storage::default(), "", &serde_json::Value::Null, &[], None, false, &[], None, limits);
         assert!(run.is_none(), "a run that never answered has no answer");
@@ -3440,7 +3456,7 @@ mod tests {
             var held = [];
             setTimeout(function grow() { for (var i = 0; i < 8; i++) held.push(new Uint8Array(32 << 20).fill(7)); setTimeout(grow, 0); }, 0);
         "#.into())];
-        let limits = Limits { ready: std::time::Duration::from_secs(20), wall: std::time::Duration::from_secs(60), memory_mb: 256 };
+        let limits = Limits { ready: std::time::Duration::from_secs(20), wall: std::time::Duration::from_secs(60), memory_mb: 256, said_bytes: RUN_SAID_MAX };
         let began = std::time::Instant::now();
         let run = run_all_held(Some("node"), 30_000, &hog, "https://shop.example.com/", "", &Storage::default(), "", &serde_json::Value::Null, &[], None, false, &[], None, limits);
         assert!(run.is_none(), "a run killed for its memory has no answer");
@@ -3565,5 +3581,58 @@ mod tests {
             assert!(crate::egress::Egress::Foreign.request(&url).is_err(), "the transport's rule lets {ip} through");
             assert!(page_may_ask(Some(&page), &url).is_err(), "the sandbox's line lets {ip} through");
         }
+    }
+
+    /// A run that floods its line is cut at its budget: the node holds at most one line of it at a time, and stops
+    /// reading once the run has said more than it may in all. The run then has no answer, and the node goes on.
+    #[test]
+    fn a_page_that_floods_the_line_is_cut_at_its_budget() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let flood: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            var big = new Array(1 << 20).join('x');
+            for (var i = 0; i < 200; i++) fetch('/api/flood', { method: 'POST', body: big });
+        "#.into())];
+        let mut answered = 0usize;
+        let mut net = |_: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
+            answered += 1;
+            Err("not asked".into())
+        };
+        let limits = Limits { ready: std::time::Duration::from_secs(20), wall: std::time::Duration::from_secs(60), memory_mb: 1024, said_bytes: 16 << 20 };
+        let began = std::time::Instant::now();
+        let run = run_all_held(Some("node"), 30_000, &flood, "https://shop.example.com/", "", &Storage::default(), "", &serde_json::Value::Null, &[], Some(&mut net), false, &[], None, limits);
+        assert!(run.is_none(), "a run that said more than it may has no answer");
+        assert!(answered < 16, "the node stopped reading at the budget: {answered} requests taken");
+        assert!(began.elapsed() < std::time::Duration::from_secs(40), "cut at its budget, not its time: {:?}", began.elapsed());
+    }
+
+    /// A page's fetch is held to its run's deadline: the node hands the deadline to the fetch with every request, a
+    /// request after it is refused before the fetch is asked, and the transport never sends one past it.
+    #[test]
+    fn a_page_fetch_never_outlives_its_run() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), "fetch('/api/slow').then(function () { fetch('/api/after'); });".into())];
+        let mut given: Vec<(String, std::time::Instant)> = Vec::new();
+        let mut net = |r: &Request, until: std::time::Instant| -> Result<crate::trace::Exchange, String> {
+            given.push((r.url.path().to_string(), until));
+            // A slow site: the run's time runs out while it answers.
+            std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()) + std::time::Duration::from_millis(200));
+            Err("too slow".into())
+        };
+        let limits = Limits { ready: std::time::Duration::from_secs(20), wall: std::time::Duration::from_secs(2), memory_mb: 1024, said_bytes: RUN_SAID_MAX };
+        let began = std::time::Instant::now();
+        let _ = run_all_held(Some("node"), 30_000, &bundle, "https://shop.example.com/", "", &Storage::default(), "", &serde_json::Value::Null, &[], Some(&mut net), false, &[], None, limits);
+        assert_eq!(given.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), vec!["/api/slow"], "nothing is fetched after the run's time is up");
+        assert!(given[0].1 <= began + limits.ready + limits.wall, "the fetch is given the run's deadline");
+        assert!(began.elapsed() < std::time::Duration::from_secs(25), "the run ended at its deadline: {:?}", began.elapsed());
+        let mut late = crate::http::ChromeFetch::held_to(crate::egress::Egress::Foreign).expect("a transport");
+        late.until(Some(std::time::Instant::now()));
+        let asked = request("GET", "https://shop.example.com/api/late", None);
+        assert!(matches!(crate::replay::Fetch::fetch(&mut late, &asked), Err(crate::replay::ReplayError::Refused(_))), "a request past its deadline is never sent");
     }
 }
