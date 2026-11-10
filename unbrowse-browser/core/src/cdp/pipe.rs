@@ -52,10 +52,13 @@ pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Whether a WebSocket request may reach the browser: the exact secret path, and no Origin (a web page always sends
-/// one; a process driving the browser has no reason to).
-fn admits(path: &str, origin: Option<&str>, secret: &str) -> bool {
-    origin.is_none() && path.strip_prefix(PATH).is_some_and(|given| constant_time_eq(given, secret))
+/// Whether a WebSocket request may reach the browser: the exact secret path, no Origin (a web page always sends one; a
+/// process driving the browser has no reason to), and the relay's own loopback address as its Host, `127.0.0.1:<port>`
+/// exactly, as the address the relay hands out names it (a name made to resolve here, DNS rebinding, names another).
+fn admits(path: &str, origin: Option<&str>, host: Option<&str>, secret: &str, port: u16) -> bool {
+    origin.is_none()
+        && host.is_some_and(|h| h.trim().eq_ignore_ascii_case(&format!("127.0.0.1:{port}")))
+        && path.strip_prefix(PATH).is_some_and(|given| constant_time_eq(given, secret))
 }
 
 /// The two pipes a Chrome launched with `--remote-debugging-pipe` talks on: the ends the child gets (it reads fd 3,
@@ -317,7 +320,7 @@ impl Relay {
                 let accepting = async {
                     loop {
                         let Ok((stream, _)) = listener.accept().await else { continue };
-                        tokio::spawn(serve_client(stream, serving.clone(), serving_secret.clone()));
+                        tokio::spawn(serve_client(stream, serving.clone(), serving_secret.clone(), port));
                     }
                 };
                 tokio::select! {
@@ -413,10 +416,11 @@ fn refuse(status: StatusCode) -> ErrorResponse {
 
 // The handshake callback's error is tungstenite's `ErrorResponse`, returned by value as its signature asks.
 #[allow(clippy::result_large_err)]
-async fn serve_client(stream: tokio::net::TcpStream, shared: Arc<Shared>, secret: Arc<str>) {
+async fn serve_client(stream: tokio::net::TcpStream, shared: Arc<Shared>, secret: Arc<str>, port: u16) {
     let check = |request: &Request, response: Response| {
         let origin = request.headers().get("origin").map(|o| o.to_str().unwrap_or("?"));
-        if admits(request.uri().path(), origin, &secret) {
+        let host = request.headers().get("host").map(|h| h.to_str().unwrap_or("?"));
+        if admits(request.uri().path(), origin, host, &secret, port) {
             Ok(response)
         } else {
             Err(refuse(StatusCode::NOT_FOUND))
@@ -538,12 +542,17 @@ mod tests {
     #[test]
     fn only_the_exact_secret_path_without_an_origin_is_let_in() {
         let s = "a".repeat(64);
-        assert!(admits(&format!("{PATH}{s}"), None, &s));
-        assert!(!admits(&format!("{PATH}{s}"), Some("https://page.example"), &s), "a web page is never let in");
-        assert!(!admits(&format!("{PATH}{}", "b".repeat(64)), None, &s));
-        assert!(!admits(PATH, None, &s));
-        assert!(!admits(&format!("{PATH}{s}x"), None, &s));
-        assert!(!admits("/json/version", None, &s));
+        let h = Some("127.0.0.1:4100");
+        assert!(admits(&format!("{PATH}{s}"), None, h, &s, 4100));
+        assert!(!admits(&format!("{PATH}{s}"), Some("https://page.example"), h, &s, 4100), "a web page is never let in");
+        assert!(!admits(&format!("{PATH}{}", "b".repeat(64)), None, h, &s, 4100));
+        assert!(!admits(PATH, None, h, &s, 4100));
+        assert!(!admits(&format!("{PATH}{s}x"), None, h, &s, 4100));
+        assert!(!admits("/json/version", None, h, &s, 4100));
+        // The relay's own address as Host, exactly: a rebound name, another port, or none is refused.
+        for host in [Some("rebound.example:4100"), Some("localhost:4100"), Some("127.0.0.1:4101"), Some("127.0.0.1"), None] {
+            assert!(!admits(&format!("{PATH}{s}"), None, host, &s, 4100), "{host:?}");
+        }
         assert_ne!(secret(), secret());
         assert_eq!(secret().len(), 72);
     }
@@ -562,6 +571,10 @@ mod tests {
         let mut request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url.as_str()).unwrap();
         request.headers_mut().insert("origin", "https://page.example".parse().unwrap());
         assert!(tokio_tungstenite::connect_async(request).await.is_err());
+        // A Host other than the relay's own address (a name rebound to it) is refused, even with the secret.
+        let mut rebound = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url.as_str()).unwrap();
+        rebound.headers_mut().insert("host", format!("rebound.example:{port}").parse().unwrap());
+        assert!(tokio_tungstenite::connect_async(rebound).await.is_err());
         // The secret opens it.
         let mut client = ws(&url).await.unwrap();
         let heard = ask(&mut client, json!({ "id": 7, "method": "Browser.getVersion" })).await;
