@@ -117,6 +117,7 @@ static MEMORY: Mutex<()> = Mutex::new(());
 /// Changes the owner's memory as the file holds it now, and writes it back.
 fn edit<T>(me: Address, change: impl FnOnce(&mut Memory) -> T) -> Result<T, String> {
     let _one = MEMORY.lock().map_err(|e| e.to_string())?;
+    let _file = store::hold_money_file(&memory_path(me), store::MONEY_LOCK_WAIT)?;
     let mut m = load(me)?;
     let out = change(&mut m);
     store::write_json(&memory_path(me), &unbrowse_files::BOUNTY_AUTO, &m)?;
@@ -739,6 +740,7 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node hasn't read the bounties yet, or this network has none: answer once a reply asks you".into()));
     };
     let _one = MEMORY.lock().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _file = store::hold_money_file(&memory_path(me), store::MONEY_LOCK_WAIT).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let mut memory = load(me).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let mut named = None;
     let (what, next, answered) = match (intent, id, rid) {

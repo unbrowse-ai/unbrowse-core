@@ -477,6 +477,8 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     check_rpc(l).await?;
     let mut file = network_file(l.net)?;
     set_live(Some(l.clone()));
+    // The deploy signs with the node's key: never beside a running node on the same chain's folder.
+    store::hold_for_process(&dir())?;
     if let Some(d) = &file.deployment {
         let p = ProviderBuilder::new().connect_http(l.rpc.clone());
         if !p.get_code_at(d.settlement).await.map_err(|e| e.to_string())?.is_empty() {

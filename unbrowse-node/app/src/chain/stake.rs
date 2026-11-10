@@ -83,11 +83,16 @@ pub async fn stake_for(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &s
     approve(&p, &d, d.settlement, d.unb, me, unb_units(amount)).await?;
     let books = RouteStakes::new(st, &p);
     let call = books.stakeOn(route_key(route_id)?, unb_units(amount));
-    let sent: Result<_, String> = async { Ok(crate::rpc::once!(call, &key, amount, book.clone(), "staking on the route")) }.await;
+    // What a stake changes: the wallet's stake on the route.
+    let watch = (st, books.stakeOf(route_key(route_id)?, me).calldata().clone());
+    let sent: Result<_, String> = async { Ok(crate::rpc::once!(call, &key, amount, book.clone(), watch, "staking on the route")) }.await;
     // Whatever the stake didn't pull goes back, once the chain has said what became of it; a write that may still land
     // keeps the allowance it needs, which is the stake's amount and no more.
     if sent.as_ref().err().is_none_or(|e| !crate::rpc::unsettled(e)) {
         take_back_allowance(&p, d.settlement, d.unb, me).await?;
+    } else {
+        // The stake may still land and pull it; the allowance is owed back all the same, before the next.
+        note_pending_reset(d.settlement, d.unb, "the stake it was for may still land")?;
     }
     let receipt = sent?;
     if !receipt.status() {

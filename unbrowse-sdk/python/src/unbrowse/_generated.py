@@ -1328,6 +1328,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     gas_reserve_usdc: float
     max_gas_price_gwei: float
     gas_budget_usdc_per_day: float
+    check_rpc: Optional[str]
     claim_gas_share: float
     witness: bool
     bounty_auto: bool
@@ -1395,6 +1396,7 @@ class _SettingsRequired(TypedDict):
 
 class Settings(_SettingsRequired, total=False):
     list_per_day: int
+    check_rpc: Optional[str]
 
 
 class ShareBlockedLocked(TypedDict):
@@ -1517,6 +1519,7 @@ class UpdateStatus(TypedDict):
     error: Optional[str]
     channel: Optional[str]
     halted: Optional[str]
+    update_root_warning: Optional[str]
 
 
 class VaultImport(TypedDict):

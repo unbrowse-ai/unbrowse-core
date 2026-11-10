@@ -117,7 +117,9 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
         Some(found) => found,
         None => {
             let uri = registration_file(name, None);
-            let receipt = once!(reg.register(uri), REGISTERING, 0.0, None, "registering the identity");
+            // What a registration changes: how many identities the registry holds for the owner.
+            let watch = (net.identity, reg.balanceOf(owner).calldata().clone());
+            let receipt = once!(reg.register(uri), REGISTERING, 0.0, None, watch, "registering the identity");
             if !receipt.status() {
                 return Err("registering the identity was reverted".into());
             }
