@@ -2153,7 +2153,7 @@ fn a_voucher_never_covers_a_line_written_under_another_settlement() {
 /// state comes to be kept in.
 #[test]
 fn only_the_chains_own_files_outlast_a_deployment() {
-    for f in ["deployer.key", "mark.key", "deployment.json", "network.json", "state.json", "sending.json", "before-0xab-1"] {
+    for f in ["deployer.key", "mark.key", "deployment.json", "network.json", "state.json", "sending.json", "before-0xab-1", "node.lock", "sending.lock"] {
         assert!(outlasts_a_deployment(f), "{f}");
     }
     for f in ["owed.json", "served.json", "refused-payers.json", "watching.json", "handed.json", "receipts", "witness-0xab.json", "bounty-auto-0xab.json", "anything-new.json"] {
