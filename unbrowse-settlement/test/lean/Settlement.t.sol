@@ -2618,7 +2618,8 @@ contract LeanSettlementTest is Test {
         uint256 passed;
         (LeanSettlement.Voucher[] memory vs, bytes[] memory sigs, LeanSettlement.Line[] memory one, bytes32[][] memory ps) =
             _one(v, sig, ls[0], proof);
-        for (uint256 gas = needed + 20_000; gas > 60_000; gas -= 3_000) {
+        // From above what the swap is given (POOL_GAS and a 32nd, else `LowGas`) down to almost nothing.
+        for (uint256 gas = needed + 1_100_000; gas > 60_000; gas -= 7_000) {
             snap = vm.snapshotState();
             try s.claimBatch{gas: gas}(vs, sigs, one, ps) {
                 ++passed;
@@ -2887,6 +2888,26 @@ contract LeanSettlementTest is Test {
         assertEq(pool.steadyQuoteUnbOut(usd(1 ether)), 0, "half a window held moves the mean about half way");
         vm.roll(vm.getBlockNumber() + 2 * 900);
         assertGt(pool.steadyQuoteUnbOut(usd(1 ether)), 0, "held two windows, the pushed price is the mean");
+    }
+
+    /// A claim that withholds gives its swap all of POOL_GAS or reverts whole: sent with less, it can't have the swap
+    /// starved into a held half, and an estimate (the least gas that succeeds) always leaves the swap room for the
+    /// pool's first change in its block, which an estimate made against the block before doesn't see.
+    function test_a_claim_starved_of_its_swaps_gas_reverts_whole() public {
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _noHolders(), 0);
+        bytes32[] memory leaves = _tree(ls);
+        LeanSettlement.Voucher memory v = _voucher(s.epoch(), usd(10 ether), Merkle.root(leaves));
+        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
+        bytes[] memory sigs = new bytes[](1);
+        bytes32[][] memory ps = new bytes32[][](1);
+        (vs[0], sigs[0], ps[0]) = (v, _sign(agentPk, v), Merkle.proof(leaves, 0));
+        vm.expectRevert(LeanSettlement.LowGas.selector);
+        s.claimBatch{gas: 600_000}(vs, sigs, ls, ps);
+        assertEq(s.heldOf(contributor), 0, "nothing was held");
+        s.claimBatch(vs, sigs, ls, ps);
+        (uint256 staked,,) = s.stakes().stakeOf(ROUTE_A, contributor);
+        assertGt(staked, 0, "with its gas, the withheld half is staked");
     }
 
     function test_burnBatchSwapsTheBufferForUnbAndBurnsIt() public {

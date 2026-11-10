@@ -543,6 +543,8 @@ pub async fn check_lines(
         if call.call().await.is_err() {
             continue;
         }
+        // The check claims the line, which may swap its withheld half through the pool (`gas::swap_limit`).
+        let call = match crate::chain::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
         tx = Some(send!(call, "checking the route"));
         done.push(i);
     }
@@ -656,7 +658,11 @@ impl Claim {
     /// Sends it, signed and paid for by `p`'s key.
     pub(super) async fn send<P: Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone>(&self, p: &P, d: &Deployment, what: &str) -> Result<String, String> {
         if self.shown.is_empty() {
-            return Ok(send!(LeanSettlement::new(d.settlement, p).claimBatch(self.vs.clone(), self.sigs.clone(), self.lines.clone(), self.proofs.clone()), what));
+            let s = LeanSettlement::new(d.settlement, p);
+            let call = s.claimBatch(self.vs.clone(), self.sigs.clone(), self.lines.clone(), self.proofs.clone());
+            // A claim may swap its withheld half through the pool, the pool's first change in its block.
+            let call = match crate::chain::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
+            return Ok(send!(call, what));
         }
         let at = listings_of(p, d).await?;
         let ls = ListingsDigest::new(at, p);
@@ -669,6 +675,7 @@ impl Claim {
             self.proofs.clone(),
         );
         sut_reachable!("a claim showed the signed listing of an entry no claim had credited", &serde_json::json!({ "listings": self.shown.len() }));
+        let call = match crate::chain::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
         Ok(send!(call, format!("{what}, showing {} listing{} at its first claim", self.shown.len(), if self.shown.len() == 1 { "" } else { "s" })))
     }
 }
@@ -802,7 +809,7 @@ pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent:
 }
 
 /// The most lines one claim transaction carries. By `CLAIM_GAS` 40 lines paying one contributor and one server take
-/// about 2.7 million gas, well under a block, so a backlog is paid in several transactions rather than never.
+/// about 3.1 million gas, well under a block, so a backlog is paid in several transactions rather than never.
 pub const CLAIM_BATCH: usize = 40;
 
 /// What a claim transaction takes in gas: once for the call, once more for each line it carries, and once for each
@@ -830,14 +837,15 @@ impl ClaimGas {
 /// The node's claim gas model, measured: the receipts' `gasUsed` of claims the node itself sent on local Anvil
 /// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above
 /// it). One contributor that lists, so each claim withholds half of its share, swaps it and stakes it on the route
-/// (R6.9, spec §85), and one server, each line counted by the free-failure cap (`FailureCap.count`): 314,665 gas for 1
-/// line, 861,015 for 10 and 2,734,261 for 40 (about 62,700 a line past the twentieth). Ten contributors and one
-/// server: 2,068,362 for 10 lines, some 134,000 for each wallet past the first two (10 November 2026; the model sits
-/// 1% to 5% above each). An earner's very first claim writes its storage fresh and costs about 320,000
+/// (R6.9, spec §85), and one server, each line counted by the free-failure cap (`FailureCap.count`, which reads both
+/// parties' controllers): 377,265 gas for 1 line, 974,489 for 10 and 3,017,835 for 40 (about 68,400 a line past the
+/// twentieth). Ten contributors and one server: 2,245,025 for 10 lines, some 141,000 for each wallet past the first two
+/// (11 November 2026, with the pool's price window, `UnbPool.WINDOW_BLOCKS`, and the swap's `LowGas` check; the model
+/// sits 1.0% to 2.2% above each). An earner's very first claim writes its storage fresh and costs about 320,000
 /// more, and its next, the first to renew the stake the first withheld onto its route, about 70,000 more, once each
 /// per route; the model leaves those out, and the write's own estimate, checked as it is sent, shrinks a batch that
 /// can't pay for them (`claim`). A first claim that shows a listing (`showAndClaim`) costs more again, once a body.
-pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 2_000, line: 64_000, earner: 131_500 };
+pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 28_000, line: 69_000, earner: 142_000 };
 
 /// The most wallets the lines can pay: each entry's contributor and each server named, counted once each. An entry
 /// is counted as a wallet of its own though two may share a contributor, so this is never below the true number.
