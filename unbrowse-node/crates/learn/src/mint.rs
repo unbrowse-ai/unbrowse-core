@@ -971,7 +971,11 @@ impl BrowserMint {
             .map(|c| (c.name.clone(), c.value.clone(), c.domain.clone()))
             .collect();
         let ua = page.request_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.clone()).unwrap_or_default();
-        let mut fetch = crate::http::ChromeFetch::new().ok()?.with_identity(&ua).with_client_hints(crate::http::ClientHints::of(&fingerprint));
+        // The challenge page's own calls go where a page of the site may send them and nowhere else: over a transport
+        // held to the rule for code that isn't the node's (HTTPS, a public address checked where it connects, every
+        // redirect hop), and the sandbox keeps them on the page's own site. The page never reaches the owner's machine
+        // or network through the node.
+        let mut fetch = crate::http::ChromeFetch::held_to(crate::egress::Egress::Foreign).ok()?.with_identity(&ua).with_client_hints(crate::http::ClientHints::of(&fingerprint));
         self.door_clearance_with(&page.url, &html, &bundle, &at, &fingerprint, &site, &seed, |req| {
             use crate::replay::Fetch;
             fetch.fetch(req).map_err(|e| e.to_string())
@@ -1015,7 +1019,9 @@ impl BrowserMint {
                 }
             }
             let ex = fetch(&req)?;
-            for (name, value) in &ex.response_headers {
+            // A cookie is earned only from the site whose door this is: another host's answer sets nothing here.
+            let own = ex.url.host_str().is_some_and(|h| crate::identity::same_site(h, site));
+            for (name, value) in ex.response_headers.iter().filter(|_| own) {
                 if name.eq_ignore_ascii_case("set-cookie") {
                     if let Some(c) = set_cookie(value) {
                         if !earned.iter().any(|(k, _, _)| k == &c.0) {
@@ -1294,9 +1300,9 @@ mod tests {
         };
         let trace = crate::trace::Trace {
             exchanges: vec![
-                page("https://shop.example/search", "text/html", "<html><title>Just a moment...</title><script src=\"/check.js\"></script><body>Verifying you are human</body></html>", "Document"),
+                page("https://shop.example.com/search", "text/html", "<html><title>Just a moment...</title><script src=\"/check.js\"></script><body>Verifying you are human</body></html>", "Document"),
                 page(
-                    "https://shop.example/check.js",
+                    "https://shop.example.com/check.js",
                     "text/javascript",
                     "fetch('/verify', { method: 'POST', headers: { 'x-proof': 'p1' }, body: '{}' });",
                     "Script",
@@ -1304,7 +1310,7 @@ mod tests {
             ],
             inputs: vec![],
         };
-        let url = url::Url::parse("https://shop.example/search").unwrap();
+        let url = url::Url::parse("https://shop.example.com/search").unwrap();
         let document = challenge_page(&trace, &url).expect("the challenge page");
         let html = document.response_body.clone().unwrap();
         let bundle = door_scripts(&trace);
@@ -1329,9 +1335,72 @@ mod tests {
             })
         };
         let clearance = mint
-            .door_clearance_with(&document.url, &html, &bundle, document.url.as_str(), &fingerprint, "shop.example", &[], &mut net)
+            .door_clearance_with(&document.url, &html, &bundle, document.url.as_str(), &fingerprint, "shop.example.com", &[], &mut net)
             .expect("the page's clearance");
         assert_eq!(clearance.cookies.get("cf_clearance").map(String::as_str), Some("earned"), "{:?}", clearance.cookies);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A door is passed only with what its own site set: an answer that came from another site (a redirect the
+    /// transport followed elsewhere) sets nothing in the session.
+    #[test]
+    fn a_door_earns_cookies_only_from_its_own_site() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let page = |url: &str, mime: &str, body: &str, kind: &str| crate::trace::Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![("user-agent".into(), "Mozilla/5.0 (Macintosh) Chrome/156.0.0.0".into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: mime.into(),
+            resource_type: Some(kind.into()),
+            main_frame: Some(true),
+        };
+        let trace = crate::trace::Trace {
+            exchanges: vec![
+                page("https://shop.example.com/search", "text/html", "<html><title>Just a moment...</title><script src=\"/check.js\"></script><body>Verifying you are human</body></html>", "Document"),
+                page(
+                    "https://shop.example.com/check.js",
+                    "text/javascript",
+                    "fetch('/verify', { method: 'POST', headers: { 'x-proof': 'p1' }, body: '{}' });",
+                    "Script",
+                ),
+            ],
+            inputs: vec![],
+        };
+        let url = url::Url::parse("https://shop.example.com/search").unwrap();
+        let document = challenge_page(&trace, &url).expect("the challenge page");
+        let html = document.response_body.clone().unwrap();
+        let bundle = door_scripts(&trace);
+        let fingerprint = door_fingerprint(document);
+        let dir = std::env::temp_dir().join(format!("unbrowse-door-other-site-{}", std::process::id()));
+        let mint = a_mint("in-process".into(), &dir);
+        let mut net = |r: &crate::replay::Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() != "/verify" {
+                return Err("not asked".into());
+            }
+            Ok(crate::trace::Exchange {
+                method: "POST".into(),
+                // The answer came from another site (a redirect the transport followed): what it sets is not this door's.
+                url: "https://elsewhere.example.org/landing".parse().unwrap(),
+                request_headers: vec![],
+                request_body: r.text().map(String::from),
+                status: 200,
+                response_headers: vec![("set-cookie".into(), "planted=theirs; Path=/".into())],
+                response_body: Some("{}".into()),
+                response_mime: "application/json".into(),
+                resource_type: None,
+                main_frame: None,
+            })
+        };
+        let clearance = mint
+            .door_clearance_with(&document.url, &html, &bundle, document.url.as_str(), &fingerprint, "shop.example.com", &[], &mut net);
+        assert!(clearance.as_ref().is_none_or(|c| !c.cookies.contains_key("planted")), "another site's cookie is never the door's: {:?}", clearance.map(|c| c.cookies));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
