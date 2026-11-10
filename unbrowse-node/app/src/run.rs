@@ -1341,7 +1341,9 @@ mod tests {
         }))
         .unwrap();
         store::save_route(&r).unwrap();
-        crate::payhold::begin("127.0.0.1", &[]);
+        // The hold is this test's alone: kept in its own scratch home, sealed.
+        crate::payhold::seal_for_tests();
+        crate::payhold::begin("127.0.0.1", &[]).unwrap();
         let held = call("confirm", &HashMap::new(), "an agent");
         let why = match &held { Ok(c) => c.error.clone().unwrap_or_default(), Err(e) => e.clone() };
         assert!(held.as_ref().map(|c| !c.ok).unwrap_or(true) && why.contains("card"), "{why}");

@@ -371,7 +371,7 @@ class CheckoutHoldsResultItem(TypedDict):
     site: str
     hosts: List[str]
     since: int
-    until: int
+    remind_at: int
     warnings: List[str]
 
 
@@ -1886,7 +1886,7 @@ class OwnerCommands:
         return self.command("check_route", _args({"id": id}, inputs=inputs))
 
     def checkout_holds(self) -> List[CheckoutHoldsResultItem]:
-        """The sites held for a card checkout: from the moment the owner is asked about a card for a site until they say the checkout is finished or dismissed, no agent command reaches the site, nor any host the checkout names (its frames, its forms' actions, what its pages submitted to), and no route, heal or shared route of the node is sent there. Each with the hosts held, since when, until when (a day's safety expiry), and what the owner should be told."""
+        """The sites held for a card checkout: from the moment the owner is asked about a card for a site until they say the checkout is finished or dismissed, no agent command reaches the site, nor any host the checkout names (its frames, its forms' actions, what its pages submitted to), and no route, heal or shared route of the node is sent there. Each with the hosts held, since when, when the owner is next reminded (once a day: time never ends a hold), and what the owner should be told."""
         return self.command("checkout_holds")
 
     def checkout_release(self, site: str, how: Literal["finished", "dismissed"]) -> int:

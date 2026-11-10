@@ -2713,6 +2713,8 @@ fn agent_user_remove(yes: bool) -> Result<String, String> {
 /// `checkout list | done <site> | dismiss <site|all>`: the card checkouts held for the owner, and the owner's say that
 /// one is finished or dismissed. A release was asked in the node's own dialog before this runs (`shell_write`).
 fn checkout_cli(args: &[String]) -> i32 {
+    // The record is the node's sealed one: read and written with the seal its key makes.
+    payhold::seal_from(|| root_store().ok().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).ok()));
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] | ["list"] => match payhold::list() {
             Ok(holds) if holds.is_empty() => {
@@ -2722,7 +2724,7 @@ fn checkout_cli(args: &[String]) -> i32 {
             Ok(holds) => {
                 for h in holds {
                     let hosts = if h.hosts.is_empty() { String::new() } else { format!(" (and {})", h.hosts.join(", ")) };
-                    println!("{}{hosts}: held since {}, until {} at the latest", h.site, h.since, h.until);
+                    println!("{}{hosts}: held since {} until you say it is finished or dismissed", h.site, h.since);
                     for w in &h.warnings {
                         println!("  warning: {w}");
                     }
@@ -4191,6 +4193,7 @@ fn main() {
     browse::restore_holds();
     // While a card sits in a checkout of a site, nothing the node sends reaches that site (`unbrowse_learn::hold`).
     // A checkout hold outlives a restart: read back before anything is sent.
+    payhold::seal_from(|| root_store().ok().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).ok()));
     payhold::restore();
     browse::hold_requests_where_a_card_sits();
     browse::find_browsers();
