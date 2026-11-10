@@ -1991,7 +1991,7 @@ pub fn checkout_of(site: &str, session: &str) -> Result<(String, String, crate::
 /// are the one who submits it and the one who ends the hold; this says what the node could and couldn't check.
 pub fn hand_over_note(site: &str, session: &str) -> Option<String> {
     let hold = crate::payhold::of(site)?;
-    let mut said = vec![format!("The node can't vouch for the amount or the order the page shows: check them on the page before you pay. Held for this checkout: {}. Until you say it is finished or dismissed, the agent can't act on these, and the node changes nothing anywhere.", crate::payhold::shown(&hold))];
+    let mut said = vec![format!("The node can't vouch for the amount or the order the page shows: check them on the page before you pay. Held for this checkout: {}. Until you say it is finished or dismissed, the agent can't act on any site, its other pages are paused, the node calls no route, and the node's other browsers reach only these hosts; this page's own browser reaches any host it needs.", crate::payhold::shown(&hold))];
     let measured = crate::checkout::measure(site, &tab_of(session));
     // What the checkout names now (a host it submitted to since the last look) is held with it too.
     if let Ok(now) = &measured {
