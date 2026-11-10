@@ -18,7 +18,11 @@ token by its key (`x-unbrowse-key`) and carries an HMAC-SHA256 keyed by the toke
 is sent to, the path with its query, the body's SHA-256, the time and a fresh nonce. No client follows a redirect on a
 request to the node, and a request signed for one address verifies at no other. The node takes each nonce once, across
 restarts too, and never forgets one by a clock that went back: if the machine's clock is set back by more than a minute,
-signed requests are refused until it passes where it was (an owner who sets it back on purpose waits that long). The node takes each nonce once and signs its answer
+signed requests are refused until it passes where it was (an owner who sets it back on purpose waits that long). The
+nonces the node holds are shared out by key: one agent key holds at most 20,000 at once (about 166 requests a second,
+kept up), and 20,000 are only the owner's, so one agent sending as fast as it can is refused on its own and leaves the
+other agents and the owner their room. A request past its key's share is refused, never let through by forgetting a
+nonce still in its window. The node signs its answer
 (`x-unbrowse-reply`, over the status, the body's SHA-256 and the nonce), and a client uses only an answer the node
 signed. A process that took the node's address, or relays it, gets one request it can't send again and no token, and
 can't hand the client an answer of its own (`unbrowse_core::signed`, `app/src/api/signed.rs`). The SDKs, `unb`,

@@ -45,7 +45,28 @@ struct Taken {
     held: HashMap<String, u64>,
     lines: usize,
     horizon: u64,
+    /// How many of `held` each key holds (by its canonical key), for its quota.
+    per_key: HashMap<String, usize>,
 }
+
+impl Taken {
+    /// Forgets the nonces whose time is past `horizon`, and counts each key's again.
+    fn forget_past(&mut self, horizon: u64) {
+        self.held.retain(|_, until| *until > horizon);
+        self.per_key.clear();
+        for id in self.held.keys() {
+            *self.per_key.entry(id.split('/').next().unwrap_or_default().to_string()).or_default() += 1;
+        }
+    }
+}
+
+/// How many nonces one agent key may hold at once: about 166 requests a second, sustained over the two minutes a nonce
+/// is held, far past any agent's honest use. One key past it is refused (`CantRecord`), and the others aren't.
+const PER_AGENT_KEY: usize = 20_000;
+
+/// The places only the owner's key may take: agents together fill at most `NONCES_HELD - OWNER_RESERVE`, so the owner
+/// can always act, the window included, whatever the agents do.
+const OWNER_RESERVE: usize = 20_000;
 
 /// The nonces taken, by the node home that took them (a test runs many homes in one process; a node, one).
 fn nonces() -> &'static Mutex<HashMap<std::path::PathBuf, Taken>> {
@@ -90,7 +111,12 @@ enum NotTaken {
 /// (never by a clock that went back), and a request signed at or before horizon − window is refused, since its nonce may
 /// be one forgotten. A nonce forgotten at horizon `H` had `until = taken + 2·window ≤ H` and was signed no later than
 /// `taken + window`, so `time ≤ H − window`: it is refused, whatever the clock reads when it comes again.
-fn take_nonce(key: &str, nonce: &str, time: u64, now: u64) -> Result<(), NotTaken> {
+///
+/// `key` is the request's canonical key (`token_key` of the token it was signed with, hex), never the header as sent: a
+/// key spelled another way (upper case, `0x`) is the same key, and its nonce the same nonce. `owner` says it is the
+/// owner's key, which may take the places agents can't (`OWNER_RESERVE`); an agent key holds at most `PER_AGENT_KEY`.
+/// Past either, the request is refused, and no nonce still in its window is ever forgotten to make room.
+fn take_nonce(key: &str, nonce: &str, time: u64, now: u64, owner: bool) -> Result<(), NotTaken> {
     use std::io::Write;
     let path = journal();
     let mut all = nonces().lock().unwrap_or_else(|e| e.into_inner());
@@ -105,9 +131,11 @@ fn take_nonce(key: &str, nonce: &str, time: u64, now: u64) -> Result<(), NotTake
         return Err(NotTaken::Again);
     }
     if taken.held.len() >= NONCES_HELD / 2 {
-        taken.held.retain(|_, until| *until > horizon);
+        taken.forget_past(horizon);
     }
-    if taken.held.len() >= NONCES_HELD {
+    let room = if owner { NONCES_HELD } else { NONCES_HELD - OWNER_RESERVE };
+    let mine = taken.per_key.get(key).copied().unwrap_or(0);
+    if taken.held.len() >= room || (!owner && mine >= PER_AGENT_KEY) {
         return Err(NotTaken::CantRecord);
     }
     let until = horizon + 2 * signed::WINDOW_SECS;
@@ -124,9 +152,10 @@ fn take_nonce(key: &str, nonce: &str, time: u64, now: u64) -> Result<(), NotTake
         return Err(NotTaken::CantRecord);
     }
     taken.held.insert(id, until);
+    *taken.per_key.entry(key.to_string()).or_default() += 1;
     taken.lines += 2;
     if taken.lines > taken.held.len() + JOURNAL_SLACK {
-        taken.held.retain(|_, u| *u > horizon);
+        taken.forget_past(horizon);
         if rewrite(&path, taken).is_ok() {
             taken.lines = taken.held.len() + 1;
         }
@@ -195,7 +224,7 @@ fn restore_nonces_at(now: u64) {
         });
     }
     let horizon = taken.horizon;
-    taken.held.retain(|_, until| *until > horizon);
+    taken.forget_past(horizon);
     let _ = rewrite(&path, taken);
     taken.lines = taken.held.len() + 1;
 }
@@ -269,7 +298,10 @@ pub(super) async fn signed_door(State(door): State<Door>, req: Request, next: Ne
     if !signed::matches(&signed::request_mac(&token, &method, &authority, &target, &body, time, &nonce), &sig) {
         return unauthorized("the request's signature doesn't match it: sign the method, the node's host and port, the path with its query, the body, the time and the nonce with your token");
     }
-    match take_nonce(&key, &nonce, time, now) {
+    // The nonce is the token's, by its canonical key: the header as sent (upper case, `0x`) names the same key.
+    let canonical = hex::encode(unbrowse_core::token_key(&token));
+    let owner = agents::constant_time_eq(&token, &door.owner);
+    match take_nonce(&canonical, &nonce, time, now, owner) {
         Ok(()) => {}
         Err(NotTaken::Again) => return unauthorized("this request was sent already: each signed request is taken once"),
         Err(NotTaken::BeforeHorizon) => {
@@ -605,10 +637,10 @@ mod tests {
         let _home = store::scratch_home("nonce-once");
         let now = 1_000;
         let n = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
-        assert_eq!(take_nonce("k", n, now, now), Ok(()));
-        assert_eq!(take_nonce("k", n, now, now + 1), Err(NotTaken::Again), "a replay");
-        assert_eq!(take_nonce("k2", n, now, now), Ok(()), "another key's nonce is its own");
-        assert_eq!(take_nonce("k", "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", now, now), Ok(()));
+        assert_eq!(take_nonce("k", n, now, now, false), Ok(()));
+        assert_eq!(take_nonce("k", n, now, now + 1, false), Err(NotTaken::Again), "a replay");
+        assert_eq!(take_nonce("k2", n, now, now, false), Ok(()), "another key's nonce is its own");
+        assert_eq!(take_nonce("k", "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", now, now, false), Ok(()));
     }
 
     /// The clock moved forward far enough to forget a nonce, then back inside its request's window: the request is
@@ -618,18 +650,18 @@ mod tests {
     fn nonce_journal_clock_rollback_cannot_reopen_nonce() {
         let _home = store::scratch_home("nonce-rollback");
         let (t, n) = (1_000, "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3");
-        assert_eq!(take_nonce("k", n, t, t), Ok(()));
+        assert_eq!(take_nonce("k", n, t, t, false), Ok(()));
         // Forward an hour: the node starts (or compacts) and forgets the nonce.
         nonces().lock().unwrap().remove(&store::home());
         restore_nonces_at(t + 3_600);
         assert!(!nonces().lock().unwrap()[&store::home()].held.contains_key(&format!("k/{n}")), "forgotten");
         // Back to inside the request's window, and a restart there too.
-        assert_eq!(take_nonce("k", n, t, t + 10), Err(NotTaken::BeforeHorizon));
+        assert_eq!(take_nonce("k", n, t, t + 10, false), Err(NotTaken::BeforeHorizon));
         nonces().lock().unwrap().remove(&store::home());
         restore_nonces_at(t + 10);
-        assert_eq!(take_nonce("k", n, t, t + 10), Err(NotTaken::BeforeHorizon), "the horizon came back from the journal");
+        assert_eq!(take_nonce("k", n, t, t + 10, false), Err(NotTaken::BeforeHorizon), "the horizon came back from the journal");
         // A request signed now, past the horizon, goes.
-        assert_eq!(take_nonce("k", "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", t + 3_601, t + 3_601), Ok(()));
+        assert_eq!(take_nonce("k", "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", t + 3_601, t + 3_601, false), Ok(()));
     }
 
     /// A journal that can't be read back whole (bytes that aren't text, a line cut short by a crash, anything not a
@@ -642,13 +674,55 @@ mod tests {
             std::fs::write(journal(), &bytes).unwrap();
             let start = 2_000;
             restore_nonces_at(start);
-            assert_eq!(take_nonce("k", "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", start - 5, start), Err(NotTaken::BeforeHorizon), "{case}: signed before the start");
-            assert_eq!(take_nonce("k", "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", start, start), Err(NotTaken::BeforeHorizon), "{case}: signed in the start's second");
-            assert_eq!(take_nonce("k", "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", start + 1, start + 1), Ok(()), "{case}: signed after it");
+            assert_eq!(take_nonce("k", "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", start - 5, start, false), Err(NotTaken::BeforeHorizon), "{case}: signed before the start");
+            assert_eq!(take_nonce("k", "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", start, start, false), Err(NotTaken::BeforeHorizon), "{case}: signed in the start's second");
+            assert_eq!(take_nonce("k", "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", start + 1, start + 1, false), Ok(()), "{case}: signed after it");
             let kept = std::fs::read_dir(&home).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with("nonces-taken.unreadable-"));
             assert!(kept, "{case}: the file is kept aside");
             let said = std::fs::read_to_string(home.join("activity.jsonl")).unwrap_or_default();
             assert!(said.contains("couldn't read back") || said.contains("Couldn't read back"), "{case}: the owner is told: {said}");
+        }
+    }
+
+
+    /// One agent key filling its quota is refused, and the rest go on: another agent still takes nonces, and the owner's
+    /// key, with places no agent can take, acts even when the agents together have filled theirs. A replay is refused
+    /// whatever the quota, and nothing still in its window is forgotten to make room.
+    #[test]
+    fn one_agent_cannot_exhaust_global_nonce_capacity() {
+        let _home = store::scratch_home("nonce-quota");
+        let now = 9_000;
+        {
+            let mut all = nonces().lock().unwrap();
+            let taken = all.entry(store::home()).or_default();
+            taken.held = (0..PER_AGENT_KEY).map(|i| (format!("greedy/{i}"), now + 100)).collect();
+            taken.forget_past(now);
+        }
+        assert_eq!(take_nonce("greedy", "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6", now, now, false), Err(NotTaken::CantRecord), "past its own quota");
+        assert_eq!(take_nonce("greedy", "0", now, now, false), Err(NotTaken::Again), "a replay is a replay, quota or not");
+        assert_eq!(take_nonce("honest", "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7", now, now, false), Ok(()), "another agent goes on");
+        // Agents together filling every place they may take: no agent goes, the owner does.
+        {
+            let mut all = nonces().lock().unwrap();
+            let taken = all.entry(store::home()).or_default();
+            taken.held = (0..NONCES_HELD - OWNER_RESERVE).map(|i| (format!("agent{}/{i}", i % 100), now + 100)).collect();
+            taken.forget_past(now);
+        }
+        assert_eq!(take_nonce("fresh", "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8", now, now, false), Err(NotTaken::CantRecord));
+        assert_eq!(take_nonce("owner", "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9", now, now, true), Ok(()), "the owner's places are its own");
+        assert_eq!(nonces().lock().unwrap()[&store::home()].held.len(), NONCES_HELD - OWNER_RESERVE + 1, "nothing was forgotten to make room");
+    }
+
+    /// The key header names the key; its spelling doesn't make a request new: the same signed request sent again with the
+    /// key in upper case, or with `0x` in front, is the replay it is.
+    #[tokio::test]
+    async fn a_request_sent_again_with_its_key_spelled_another_way_is_a_replay() {
+        let (_node, port, token, _) = a_node().await;
+        let (headers, _) = signed_request(&token, "GET", "/v1/whoami", b"");
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &headers, vec![]).await.status(), 200);
+        for respell in [|k: &str| k.to_ascii_uppercase(), |k: &str| format!("0x{k}")] {
+            let again: Vec<(&'static str, String)> = headers.iter().map(|(h, v)| (*h, if *h == signed::KEY { respell(v) } else { v.clone() })).collect();
+            assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &again, vec![]).await.status(), 401);
         }
     }
 
@@ -662,6 +736,6 @@ mod tests {
             let taken = all.entry(store::home()).or_default();
             taken.held = (0..NONCES_HELD).map(|i| (format!("k/{i}"), now + 100)).collect();
         }
-        assert_eq!(take_nonce("k", "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", now, now), Err(NotTaken::CantRecord));
+        assert_eq!(take_nonce("k", "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", now, now, false), Err(NotTaken::CantRecord));
     }
 }
