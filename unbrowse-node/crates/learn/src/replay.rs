@@ -980,6 +980,11 @@ fn request_url(step: &Step, values: &[(Loc, String)]) -> Result<url::Url, Replay
     let mut url = path_part.to_string();
     for (loc, value) in values {
         if let Loc::Path(i) = loc {
+            // A value fills its segment and nothing more: `.` and `..` are steps through the address, not a segment's
+            // text, and would move the request to another path of the site.
+            if matches!(value.trim(), "." | "..") {
+                return Err(ReplayError::BadUrl(format!("{} takes a value at path segment {i}, and `{value}` would move the request to another path", step.url)));
+            }
             let seg = percent_encoding::utf8_percent_encode(value, SEGMENT).to_string();
             url = url.replace(&format!("{{path[{i}]}}"), &seg);
         }
@@ -1124,6 +1129,23 @@ fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Optio
 
 #[cfg(test)]
 mod tests {
+    /// A value at a path segment fills that segment: a `..` or `.` never walks the request to another path of the site,
+    /// and a slash or a percent sign in it is the segment's text.
+    #[test]
+    fn a_value_in_the_path_never_moves_the_request() {
+        let step: crate::graph::Step = serde_json::from_value(serde_json::json!({
+            "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example.com/api/items/{path[2]}/reviews", "fields": [], "needs_browser": false
+        }))
+        .unwrap();
+        let at = |v: &str| super::request_url(&step, &[(crate::slots::Loc::Path(2), v.to_string())]);
+        for v in ["..", ".", " .. "] {
+            assert!(matches!(at(v), Err(super::ReplayError::BadUrl(_))), "{v:?}");
+        }
+        assert_eq!(at("../../admin").unwrap().path(), "/api/items/..%2F..%2Fadmin/reviews");
+        assert_eq!(at("%2e%2e").unwrap().path(), "/api/items/%252e%252e/reviews");
+        assert_eq!(at("lamp-7").unwrap().path(), "/api/items/lamp-7/reviews");
+    }
+
     use super::*;
     use crate::graph::build;
     use std::cell::RefCell;

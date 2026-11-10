@@ -205,6 +205,13 @@ pub fn allow_private(on: bool) {
     ALLOW_PRIVATE.store(on, Ordering::Relaxed);
 }
 
+/// Whether the owner has let public names resolve to private addresses (Settings, "Reach private networks"): then the
+/// node's own rule, which the browser's local proxy resolves under, is weaker than a route this node didn't learn may be
+/// held to.
+pub fn private_allowed() -> bool {
+    ALLOW_PRIVATE.load(Ordering::Relaxed)
+}
+
 /// Whether `host` is a name the public DNS answers for: under a public suffix the list knows, and not the suffix
 /// itself. An IP literal is not a name.
 pub fn public_name(host: &str) -> bool {

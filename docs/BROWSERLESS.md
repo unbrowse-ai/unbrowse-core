@@ -153,7 +153,8 @@ browserless `refresh_session` before any browser, and `shared_mint` (opt-in, sam
 
 - Account keys are the caller's inputs and are removed from the URL/body templates.
 - A shared route goes only to the site its listing names.
-- A shared route mints only with `shared_mint`, only on its own site, logged.
+- A shared route mints only with `shared_mint`, only on its own site, in an empty profile of its own, logged.
+- A shared route reads the owner's session and never writes it; an answer that replaces that session ends the call.
 
 - **Exit (already):** the gates in `docs/GENERALITY.md`; no route body carries a session, storage or sample.
 
