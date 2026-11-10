@@ -167,72 +167,41 @@ fn tower_gas_path() -> std::path::PathBuf {
     chain::dir().join("tower-gas.json")
 }
 
-/// Takes out of the tower's allowance for epoch `now` the share of a claim at `price` of each payer among `due` whose
-/// share still fits, before the claim is sent, under the file's lock across processes: the lines that fit, and each
-/// payer's share taken. A reservation that can't be kept is an error, and nothing is claimed.
-fn reserve_tower(now: u64, due: Vec<PaidLine>, price: u128) -> Result<(Vec<PaidLine>, Vec<(alloy::primitives::Address, f64)>), String> {
+/// Takes the whole of what is left of `payer`'s allowance for epoch `now` before a claim for it is sent, under the
+/// file's lock across processes: what is left, in whole USDC (none when it is spent). The claim's writes are held to
+/// it by their signed most (`rpc::within_budget`), and `settle_tower` then counts what they took; a node that stops
+/// between the two finds the whole allowance spent, never a fresh one.
+fn reserve_tower(now: u64, payer: alloy::primitives::Address) -> Result<f64, String> {
     let _file = store::hold_money_file(&tower_gas_path(), store::MONEY_LOCK_WAIT)?;
     let mut book: TowerGas = store::read_json_strict(&tower_gas_path(), &unbrowse_files::TOWER_GAS)?;
     if book.epoch != now {
         book = TowerGas { epoch: now, spent: Vec::new() };
     }
-    let (kept, costs) = within_payer_budget(due, price, &book.spent, TOWER_GAS_PER_PAYER_USDC);
-    for (payer, cost) in &costs {
-        match book.spent.iter_mut().find(|(p, _)| p == payer) {
-            Some((_, c)) => *c += cost,
-            None => book.spent.push((*payer, *cost)),
-        }
+    let spent = book.spent.iter().find(|(p, _)| *p == payer).map(|(_, c)| *c).unwrap_or(0.0);
+    let left = (TOWER_GAS_PER_PAYER_USDC - spent).max(0.0);
+    match book.spent.iter_mut().find(|(p, _)| *p == payer) {
+        Some((_, c)) => *c = TOWER_GAS_PER_PAYER_USDC,
+        None => book.spent.push((payer, TOWER_GAS_PER_PAYER_USDC)),
     }
     store::write_json(&tower_gas_path(), &unbrowse_files::TOWER_GAS, &book)?;
-    Ok((kept, costs))
+    Ok(left)
 }
 
-/// Gives back what a claim that sent nothing had taken (`reserve_tower`).
-fn give_back_tower(now: u64, costs: &[(alloy::primitives::Address, f64)]) -> Result<(), String> {
+/// Counts what a claim for `payer` took (`used`, in whole USDC, its writes' signed most) of the `left` it reserved, and
+/// gives the rest back.
+fn settle_tower(now: u64, payer: alloy::primitives::Address, left: f64, used: f64) -> Result<(), String> {
     let _file = store::hold_money_file(&tower_gas_path(), store::MONEY_LOCK_WAIT)?;
     let mut book: TowerGas = store::read_json_strict(&tower_gas_path(), &unbrowse_files::TOWER_GAS)?;
     if book.epoch != now {
         return Ok(());
     }
-    for (payer, cost) in costs {
-        if let Some((_, c)) = book.spent.iter_mut().find(|(p, _)| p == payer) {
-            *c = (*c - cost).max(0.0);
-        }
+    if let Some((_, c)) = book.spent.iter_mut().find(|(p, _)| *p == payer) {
+        *c = (*c - (left - used).max(0.0)).max(0.0);
     }
     store::write_json(&tower_gas_path(), &unbrowse_files::TOWER_GAS, &book)
 }
 
-/// The claim gas of `lines`, in whole USDC at `price` wei a unit, by the claim gas model.
-fn claim_cost(lines: &[PaidLine], price: u128) -> f64 {
-    let n = lines.len();
-    if n == 0 {
-        return 0.0;
-    }
-    let calls = n.div_ceil(chain::CLAIM_BATCH).max(1) as u64;
-    let ls: Vec<_> = lines.iter().map(PaidLine::line).collect();
-    let gas = chain::CLAIM_GAS.of(n, chain::earners(&ls)).saturating_add(chain::CLAIM_GAS.call.saturating_mul(calls - 1));
-    chain::gas_f(U256::from(price) * U256::from(gas))
-}
 
-/// The lines of `due` whose payers' share of a claim at `price` still fits `budget` this epoch, given what was `spent`
-/// on each, and that share by payer: a payer past it waits for the next epoch, or its own node, or another tower.
-fn within_payer_budget(due: Vec<PaidLine>, price: u128, spent: &[(alloy::primitives::Address, f64)], budget: f64) -> (Vec<PaidLine>, Vec<(alloy::primitives::Address, f64)>) {
-    let mut payers: Vec<alloy::primitives::Address> = due.iter().map(|o| o.payer).collect();
-    payers.sort();
-    payers.dedup();
-    let mut keep = Vec::new();
-    let mut costs = Vec::new();
-    for payer in payers {
-        let theirs: Vec<PaidLine> = due.iter().filter(|o| o.payer == payer).cloned().collect();
-        let cost = claim_cost(&theirs, price);
-        let before = spent.iter().find(|(p, _)| *p == payer).map(|(_, c)| *c).unwrap_or(0.0);
-        if before + cost <= budget + 1e-12 {
-            keep.extend(theirs);
-            costs.push((payer, cost));
-        }
-    }
-    (keep, costs)
-}
 
 /// Whether claiming `lines` costs no more in gas, at `price` wei a unit, than they pay out: by the claim gas model,
 /// one call per `CLAIM_BATCH` lines. A tower pays for a claim that isn't its own, so it never pays more than it saves.
@@ -297,19 +266,27 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
         if !unclaimed.is_empty() && !worth(&unclaimed, price, |x| d.usdc_f(x)) {
             return Ok(None);
         }
-        // What it claims by itself for any one payer is held to its gas allowance for that payer this epoch.
+        // What it claims by itself for any one payer is held to its gas allowance for that payer this epoch, by the
+        // signed most of every write the claim makes (`rpc::within_budget`): cold storage, a first listing shown and a
+        // batch split into single lines all count as they are signed, not as a model guessed them.
         let now = chain::current_epoch(&node.chain).await?;
-        let (kept, costs) = reserve_tower(now, unclaimed, price)?;
-        if kept.is_empty() {
-            return Ok(None);
+        let mut payers: Vec<alloy::primitives::Address> = unclaimed.iter().map(|o| o.payer).collect();
+        payers.sort();
+        payers.dedup();
+        let mut last = None;
+        for payer in payers {
+            let left = reserve_tower(now, payer)?;
+            if left <= 0.0 {
+                continue;
+            }
+            let theirs: Vec<PaidLine> = unclaimed.iter().filter(|o| o.payer == payer).cloned().collect();
+            let (paid, used) = crate::rpc::within_budget(chain::gas_units(left), chain::claim_for_others(&node.chain, node.key()?, theirs)).await;
+            settle_tower(now, payer, left, chain::gas_f(used))?;
+            if let Ok(tx) = finish(&d, paid?) {
+                last = tx.or(last);
+            }
         }
-        let paid = chain::claim_for_others(&node.chain, node.key()?, kept).await;
-        // Taken before the claim went, and given back only when it sent nothing.
-        if paid.as_ref().map_or(true, |p| p.tx.is_none()) {
-            give_back_tower(now, &costs)?;
-        }
-        let paid = paid?;
-        return finish(&d, paid);
+        return Ok(last);
     }
     let paid = chain::claim_for_others(&node.chain, node.key()?, due).await?;
     finish(&d, paid)
@@ -739,53 +716,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
-    /// What a tower spent of its own gas on a payer this epoch is kept on disk, so a node that restarts in the epoch
-    /// starts from it: a payer whose allowance is spent stays spent until the epoch is over.
+    /// What a tower spent of its own gas on a payer this epoch is kept on disk, and taken whole before a claim goes, so
+    /// a node that restarts in the epoch, even between a claim and its count, starts from it: a payer whose allowance
+    /// is spent stays spent until the epoch is over.
     #[test]
     fn watchtower_payer_epoch_budget_survives_restart() {
         let _home = store::scratch_home("tower-gas");
-        let price = 100_000_000_000u128;
-        let line = |i: u64| PaidLine { index: U256::from(i), ..line(1, 5, i, 5) };
-        let one = claim_cost(&[line(0)], price);
-        assert!(one * 2.0 > TOWER_GAS_PER_PAYER_USDC && one <= TOWER_GAS_PER_PAYER_USDC, "one claim fits the allowance, two don't");
-        let (kept, _) = reserve_tower(7, vec![line(0)], price).unwrap();
-        assert_eq!(kept.len(), 1, "the first fits");
-        // A restart: nothing in memory, only what the file holds.
-        let (kept, _) = reserve_tower(7, vec![line(1)], price).unwrap();
-        assert!(kept.is_empty(), "the payer's allowance stays spent after a restart");
-        let (kept, _) = reserve_tower(8, vec![line(1)], price).unwrap();
-        assert_eq!(kept.len(), 1, "a new epoch, a new allowance");
+        let payer = alloy::primitives::Address::repeat_byte(1);
+        let left = reserve_tower(7, payer).unwrap();
+        assert_eq!(left, TOWER_GAS_PER_PAYER_USDC, "the whole allowance, before the claim");
+        // A restart between the claim and its count: nothing in memory, only the file, which holds it all as taken.
+        assert_eq!(reserve_tower(7, payer).unwrap(), 0.0, "spent until the epoch is over");
+        settle_tower(7, payer, left, 0.03).unwrap();
+        assert!((reserve_tower(7, payer).unwrap() - 0.02).abs() < 1e-12, "once counted, what the claim's writes didn't take is back");
+        assert_eq!(reserve_tower(8, payer).unwrap(), TOWER_GAS_PER_PAYER_USDC, "a new epoch, a new allowance");
     }
 
-    /// A tower spends at most its allowance a payer an epoch on claims it makes by itself: lines of a payer past it
-    /// wait, and every other payer's still go.
-    #[test]
-    fn a_tower_spends_no_more_gas_on_a_payer_than_its_budget() {
-        let line = |payer: u8, i: u64| PaidLine {
-            payer: alloy::primitives::Address::repeat_byte(payer),
-            agent: alloy::primitives::Address::repeat_byte(0xa),
-            epoch: 5,
-            cumulative: U256::from(100u64),
-            lines: 1,
-            passed_lines: 1,
-            receipts_root: Default::default(),
-            signature: Default::default(),
-            index: U256::from(i),
-            entry_id: Default::default(),
-            amount: U256::from(1u64),
-            passed: true,
-            holders: vec![],
-            bounty: U256::ZERO,
-            proof: vec![],
-        };
-        let price = 25_000_000_000u128;
-        let one = claim_cost(&[line(1, 0)], price);
-        let due = vec![line(1, 0), line(2, 0)];
-        let busy = alloy::primitives::Address::repeat_byte(1);
-        let (kept, costs) = within_payer_budget(due.clone(), price, &[(busy, TOWER_GAS_PER_PAYER_USDC - one / 2.0)], TOWER_GAS_PER_PAYER_USDC);
-        assert_eq!(kept.iter().map(|o| o.payer).collect::<Vec<_>>(), vec![alloy::primitives::Address::repeat_byte(2)], "the payer past its allowance waits");
-        assert_eq!(costs.len(), 1);
-        let (kept, _) = within_payer_budget(due, price, &[], TOWER_GAS_PER_PAYER_USDC);
-        assert_eq!(kept.len(), 2, "with nothing spent, both go");
-    }
 }

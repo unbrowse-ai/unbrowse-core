@@ -266,6 +266,7 @@ where
         (Some(fee), Some(tip)) => held_to_cap(gas, fee, tip, crate::store::load_settings().max_gas_price_wei()).map_err(|e| format!("{what}: {e}"))?,
         _ => priced(&call.provider, gas).await.map_err(|e| format!("{what}: {e}"))?,
     };
+    take_sub_budget(priced.most()).map_err(|e| format!("{what}: {e}"))?;
     let spend = Spend::reserve(&priced).map_err(|e| format!("{what}: {e}"))?;
     // The nonce is set here, not by a filler, so the node knows which of its kept writes it rules out.
     let nonce = match call.as_ref().nonce {
@@ -355,6 +356,37 @@ pub async fn settle_proven<P: Provider>(p: &P, spend: Spend, tx: alloy::primitiv
             Err(e)
         }
     }
+}
+
+tokio::task_local! {
+    /// What the writes of the task running within `within_budget` may still cost, in the chain's native units.
+    static SUB_BUDGET: std::sync::Arc<std::sync::Mutex<alloy::primitives::U256>>;
+}
+
+/// Runs `work` with every write it signs held to `budget` in all, by each write's signed most (its gas limit at the
+/// most fee a unit it is signed at: what it can cost whatever it does), taken at the one place writes are signed
+/// (`take_sub_budget`): a write that doesn't fit what is left isn't signed. What `work` gave, and what of the budget its
+/// writes took.
+pub async fn within_budget<F: std::future::Future>(budget: alloy::primitives::U256, work: F) -> (F::Output, alloy::primitives::U256) {
+    let left = std::sync::Arc::new(std::sync::Mutex::new(budget));
+    let out = SUB_BUDGET.scope(left.clone(), work).await;
+    let rest = *left.lock().unwrap_or_else(|e| e.into_inner());
+    (out, budget.saturating_sub(rest))
+}
+
+/// Takes a write's signed `most` out of the budget of the task it runs in (`within_budget`), if it runs in one: an
+/// error when it doesn't fit, and the write isn't signed.
+pub fn take_sub_budget(most: alloy::primitives::U256) -> Result<(), String> {
+    SUB_BUDGET
+        .try_with(|left| {
+            let mut left = left.lock().unwrap_or_else(|e| e.into_inner());
+            if most > *left {
+                return Err(format!("this write could cost up to {}, more than the {} left of the budget it is held to", crate::chain::gas_f(most), crate::chain::gas_f(*left)));
+            }
+            *left -= most;
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
 }
 
 /// Whether the chain the node runs on answers on this machine (an Anvil on loopback, the node's devnet, or a node of
@@ -1058,6 +1090,23 @@ pub(crate) mod tests {
         assert!(may_write(false, false).is_err_and(|e| e.contains("second, independent RPC")));
         assert!(may_write(false, true).is_ok());
         assert!(may_write(true, false).is_ok());
+    }
+
+    /// A task's writes are held to its budget by each write's signed most, at the one place writes are signed: a write
+    /// that doesn't fit what is left isn't signed, and what was taken is said; outside such a task nothing is held.
+    #[tokio::test]
+    async fn a_writes_signed_most_is_taken_from_the_budget_it_runs_within() {
+        let u = alloy::primitives::U256::from;
+        let (outcome, used) = within_budget(u(100), async {
+            let first = take_sub_budget(u(60));
+            let second = take_sub_budget(u(60));
+            let third = take_sub_budget(u(40));
+            (first.is_ok(), second.is_err(), third.is_ok())
+        })
+        .await;
+        assert_eq!(outcome, (true, true, true), "60 fits, another 60 doesn't, 40 does");
+        assert_eq!(used, u(100));
+        assert!(take_sub_budget(u(1_000_000)).is_ok(), "no budget outside one");
     }
 
     /// A day's writes cost at most the owner's budget: one that could take the day past it isn't sent.
