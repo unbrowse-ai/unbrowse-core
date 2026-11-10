@@ -83,6 +83,11 @@ contract SettlementHandler is Test {
     mapping(uint64 => uint256) private _recordedFailed;
     mapping(uint64 => uint256) private _paidLines;
     mapping(uint64 => uint256) private _charged;
+    /// The value rule (10 November 2026): the paid lines' value, the free failures past the floor's value, and the free
+    /// failures, by voucher epoch.
+    mapping(uint64 => uint256) private _paidValue;
+    mapping(uint64 => uint256) private _freeValue;
+    mapping(uint64 => uint256) private _freed;
     uint256 public failedCharged;
     uint256 public freeUnpaid;
     bool public capMismatch;
@@ -275,7 +280,19 @@ contract SettlementHandler is Test {
         _recordedFailed[e] = _signedFailed[payer][e];
         for (uint256 i; i < ls.length; ++i) {
             // Every entry's contributor charges a fee of one USDC (`open`).
-            if (take[i] && ls[i].passed && ls[i].amount >= ONE) _paidLines[e] += 1;
+            if (take[i] && ls[i].passed && ls[i].amount >= ONE) {
+                _paidLines[e] += 1;
+                _paidValue[e] += ls[i].amount;
+            }
+        }
+    }
+
+    /// The model's value rule over the 30 epochs ending with `e`: the free failures so far, their value past the
+    /// floor, and the paid lines' value of the epochs whose claims have closed.
+    function _modelValue(uint64 e) private view returns (uint256 freed, uint256 freeValue, uint256 paidValue) {
+        for (uint64 ep = e - 29; ep <= e; ++ep) {
+            (freed, freeValue) = (freed + _freed[ep], freeValue + _freeValue[ep]);
+            if (ep + 2 <= e) paidValue += _paidValue[ep];
         }
     }
 
@@ -335,10 +352,24 @@ contract SettlementHandler is Test {
         if (spare == type(uint256).max) return (claimed, paid);
         bool[] memory one = new bool[](k);
         one[spare] = true;
+        // Within the count; past the floor's five it is free only while its value is covered by paid use.
+        uint256 amt = x.ls[spare].amount;
+        (uint256 freed, uint256 fv, uint256 pv) = _modelValue(e);
+        bool pastFloor = freed * 10_000 >= 2500 * 20;
+        bool valueCharges = pastFloor && (fv + amt) * 10_000 > 1_000 * pv;
         uint256 was = s.claimedOf(payer, x.v.agent, e);
         this.claimFor(x.v, x.sig, x.ls, x.leaves, one, 1);
-        if (s.claimedOf(payer, x.v.agent, e) != was) freeFailureCharged = true;
-        else freeUnpaid += 1;
+        bool chargedNow = s.claimedOf(payer, x.v.agent, e) != was;
+        if (valueCharges) {
+            if (!chargedNow) capMismatch = true;
+            (claimed, paid) = (true, paid + amt);
+        } else if (chargedNow) {
+            freeFailureCharged = true;
+        } else {
+            freeUnpaid += 1;
+            _freed[e] += 1;
+            if (pastFloor) _freeValue[e] += amt;
+        }
         // A free failure is recorded, so its claim puts the voucher's counts on chain too.
         _recordedFailed[e] = _signedFailed[payer][e];
     }

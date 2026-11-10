@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+/// @dev What the cap asks of Settlement besides its claims: who the chain sees behind a wallet.
+interface IControllers {
+    function controllerOf(address who) external view returns (address);
+}
+
 /// @title The free-failure cap Settlement's claims are judged by (R4.20 to R4.25)
 /// @notice A failed line pays nobody and costs its payer nothing while the payer's failed lines over the last
 ///         FAIL_WINDOW voucher epochs stay within ρ·max(n, N); past that it pays as a passed line (spec §70.1 item 2;
@@ -21,6 +26,15 @@ pragma solidity 0.8.28;
 ///      epoch), the higher of the failed lines the stream's vouchers signed and the failed lines claimed under it. A free
 ///      failed line is recorded, not refused, so a server that holds failed lines a voucher left out of its count can
 ///      show them, and they count. The window is the FAIL_WINDOW voucher epochs ending with the voucher's own.
+///
+///      Paid use is counted only when the chain can't link it to the payer, and by what it paid (10 November 2026). A
+///      paid line counts toward `n` only if its entry's contributor is neither the payer, nor the voucher's key, nor of
+///      the payer's controller (`LeanSettlement.controllerOf`). And past the `ρ·N` failures every payer has free, a
+///      failure is free only while the window's free failed lines, by value, stay within `FAIL_VALUE_BPS` of the paid
+///      lines' value: a payer that pads `n` with one-unit lines to its own entry at a zero fee buys nothing, and one
+///      that pays a wallet the chain can't link loses at least the platform's and the burn's 10% of what it pays, which
+///      is all `FAIL_VALUE_BPS` lets it fail free. The views (`failFree`, `chargeableFailures`) read the count rule
+///      alone; the value rule only ever charges more.
 contract FailureCap {
     /// @notice ρ in basis points: the share of its lines a payer may fail for free (`refund.max_fail_rate`, R10.11).
     uint256 public constant FAIL_RATE_BPS = 2500;
@@ -32,6 +46,10 @@ contract FailureCap {
     ///         before, whose passed lines may still be claimed while a failed line of the voucher's epoch is
     ///         (Settlement's `CLAIM_WINDOW` + 1).
     uint64 public constant FAIL_OPEN = 2;
+    /// @notice Past the `ρ·N` floor, the most of its paid lines' value a payer's free failed lines may come to over the
+    ///         window, in basis points (OPEN, owner-tunable; 10%, the least a payer loses paying an entry of its own
+    ///         through a wallet the chain can't link: the platform's 5% and the burn's 5%).
+    uint256 public constant FAIL_VALUE_BPS = 1_000;
 
     /// @notice One stream's (payer, agent, voucher epoch) failed lines: the most any of its claimed vouchers signed, and
     ///         how many were claimed. The stream counts the higher.
@@ -46,6 +64,9 @@ contract FailureCap {
         uint96 lines;
         uint96 failed;
         uint64 charged;
+        uint128 paidValue; // what the counted paid lines paid
+        uint96 freeValue; // what the free failed lines past the floor would have paid
+        uint32 freed; // failed lines that were free
     }
 
     /// @notice The Settlement this contract counts for: the only caller of `count`.
@@ -60,15 +81,24 @@ contract FailureCap {
         settlement = settlement_;
     }
 
-    /// @notice Counts a claimed line: a passed one that `paid` its contributor's fee adds one to its payer's paid
-    ///         lines, and a failed one is shown. Says whether the line is paid: a passed line always, a failed one only
-    ///         if its payer is past the cap. Only as many of a payer's failed lines over the window as are past the cap
-    ///         are charged: the first ρ·max(n, N) stay free, whichever are claimed first. A free one is recorded and
+    /// @notice Counts a claimed line of `amount` on an entry of `contributor`'s: a passed one that `paid` its
+    ///         contributor's fee adds one to its payer's paid lines, and its amount to their value, when the chain can't
+    ///         link the contributor to the payer; a failed one is shown. Says whether the line is paid: a passed line
+    ///         always, a failed one only if its payer is past the cap. Only as many of a payer's failed lines over the
+    ///         window as are past the cap are charged: the first ρ·max(n, N) stay free, whichever are claimed first, and
+    ///         past ρ·N only while their value stays within FAIL_VALUE_BPS of the paid lines'. A free one is recorded and
     ///         pays nobody.
-    function count(address payer, address agent, uint64 epoch, uint64 lines, uint64 passedLines, bool passed, bool paid)
-        external
-        returns (bool)
-    {
+    function count(
+        address payer,
+        address agent,
+        uint64 epoch,
+        uint64 lines,
+        uint64 passedLines,
+        bool passed,
+        bool paid,
+        address contributor,
+        uint256 amount
+    ) external returns (bool) {
         if (msg.sender != settlement) revert NotSettlement();
         Stream storage s = _streams[payer][agent][epoch];
         Tally storage t = _tally[payer][epoch];
@@ -83,12 +113,41 @@ contract FailureCap {
         // Saturates rather than reverts, so no count a payer signs can make a passed line unclaimable.
         if (f != was) t.failed = _add96(t.failed, f - was);
         if (passed) {
-            if (paid) t.lines = _add96(t.lines, 1);
+            if (paid && _apart(payer, agent, contributor)) {
+                t.lines = _add96(t.lines, 1);
+                t.paidValue = uint128(_sat(uint256(t.paidValue) + amount, type(uint128).max));
+            }
             return true;
         }
-        if (_excess(payer, epoch, 0) == 0) return false;
-        ++t.charged;
-        return true;
+        (uint256 l, uint256 all, uint256 charged, uint256 paidValue, uint256 freeValue, uint256 freed) =
+            _windowOf(payer, epoch);
+        if (_over(l, all, charged) != 0) {
+            ++t.charged;
+            return true;
+        }
+        // Within the count. The first ρ·N free failures every payer has; past them a failure is free only while the
+        // free failures' value is covered by paid use. One the value refuses is paid, and not counted as `charged`, so
+        // the count rule never lets another go free in its place.
+        if (freed * BPS >= FAIL_RATE_BPS * FAIL_MIN_LINES) {
+            if ((freeValue + amount) * BPS > FAIL_VALUE_BPS * paidValue) return true;
+            t.freeValue = uint96(_sat(uint256(t.freeValue) + amount, type(uint96).max));
+        }
+        t.freed = uint32(_sat(uint256(t.freed) + 1, type(uint32).max));
+        return false;
+    }
+
+    uint256 private constant BPS = 10_000;
+
+    /// @dev Whether a line the payer paid on `contributor`'s entry is use the chain can't link to the payer: the
+    ///      contributor is neither the payer nor its key, nor of the payer's controller.
+    function _apart(address payer, address agent, address contributor) private view returns (bool) {
+        if (contributor == payer || contributor == agent) return false;
+        IControllers c = IControllers(settlement);
+        return c.controllerOf(contributor) != c.controllerOf(payer);
+    }
+
+    function _sat(uint256 c, uint256 max) private pure returns (uint256) {
+        return c > max ? max : c;
     }
 
     /// @notice Whether one more line of `payer` in a voucher for `epoch`, if it fails, is free by the counts claimed so
@@ -133,10 +192,21 @@ contract FailureCap {
     }
 
     function _window(address payer, uint64 e) private view returns (uint256 lines, uint256 failed, uint256 charged) {
+        (lines, failed, charged,,,) = _windowOf(payer, e);
+    }
+
+    /// @dev `_window`, with the paid lines' value (the closed epochs', as `lines`), the free failed lines' value past the
+    ///      floor, and how many failed lines were free.
+    function _windowOf(address payer, uint64 e)
+        private
+        view
+        returns (uint256 lines, uint256 failed, uint256 charged, uint256 paidValue, uint256 freeValue, uint256 freed)
+    {
         for (uint64 ep = e >= FAIL_WINDOW ? e - FAIL_WINDOW + 1 : 0; ep <= e; ++ep) {
             Tally storage t = _tally[payer][ep];
-            if (ep + FAIL_OPEN <= e) lines += t.lines;
+            if (ep + FAIL_OPEN <= e) (lines, paidValue) = (lines + t.lines, paidValue + t.paidValue);
             (failed, charged) = (failed + t.failed, charged + t.charged);
+            (freeValue, freed) = (freeValue + t.freeValue, freed + t.freed);
         }
     }
 
@@ -145,7 +215,11 @@ contract FailureCap {
     ///      k·10000 <= ρ·max(n, N) (`UnbLaunch.failFree`), so ρ·max(n, N) / 10000 of them, rounded down, are free.
     function _excess(address payer, uint64 e, uint256 failed) private view returns (uint256) {
         (uint256 l, uint256 f, uint256 charged) = _window(payer, e);
-        f += failed;
+        return _over(l, f + failed, charged);
+    }
+
+    /// @dev Failed lines `f` past ρ·max(l, N), less `charged` already charged.
+    function _over(uint256 l, uint256 f, uint256 charged) private pure returns (uint256) {
         uint256 free = FAIL_RATE_BPS * (l > FAIL_MIN_LINES ? l : FAIL_MIN_LINES) / 10_000;
         return f > free + charged ? f - free - charged : 0;
     }

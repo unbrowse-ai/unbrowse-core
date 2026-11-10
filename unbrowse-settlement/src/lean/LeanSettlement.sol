@@ -1356,7 +1356,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bool counts = line.passed && amount != 0 && amount >= feeOf[contributor];
         // Counts the line, and lets a failed one be paid only past its payer's cap (R4.20, R4.22). Within it the line is
         // recorded as shown and pays nobody, so a free failure takes nothing from the deposit or the key's cap.
-        if (!failures.count(v.payer, v.agent, v.epoch, v.lines, v.passedLines, line.passed, counts)) return;
+        if (!failures.count(v.payer, v.agent, v.epoch, v.lines, v.passedLines, line.passed, counts, contributor, amount)) return;
 
         uint256 claimed = _claimed[v.payer][v.agent][v.epoch] + amount;
         if (claimed > v.cumulative) revert OverCumulative();

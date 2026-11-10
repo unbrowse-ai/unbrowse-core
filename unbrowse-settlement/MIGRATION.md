@@ -205,3 +205,9 @@ the owner may change, which is a new deployment.
   when the forfeited bond is under `MIN_BACKING_BOND` = 1,000 UNB, so a no-bond or dust-bond wallet can't freeze a
   route's backers and every proof that does costs its fraudster at least 750 UNB. `papers/params-map.json` lists
   `fraud.backing_cap` as unmapped until the papers follow.
+- **Free failures are bought only with paid use the chain can't link, by value (R4.20).** `FailureCap.count` takes the
+  line's `contributor` and `amount` (Settlement passes them). A paid line counts toward `n` only when the contributor is
+  neither the payer nor its key nor of the payer's controller, and adds its amount to the window's paid value. Past the
+  floor's `ρ·N` (5) free failures, one more is free only while the free failures' value stays within `FAIL_VALUE_BPS`
+  (1,000) of that paid value; otherwise it pays, and isn't counted as `charged`. `Tally` gained `paidValue`,
+  `freeValue` and `freed`. The views (`failFree`, `chargeableFailures`, `countsOf`) and their ABI are unchanged.

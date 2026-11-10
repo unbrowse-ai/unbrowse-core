@@ -529,10 +529,10 @@ contract LeanSettlementTest is Test {
     function test_freeFailure_onlySettlementCounts() public {
         FailureCap f = s.failures();
         vm.expectRevert(FailureCap.NotSettlement.selector);
-        f.count(payer, agent, e0, 1_000, 1_000, true, true);
+        f.count(payer, agent, e0, 1_000, 1_000, true, true, contributor, 1);
         vm.prank(payer);
         vm.expectRevert(FailureCap.NotSettlement.selector);
-        f.count(payer, agent, e0, 100, 0, false, false);
+        f.count(payer, agent, e0, 100, 0, false, false, contributor, 1);
     }
 
     /// Within the cap a failed line pays nobody and costs its payer nothing: 20 lines, 5 failed, 5·10000 <= 2500·20.
@@ -657,7 +657,8 @@ contract LeanSettlementTest is Test {
         _warpEpochs(2);
         (lines,,) = _failCounts(e0 + 2);
         assertEq(lines, 28);
-        x = _stream(agentPk, e0 + 2, 7, 0);
+        // Failures of a tenth of a USDC: the two past the floor are covered by 28 USDC of paid use (FAIL_VALUE_BPS).
+        x = _streamOn(ENTRY_A, agentPk, e0 + 2, 7, 0, usd(0.1 ether));
         assertEq(_chargeable(x.v), 0, "2500 * 28 / 10000 = 7 free");
         for (uint256 i; i < 7; ++i) {
             _expectFree(x, i);
@@ -682,6 +683,53 @@ contract LeanSettlementTest is Test {
         assertEq(failedFirst, usd(1 ether), "one failure past the floor's 5");
         assertEq(chargedFirst, 1);
         assertEq(chargedLast, chargedFirst);
+    }
+
+    /// A payer can't raise its free failures by paying itself: one-unit lines to an entry of its own at a zero fee are
+    /// paid lines no party apart from the payer was paid for, so they count nothing. A fresh payer still fails free only
+    /// the floor's five times.
+    function test_freeFailure_linesAPayerPaysItsOwnEntryBuyNoFreeFailures() public {
+        bytes32 own = _id("the payer's own entry");
+        _ownerKeys[payer] = uint256(keccak256("payer"));
+        _list(payer, own, DOMAIN, 0);
+        Signed memory pad = _streamOn(own, agentPk, e0, 40, 40, 1);
+        _claimRange(pad, 0, 40);
+        _warpEpochs(2);
+        (uint256 lines,,) = _failCounts(e0 + 2);
+        assertEq(lines, 0, "a line to its own entry is no paid use");
+        Signed memory x = _stream(agentPk, e0 + 2, 6, 0);
+        assertEq(_chargeable(x.v), 1, "six failures: the floor's five free, one charged");
+        uint256 before = s.claimedOf(payer, agent, e0 + 2);
+        _claim(x, 0);
+        assertEq(s.claimedOf(payer, agent, e0 + 2) - before, usd(10 ether), "the first claimed is the charged one");
+        for (uint256 i = 1; i < 6; ++i) {
+            _expectFree(x, i);
+        }
+    }
+
+    /// Paid use counts by what it paid (10 November 2026). Forty one-unit lines to another wallet's entry at a zero fee
+    /// raise the count's cap to ten, but past the floor's five a failure is free only while the free failures' value
+    /// stays within `FAIL_VALUE_BPS` (10%) of the paid lines': forty units pay for no 10-USDC failure, so the sixth is
+    /// charged. A payer padding through a wallet the chain can't link loses at least 10% of what it pays, which is all
+    /// the cap then lets it fail free.
+    function test_freeFailure_paidUseCountsByWhatItPaid() public {
+        assertEq(s.failures().FAIL_VALUE_BPS(), 1_000);
+        address w = _named("an unlinked wallet");
+        bytes32 cheap = _id("an entry at no fee");
+        _list(w, cheap, DOMAIN, 0);
+        Signed memory pad = _streamOn(cheap, agentPk, e0, 40, 40, 1);
+        _claimRange(pad, 0, 40);
+        _warpEpochs(2);
+        (uint256 lines,,) = _failCounts(e0 + 2);
+        assertEq(lines, 40, "use the chain can't link counts toward the count");
+        Signed memory x = _stream(agentPk, e0 + 2, 6, 0);
+        assertEq(_chargeable(x.v), 0, "the count alone would let ten fail free");
+        for (uint256 i; i < 5; ++i) {
+            _expectFree(x, i);
+        }
+        uint256 before = s.claimedOf(payer, agent, e0 + 2);
+        _claim(x, 5);
+        assertEq(s.claimedOf(payer, agent, e0 + 2) - before, usd(10 ether), "but forty units pay for no 10-USDC failure");
     }
 
     /// A line count the payer signs buys nothing (issue #180, CHAIN-11): a voucher of nothing saying a billion lines,

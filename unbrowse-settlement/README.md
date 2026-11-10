@@ -240,7 +240,12 @@ views: `failFree(payer, epoch)` (whether one more failure would be free, what a 
 `chargeableFailures(payer, agent, epoch, lines, passedLines)` (how many failed lines a claim under those counts may
 charge now, what the node reads before it sends one) and `countsOf(payer, epoch)`. Its one write, `count`, is
 Settlement's. Neither count is the payer's word alone (issue #180). `n` is the payer's paid lines: the passed lines
-claimed that paid at least their contributor's fee, so a voucher's signed `lines` buys nothing. It counts only the
+claimed that paid at least their contributor's fee to an entry whose contributor is not the payer, its key or of the
+payer's controller (`controllerOf`), so a voucher's signed `lines` buys nothing and nor do lines a payer pays itself.
+Past the `ρ·N` (5) failures every payer has free, a failure is free only while the window's free failures, by value,
+stay within `FAIL_VALUE_BPS` (1,000: 10%, owner-tunable) of the counted paid lines' value: the least a payer loses paying
+a wallet the chain can't link is the platform's and the burn's 10%, so padding `n` never buys more free use than it
+burns. The views read the count rule alone; the value rule only charges more. It counts only the
 window's epochs whose claims have closed, all but the voucher's own and the one before (`FAIL_OPEN`, `CLAIM_WINDOW` +
 1), so a failed line costs the same whenever in its window it is claimed. `f` is, stream by stream, the higher of the
 failed lines its vouchers signed and the failed lines claimed under it, so a failure the counts left out counts once
@@ -1052,6 +1057,7 @@ deployment). [MIGRATION.md](MIGRATION.md) has the detail.
 | Unlinked-wallet early weight | earned stake weighs early only when its source added paid use: a contributor whose entry served a counting line on the route in the same transaction, and none that added no paid use; bounty builder parts, servers' shares and `stakeHeld` stake at par (`RouteStakes.stakeFor`, `_source`) | `test_a_bounty_from_a_wallet_the_chain_cannot_link_builds_at_par`, `test_earned_stake_from_a_line_that_added_no_paid_use_weighs_at_par`, `test_withheld_usdc_that_waited_is_staked_at_par` |
 | Voids cheap for the contributor | a void burns the reporter's risk only by burning as much of its caller's own UNB (`Breaks.VOID_MATCH_BPS` = 100%); `FALSE_REPORT_SLASH_BPS` = 0, or a risk that rounds to zero, is refused | `test_a_void_costs_its_caller_what_it_burns_of_the_reporter`, `test_a_report_always_puts_something_at_risk` |
 | Self-conviction freezing and burning backers | a proof takes at most `BACKING_CAP_BPS` (75%) of the fraudster's forfeited bond from backers in all; each backer's held earnings burn and its mark lasts in the share its stake was burned; a forfeited bond under `MIN_BACKING_BOND` (1,000 UNB) opens no proof, so a dust-bond self-conviction freezes nobody and each one that does costs the fraudster at least 750 UNB | `test_a_self_conviction_costs_backers_no_more_than_the_fraudster_loses`, `test_a_dust_bond_self_conviction_reaches_no_backer`, `test_fraud_aDustBondSelfConvictionReachesNoBacker` |
+| Free failures bought with self-paid lines | a paid line counts toward `n` only when its contributor isn't the payer, its key or of the payer's controller; past the 5-failure floor a failure is free only while free failures' value stays within `FailureCap.FAIL_VALUE_BPS` (10%) of the counted paid value | `test_freeFailure_linesAPayerPaysItsOwnEntryBuyNoFreeFailures`, `test_freeFailure_paidUseCountsByWhatItPaid` |
 
 ### The 2026-11-02 audit fixes
 
