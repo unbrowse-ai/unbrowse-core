@@ -523,16 +523,10 @@ fn builtin_root_with_roles(online_key: &str, offline_keys: &[&str]) -> Root {
     if offline_keys.is_empty() {
         return builtin_root_of(online_key);
     }
-    builtin_root_with_roles_and_roles(
-        online_key,
-        offline_keys,
-        OFFLINE_TARGETS_KEYS,
-        OFFLINE_TIMESTAMP_KEYS,
-    )
+    builtin_root_with_roles_and_roles(offline_keys, OFFLINE_TARGETS_KEYS, OFFLINE_TIMESTAMP_KEYS)
 }
 
 fn builtin_root_with_roles_and_roles(
-    online_key: &str,
     root_keys: &[&str],
     target_keys: &[&str],
     timestamp_keys: &[&str],
@@ -2285,6 +2279,14 @@ mod tests {
     }
 
     #[test]
+    fn status_names_the_temporary_single_online_update_root() {
+        assert_eq!(
+            status().update_root_warning.as_deref(),
+            Some("update root is a single online key")
+        );
+    }
+
+    #[test]
     fn successor_shape_rules_do_not_prove_the_online_root_is_offline() {
         let (release, release_pub) = test_key(1);
         let (root_a, root_a_pub) = test_key(2);
@@ -2333,14 +2335,13 @@ mod tests {
 
     #[test]
     fn a_kept_root_that_does_not_chain_from_the_builtin_root_is_ignored() {
-        let (online, online_pub) = test_key(1);
+        let (online, _online_pub) = test_key(1);
         let (_, offline_a) = test_key(31);
         let (_, offline_b) = test_key(32);
         let (_, target_a) = test_key(37);
         let (_, target_b) = test_key(38);
         let (_, timestamp) = test_key(39);
         let builtin = builtin_root_with_roles_and_roles(
-            &online_pub,
             &[&offline_a, &offline_b],
             &[&target_a, &target_b],
             &[&timestamp],
@@ -2377,12 +2378,11 @@ mod tests {
     fn a_root_without_the_offline_threshold_is_refused_after_transition() {
         let (offline_a, pub_a) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[0]);
         let (offline_b, pub_b) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[1]);
-        let (release, release_pub) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[5]);
+        let (release, _release_pub) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[5]);
         let (_, target_a) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[2]);
         let (_, target_b) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[3]);
         let (_, timestamp) = test_key(POST_TRANSITION_TEST_KEY_SEEDS[4]);
         let builtin = builtin_root_with_roles_and_roles(
-            &release_pub,
             &[&pub_a, &pub_b],
             &[&target_a, &target_b],
             &[&timestamp],
