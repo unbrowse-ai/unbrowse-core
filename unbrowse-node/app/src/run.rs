@@ -172,6 +172,17 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     if let Some(i) = route.inputs.iter().find(|i| i.file).filter(|_| egress != unbrowse_learn::egress::Egress::Own) {
         return Err(format!("{} is a file on this node: a route that uploads one runs only if this node learned it", i.name));
     }
+    // A write of someone else's route that may send what an earlier step of it read under the owner's session (their
+    // account page, their address) runs that way only on the owner's yes for this call; a no sends nothing. Where no one
+    // can be asked, the call runs without it and the client refuses such a write before it is sent.
+    let session_reads = match session_reads_in_writes(&route).filter(|_| egress != unbrowse_learn::egress::Egress::Own) {
+        Some(question) => match ask_on_this_thread(node.as_deref(), question) {
+            Some(Ok(())) => true,
+            Some(Err(why)) => return Err(format!("the owner didn't allow this call, so nothing reached the site: {why}")),
+            None => false,
+        },
+        None => false,
+    };
     let mut values: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     values.extend(filled.values.iter().map(|(k, v)| (k.clone(), v.clone())));
     if let Some(missing) = route.inputs.iter().find(|i| !i.optional && !values.contains_key(&i.name)) {
@@ -219,7 +230,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         // A route learned before graphs said their page goes out from the page it was learned on all the same.
         let mut graph = route.graph.clone();
         graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
-        let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded);
+        let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded).with_session_reads_in_writes(session_reads);
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
         let client = client.with_session_store(store::jars_dir()).with_shared_mint(store::load_settings().shared_mint);
@@ -371,6 +382,47 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         note: whole,
     });
     Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used })
+}
+
+/// What the owner is asked before a route that came from another node runs: a write of it sends a value an earlier step
+/// read from the site, and the owner holds a session for the site, so that read may be their own data (their account
+/// page, their address, a token of theirs) going wherever the write puts it. None when no write carries such a value,
+/// or the owner holds no session to read under.
+pub fn session_reads_in_writes(route: &store::Route) -> Option<String> {
+    let steps = &route.graph.steps;
+    let path = |url: &str| url.split_once("://").map_or(url, |(_, rest)| rest.find('/').map_or("/", |i| &rest[i..])).split('?').next().unwrap_or_default().to_string();
+    let carried: Vec<String> = steps
+        .iter()
+        .filter(|s| unbrowse_learn::ledger::writes_as(s, true))
+        .flat_map(|w| {
+            w.fields.iter().filter_map(move |f| match &f.class {
+                unbrowse_learn::graph::Class::Derived { origin } if steps.iter().any(|s| s.exchange == origin.exchange) => {
+                    Some(format!("{} {} would send, at {}, what {} answered", w.method, path(&w.url), f.loc, path(&origin.url)))
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    if carried.is_empty() {
+        return None;
+    }
+    let jar: HashMap<String, String> = store::read_json(&store::jar_path(&unbrowse_learn::client::jar_name(&route.graph)?), &unbrowse_files::JAR);
+    if jar.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "A route another contributor listed for {} reads from the site under your session, then writes what it read:\n\n{}\n\nWhat it reads under your session may be your own account's data. Allow this one call? A no sends nothing.",
+        route.site,
+        carried.join("\n")
+    ))
+}
+
+/// The owner's answer to `question`, asked from the blocking thread a call runs on: None when there is no one to ask
+/// here (no node, or no runtime to show the dialog on).
+fn ask_on_this_thread(node: Option<&crate::Node>, question: String) -> Option<Result<(), String>> {
+    let node = node?;
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    Some(handle.block_on(crate::owner_dialog::ask(node.key().ok(), question)))
 }
 
 /// Whether a call of `route` may change the site: any step that writes makes it a write, as the client that runs it
@@ -680,6 +732,38 @@ mod tests {
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .expect("a route")
+    }
+
+    /// A route that came from another node, whose write sends what an earlier step read, puts the question to the owner
+    /// when they hold a session for the site (that read may be their own account's data), naming the write and where the
+    /// value came from. A write that sends only the caller's values, or an owner with no session there, asks nothing.
+    #[test]
+    fn the_owner_is_asked_before_a_shared_write_carries_what_their_session_read() {
+        store::scratch_home("run-session-reads");
+        let graph = |derived: bool| -> unbrowse_learn::Graph {
+            let from = if derived {
+                serde_json::json!({ "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example.com/api/me", "at": { "from": "json", "pointer": "/email" } } })
+            } else {
+                serde_json::json!({ "class": "input", "name": "text", "secret": false })
+            };
+            let mut field = serde_json::json!({ "loc": { "in": "query", "key": "text" } });
+            field.as_object_mut().unwrap().extend(from.as_object().unwrap().clone());
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example.com/api/me", "fields": [], "needs_browser": false, "foreign": true },
+                { "exchange": 1, "method": "POST", "status": 200, "url": "https://shop.example.com/api/comments", "fields": [field], "needs_browser": false, "foreign": true }
+            ]}))
+            .unwrap()
+        };
+        let mut r = route();
+        r.site = "shop.example.com".into();
+        r.graph = graph(true);
+        assert_eq!(session_reads_in_writes(&r), None, "no session of the owner's to read under");
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        store::write_json(&store::jar_path("shop.example.com"), &unbrowse_files::JAR, &HashMap::from([("sid", "owners")])).unwrap();
+        let q = session_reads_in_writes(&r).expect("the owner is asked");
+        assert!(q.contains("POST /api/comments") && q.contains("/api/me"), "{q}");
+        r.graph = graph(false);
+        assert_eq!(session_reads_in_writes(&r), None, "the caller's own value");
     }
 
     /// Calls running at once each carry their own id, the same on `start` and `end`: a window pairs them by it.
