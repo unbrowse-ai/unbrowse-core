@@ -556,6 +556,11 @@ async fn seen_under(node: &Node, content_id: &str, entry: FixedBytes<32>) -> Opt
 /// past this, and nothing is served once it has passed.
 pub(crate) const RELEASE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// What runs while a release waits on the payer's free-failure read, for a test that holds that reply back while the
+/// chain moves on.
+#[cfg(test)]
+pub(crate) static WHILE_FAIL_FREE: std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>> = std::sync::Mutex::new(None);
+
 /// What runs just before a release reserves its line's place, for a test that moves the chain then.
 #[cfg(test)]
 pub(crate) static BEFORE_RESERVE: std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>> = std::sync::Mutex::new(None);
@@ -621,6 +626,19 @@ async fn release_within(node: &Node, from: PeerId, content_id: &str, payment: &[
     network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units, seen, &head).await?;
     // A body callers pay for is one the store keeps longest.
     recipe::used_body(content_id, std::time::SystemTime::now());
+    // Whether the payer's next failure would be free (R4.21, R7.5): what the server takes on if the use fails. It serves
+    // either way: the cap is never a ban (R4.24), and past it a failed line pays in full. Read here, before the expiry
+    // check below, never after it (R12-CHAIN-1).
+    let free = {
+        #[cfg(test)]
+        {
+            let hook = WHILE_FAIL_FREE.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(hook) = hook {
+                hook.await;
+            }
+        }
+        chain::fail_free(&node.chain, v.payer, v.epoch).await.unwrap_or(true)
+    };
     #[cfg(test)]
     {
         let hook = BEFORE_RESERVE.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -629,14 +647,14 @@ async fn release_within(node: &Node, from: PeerId, content_id: &str, payment: &[
         }
     }
     // The voucher's window judged again at the finalized height now, right before anything is reserved or served
-    // (R11-CHAIN-1): the head above is a snapshot.
+    // (R11-CHAIN-1): the head above is a snapshot. It is the LAST thing a release awaits (R12-CHAIN-1): from here to
+    // the bytes going out only local work runs (the reservation, the activity line), so no reply the chain is slow to
+    // give can carry the release past the voucher's closing epoch after it was judged open.
+    // -- last chain read --
     network::still_open_now(&node.chain, v.epoch, &head).await?;
     // The line's place in the books, reserved before the body goes out (R7-CHAIN-1): refused, nothing is released.
     // Old notes go only by a witnessed epoch (R7-CHAIN-2), read with the voucher just now (`verify_body_voucher`).
     network::reserve_served(me, &v, seen.is_some())?;
-    // Whether the payer's next failure would be free (R4.21, R7.5): what the server takes on if the use fails. It serves
-    // either way: the cap is never a ban (R4.24), and past it a failed line pays in full.
-    let free = chain::fail_free(&node.chain, v.payer, v.epoch).await.unwrap_or(true);
     store::log_activity(&store::Activity {
         at: store::now(),
         who: format!("peer:{from}"),
@@ -2331,6 +2349,78 @@ mod tests {
         assert!(why.contains("epoch is over"), "{why}");
         assert_eq!(network::served_notes().unwrap(), notes, "and no place taken");
         assert!(BEFORE_RESERVE.lock().unwrap().is_none(), "the chain moved mid-release");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// R12-CHAIN-1: the fresh expiry check is the last thing a release awaits. From it to the bytes going out only local
+    /// work runs: no `.await` between `still_open_now` and the body returned.
+    #[test]
+    fn nothing_is_awaited_between_the_expiry_check_and_the_body() {
+        let src = include_str!("share.rs");
+        let body = &src[src.find("async fn release_within(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let after = &body[body.find("// -- last chain read --").expect("the marked check")..];
+        let after = &after[after.find("still_open_now").unwrap()..];
+        let after = &after[after.find('\n').unwrap()..];
+        assert!(!after.contains(".await"), "an await after the expiry check: {after}");
+        assert!(after.contains("reserve_served") && after.contains("Ok(bytes)"));
+    }
+
+    /// R12-CHAIN-1, through a whole release: the payer's free-failure reply (the first RPC's) is held back while the
+    /// honest second's finalized head crosses into the epoch that closes the voucher's window. The release judges the
+    /// voucher after that reply, never before it: no bytes. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_reply_held_back_past_the_voucher_window_serves_no_body() {
+        use alloy::providers::Provider;
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("held-back-reply");
+        let port = crate::testchain::free_port();
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port.to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let n = crate::testchain::node("held");
+        n.chain.start().await.expect("the devnet");
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
+        chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
+        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
+        chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 300 * 86_400).await.unwrap();
+        let body = recipe::of_route(&search_route(1)).unwrap();
+        let a = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &body, 0.01).await.unwrap().unwrap();
+        let (cid, entry) = (a.listing.content_id.clone(), a.listing.entry());
+        let mut r = search_route(1);
+        r.id = "route-items".into();
+        r.listing = Some(store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: 1, live: true });
+        store::save_route(&r).unwrap();
+        let d = n.chain.deployed().unwrap();
+        let me = chain::owner_address(keys).unwrap();
+        let old = network::sign_body_voucher(keys, agent.index, &chain::domain(&d), me, entry, &cid, d.fee_units(0.01), 0).unwrap().to_bytes();
+
+        let real: reqwest::Url = format!("http://127.0.0.1:{port}").parse().unwrap();
+        let p = crate::rpc::ProviderBuilder::new().connect_http(real.clone());
+        let length = d.blocks_per_epoch();
+        let latest = p.get_block_number().await.unwrap();
+        let finalized = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap().header.number;
+        let _: serde_json::Value = p.raw_request("anvil_mine".into(), (alloy::primitives::U256::from(2 * length - 5 + (latest - finalized) - latest),)).await.unwrap();
+        let behind = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let first = crate::testchain::lying_rpc(real.clone(), behind.clone(), Default::default()).await;
+        let _proxy = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
+        store::save_settings(&store::Settings { check_rpc: Some(real.to_string()), ..store::load_settings() }).unwrap();
+
+        // While the first holds the free-failure reply back, the chain moves 20 blocks on, into epoch 2, and the first
+        // stays at the old height.
+        let (moved, url) = (behind.clone(), real.clone());
+        *WHILE_FAIL_FREE.lock().unwrap() = Some(Box::pin(async move {
+            moved.store(20, std::sync::atomic::Ordering::SeqCst);
+            let p = crate::rpc::ProviderBuilder::new().connect_http(url);
+            let _: serde_json::Value = p.raw_request("anvil_mine".into(), (alloy::primitives::U256::from(20u64),)).await.unwrap();
+        }));
+        let notes = network::served_notes().unwrap();
+        let why = release(&n, PeerId::random(), &cid, &old).await.expect_err("no body once the voucher's window closed");
+        assert!(why.contains("epoch is over"), "{why}");
+        assert_eq!(network::served_notes().unwrap(), notes, "and no place taken");
+        assert!(WHILE_FAIL_FREE.lock().unwrap().is_none(), "the reply was held back");
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
     }

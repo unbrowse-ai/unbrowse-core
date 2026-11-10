@@ -516,7 +516,13 @@ Arc's gas. Nobody is sent USDC to spend.
     reply held back can't stretch it. Right before it reserves and serves, a release reads the finalized height again
     in one call (the second RPC's own, or the node's RPC's with none named) and refuses a voucher whose window has
     closed at it (`network::still_open_now`): a reply held back across an epoch boundary can't have the release's
-    earlier snapshot serve a voucher the chain stopped paying (R11-CHAIN-1).
+    earlier snapshot serve a voucher the chain stopped paying (R11-CHAIN-1). That check is the last thing a release
+    awaits: every other read it makes (the payer's free-failure count included) comes before it, and from it to the
+    bytes going out only local work runs, the reservation and the activity line, so no reply held back can carry a
+    release past the voucher's closing epoch once it was judged open (R12-CHAIN-1). The other places a voucher or line
+    is taken against its window serve nothing after it: a line sent back for a body already served (`accept_receipt`)
+    and a tower's hand-over (`watchtower::hold`) end in local books, where a line past its window is only a line no
+    claim pays, let go by the witnessed epoch like any other.
   - **Which head, when the two differ.** The second's own head may be up to `HEAD_SKEW` blocks from the one both
     stand behind. Where a stale head would help an attacker, the more advanced of the two is taken (`Head::latest`):
     the epoch an expiry is judged by is the later of the contract's epoch at the agreed head and the epoch at the
