@@ -179,3 +179,70 @@ The Settlement, RouteStakes, Domains, Bounties (and the Breaks it makes) and Fra
 changed: the owner redeploys the whole set (`unbrowse-node chain deploy`, docs/OPERATIONS.md §3) and ships the new
 network file with a node release; nodes pin the new runtimes (`unbrowse-node/app/contracts/runtime.json`) and refuse
 the old ones.
+
+## Open findings closed (10 November 2026, second pass)
+
+The security round's contract findings left open as "needs an economy/spec decision" are closed here with the most
+conservative rule that removes each attack. Every value a rule introduces is an **owner-tunable default**: a constant
+the owner may change, which is a new deployment.
+
+- **Earned stake weighs early only when its source added paid use (spec §93, R6.38).** `RouteStakes.line` notes, in
+  transient storage for the transaction, whether each contributor's entry served a counting line on the route (it added
+  its price to the route's paid use) or one that added none (a skill's line, a failed line past the cap, a line below
+  the fee). `stakeFor` weighs the withheld half early only for the first, and never once the second was seen. A bounty
+  release's builder part is always staked at par (`LeanSettlement.bounty` lost its `earlyWeight` argument; `Bounties`
+  lost `_oneParty`). A server's withheld share and withheld USDC staked later by `stakeHeld` weigh their UNB. A bounty
+  or a skill line from a wallet the chain can't link to the builder no longer buys up to ~5.9x weight for ~10%.
+- **A void costs its caller what it burns (spec §96, R8.37).** `Breaks.voidBreak` burns the report's risk and takes
+  `VOID_MATCH_BPS` (10,000: as much again) of the caller's own UNB and burns it; the caller approves `Breaks` first
+  (`VoidMatched`). A contributor paying its own entry from an unlinked wallet used to burn a reporter's 1% for one
+  line's platform and burn shares. A lift past the window takes nothing. The constructor refuses a zero
+  `FALSE_REPORT_SLASH_BPS`, and a report whose risk rounds to zero reverts `NoExit`.
+- **A self-conviction costs backers no more than it costs the fraudster (R6.31, R6.33).** `RouteStakes.BACKING_CAP`
+  (10x) became `BACKING_CAP_BPS` = 7,500 of the fraudster's forfeited bond: what it loses even when it reports itself.
+  `RoutePool.unfreeze` burns a backer's held earnings in the share its stake was burned and returns the rest to its
+  record; `RouteStakes.unfreeze` marks it for that share of `MARK_EPOCHS`. `convict` opens no proof (returns `k` = 0)
+  when the forfeited bond is under `MIN_BACKING_BOND` = 1,000 UNB, so a no-bond or dust-bond wallet can't freeze a
+  route's backers and every proof that does costs its fraudster at least 750 UNB. `papers/params-map.json` lists
+  `fraud.backing_cap` as unmapped until the papers follow.
+- **Free failures are bought only with paid use the chain can't link, by value (R4.20).** `FailureCap.count` takes the
+  line's `contributor` and `amount` (Settlement passes them). A paid line counts toward `n` only when the contributor is
+  neither the payer nor its key nor of the payer's controller, and adds its amount to the window's paid value. Past the
+  floor's `ρ·N` (5) free failures, one more is free only while the free failures' value stays within `FAIL_VALUE_BPS`
+  (1,000) of that paid value; otherwise it pays, and isn't counted as `charged`. `Tally` gained `paidValue`,
+  `freeValue` and `freed`. The views (`failFree`, `chargeableFailures`, `countsOf`) and their ABI are unchanged.
+- **Only the poster reopens (R8.5, R8.28).** `Bounties.reopen` reverts `NotPoster` unless its caller is the stake's
+  poster. Anyone could reopen before: a builder could delist its entry, reopen a stake its poster thought settled,
+  report from a second wallet and wait out `RESPOND_WINDOW` to `burnSilent` the poster's whole stake. The node never
+  called `reopen`; nothing on it changes.
+- **Every witness answer is at risk the same way (spec §87, R4.15).** `Domains._minority` reads a round's reveals
+  on two sides, naming the round's wallet or not; when `MAJORITY` are on one side, each reveal on the other loses
+  `minorityLossBps`, burned, a "no file" answer included, so a re-check's overturning answer risks what a naming one
+  does. A reveal off a value `MAJORITY` reveal loses the same, and so does every witness that committed and never
+  revealed. A drawn witness that never committed is taken off the list (`Unenlisted`). A first round that fails
+  without `MAJORITY` reveals against its wallet returns the requester's deposit less the fees (it burned before); a
+  re-check that stands without `MAJORITY` naming the wallet returns the challenger's UNB.
+- **Swaps read a price the transaction can't move (R4.6, R6.9, R9.27).** `IUnbPool` gained `steadyReserveUsdc()`
+  and `steadyQuoteUnbOut(usdcIn)`, and Settlement's cap, quote and impact guard read only those. `UnbPool` snapshots
+  its reserves at the first change of each block (`startOfBlock`): the steady quote is zero when the price now gives a
+  buyer of UNB less than at the block's start by more than `MAX_DRIFT_BPS` (100), or the pool was empty then, and the
+  steady reserve is the lower of the two. `V4UnbPool` notes the pool's price and liquidity at construction, after each
+  of its swaps and on `poke()` (anyone), and holds quotes to the latest sighting from an earlier block (`seenBefore`).
+  A claim whose swap a transaction pushed waits as held USDC (`WithholdHeld`), a burn batch reverts
+  `Refused(NoLiquidity)`. Owner step: after a price move of more than 1% with no swap through the adapter, anyone
+  (the node, or a burn-batch caller) calls `poke()` a block before the next swap. A new pool is swapped through from
+  the block after it is seeded.
+- **Lows.** Stake a proof froze and gives back (spared, or the part the cap left) cools on the route for
+  `claims.unbond` (`RoutePool.coolBack`) instead of becoming free bond at once. `FraudCourt.commit` renews a commitment
+  hash that expired unrevealed. A later reveal naming an earlier commitment calls `RouteStakes.refraud`, moving the
+  proof's fraud epoch back to the commitment's; `RoutePool.unfreeze` judges reach against the final epoch, so a backer
+  frozen by a front-run uncommitted reveal for a check made after the commitment is spared. `DeployLean.s.sol`
+  requires chain 31337 or 1337 (`requireDevnet`): it deploys open-faucet test tokens and a stand-in pool.
+
+Sizes after these fixes (deployed runtime bytes, limit 24,576): LeanSettlement 24,221 (355 to spare), Domains 23,300,
+FraudCourt 22,816, RouteStakes 19,756, Bounties 10,619, V4UnbPool 10,416, Breaks 9,792, UnbPool 5,509, FailureCap
+3,111. Every contract of a deployment changed: the owner redeploys the whole set (`unbrowse-node chain deploy`,
+docs/OPERATIONS.md §3) and ships the new network file with a node release; the node's artifacts and
+`unbrowse-node/app/contracts/runtime.json` are regenerated from this build, so nodes refuse the old runtimes. A new
+pool is swapped through from the block after it is seeded; the node notes a v4 pool's price (`V4UnbPool.poke`) when
+its burn batch can't swap and the adapter's last sighting is more than a twenty-fourth of an epoch old.

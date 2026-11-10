@@ -25,7 +25,7 @@ contract BountyAfterFreezeTest is BountiesBase {
         assertTrue(b.failureOf(id) != Bounties.Failure.None, "the route failed");
         // During the vote the stake is the proof's: reopen waits for it.
         vm.expectRevert(RoutePool.OverStake.selector);
-        b.reopen(id);
+        _reopen(id);
 
         st.register(ROUTE_A, poster, k);
         _warp(8); // the court decides at close, once the vote is over
@@ -35,7 +35,7 @@ contract BountyAfterFreezeTest is BountiesBase {
         assertEq(_staked(ROUTE_A, poster), 5 * K, "the spared bounty is back on the route");
 
         uint256 heldBefore = b.held();
-        b.reopen(id);
+        _reopen(id);
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open), "open again");
         assertEq(b.held(), heldBefore + 5 * K, "the stake is back in the bounty");
         assertEq(_staked(ROUTE_A, poster), 0);
@@ -56,14 +56,14 @@ contract BountyAfterFreezeTest is BountiesBase {
         assertEq(_staked(ROUTE_A, poster), 0, "all of it is frozen");
 
         vm.expectRevert(Bounties.Frozen.selector);
-        b.reopen(id);
+        _reopen(id);
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released), "the bounty stands");
 
         _warp(8);
         vm.prank(address(st.court()));
         st.decide(ROUTE_A, k, false);
         st.unfreeze(ROUTE_A, k, poster);
-        b.reopen(id);
+        _reopen(id);
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open), "open again once judged");
         assertEq(b.bountyOf(id).amount, 5 * K, "with all of the spared stake");
     }

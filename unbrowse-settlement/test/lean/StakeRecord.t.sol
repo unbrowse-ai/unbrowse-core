@@ -91,6 +91,9 @@ contract StakeRecordTest is BountiesBase {
     /// again. It used to read the first check ever, and a client left stake put back after a freeze unchecked for good.
     function test_aFreezeReadsAsACheckDueAgain() public {
         _stakeAndCheck(10 * K);
+        _unb(builder, 2 * K);
+        vm.prank(builder);
+        st.stakeOn(ROUTE_B, 2 * K); // a bond that opens a proof (`MIN_BACKING_BOND`)
         uint64 e = s.epoch();
         vm.prank(address(st.court()));
         (uint32 k,) = st.convict(builder, ROUTE_A, ENTRY_A, e, e + 7);

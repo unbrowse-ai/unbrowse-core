@@ -15,6 +15,10 @@ contract VoidRecordTest is BountiesBase {
         vm.prank(stranger);
         st.stakeOn(ROUTE_A, 10 * K);
         _checkPay(stranger, STRANGER_AGENT, ENTRY_A, builder, DOMAIN);
+        // The builder holds a bond that opens a proof against its backers (`MIN_BACKING_BOND`).
+        _unb(builder, 2 * K);
+        vm.prank(builder);
+        st.stakeOn(ROUTE_B, 2 * K);
         uint64 e = s.epoch();
         vm.prank(address(st.court()));
         (k,) = st.convict(builder, ROUTE_A, ENTRY_A, e, e + 7);
@@ -118,6 +122,9 @@ contract VoidRecordTest is BountiesBase {
         _pay(stranger, STRANGER_AGENT, ENTRY_A); // pools over the stranger's counted stake
         (,, uint256 earned) = st.stakeOf(ROUTE_A, stranger);
         assertGt(earned, 0);
+        _unb(builder, 2 * K);
+        vm.prank(builder);
+        st.stakeOn(ROUTE_B, 2 * K); // a bond that opens a proof (`MIN_BACKING_BOND`)
         uint64 e = s.epoch();
         vm.prank(address(st.court()));
         (uint32 k,) = st.convict(builder, ROUTE_A, ENTRY_A, e, e + 7);

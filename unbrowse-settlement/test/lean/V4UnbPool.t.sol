@@ -518,3 +518,91 @@ contract V4UnbPoolTest is Test {
         new V4UnbPool(IV4PoolManager(address(0)), _key(), B, 500, 0);
     }
 }
+
+/// A manager whose pool sits at a price of one with `liquidity` active and every tick initialized: each step of a
+/// buy crosses a tick, the most reading a quote can take per unit of price moved.
+contract DenseTicksManager {
+    bytes32 public immutable slot;
+    uint128 public immutable liquidity;
+    uint160 public sqrtP = uint160(1 << 96);
+
+    constructor(V4PoolKey memory key, uint128 liquidity_) {
+        slot = keccak256(abi.encode(keccak256(abi.encode(key)), uint256(6)));
+        liquidity = liquidity_;
+    }
+
+    function setPrice(uint160 p) external {
+        sqrtP = p;
+    }
+
+    function extsload(bytes32 s) external view returns (bytes32) {
+        // A real read of the slot, cold the first time as the manager's would be, so the gas measured is a chain's.
+        bytes32 stored;
+        assembly ("memory-safe") {
+            stored := sload(s)
+        }
+        if (stored != 0) return stored; // never: nothing is stored there; the read is for its cost
+        if (s == slot) return bytes32(uint256(sqrtP));
+        if (uint256(s) == uint256(slot) + 3) return bytes32(uint256(liquidity));
+        // Every bitmap word full, and every tick's liquidityNet -1: each crossing changes the liquidity by one unit.
+        return bytes32(type(uint256).max);
+    }
+}
+
+/// The gas a Settlement swap's quotes take through the adapter, measured against `POOL_GAS` (1,000,000), the most a
+/// swap may use (`LeanSettlement.poolBuy`), and the steady quote's drift guard.
+contract V4QuoteGasTest is Test {
+    uint256 constant POOL_GAS = 1_000_000;
+    address constant USDC_ = address(0xA);
+    address constant UNB_ = address(0xB);
+
+    function _adapter(int24 spacing) internal returns (V4UnbPool a, DenseTicksManager m) {
+        V4PoolKey memory k = V4PoolKey(USDC_, UNB_, 3000, spacing, address(0));
+        m = new DenseTicksManager(k, 1e24);
+        a = new V4UnbPool(IV4PoolManager(address(m)), k, USDC_, 0, 3000);
+        vm.roll(block.number + 1); // the reference is the construction's sighting, from an earlier block
+    }
+
+    /// `poolBuy` quotes twice (the swap and its sliver) before it swaps. A buy that moves the price 1%, all the impact
+    /// guard lets through, fits both quotes in a quarter of `POOL_GAS` at a common tick spacing (60), leaving the rest
+    /// for the swap itself (about 150k on the fork): about 86k measured with cold reads. At spacing 1 with every tick
+    /// initialized, the worst a pool can be shaped, the quotes alone take about 895k of `POOL_GAS`'s 1,000,000, too
+    /// little left for the swap: such a swap fails for gas, and the claim's withheld
+    /// half waits as USDC (`WithholdHeld`) and a burn batch waits, never paid out. The fork's own pool is measured by
+    /// `V4UnbPoolForkTest.test_swapGas`.
+    function test_theV4QuotesFitPoolGas() public {
+        uint256 usdcIn = 5e21; // about 0.5% of √P at L = 1e24: about 1% of price
+        (V4UnbPool wide,) = _adapter(60);
+        uint256 g = gasleft();
+        uint256 out = wide.steadyQuoteUnbOut(usdcIn);
+        wide.steadyQuoteUnbOut(usdcIn / 100);
+        uint256 used60 = g - gasleft();
+        assertGt(out, 0);
+        emit log_named_uint("two steady quotes, spacing 60, gas", used60);
+        assertLe(used60, POOL_GAS / 4, "fits with room for the swap");
+
+        (V4UnbPool dense,) = _adapter(1);
+        g = gasleft();
+        dense.steadyQuoteUnbOut(usdcIn);
+        dense.steadyQuoteUnbOut(usdcIn / 100);
+        uint256 used1 = g - gasleft();
+        emit log_named_uint("two steady quotes, spacing 1, gas", used1);
+    }
+
+    /// A price pushed against a buyer by more than `MAX_DRIFT_BPS` since the reference quotes nothing; a quote in the
+    /// block the price was noted in has no reference yet; a price that moved in the buyer's favour quotes as usual.
+    function test_aPricePushedAgainstABuyerQuotesNothing() public {
+        (V4UnbPool a, DenseTicksManager m) = _adapter(60);
+        assertGt(a.steadyQuoteUnbOut(1e18), 0);
+        // USDC is currency0: buying UNB lowers √P, so a lower price is worse for the buyer.
+        m.setPrice(uint160(uint256(1 << 96) * 9_940 / 10_000)); // price down about 1.2%
+        assertEq(a.steadyQuoteUnbOut(1e18), 0, "pushed against the buyer");
+        assertGt(a.quoteUnbOut(1e18), 0, "the plain quote still reads the pool as it stands");
+        m.setPrice(uint160(uint256(1 << 96) * 10_100 / 10_000));
+        assertGt(a.steadyQuoteUnbOut(1e18), 0, "moved the buyer's way");
+        a.poke();
+        assertGt(a.steadyQuoteUnbOut(1e18), 0, "a poke in this block holds quotes only from the next");
+        (, uint64 at,) = a.seenBefore();
+        assertLt(at, block.number);
+    }
+}

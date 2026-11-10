@@ -41,13 +41,17 @@ import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 ///              `escrowWait` epochs opens, and the deposit comes back less the fees. Otherwise the request fails and the
 ///              rest of the deposit burns (Settlement's burn buffer, R4.6). Answer deposits come back at the settle,
 ///              except those of the witnesses who named a bound wallet, which stay until the binding seasons. When
-///              `MAJORITY` reveals name one wallet, the settled answer, each reveal naming another wallet loses
-///              `minorityLossBps` of its answer deposit, burned, in a first round or a re-check (spec §87); a reveal
-///              that found no file, and a witness that doesn't reveal, lose nothing.
+///              `MAJORITY` reveals are on one side (naming the round's wallet, or not: another wallet or no file
+///              found), each reveal on the other side loses `minorityLossBps` of its answer deposit, burned, in a first
+///              round or a re-check (spec §87); so does each reveal of another value when `MAJORITY` reveal one, and
+///              every witness that committed and didn't reveal, however the round settles. A round that fails without
+///              `MAJORITY` reveals against its wallet (its witnesses kept quiet) returns the requester's deposit less
+///              the fees; one drawn that never committed is taken off the list.
 ///           5. Until the binding seasons, anyone may deposit `RECHECK` times the largest answer deposit the first
 ///              witnesses still hold, in UNB, for a `recheck` by fresh witnesses. If `MAJORITY` of them don't name the
 ///              bound wallet, the binding is overturned: the first witnesses who named it lose their answer deposits, a
-///              quarter to the challenger, the rest burned. If not, the challenger's deposit goes to them. Shares already
+///              quarter to the challenger, the rest burned. If `MAJORITY` name it, the challenger's deposit goes to
+///              them; if neither, its witnesses kept quiet and the challenger has its deposit back. Shares already
 ///              paid to the wallet before an overturn stay paid; later ones follow the new result.
 ///           6. An HTTP-proven owner is paid the shares earned after its binding, once the window has passed, and may
 ///              set a fee floor and delist (R4.17). The escrow from before the binding (`backlog`) waits for a DNSSEC
@@ -877,28 +881,52 @@ contract Domains is ReentrancyGuard {
         _end(id, r, Outcome.Stands);
     }
 
-    /// @dev Spec §87: when `MAJORITY` reveals name one wallet, each reveal naming another wallet loses
-    ///      `minorityLossBps` of its answer deposit, burned, and has the rest back now. A reveal of no wallet (no file
-    ///      found) and a witness that didn't reveal lose nothing. With `MAJORITY` over half of `WITNESSES`, at most one
-    ///      wallet settles, and it is never among the minority, so this never touches a deposit held for a binding.
+    /// @dev Spec §87, as the 10 November 2026 fixes have it: every answer is at risk the same way. A round's answers
+    ///      fall on two sides, naming the round's wallet or not (another wallet, or no file found); when `MAJORITY` are on
+    ///      one side, each reveal on the other loses `minorityLossBps` of its answer deposit, burned, and has the rest
+    ///      back now. So in a re-check a "no file" answer that would overturn a binding risks what a naming one does.
+    ///      When `MAJORITY` reveal one value (a wallet, or no file), each reveal of another value loses the same. A
+    ///      witness that committed and never revealed loses the same whatever the round settles: a witness that sees
+    ///      it is losing can't save its deposit by keeping quiet. One drawn that never committed posted nothing, and is
+    ///      taken off the witness list. With `MAJORITY` over half of `WITNESSES`, at most one side and one value
+    ///      settle, and the side that binds is never among the losers, so this never touches a deposit held for a
+    ///      binding.
     function _minority(uint256 id, Round storage r) private {
-        address settled;
-        for (uint256 i; i < WITNESSES && settled == address(0); ++i) {
+        uint8 rev = r.revealed;
+        uint8 yes = r.named;
+        uint8 no = rev & ~yes;
+        uint8 losing;
+        if (_count(yes) >= MAJORITY) losing = no;
+        else if (_count(no) >= MAJORITY) losing = yes;
+        for (uint256 i; i < WITNESSES; ++i) {
+            if (rev & (1 << i) == 0) continue;
             address a = _found(r, i);
-            if (a == address(0)) continue;
-            uint256 n;
+            uint8 same;
             for (uint256 j; j < WITNESSES; ++j) {
-                if (_found(r, j) == a) ++n;
+                if (rev & (1 << j) != 0 && _found(r, j) == a) same |= uint8(1 << j);
             }
-            if (n >= MAJORITY) settled = a;
+            if (_count(same) >= MAJORITY) {
+                losing |= rev & ~same;
+                break;
+            }
         }
-        if (settled == address(0)) return;
+        uint8 silent = r.committed & ~rev;
+        losing = (losing | silent) & r.held;
+        for (uint256 i; i < WITNESSES; ++i) {
+            if (r.committed & (1 << i) == 0) {
+                Witness storage W = _witnesses[r.witnesses[i]];
+                if (W.on) {
+                    W.on = false;
+                    emit Unenlisted(r.witnesses[i]);
+                }
+            }
+        }
+        if (losing == 0) return;
         IERC20 unb = _unb();
         uint256 lost;
         for (uint256 i; i < WITNESSES; ++i) {
-            address a = _found(r, i);
             uint8 bit = uint8(1 << i);
-            if (a == address(0) || a == settled || r.held & bit == 0) continue;
+            if (losing & bit == 0) continue;
             address w = r.witnesses[i];
             uint256 amount = answerDeposit(r.pledges[i]);
             uint256 loss = amount * minorityLossBps / BPS;
@@ -955,8 +983,14 @@ contract Domains is ReentrancyGuard {
         uint256 left = r.deposit - _payRevealers(usdc, r);
         if (!r.recheck) {
             openOf[r.domain] = 0;
-            if (o == Outcome.Failed || o == Outcome.Expired) _burnUsdc(usdc, left);
-            else _payUsdc(usdc, r.by, left);
+            // The deposit burns only when the round was answered against the request: `MAJORITY` reveals that don't
+            // name its wallet. A round that failed because its witnesses kept quiet is the witnesses' fault, not the
+            // requester's: they lose their deposits (`_minority`) and the requester has the rest of its own back.
+            if (o == Outcome.Expired || (o == Outcome.Failed && _count(r.revealed & ~r.named) >= MAJORITY)) {
+                _burnUsdc(usdc, left);
+            } else {
+                _payUsdc(usdc, r.by, left);
+            }
         } else {
             // The fees the challenger put up and its witnesses didn't take go back to it, whatever the outcome.
             _payUsdc(usdc, r.by, left);
@@ -968,9 +1002,13 @@ contract Domains is ReentrancyGuard {
                 if (d != 0) unb.safeTransfer(r.by, d);
             } else if (o == Outcome.Expired) {
                 _burn(unb, d);
-            } else if (o == Outcome.Stands) {
+            } else if (o == Outcome.Stands && _count(r.named) >= MAJORITY) {
                 // The challenger's deposit goes to the first witnesses who named the wallet and are still at stake.
                 _share(unb, first, d);
+            } else if (o == Outcome.Stands) {
+                // It stands for want of a majority either way: the re-check's witnesses didn't answer it, so the
+                // challenger has its deposit back, and the silent ones lose theirs (`_minority`).
+                if (d != 0) unb.safeTransfer(r.by, d);
             } else {
                 if (d != 0) unb.safeTransfer(r.by, d);
                 _overturn(id, unb, r, first);

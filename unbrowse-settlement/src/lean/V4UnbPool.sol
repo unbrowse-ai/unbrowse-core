@@ -85,6 +85,25 @@ contract V4UnbPool is IUnbPool {
     error NotManager();
     error PartialFill();
 
+    /// @notice The most the price may have moved against a buyer of UNB since the reference for `steadyQuoteUnbOut` to
+    ///         quote, in basis points (OPEN, owner-tunable; 1%, the impact Settlement's own swaps are held to).
+    uint256 public constant MAX_DRIFT_BPS = 100;
+
+    /// @notice The pool's price and active liquidity as this adapter last saw them, in block `at`.
+    struct Seen {
+        uint160 sqrtP;
+        uint64 at;
+        uint128 liquidity;
+    }
+
+    /// @dev The latest sighting, and the one before it from an earlier block. The reference a quote is held to is the
+    ///      latest from a block before this one: a transaction can record a price, but only for the blocks after it.
+    Seen private _last;
+    Seen private _prior;
+
+    /// @notice The adapter noted the pool's price and liquidity (`poke`, a swap, or construction).
+    event Seen_(uint160 sqrtP, uint128 liquidity);
+
     /// @param manager_ The v4 PoolManager.
     /// @param key The pool's key: one currency is `usdc_`, the other is UNB.
     /// @param usdc_ The USDC the pool trades against UNB.
@@ -106,6 +125,59 @@ contract V4UnbPool is IUnbPool {
         _stateSlot = keccak256(abi.encode(id, POOLS_SLOT));
         // A key that names no initialized pool (a typo, the wrong fee or spacing) is refused here, not at the first swap.
         if (uint256(manager_.extsload(keccak256(abi.encode(id, POOLS_SLOT)))) == 0) revert NotInPool();
+        _see();
+    }
+
+    // ─────────────────────────────────────────────────────────────── the reference price
+
+    /// @notice Notes the pool's price and liquidity now, the reference for quotes in the blocks after this one. Anyone
+    ///         may; a swap through this adapter does it too. A price pushed and noted in one block holds Settlement's
+    ///         quotes only from the next, so moving it costs holding the position across a block.
+    function poke() external {
+        _see();
+    }
+
+    function _see() private {
+        (uint160 sqrtP,,) = _slot0();
+        uint128 l = _liquidity();
+        if (_last.at < block.number) _prior = _last;
+        _last = Seen(sqrtP, uint64(block.number), l);
+        emit Seen_(sqrtP, l);
+    }
+
+    /// @notice The reference: the latest sighting from a block before this one (zero `at`: none).
+    function seenBefore() public view returns (uint160 sqrtP, uint64 at, uint128 liquidity) {
+        Seen memory r = _last.at < block.number ? _last : _prior;
+        return (r.sqrtP, r.at, r.liquidity);
+    }
+
+    /// @dev `L·√P` or `L/√P`: the depth in USDC of `l` at `sqrtP`, as `reserveUsdc` reads it.
+    function _depth(uint160 sqrtP, uint128 l) private view returns (uint256) {
+        if (sqrtP == 0) return 0;
+        return _usdcIs0 ? FullMath.mulDiv(l, FixedPoint96.Q96, sqrtP) : FullMath.mulDiv(l, sqrtP, FixedPoint96.Q96);
+    }
+
+    function steadyReserveUsdc() external view returns (uint256) {
+        (uint160 sqrtP,, uint128 l) = seenBefore();
+        uint256 then = _depth(sqrtP, l);
+        (uint160 nowP,,) = _slot0();
+        uint256 now_ = _depth(nowP, _liquidity());
+        return then < now_ ? then : now_;
+    }
+
+    /// @notice `quoteUnbOut`, or zero when the price now gives a buyer of UNB less than the reference did by more than
+    ///         MAX_DRIFT_BPS, or there is no reference yet. Buying UNB with USDC as currency0 lowers √P (UNB per USDC);
+    ///         with USDC as currency1 it raises it (USDC per UNB).
+    function steadyQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        (uint160 ref,,) = seenBefore();
+        if (ref == 0) return 0;
+        (uint160 nowP,,) = _slot0();
+        uint256 pNow = FullMath.mulDiv(nowP, nowP, FixedPoint96.Q96);
+        uint256 pRef = FullMath.mulDiv(ref, ref, FixedPoint96.Q96);
+        bool worse = _usdcIs0
+            ? pNow * BPS < pRef * (BPS - MAX_DRIFT_BPS)
+            : pNow * (BPS - MAX_DRIFT_BPS) > pRef * BPS;
+        return worse ? 0 : quoteUnbOut(usdcIn);
     }
 
     /// @notice The pool's key, as given at construction.
@@ -181,6 +253,7 @@ contract V4UnbPool is IUnbPool {
         if (usdcIn == 0 || usdcIn > uint256(uint128(type(int128).max))) revert ZeroAmount();
         unbOut = abi.decode(manager.unlock(abi.encode(msg.sender, usdcIn, to)), (uint256));
         if (unbOut < minUnbOut) revert BelowMinimum();
+        _see();
     }
 
     /// @notice The manager's call back into `unlock`: swaps, pays the manager the USDC from the payer and takes the

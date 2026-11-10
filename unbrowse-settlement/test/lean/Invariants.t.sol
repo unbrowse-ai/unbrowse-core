@@ -83,6 +83,11 @@ contract SettlementHandler is Test {
     mapping(uint64 => uint256) private _recordedFailed;
     mapping(uint64 => uint256) private _paidLines;
     mapping(uint64 => uint256) private _charged;
+    /// The value rule (10 November 2026): the paid lines' value, the free failures past the floor's value, and the free
+    /// failures, by voucher epoch.
+    mapping(uint64 => uint256) private _paidValue;
+    mapping(uint64 => uint256) private _freeValue;
+    mapping(uint64 => uint256) private _freed;
     uint256 public failedCharged;
     uint256 public freeUnpaid;
     bool public capMismatch;
@@ -275,7 +280,19 @@ contract SettlementHandler is Test {
         _recordedFailed[e] = _signedFailed[payer][e];
         for (uint256 i; i < ls.length; ++i) {
             // Every entry's contributor charges a fee of one USDC (`open`).
-            if (take[i] && ls[i].passed && ls[i].amount >= ONE) _paidLines[e] += 1;
+            if (take[i] && ls[i].passed && ls[i].amount >= ONE) {
+                _paidLines[e] += 1;
+                _paidValue[e] += ls[i].amount;
+            }
+        }
+    }
+
+    /// The model's value rule over the 30 epochs ending with `e`: the free failures so far, their value past the
+    /// floor, and the paid lines' value of the epochs whose claims have closed.
+    function _modelValue(uint64 e) private view returns (uint256 freed, uint256 freeValue, uint256 paidValue) {
+        for (uint64 ep = e - 29; ep <= e; ++ep) {
+            (freed, freeValue) = (freed + _freed[ep], freeValue + _freeValue[ep]);
+            if (ep + 2 <= e) paidValue += _paidValue[ep];
         }
     }
 
@@ -335,10 +352,24 @@ contract SettlementHandler is Test {
         if (spare == type(uint256).max) return (claimed, paid);
         bool[] memory one = new bool[](k);
         one[spare] = true;
+        // Within the count; past the floor's five it is free only while its value is covered by paid use.
+        uint256 amt = x.ls[spare].amount;
+        (uint256 freed, uint256 fv, uint256 pv) = _modelValue(e);
+        bool pastFloor = freed * 10_000 >= 2500 * 20;
+        bool valueCharges = pastFloor && (fv + amt) * 10_000 > 1_000 * pv;
         uint256 was = s.claimedOf(payer, x.v.agent, e);
         this.claimFor(x.v, x.sig, x.ls, x.leaves, one, 1);
-        if (s.claimedOf(payer, x.v.agent, e) != was) freeFailureCharged = true;
-        else freeUnpaid += 1;
+        bool chargedNow = s.claimedOf(payer, x.v.agent, e) != was;
+        if (valueCharges) {
+            if (!chargedNow) capMismatch = true;
+            (claimed, paid) = (true, paid + amt);
+        } else if (chargedNow) {
+            freeFailureCharged = true;
+        } else {
+            freeUnpaid += 1;
+            _freed[e] += 1;
+            if (pastFloor) _freeValue[e] += amt;
+        }
         // A free failure is recorded, so its claim puts the voucher's counts on chain too.
         _recordedFailed[e] = _signedFailed[payer][e];
     }
@@ -767,6 +798,14 @@ contract SettlementHandler is Test {
             vm.prank(trader);
             try pool.swapUnbForUsdc(amount, 0, trader) {} catch {}
         }
+        _nextBlock();
+    }
+
+    /// A third party's pool activity lands in a block of its own: Settlement's swaps are held to the price a block's
+    /// start left (the pool's steady quotes), so what moved it in the same block refuses them (R4.6), and the next
+    /// block's withholding swaps at the moved price.
+    function _nextBlock() private {
+        vm.roll(vm.getBlockNumber() + 1);
     }
 
     function addLiquidity(uint256 amount) external {
@@ -775,6 +814,7 @@ contract SettlementHandler is Test {
         unb.faucet(lp, amount * pool.reserveUnb() / pool.reserveUsdc() + 1);
         vm.prank(lp);
         try pool.addLiquidity(amount, type(uint256).max, 0, lp) {} catch {}
+        _nextBlock();
     }
 
     function removeLiquidity(uint256 shares) external {
@@ -782,6 +822,7 @@ contract SettlementHandler is Test {
         if (mine == 0) return;
         vm.prank(lp);
         pool.removeLiquidity(bound(shares, 1, mine), 0, 0, lp);
+        _nextBlock();
     }
 
     // ─────────────────────────────────────────── what the contract owes
@@ -878,6 +919,8 @@ contract SettlementInvariants is Test {
         usdc.approve(address(pool), type(uint256).max);
         unb.approve(address(pool), type(uint256).max);
         pool.addLiquidity(5_000 * one, 5_000 ether, 0, address(this));
+        // The pool holds its liquidity from the next block: its steady quotes read the block before (R4.6).
+        vm.roll(vm.getBlockNumber() + 1);
         (RouteStakes books, Domains dm) = booksFor(address(this), 1 days, TestZone.anchors(), 14);
         s = new LeanSettlement(usdc, unb, 1 days, 30, makeAddr("inv-platform"), pool, IIdentityRegistry(address(0)), books, dm, address(0));
         h = new SettlementHandler(s, unb, usdc, pool);

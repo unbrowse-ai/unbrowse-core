@@ -44,6 +44,7 @@ contract DeployLean is Script {
         external
         returns (USDC usdc, UNB unb, UnbPool pool, LeanSettlement settlement)
     {
+        requireDevnet();
         vm.startBroadcast();
         usdc = new USDC(USDC_DECIMALS);
         unb = new UNB();
@@ -86,6 +87,13 @@ contract DeployLean is Script {
         console.log("RouteStakes:", address(settlement.stakes()));
         console.log("Domains:", address(settlement.domains()));
         console.log("Bounties:", bounties);
+    }
+
+    /// This script deploys test tokens with open faucets and a stand-in pool, so it runs only on a local devnet (Anvil
+    /// and Hardhat's 31337, geth's dev 1337), whatever else is named. A live network is deployed by `unbrowse-node chain
+    /// deploy`, on its own USDC and UNB.
+    function requireDevnet() internal view {
+        require(block.chainid == 31337 || block.chainid == 1337, "DeployLean deploys test tokens: devnets only");
     }
 
     /// The leak proof's verifier (`fraud.proof_system`) and the pinned leak program's key: SP1's Groth16 verifier and
