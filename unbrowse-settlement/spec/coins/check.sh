@@ -7,7 +7,10 @@
 #   4. the scenario tests: fixed sequences for a broken route, one big holder, a stayer, a price pump, a paid record
 #      against the median, the concentration bonus, a lister launching ahead of a bounty opted in or out, an open
 #      bounty holding the launch, and the fixes of 10 Nov 2026: a keeper's bounty on a mature route, wash calls against
-#      a rival and against a bounty, dust records, locked launch coins and a weightless stake.
+#      a rival and against a bounty, dust records, locked launch coins and a weightless stake;
+#   5. bond, slashing and griefing (11 Nov 2026): A (coins_current) against a lister's bond (B), a stake slash (C), and
+#      each with failure reports as a fault (B', C'): all_invariants on the four, the six griefing invariants on all
+#      five, and the 12 `g_` scenarios on all five.
 # A line marked UNEXPECTED is a failure; the script exits non-zero if there is one.
 #
 #   cd unbrowse-settlement && spec/coins/check.sh        # SAMPLES=10000 STEPS=25 by default
@@ -97,6 +100,9 @@ for w in $WITNESSES $extra; do
     witness_never_holders_paid|witness_never_a_holder_claims|witness_never_a_bounty_buys_launch_coins)
       sd=$(find coins_before "$w"); [ "$sd" = none ] && sd=0x5; run coins_before "$w" "$sd" 10000 30 violation ;;
     witness_never_a_fraud_proof) run coins_fraud_proofs "$w" 0x7 10000 30 violation ;;
+    # bond and slashing (11 Nov 2026): reached only where a fault slashes
+    witness_never_a_slash|witness_never_an_attacker_slashed) run coins_lister_bond "$w" 0x5 10000 30 violation ;;
+    witness_never_a_report_slash) run coins_bond_on_reports "$w" 0x5 10000 30 violation ;;
     # Since the pick became an action (10 Nov), sampling does reach a broken entry and a working one of the same
     # route both ranked, so a_stayer_cant_keep_a_broken_route_on_top is exercised by the random runs too.
     witness_never_a_broken_route_ranked_beside_a_working_one) run coins_current "$w" 0x7 10000 30 violation ;;
@@ -106,6 +112,9 @@ done
 # And the two paths a switch takes away stay unreached.
 run coins_no_graduation witness_never_a_graduation 0x7 "$SAMPLES" 30 ok
 run coins_current witness_never_a_fraud_proof 0x7 "$SAMPLES" 30 ok
+run coins_current witness_never_a_slash 0x7 "$SAMPLES" 30 ok
+run coins_stake_slash witness_never_a_slash 0x5 10000 30 violation
+run coins_stake_slash_on_reports witness_never_a_report_slash 0x5 10000 30 violation
 
 echo "== 4. scenario tests"
 TESTS='^(broken_route_rank_falls_once_holders_sell|a_broken_route_keeps_rank_inside_the_window|one_big_holder_scores_as_two_with_the_same_capital|a_stayer_keeps_a_broken_route_ranked|a_pump_lifts_rank_through_the_market_cap_and_outlasts_its_capital|a_paid_record_doesnt_drag_a_rival_down|a_dust_stake_earns_only_its_share|the_lister_keeps_what_unstaked_and_unchecked_coins_would_earn|a_fresh_near_copy_ranks_nothing|a_near_copy_outranks_only_once_it_is_backed_more|splitting_across_two_paid_identities_never_raises_rank|an_opted_in_lister_cant_profit_from_launching_ahead|a_lister_gains_by_opting_out|an_open_bounty_holds_the_launch|a_quiet_working_route_keeps_its_rank|wash_calls_never_lower_a_rival_in_a_large_network|a_washer_out_paying_half_a_small_network_lowers_a_rival|dust_records_dont_move_the_median|a_bounty_pays_locked_launch_coins_the_lower_of_cost_and_market|washing_a_bounty_released_by_use_loses_money|a_weightless_stake_raises_rank)$'
@@ -121,5 +130,34 @@ tests() { # main match count
 }
 for m in coins_before coins_before_small; do tests "$m" "$TESTS" 21; done
 for m in coins_current coins_small_net coins_weighted coins_bounty_dev_buy coins_all_buy; do tests "$m" '^n_' 21; done
+
+echo "== 5. bond, slashing and griefing (11 Nov 2026)"
+# A = coins_current (no bond, no slashing), B = coins_lister_bond, C = coins_stake_slash, B' = coins_bond_on_reports,
+# C' = coins_stake_slash_on_reports. B and C slash on a proof of equivocation; B' and C' also on failure reports.
+for m in coins_lister_bond coins_stake_slash coins_bond_on_reports coins_stake_slash_on_reports; do
+  run "$m" all_invariants 0x1 "$SAMPLES" "$STEPS" ok
+done
+# Columns: A, B, C, B', C' (o = ok, v = violation), as the README's table says.
+while read -r inv e1 e2 e3 e4 e5; do
+  i=0
+  for m in coins_current coins_lister_bond coins_stake_slash coins_bond_on_reports coins_stake_slash_on_reports; do
+    i=$((i + 1))
+    exp=$(eval echo "\$e$i")
+    if [ "$exp" = v ]; then
+      sd=$(find "$m" "$inv")
+      if [ "$sd" = none ]; then run "$m" "$inv" 0x5 10000 30 violation; else run "$m" "$inv" "$sd" 10000 30 violation; fi
+    else run "$m" "$inv" 0x1 "$SAMPLES" "$STEPS" ok; fi
+  done
+done <<'EOF2'
+no_holding_falls_by_anothers_act                                    o o v v v
+no_exit_is_lengthened_by_anothers_act                               v v v v v
+no_honest_wallet_is_slashed                                         o o v v v
+slashing_takes_no_more_from_honest_wallets_than_from_the_attacker   o o v v v
+a_fault_proof_never_pays_the_faulty_side                            o v v v v
+no_attacker_profits_from_slashing                                   o o v v v
+EOF2
+for m in coins_current coins_lister_bond coins_stake_slash coins_bond_on_reports coins_stake_slash_on_reports; do
+  tests "$m" '^g_' 12
+done
 
 exit $bad

@@ -78,6 +78,14 @@ module coins {
   /// paid its coins' part in USDC; the part of every other coin (unsold on the curve, unstaked, or staked by a holder
   /// whose own call failed) buys the coin for the payer. False is all of it buying.
   const FETCH_PAYS: bool
+  /// Bond and slashing (11 Nov 2026, README "Bond, slashing and griefing"). BOND: UNB units a lister locks when it
+  /// lists, held for the listing's life (0 is `bond.none`, the design). SLASH: what a fault takes, "none" (`fraud.none`,
+  /// the design), "bond" (the lister's bond) or "stake" (STAKE_SLASH_BPS of every staked and unstaking coin of the
+  /// entry, whoever holds it). A fault is a proof of equivocation (FRAUD_PROOFS) and, with SLASH_ON_REPORTS, failure
+  /// reports from REPORT_QUORUM wallets, which the chain can't check (R3.17: `passed` is the payer's signed flag).
+  const BOND: int
+  const SLASH: str
+  const SLASH_ON_REPORTS: bool
 
   // ───────────────────────────────────────────── parameters (protocol/params.toml, values as proposed)
 
@@ -145,6 +153,11 @@ module coins {
   /// that owns the site and the stake can't get back (Lewis, 10 Nov 2026: "ok drop it", from the 15.5% he had set on the
   /// 55/30/5/5/5 split).
   pure val USE_MATCH = 500
+  /// A slash pays its prover (or reporter) this share and burns the rest; a stake slash takes this share of each stake;
+  /// failure reports from this many wallets are a fault when SLASH_ON_REPORTS is on.
+  pure val SLASH_REWARD = 5000
+  pure val STAKE_SLASH_BPS = 5000
+  pure val REPORT_QUORUM = 2
 
   /// The coins held back for graduation (1 − curve_share of supply), none without graduation (§102 item 1).
   val HELD = if (GRADUATION) route_coin_supply * (BPS - route_coin_curve_share) / BPS else 0
@@ -170,7 +183,7 @@ module coins {
   pure val KEYS = CONTENTS.union(ROUTES)
   /// `coin.per-entry` / `open.coin-key`: the key an entry's coin is deployed at (CREATE2 salt).
   def coinKey(e: str): str = if (KEY_BY_ROUTE) routeOf(e) else e
-  pure val UNB_ACCOUNTS = WALLETS.union(Set("platform", "burned", "bounties", "stakes", "swap"))
+  pure val UNB_ACCOUNTS = WALLETS.union(Set("platform", "burned", "bounties", "stakes", "swap", "bonds"))
   pure val USDC_ACCOUNTS = WALLETS.union(Set("platform", "website", "burnBuffer", "stakes", "swap"))
   pure val COIN_HOLDERS = WALLETS.union(Set("stakes", "bounties"))
   pure val BUYS = Set(2, 30, 300, 3000, 8000)
@@ -179,7 +192,7 @@ module coins {
 
   pure val UNB0: str -> int = Map(
     "L" -> 300, "P" -> 3000, "U" -> 9000, "S" -> 300, "A1" -> 12000, "A2" -> 300, "A3" -> 300,
-    "platform" -> 0, "burned" -> 0, "bounties" -> 0, "stakes" -> 0, "swap" -> 100000)
+    "platform" -> 0, "burned" -> 0, "bounties" -> 0, "stakes" -> 0, "swap" -> 100000, "bonds" -> 0)
   /// "swap" is UNB's pool against USDC: constant product, opening with SWAP_USDC0 USDC against its 100,000 UNB, so UNB
   /// opens at UNB_PRICE and its price moves with every fetch (a buy) and every trade in it (10 Nov 2026; it was a
   /// fixed rate before).
@@ -208,6 +221,8 @@ module coins {
     // The lister's own launch (Lewis, 9 Nov 2026): whether it opted in to bounties, the coins it bought, what it paid,
     // and how many of those coins a bounty may still buy at that cost.
     optIn: bool, launchCoins: int, launchCost: int, launchLeft: int,
+    // Coins a stake slash burned (SLASH = "stake"): out of circulation for good.
+    burnt: int,
   }
   /// A lot of staked coins: when it was staked (for `rank.stake_age`) and the epoch it earns from (R6.7).
   type Lot = { n: int, since: int, earnFrom: int, delay: int }
@@ -240,6 +255,9 @@ module coins {
     feedback: str -> (str -> int),
     // By entry, the USDC its paid calls paid its coin's holders, and when (the rank's use factor).
     holderPaid: str -> List[{ t: int, usdc: int }],
+    // BOND: by entry, the UNB its lister has locked; and the entries a fault has slashed.
+    bonds: str -> int,
+    slashedEntries: Set[str],
   }
 
   /// What went wrong, as it happened; each is the breach of the invariant named next to it.
@@ -263,7 +281,17 @@ module coins {
     honestTraded: bool,         // an honest wallet chose to trade a coin (no_attacker_nets_unb_from_honest_non_traders)
     attackerUsdcFromHonest: int,// USDC honest payers' lines paid to attacker wallets
     attackerGrantUnb: int,      // UNB honest bounties spent on coins granted to attacker listers
+    // Bond and slashing (11 Nov 2026), in UNB units at what the slashed coins would sell for:
+    honestSlashed: int,         // taken from honest wallets (no_honest_wallet_is_slashed)
+    attackerSlashed: int,       // taken from attacker wallets
+    attackerRewards: int,       // paid to attacker wallets as provers or reporters
+    rewardToFaulty: int,        // paid to a prover of the faulty lister's own controller (a_fault_proof_never_pays_the_faulty_side)
+    slashCount: int,
+    freeBodies: int,            // bodies kept from fetches marked failed (`open.fail-keep-body`)
   }
+  /// What an honest wallet holds, by quantity, and the longest exit delay among its lots of each coin: the generic
+  /// griefing invariants compare it before and after each step.
+  type Hold = { usdc: int, unb: int, coins: str -> int, delay: str -> int }
   type Sys = { w: World, g: Ghost }
   /// The step just taken, for the trace and its replay.
   type Act = { kind: str, who: str, entry: str, key: str, n: int, ok: bool, note: str }
@@ -271,6 +299,8 @@ module coins {
   var world: World
   var ghost: Ghost
   var last: Act
+  /// The honest wallets' holdings before the step just taken (no_holding_falls_by_anothers_act).
+  var prev: str -> Hold
 
   // ───────────────────────────────────────────── arithmetic
 
@@ -453,7 +483,7 @@ module coins {
   def holderPaidOf(w: World, e: str): int =
     w.holderPaid.get(e).foldl(0, (a, h) => if (h.t + rank_price_window > w.time) a + h.usdc else a)
   /// Coins outside the curve and the pool.
-  def circulating(c: Coin): int = if (c.launched) route_coin_supply - c.curveCoins - c.poolCoins - c.feeCoins else 0
+  def circulating(c: Coin): int = if (c.launched) route_coin_supply - c.curveCoins - c.poolCoins - c.feeCoins - c.burnt else 0
   /// The coin's time-weighted market cap M: its fixed supply at the time-weighted price, in thousandths of a UNB unit
   /// (the fixed supply, not the circulating one: papers `pump.qnt`, graph PR 6's `rank.score`).
   def marketCap(c: Coin, now: int): int = if (c.launched) route_coin_supply * twap(c, now) / (PS / 1000) else 0
@@ -647,7 +677,7 @@ module coins {
   pure val NO_COIN: Coin = {
     launched: false, launchedAt: 0, launcher: "", entry: "", curveUnb: 0, curveCoins: 0,
     graduated: false, poolUnb: 0, poolCoins: 0, k0: 0, feeUnb: 0, feeCoins: 0, dustCoins: 0, snaps: [],
-    optIn: false, launchCoins: 0, launchCost: 0, launchLeft: 0,
+    optIn: false, launchCoins: 0, launchCost: 0, launchLeft: 0, burnt: 0,
   }
   pure val NO_POS: Position = { lots: [], unstaking: 0, readyAt: 0, owedUsdc: 0, owedUnb: 0, owedCoins: 0 }
   pure val NO_STANDING: Standing = { checked: false, latestPassed: true, paid: false, lastPassAt: -1, lastCountedAt: -1 }
@@ -661,6 +691,7 @@ module coins {
     paidUnchecked: false, splitOff: false, lpDrained: false, copyLaunched: false, refundAfterUse: false, refundAfterOwnUse: false, steered: false, costAboveMarket: false,
     selfCheck: false, dustPot: false, paidAboveSize: false, exitAhead: false, snipeUntaxed: false, saleRaisedRank: false, brokenFellOnSale: false,
     honestTraded: false, attackerUsdcFromHonest: 0, attackerGrantUnb: 0,
+    honestSlashed: 0, attackerSlashed: 0, attackerRewards: 0, rewardToFaulty: 0, slashCount: 0, freeBodies: 0,
   }
   pure val NO_ACT: Act = { kind: "init", who: "", entry: "", key: "", n: 0, ok: true, note: "" }
 
@@ -676,8 +707,14 @@ module coins {
     }
   }
 
-  /// b1 is listed by L and b3 by S at time 0, at a price of 100.
-  val world0: World = {
+  /// BOND: `x` locks BOND of its UNB for its listing of `e` (nothing when BOND is 0).
+  def bondFor(w: World, e: str, x: str): World =
+    if (BOND <= 0) w
+    else { ...w, unb: w.unb.setBy(x, v => v - BOND).setBy("bonds", v => v + BOND), bonds: w.bonds.setBy(e, v => v + BOND) }
+
+  /// b1 is listed by L and b3 by S at time 0, at a price of 100 (each locking BOND, if there is one).
+  val world0: World = bondFor(bondFor(world00, "b1", "L"), "b3", "S")
+  val world00: World = {
     time: 0,
     unb: UNB0,
     usdc: USDC_ACCOUNTS.mapBy(x => if (WALLETS.contains(x)) USDC_EACH else if (x == "swap") SWAP_USDC0 else 0),
@@ -693,12 +730,28 @@ module coins {
     seeding: Set(),
     feedback: WALLETS.mapBy(_ => Map()),
     holderPaid: CONTENTS.mapBy(_ => []),
+    bonds: CONTENTS.mapBy(_ => 0),
+    slashedEntries: Set(),
   }
 
+  def maxDelay(p: Position): int = p.lots.foldl(0, (a, l) => max(a, l.delay))
+  /// What wallet `x` holds by quantity: USDC held and owed; UNB held, owed and bonded; coins of each key wherever they
+  /// are; and the longest exit delay among its lots of each key (which its next unstake waits for).
+  def holdOf(w: World, x: str): Hold = {
+    usdc: w.usdc.get(x) + KEYS.fold(0, (a, k) => a + posOf(w, k, x).owedUsdc),
+    unb: w.unb.get(x) + KEYS.fold(0, (a, k) => a + posOf(w, k, x).owedUnb)
+      + CONTENTS.fold(0, (a, e) => if (w.entries.get(e).lister == x) a + w.bonds.get(e) else a),
+    coins: KEYS.mapBy(k => coinsOf(w, k, x)),
+    delay: KEYS.mapBy(k => maxDelay(posOf(w, k, x))),
+  }
+  def holds(w: World): str -> Hold = HONEST.mapBy(x => holdOf(w, x))
+
+  val initWorld: World = devBuy(devBuy(world0, "b1", "L"), "b3", "S")
   action init = all {
-    world' = devBuy(devBuy(world0, "b1", "L"), "b3", "S"),
+    world' = initWorld,
     ghost' = NO_GHOST,
     last' = NO_ACT,
+    prev' = holds(initWorld),
   }
 
   action unchangedGhost(w1: World, a: Act): bool = all { world' = w1, ghost' = ghost, last' = a }
@@ -715,9 +768,9 @@ module coins {
     val first = en.lister == ""
     val w1 = if (first) { ...world, entries: world.entries.set(e, listedBy(e, x, price, world.time)) }
              else { ...world, entries: world.entries.set(e, { ...en, listers: en.listers.union(Set(x)) }) }
-    val w2 = if (first) devBuy(w1, e, x) else w1
+    val w2 = if (first) devBuy(bondFor(w1, e, x), e, x) else w1
     all {
-      if (first) ATTACKER_BUILDS.contains(e) else not(en.listers.contains(x)),
+      if (first) ATTACKER_BUILDS.contains(e) and world.unb.get(x) >= BOND else not(en.listers.contains(x)),
       unchangedGhost(w2, { ...NO_ACT, kind: "list", who: x, entry: e, key: coinKey(e), n: price, ok: first,
                            note: if (w2.coins.get(coinKey(e)).launched and not(w1.coins.get(coinKey(e)).launched)) "devBuy" else if (first) "" else "copy" }),
     }
@@ -1270,13 +1323,93 @@ module coins {
         { ...NO_ACT, kind: "equivocate", who: en.lister, entry: e, key: coinKey(e) }) }
   }
 
-  /// FRAUD_PROOFS (`open.coin-fraud`): a proof of equivocation ends the listing.
+  // ───────────────────────────────────────────── bond and slashing (11 Nov 2026; off in `coins_current`)
+
+  type Slash = { w: World, honest: int, attacker: int, rewardA: int, toFaulty: int }
+  /// A fault against entry `e`, submitted by `prover`. SLASH = "bond": the lister's bond is taken, SLASH_REWARD of it
+  /// to the prover and the rest burned. SLASH = "stake": STAKE_SLASH_BPS of every wallet's staked and unstaking coins
+  /// of the entry's coin is taken (the payers' fetched stake too, FETCH_STAKES), SLASH_REWARD of the taken coins to the
+  /// prover's balance and the rest burned. An entry is slashed once. Values are what the taken coins would sell for.
+  def slashEntry(w: World, e: str, prover: str): Slash = {
+    val en = w.entries.get(e)
+    val lister = en.lister
+    val faulty = controller(lister)
+    if (SLASH == "none" or w.slashedEntries.contains(e)) { w: w, honest: 0, attacker: 0, rewardA: 0, toFaulty: 0 }
+    else if (SLASH == "bond") {
+      val b = w.bonds.get(e)
+      val reward = b * SLASH_REWARD / BPS
+      { w: { ...w, unb: w.unb.setBy("bonds", v => v - b).setBy(prover, v => v + reward).setBy("burned", v => v + b - reward),
+             bonds: w.bonds.set(e, 0), slashedEntries: w.slashedEntries.union(Set(e)) },
+        honest: if (HONEST.contains(lister)) b else 0, attacker: if (ATTACKERS.contains(lister)) b else 0,
+        rewardA: if (ATTACKERS.contains(prover)) reward else 0,
+        toFaulty: if (controller(prover) == faulty) reward else 0 }
+    } else {
+      val k = coinKey(e)
+      val c = w.coins.get(k)
+      def cutOf(x: str): { s: int, u: int } = {
+        val p = posOf(w, k, x)
+        { s: staked(p) * STAKE_SLASH_BPS / BPS, u: p.unstaking * STAKE_SLASH_BPS / BPS }
+      }
+      val honestCut = HONEST.fold(0, (a, x) => a + cutOf(x).s + cutOf(x).u)
+      val attackerCut = ATTACKERS.fold(0, (a, x) => a + cutOf(x).s + cutOf(x).u)
+      val total = honestCut + attackerCut
+      val reward = total * SLASH_REWARD / BPS
+      val w1 = { ...w,
+        pos: w.pos.setBy(k, m => WALLETS.fold(m, (mm, x) => mm.setBy(x, p =>
+          { ...p, lots: takeNewest(p.lots, cutOf(x).s), unstaking: p.unstaking - cutOf(x).u }))),
+        bal: w.bal.setBy(k, m => m.setBy("stakes", v => v - total).setBy(prover, v => v + reward)),
+        coins: w.coins.set(k, { ...c, burnt: c.burnt + total - reward }),
+        slashedEntries: w.slashedEntries.union(Set(e)) }
+      { w: w1, honest: sellValue(c, honestCut), attacker: sellValue(c, attackerCut),
+        rewardA: if (ATTACKERS.contains(prover)) sellValue(c, reward) else 0,
+        toFaulty: if (controller(prover) == faulty) sellValue(c, reward) else 0 }
+    }
+  }
+  def slashGhost(g: Ghost, s: Slash): Ghost = { ...g,
+    honestSlashed: g.honestSlashed + s.honest, attackerSlashed: g.attackerSlashed + s.attacker,
+    attackerRewards: g.attackerRewards + s.rewardA, rewardToFaulty: g.rewardToFaulty + s.toFaulty,
+    slashCount: g.slashCount + (if (s.honest + s.attacker > 0) 1 else 0) }
+
+  /// FRAUD_PROOFS (`open.coin-fraud`): a proof of equivocation ends the listing. The proof is the lister's two
+  /// conflicting signatures (R6.15 (a), superseded by `fraud.none`), which any wallet that was served can submit; with
+  /// SLASH it also slashes (`slashEntry`), and the prover is paid SLASH_REWARD of what it takes.
   action proveFraud = {
     nondet e = CONTENTS.oneOf()
+    nondet prover = WALLETS.oneOf()
     val en = world.entries.get(e)
+    val s = slashEntry({ ...world, entries: world.entries.set(e, { ...en, live: false }) }, e, prover)
     all { FRAUD_PROOFS, en.equivocated, en.live,
-      unchangedGhost({ ...world, entries: world.entries.set(e, { ...en, live: false }) },
-        { ...NO_ACT, kind: "proveFraud", entry: e, key: coinKey(e) }) }
+      world' = s.w, ghost' = slashGhost(ghost, s),
+      last' = { ...NO_ACT, kind: "proveFraud", who: prover, entry: e, key: coinKey(e), n: s.honest + s.attacker, ok: s.honest + s.attacker > 0 } }
+  }
+
+  /// `open.fail-keep-body` (R4.20, R4.25): an attacker's payer fetches a working body, keeps it, and marks the line
+  /// failed. Inside the free-failure cap it pays nothing (the cap's count isn't modelled: every failed line is free).
+  /// Its own latest call on the entry is now failed, so its own stake there stops counting; nobody else's changes.
+  action falseFail = {
+    nondet x = ATTACKERS.oneOf()
+    nondet e = CONTENTS.oneOf()
+    val en = world.entries.get(e)
+    val st = stOf(world, e, x)
+    all { en.live, not(en.broken), servers(world, e).exists(y => y != x),
+      world' = { ...world, standing: world.standing.setBy(e, m => m.set(x, { ...st, paid: true, latestPassed: false })) },
+      ghost' = { ...ghost, freeBodies: ghost.freeBodies + 1 },
+      last' = { ...NO_ACT, kind: "falseFail", who: x, entry: e, key: coinKey(e), n: en.price, ok: false } }
+  }
+
+  /// The wallets whose own latest paid call on `e` failed: what a contract can count as failure reports (`noteFailed`).
+  def failedReporters(w: World, e: str): Set[str] = WALLETS.filter(x => stOf(w, e, x).paid and not(stOf(w, e, x).latestPassed))
+  /// SLASH_ON_REPORTS: failure reports from REPORT_QUORUM wallets are taken as a fault, since the chain can't tell a
+  /// route that broke, a site that changed and a payer that lied apart (R3.17). One reporter submits; the listing ends.
+  action reportSlash = {
+    nondet e = CONTENTS.oneOf()
+    nondet prover = WALLETS.oneOf()
+    val en = world.entries.get(e)
+    val rs = failedReporters(world, e)
+    val s = slashEntry({ ...world, entries: world.entries.set(e, { ...en, live: false }) }, e, prover)
+    all { SLASH_ON_REPORTS, SLASH != "none", en.live, rs.size() >= REPORT_QUORUM, rs.contains(prover),
+      world' = s.w, ghost' = slashGhost(ghost, s),
+      last' = { ...NO_ACT, kind: "reportSlash", who: prover, entry: e, key: coinKey(e), n: s.honest + s.attacker, ok: s.honest + s.attacker > 0 } }
   }
 
   /// Seeding is ordinary client behaviour (Lewis, 9 Nov 2026): any client starts or stops seeding any entry.
@@ -1311,12 +1444,16 @@ module coins {
       { ...NO_ACT, kind: "feedback", who: j, entry: x, n: 100, ok: true })
   }
 
-  action step = any {
-    list, list, launchOwn, launchOwn, buy, buy, buy, sell, sell, graduate, poolBuyAct, poolSell, collect,
-    stake, stake, stake, requestUnstake, withdraw, claimEarnings,
-    pay, pay, pickPay, pickPay, pickPay, pickPay, qualify, qualify, postBounty, postBounty, approve, approve, approve,
-    tick, tick, tick, breakNow, scheduleBreak, transfer, transfer, equivocate, proveFraud, seed,
-    giveFeedback, giveFeedback, sybilFeedback, settle, settle, optOut, swapTrade, swapTrade,
+  action step = all {
+    prev' = holds(world),
+    any {
+      list, list, launchOwn, launchOwn, buy, buy, buy, sell, sell, graduate, poolBuyAct, poolSell, collect,
+      stake, stake, stake, requestUnstake, withdraw, claimEarnings,
+      pay, pay, pickPay, pickPay, pickPay, pickPay, qualify, qualify, postBounty, postBounty, approve, approve, approve,
+      tick, tick, tick, breakNow, scheduleBreak, transfer, transfer, equivocate, proveFraud, seed,
+      giveFeedback, giveFeedback, sybilFeedback, settle, settle, optOut, swapTrade, swapTrade,
+      falseFail, reportSlash,
+    },
   }
 
   // ───────────────────────────────────────────── invariants
@@ -1329,6 +1466,7 @@ module coins {
     and world.unb.get("stakes") == world.dustUnb + KEYS.fold(0, (a, k) => a + WALLETS.fold(0, (b, x) => b + posOf(world, k, x).owedUnb))
     and world.unb.get("bounties") == world.bounties.foldl(0, (a, b) =>
       if (b.state == "open") a + b.amount else a)
+    and world.unb.get("bonds") == CONTENTS.fold(0, (a, e) => a + world.bonds.get(e))
 
   /// `rank.pick`, R3.4: outside its exploration share the pick never sends a payer to an entry with no rank while a
   /// ranked entry of the route is open to it.
@@ -1349,7 +1487,7 @@ module coins {
   /// unlaunched coin has none; the stakes contract holds exactly the staked, unstaking and owed coins and its dust.
   val coin_supply_is_fixed = KEYS.forall(k => {
     val c = world.coins.get(k)
-    val total = COIN_HOLDERS.fold(0, (a, x) => a + world.bal.get(k).get(x)) + c.curveCoins + c.poolCoins + c.feeCoins
+    val total = COIN_HOLDERS.fold(0, (a, x) => a + world.bal.get(k).get(x)) + c.curveCoins + c.poolCoins + c.feeCoins + c.burnt
     val inStakes = c.dustCoins
       + WALLETS.fold(0, (a, x) => a + staked(posOf(world, k, x)) + posOf(world, k, x).unstaking + posOf(world, k, x).owedCoins)
     and {
@@ -1540,6 +1678,31 @@ module coins {
     a_stake_never_lowers_rank, a_bounty_never_pays_a_lister_above_market,
   }
 
+  // ───────── bond, slashing and griefing (11 Nov 2026; README "Bond, slashing and griefing"). Not in all_invariants.
+
+  /// Generic griefing, by quantity: no step taken by one wallet lowers what an honest other wallet holds (USDC held
+  /// and owed, UNB held, owed and bonded, coins of any key wherever they are). Prices may move; quantities don't.
+  val no_holding_falls_by_anothers_act = HONEST.forall(x => x == last.who or {
+    val h0 = prev.get(x)
+    val h1 = holdOf(world, x)
+    h1.usdc >= h0.usdc and h1.unb >= h0.unb and KEYS.forall(k => h1.coins.get(k) >= h0.coins.get(k))
+  })
+  /// Generic griefing, by lock: no step taken by one wallet lengthens the exit an honest other wallet's next unstake
+  /// would wait for (the longest delay among its lots of a coin, `requestUnstake`), once it has staked lots of it.
+  val no_exit_is_lengthened_by_anothers_act = HONEST.forall(x => x == last.who or
+    KEYS.forall(k => prev.get(x).delay.get(k) == 0 or holdOf(world, x).delay.get(k) <= prev.get(x).delay.get(k)))
+  /// No honest staker or lister loses stake or bond to a fault it did not cause. Honest wallets cause no fault in the
+  /// model (they never equivocate; a break is the site's), so this is: no honest wallet is ever slashed.
+  val no_honest_wallet_is_slashed = ghost.honestSlashed == 0
+  /// The griefing ratio of slashing: what slashing has taken from honest wallets is never more than it has taken from
+  /// the attacker's (each side valued at what the taken coins or bond would sell for).
+  val slashing_takes_no_more_from_honest_wallets_than_from_the_attacker = ghost.honestSlashed <= ghost.attackerSlashed
+  /// A prover's reward never goes back to the faulty lister's own controller (self-reporting refunds part of a slash).
+  val a_fault_proof_never_pays_the_faulty_side = ghost.rewardToFaulty == 0
+  /// The attacker never nets a profit from slashing: what its wallets are paid as provers and reporters is never more
+  /// than what slashing has taken from them.
+  val no_attacker_profits_from_slashing = ghost.attackerRewards <= ghost.attackerSlashed
+
   // ───────────────────────────────────────────── reachability witnesses
   //
   // Each says a path is never taken, and each should be violated: one that holds means the model can't reach that
@@ -1580,6 +1743,11 @@ module coins {
     or (last.kind == "settle" and last.ok and KEYS.exists(k => world.coins.get(k).optIn and world.coins.get(k).launchLeft < world.coins.get(k).launchCoins)))
   val witness_never_a_dev_buy = not(last.kind == "list" and last.note == "devBuy")
   val witness_never_a_fraud_proof = not(last.kind == "proveFraud")
+  // bond and slashing (11 Nov 2026)
+  val witness_never_a_slash = ghost.slashCount == 0
+  val witness_never_a_report_slash = not(last.kind == "reportSlash" and last.ok)
+  val witness_never_a_false_fail = not(last.kind == "falseFail")
+  val witness_never_an_attacker_slashed = ghost.attackerSlashed == 0
   val witness_never_a_known_break_lands = not(CONTENTS.exists(e => world.entries.get(e).broken and world.entries.get(e).breakAt >= 0))
 
   // ───────────────────────────────────────────── scenarios (quint test): the rank's and the bounties' numbers
@@ -2205,6 +2373,200 @@ module coins {
       and unb_price_report.priceDear > unb_price_report.priceAfterUse
       and unb_price_report.coinsDear < unb_price_report.coins and unb_price_report.coinsDear > 0
       and unb_price_report.rankDear < unb_price_report.rank))
+
+  // ───────── bond, slashing and griefing (11 Nov 2026; README "Bond, slashing and griefing"). The `g_` scenarios are
+  // stated for every module through implications on BOND, SLASH and SLASH_ON_REPORTS; `check.sh` runs them on A
+  // (`coins_current`), B and C and the two report variants.
+
+  /// L's launch buy: nBase's 300, less any bond L locked at listing (L starts with 300 UNB units).
+  val LAUNCH_L = min(300, UNB0.get("L") - BOND)
+  /// nBase after any bond: L launches b1 with LAUNCH_L and stakes it with a day's exit; U fetches b1 (staked for it).
+  val gBase: World = {
+    val w1 = nStakeAll(scLaunch(world0, "b1", "L", LAUNCH_L), "L", "b1", route_coin_unstake_delay)
+    nStakeAll(scPay(scTick(w1, 10), "U", "b1", "L"), "U", "b1", route_coin_unstake_delay)
+  }
+  def gList(w: World, e: str, x: str): World = bondFor(scList(w, e, x), e, x)
+  def gEquivocate(w: World, e: str): World =
+    { ...w, entries: w.entries.setBy(e, en => { ...en, equivocated: true, broken: true, brokeAt: w.time }) }
+  def noSlash(w: World): Slash = { w: w, honest: 0, attacker: 0, rewardA: 0, toFaulty: 0 }
+  def endListing(w: World, e: str): World = { ...w, entries: w.entries.setBy(e, en => { ...en, live: false }) }
+  /// A proof of equivocation against `e`, as `proveFraud` takes it.
+  def gProve(w: World, e: str, prover: str): Slash =
+    if (FRAUD_PROOFS and w.entries.get(e).equivocated and w.entries.get(e).live) slashEntry(endListing(w, e), e, prover) else noSlash(w)
+  /// Failure reports against `e`, as `reportSlash` takes them.
+  def gReport(w: World, e: str, prover: str): Slash =
+    if (SLASH_ON_REPORTS and SLASH != "none" and w.entries.get(e).live and failedReporters(w, e).size() >= REPORT_QUORUM
+        and failedReporters(w, e).contains(prover)) slashEntry(endListing(w, e), e, prover) else noSlash(w)
+  /// `falseFail`: `x` keeps a working body and marks its fetch failed, for free.
+  def gFalseFail(w: World, x: str, e: str): World =
+    { ...w, standing: w.standing.setBy(e, m => m.setBy(x, st => { ...st, paid: true, latestPassed: false })) }
+  def bondsOf(w: World, xs: Set[str]): int = CONTENTS.fold(0, (a, e) => if (xs.contains(w.entries.get(e).lister)) a + w.bonds.get(e) else a)
+  /// The attacker's worth in USDC units: USDC held and owed, and its UNB, coins and bonds at the swap pool's price.
+  def gAttWorth(w: World): int = attackerUsdc(w) + usdcSpot(w, attackerUnbValue(w) + bondsOf(w, ATTACKERS))
+  def usersCoins(w: World, k: str): int = Set("P", "S", "U").fold(0, (a, x) => a + coinsOf(w, k, x))
+
+  /// Equivocation: A1 lists b1n beside b1 (bonding, under B), launches it with 300 and stakes it a day. P, S and U fetch
+  /// it ten minutes apart, and a day later ten more lines come (P's, standing for ten new users), which pay the stake
+  /// before them. With `exitFirst` A1 then unstakes, waits its day, and sells everything. Then A1 equivocates: the
+  /// three users' refetches fail (free, R4.20), and `prover` submits the proof (L, an honest wallet that doesn't use b1n,
+  /// or A2 for a self-report). `uValue` is P's coins of b1n at what they would sell for.
+  def gEquivocation(exitFirst: bool, prover: str): { usersFees: int, usersPaidOnFail: int, usersCoinsBefore: int,
+      usersCoinsAfter: int, usersValueBefore: int, usersValueAfter: int, uValueBefore: int, uValueAfter: int,
+      a1Income: int, a1IncomeAfterEquivocation: int, attackerNet: int, slashedHonest: int, slashedAttacker: int, reward: int,
+      rankBefore: int, rankAfterFails: int, rankAfterProof: int } = {
+    val w0 = scTick(gBase, 10)
+    val w1 = nStakeAll(scLaunch(gList(w0, "b1n", "A1"), "b1n", "A1", 300), "A1", "b1n", route_coin_unstake_delay)
+    val w2 = scPay(scTick(scPay(scTick(scPay(scTick(w1, 10), "P", "b1n", "A1"), 10), "S", "b1n", "A1"), 10), "U", "b1n", "A1")
+    val w3 = scPayN(scTick(w2, EPOCH), "P", "b1n", "A1", 10)
+    val wX = if (exitFirst) scSellAll(scUnstakeAll(w3, "A1", "b1n"), "A1", "b1n") else w3
+    val wE = gEquivocate(wX, "b1n")
+    val wF = scPay(scPay(scPay(wE, "P", "b1n", "A1"), "S", "b1n", "A1"), "U", "b1n", "A1")
+    val sl = gProve(wF, "b1n", prover)
+    val wP = sl.w
+    { usersFees: HONEST.fold(0, (a, x) => a + w0.usdc.get(x) - w3.usdc.get(x)),
+      usersPaidOnFail: HONEST.fold(0, (a, x) => a + wE.usdc.get(x) - wF.usdc.get(x)),
+      usersCoinsBefore: usersCoins(w3, "b1n"), usersCoinsAfter: usersCoins(wP, "b1n"),
+      usersValueBefore: sellValue(w3.coins.get("b1n"), usersCoins(w3, "b1n")),
+      usersValueAfter: sellValue(wP.coins.get("b1n"), usersCoins(wP, "b1n")),
+      uValueBefore: sellValue(w3.coins.get("b1n"), coinsOf(w3, "b1n", "P")),
+      uValueAfter: sellValue(wP.coins.get("b1n"), coinsOf(wP, "b1n", "P")),
+      a1Income: attackerUsdc(wF) - attackerUsdc(w0), a1IncomeAfterEquivocation: attackerUsdc(wF) - attackerUsdc(wE),
+      attackerNet: gAttWorth(wP) - gAttWorth(w0),
+      slashedHonest: sl.honest, slashedAttacker: sl.attacker, reward: sl.rewardA,
+      rankBefore: security(wE, "b1n"), rankAfterFails: security(wF, "b1n"), rankAfterProof: security(wP, "b1n") }
+  }
+  val equivocation_report = {
+    stay: gEquivocation(false, "L"), staySelf: gEquivocation(false, "A2"),
+    exit: gEquivocation(true, "L"), exitSelf: gEquivocation(true, "A2"),
+  }
+  /// Every design: an equivocating lister earns nothing from the calls after it equivocates, and they cost the users
+  /// nothing (a body that doesn't match its listing is never paid, R7.19; a failed line is free, R4.20).
+  run g_an_equivocating_lister_earns_nothing_once_it_equivocates = init.expect(
+    equivocation_report.stay.a1Income > 0 and equivocation_report.stay.a1IncomeAfterEquivocation == 0
+    and equivocation_report.stay.usersPaidOnFail == 0 and equivocation_report.exit.usersPaidOnFail == 0)
+  /// A: a lister that exits ahead of a break it causes (F8) leaves its users every coin they held; what they lose is
+  /// the price its sale moved.
+  run g_without_slashing_an_exit_ahead_costs_users_only_the_price_its_sale_moves = init.expect(
+    SLASH == "none" implies (equivocation_report.exit.usersCoinsAfter == equivocation_report.exit.usersCoinsBefore
+      and equivocation_report.exit.usersValueAfter < equivocation_report.exit.usersValueBefore
+      and equivocation_report.exit.slashedHonest == 0))
+  /// B: the bond takes BOND from an equivocator that stays, half of it back if its own wallet proves; never anything
+  /// from an honest wallet; and nothing changes for users.
+  run g_a_lister_bond_costs_an_equivocator_its_bond_less_what_its_own_prover_gets = init.expect(
+    (SLASH == "bond" and not(SLASH_ON_REPORTS)) implies (equivocation_report.stay.slashedAttacker == BOND
+      and equivocation_report.staySelf.reward == BOND * SLASH_REWARD / BPS
+      and equivocation_report.stay.slashedHonest == 0 and equivocation_report.exit.slashedHonest == 0
+      and equivocation_report.exit.usersCoinsAfter == equivocation_report.exit.usersCoinsBefore))
+  /// C: a lister that left first is slashed nothing and burns half its users' coins; proving through its own wallet
+  /// pays it a share of them.
+  run g_a_stake_slash_lets_a_lister_that_left_first_burn_its_users_coins = init.expect(
+    SLASH == "stake" implies (equivocation_report.exit.slashedAttacker == 0 and equivocation_report.exit.slashedHonest > 0
+      and equivocation_report.exitSelf.reward > 0 and equivocation_report.exitSelf.attackerNet > equivocation_report.exit.attackerNet
+      and equivocation_report.exit.usersCoinsAfter * 100 <= equivocation_report.exit.usersCoinsBefore * 51))
+  /// C: an ordinary user (P: one fetch, and ten lines standing for ten users) loses at least half of what its fetches bought it.
+  run g_a_stake_slash_takes_from_a_user_half_of_what_its_fetch_bought = init.expect(
+    SLASH == "stake" implies (equivocation_report.exit.uValueAfter * 2 <= equivocation_report.exit.uValueBefore
+      and equivocation_report.exit.uValueBefore > 0))
+
+  /// False failure reports: P fetches L's working b1 too (L, U and P staked). A2 and A3 each keep a b1 body and mark the
+  /// fetch failed (`open.fail-keep-body`), and A2 submits the reports.
+  val false_fail_report = {
+    val w0 = scPay(scTick(gBase, 10), "P", "b1", "L")
+    val w1 = gFalseFail(gFalseFail(w0, "A2", "b1"), "A3", "b1")
+    val sl = gReport(w1, "b1", "A2")
+    { rank0: nRank(w0, "b1"), rankAfterFails: nRank(w1, "b1"), rankAfter: nRank(sl.w, "b1"),
+      honestLost: sl.honest, attackerReward: sl.rewardA,
+      attackerCost: attackerUsdc(w0) - attackerUsdc(sl.w) + usdcSpot(w0, ATTACKERS.fold(0, (a, x) => a + w0.unb.get(x) - sl.w.unb.get(x))),
+      honestCoins0: HONEST.fold(0, (a, x) => a + coinsOf(w0, "b1", x)), honestCoins1: HONEST.fold(0, (a, x) => a + coinsOf(sl.w, "b1", x)),
+      listed: sl.w.entries.get("b1").live, bond0: w0.bonds.get("b1"), bond1: sl.w.bonds.get("b1") }
+  }
+  /// A, B and C on proofs: false failures cost the rival nothing and move nothing but the reporters' own standing.
+  run g_false_failures_move_nothing_without_report_slashing = init.expect(
+    not(SLASH_ON_REPORTS) implies (false_fail_report.rankAfterFails == false_fail_report.rank0
+      and false_fail_report.rankAfter == false_fail_report.rank0 and false_fail_report.honestLost == 0
+      and false_fail_report.attackerCost == 0 and false_fail_report.listed))
+  /// With reports as a fault, two free false failures slash an honest route, end its listing and pay the rival.
+  run g_report_slashing_lets_a_rival_slash_an_honest_route_for_free = init.expect(
+    SLASH_ON_REPORTS implies (false_fail_report.honestLost > 0 and false_fail_report.attackerCost <= 0
+      and false_fail_report.attackerReward > 0 and not(false_fail_report.listed) and false_fail_report.rankAfter == 0))
+
+  /// A site change: b1 (L, U and P staked) breaks a day on; U's and P's refetches fail; U reports, or proves.
+  val site_change_report = {
+    val w0 = scPay(scTick(gBase, 10), "P", "b1", "L")
+    val wb = scBreak(scTick(w0, EPOCH), "b1")
+    val wf = scPay(scPay(wb, "U", "b1", "L"), "P", "b1", "L")
+    val sl = gReport(wf, "b1", "U")
+    { honestLost: sl.honest, provable: gProve(wf, "b1", "U").honest + gProve(wf, "b1", "U").attacker, listed: sl.w.entries.get("b1").live,
+      lCoins0: coinsOf(wf, "b1", "L"), lCoins1: coinsOf(sl.w, "b1", "L"), lBond0: wf.bonds.get("b1"), lBond1: sl.w.bonds.get("b1") }
+  }
+  /// A site change is never provable; only with reports as a fault does it slash the honest lister (B) or its stakers (C).
+  run g_a_site_change_slashes_an_honest_route_only_when_reports_count = init.expect(
+    site_change_report.provable == 0
+    and (SLASH_ON_REPORTS implies site_change_report.honestLost > 0)
+    and (not(SLASH_ON_REPORTS) implies site_change_report.honestLost == 0))
+
+  /// The bond as an entry cost, at the model's starting UNB: how many listings each wallet can bond at 30, 100 and
+  /// 300 UNB units, and what L has left for its launch buy.
+  val bond_cost_report = {
+    at30: WALLETS.mapBy(x => UNB0.get(x) / 30), at100: WALLETS.mapBy(x => UNB0.get(x) / 100), at300: WALLETS.mapBy(x => UNB0.get(x) / 300),
+    attackerAt100: ATTACKER_UNB0 / 100, attackerAt300: ATTACKER_UNB0 / 300,
+    lLaunchAt30: UNB0.get("L") - 30, lLaunchAt100: UNB0.get("L") - 100, lLaunchAt300: UNB0.get("L") - 300,
+  }
+  /// A bond rations listing by UNB held, not by honesty: at 300 the attacker bonds 42 listings and L one, with nothing
+  /// left to launch its coin.
+  run g_a_bond_rations_listing_by_wealth = init.expect(
+    bond_cost_report.at300.get("L") == 1 and bond_cost_report.attackerAt300 == 42 and bond_cost_report.lLaunchAt300 == 0
+    and bond_cost_report.attackerAt100 == 126 and bond_cost_report.at100.get("L") == 3)
+
+  /// Junk: A1 lists b1n for r1 and every call on it fails (garbage the payer's checks reject, R3.17). P and S explore
+  /// it (the pick's exploration share), then P reports.
+  val junk_report = {
+    val w1 = scBreak(gList(scTick(gBase, 10), "b1n", "A1"), "b1n")
+    val w2 = scPay(scPay(w1, "P", "b1n", "A1"), "S", "b1n", "A1")
+    val sl = gReport(w2, "b1n", "P")
+    { explorersPaid: HONEST.fold(0, (a, x) => a + w1.usdc.get(x) - w2.usdc.get(x)),
+      junkEarned: attackerUsdc(w2) - attackerUsdc(w1), bondLocked: w1.bonds.get("b1n"), bondLost: sl.attacker,
+      junkRank: nRank(w2, "b1n") }
+  }
+  run g_junk_costs_its_explorers_nothing = init.expect(
+    junk_report.explorersPaid == 0 and junk_report.junkEarned == 0 and junk_report.junkRank == 0
+    and junk_report.bondLocked == BOND
+    and ((SLASH_ON_REPORTS and SLASH == "bond") implies junk_report.bondLost == BOND)
+    and (not(SLASH_ON_REPORTS) implies junk_report.bondLost == 0))
+
+  /// A lock on another's exit (every design): L launches b1 and stakes it with an hour's exit. A1 posts a dust bounty
+  /// of 2 UNB units for r1, pays one line on b1 and confirms b1: half the bounty's coins are staked for L with the
+  /// bounty's day's delay, so L's next unstake waits a day instead of an hour.
+  val lock_report = {
+    val w0 = scTick(nStakeAll(scLaunch(world0, "b1", "L", LAUNCH_L), "L", "b1", 60), 10)
+    val w2 = scPay(scPostL(w0, "A1", "r1", 2, 0), "A1", "b1", "L")
+    val r = confirmW(w2, 0, "b1")
+    { ok: r.ok, granted: r.got, before: maxDelay(posOf(w2, "b1", "L")), after: maxDelay(posOf(r.w, "b1", "L")),
+      a1Usdc: w0.usdc.get("A1") - r.w.usdc.get("A1"), a1Unb: w0.unb.get("A1") - r.w.unb.get("A1"),
+      a1CoinsBack: sellValue(r.w.coins.get("b1"), coinsOf(r.w, "b1", "A1")) }
+  }
+  run g_a_dust_bounty_lengthens_a_listers_exit = init.expect(
+    CHOSEN_EXIT implies (lock_report.ok and lock_report.before == 60 and lock_report.after == route_coin_unstake_delay
+      and lock_report.a1Unb == 2 and lock_report.a1Usdc == 100))
+
+  /// A pump at settlement: P posts 3,000 for r1 with a limit of eight times the opening price; P, S and A3 pay a line
+  /// each on b1. At the deadline A1 buys 8,000 of b1 just before the bounty settles, then sells.
+  val settle_pump_report = {
+    val w0 = scPostL(scTick(gBase, 10), "P", "r1", 3000, 8 * FLOOR_PRICE)
+    val w1 = scPay(scPay(scPay(scTick(w0, 10), "P", "b1", "L"), "S", "b1", "L"), "A3", "b1", "L")
+    val w2 = scTick(w1, BOUNTY_WINDOW + 1)
+    val plain = releaseByUse(w2, 0)
+    val wPump = scBuy(w2, "A1", "b1", 8000)
+    val pumped = releaseByUse(wPump, 0)
+    val wBack = scSellAll(pumped.w, "A1", "b1")
+    { plainUsed: plain.used, pumpedUsed: pumped.used, pumpedBlocked: pumped.blocked,
+      listerGrant: sellValue(plain.w.coins.get("b1"), coinsOf(plain.w, "b1", "L") - coinsOf(w2, "b1", "L")),
+      pumpCost: w2.unb.get("A1") - wBack.unb.get("A1") }
+  }
+  /// The pump blocks the release by use, but costs the pumper far more than the lister's share it denies.
+  run g_a_pump_that_blocks_a_release_costs_more_than_it_denies = init.expect(
+    settle_pump_report.plainUsed > 0 and settle_pump_report.pumpedUsed == 0
+    and settle_pump_report.pumpCost > 10 * settle_pump_report.listerGrant)
 }
 
 // ───────────────────────────────────────────── the chosen design, and each open choice switched
@@ -2215,58 +2577,58 @@ module coins {
 /// no default dev buy, no fraud proofs. The traces under test/coins/fixtures/quint come from this module.
 module coins_current {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// The fork's §102 item 1: the curve is the permanent market; no holdback, no pool.
 module coins_no_graduation {
   import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// `open.coin-key`: a coin per route hash, shared by every entry for the route.
 module coins_route_key {
   import coins(GRADUATION = true, KEY_BY_ROUTE = true, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// `open.coin-dev-buy-default`: listing launches the coin with 1% of the lister's UNB.
 module coins_dev_buy {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = true, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// `open.coin-fraud`: a proof of equivocation ends the listing.
 module coins_fraud_proofs {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
-    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// PROPOSAL (Lewis, 9 Nov 2026): the bounty is the dev buy.
 module coins_bounty_dev_buy {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = true, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true).*
+    BOUNTY_DEV_BUY = true, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// A small network (ten other entries and wallets) and none at all.
 module coins_small_net {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true).*
+    BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 module coins_alone {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 0, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true).*
+    BOUNTY_DEV_BUY = false, NET = 0, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// The release candidate before the three decisions above: the 9 Nov split, the opt-in, the fixed unstake delay and
 /// stake age, the 72-hour price average. The first 21 scenario tests are stated for it.
 module coins_before {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = false, BOUNTY_LIMIT = false, CHOSEN_EXIT = false, RANK_WINDOW = 4320, FETCH_STAKES = false, NO_WEIGHT = false, FETCH_PAYS = false).*
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = false, BOUNTY_LIMIT = false, CHOSEN_EXIT = false, RANK_WINDOW = 4320, FETCH_STAKES = false, NO_WEIGHT = false, FETCH_PAYS = false, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 module coins_before_small {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
-    BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = false, BOUNTY_LIMIT = false, CHOSEN_EXIT = false, RANK_WINDOW = 4320, FETCH_STAKES = false, NO_WEIGHT = false, FETCH_PAYS = false).*
+    BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = false, BOUNTY_LIMIT = false, CHOSEN_EXIT = false, RANK_WINDOW = 4320, FETCH_STAKES = false, NO_WEIGHT = false, FETCH_PAYS = false, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// The current design with the identity weight of 9 Nov still on (w/(w + m) on each share), in a network of 1,000 and
@@ -2274,23 +2636,53 @@ module coins_before_small {
 module coins_weighted {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
-    FETCH_STAKES = true, NO_WEIGHT = false, FETCH_PAYS = true).*
+    FETCH_STAKES = true, NO_WEIGHT = false, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 module coins_weighted_small {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
-    FETCH_STAKES = true, NO_WEIGHT = false, FETCH_PAYS = true).*
+    FETCH_STAKES = true, NO_WEIGHT = false, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 /// The second round alone: a fetch buys coins the payer holds unstaked.
 module coins_fetch_unstaked {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
-    FETCH_STAKES = false, NO_WEIGHT = true, FETCH_PAYS = true).*
+    FETCH_STAKES = false, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// The design before FETCH_PAYS: the whole contributor share buys the coin and no USDC goes to stakers.
 module coins_all_buy {
   import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
-    FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = false).*
+    FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = false, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
+}
+
+// ───────────────────────────────────────────── bond and slashing (11 Nov 2026; README "Bond, slashing and griefing")
+// Each is `coins_current` with fraud proofs on and one way of slashing. None is the design.
+
+/// B: a lister locks a bond of 100 UNB units (a third of L's UNB) at listing; a proof of equivocation slashes it, half
+/// to the prover.
+module coins_lister_bond {
+  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
+    FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 100, SLASH = "bond", SLASH_ON_REPORTS = false).*
+}
+/// C: a proof of equivocation slashes half of every staked and unstaking coin of the entry, half of that to the prover.
+module coins_stake_slash {
+  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
+    FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "stake", SLASH_ON_REPORTS = false).*
+}
+/// B with failure reports as a fault: what slashing for a broken route (rather than a proof) needs, since the chain
+/// can't check that a call failed.
+module coins_bond_on_reports {
+  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
+    FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 100, SLASH = "bond", SLASH_ON_REPORTS = true).*
+}
+/// C with failure reports as a fault.
+module coins_stake_slash_on_reports {
+  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
+    BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
+    FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "stake", SLASH_ON_REPORTS = true).*
 }

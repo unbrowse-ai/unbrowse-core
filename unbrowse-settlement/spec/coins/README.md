@@ -2,13 +2,14 @@
 
 An executable spec of the route-coin contracts (spec §101 and §103), written before the contracts are rebuilt, in
 [Quint](https://github.com/informalsystems/quint) (`@informalsystems/quint` 0.33.1). It has an attacker with three
-identities, and the attacks it tries are the multi-step kind that formula-level proofs miss. Thirteen switches compare
-the choices in one spec, across fourteen modules; `coins_current` is the design. Every invariant is named, and each one
+identities, and the attacks it tries are the multi-step kind that formula-level proofs miss. Sixteen switches compare
+the choices in one spec, across eighteen modules; `coins_current` is the design. Every invariant is named, and each one
 that fails is a finding about the rules, kept as an expected violation. No rule was changed to make anything pass.
 The design follows what Lewis decided on 10 November 2026 ([below](#the-design-of-10-november)); his decisions of
 9 November are kept as a [dated record](#lewiss-decisions-of-9-november).
 
 - [The design of 10 November](#the-design-of-10-november)
+- [Bond, slashing and griefing (11 November)](#bond-slashing-and-griefing-11-november)
 - [Files](#files)
 - [Sources](#sources)
 - [What is modelled](#what-is-modelled)
@@ -156,11 +157,196 @@ against one is a rule against the other. Lewis accepted it as competition on 10 
 `decide.capital-copy-accepted`): nothing in the design stops it. The test keeps its `n_open_` name.
 
 
+## Bond, slashing and griefing (11 November)
+
+The owner asked whether the design should have a bond or slashing, or whether griefing is a problem without one. This
+section answers from the model. `coins_current` is unchanged as a design. It gained one attacker move (`falseFail`,
+below) and a record of each step's holdings for two generic invariants. Four new modules each add one way of
+slashing. Every number below comes from a `*_report` val or a run that can be repeated with the command next to it.
+
+**Recommendation: A, plus three narrow rules (D) that are not slashing.** Keep no bond and no slashing. The only fault
+the chain can prove is a lister's equivocation, and it already pays nothing. Every way of slashing for what users
+actually suffer (a broken route, a lister leaving first) either can't touch the act or lets a rival slash an honest
+route for free. The model does find two griefing holes in A, a lock on another wallet's exit and an unbounded false
+failure. Each is closed by a targeted rule below, not by a bond.
+
+### What the chain can prove
+
+From the papers' protocol spec (`rewrite-from-graph-2026-11-10/protocol/spec/`) and the graph (`unbrowse-graph/nodes/`):
+
+| Fault | Provable on chain? | From what |
+|---|---|---|
+| A lister signs two bodies under one version (equivocation) | yes: two signatures by one key | graph `R6.15` (a), superseded by `fraud.none` |
+| A server or seeder serves bytes other than the listing names | not needed: the client checks the hash, the body is "a failed try of that provider, never paid, never used" | spec R7.19, R2.5, R3.9; servers post no bond (R7.3, `decide.no-server-bond`) |
+| A route returns wrong data, or the site changed | **no**: pass or fail is the payer client's own check, signed into the line as `passed` | R3.17, R3.14 |
+| A signed-in route is wrong | **no**: only a structural hash of the response, and nobody else can re-run it | R3.17, `open.signed-in-route` |
+| A node goes dark | **no**: "Silence cannot be proved, so going dark forfeits nothing" | R7.13 |
+| A payer marks a good fetch failed and keeps the body | **no**: only bounded, by the free-failure cap `f_j ≤ ρ·max(n_j, N)` | R4.20, R4.21, R4.25, `open.fail-keep-body` |
+| Who listed a body first | yes, by posted roots (`correctCredit`): a credit question, not a fault | R2.17, R2.18 |
+
+So a bond or a stake slash can be triggered either by a proof of equivocation, which is narrow and checkable, or by
+failure reports, which the chain takes on trust. The model has both.
+
+### The modules
+
+| Module | Design | `FRAUD_PROOFS` | `BOND` | `SLASH` | `SLASH_ON_REPORTS` |
+|---|---|---|---|---|---|
+| `coins_current` | **A**: no bond, no slashing | off | 0 | none | off |
+| `coins_lister_bond` | **B**: a lister locks 100 UNB units at listing; a proof of equivocation takes it, half to the prover, half burned | on | 100 | bond | off |
+| `coins_stake_slash` | **C**: a proof takes half of every staked and unstaking coin of the entry, half of that to the prover, the rest burned | on | 0 | stake | off |
+| `coins_bond_on_reports` | **B′**: B, and failure reports from two wallets also count as a fault | on | 100 | bond | on |
+| `coins_stake_slash_on_reports` | **C′**: C, and failure reports from two wallets also count as a fault | on | 0 | stake | on |
+
+New moves, in every module: `falseFail` (an attacker's payer keeps a working body and marks the fetch failed, for
+free) and `reportSlash` (a slash on reports, enabled only in B′ and C′). `proveFraud` now names a prover, any wallet.
+A bond of 100 is a third of what L and S start with. The slash shares (half to the prover, half of each stake) are
+round choices; the directions below don't depend on them.
+
+### Step 1: what each harm costs under A, B and C
+
+The equivocation scenario (`equivocation_report`): A1 lists `b1n`, launches it with 300 and stakes it. P, S and U fetch
+it, and a day later ten more lines come. Then A1 equivocates, and the three users' refetches fail. In "exit first",
+A1 unstakes, waits its day and sells everything before equivocating. The proof is submitted by L, an honest wallet
+that doesn't use `b1n`, or by A1's own A2 ("self"). Value is in UNB units at what the coins would sell for now; the
+attacker's net is in USDC units.
+
+| Harm | A (`coins_current`) | B (`coins_lister_bond`) | C (`coins_stake_slash`) | Shown by |
+|---|---|---|---|---|
+| Fees an equivocator collects once it equivocates | 0. Before it, 63 USDC as a staker over 13 lines; users pay 0 for the failed calls | same | same | `g_an_equivocating_lister_earns_nothing_once_it_equivocates` (all five) |
+| Attacker's net, equivocating and staying | 383, the same as serving honestly: equivocation gains nothing | 281 (bond lost); 332 if it proves itself | 176 (half its stake taken); 461 if it proves itself | `equivocation_report.stay`, `.staySelf` |
+| Users (P, S, U) when the lister stays | coins kept, worth 720 | 720 | 396 (−45%) | `equivocation_report.stay` |
+| Exit ahead, then a break (F8): users' coins | all kept; worth 720 → 585 (−19%), the price A1's sale moved | 585: the bond doesn't touch the exit | 318 (−56%): half their coins are burned or paid to the prover | `g_without_slashing_an_exit_ahead_costs_users_only_the_price_its_sale_moves`, `g_a_stake_slash_lets_a_lister_that_left_first_burn_its_users_coins` |
+| Exit ahead: attacker's net | 383 | 281, or 332 self-proving; with no equivocation (just leave and let the route rot) it keeps all 383 and its bond | 383, or **551** self-proving: slashing pays the attacker 168 more than not slashing | `equivocation_report.exit`, `.exitSelf` |
+| One ordinary user (P) after the exit | worth 600 → 486 | 486 | 260 (−57%) | `g_a_stake_slash_takes_from_a_user_half_of_what_its_fetch_bought` |
+| How fast rank drops after equivocation | stays: 1,387,226 → 824,767 (−41%) as the three users' calls fail, and the stayer's stake keeps the rest (F7). Left first: 0 after those three calls | 0 once a proof lands | 0 once a proof lands | `equivocation_report.*.rank*` |
+| Junk listings (every call fails) | explorers pay 0, the lister earns 0, rank 0; listing costs nothing | the same, with 100 UNB locked per listing; junk is never provable, so never slashed | the same as A | `g_junk_costs_its_explorers_nothing` |
+| A server serving wrong bytes | rejected by the client's hash check, never paid (R7.19); nothing on chain | same | same | not a separate move: argued from R7.19 |
+| Fail and keep the body (`falseFail`) | the attacker gets the body for free; only its own stake stops counting; nobody else's holdings or rank change | same | same | `g_false_failures_move_nothing_without_report_slashing`; `witness_never_a_false_fail` |
+| Wash calls | as before: no rank beyond the coins bought, bounty steering capped at 5% (F16) | same | same | `n_a_wash_gets_back_only_its_part_of_the_supply` |
+
+What a bond would have to stop, it can't reach. An equivocator earns nothing from the calls after it equivocates
+(R7.19 and R4.20 make them free), so the bond takes money from an act that doesn't pay. The act that does hurt users,
+selling ahead of a break (F8), isn't provable: the lister needs no equivocation, just to leave. A stake slash makes
+F8 worse. The lister leaves first and loses nothing, the users who stay lose half their coins, and a lister that
+proves its own fault through a second wallet is paid for it.
+
+### Step 2: the griefing slashing creates
+
+| Griefing | Attacker's cost | Damage | Module and evidence |
+|---|---|---|---|
+| A rival's two free false failures slash an honest route (`false_fail_report`) | 0 (it is paid 50 in B′, 114 in C′) | B′: L's bond of 100, and the listing ends (rank 759,795 → 0). C′: 222 of L's, U's and P's coins (half), the listing ends | `g_report_slashing_lets_a_rival_slash_an_honest_route_for_free` on B′, C′. In A, B and C the same false failures change nothing (rank 900,205 stays) |
+| The site changes: an honest route is slashed (`site_change_report`) | nobody's act | B′: L's 100 bond, listing ended. C′: half of L's 97,867 coins, and of every user's | `g_a_site_change_slashes_an_honest_route_only_when_reports_count`. Never provable, so B and C never slash it |
+| Users slashed for a route they only used (C, C′) | the equivocating lister, who left first, pays 0 | each user loses half of what its fetches bought (P: 600 → 260). With `FETCH_STAKES` every payer is a staker, so every user carries the lister's risk | `g_a_stake_slash_takes_from_a_user_half_of_what_its_fetch_bought` |
+| A self-report refunds a slash | — | B: the equivocator gets half its bond back; C: it is paid in its users' coins | `a_fault_proof_never_pays_the_faulty_side` fails on B and C; `no_attacker_profits_from_slashing` fails on C |
+| The bond as an entry cost (`bond_cost_report`) | — | At 300 UNB units L and S can bond one listing and have nothing left to launch with; the attacker can bond 42. At 100, L launches with 200 instead of 300, and its route ranks 16% lower (759,795 against 900,205) | `g_a_bond_rations_listing_by_wealth` |
+| Locking a rival's bond by dispute | 0 per report (free failures) | the bond, for as long as a dispute window lasts | argued, not modelled: B′ slashes at once, with no window. Any window opened by a failure report is opened for free |
+
+The chain can't tell a route that broke, a site that changed and a payer that lied apart. So slashing on what users
+suffer means slashing honest listers whenever a site changes, which is how routes normally die, and whenever a rival
+spends nothing. Slashing on proof alone is safe from rivals, but it guards a fault that earns nothing.
+
+### Step 3: the invariants under A, B, C, B′ and C′
+
+Run on 11 Nov 2026, Quint 0.33.1, as `quint run --main=<module> --invariant=<name> --seed=<seed>
+--max-samples=<samples> --max-steps=<steps> coins.qnt`. A violation (**v**) gives the shortest step bound that found
+it, at 3,000 samples and seed `0x5`: bounds of 6, 10, 15, 20 and 30 were tried in order (6, 8, 10, 12, 15 for A's lock
+row). An ok means no violation in that bound's search, then none at seed `0x1` in 10,000 runs of 25 steps (A's first
+two ok rows) or 3,000 runs of 25 steps (the rest). That is fewer samples than `check.sh`'s default 10,000, to keep
+each run to a few minutes; `check.sh` reruns them at its default size. `all_invariants` holds on all four new modules
+(1,000 samples of 20 steps, seed `0x1`).
+
+| Invariant | A `coins_current` | B `coins_lister_bond` | C `coins_stake_slash` | B′ `coins_bond_on_reports` | C′ `coins_stake_slash_on_reports` |
+|---|---|---|---|---|---|
+| `no_holding_falls_by_anothers_act` | ok (10,000×25) | ok | **v** 30 | **v** 6 | **v** 10 |
+| `no_exit_is_lengthened_by_anothers_act` | **v** 15 | **v** 20 | **v** 20 | **v** 15 | **v** 20 |
+| `no_honest_wallet_is_slashed` | ok (10,000×25) | ok | **v** 30 | **v** 6 | **v** 10 |
+| `slashing_takes_no_more_from_honest_wallets_than_from_the_attacker` | ok | ok | **v** 30 | **v** 6 | **v** 10 |
+| `a_fault_proof_never_pays_the_faulty_side` | ok | **v** 6 | **v** 20 | **v** 6 | **v** 15 |
+| `no_attacker_profits_from_slashing` | ok | ok | **v** 30 | **v** 6 | **v** 10 |
+
+Only A keeps every holding with its holder. B keeps honest wallets whole, but its proof pays the faulty side. B′, C
+and C′ break all of it. The lock row fails everywhere: it is the bounty grant of step 4, and no slashing design
+touches it.
+
+The shortest counterexamples:
+
+Ticks, feedback, swaps, picks and trades that don't matter are left out; the full traces come from the same command
+with `--out-itf=<file>`.
+
+- **B, `a_fault_proof_never_pays_the_faulty_side`, 6 steps:** A1 lists `b1n` (bonding 100), equivocates, and A1 itself
+  submits the proof, taking 50 of its own 100 back. An equivocation costs half the bond.
+- **B′, `no_holding_falls_by_anothers_act`, `no_honest_wallet_is_slashed`, the griefing ratio and
+  `no_attacker_profits_from_slashing`, 6 steps** (its `a_fault_proof_never_pays_the_faulty_side` is B's self-proof): A2 and A1 each mark a fetch
+  of S's working `b3` failed (free), and A2 reports: S's bond of 100 is taken, 50 of it to A2, and S's listing ends.
+- **C, `no_honest_wallet_is_slashed` and three more, 30 steps:** A3 lists `b1n`, equivocates and launches it, and
+  honest wallets come to hold staked `b1n` coins. A1's proof takes half of their stake and pays A1 half of what it
+  takes.
+- **C′, the same, 10 steps:** A3 and A2 mark S's working `b3` failed, S launches `b3`, and A2 reports: half of S's
+  staked coins are taken, a share of them to A2.
+- **A, `no_exit_is_lengthened_by_anothers_act`, 15 steps (and 11 at seed `0x5`, 3,000×30, before the bound search):**
+  S launches `b3` and stakes it with an hour's exit; L posts a bounty for r3, fetches `b3` and confirms it. Half the
+  bounty's coins are staked for S with a day's delay, so S's next unstake waits a day. The same path reaches B, C, B′
+  and C′.
+
+Witnesses (all reached, 10,000 samples of 30 steps, seed `0x5`): `witness_never_a_slash` and
+`witness_never_an_attacker_slashed` on B, `witness_never_a_slash` on C, `witness_never_a_report_slash` on B′ and C′,
+`witness_never_a_false_fail` on A. `witness_never_a_slash` holds on A, as it should (3,000 samples of 30 steps, seed
+`0x7`). So the slashing invariants that hold on A hold because no slash exists there, and the witnesses show the
+slashing paths are reached where they do exist.
+
+### Step 4: griefing in A that has nothing to do with slashing
+
+| Griefing | Cost | Damage | Closed by |
+|---|---|---|---|
+| **A grant lengthens another wallet's exit** (`no_exit_is_lengthened_by_anothers_act` fails on A in 15 steps; `lock_report`, `g_a_dust_bounty_lengthens_a_listers_exit`). L stakes with an hour's exit. A1 posts a bounty of 2 UNB units for r1, pays one line on b1 and confirms it. Half the bounty's coins are staked for L with a day's delay, and an unstake waits for the longest delay in the position | 2 UNB units and one line of 100 USDC units, which buys A1 coins worth 62 back | L's whole stake waits a day instead of an hour (24×), repeatable with each grant. An honest bounty does the same by accident | **contract**: each lot unlocks after its own delay, and coins staked for a wallet by anyone else (a bounty) go into their own lot that never lengthens the holder's existing exit |
+| **Free failure, body kept** (`falseFail`) | 0 per line inside the cap | the route's 65% and the site's 30% of each line it didn't pay. Nobody's holdings fall (`no_holding_falls_by_anothers_act` holds on A) | **contract**: the free-failure cap R4.20 (`failFree`) must be built. The model doesn't count it, so the bound is the spec's `f_j·p ≤ ρ·max(n_j, N)·p`, not a model result |
+| **A pump that blocks a release by use** (`settle_pump_report`, `g_a_pump_that_blocks_a_release_costs_more_than_it_denies`). A1 buys 8,000 of b1 just before the bounty settles, so the limit order doesn't fill, then sells | 144 UNB units in fees and price impact | L's grant of 5 UNB units; the poster gets its 3,000 back | nothing needed: the cost is about 29 times the damage |
+| A server serving wrong bytes, if the client counted it as the route failing | 0 | the user's stake would stop counting, lowering the rank | **client**: a body that fails the hash check is a failed try of that provider (R7.19), never a failed call of the route; it must not touch `latestPassed`. Not a separate move in the model |
+| Junk crowding the exploration share | a listing is free | a fix's share of the 5% exploration share falls as junk entries are added; nobody pays for junk | **client**: explore uniformly at random among unranked entries (the model takes the first in set order) |
+| Lots growing without bound (each fetch and each grant adds a lot) | a line per lot | gas on the holder's unstake | **contract**: merge lots with the same delay and earning epoch |
+
+The other griefing paths named in the task: blocking graduation, filling a limit order with dust, and wash steering
+beyond F16. None of them shows up in the generic quantity invariant. `no_holding_falls_by_anothers_act` holds on A at
+10,000 samples of 25 steps: no step one wallet takes lowers what an honest other wallet holds. Prices still move, as
+they should.
+
+### What the contracts must and must not implement
+
+1. **No bond at listing, no slashing of bonds or staked coins, no fraud court** (`fraud.none`, `bond.none` stand).
+2. **No function takes coins, UNB or USDC from a wallet except at that wallet's own call.** This is
+   `no_holding_falls_by_anothers_act`, and it holds only in A.
+3. **A failure report (`noteFailed`) changes only the reporter's own counted-stake flag on that entry.** Never anyone
+   else's stake, never a bond, never the listing.
+4. **No reward for submitting any report or proof.**
+5. **Each stake lot unlocks after its own exit delay.** Coins staked for a wallet by another (a bounty's grant) go into
+   their own lot and never lengthen the delay of what the holder already staked. Merge lots with the same delay and
+   earning epoch.
+6. **Build the free-failure cap** (R4.20, `failFree`): it is the only bound on fail-and-keep-the-body.
+7. **If `open.coin-fraud` keeps a proof of equivocation**, its only effect may be ending the listing (rank 0), checked
+   as two signatures by the lister's key on the same route and version, with no payout and no slash. In the model it
+   takes rank to 0 at once instead of as users' calls fail, and it changes no other result. It is optional.
+
+### What the model can't say
+
+- **Simulation, not proof.** Bounded random runs and fixed scenarios; a "holds" is "no sampled run broke it".
+- **Coarse integers.** A bond of 100 is a third of a small lister's UNB, and one fetch is about a fifth of a launch. The
+  directions stand; the sizes are the model's.
+- **The free-failure cap isn't counted**, so `falseFail` is unbounded in the model and bounded in the spec.
+- **No dispute window, no bond withdrawal, no delisting.** B′ slashes at once. Locking a rival's bond by dispute and an
+  insider withdrawing its bond ahead of a break are argued, not run.
+- **Servers aren't told apart by bytes.** A seeder serving wrong bytes isn't a move. It rests on R7.19 and the client
+  rule above.
+- **One junk body per route** (`b1n`), and exploration takes the first unranked entry, so junk at scale is argued from
+  the exploration share, not measured.
+- **What would settle the open part:** a model with a dispute window and bond withdrawal, and the free-failure cap
+  counted, to price B′ against an insider who leaves ahead of a break.
+
+
 ## Files
 
 | File | What |
 |---|---|
-| [`coins.qnt`](coins.qnt) | module `coins`: the coins, their curves and pools, UNB's swap pool, staking, checks, paid calls and the fetch that buys, bounties, the rank and the pick, the attacker's moves, every invariant, the `witness_never_*` reachability witnesses, and 42 `run` scenario tests (21 written for `coins_before`, 21 `n_` tests for `coins_current`), most with a `*_report` val that holds their numbers. Thirteen `const` switches, and fourteen modules at the end that set them ([Switches](#switches)) |
+| [`coins.qnt`](coins.qnt) | module `coins`: the coins, their curves and pools, UNB's swap pool, staking, checks, paid calls and the fetch that buys, bounties, the rank and the pick, the attacker's moves, every invariant, the `witness_never_*` reachability witnesses, and 54 `run` scenario tests (21 written for `coins_before`, 21 `n_` tests for `coins_current`, 12 `g_` tests of 11 Nov for bond, slashing and griefing), most with a `*_report` val that holds their numbers. Sixteen `const` switches, and eighteen modules at the end that set them ([Switches](#switches), [the modules of 11 Nov](#the-modules)) |
 | [`check.sh`](check.sh) | runs every result in [Results](#results) with its seed and prints one line each; exits non-zero on any unexpected result |
 | [`traces.sh`](traces.sh), [`itf-to-steps.mjs`](itf-to-steps.mjs) | write the trace fixtures under `test/coins/fixtures/quint/` that a Foundry replay will run. Last committed on 10 Nov 2026 at 16:05, before the fetch paid stakers, before UNB's swap pool and before the 65/30/5 split: they are stale |
 | [`violations.sh`](violations.sh), [`violations/`](violations) | the shortest counterexample the simulator finds for each open finding, in the same step format plus a `broken` field. The eight files were written on 10 Nov 2026 at about 14:35, before the second round: they are stale |
@@ -267,7 +453,8 @@ unit.
 entry it approves; exact and near copies; wash trades and wash calls; moving coins and UNB between its wallets;
 `qualify`, a paid record of 10 lines over 3 routes in one batch; Sybil feedback; buying and staking a rival's coin;
 pumping a coin's price; buying inside the snipe window; `scheduleBreak` and then selling or unstaking before the break;
-`equivocate`, serving bytes other than its listing names; launching ahead of a bounty; and seeding without holding.
+`equivocate`, serving bytes other than its listing names; `falseFail`, keeping a working body and marking the fetch
+failed (11 Nov); launching ahead of a bounty; and seeding without holding.
 
 **Abstracted away:**
 
@@ -304,6 +491,9 @@ minutes.
 | `coins_weighted_small` | · | · | · | · | · | 10 | · | · | · | · | · | · | off |
 | `coins_before` | · | · | · | · | · | · | off | off | off | off | off | 4,320 | off |
 | `coins_before_small` | · | · | · | · | · | 10 | off | off | off | off | off | 4,320 | off |
+
+The four modules of 11 November that add a bond or slashing (`BOND`, `SLASH`, `SLASH_ON_REPORTS`; off everywhere
+above) are in [their own table](#the-modules).
 
 What each switch stands for:
 
