@@ -297,11 +297,14 @@ where
     let raw = alloy::eips::eip2718::Encodable2718::encoded_2718(&signed);
     if let Err(e) = call.provider.send_raw_transaction(&raw).await {
         let e = e.to_string();
-        // A write the RPC turned away was never sent, unless it says it holds the nonce: then it may be.
+        // Turned away, by the RPC's word: the signed bytes have left the node all the same, and an RPC that says it
+        // refused them may have passed them on, so the write's most stays in the day's count (`Spend`), as a write's
+        // cost is never given back on an RPC's word. Unless the RPC says it holds the nonce, the caller may try again.
         if !crate::inflight::holds_nonce(&e) {
-            spend.release();
+            drop(spend);
             return Err(not_sent(what, e));
         }
+        // It says it holds the nonce: this write may be the one that took it, and is waited for as any other.
     }
     // A note that can't be kept only leaves a kept write waiting longer: the write is out either way.
     let _ = crate::inflight::note_nonce(payer, nonce, ours);
