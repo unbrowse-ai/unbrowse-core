@@ -90,6 +90,9 @@ pub struct RouteClient {
     /// Signs the site in again in its browser, handing back the session that earned: tried before a re-walk when an
     /// answer says the session is gone, since a walk signed out can only learn the signed-out page.
     sign_in: Option<SignIn>,
+    /// The profile a route that came from another node walks in, when the owner lets it open the browser: made for this
+    /// client alone, empty, and removed with it. Never the site's own profile, where the owner is signed in.
+    scratch_profile: Option<ScratchProfile>,
     /// The wire a test's call goes over, in place of the node's: a fake site.
     #[cfg(test)]
     wire: Option<fn() -> Box<dyn Fetch>>,
@@ -100,7 +103,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, #[cfg(test)] wire: None }
+        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, #[cfg(test)] wire: None }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -119,6 +122,7 @@ impl RouteClient {
         self.egress = egress;
         if egress == crate::egress::Egress::Foreign {
             self.browser = None;
+            self.cdp = None;
         }
         self
     }
@@ -144,12 +148,29 @@ impl RouteClient {
     /// site never runs in a profile kept for another. The profile is the node's own (`UNBROWSE_HOME/profiles/<host>`,
     /// the folder a walk opens): a home under another name (`$HOME/.unbrowse`) is the owner's node's, and a scratch
     /// node that healed there would read and write the owner's profile for the site.
+    ///
+    /// A route that came from another node never walks there: the site's profile is where the owner is signed in, and
+    /// its root is a page someone else named. It walks in a profile of its own, empty and thrown away with the client
+    /// ([`RouteClient::scratch_profile`]).
     fn walk_in_the_roots_profile(&mut self) {
         let host = self.root.as_deref().and_then(|r| url::Url::parse(r).ok()).and_then(|u| u.host_str().map(String::from));
+        let scratch = self.scratch_profile.as_ref().map(|p| p.0.clone());
         if let (Some(b), Some(host)) = (self.browser.as_mut(), host) {
-            b.profile = Some(unbrowse_files::private::home().join("profiles").join(&host).to_string_lossy().into_owned());
+            b.profile = Some(match scratch {
+                Some(dir) => dir.to_string_lossy().into_owned(),
+                None => unbrowse_files::private::home().join("profiles").join(&host).to_string_lossy().into_owned(),
+            });
             b._host = host;
         }
+    }
+
+    /// A profile for this client alone, in the node's own folder (its owner's alone, 0700), empty: where a route that
+    /// came from another node walks. None when it can't be made, and then no browser opens for the route.
+    fn fresh_profile(own: &str) -> Option<ScratchProfile> {
+        let dir = unbrowse_files::private::home().join("scratch-profiles").join(own);
+        let _ = std::fs::remove_dir_all(&dir);
+        unbrowse_files::private::dir_at(&dir).ok()?;
+        Some(ScratchProfile(dir))
     }
 
     /// Persists minted session values under `dir`, one JSON file per host, loaded
@@ -214,6 +235,20 @@ impl RouteClient {
         // heal never reads another's walk as its sighting.
         static CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let own = format!("route-client-{}-{}", std::process::id(), CLIENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        // Someone else's route walks in an empty profile of its own, and never in a browser already running: that one is
+        // the owner's, signed in.
+        let foreign = self.egress == crate::egress::Egress::Foreign;
+        if foreign {
+            self.cdp = None;
+            self.scratch_profile = Self::fresh_profile(&own);
+            if self.scratch_profile.is_none() {
+                return self;
+            }
+        }
+        let profile = match &self.scratch_profile {
+            Some(dir) => dir.0.to_string_lossy().into_owned(),
+            None => unbrowse_files::private::home().join("profiles").join(host.as_deref().unwrap_or("site")).to_string_lossy().into_owned(),
+        };
         self.browser = host.map(|host| BrowserMint {
             try_controls: false,
             frames: self.frames.clone(),
@@ -223,7 +258,7 @@ impl RouteClient {
             user_agent: Some("unbrowse-node/0.1.0".to_string()),
             capture_dir: std::env::temp_dir().join(format!("{own}-capture")),
             session: own,
-            profile: Some(unbrowse_files::private::home().join("profiles").join(&host).to_string_lossy().into_owned()),
+            profile: Some(profile),
             _host: host,
         });
         self.walk_in_the_roots_profile();
@@ -232,7 +267,10 @@ impl RouteClient {
 
     /// Walks in a browser already running, at its DevTools address, rather than launching one: the site's profile
     /// can only be open in one browser at a time.
+    ///
+    /// A route that came from another node never does: the running browser is the owner's.
     pub fn with_cdp(mut self, endpoint: Option<String>) -> Self {
+        let endpoint = endpoint.filter(|_| self.egress == crate::egress::Egress::Own);
         self.cdp = endpoint.clone();
         if let Some(b) = self.browser.as_mut() {
             b.cdp_endpoint = endpoint;
@@ -856,6 +894,15 @@ impl RouteClient {
             }
         });
         (answer, ledger)
+    }
+}
+
+/// A throwaway profile, removed with whatever holds it.
+struct ScratchProfile(PathBuf);
+
+impl Drop for ScratchProfile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -2400,6 +2447,33 @@ mod tests {
         let allowed = client_on_a_page().with_egress(crate::egress::Egress::Foreign).with_shared_mint(true).with_browser("/bin/true");
         assert!(allowed.browser.is_some());
         assert!(allowed.on_the_routes_site("https://shop.example/x"));
+    }
+
+    /// A heal of a route that came from another node walks a page someone else named, so it never walks in the site's
+    /// own profile, where the owner is signed in, nor in a browser the owner already has running: it walks in an empty
+    /// profile of its own, private to the owner, gone with the client. The node's own route still heals in the site's
+    /// profile and the running browser, whatever order the client was built in.
+    #[test]
+    fn a_strangers_heal_never_opens_the_owners_profile() {
+        let owners = unbrowse_files::private::home().join("profiles").join("shop.example").to_string_lossy().into_owned();
+        let cdp = || Some("ws://127.0.0.1:9222/devtools/browser/owners".to_string());
+        let foreign = |c: RouteClient| c.with_egress(crate::egress::Egress::Foreign).with_shared_mint(true);
+        for client in [
+            foreign(client_on_a_page()).with_browser("/bin/true").with_cdp(cdp()).with_root("https://shop.example/", "GET", "list"),
+            foreign(client_on_a_page()).with_cdp(cdp()).with_root("https://shop.example/", "GET", "list").with_browser("/bin/true"),
+        ] {
+            let b = client.browser.as_ref().expect("the owner lets it open a browser");
+            let profile = b.profile.clone().unwrap_or_default();
+            assert_ne!(profile, owners, "never the site's own profile");
+            assert!(std::path::Path::new(&profile).is_dir() && std::fs::read_dir(&profile).unwrap().next().is_none(), "an empty profile of its own: {profile}");
+            assert_eq!(b.cdp_endpoint, None, "never the browser the owner has running");
+            drop(client);
+            assert!(!std::path::Path::new(&profile).exists(), "thrown away with the client");
+        }
+        let own = client_on_a_page().with_browser("/bin/true").with_cdp(cdp()).with_root("https://shop.example/", "GET", "list");
+        let b = own.browser.as_ref().unwrap();
+        assert_eq!(b.profile.as_deref(), Some(owners.as_str()), "the node's own route heals in the site's profile");
+        assert_eq!(b.cdp_endpoint, cdp());
     }
 
     /// A session that went stale is re-minted browserless: the route's page is fetched once over the call's own
