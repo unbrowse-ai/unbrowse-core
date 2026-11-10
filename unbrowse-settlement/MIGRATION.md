@@ -211,3 +211,7 @@ the owner may change, which is a new deployment.
   floor's `ρ·N` (5) free failures, one more is free only while the free failures' value stays within `FAIL_VALUE_BPS`
   (1,000) of that paid value; otherwise it pays, and isn't counted as `charged`. `Tally` gained `paidValue`,
   `freeValue` and `freed`. The views (`failFree`, `chargeableFailures`, `countsOf`) and their ABI are unchanged.
+- **Only the poster reopens (R8.5, R8.28).** `Bounties.reopen` reverts `NotPoster` unless its caller is the stake's
+  poster. Anyone could reopen before: a builder could delist its entry, reopen a stake its poster thought settled,
+  report from a second wallet and wait out `RESPOND_WINDOW` to `burnSilent` the poster's whole stake. The node never
+  called `reopen`; nothing on it changes.

@@ -236,6 +236,12 @@ abstract contract BountiesBase is Test {
         return LeanSettlement.Line(l.index, l.entryId, l.amount, l.passed, l.holders, l.bounty);
     }
 
+    /// Stake `id`'s poster reopens it (R8.5): only the poster may.
+    function _reopen(uint256 id) internal {
+        vm.prank(_posterOf[id] == address(0) ? poster : _posterOf[id]);
+        b.reopen(id);
+    }
+
     /// Stake `id`'s poster releases it on report `rid` by its named call to `entry`.
     function _release(uint256 id, uint256 rid, bytes32 entry) internal {
         address who = _posterOf[id] == address(0) ? poster : _posterOf[id];
@@ -756,7 +762,7 @@ contract BountiesTest is BountiesBase {
         _release(id, rid, ENTRY_A);
         assertEq(_staked(ROUTE_A, poster), 5 * K);
         vm.expectRevert(Bounties.NotFailed.selector);
-        b.reopen(id);
+        _reopen(id);
 
         _warp(1);
         vm.prank(builder);
@@ -764,7 +770,7 @@ contract BountiesTest is BountiesBase {
         assertEq(uint8(b.failureOf(id)), uint8(Bounties.Failure.Dark));
         uint256 posterBond = _filled(poster);
         uint256 heldBefore = b.held();
-        b.reopen(id);
+        _reopen(id);
         assertEq(_staked(ROUTE_A, poster), 0, "off the failed route");
         assertEq(st.assigned(poster), 0, "uncooled: nothing left cooling on it");
         assertEq(_filled(poster), posterBond - 5 * K, "out of the poster's bond");
@@ -824,7 +830,7 @@ contract BountiesTest is BountiesBase {
                 Bounties.Bounty memory last = b.bountyOf(id);
                 vm.prank(last.builder);
                 s.delistEntry(last.entry);
-                b.reopen(id);
+                _reopen(id);
                 assertEq(b.bountyOf(id).amount, rows[i][0] * 1 ether, "stake");
                 assertEq(_staked(failed, poster), 0);
             }
@@ -850,7 +856,7 @@ contract BountiesTest is BountiesBase {
         st.unstakeFrom(ROUTE_A, 2 * K);
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
-        b.reopen(id);
+        _reopen(id);
         assertEq(b.bountyOf(id).amount, 3 * K, "only the bounty stake still on the route comes back");
         uint256 rid2 = _report(builder2, id, ENTRY_B);
         _release(id, rid2, ENTRY_B);
@@ -866,11 +872,11 @@ contract BountiesTest is BountiesBase {
         st.unstakeFrom(ROUTE_A, 5 * K);
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
-        b.reopen(id);
+        _reopen(id);
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Withdrawn));
         assertEq(b.openOn(intent), 0);
         vm.expectRevert(Bounties.NotFailed.selector);
-        b.reopen(id);
+        _reopen(id);
     }
 
     /// A reopened stake is a bounty stake again: a new report on it the poster leaves unanswered burns what remains
@@ -882,7 +888,7 @@ contract BountiesTest is BountiesBase {
         _release(id, rid, ENTRY_A);
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
-        b.reopen(id);
+        _reopen(id);
         _warp(b.RESPOND_WINDOW() + 1);
         vm.expectRevert(Bounties.Answered.selector);
         b.burnSilent(old); // void by the reopen
@@ -902,7 +908,7 @@ contract BountiesTest is BountiesBase {
         st.forfeitLeak(builder, ROUTE_A, ENTRY_A);
         // The forfeit also makes it leave, so its entry reads dark first.
         assertTrue(b.failureOf(id) != Bounties.Failure.None);
-        b.reopen(id);
+        _reopen(id);
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
     }
 

@@ -36,7 +36,8 @@ import {Breaks} from "./Breaks.sol";
 ///         earning and leaving (`unstakeFrom`) like any stake; a fraud proof burns none of it (R8.30).
 ///
 ///         If the released route fails (its entry goes dark or moves to an earlier lister, a leak proof takes it down,
-///         or its builder is convicted), anyone may `reopen` the stake: the poster's bounty stake still on that route
+///         or its builder is convicted), its poster may `reopen` the stake (only the poster: an open stake owes answers,
+///         and silence burns it): the poster's bounty stake still on that route
 ///         comes off it, uncooled, back here as an open bounty stake on the same intent (R8.5). The failed (builder,
 ///         route) pair is never released on that stake again, and every report filed on it before the reopen is void,
 ///         so the next release needs a new report and a new named call. It is a release under R8.9 of what remains.
@@ -468,7 +469,11 @@ contract Bounties is ReentrancyGuard {
         return Failure.None;
     }
 
-    /// @notice Reopens released stake `id` because its route failed (`failureOf`). Anyone may. The poster's bounty stake
+    /// @notice Reopens released stake `id` because its route failed (`failureOf`). Only its poster may: an open stake owes
+    ///         answers to every report filed on it within `RESPOND_WINDOW`, and silence burns it (`burnSilent`), so a
+    ///         stake is opened only by the poster who will answer for it. Opened by anyone, a builder could delist its
+    ///         entry, reopen the stake the poster thought settled, report from a second wallet and wait out the window
+    ///         to burn the poster's whole stake. The poster's bounty stake
     ///         still on the failed route comes off it, out of the poster's bond, back here as an open bounty stake on the
     ///         same intent (R8.5). The failed (builder, route) pair is barred on this stake for good, and every report
     ///         filed on it so far is void: the next release needs a new report and a new named call, and is paid from
@@ -477,9 +482,10 @@ contract Bounties is ReentrancyGuard {
     ///         poster's and comes back on the route once judged (R8.30), so `reopen` reverts until then: reading it as
     ///         taken off would close a live bounty, and anyone could do that with `register` and this.
     function reopen(uint256 id) external nonReentrant {
+        Bounty storage d = _bounty[id];
+        if (d.poster != msg.sender) revert NotPoster();
         Failure why = failureOf(id);
         if (why == Failure.None) revert NotFailed();
-        Bounty storage d = _bounty[id];
         _failed[id][keccak256(abi.encode(d.builder, d.route))] = true;
         uint256 back = settlement.bounty(d.poster, 0, d.route, 0, false);
         if (settlement.stakes().bountyStakeOf(d.route, d.poster) != 0) revert Frozen();

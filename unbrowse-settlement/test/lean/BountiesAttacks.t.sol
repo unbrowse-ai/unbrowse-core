@@ -47,6 +47,30 @@ contract BountiesAttacksTest is BountiesBase {
         );
     }
 
+    /// A released stake is reopened only by its poster. Otherwise its builder could delist the entry, reopen the stake,
+    /// report from a second wallet and wait out the respond window to burn the whole stake while the poster thought it
+    /// settled. Here nobody else can reopen it, so no report can be filed on it and silence burns nothing.
+    function test_only_the_poster_reopens_a_released_stake() public {
+        uint256 id = _post(poster, 10 * K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
+        vm.prank(builder);
+        s.delistEntry(ENTRY_A);
+        assertTrue(b.failureOf(id) != Bounties.Failure.None, "the route failed");
+        vm.prank(builder);
+        vm.expectRevert(Bounties.NotPoster.selector);
+        b.reopen(id);
+        vm.expectRevert(Bounties.NotPoster.selector);
+        b.reopen(id);
+        vm.prank(builder2);
+        vm.expectRevert(Bounties.NotOpen.selector);
+        b.report(id, ENTRY_B);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released), "it stays released");
+        assertEq(_staked(ROUTE_A, poster), 5 * K, "and staked where the poster put it");
+        _reopen(id);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open), "the poster may");
+    }
+
     /// A builder that once signed for the poster as its agent key is the poster's party for good: revoking the key before
     /// the named call doesn't turn the poster's own UNB into earned stake. Its part weighs one to one.
     function test_a_revoked_key_of_the_poster_still_builds_at_par() public {
@@ -91,7 +115,7 @@ contract BountiesAttacksTest is BountiesBase {
         assertEq(st.bountyStakeOf(ROUTE_A, poster), 0, "the convicted generation's bounty stake is gone");
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
-        b.reopen(id);
+        _reopen(id);
         assertEq(_staked(ROUTE_A, poster), 2 * K, "the new stake stays on the route");
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Withdrawn), "nothing came back");
     }
@@ -176,7 +200,7 @@ contract BountiesAttacksTest is BountiesBase {
         _release(id, rid, ENTRY_A);
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
-        b.reopen(id);
+        _reopen(id);
         vm.prank(builder);
         s.relistEntry(ENTRY_A);
         _warp(1);

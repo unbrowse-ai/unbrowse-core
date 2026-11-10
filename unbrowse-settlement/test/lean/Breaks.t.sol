@@ -543,7 +543,7 @@ contract BreaksTest is BountiesBase {
         // The repair goes dark; the stake reopens and a new builder's entry is released.
         vm.prank(builder2);
         s.delistEntry(ENTRY_B);
-        b.reopen(id);
+        _reopen(id);
         bytes32 entryC = _id("entry-c");
         _list(builder, entryC, DOMAIN_B);
         _release(id, _report(builder, id, entryC), entryC);
