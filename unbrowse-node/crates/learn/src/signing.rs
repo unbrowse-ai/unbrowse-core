@@ -158,8 +158,7 @@ fn page_document<'a>(trace: &'a Trace, origin: &str) -> Option<&'a str> {
         .exchanges
         .iter()
         .rev()
-        .filter(|e| e.is_main_document() && (origin.is_empty() || e.url.origin().ascii_serialization() == origin))
-        .next()
+        .find(|e| e.is_main_document() && (origin.is_empty() || e.url.origin().ascii_serialization() == origin))
         .or_else(|| trace.exchanges.iter().rev().find(|e| e.is_main_document()))
         .and_then(|e| e.response_body.as_deref())
 }
