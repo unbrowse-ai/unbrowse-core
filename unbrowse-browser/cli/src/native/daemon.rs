@@ -7,7 +7,7 @@ use std::process;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::signal;
 use tokio::sync::{Notify, RwLock};
 
@@ -593,6 +593,10 @@ fn spawn_background_tick_if_idle(
     true
 }
 
+/// The longest command line a keyed door (the Windows loopback port) reads before it checks the line's key. A command
+/// carries a page's HTML or a file's path at most; nothing an owner sends comes near it.
+const PRE_KEY_LINE_LIMIT: u64 = 64 * 1024 * 1024;
+
 async fn handle_connection<S>(
     stream: S,
     state: std::sync::Arc<tokio::sync::Mutex<DaemonState>>,
@@ -610,7 +614,19 @@ async fn handle_connection<S>(
 
     loop {
         line.clear();
-        match buf_reader.read_line(&mut line).await {
+        // A door anyone on the machine can reach (a key's) reads a bounded line before the key is checked, so a caller
+        // without it can't make the daemon hold an endless one.
+        let read = if door_key.is_some() {
+            let mut bounded = (&mut buf_reader).take(PRE_KEY_LINE_LIMIT);
+            let got = bounded.read_line(&mut line).await;
+            if matches!(got, Ok(n) if n as u64 == PRE_KEY_LINE_LIMIT && !line.ends_with('\n')) {
+                break;
+            }
+            got
+        } else {
+            buf_reader.read_line(&mut line).await
+        };
+        match read {
             Ok(0) => break,
             Ok(_) => {
                 let trimmed = line.trim();
@@ -624,6 +640,8 @@ async fn handle_connection<S>(
 
                 let mut cmd: Value = match serde_json::from_str(trimmed) {
                     Ok(v) => v,
+                    // At a keyed door, a line that isn't a command is answered with nothing: no conversation before the key.
+                    Err(_) if door_key.is_some() => break,
                     Err(e) => {
                         let err = serde_json::json!({
                             "success": false,
@@ -989,6 +1007,25 @@ mod tests {
         assert_eq!(get_port_for_session("my-session"), 63105);
         assert_eq!(get_port_for_session("work"), 51184);
         assert_eq!(get_port_for_session(""), 49152);
+    }
+
+    /// A keyed door (Windows' loopback port) answers a caller without its key nothing: a line that isn't a command, or
+    /// one without the key, ends the connection, and a line longer than any command is never held whole.
+    #[tokio::test]
+    async fn a_keyed_door_talks_to_no_one_before_the_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(DaemonState::new()));
+        let while_busy = state.lock().await.while_busy.clone();
+        for line in ["not json\n".to_string(), "{\"id\":\"1\",\"action\":\"url\"}\n".to_string()] {
+            let (mut ours, theirs) = tokio::io::duplex(1 << 16);
+            let conn = tokio::spawn(handle_connection(theirs, state.clone(), while_busy.clone(), Arc::new(IdleActivity::new()), None, Arc::new(Notify::new()), Some(Arc::from("k"))));
+            ours.write_all(line.as_bytes()).await.unwrap();
+            let mut said = String::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), ours.read_to_string(&mut said)).await;
+            assert!(!said.contains("Invalid JSON") && !said.contains("\"success\":true"), "{line}: {said}");
+            tokio::time::timeout(Duration::from_secs(5), conn).await.unwrap().unwrap();
+        }
+        assert!(PRE_KEY_LINE_LIMIT >= 1 << 20);
     }
 
     #[test]
