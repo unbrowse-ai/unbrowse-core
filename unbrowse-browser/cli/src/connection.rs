@@ -477,6 +477,25 @@ fn get_port_path(session: &str) -> PathBuf {
     get_socket_dir().join(format!("{}.port", session))
 }
 
+/// A command as the session's daemon takes it. On Windows its door is a loopback port anyone on the machine can reach,
+/// so it takes a command only with the key it wrote, owner-only, beside its port file. A Unix socket is the owner's
+/// already, by its folder and its mode.
+pub fn for_the_door(cmd: &Value, session: &str) -> Value {
+    #[cfg(windows)]
+    {
+        let mut cmd = cmd.clone();
+        if let Some(key) = crate::owner_only::read_key(&get_socket_dir().join(format!("{}.key", session))) {
+            cmd[crate::owner_only::DOOR_KEY_FIELD] = json!(key);
+        }
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = session;
+        cmd.clone()
+    }
+}
+
 #[cfg(windows)]
 fn port_identity_for_session(session: &str) -> String {
     if let Ok(namespace) = env::var("AGENT_BROWSER_NAMESPACE") {
@@ -1302,7 +1321,7 @@ fn has_os_error(error: &str, code: u32) -> bool {
 pub(crate) use agent_browser_core::connection::read_timeout_for;
 
 fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> {
-    let mut json_str = serde_json::to_string(cmd).map_err(|e| SendError::NotSent(e.to_string()))?;
+    let mut json_str = serde_json::to_string(&for_the_door(cmd, session)).map_err(|e| SendError::NotSent(e.to_string()))?;
     json_str.push('\n');
 
     let stream = connect(session).map_err(SendError::NotSent)?;

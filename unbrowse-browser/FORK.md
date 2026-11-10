@@ -298,6 +298,10 @@ Measured on Chrome 155: a browser driven over a pipe tells pages `navigator.webd
 
 The cost: Chrome closes when its pipe does, so a browser lives as long as the process that launched it. The reattach below still finds a live launcher's browser, but a daemon that crashes or is killed takes its browser with it. A launcher that leaves on purpose (`close`, the idle timeout, SIGINT/SIGTERM/SIGHUP) while another daemon still holds a place on its runtime Chrome doesn't close it under that daemon: it removes its socket and files, so a new command starts a new daemon (which reattaches), and the process stays, serving the browser, until the last other daemon has gone; then it closes the browser as anyone last out would (`ChromeProcess::serve_while_others_remain`, `serve_kept_browsers`). The launcher stays the owner; the others only detach. A second signal ends it at once. Clients that hold no place (a node's walk or picture) are not counted.
 
+## A daemon takes commands only from its owner (`cli/src/owner_only.rs`)
+
+On Unix the daemon's door is a socket made 0600 in a socket folder the daemon narrows to 0700. On Windows the door is a loopback port anyone on the machine can reach, so the daemon writes a 256-bit key to `<session>.key` beside its `.port` file (a protected DACL naming only the current user) and refuses, and hangs up on, any command that doesn't carry it as `doorKey`, compared in constant time and taken off before the command runs. The CLI and the node add it. The capture logs, which hold the traffic of signed-in sessions, are 0600 in a folder narrowed to 0700.
+
 ## Fixed runtime dir and daemon-crash reattach
 
 Since the debugger moved to a pipe (above), a Chrome closes with the process that launched it, so what follows holds only while that process lives.

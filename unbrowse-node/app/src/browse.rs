@@ -1790,6 +1790,10 @@ fn send_now(site: &str, mut cmd: serde_json::Value, wait: std::time::Duration) -
     #[cfg(windows)]
     let mut stream = {
         let port: u16 = std::fs::read_to_string(door(site)).ok().and_then(|p| p.trim().parse().ok()).ok_or_else(not_running)?;
+        // A loopback port is anyone's on the machine: the browser's daemon takes a command only with the key it wrote,
+        // owner-only, beside its port file.
+        let key = std::fs::read_to_string(door(site).with_extension("key")).map_err(|_| not_running())?;
+        cmd["doorKey"] = serde_json::json!(key.trim());
         std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|_| not_running())?
     };
     let _ = stream.set_read_timeout(Some(wait));
