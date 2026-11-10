@@ -120,6 +120,6 @@ tests() { # main match count
   printf '%-20s %-56s %-16s %4ss%s\n' "$1" "quint test ($3 scenarios)" "${passing:-0} passing" "$(( $(date +%s) - t0 ))" "$mark"
 }
 for m in coins_before coins_before_small; do tests "$m" "$TESTS" 21; done
-for m in coins_current coins_small_net coins_weighted coins_bounty_dev_buy coins_all_buy; do tests "$m" '^n_' 17; done
+for m in coins_current coins_small_net coins_weighted coins_bounty_dev_buy coins_all_buy; do tests "$m" '^n_' 20; done
 
 exit $bad

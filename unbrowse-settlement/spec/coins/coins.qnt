@@ -2031,6 +2031,66 @@ module coins {
   run n_a_majority_holder_buys_rank_and_nothing_else = init.expect(
     NO_WEIGHT implies (whale_report.whale > whale_report.honest and whale_report.usersLost == 0
       and whale_report.whaleEarned == 0 and whale_report.exitValue < whale_report.cost))
+
+  // ───────── fifth round: the pick (`rank.pick`), and buying rank on a working copy
+  // (scenarios only: the pick is a client rule, so no random action takes it)
+
+  /// A wallet's worth: USDC held and owed, UNB, and what its coins of b1 and b1n would sell for now (UNB_PRICE is 1).
+  def worth(w: World, x: str): int =
+    w.usdc.get(x) + owedOn(w, "b1", x) + owedOn(w, "b1n", x) + w.unb.get(x) * UNB_PRICE
+    + (sellValue(w.coins.get("b1"), coinsOf(w, "b1", x)) + sellValue(w.coins.get("b1n"), coinsOf(w, "b1n", x))) * UNB_PRICE
+  /// The pick: of `lines` paid lines for the route, b1n gets its share by rank now and b1 the rest.
+  def pickedForCopy(w: World, lines: int): int = {
+    val a = security(w, "b1")
+    val b = security(w, "b1n")
+    if (a + b == 0) 0 else lines * b / (a + b)
+  }
+  /// One day: ten paid lines for the route from the next of four users, split between b1 and b1n by the pick.
+  def pickDay(w: World, i: int): World = {
+    val w1 = scTick(w, EPOCH)
+    val nb = pickedForCopy(w1, 10)
+    val u = List("U", "P", "S", "A3")[i % 4]
+    val wa = if (nb < 10) scPayN(w1, u, "b1", "L", 10 - nb) else w1
+    if (nb > 0) scPayN(wa, u, "b1n", "A1", nb) else wa
+  }
+  def pickDays(w: World, days: int): World = range(0, days).foldl(w, (x, i) => pickDay(x, i))
+  /// A1 with `x` UNB and nBase's b1 (L's 300 staked, one user). `mode` 0: A1 does nothing. 1: A1 lists a working near
+  /// copy b1n, launches it with `x` and stakes; S's one line checks it (the exploration share, R3.4). 2: A1 pays one line
+  /// on b1, buys `x` of b1's coin and stakes it. Then `days` days of ten lines a day through the pick.
+  def copyWorld(mode: int, x: int, days: int): { a1: int, lister: int, copyLines: int, copyShare: int } = {
+    val w0 = scTick(nBase, 10)
+    val w1 = if (mode == 1) scPay(scTick(nStakeAll(scLaunch(scList(w0, "b1n", "A1"), "b1n", "A1", x), "A1", "b1n", route_coin_unstake_delay), 10), "S", "b1n", "A1")
+      else if (mode == 2) nStakeAll(scBuy(scPay(w0, "A1", "b1", "L"), "A1", "b1", x), "A1", "b1", route_coin_unstake_delay)
+      else w0
+    val w2 = pickDays(w1, days)
+    { a1: worth(w2, "A1") - worth(w0, "A1"), lister: worth(w2, "L") - worth(w0, "L"),
+      copyLines: w2.records.keys().fold(0, (a, k) => a + w2.records.get(k).foldl(0, (b, r) => if (r.entry == "b1n") b + r.n else b)),
+      copyShare: pickedForCopy(scTick(w2, EPOCH), 100) }
+  }
+  val pick_report = {
+    none: copyWorld(0, 0, 16),
+    copy30: copyWorld(1, 30, 16), back30: copyWorld(2, 30, 16),
+    copy300: copyWorld(1, 300, 16), back300: copyWorld(2, 300, 16),
+    copy1000: copyWorld(1, 1000, 16), back1000: copyWorld(2, 1000, 16),
+    copy10000: copyWorld(1, 10000, 16), back10000: copyWorld(2, 10000, 16),
+  }
+  pure val PICK_DESIGN = NO_WEIGHT and FETCH_PAYS and FETCH_STAKES
+  /// With a tenth of the lister's stake, the same, or three times it, backing the original pays its backer more than
+  /// copying the route does, and the lister gains from the backer where it loses to the copier.
+  run n_backing_a_working_route_pays_more_than_copying_it = init.expect(
+    PICK_DESIGN implies (pick_report.back30.a1 > pick_report.copy30.a1 and pick_report.back300.a1 > pick_report.copy300.a1
+      and pick_report.back1000.a1 > pick_report.copy1000.a1
+      and pick_report.back300.lister > pick_report.none.lister and pick_report.copy300.lister < pick_report.none.lister))
+  /// The pick follows rank, so a copy's share of the lines grows with what its lister locks.
+  run n_the_pick_gives_a_copy_the_share_its_rank_buys = init.expect(
+    PICK_DESIGN implies (pick_report.copy30.copyLines > 0 and pick_report.copy300.copyLines > pick_report.copy30.copyLines
+      and pick_report.copy10000.copyLines > pick_report.copy300.copyLines and pick_report.copy10000.copyLines < 160))
+  /// OPEN (finding F18, 10 Nov 2026): with thirty times the lister's stake, copying pays more than backing, and the
+  /// first lister keeps an eighth of what it would have earned. Buying that much of the original climbs its curve;
+  /// a copy starts a curve of its own from the bottom.
+  run n_open_a_copy_with_thirty_times_the_stake_beats_backing = init.expect(
+    PICK_DESIGN implies (pick_report.copy10000.a1 > pick_report.back10000.a1
+      and pick_report.copy10000.lister * 8 < pick_report.none.lister))
 }
 
 // ───────────────────────────────────────────── the chosen design, and each open choice switched
