@@ -44,11 +44,16 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+      # The Claude CLI the credential is asked with: the locked one, its lifecycle scripts off, in a step with no secret.
+      - name: Install the pinned Claude CLI
+        if: steps.auth.outputs.ok == 'true'
+        run: npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
       # A token that is set can still refuse (a weekly limit): the job runs on the first one that answers.
       - name: Pick the Claude credential that answers
         id: credential
         if: steps.auth.outputs.ok == 'true'
         env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
           TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

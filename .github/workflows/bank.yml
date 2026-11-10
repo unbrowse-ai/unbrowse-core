@@ -91,10 +91,14 @@ jobs:
           cat "$RUNNER_TEMP/reads.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
+      # The Claude CLI the credential is asked with: the locked one, its lifecycle scripts off, in a step with no secret.
+      - name: Install the pinned Claude CLI
+        run: npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
       # A token that is set can still refuse (a weekly limit): the Writes use the first one that answers.
       - name: Pick the Claude credential that answers
         id: credential
         env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
           TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
