@@ -1187,7 +1187,24 @@ fn same_operation(a: &unbrowse_learn::Exchange, b: &unbrowse_learn::Exchange, as
     let query = |e: &unbrowse_learn::Exchange| e.url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect::<std::collections::BTreeMap<_, _>>();
     let (qa, qb) = (query(a), query(b));
     if qa.keys().ne(qb.keys()) {
-        return false;
+        // Two operations at one address name themselves in a common key (`method=photos.tags.getRelated` against
+        // `method=photos.photos.search`): a word that differs there is another call, whatever else changed.
+        let another = qa.iter().any(|(k, v)| {
+            qb.get(k).is_some_and(|w| v != w && name(v) && name(w))
+        });
+        if another {
+            return false;
+        }
+        // A later page of the same call adds the cursor or session token the previous answer handed it (`feedSessionId`,
+        // `next`), and the first page has no such key. The key sets differ, but the call is the same: ignore an extra
+        // key whose value is not a word (a token, an id, a number). A caller's value or a filter's word still tells
+        // two calls apart.
+        let only = |x: &std::collections::BTreeMap<String, String>, y: &std::collections::BTreeMap<String, String>| {
+            x.iter().filter(|(k, _)| !y.contains_key(*k)).all(|(_, v)| !name(v))
+        };
+        if !(only(&qa, &qb) && only(&qb, &qa)) {
+            return false;
+        }
     }
     let json = |e: &unbrowse_learn::Exchange| e.request_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
     match (json(a), json(b)) {
@@ -4302,6 +4319,23 @@ mod tests {
         assert!(seen > 0, "the route sent no placeholder, so this test held nothing: {:?}", route.graph.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
         assert!(unproduced.is_empty(), "a placeholder no input fills: {unproduced:?} (inputs {:?})", route.inputs);
         assert!(route.inputs.iter().any(|i| i.name == "q"), "the search is an input: {:?}", route.inputs);
+    }
+
+    /// A call that reads on adds the cursor its previous answer handed it (`feedSessionId`, `next`), so the later
+    /// page has a key the first has not. That is the same call, not another operation: the first page is the route,
+    /// and the page number is what the caller may move.
+    #[test]
+    fn a_later_page_that_adds_a_cursor_is_the_same_call() {
+        let root = "https://shop.example/search/lamp";
+        let first = walked("GET", "https://shop.example/api/search?query=lamp&page=0", r#"{"results":[{"id":"p1","name":"Lamp one"}]}"#, false);
+        let later = walked("GET", "https://shop.example/api/search?query=lamp&page=1&feedSessionId=8f14e45f", r#"{"results":[{"id":"p2","name":"Lamp two"}]}"#, false);
+        assert!(same_operation(&later, &first, &["lamp"]), "the later page is the same call");
+        let filter = walked("GET", "https://shop.example/api/search?query=lamp&page=0&sort=relevance", r#"{"results":[{"id":"p3","name":"Lamp three"}]}"#, false);
+        assert!(!same_operation(&filter, &first, &["lamp"]), "a filter's word is another operation");
+        let trace = Trace { exchanges: vec![first, later], inputs: Vec::new() };
+        let picked = trace.exchanges[1].clone();
+        let (target, _) = first_of_repeats(&trace, &picked);
+        assert!(target.url.query_pairs().any(|(k, v)| k == "page" && v == "0"), "the first page is the route: {}", target.url);
     }
 
     /// A page reached by its address (`/search/lamp`) hands that value to its own call (`?query=lamp`): the value is

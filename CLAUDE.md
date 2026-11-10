@@ -22,3 +22,38 @@ A site that breaks is a case of a class. Fix the class.
 - **Before finishing, check the fix against a site that isn't the one in
   front of you.** If it only works because of that site's names, it isn't the
   fix yet.
+
+## The meta pattern: propose from the walk, let the site verify
+
+The rule above is how a *fix* stays general. The same shape covers a route the
+learner cannot work out generically, and it is the pattern to reach for before
+writing any special case:
+
+- **The walk is the asset.** A route is data read from it: the call, the
+  caller's values, the page it carries, the producer it needs. The engine learns
+  by reading the capture, not by reconstructing a site.
+- **Generation proposes; the engine applies; the site verifies.** A model or a
+  search may propose a *shape* from the walk — which step is the answer, which
+  value is the caller's, which page to carry, which producer to run. It never
+  ships as per-site code. The proposal is applied to the same generic graph and
+  is kept only if replay passes: a second value changes the answer, a nonsense
+  value finds nothing, a recheck matches, no write is sent twice.
+- **Generative at learn/repair time only.** The call path is deterministic,
+  warm HTTP. A model in the call path loses the route.
+- **Generated code stays in the sandbox.** A program that reproduces a
+  page-computed value runs only in the restricted sandbox, is the route's
+  private data, and is never shared as code (shared routes carry no code).
+- **A wall is still a wall.** A captcha, Turnstile, DataDome, a login or a
+  region is the owner's browser or an honest `blocked`. Generation cannot earn
+  what the site asks a person for, and trying is spoofing.
+- **A property, not a vendor.** When a new site exposes a gap, name the property
+  of the walk it stands for and fix that: “a value the page's address carries
+  into its call is an input”, “a module script runs as a module”, “a page the
+  route carries is not a live door”. The site that exposed it stays in a test
+  fixture.
+
+Worked examples: Substack's `/search/<term>` became an input because the
+address handed the value to the call, not because Substack is special; Etsy's
+vendor chunk ran as a module because the document said `type="module"`, not
+because Etsy is special. The browser remains the fallback for a page that will
+not boot, and the site's answer remains the judge.
