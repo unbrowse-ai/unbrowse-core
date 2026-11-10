@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {BountiesBase} from "./Bounties.t.sol";
 import {Domains} from "../../src/lean/Domains.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// R4.15 item 2: a witness's own counted stake is checked again at the draw. A seat drawn for a wallet whose stake is off
 /// its routes can't be answered, and a round short of a majority burns its requester's deposit.
@@ -101,5 +102,126 @@ contract DomainWitnessesTest is BountiesBase {
             vm.prank(drawn[i]);
             d.commit(rid, bytes32(uint256(1)), _route(j));
         }
+    }
+
+    /// A request whose draw is seeded by `seed`, and as many calls of `draw` as it take.
+    function _requestSeeded(bytes32 seed) internal returns (uint256 rid) {
+        vm.prank(asker);
+        rid = d.requestDomain(DOMAIN, asker);
+        (,,,,, uint64 seedB,,,,,,,,) = d.roundOf(rid);
+        vm.roll(uint256(seedB) + 1);
+        vm.setBlockhash(seedB, seed);
+        for (uint256 i; i < 32; ++i) {
+            (,,,, Domains.State state,,,,,,,,,) = d.roundOf(rid);
+            if (state != Domains.State.Waiting) break;
+            d.draw(rid);
+        }
+    }
+
+    /// One controller cannot hold two witness seats in a draw. `ws[0]` and an agent key that has signed for it are one
+    /// party (`LeanSettlement.controllerOf`); with them, four other witnesses of equal pledge are enlisted, six in all
+    /// for five seats. Whatever the seed, the draw seats exactly one of the pair and the four others. Without the rule
+    /// two seats in three draws would go to the pair.
+    function test_one_controller_cannot_hold_two_witness_seats_in_a_draw() public {
+        _enlist(5);
+        uint256 key = 0xC0FFEE; // a key no other wallet has used
+        address agentWallet = vm.addr(key);
+        _ownerKeys[agentWallet] = key;
+        bytes32 agentEntry = _id("linked-agent-witness");
+        _list(agentWallet, agentEntry, DOMAIN_B);
+        bytes32 agentRoute = s.entryRoute(agentEntry);
+        _unb(agentWallet, 100 * K);
+        vm.prank(agentWallet);
+        st.stakeOn(agentRoute, 10 * K);
+        _pay(stranger, STRANGER_AGENT, agentEntry);
+        vm.prank(agentWallet);
+        unb.approve(address(d), type(uint256).max);
+        // ws[0] grants the wallet as its agent key, and the key signs a voucher of ws[0]'s that is claimed: both sides
+        // signed, so the chain links them.
+        usdc.faucet(ws[0], 100 ether);
+        vm.startPrank(ws[0]);
+        usdc.approve(address(s), type(uint256).max);
+        s.deposit(100 ether);
+        s.authorizeAgent(agentWallet, 10 ether, 0);
+        vm.stopPrank();
+        _pay(ws[0], key, ENTRY_A);
+        assertEq(s.controllerOf(agentWallet), ws[0], "the key's controller is the payer it signed for");
+        _warp(2);
+        bytes32[] memory rs = new bytes32[](1);
+        rs[0] = agentRoute;
+        vm.prank(agentWallet);
+        d.enlist(10 * K, rs);
+
+        for (uint256 j; j < 6; ++j) {
+            uint256 snap = vm.snapshotState();
+            uint256 rid = _requestSeeded(keccak256(abi.encode("seed", j)));
+            (,,,, Domains.State state,,,, address[5] memory drawn,,,,,) = d.roundOf(rid);
+            assertEq(uint8(state), uint8(Domains.State.Drawn), "five parties fill five seats");
+            uint256 pair;
+            for (uint256 i; i < 5; ++i) {
+                if (drawn[i] == ws[0] || drawn[i] == agentWallet) ++pair;
+            }
+            assertEq(pair, 1, "one controller, one seat");
+            vm.revertToState(snap);
+        }
+    }
+
+    /// Two agent keys that have signed for one payer are that payer's: as witnesses they take one seat between them,
+    /// though neither is a key of the other.
+    function test_two_keys_of_one_payer_hold_one_witness_seat() public {
+        _enlist(6);
+        address payer = _named("one-controller");
+        usdc.faucet(payer, 100 ether);
+        vm.startPrank(payer);
+        usdc.approve(address(s), type(uint256).max);
+        s.deposit(100 ether);
+        s.authorizeAgent(ws[0], 10 ether, 0);
+        s.authorizeAgent(ws[1], 10 ether, 0);
+        vm.stopPrank();
+        _pay(payer, _ownerKeys[ws[0]], ENTRY_A);
+        _pay(payer, _ownerKeys[ws[1]], ENTRY_A);
+        assertEq(s.controllerOf(ws[0]), payer);
+        assertEq(s.controllerOf(ws[1]), payer);
+        for (uint256 j; j < 6; ++j) {
+            uint256 snap = vm.snapshotState();
+            uint256 rid = _requestSeeded(keccak256(abi.encode("keys", j)));
+            (,,,, Domains.State state,,,, address[5] memory drawn,,,,,) = d.roundOf(rid);
+            assertEq(uint8(state), uint8(Domains.State.Drawn));
+            uint256 pair;
+            for (uint256 i; i < 5; ++i) {
+                if (drawn[i] == ws[0] || drawn[i] == ws[1]) ++pair;
+            }
+            assertEq(pair, 1, "one payer's keys, one seat");
+            vm.revertToState(snap);
+        }
+    }
+
+    /// A witness the token won't pay (its issuer blocks the wallet) can't keep the round from ending: its fee burns and
+    /// the round settles. A transfer that reverted used to revert `settle` for good, holding the binding, the deposit
+    /// and every answer deposit with it.
+    function test_a_recipient_that_cannot_be_paid_never_wedges_a_round() public {
+        _enlist(5);
+        uint256 rid = _request();
+        (,,,, Domains.State st0,,,, address[5] memory drawn,,,,,) = d.roundOf(rid);
+        assertEq(uint8(st0), uint8(Domains.State.Drawn));
+        for (uint256 i; i < 5; ++i) {
+            uint256 j;
+            while (ws[j] != drawn[i]) ++j;
+            bytes32 c = d.commitment(rid, drawn[i], asker, bytes32(i));
+            vm.prank(drawn[i]);
+            d.commit(rid, c, _route(j));
+        }
+        for (uint256 i; i < 5; ++i) {
+            vm.prank(drawn[i]);
+            d.reveal(rid, asker, bytes32(i));
+        }
+        uint256 fee = d.witnessFee();
+        assertGt(fee, 0);
+        vm.mockCallRevert(address(usdc), abi.encodeWithSelector(IERC20.transfer.selector, drawn[0], fee), "blocked");
+        uint256 buffer = s.burnBuffer();
+        d.settle(rid);
+        (,,,, Domains.State state,,,,,,,,,) = d.roundOf(rid);
+        assertEq(uint8(state), uint8(Domains.State.Done), "the round ends");
+        assertEq(s.burnBuffer() - buffer, fee, "the fee it couldn't pay burns");
     }
 }

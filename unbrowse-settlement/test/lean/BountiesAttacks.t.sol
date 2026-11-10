@@ -8,6 +8,73 @@ import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 /// The attacks the 2026-11-02 audit found on the bounties (B-1, B-2, B-3, S-1), each built from its PoC's walk and
 /// named for the property that now stops it under spec §84: the release is the poster's own named call.
 contract BountiesAttacksTest is BountiesBase {
+    function test_self_funded_bounty_release_never_gets_earned_weight() public {
+        uint256 amount = 10 * K;
+        uint256 id = _post(builder, amount);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        (uint256 weightBefore,,) = st.weightOf(ROUTE_A, builder);
+        (uint256 stakeBefore,,) = st.stakeOf(ROUTE_A, builder);
+
+        _release(id, rid, ENTRY_A);
+
+        (uint256 weightAfter,, uint256 multBps) = st.weightOf(ROUTE_A, builder);
+        (uint256 stakeAfter,,) = st.stakeOf(ROUTE_A, builder);
+        uint256 builderShare = amount * 40 / 100;
+        uint256 posterShare = amount / 2;
+        uint256 otherEarnedStake = stakeAfter - stakeBefore - builderShare - posterShare;
+        uint256 expectedWeight = builderShare + posterShare + otherEarnedStake * multBps / 10_000;
+        assertApproxEqAbs(weightAfter - weightBefore, expectedWeight, 4, "self-funded builder share is weighted one to one");
+    }
+
+    /// A builder that once signed for the poster as its agent key is the poster's party for good: revoking the key before
+    /// the named call doesn't turn the poster's own UNB into earned stake. Its part weighs one to one.
+    function test_a_revoked_key_of_the_poster_still_builds_at_par() public {
+        vm.prank(poster);
+        s.authorizeAgent(builder2, 1_000 ether, 0);
+        _pay(poster, _ownerKeys[builder2], ENTRY_A);
+        vm.prank(poster);
+        s.revokeAgent(builder2);
+        assertFalse(s.linked(poster, builder2), "no longer linked");
+        assertEq(s.controllerOf(builder2), poster, "still the poster's party");
+
+        uint256 amount = 10 * K;
+        uint256 id = _post(poster, amount);
+        uint256 rid = _report(builder2, id, ENTRY_B);
+        (uint256 weightBefore,,) = st.weightOf(ROUTE_B, builder2);
+        (uint256 stakeBefore,,) = st.stakeOf(ROUTE_B, builder2);
+        _release(id, rid, ENTRY_B);
+        (uint256 weightAfter,, uint256 multBps) = st.weightOf(ROUTE_B, builder2);
+        (uint256 stakeAfter,,) = st.stakeOf(ROUTE_B, builder2);
+        uint256 builderShare = amount * 40 / 100;
+        uint256 otherEarnedStake = stakeAfter - stakeBefore - builderShare;
+        assertGt(multBps, 10_000, "the route still weighs earned stake early");
+        assertApproxEqAbs(
+            weightAfter - weightBefore, builderShare + otherEarnedStake * multBps / 10_000, 4, "the builder's part at par"
+        );
+    }
+
+    /// A fraud proof against the poster takes its bounty stake with the rest of its bond. What it stakes on the route
+    /// after rejoining is ordinary stake: no bounty record of the old generation shelters it, and a reopen can't pull it
+    /// off the route uncooled.
+    function test_bounty_stake_does_not_survive_its_owners_conviction() public {
+        uint256 id = _post(poster, 10 * K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
+        assertEq(st.bountyStakeOf(ROUTE_A, poster), 5 * K);
+        vm.prank(address(st.court()));
+        st.forfeitLeak(poster, ROUTE_A, ENTRY_A);
+        _list(poster, _id("poster-own"), "poster.example"); // it lists again, and so rejoins
+        _unb(poster, 2 * K);
+        vm.prank(poster);
+        st.stakeOn(ROUTE_A, 2 * K);
+        assertEq(st.bountyStakeOf(ROUTE_A, poster), 0, "the convicted generation's bounty stake is gone");
+        vm.prank(builder);
+        s.delistEntry(ENTRY_A);
+        b.reopen(id);
+        assertEq(_staked(ROUTE_A, poster), 2 * K, "the new stake stays on the route");
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Withdrawn), "nothing came back");
+    }
+
     // ─────────────────────────────────────────── B-1: a release is the poster's named call, bound to one report
 
     /// A builder reports an entry that never answered the intent and the poster declines it. The poster later pays

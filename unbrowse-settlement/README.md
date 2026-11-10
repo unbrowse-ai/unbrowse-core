@@ -586,14 +586,17 @@ release on cold storage (`test_theReleaseFitsItsGas`: 512k).
 ## 2c. Breaks: the staker who leaves proves the break (spec §96, PROPOSED)
 
 As spec §96 proposes it (lekt9/unbrowse-papers PR #91, not adopted). UNAUDITED. `Bounties`' constructor makes it
-(`breaks`), so no deploy script changes. It holds no token and moves none. The constants are the proposed values of
-parameters that are OPEN in spec §96.4: `VOID_WINDOW` 30 epochs (`break.void_window`), `MIN_EXIT` 1,000 UNB
-(`break.min_exit`) and, in `Bounties`, `PROVER_SHARE_BPS` 1,000 (`break.prover_share`).
+(`breaks`), so no deploy script changes. The one token it holds is the UNB a standing report put at risk. The constants
+are the proposed values of parameters that are OPEN in spec §96.4: `VOID_WINDOW` 30 epochs (`break.void_window`),
+`MIN_EXIT` 1,000 UNB (`break.min_exit`), `FALSE_REPORT_SLASH_BPS` 100 (1% of the exit, the conservative default) and, in
+`Bounties`, `PROVER_SHARE_BPS` 1,000 (`break.prover_share`). A line is evidence once: a report or a void spends it,
+keyed as Settlement keys a claim (`evidenceUsed`).
 
 | Function | Who | What |
 |---|---|---|
-| `reportBreak(v, sig, line, proof)` | a verifier that left the route | the caller checked the route through the entry (`RouteStakes.checkedAtOf`), has none of its stake on it (`stakeOf`) and at least `MIN_EXIT` cooling from it (`checkOf`), and shows a failed line of its own voucher on another identity's entry, at least the entry's fee, inside Settlement's claim window. One open report per entry (`openOn`). The line is checked against `voucherDigest`, the agent's grant (`termsFor`, its expiry and `revokedAt`) and `lineLeaf`; nothing is claimed, spent or charged (R4.34, R8.36) |
-| `voidBreak(id, v, sig, line, proof)` | anyone | a passed counting line on the entry, of a voucher epoch no earlier than the report's, paid by an identity other than the entry's contributor, within `VOID_WINDOW` of the report: the report is void, final (R8.37) |
+| `reportBreak(v, sig, line, proof)` | a verifier that left the route | the caller checked the route through the entry (`RouteStakes.checkedAtOf`), has none of its stake on it (`stakeOf`) and at least `MIN_EXIT` cooling from it (`checkOf`), and shows a failed line of its own voucher on another identity's entry, at least the entry's fee, inside Settlement's claim window. One open report per entry (`openOn`). The line is checked against `voucherDigest`, the agent's grant (`termsFor`, its expiry and `revokedAt`) and `lineLeaf`; nothing is claimed or charged (R4.34, R8.36). `FALSE_REPORT_SLASH_BPS` of the exit leaves the reporter's bond at filing (`LeanSettlement.holdBreakRisk`) and is held here: so the reporter can't release it first and a void never waits on it |
+| `voidBreak(id, v, sig, line, proof)` | anyone | a passed counting line on the entry, of a voucher epoch no earlier than the report's, paid by an identity other than the entry's contributor, already claimed in Settlement (`spentLine`: a call that paid) for at least the entry's fee when the report was filed, within `VOID_WINDOW` of the report: the report is void, final, and its risk is burned (R8.37). Past the window the same line lifts it and its risk goes back to the reporter |
+| `returnRisk(id)` | anyone | once `VOID_WINDOW` has passed with the report not void, sends what it put at risk back to its reporter |
 | `confirm(id, v, sig, line, proof)` | a poster | its own failed counting line on the entry, while the report is not void (`confirmedBy`, R8.38) |
 | `standing(id)`, `breakOf(id)`, `openOn(entry)` | anyone | what clients demote by (R5.23) |
 
@@ -1027,9 +1030,12 @@ skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and not
 
 - From the external security review round 3, 2026-11-04: a round's draw goes on over as many calls of `draw` as it
   takes (`MAX_PROBES` each, `MAX_DRAW_PROBES` in all), so dead weight on the witness list (wallets that left, lowered
-  their pledge or can't post) no longer ends a round with too few witnesses after one call. Still open, proposed to
-  Lewis (economy design, spec §85 item 6 and §87): a wallet takes one seat whatever its pledge, so splitting stake
-  across wallets wins seats; and a site that controls what each witness fetches can make honest witnesses the losing
+  their pledge or can't post) no longer ends a round with too few witnesses after one call. Since 10 November 2026 one
+  controller holds one seat (`LeanSettlement.controllerOf`: a wallet and every agent key that signed a claimed voucher
+  for it), and the controllers of the requester, the wallet claimed and, on a re-check, the first round's requester and
+  witnesses never sit. Still open, proposed to Lewis (economy design, spec §85 item 6 and §87): wallets the chain can't
+  link stay separate parties, so splitting stake across unlinked wallets still wins seats in proportion to the stake
+  (three seats of five take about half the pledged weight); and a site that controls what each witness fetches can make honest witnesses the losing
   minority, or have a re-check overturn their binding, and take a share of their answer deposits.
 
 ### The 2026-11-02 audit fixes

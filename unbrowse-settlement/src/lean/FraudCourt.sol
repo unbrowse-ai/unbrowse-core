@@ -268,7 +268,7 @@ contract FraudCourt {
             if (committed) C.reporter = msg.sender;
         } else {
             if (C.closed) revert Closed_();
-            if (committed && (C.reporter == address(0) || c.blockNumber < C.since)) {
+            if (committed && c.blockNumber < C.since) {
                 C.reporter = msg.sender;
                 C.since = c.blockNumber;
             }
@@ -357,7 +357,7 @@ contract FraudCourt {
             opened = true;
         } else {
             if (C.closed) revert Closed_();
-            if (committed && (C.reporter == address(0) || c.blockNumber < C.since)) {
+            if (committed && c.blockNumber < C.since) {
                 C.reporter = msg.sender;
                 C.since = c.blockNumber;
             }

@@ -307,6 +307,15 @@ library RoutePool {
         _release(bk, s, who, now_);
     }
 
+    /// @notice Removes a bounded amount from a wallet's still-cooling exit stake.
+    function forfeitCooling(Book storage bk, bytes32 r, address who, uint256 amount, uint64 now_) internal {
+        (, Stake storage s) = _own(bk, r, who, now_);
+        if (amount == 0 || amount > s.cool || s.coolUntil <= now_) revert OverStake();
+        s.cool -= uint128(amount);
+        bk.cooling[who] -= amount;
+        bk.assigned[who] -= amount;
+    }
+
     function _release(Book storage bk, Stake storage s, address who, uint64 now_) private {
         uint256 c = s.cool;
         if (c == 0 || s.coolUntil > now_) return;

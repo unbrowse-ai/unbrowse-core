@@ -26,10 +26,11 @@ import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 ///           1. `requestDomain(domain, wallet)`, by anyone, with a deposit in USDC (`deposit`): anyone may ask, holding
 ///              no stake. The request names a seed block a few blocks ahead, so nobody sending it can know the seed.
 ///           2. `draw`, by anyone once that block is mined: `WITNESSES` wallets are drawn by the seed block's hash, each
-///              with a chance in proportion to its pledge at the request, none the requester, the wallet claimed, or an
-///              agent key of either. A wallet takes at most one seat, so splitting a pledge across wallets keeps its
-///              weight but can win more seats: an open economy-design item (external security review round 3,
-///              2026-11-04), not yet changed here.
+///              with a chance in proportion to its pledge at the request, none the requester, the wallet claimed, or a
+///              wallet of either's controller. One controller takes at most one seat (`LeanSettlement.controllerOf`: a
+///              wallet and every agent key that signed for it). Wallets the chain can't link are separate parties, so
+///              splitting a pledge across unlinked wallets keeps its weight and can win more seats, in proportion to it:
+///              an open economy-design item (external security review round 3, 2026-11-04).
 ///           3. Each drawn witness fetches `https://<domain>/.well-known/unbrowse-escrow`, commits to the wallet it
 ///              found there (or none) within one epoch (`commit`), its stake still counting, posting an answer deposit
 ///              of `STAKE_BPS` of its pledge in UNB from its own UNB, which this contract holds, and reveals it in the
@@ -709,8 +710,8 @@ contract Domains is ReentrancyGuard {
     ///         has lapsed for want of a check (R6.27), it still has that much own stake on routes and not cooling off them
     ///         (`_onRoutes`), it hasn't left or been marked, it holds and has let this contract take its answer deposit, and
     ///         it is not the requester, the wallet claimed, a live agent key of either that has signed for it
-    ///         (`LeanSettlement.linked`), or, for a re-check, one of the first
-    ///         witnesses or their requester. Each call makes up to `MAX_PROBES` probes, going on from the last call's;
+    ///         (`LeanSettlement.linked`), or, for a re-check, one of the first witnesses or their requester; and its
+    ///         controller (`LeanSettlement.controllerOf`) is none of theirs and holds no seat already drawn. Each call makes up to `MAX_PROBES` probes, going on from the last call's;
     ///         the round stays to be drawn until it has its witnesses, and too few found in `MAX_DRAW_PROBES` ends it
     ///         with its deposit returned. A seed block whose hash is gone ends it with the deposit burned, so drawing
     ///         late never re-rolls the seed.
@@ -728,6 +729,22 @@ contract Domains is ReentrancyGuard {
         uint64 asked = r.seedBlock - SEED_DELAY;
         address[WITNESSES] memory ws = r.witnesses;
         uint256 n = r.found;
+        // One controller holds one seat (`LeanSettlement.controllerOf`): the parties that may not sit are the controllers
+        // of the requester, the wallet claimed and, on a re-check, the first requester and the first witnesses; and
+        // each seat drawn takes its controller's. Read once per call, compared in memory, so a probe costs one read more.
+        address[WITNESSES + 3] memory out;
+        address[WITNESSES] memory seated;
+        out[0] = _controller(r.by);
+        out[1] = _controller(r.wallet);
+        if (r.recheck) {
+            out[2] = _controller(firstBy);
+            for (uint256 j; j < WITNESSES; ++j) {
+                out[3 + j] = _controller(first[j]);
+            }
+        }
+        for (uint256 j; j < n; ++j) {
+            seated[j] = _controller(ws[j]);
+        }
         uint256 i = r.probed;
         uint256 stop = i + MAX_PROBES < MAX_DRAW_PROBES ? i + MAX_PROBES : MAX_DRAW_PROBES;
         for (; i < stop && n < WITNESSES && r.weight != 0; ++i) {
@@ -738,7 +755,10 @@ contract Domains is ReentrancyGuard {
             if (_drawn(ws, n, w) || _drawn(first, WITNESSES, w)) continue;
             if (w == r.by || w == r.wallet || w == firstBy || _linked(w, r.by) || _linked(w, r.wallet)) continue;
             if (!_eligible(w) || _onRoutes(settlement, w) < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
+            address c = _controller(w);
+            if (_has(out, c) || _drawn(seated, n, c)) continue;
             r.pledges[n] = uint128(pledge);
+            seated[n] = c;
             ws[n++] = w;
         }
         r.witnesses = ws;
@@ -762,6 +782,18 @@ contract Domains is ReentrancyGuard {
             if (ws[i] == w) return true;
         }
         return false;
+    }
+
+    function _has(address[WITNESSES + 3] memory xs, address x) private pure returns (bool) {
+        for (uint256 i; i < WITNESSES + 3; ++i) {
+            if (xs[i] == x) return true;
+        }
+        return false;
+    }
+
+    /// @dev `w`'s controller (`LeanSettlement.controllerOf`); zero for none, so an empty place matches no wallet.
+    function _controller(address w) private view returns (address) {
+        return w == address(0) ? address(0) : settlement.controllerOf(w);
     }
 
     function _slot(Round storage r, address w) private view returns (uint256) {
@@ -924,10 +956,10 @@ contract Domains is ReentrancyGuard {
         if (!r.recheck) {
             openOf[r.domain] = 0;
             if (o == Outcome.Failed || o == Outcome.Expired) _burnUsdc(usdc, left);
-            else if (left != 0) usdc.safeTransfer(r.by, left);
+            else _payUsdc(usdc, r.by, left);
         } else {
             // The fees the challenger put up and its witnesses didn't take go back to it, whatever the outcome.
-            if (left != 0) usdc.safeTransfer(r.by, left);
+            _payUsdc(usdc, r.by, left);
             IERC20 unb = _unb();
             uint256 d = r.unbIn;
             Round storage first = _rounds[r.link];
@@ -953,7 +985,7 @@ contract Domains is ReentrancyGuard {
         if (fee == 0) return 0;
         for (uint256 i; i < WITNESSES; ++i) {
             if (r.revealed & (1 << i) == 0 || paid + fee > r.deposit) continue;
-            usdc.safeTransfer(r.witnesses[i], fee);
+            _payUsdc(usdc, r.witnesses[i], fee);
             paid += fee;
         }
     }
@@ -984,6 +1016,13 @@ contract Domains is ReentrancyGuard {
         uint256 toChallenger = taken * REPORTER_BPS / BPS;
         if (toChallenger != 0) unb.safeTransfer(r.by, toChallenger);
         _burn(unb, taken - toChallenger);
+    }
+
+    /// @dev Pays `amount` USDC out of a round to `to`; one the token won't send there (a wallet its issuer blocks) burns
+    ///      instead. Whether a payment out of a round can be made never decides whether the round can end: a round
+    ///      that can't end holds its domain's binding, escrow and every witness's answer deposit with it.
+    function _payUsdc(IERC20 usdc, address to, uint256 amount) private {
+        if (amount != 0 && !usdc.trySafeTransfer(to, amount)) _burnUsdc(usdc, amount);
     }
 
     /// @dev Burns `amount` USDC: it joins Settlement's burn buffer, which buys UNB and burns it (R4.6).
