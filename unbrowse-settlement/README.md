@@ -1063,6 +1063,25 @@ regression test built from its PoC's walk, named for the property that stops it.
 | 2026-11-04 #7a | a witness is excluded as a key of the requester's or wallet's only while that key is granted, unrevoked, unexpired and has signed for it (`linked`) | `test_http_aClaimantCannotExcludeWitnessesByGrantingThemKeys`, `test_http_aRevokedOrExpiredKeyNoLongerLinksAWitness` |
 | 2026-11-04 #7b | the credit window opens at the first paid use or the first correction, not at a `show` | `test_aCopyShownBeforeTheFirstClaimNeverBecomesFinal`, `test_aCreditGoesFinalAfterAPaidPlainClaim` |
 
+## 13. What the route-coin design replaces
+
+Sections 1 to 12 are the deployed contracts. The route-coin design replaces `Bond`, `RouteStakes`, `RoutePool` and
+`FraudCourt` and changes the split in `LeanSettlement`; it is modelled in [`spec/coins/`](spec/coins/README.md), which
+also lists the bridge from the model to the contracts to be written. It is proposed, not adopted, and no contract here
+implements it. Settlement is immutable, so it would be a new deployment that peers move to by choice.
+
+| | Built (this page) | Route-coin design |
+|---|---|---|
+| Fee split | 55% contributor, 30% website, 5% serving node, 5% platform, the rest burned | 65% route, 30% website, 5% burned; no serving or platform share |
+| The contributor's part | 70% to the entry that served, 30% to the route's pool of staked UNB | every coin of the route's fixed supply earns the same part of the 65%; staked, checked coins staked before the epoch are paid in USDC, and the rest buys the route's coin for the payer, staked for them |
+| What a lister locks | a UNB entry bond, filled from earnings | nothing; a route has a coin, launched by a first buy |
+| Who backs a route | wallets that stake UNB on it and verify it | whoever holds and stakes its coin; each passed fetch buys and stakes some for the payer |
+| Leaving | unstake cools for 30 epochs | the staker names its own exit delay (24 hours by default), and stake counts in rank by it |
+| Fraud | proofs in `FraudCourt` forfeit stake | no fraud proofs and nothing forfeits; a broken route loses rank as its users' calls fail |
+| Bounties | bounty stakes released by confirmation and silence | limit orders: the poster names the most it pays per coin; release by use is capped at 5% of the USDC paid |
+| Rank | not on chain; the client picks by pass rate | not on chain; the client picks in proportion to `S = sqrt(Q * M)`, counted stake and the coin's market cap |
+| Kept | website escrow and its claim, the free-failure cap (25% of at least 20 lines over 30 epochs), the buy-and-burn | the same |
+
 ## Licence
 
 [Apache-2.0](../LICENSE). `lib/` vendors forge-std (MIT or Apache-2.0), OpenZeppelin Contracts (MIT), ENS's DNSSEC
