@@ -205,16 +205,20 @@ at that moment, each signed the same metadata version and npm takes one. When th
 with `other bytes`: rerun its `Sign the update metadata` job, and it signs on top of the halt. When the halt loses, its
 run goes red with the same message: run it again straight away.
 
-**Rotating the root.** Root keys never touch CI. The node now checks every successor root itself: threshold at least
-two, finite expiry, root keys disjoint from targets/timestamp and the online release key. The built-in root still has
-the release public key as its only root key until the owner generates offline keys and the next release carries their
-public keys in `OFFLINE_ROOT_KEYS` in `update.rs`. Until that release is installed, a thief of the release private key
-can still mint a conforming root 2 with their own two root keys, sign it with the stolen key and those two keys, and
-take over updates. The checks prevent a one-key root and role reuse; they do not turn the current binary's key offline.
-Release builds now fail while `OFFLINE_ROOT_KEYS` is empty, malformed, duplicated, or contains the online release key.
+**Rotating the root.** Root keys never touch CI. The node checks each successor root itself: threshold at least two,
+finite expiry, and root keys disjoint from targets/timestamp and the online release key. Until the owner ceremony is
+complete, the built-in root is still the single online release key for every role. A thief can sign targets and
+timestamp directly, or mint a conforming root 2 using two attacker root keys, separate target/timestamp keys and a
+finite expiry. Nodes that install that root accept the attack. A later binary with offline keys discards that old
+root because it replays the chain from its built-in root. After transition, only the offline root threshold can
+rotate roles, and targets require a separate 2-of-N threshold; the timestamp role is separate. Compromise of the
+release key alone can no longer publish targets or rotate trust. The empty-key exception expires at 2026-12-15 UTC:
+release builds warn before then and fail on or after that date (or when the exception is `None`). Node status reports
+`update root is a single online key` while that exception is active.
 
-**Owner ceremony before the next release.** On an offline machine, with OpenSSL and Node installed,
-from the reviewed checkout, generate five Ed25519 keys and public ids. Keep the PEM files and backups outside the repo:
+**Owner ceremony before the transition release.** Generate root, targets and timestamp Ed25519 keys on separate
+offline devices or key stores. Root and targets need at least two distinct public keys; timestamp needs one. Keep all
+private keys and backups offline and outside the repository. Do not invent keys.
 
 ```sh
 umask 077
@@ -222,7 +226,7 @@ checkout=$PWD
 keydir="$HOME/unbrowse-release-keys"
 mkdir -p "$keydir"
 cd "$keydir"
-for key in root-a root-b root-c targets timestamp; do
+for key in root-a root-b root-c targets-a targets-b timestamp; do
   openssl genpkey -algorithm ed25519 -out "$key.pem"
   openssl pkey -in "$key.pem" -pubout -outform DER > "$key.pub.der"
   tail -c 32 "$key.pub.der" | od -An -vtx1 | tr -d ' \n' > "$key.hex"
@@ -230,11 +234,10 @@ done
 cd "$checkout"
 ```
 
-Read the `.hex` ids. Before building a release, replace the clearly marked empty `OFFLINE_ROOT_KEYS` constant in
-`unbrowse-node/app/src/update.rs` with the three generated root public ids, as lowercase 64-character hex strings.
-Do not add private keys or invent public keys. The release build's `release_build_requires_configured_offline_root_keys`
-test fails while that constant is empty or a placeholder. Review that the built-in root has exactly those root keys
-and keeps the online key only in targets/timestamp. Then run the release build/tests. Read the ids and continue from the
+Read the `.hex` ids. Fill `OFFLINE_ROOT_KEYS`, `OFFLINE_TARGETS_KEYS`, and `OFFLINE_TIMESTAMP_KEYS` in
+`unbrowse-node/app/src/update.rs` with actual public ids. The transition root 2 must be signed by the old release key
+plus the offline root threshold and by its own root threshold. Targets/timestamp use their separate role keys. The
+compile-time release guard validates the actual constants. Then run the release build/tests. Read the ids and continue from the
 checkout. `release.pem` is the current root-1 private key, held
 offline by its owner; GitHub cannot reveal a stored secret. If the owner does not have that key offline, recover it from
 its original key holder before starting the ceremony. The new root file needs root 1's signature and signatures from two
