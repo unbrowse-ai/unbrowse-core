@@ -14,7 +14,7 @@
 //   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
 //   unbrowse where                  where the programs are
 //   unbrowse mcp [--agent <n|first>] the node's MCP server over stdio, for an agent's config: each request signed with
-//                                   the token of the agent named (read from the node's keystore), else UNBROWSE_AGENT_TOKEN
+//                                   the token of the agent named (its grant, `unbrowse grant`), else UNBROWSE_AGENT_TOKEN
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
 
 import { spawn, spawnSync } from "node:child_process";
@@ -227,7 +227,7 @@ function main(args: string[]): number {
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   if (args[0] === "mcp" && args.includes("--agent")) {
-    // An agent named, not its token: `unb mcp --agent` reads the token from the node's keystore as it starts.
+    // An agent named, not its token: `unb mcp --agent` reads the owner's grant for it as it starts.
     process.exit(run("unb", args));
   } else if (args[0] === "mcp") {
     // Runs until the agent closes its end.

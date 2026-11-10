@@ -126,6 +126,13 @@ or fails leaves the peer unjudged, never refused: anyone waiting hears it can't 
 after 5 s, doubling to 300 s (`UNREAD_RETRY`, `UNREAD_RETRY_MAX`, `unread`). An RPC that answers with an error has said
 something about the identity; one that never answers has said nothing (`erc8004::unreachable`).
 
+Hellos take turns at the registry. At most 8 reads run at once (`REGISTRY_LOOKUPS`), one per peer, and a freed place
+goes to the hello that has waited longest, so peers whose reads hang until the timeout take their turn and give it up,
+and a peer that came while they held every place is next (`Lookups`). Up to 256 hellos wait (`LOOKUPS_WAITING`); past
+that a hello is left unjudged and asked again, as above. What remains: peer keys cost nothing, so many keys whose reads
+all hang can slow admission to one turn in the queue's length, at most 256 / 8 × 30 s; they can't keep a peer out
+for good, and a peer already admitted is not read again until its admission runs out.
+
 > **Changing with `harness-defects`:** a peer the registry doesn't list *yet* is still refused for the full 600 s
 > today. The fix being built retries it on a short backoff instead.
 

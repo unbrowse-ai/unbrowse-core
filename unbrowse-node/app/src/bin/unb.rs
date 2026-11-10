@@ -45,10 +45,14 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("connect") {
         return connect(&base, args.get(1).and_then(|i| i.parse().ok()));
     }
+    if args.first().map(String::as_str) == Some("grant") {
+        return grant(args.get(1).map(String::as_str));
+    }
     if args.first().map(String::as_str) == Some("mcp") {
         let token = match mcp_agent(&args[1..]) {
-            Ok(Some(index)) => agent_token(&node_program(), index, None),
-            Ok(None) => std::env::var("UNBROWSE_AGENT_TOKEN").map_err(|_| "name the agent: `unb mcp --agent <index>` (or `--agent first`), which reads its token from the node's keystore, or set UNBROWSE_AGENT_TOKEN where the MCP client starts".to_string()),
+            // The owner's grant for that agent, and nothing else: `unb mcp` never asks the keystore itself.
+            Ok(Some(index)) => granted_token(&unbrowse_files::private::home(), index),
+            Ok(None) => std::env::var("UNBROWSE_AGENT_TOKEN").map_err(|_| "name the agent: `unb mcp --agent <index>` (or `--agent first`), once the owner has let it in (`unbrowse grant <index>`), or set UNBROWSE_AGENT_TOKEN where the MCP client starts".to_string()),
             Err(usage) => Err(usage),
         };
         return match token {
@@ -447,6 +451,48 @@ fn claude_mcp_add(base: &str, index: Option<u32>, unb: &std::path::Path) -> Vec<
     args
 }
 
+/// The token the owner granted agent `which` (`Some(n)`, or `None` for the node's first key): the grant file the node
+/// writes on the owner's yes (`unbrowse-node agent token`, `agents::write_grant`), owner-only. With none, nothing: the
+/// owner hasn't let that agent's client in, and `unb mcp` won't ask the keystore itself.
+fn granted_token(home: &std::path::Path, which: Option<u32>) -> Result<String, String> {
+    let dir = home.join("bridges");
+    let not_yet = |what: String| format!("the owner hasn't let {what} in on this machine yet: run `unbrowse grant {}` once (the owner is asked), or `unbrowse connect`", which.map(|i| i.to_string()).unwrap_or_else(|| "first".into()));
+    let index = match which {
+        Some(i) => i,
+        None => std::fs::read_to_string(dir.join("first")).ok().and_then(|f| f.trim().parse().ok()).ok_or_else(|| not_yet("the node's first agent key".into()))?,
+    };
+    std::fs::read_to_string(dir.join(format!("agent-{index}.token")))
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| not_yet(format!("agent {index}")))
+}
+
+/// `unb grant [<n> | first]`: asks the owner to let agent `n` (else the node's first key) be used by a client on this
+/// machine, and keeps the yes as its grant for `unb mcp --agent`. The token is never printed.
+fn grant(which: Option<&str>) -> ExitCode {
+    let index = match which {
+        None | Some("first") => None,
+        Some(n) => match n.parse() {
+            Ok(i) => Some(i),
+            Err(_) => {
+                eprintln!("usage: unb grant [<agent number> | first]");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    match agent_token(&node_program(), index, None) {
+        Ok(_) => {
+            eprintln!("granted: `unb mcp --agent {}` can act as that agent now", which.unwrap_or("first"));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// The agent `unb mcp` speaks for: `--agent <index>` or `--agent first` names it, and its token is read from the node's
 /// keystore; nothing named means UNBROWSE_AGENT_TOKEN (an agent run as an OS user of its own has it there).
 /// `Ok(Some(None))` is the node's first key.
@@ -606,6 +652,23 @@ mod tests {
         assert_eq!(waiting_on_owner(&health("waiting: this node stays off the peer network")), Some("this node stays off the peer network"));
         assert_eq!(waiting_on_owner(&health("joined")), None);
         assert_eq!(waiting_on_owner(&json!({})), None);
+    }
+
+    /// `unb mcp --agent` acts only as an agent the owner let in (its grant): any other, the node's first key included,
+    /// gets the way to ask the owner, and nothing reads the keystore for it.
+    #[test]
+    fn unb_mcp_cannot_select_undelegated_key() {
+        let home = std::env::temp_dir().join(format!("unb-grants-{}", std::process::id()));
+        let dir = home.join("bridges");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent-2.token"), "unb_granted\n").unwrap();
+        assert_eq!(granted_token(&home, Some(2)).as_deref(), Ok("unb_granted"), "the agent the owner let in");
+        let refused = granted_token(&home, Some(3)).unwrap_err();
+        assert!(refused.contains("unbrowse grant 3"), "another agent isn't, and nothing asks the keystore for it: {refused}");
+        assert!(granted_token(&home, None).is_err(), "nor the node's first key, with no grant of its own");
+        std::fs::write(dir.join("first"), "2").unwrap();
+        assert_eq!(granted_token(&home, None).as_deref(), Ok("unb_granted"), "the first key, once the owner let it in");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// `connect` gives Claude Code `unb mcp` to start, naming the agent: no token is on its command line or in the config
