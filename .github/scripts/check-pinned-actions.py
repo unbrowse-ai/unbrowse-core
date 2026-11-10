@@ -2,15 +2,18 @@
 """Reject mutable action references in workflows and composite actions."""
 
 from pathlib import Path
-import json
 import re
+import subprocess
 import sys
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+import tempfile
+import atexit
+import shutil
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_DIRS = (ROOT / ".github/workflows", ROOT / "unbrowse-browser/.github/workflows")
 PIN = re.compile(r"^[^\s@]+@[0-9a-fA-F]{40}\s+#\s+\S.*$")
+UPSTREAM_REPOS = {}
+atexit.register(lambda: [shutil.rmtree(path, ignore_errors=True) for path, _ in UPSTREAM_REPOS.values() if path])
 
 
 def check(path: Path) -> list[str]:
@@ -28,8 +31,45 @@ def check(path: Path) -> list[str]:
 
 
 def action_files() -> list[Path]:
-    ignored = {"node_modules", "target", "vendor", ".git"}
-    return sorted(path for path in ROOT.rglob("action.y*ml") if not any(part in ignored for part in path.parts))
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
+    # OpenZeppelin is vendored as part of the settlement source; its Actions are not this repository's composite actions.
+    vendored = "unbrowse-settlement/lib/openzeppelin-contracts/"
+    return sorted(ROOT / name for name in tracked if Path(name).name in {"action.yml", "action.yaml"} and not name.startswith(vendored))
+
+
+def upstream_has_commit(repo: str, sha: str, subpath: str) -> tuple[bool, str]:
+    """Fetch upstream branches and tags without blobs, then require commit ancestry from one of those refs."""
+    if repo not in UPSTREAM_REPOS:
+        temp = tempfile.mkdtemp(prefix="pinned-action-")
+        subprocess.run(["git", "init", "--bare", "--quiet", temp], check=True, capture_output=True, text=True)
+        fetched = subprocess.run(
+            ["git", "--git-dir", temp, "fetch", "--quiet", "--filter=blob:none", f"https://github.com/{repo}.git",
+             "+refs/heads/*:refs/remotes/upstream/*", "+refs/tags/*:refs/tags/*"],
+            capture_output=True, text=True,
+        )
+        UPSTREAM_REPOS[repo] = (temp, fetched.stderr.strip() if fetched.returncode else "")
+    temp, fetch_error = UPSTREAM_REPOS[repo]
+    if not temp:
+        return False, fetch_error or "could not fetch upstream branches and tags"
+    if fetch_error:
+        return False, fetch_error
+    commit = subprocess.run(["git", "--git-dir", temp, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True)
+    if commit.returncode:
+        return False, "SHA is not present in the upstream repository"
+    refs = subprocess.run(
+        ["git", "--git-dir", temp, "for-each-ref", "--format=%(refname)", "refs/remotes/upstream", "refs/tags"],
+        check=True, capture_output=True, text=True,
+    ).stdout.splitlines()
+    reachable = any(subprocess.run(
+        ["git", "--git-dir", temp, "merge-base", "--is-ancestor", sha, ref], capture_output=True
+    ).returncode == 0 for ref in refs)
+    if not reachable:
+        return False, "SHA is not reachable from an upstream branch or tag"
+    if subpath:
+        action_files = [f"{subpath}/action.yml", f"{subpath}/action.yaml"]
+        if not any(subprocess.run(["git", "--git-dir", temp, "cat-file", "-e", f"{sha}:{item}"], capture_output=True).returncode == 0 for item in action_files):
+            return False, "sub-path has no action.yml or action.yaml at the pinned commit"
+    return True, ""
 
 
 def check_upstream(path: Path) -> list[str]:
@@ -45,25 +85,13 @@ def check_upstream(path: Path) -> list[str]:
             errors.append(f"{path.relative_to(ROOT)}:{line_number}: cannot verify upstream action reference: {repo_ref}")
             continue
         repo = "/".join(parts[:2])
-        # `commits/<sha>` also returns fork-only commits. Require ancestry from upstream's default branch.
-        url = f"https://api.github.com/repos/{repo}"
-        request = Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "unbrowse-pinned-action-check"})
+        subpath = "/".join(parts[2:])
         try:
-            with urlopen(request, timeout=15) as response:
-                default_branch = json.load(response)["default_branch"]
-            compare = Request(f"https://api.github.com/repos/{repo}/compare/{default_branch}...{ref}", headers={"Accept": "application/vnd.github+json", "User-Agent": "unbrowse-pinned-action-check"})
-            with urlopen(compare, timeout=15) as response:
-                status = json.load(response).get("status")
-            if status not in {"behind", "identical"}:
-                raise URLError(f"SHA is not reachable from upstream default branch (compare status {status})")
-            if len(parts) > 2:
-                subpath = "/".join(parts[2:])
-                content = Request(f"https://api.github.com/repos/{repo}/contents/{subpath}?ref={ref}", headers={"Accept": "application/vnd.github+json", "User-Agent": "unbrowse-pinned-action-check"})
-                with urlopen(content, timeout=15) as response:
-                    if response.status != 200:
-                        raise URLError("sub-path does not exist at pinned commit")
-        except (HTTPError, URLError, TimeoutError) as error:
-            errors.append(f"{path.relative_to(ROOT)}:{line_number}: {repo}@{ref} does not resolve upstream: {error}")
+            exists, reason = upstream_has_commit(repo, ref, subpath)
+        except (OSError, subprocess.SubprocessError) as error:
+            exists, reason = False, str(error)
+        if not exists:
+            errors.append(f"{path.relative_to(ROOT)}:{line_number}: {repo}@{ref} does not resolve upstream: {reason}")
     return errors
 
 

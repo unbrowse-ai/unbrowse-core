@@ -741,7 +741,7 @@ Read from the live services on 30 October 2026.
   moved to the environment.
 - **Require the action-pin check in branch protection.** `.github/workflows/ci.yml` runs
   `python3 .github/scripts/check-pinned-actions.py --verify-upstream`, checking composite actions, sub-paths, and that
-  each SHA is reachable from the upstream default branch. Configure the CI status check as required for protected
+  each SHA is reachable from an upstream branch or tag. Configure the CI status check as required for protected
   branches in GitHub settings; a workflow cannot make its own check required.
 - **Package provenance.** The release workflow publishes npm tarballs with `--provenance`. In npm package settings,
   enable trusted publishing for `unbrowse-ai/unbrowse-core`, workflow `.github/workflows/release.yml`, environment

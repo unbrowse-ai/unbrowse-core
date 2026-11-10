@@ -13,31 +13,22 @@ class PinnedActionsTest(unittest.TestCase):
     def test_composite_action_files_are_checked(self):
         fixture = SCRIPT.parent / "test/fixtures/composite-action/action.yml"
         self.assertIn(fixture, module.action_files())
+        self.assertFalse(any("unbrowse-settlement/lib/openzeppelin-contracts" in str(path) for path in module.action_files()))
         self.assertEqual(module.check(fixture), [])
 
     def test_a_pinned_sha_must_exist_upstream(self):
         from unittest.mock import patch
-        from urllib.error import URLError
 
         fixture = SCRIPT.parent / "test/fixtures/composite-action/action.yml"
-        with patch.object(module, "urlopen", side_effect=URLError("missing upstream commit")):
+        with patch.object(module, "upstream_has_commit", return_value=(False, "missing upstream commit")):
             self.assertIn("does not resolve upstream", module.check_upstream(fixture)[0])
 
     def test_an_impostor_sha_from_a_fork_is_refused(self):
-        import json
         from unittest.mock import patch
 
         fixture = SCRIPT.parent / "test/fixtures/composite-action/action.yml"
-        replies = [json.dumps({"default_branch": "main"}).encode(), json.dumps({"status": "ahead"}).encode()]
-
-        class Response:
-            status = 200
-            def __enter__(self): return self
-            def __exit__(self, *args): return False
-            def read(self): return replies.pop(0)
-
-        with patch.object(module, "urlopen", side_effect=lambda *args, **kwargs: Response()):
-            self.assertIn("not reachable from upstream", module.check_upstream(fixture)[0])
+        with patch.object(module, "upstream_has_commit", return_value=(False, "SHA is not reachable from an upstream branch or tag")):
+            self.assertIn("not reachable from an upstream branch or tag", module.check_upstream(fixture)[0])
 
     def test_full_sha_and_local_path_are_accepted(self):
         with tempfile.TemporaryDirectory() as temp:
