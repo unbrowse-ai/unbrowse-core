@@ -282,24 +282,26 @@ const loadModule = async (abs, src) => {
   }
   if (settleTimer) clearTimeout(settleTimer);
   if (typeof vm.SourceTextModule !== 'function') throw new Error('import: this runtime has no module support');
+  // A module's dependency is the route's own script when the route carries it: the linker asks for it by name, and a
+  // carried body answers without a line to the site. Fetching each one over the bridge made a hundred-chunk graph
+  // take longer to link than the answer's whole budget (Etsy's boot never finished).
+  const heldModule = async (specifier, base) => {
+    let dep = String(specifier);
+    try { dep = new URL(specifier, base).href; } catch (e) {}
+    const held = carried.get(dep);
+    if (held != null) return loadModule(dep, held);
+    const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
+    if (!r || !r.status) throw new Error('import: ' + dep);
+    return loadModule(dep, r.body);
+  };
   const mod = new vm.SourceTextModule(src, {
     identifier: abs,
     context: g,
     initializeImportMeta: (meta) => { meta.url = abs; },
-    importModuleDynamically: async (specifier) => {
-      const dep = new URL(specifier, abs).href;
-      const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
-      if (!r || !r.status) throw new Error('import: ' + dep);
-      return loadModule(dep, r.body);
-    },
+    importModuleDynamically: async (specifier) => heldModule(specifier, abs),
   });
   moduleCache.set(abs, mod);
-  await mod.link(async (specifier) => {
-    const dep = new URL(specifier, abs).href;
-    const r = await bridge({ method: 'GET', url: dep, headers: {}, body: null });
-    if (!r || !r.status) throw new Error('import: ' + dep);
-    return loadModule(dep, r.body);
-  });
+  await mod.link((specifier) => heldModule(specifier, abs));
   await mod.evaluate();
   arm();
   return mod;
@@ -1082,6 +1084,17 @@ const backstop = setTimeout(done, spec.settleMs + 64000);
   if (process.env.UNBROWSE_SIGN_DEBUG) {
     try {
       const storeKeys = (store) => { const out = []; try { const n = store && store.length || 0; for (let i = 0; i < Math.min(n, 40); i++) { const k = store.key(i); if (k) out.push(k); } } catch (e) {} return out; };
+      // What the page has and what it is waiting on: the elements at the top of the body, and the consent globals a
+      // gate registers (one that exposes `ready` is where a page's boot waits for a third party). The body's shape says
+      // whether the carried markup kept the mount the page's app renders into; nothing here names a site.
+      const gated = Object.keys(g).filter((k) => /consent|tcf|gpp|cmp|funding|airgap/i.test(k)).slice(0, 20);
+      const kids = [];
+      try {
+        const body = g.document.body;
+        const first = body && body.children;
+        const n = first && first.length || 0;
+        for (let i = 0; i < Math.min(n, 12); i++) { const el = first[i]; if (el) kids.push(String(el.tagName || '?').toLowerCase() + (el.id ? '#' + el.id : '')); }
+      } catch (e) {}
       const summary = {
         url: (g.location && g.location.href) || '',
         visibility: (g.document && g.document.visibilityState) || '',
@@ -1089,7 +1102,9 @@ const backstop = setTimeout(done, spec.settleMs + 64000);
         local: storeKeys(g.localStorage),
         session: storeKeys(g.sessionStorage),
         root: !!(g.document && g.document.getElementById && g.document.getElementById('root')),
-        consent: Object.keys(g).filter((k) => /consent|tcf|gpp|cmp|funding/i.test(k)).slice(0, 20),
+        bodyKids: kids,
+        consent: gated,
+        waitingOn: gated.filter((k) => { try { return typeof g[k].ready === 'function'; } catch (e) { return false; } }),
       };
       process.stderr.write('[page-state] ' + JSON.stringify(summary) + '\n');
     } catch (e) {}
@@ -1538,7 +1553,7 @@ pub(crate) struct DoorRun {
 /// Boots a challenge page's own scripts, with the session the walk had and a line to the node for its calls, and
 /// returns what it made and what it wrote. Not a route and not a site's data: the page's own proof, run in the
 /// page-shaped sandbox so a clearance the page earns is the site's, honestly computed. A page that asks for a
-/// person's act (a slider, a captcha) writes nothing, and the caller leaves the door to them.
+/// person's act (a slider, a captcha) writes nothing here; a browser or a solver meets that door instead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn door_pass(scripts: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<DoorRun> {
     let program = runtime()?;
