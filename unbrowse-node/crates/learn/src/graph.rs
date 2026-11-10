@@ -1875,6 +1875,35 @@ mod tests {
         }
     }
 
+    /// A caller's word that the site's own call carries in a POST JSON body is the caller's input, not the walk's
+    /// constant: a search API that takes its query in the body (`{"q":"innodb"}`, mysql.com's Oracle search) is asked
+    /// for another word by the same route. The body template blanks it and the replay writes what the caller sends.
+    #[test]
+    fn a_value_in_a_json_body_is_the_callers_input() {
+        let page = walked("GET", "https://www.mysql.com/search/?q=innodb", &[], None, "<html></html>");
+        let mut call = walked(
+            "POST",
+            "https://search-api.oracle.com/api/latest/qsearch",
+            &[("content-type", "application/json"), ("accept", "application/json, text/plain, */*")],
+            None,
+            r#"{"searchQuery":"innodb","total":42}"#,
+        );
+        call.request_body = Some(r#"{"q":"innodb","size":10,"offset":0}"#.into());
+        call.response_mime = "application/json".into();
+        let walk = Trace { exchanges: vec![page, call], inputs: vec![crate::trace::Input::new("q", "innodb")] };
+        let g = build(&[walk], |e| e.url.path().contains("qsearch")).unwrap();
+        let step = g.steps.last().unwrap();
+        let field = step.fields.iter().find(|f| f.loc == Loc::Json("/q".into())).expect("the body's q is a field");
+        assert!(matches!(field.class, Class::Input { .. }), "the caller's word, not the walk's: {:?}", field.class);
+        let template = match step.body.as_ref().expect("a body") {
+            Body::Json { template, .. } => template.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(template.pointer("/q"), Some(&Value::Null), "the walk's word is not sent: {template}");
+        // The other body values are still the call's own settings.
+        assert_eq!(template.pointer("/size"), Some(&serde_json::json!(10)));
+    }
+
     fn walked(method: &str, url: &str, sent: &[(&str, &str)], set_cookie: Option<&str>, body: &str) -> Exchange {
         Exchange {
             method: method.into(),

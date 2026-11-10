@@ -61,8 +61,8 @@ pancakes`) answered both times with `how: called` and `browser: false`, so they 
 | ebay.de | route kept (`GET /sch/i.html?_nkw={_nkw}`): `kaffeemaschine` answered `called`, `browser: false`, 2188 ms, value present; `antike` needed the browser | `curl` with a full navigation-shaped header set answers **403 Error Page** too: the site refuses this network, not one request shape |
 | ebay.com | route kept (`63ec23462a7652db`): `camera` answered `called` but `browser: true`; `binoculars` fell to `browse` | same 403 to `curl` |
 | ieee.org | route kept (`POST /rest/search`, input `queryText`): the replay answered **418** with the site's bot page | the same POST from `curl` with browser headers answers **200** and the search JSON: the refusal is aimed at the node's browser-shaped TLS, not at the request |
-| aljazeera.com | route kept (`GET /search/{search}`): the replay answers the page itself, a shell whose text is "Search / protected by reCAPTCHA / Loading" | its results are drawn by a `/graphql` call whose query sits in a `variables` JSON the learner keeps as a constant, so the second value cannot ride in it |
-| dailymotion.com | route kept (`POST /v1`, input `search`, the query in the body): the plain call answered **500** | the site's own API answers a plain client with its Cloudflare wall |
+| aljazeera.com | route kept: its `/search/<word>` page is a shell ("Search / protected by reCAPTCHA / Loading") and the results come from its own `SearchQuery` call | the stored route was learned from a walk whose picked call carried `variables={}` (the page's own first query), and by the last attempt `curl` to the page answered **403**: the site is refusing this machine |
+| dailymotion.com | route kept (`POST /v1`, **input `search`, the query in the body**): the plain call answered **500** | the site's own API answers a plain client with its Cloudflare wall |
 | loc.gov | **Cloudflare Turnstile passed in the browser**: `look` showed "Verify you are human", one click on the checkbox let the page through to loc.gov (503 that minute); a later search learned a route | the plain replay was still refused, so the clearance did not carry to the transport |
 | hilton.com | the walk's page says "SOMETHING WENT WRONG" | the site's own error page for this network |
 | opentable.sg | the walk's page says "Access Denied" (Akamai, with a reference number) | the site's edge refuses this network |
@@ -76,7 +76,7 @@ pancakes`) answered both times with `how: called` and `browser: false`, so they 
 | reddit.com | gate | "You've been blocked by network security" |
 | bestbuy.com | gate | a country chooser |
 | pinterest.com | login wall | "Welcome to Pinterest — log in" |
-| mysql.com | not chased | its search is `POST search-api.oracle.com/api/latest/qsearch`, a body-only query the first pass learned as a page |
+| mysql.com | the case URL redirects away and loses the query (`curl -L`: `https://www.mysql.com/search/?q=innodb` -> **403** at `https://www.oracle.com/search/results?cat=mysql`); the learned call `POST /api/latest/qsearch` carries `"q":""` and no inputs | the caller's word never reached the site's search, so there was nothing to bind |
 | etsy.com, trip.com | learned, called | `browser: true` on the second ask: the route needed the page again |
 
 ## What the second pass found
@@ -91,10 +91,16 @@ pancakes`) answered both times with `how: called` and `browser: false`, so they 
   with its bot page while the same POST from `curl` on the same machine answers 200 with the search JSON — and the
   node's two transports disagree with each other (a headerless probe: plain 418, Chrome-profiled 415), so the site's
   edge branches on the fingerprint, not the headers. `ebay.de`/`ebay.com` refuse `curl` too.
-- **`aljazeera.com` is not a wall at all.** Its `/search/<word>` page answers 200 to the node's own transport; the page
-  is a shell whose results are drawn by a script (`text`: "Search / protected by reCAPTCHA / Loading"), and the
-  results come from a `/graphql` call whose query rides inside a `variables` JSON the learner keeps as a constant.
-  Replaying that page is answered; getting the results needs the body's query bound as an input.
+- **`aljazeera.com` is not a wall, and not a learner gap either.** Its `/search/<word>` page answered 200 to the
+  node's own transport, a shell whose results come from its own `SearchQuery` call. The engine already binds a
+  caller's word that sits *inside* a longer value — a `variables` JSON in a query, a JSON body — and a unit test now
+  says so (`graph::tests::a_value_in_a_json_body_is_the_callers_input`). The stored route was learned from a walk
+  whose picked call carried `variables={}`, and by the last attempt the page itself answered **403** to `curl`: the
+  site is refusing this machine after this many walks.
+- **The three "body query" cases are not one engine gap.** `dailymotion.com`'s route already carries its query as the
+  input `search` (the body binding works) and its plain call is answered 500 by the site's own wall; `mysql.com`'s case
+  URL never hands its query to the search at all (the redirect above); `aljazeera.com`'s gap was the pick, not the
+  binder.
 - **Four cases cannot pass as written.** `vivo.com.cn` and `chase.com` carry the bank's own note that the URL is a
   404 page; `service.gov.uk` does not resolve; `lazada.com`'s URL 404s.
 - **Two cases are network refusals.** `ebay.de`, `ebay.com`, `hbo.com`, `opentable.sg`, `reddit.com` refuse a plain
