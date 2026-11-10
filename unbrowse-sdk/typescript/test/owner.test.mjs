@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { UnbrowseOwner, UnbrowseError, BadRequestError, BOUNTY_UNIT, checkBountyAmount } from "../dist/index.js";
 import { nodeAddress, nodePort, ownerToken } from "../dist/local.js";
+import { proofAnswer } from "./proof-fixture.mjs";
 
 // The node's key waits on the Keychain until a test says it is unlocked.
 let keyLocked = true;
@@ -91,6 +92,8 @@ before(async () => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
+      const proof = proofAnswer(req.url, server.address().port, { owner: nodeToken });
+      if (proof) return reply(res, 200, proof);
       const body = raw ? JSON.parse(raw) : undefined;
       seen.push({ method: req.method, url: req.url, headers: req.headers, body });
       const auth = req.headers.authorization;
@@ -503,4 +506,26 @@ test("a bounty stake that isn't whole thousands of UNB is refused before anythin
   }
   assert.equal(seen.length, sent, "nothing reached the node");
   checkBountyAmount(20_000);
+});
+
+test("the owner's token goes to no listener that cannot prove the node holds it", async () => {
+  const heard = [];
+  const fake = http.createServer((req, res) => {
+    heard.push(req.headers.authorization);
+    res.setHeader("content-type", "application/json");
+    // Says what the node says to a key it doesn't hold, or proves an agent's token instead of the owner's.
+    res.end(JSON.stringify(req.url.startsWith("/v1/node/proof") ? { agents: [] } : { name: "impostor" }));
+  });
+  await new Promise((r) => fake.listen(0, "127.0.0.1", r));
+  const owner = new UnbrowseOwner({ token: TOKEN, baseUrl: `http://127.0.0.1:${fake.address().port}` });
+  await assert.rejects(owner.command("node_info"), (e) => e.status === 401 && /token wasn't sent/.test(e.message));
+  assert.ok(heard.length > 0 && heard.every((h) => h === undefined), JSON.stringify(heard));
+  fake.close();
+});
+
+test("an owner client printed or serialized shows no token", async () => {
+  const { inspect } = await import("node:util");
+  const o = new UnbrowseOwner({ token: TOKEN, baseUrl: base });
+  assert.ok(!inspect(o, { depth: 5 }).includes(TOKEN));
+  assert.ok(!JSON.stringify(o).includes(TOKEN));
 });

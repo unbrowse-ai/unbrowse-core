@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { readFileSync } from "node:fs";
 import { Unbrowse } from "../dist/index.js";
+import { proofAnswer } from "./proof-fixture.mjs";
 import * as aiSdk from "../dist/adapters/ai-sdk.js";
 import * as langchain from "../dist/adapters/langchain.js";
 import * as mastra from "../dist/adapters/mastra.js";
@@ -53,6 +54,8 @@ before(async () => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
+      const proof = proofAnswer(req.url, server.address().port, { agents: [TOKEN] });
+      if (proof) return res.end(JSON.stringify(proof));
       const body = raw ? JSON.parse(raw) : undefined;
       seen.push({ method: req.method, url: req.url, body });
       const [status, out] = answer(req, body);

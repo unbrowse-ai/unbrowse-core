@@ -15,7 +15,10 @@ import Default, {
   NodeTimeoutError,
   BrowserMissingError,
   UnprocessableEntityError,
+  nodeProof,
+  tokenKey,
 } from "../dist/index.js";
+import { proofAnswer } from "./proof-fixture.mjs";
 
 const TOKEN = "agent-token";
 const seen = [];
@@ -148,6 +151,8 @@ before(async () => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
+      const proof = proofAnswer(req.url, server.address().port, { agents: [TOKEN, OLD_TOKEN] });
+      if (proof) return res.end(JSON.stringify(proof));
       const body = raw ? JSON.parse(raw) : undefined;
       seen.push({ method: req.method, url: req.url, headers: req.headers, body });
       const [status, json] = answer(req, body);
@@ -458,8 +463,8 @@ test("eval gives a long script its time", async () => {
   assert.deepEqual(last().body.do, ["eval", "--timeout", "120000", "await slow()"]);
 });
 
-test("the MCP server config points at /mcp with the token", () => {
-  assert.deepEqual(node().mcpServer(), { type: "http", url: `${base}/mcp`, headers: { Authorization: `Bearer ${TOKEN}` } });
+test("the MCP server config points at /mcp with the token", async () => {
+  assert.deepEqual(await node().mcpServer(), { type: "http", url: `${base}/mcp`, headers: { Authorization: `Bearer ${TOKEN}` } });
 });
 
 test("cards come from the vault as references, never numbers", async () => {
@@ -525,4 +530,75 @@ test("every primitive the node has is reachable from the SDK", async () => {
       assert.ok(seen.slice(before).some((r) => r.method === p.method && new URL(r.url, "http://x").pathname === want), `${m}() reaches ${p.method} ${want}`);
     }
   }
+});
+
+// A process that took the node's port while it was away: answers like the node, but can't prove the token.
+async function impostor(answerProof) {
+  const heard = [];
+  const fake = http.createServer((req, res) => {
+    heard.push({ url: req.url, authorization: req.headers.authorization });
+    res.setHeader("content-type", "application/json");
+    if (req.url.startsWith("/v1/node/proof")) return res.end(JSON.stringify(answerProof(req)));
+    res.end(JSON.stringify({ agent: "claude", address: "0xabc", node: "impostor" }));
+  });
+  await new Promise((r) => fake.listen(0, "127.0.0.1", r));
+  return { fake, heard, base: `http://127.0.0.1:${fake.address().port}` };
+}
+
+test("a client sends no token to a listener that cannot prove the node", async () => {
+  const answers = [
+    () => ({ agents: [] }), // knows no such token
+    () => ({ address: "0x1", signature: "0x2", agents: ["00".repeat(32)] }), // a proof for something else
+    (req) => {
+      // Replays the challenge's own bytes, or another port's proof: neither is this token's at this port.
+      const u = new URL(req.url, "http://x");
+      return { agents: [u.searchParams.get("challenge")], owner: nodeProof(TOKEN, 1, new Uint8Array(32)) };
+    },
+    () => "not json at all",
+  ];
+  for (const answer of answers) {
+    const { fake, heard, base: at } = await impostor(answer);
+    const n = new UnbrowseNode({ token: TOKEN, baseUrl: at });
+    await assert.rejects(n.whoami(), (e) => e instanceof AuthenticationError && /token wasn't sent/.test(e.message));
+    await assert.rejects(n.mcpServer(), AuthenticationError);
+    assert.ok(heard.length > 0 && heard.every((h) => h.authorization === undefined), JSON.stringify(heard));
+    assert.ok(heard.every((h) => !h.url.includes(TOKEN)), "the token is never in an address");
+    fake.close();
+  }
+});
+
+test("each request with a token asks a fresh proof, naming the token's key and never the token", async () => {
+  const before = seen.length;
+  const proofs = [];
+  const n = new UnbrowseNode({
+    token: TOKEN,
+    baseUrl: base,
+    fetch: (url, init) => {
+      if (String(url).includes("/v1/node/proof")) proofs.push(String(url));
+      return fetch(url, init);
+    },
+  });
+  await n.whoami();
+  await n.whoami();
+  assert.equal(seen.length - before, 2);
+  assert.equal(proofs.length, 2, "a proof before each request");
+  const challenges = proofs.map((p) => new URL(p).searchParams.get("challenge"));
+  assert.notEqual(challenges[0], challenges[1], "each challenge is fresh");
+  assert.ok(proofs.every((p) => new URL(p).searchParams.get("key") === tokenKey(TOKEN) && !p.includes(TOKEN)));
+});
+
+test("the proof is the node's own formula (unbrowse_core::node_proof, token_key)", () => {
+  // Computed with Rust's sha3 Keccak256, as the node does.
+  assert.equal(nodeProof("tok", 7788, new Uint8Array(32)), "1394404167674c857f246c84149229696dc3f4e2d829f893914b4945e032bae9");
+  const long = "stub-agent-token-with-a-long-tail-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789-more";
+  assert.equal(nodeProof(long, 54321, Uint8Array.from({ length: 32 }, (_, i) => i)), "be38d7653dea6c428244eba22dea9582aca1bce53455685aaa6d62239c1c41f7");
+  assert.equal(tokenKey("tok"), "0d7754b49bec69cd9f8059ca68ae6ccbe9c94d48193c7563570389509a9a4dd6");
+});
+
+test("a client printed or serialized shows no token", async () => {
+  const { inspect } = await import("node:util");
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: base, autoStart: { token: TOKEN } });
+  assert.ok(!inspect(n, { depth: 5 }).includes(TOKEN), inspect(n));
+  assert.ok(!JSON.stringify(n).includes(TOKEN));
+  assert.equal((await n.whoami()).node, "lewis-mac", "the client still works");
 });
