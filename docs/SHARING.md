@@ -197,14 +197,33 @@ only. The client measures the graph again whenever a run would be handed the own
 runs with none of the owner's session and is asked about again on the next call. A no runs the route with none of the
 owner's session.
 
-The question shows the route whole or not at all (`run::consent_question`). It lists every distinct request (method,
-host, path), each value it sends and where that value comes from, fixed values in full (body-template leaves included),
-and which requests carry a body. It says the session the site sets during the call goes along too. It is plain ASCII:
-controls, bidirectional and invisible marks and non-ASCII letters are written as code points, and hosts appear in their
-`xn--` form. A route with more than 12 distinct requests, more than 16 values in a request, a value over 80 characters,
-or a question over 6000 characters isn't asked about, and runs with none of the owner's session. A stranger's route
-also sends nothing off its own site, whatever it was allowed. A route that could use no session (the owner holds none for its site, and none of its
-steps names a session value or is answered with a cookie) isn't asked about.
+The question shows the route whole or not at all (`run::consent_question`). It shows:
+
+- every request, in the order it is sent, a repeat listed again;
+- its method and full address: scheme, host, any port, path, and the query the call builds;
+- every query, header, cookie and body value, and where it comes from (fixed values in full, an input's default
+  included);
+- each body as it is templated;
+- the exact origins the session goes to, and that no other host gets it, another host of the same site included;
+- the start page, and whether it is fetched with the session;
+- the page the requests say they come from;
+- that the session the site sets during the call goes along too.
+
+It is plain ASCII: controls, bidirectional and invisible marks and non-ASCII letters are written as code points, and
+hosts appear in their `xn--` form.
+
+What the question can't describe is never asked about, and the route runs with none of the owner's session
+(`run::describable`). That covers a page the route boots, its scripts or markup, the answers the page read, a step the
+page's code signs or a browser runs, a producer or any other value made by page code, a value held inside another, a
+multipart or opaque body, and any part added to the graph later. The check is default-deny over the serialized graph.
+A route over the bounds isn't asked about either: more than 12 requests, more than 16 values in a request, a value over
+80 characters, a body over 400 characters, or a question over 6000 characters.
+
+A stranger's route reaches only the exact origins its graph names (`client::origins_of`), on its own site: a request
+anywhere else is refused before it is sent. A cookie of the owner's jar is attached only where both hold: the request's
+origin is one the route names, and the cookie's own reach covers the host. A sibling subdomain, which may be someone
+else's, gets nothing. A route that could use no session (the owner holds none for its site, and none of its steps names
+a session value or is answered with a cookie) isn't asked about.
 
 Nor does it carry a session it made for itself without that yes. A cookie or token the site sets during the call
 (a sign-in fixed in the route, under a name the owner's jar never held) is never sent again in that call. The rule is
