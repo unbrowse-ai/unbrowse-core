@@ -90,6 +90,9 @@ pub async fn stake_for(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &s
     // keeps the allowance it needs, which is the stake's amount and no more.
     if sent.as_ref().err().is_none_or(|e| !crate::rpc::unsettled(e)) {
         take_back_allowance(&p, d.settlement, d.unb, me).await?;
+    } else {
+        // The stake may still land and pull it; the allowance is owed back all the same, before the next.
+        note_pending_reset(d.settlement, d.unb, "the stake it was for may still land")?;
     }
     let receipt = sent?;
     if !receipt.status() {

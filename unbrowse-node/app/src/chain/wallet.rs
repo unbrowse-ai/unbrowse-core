@@ -271,31 +271,113 @@ pub(crate) fn allowance_to_set(allowed: U256, amount: U256) -> Option<U256> {
     (allowed != amount).then_some(amount)
 }
 
+/// An allowance the node set and couldn't confirm taken back: retried before any other approval (`approve`), and the
+/// owner told.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingReset {
+    pub spender: Address,
+    pub token: Address,
+    pub at: u64,
+}
+
+fn resets_path() -> PathBuf {
+    dir().join("allowance-resets.json")
+}
+
+/// The allowances still to take back.
+pub fn pending_resets() -> Result<Vec<PendingReset>, String> {
+    store::read_json_strict(&resets_path(), &unbrowse_files::ALLOWANCE_RESETS)
+}
+
+/// Keeps `spender`'s allowance of `token` as one to take back, once, and tells the owner. Under the file's lock across
+/// processes; a record that can't be kept is an error.
+pub(crate) fn note_pending_reset(spender: Address, token: Address, why: &str) -> Result<(), String> {
+    let _file = store::hold_money_file(&resets_path(), store::MONEY_LOCK_WAIT)?;
+    let mut all = pending_resets()?;
+    if !all.iter().any(|r| r.spender == spender && r.token == token) {
+        all.push(PendingReset { spender, token, at: store::now() });
+        store::write_json(&resets_path(), &unbrowse_files::ALLOWANCE_RESETS, &all)?;
+        store::tell_once(&resets_path(), &format!("{spender:#x} may still pull {token:#x} from this wallet: taking its allowance back didn't confirm ({why}). The node takes it back before it approves anything else"));
+    }
+    Ok(())
+}
+
+fn clear_pending_reset(spender: Address, token: Address) -> Result<(), String> {
+    let _file = store::hold_money_file(&resets_path(), store::MONEY_LOCK_WAIT)?;
+    let mut all = pending_resets()?;
+    let had = all.len();
+    all.retain(|r| !(r.spender == spender && r.token == token));
+    if all.len() != had {
+        store::write_json(&resets_path(), &unbrowse_files::ALLOWANCE_RESETS, &all)?;
+    }
+    Ok(())
+}
+
+/// Whether taking an allowance back is done: the write went (`sent`) and the allowance reads nothing at the chain's
+/// final block (`after`). Anything less is a reset still owed.
+pub fn reset_done(sent: bool, after: Option<U256>) -> bool {
+    sent && after == Some(U256::ZERO)
+}
+
+/// `spender`'s allowance of `token` from `me` at the chain's final block, checked against the owner's second RPC
+/// when there is one (`rpc::read_agreed`).
+async fn allowance_settled(p: &impl Provider, spender: Address, token: Address, me: Address) -> Result<U256, String> {
+    use alloy::sol_types::SolCall;
+    let data = UNB::allowanceCall { owner: me, spender }.abi_encode();
+    let got = crate::rpc::read_agreed(p, token, data.into()).await?;
+    UNB::allowanceCall::abi_decode_returns(&got).map_err(|e| e.to_string())
+}
+
 /// Lets `spender`, one of the deployment's contracts (`spender_allowed`), pull exactly `amount` of `token` from the
 /// owner, for the one write that needs it: an allowance above it, an unlimited one an older node left included, is
-/// brought down to it. The write that pulls it spends it; `take_back_allowance` takes back whatever that write didn't. A USDC
-/// deposit needs none (`deposit`, EIP-3009). UNB has the ERC-20 allowance ABI USDC's binding names.
+/// brought down to it, and it reads as that at the chain's final block before the write goes. Every allowance still to
+/// take back (`pending_resets`) is taken back first; one that won't be refuses this one. The write that pulls it spends
+/// it; `take_back_allowance` takes back whatever that write didn't. A USDC deposit needs none (`deposit`, EIP-3009).
+/// UNB has the ERC-20 allowance ABI USDC's binding names.
 pub(crate) async fn approve(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), d: &Deployment, spender: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
     if !spender_allowed(d, spender, token) {
         return Err(format!("{spender:#x} isn't one of this deployment's contracts, so no allowance of {token:#x} goes to it"));
+    }
+    for r in pending_resets()? {
+        take_back_allowance(p, r.spender, r.token, me).await.map_err(|e| format!("an allowance still to take back comes first: {e}"))?;
     }
     let t = UNB::new(token, p);
     let allowed = t.allowance(me, spender).call().await.map_err(|e| e.to_string())?;
     if let Some(to) = allowance_to_set(allowed, amount) {
         let _ = send!(t.approve(spender, to), "approving the token");
+        let now = allowance_settled(p, spender, token, me).await?;
+        if now != to {
+            note_pending_reset(spender, token, "the approval didn't read back")?;
+            return Err(format!("the allowance of {token:#x} for {spender:#x} reads {now} after approving {to}, so nothing that needs it was sent"));
+        }
     }
     Ok(())
 }
 
 /// Takes back what is left of `spender`'s allowance of `token`, once the write it was for is over, landed or not: no
-/// allowance outlives the write it was given for.
+/// allowance outlives the write it was given for. Done only when the allowance reads nothing at the chain's final
+/// block (`reset_done`); otherwise it is kept as owed (`note_pending_reset`), the owner told, and an error returned.
 pub(crate) async fn take_back_allowance(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), spender: Address, token: Address, me: Address) -> Result<(), String> {
     let t = UNB::new(token, p);
     let allowed = t.allowance(me, spender).call().await.map_err(|e| e.to_string())?;
-    if !allowed.is_zero() {
-        let _ = send!(t.approve(spender, U256::ZERO), "taking back the token's allowance");
+    let sent: Result<(), String> = async {
+        if !allowed.is_zero() {
+            let _ = send!(t.approve(spender, U256::ZERO), "taking back the token's allowance");
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+    let after = allowance_settled(p, spender, token, me).await.ok();
+    if reset_done(sent.is_ok(), after) {
+        return clear_pending_reset(spender, token);
+    }
+    let why = match (&sent, after) {
+        (Err(e), _) => e.clone(),
+        (Ok(()), Some(left)) => format!("it reads {left} at the final block"),
+        (Ok(()), None) => "its allowance couldn't be read back".into(),
+    };
+    note_pending_reset(spender, token, &why)?;
+    Err(format!("taking back the allowance of {token:#x} for {spender:#x}: {why}; it is taken back before anything else is approved"))
 }
 
 pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
@@ -639,6 +721,23 @@ pub async fn withdraw_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Option
 #[cfg(test)]
 mod allowance_tests {
     use super::*;
+
+    /// Taking an allowance back is done only when its write went and the allowance reads nothing at the final block;
+    /// any other ending is kept as owed, said to the owner, and retried before the next approval.
+    #[test]
+    fn failed_allowance_reset_is_reported_and_never_marked_complete() {
+        assert!(reset_done(true, Some(U256::ZERO)));
+        assert!(!reset_done(false, Some(U256::ZERO)), "a write that failed, whatever the reading");
+        assert!(!reset_done(true, Some(U256::from(5u8))), "an allowance still there");
+        assert!(!reset_done(true, None), "an allowance that couldn't be read back");
+        let _home = store::scratch_home("allowance-resets");
+        let (s, t) = (Address::repeat_byte(0x5e), Address::repeat_byte(0x0b));
+        note_pending_reset(s, t, "reverted").unwrap();
+        note_pending_reset(s, t, "reverted").unwrap();
+        assert_eq!(pending_resets().unwrap().iter().map(|r| (r.spender, r.token)).collect::<Vec<_>>(), [(s, t)], "kept once");
+        clear_pending_reset(s, t).unwrap();
+        assert!(pending_resets().unwrap().is_empty(), "and let go once done");
+    }
 
     fn deployment() -> Deployment {
         Deployment {

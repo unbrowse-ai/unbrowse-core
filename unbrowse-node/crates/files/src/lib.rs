@@ -348,6 +348,8 @@ pub const WATCHING: Format = items("watching", "<chain>/watching.json");
 pub const SENDING: Format = items("sending", "<chain>/sending.json");
 /// What the node's own key spent on network fees today, against the owner's daily budget (`app/src/rpc.rs`).
 pub const GAS_SPENT: Format = fields("gas-spent", "<chain>/gas-spent.json");
+/// Allowances the node set and couldn't confirm taken back, retried before any other approval (`app/src/chain/wallet.rs`).
+pub const ALLOWANCE_RESETS: Format = items("allowance-resets", "<chain>/allowance-resets.json");
 /// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
 pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
 /// What the owner's agent said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec §88).
@@ -419,6 +421,7 @@ pub const ALL: &[&Format] = &[
     &WATCHING,
     &SENDING,
     &GAS_SPENT,
+    &ALLOWANCE_RESETS,
     &WITNESS,
     &BOUNTY_AUTO,
     &HANDED,

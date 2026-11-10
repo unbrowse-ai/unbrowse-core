@@ -214,6 +214,9 @@ pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), intent: &s
             // What the post didn't pull goes back once its fate is known; one that may still land keeps exactly its own.
             if sent.as_ref().err().is_none_or(|e| !crate::rpc::unsettled(e)) {
                 take_back_allowance(&p, b, d.unb, me).await?;
+            } else {
+                // The post may still land and pull it; the allowance is owed back all the same, before the next.
+                note_pending_reset(b, d.unb, "the post it was for may still land")?;
             }
             sent?
         }

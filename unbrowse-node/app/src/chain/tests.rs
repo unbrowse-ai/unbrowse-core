@@ -1893,6 +1893,24 @@ async fn a_write_of_the_nodes_is_proven_against_its_block() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// An allowance lasts its one write: after a stake, Settlement's allowance of the wallet's UNB reads nothing at the
+/// final block, and nothing is left owed. `cargo test -p unbrowse-node-app an_allowance_reads_nothing -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn an_allowance_reads_nothing_after_the_write_it_was_for() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("allowance-after", 0.01, 1).await;
+    let d = chain.deployed().unwrap();
+    let me = owner_address(&keys).unwrap();
+    stake_route(&chain, &keys, "route-a", 100.0).await.unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let left = UNB::new(d.unb, &p).allowance(me, d.settlement).block(crate::rpc::SETTLED).call().await.unwrap();
+    assert_eq!(left, U256::ZERO, "nothing left to pull");
+    assert!(pending_resets().unwrap().is_empty(), "and nothing owed");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Epochs count blocks, never timestamps (R1.28): a jump of the chain's clock moves no epoch, and a day on a devnet is
 /// an epoch of blocks, which moves it by one and the clock with it. `cargo test -p unbrowse-node-app
 /// a_clock_jump_moves_no_epoch -- --ignored`
