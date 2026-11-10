@@ -479,9 +479,10 @@ mod tests {
     fn a_tower_never_pays_more_gas_than_the_lines_pay_out() {
         let lines = vec![line(1, 1, 0, 5)];
         let usdc = |x: U256| x.to::<u64>() as f64 * 0.01;
-        // One line paying 0.01 USDC: about 234,000 gas fits at 40 gwei (0.009) and not at 80 (0.019).
-        assert!(worth(&lines, 40_000_000_000, usdc));
-        assert!(!worth(&lines, 80_000_000_000, usdc));
+        // One line paying 0.01 USDC: a claim of it takes about 329,000 gas by the model (314,665 measured), which fits
+        // at 25 gwei (0.008) and not at 40 (0.013).
+        assert!(worth(&lines, 25_000_000_000, usdc));
+        assert!(!worth(&lines, 40_000_000_000, usdc));
     }
 
     // ---- on a local chain ----
