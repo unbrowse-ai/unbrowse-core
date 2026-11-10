@@ -1221,6 +1221,9 @@ pub(crate) mod tests {
         use alloy::sol_types::SolCall;
         let _one = crate::testchain::one_at_a_time().await;
         let anvil = crate::testchain::Anvil::start(crate::arc::LOCAL_CHAIN_ID).await;
+        // The test's Anvil is the node's chain: what a write is proven against is the node's own chain (`proof`).
+        let home = crate::testchain::home("batched");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", anvil.port.to_string())]);
         let key = PrivateKeySigner::random();
         let me = key.address();
         anvil.fund(me).await;
@@ -1251,6 +1254,7 @@ pub(crate) mod tests {
         let receipts = batch(&p, vec![mint(3), mint(4)], "two mints").await.unwrap();
         assert_eq!((receipts.len(), receipts[0].status(), receipts[0].to), (1, true, Some(crate::arc::MULTICALL3_FROM)), "one transaction, to Multicall3From");
         assert_eq!(sent().await, before + 1);
+        let _ = std::fs::remove_dir_all(&home);
         Ok(())
     }
 
