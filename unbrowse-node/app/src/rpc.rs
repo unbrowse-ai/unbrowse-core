@@ -309,8 +309,13 @@ where
     let _ = crate::inflight::note_nonce(payer, nonce, ours);
     let mined = receipt_of(&call.provider, ours, RECEIPT_TIMEOUT).await.map_err(|e| unsettled_error(what, e))?;
     let receipt = finalized(&call.provider, mined).await.map_err(|e| unsettled_error(what, e))?;
-    settle_proven(&call.provider, spend, ours, &receipt, Some(crate::proof::signed_fee(&signed))).await.map_err(|e| unsettled_error(what, e))?;
-    Ok(receipt)
+    let proven = settle_proven(&call.provider, spend, ours, &receipt, Some(crate::proof::signed_fee(&signed))).await.map_err(|e| unsettled_error(what, e))?;
+    // Nothing a write did is taken on its receipt alone: a receipt the block can't be shown to hold leaves the write
+    // as one that may still land (`unsettled`), whatever it says.
+    match crate::inflight::verdict(receipt.status(), proven.map(|p| p.ran)) {
+        crate::inflight::Verdict::Landed | crate::inflight::Verdict::Reverted => Ok(receipt),
+        crate::inflight::Verdict::Waiting | crate::inflight::Verdict::Contradicted => Err(unsettled_error(what, "its receipt can't be proven against its block yet")),
+    }
 }
 
 /// The receipt of the node's transaction `tx`, once the RPC has one, waited for at most `wait`.
