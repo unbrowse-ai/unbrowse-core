@@ -1033,10 +1033,15 @@ impl Fetch for Runner {
     fn sign_request(&mut self, req: &Request, inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
         let Some(page) = self.page.as_deref() else { eprintln!("   [sign] no page on the route"); return None };
         if self.scripts.is_empty() { eprintln!("   [sign] no scripts on the route"); }
+        let walked_page = page.to_string();
         let mut page = page.to_string();
         for (name, value) in inputs {
             page = page.replace(&format!("{{{name}}}"), value);
         }
+        // A page opened for a value the walk never asked: the data the walk's page read is that page's (its own city,
+        // its own query), and handing it back would have the page's code sign the walked value again. Ask the site for
+        // what this page reads instead (trip.com's flight list answered the walked city for every value before this).
+        let for_another_value = page != walked_page;
         let key = format!("{} {}", req.method.to_uppercase(), req.url.path());
         if let Some(found) = self.signed.borrow().get(&key) {
             return Some(found.clone());
@@ -1070,7 +1075,7 @@ impl Fetch for Runner {
             // What the page's script asks for while it signs — a config, a chunk, a challenge key — is fetched by the
             // node, not by the sandbox: with this call's session, through this call's transport, from the pinned
             // address. A host off the route's site is refused, as it is for any other step.
-            let answers = self.answers.clone();
+            let answers = if for_another_value { Vec::new() } else { self.answers.clone() };
             let targets = self.signing_targets.clone();
             let foreign = self.egress == crate::egress::Egress::Foreign;
             let mut bridge = |r: &Request| -> Result<Exchange, String> {

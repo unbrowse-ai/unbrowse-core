@@ -732,7 +732,19 @@
    "category": "travel_transport",
    "market": "GLOBAL",
    "url_source": "known",
-   "url_note": "route shape from the Eden report of 2026-11-06: its flight list arrives as text/event-stream, which the candidate filter left out, so the answers here must hold flights and not the page's state; values are IATA city codes and ddate is fixed, refresh it when it passes"
+   "url_note": "route shape from the Eden report of 2026-11-06: its flight list arrives as text/event-stream, which the candidate filter left out, so the answers here must hold flights and not the page's state; values are IATA city codes and ddate is fixed, refresh it when it passes",
+   "aliases": {
+    "bjs": [
+     "beijing"
+    ],
+    "sha": [
+     "shanghai"
+    ],
+    "can": [
+     "guangzhou",
+     "canton"
+    ]
+   }
   },
   {
    "site": "lazada.com",
