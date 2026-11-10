@@ -587,6 +587,23 @@ impl Trace {
     /// through to. Everything in between is the door: the challenge, its scripts and probes, the vendor's
     /// frames. The browser passed it at mint time; a route never replays it, and its cookies come from the jar.
     pub fn door(&self, site: &str) -> Vec<usize> {
+        // The page the walk was finally let through to: the last on-site main document that is a page rather than a
+        // gate — one that says something, or is more than a script-only stub. A gate-like document before it is part of
+        // the door even when its status is not a refusal and no vendor's name is on it: a site may answer a navigation
+        // `202` with a page that runs code and says nothing, the way Booking.com does, and the browser passes it.
+        let gate = |e: &Exchange| crate::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url);
+        let real = self
+            .exchanges
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| {
+                e.is_main_document()
+                    && e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site))
+                    && (200..300).contains(&e.status)
+                    && !gate(e)
+            })
+            .map(|(i, _)| i);
         let mut out = Vec::new();
         let mut inside = false;
         for (i, e) in self.exchanges.iter().enumerate() {
@@ -595,7 +612,7 @@ impl Trace {
                 // Another site's document is a waiting room only when it is known to be the main frame's: in a log
                 // without frames it may be an ad's or a widget's frame.
                 if own || e.main_frame == Some(true) {
-                    inside = !own || e.is_refused();
+                    inside = !own || e.is_refused() || (real.is_some_and(|r| i < r) && gate(e));
                 }
             }
             if inside {
@@ -723,6 +740,39 @@ struct HarHeader {
 #[cfg(test)]
 mod tests {
     use super::{carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+
+    /// A site that answers a navigation `202` with a script-only stub and serves the page once the code has run: the
+    /// stub is part of the door (the browser passed it), so a route never replays it. Measured on Booking.com, whose
+    /// stub is 8.9 KB with no words and no on-site link.
+    #[test]
+    fn a_script_only_stub_before_the_real_page_is_the_door() {
+        let stub = Exchange {
+            method: "GET".into(),
+            url: "https://www.hotels.example/searchresults.html?ss=paris".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 202,
+            response_headers: vec![],
+            response_body: Some(format!("<html><head><title></title><script>{}</script></head><body><div id='app'></div></body></html>", "var a=1;".repeat(500))),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let real = Exchange {
+            method: "GET".into(),
+            url: "https://www.hotels.example/searchresults.html?ss=paris".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(format!("<html><head><title>Paris</title></head><body><h1>Paris</h1>{}</body></html>", "<a href='/h/1'>Hotel Paris</a>".repeat(40))),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let trace = Trace { exchanges: vec![stub, real], inputs: vec![] };
+        assert_eq!(trace.door("hotels.example"), vec![0], "the stub is the door, the real page is not");
+    }
 
     fn script(url: &str, body: &str) -> Exchange {
         Exchange {

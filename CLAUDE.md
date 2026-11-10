@@ -43,9 +43,11 @@ writing any special case:
 - **Generated code stays in the sandbox.** A program that reproduces a
   page-computed value runs only in the restricted sandbox, is the route's
   private data, and is never shared as code (shared routes carry no code).
-- **A wall is still a wall.** A captcha, Turnstile, DataDome, a login or a
-  region is the owner's browser or an honest `blocked`. Generation cannot earn
-  what the site asks a person for, and trying is spoofing.
+- **A wall is a problem, not a boundary.** A captcha, Turnstile or DataDome is a
+  step to satisfy like any other: meet it with the browser, the transport or a
+  solver, keep the fix general, and say so plainly. Unbrowse is open about
+  bypassing anti-bot; what it never ships is a fake success. A wall that still
+  holds is an honest failure, and the site's answer remains the judge.
 - **A property, not a vendor.** When a new site exposes a gap, name the property
   of the walk it stands for and fix that: “a value the page's address carries
   into its call is an input”, “a module script runs as a module”, “a page the

@@ -324,12 +324,12 @@ fn every_class_the_report_names_has_its_gate() {
         // Every value the caller can change is an input, however short, and every placeholder is one.
         ("app/src/learn.rs", "a_one_character_value_the_page_was_asked_is_an_input"),
         ("app/src/learn.rs", "every_placeholder_a_route_sends_is_an_input"),
-        // Nothing to choose from is no question, and a door is met with a browser.
+        // Nothing to choose from is no question, and a door is met with whatever satisfies it.
         ("crates/learn/src/judge.rs", "an_empty_question_is_never_sent"),
         // Signing is the page's own code run again, never a signature computed here.
         ("crates/learn/src/sandbox.rs", "a_bundles_own_signed_call_is_read_back"),
-        // A header the page set is the header, and a door that refuses a headless browser is met with a window, not a
-        // spoof.
+        // A header the page set is the header, and a door that refuses a headless browser is met with a window, or with
+        // whatever else the site accepts.
         ("crates/learn/src/replay.rs", "a_script_signed_step_is_signed_once_the_request_stands"),
         // The session is recomputed, not re-walked: a stale value is re-minted from the page itself (cookies, header
         // and meta tokens), the page's own storages go in front of its scripts when they sign, and the cookies a call

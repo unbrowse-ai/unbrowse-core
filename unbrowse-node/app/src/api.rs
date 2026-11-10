@@ -10,6 +10,9 @@
 //!
 //!   HTTP   POST /v1/do                   {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust"}
 //!          POST /v1/browse               {"do": ["open", "https://example.com"]}, then {"do": ["click", "@e3"]}
+//!          POST /v1/challenge            {"action": "look", "url": "https://example.com/verify"}, then
+//!                                        {"action": "click", "x": 120, "y": 88}: a page that asks for a person,
+//!                                        shown as a picture and driven one step at a time by the agent
 //!          GET  /v1/routes?q=hn+search
 //!          POST /v1/routes/{id}/call     {"inputs": {"q": "tauri"}}
 //!                                        an input listed with "kind": "file" takes a path, inside the node's file
@@ -20,7 +23,7 @@
 //!          POST /v1/routes/{id}/judge    {"verdict": "wrong", "url": "…", "why": "no listings: the page opened on another tab"}
 //!          GET  /v1/node/proof?challenge=…&key=…  the node proving it is itself to the key a client names, before the
 //!                                       client sends it a token
-//!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_do, unbrowse_browse, unbrowse_search,
+//!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_do, unbrowse_browse, unbrowse_challenge, unbrowse_search,
 //!          unbrowse_call, unbrowse_judge, unbrowse_report
 
 use std::collections::HashMap;
@@ -273,7 +276,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/walk",
         renamed: &[],
-        description: "List the calls a page makes, so you can pick the one that does your goal instead of guessing. Walks url once in the node's browser (or reuses the walk this session already made) and returns its candidates: index (the exchange index to pick), method, host, path, status, bytes, the top-level keys of the answer, and page (true when it is the page itself, not a call). Each candidate is one of the site's own calls, read from its traffic: nothing is called and no route is kept unless you pick. Pick one with pick and name it with what: the node keeps it as a route and returns it in route, ready for unbrowse_call. Use this when unbrowse_do's learned answer isn't the one you wanted, when a page makes several calls, or when you want to read the calls before choosing. The walk records only the page's own traffic; it opens the page in the node's browser and starts no interaction, so a page that needs clicks or typing still needs unbrowse_browse.",
+        description: "List the calls a page makes, so you can pick the one that does your goal instead of guessing. Walks url once in the node's browser (or reuses the walk this session already made) and returns its candidates: index (the exchange index to pick), method, host, path, status, bytes, the top-level keys of the answer, page (true when it is the page itself, not a call), shape (records, words, object, text, empty or page: what the answer holds), and writes (true when the page's own scripts write one of the call's request keys whose value the walk cannot source, so a route on it can compute that value in the sandbox). Each candidate is one of the site's own calls, read from its traffic: nothing is called and no route is kept unless you pick. Pick one with pick and name it with what: the node keeps it as a route and returns it in route, ready for unbrowse_call. Use this when unbrowse_do's learned answer isn't the one you wanted, when a page makes several calls, or when you want to read the calls before choosing. The walk records only the page's own traffic; it opens the page in the node's browser and starts no interaction, so a page that needs clicks or typing still needs unbrowse_browse.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -296,9 +299,11 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                     "properties": {
                         "index": { "type": "integer" }, "method": { "type": "string" }, "host": { "type": "string" },
                         "path": { "type": "string" }, "status": { "type": "integer" }, "bytes": { "type": "integer" },
-                        "keys": { "type": "array", "items": { "type": "string" } }, "page": { "type": "boolean" }
+                        "keys": { "type": "array", "items": { "type": "string" } }, "page": { "type": "boolean" },
+                        "shape": { "type": "string", "description": "What the answer holds, read from its own shape: records (a list of objects with fields: what a reader came for), words (a list of plain strings: a search's suggestions), object, text, empty, or page." },
+                        "writes": { "type": "boolean", "description": "One of the call's request keys is a name in the page's own scripts, and its value is one the walk cannot source: the page's own code made it, so a route on this call computes it in the sandbox and needs no browser for it." }
                     },
-                    "required": ["index", "method", "host", "path", "status", "bytes", "keys", "page"],
+                    "required": ["index", "method", "host", "path", "status", "bytes", "keys", "page", "shape", "writes"],
                     "additionalProperties": false
                 })),
                 "route": { "type": "object", "description": "The route kept from pick, as unbrowse_do's route." }
@@ -341,6 +346,42 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 do_browse(node, a, steps, text_arg(&args, "site"), text_arg(&args, "goal"), &text_arg(&args, "session")).await
             })
         },
+    },
+    Primitive {
+        tool: "unbrowse_challenge",
+        method: "POST",
+        path: "/v1/challenge",
+        renamed: &[],
+        description: "A page that asks for a person, met with your own eyes. The node shows the page as a picture (image, at w x h CSS pixels, also saved at the path in image) with its address, title, text and asks (whether it still asks for a person), and does one step you name: look, click x y, drag x y to_x to_y, type text, press Enter|Tab|Escape|Backspace, wait ms, or done. Every reply is the page again, so you see what your step did, and asks is the page's own answer. Read the picture, decide the next step, and carry on until asks is false; done says you think it is finished. Use it when unbrowse_browse says a page needs the owner and the check is one you can see (a checkbox, an image grid, a slider, a queued page). What the picture can't settle (a sign-in, a code only a person has) is still the owner's: ask_owner.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["look", "click", "drag", "type", "press", "wait", "done"], "description": "The step: look (show the page), click, drag, type, press, wait, or done (the page should have stopped asking)." },
+                "url": { "type": "string", "description": "A page to open in the session before looking, e.g. https://example.com/verify. Leave it out to meet the page already open." },
+                "site": { "type": "string", "description": "Which site's browser, when several are open; defaults to the last one used." },
+                "session": { "type": "string", "description": "Which of your browsing sessions this is (as for unbrowse_browse)." },
+                "x": { "type": "number", "description": "The click's, or the drag's start, x in CSS pixels of the picture." },
+                "y": { "type": "number", "description": "The click's, or the drag's start, y." },
+                "to_x": { "type": "number", "description": "The drag's end x." },
+                "to_y": { "type": "number", "description": "The drag's end y." },
+                "text": { "type": "string", "description": "What to type into the focused field." },
+                "key": { "type": "string", "enum": ["Enter", "Tab", "Escape", "Backspace"], "description": "The key to press." },
+                "ms": { "type": "integer", "description": "How long a wait is, up to 20000. 1000 by default." }
+            },
+            "required": ["action"]
+        }),
+        returns: || r("ChallengeReply"),
+        sdk: &["challenge"],
+        cli: "challenge",
+        run: |node, a, args| Box::pin(async move {
+            do_challenge(
+                node, a, text_arg(&args, "action"), text_arg(&args, "site"), text_arg(&args, "session"), text_arg(&args, "url"),
+                args.get("x").and_then(Value::as_f64), args.get("y").and_then(Value::as_f64),
+                args.get("to_x").and_then(Value::as_f64), args.get("to_y").and_then(Value::as_f64),
+                args.get("text").and_then(Value::as_str).map(String::from), args.get("key").and_then(Value::as_str).map(String::from),
+                args.get("ms").and_then(Value::as_u64),
+            ).await
+        }),
     },
     Primitive {
         tool: "unbrowse_observe",

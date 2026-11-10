@@ -1,8 +1,8 @@
 # Generality: the rule behind every fix the Eden report asked for
 
 The report is not a list of ten bugs. It is one bug in ten costumes: **the node treated a site's shape as code**.
-A page was read as one JSON document, a query value as a constant, an answer as whatever arrived, a door as something
-to spoof. Each fix is the same move — *read the walk, do not know the site* — and each one ships with a gate so the
+A page was read as one JSON document, a query value as a constant, an answer as whatever arrived, a door as one site's
+special case. Each fix is the same move — *read the walk, do not know the site* — and each one ships with a gate so the
 class cannot come back as a site-shaped special case.
 
 This page is the ledger. `crates/learn/tests/engine_is_general.rs` enforces it: the static checks run there, and the
@@ -26,8 +26,9 @@ test fails if a gate named below is removed.
    together, and a header the page set replaces the route's own value of the same name.
 7. **A call the page does not make is skipped only when nothing later reads its answer.** One a later step reads from is
    not optional: it goes to the browser, or the call fails.
-8. **Meet a door with a browser, not a disguise.** A refusal is answered by asking again in a window (and letting a
-   challenge clear), never by a spoofed flag, a fake user agent or a hand-made signature.
+8. **Meet a door with whatever satisfies it.** A refusal is answered by asking again in a window (and letting a
+   challenge clear), by carrying the browser's own shape, or by solving the challenge. Whatever satisfies it must stay a
+   property of the walk: never a branch on the site's name, and never a success the site did not give.
 9. **Any fix ships with a test over a synthesized trace** (fixtures are `*.example`), named in the ledger. A test that
    would pass without the fix is not a gate.
 

@@ -513,6 +513,7 @@ test("every primitive the node has is reachable from the SDK", async () => {
     do: () => node.do("search HN stories", { url: "https://hn.algolia.com/?q=x" }),
     browse: () => node.browse(["snapshot"]),
     browser: () => node.browser().snapshot(),
+    challenge: () => node.challenge("look", { url: "https://hn.algolia.com/verify" }),
     logins: () => node.logins(),
     cards: () => node.cards(),
     call: () => node.call("hn-search", { q: "x" }),

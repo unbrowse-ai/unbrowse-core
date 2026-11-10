@@ -5,8 +5,8 @@
 //! that passes the door and hands back the session. Backends:
 //!
 //! - [`BrowserMint`]: the fork's browser loads the page, challenge included, and
-//!   the jar that came out is the session. Honest (spec §12): a real browser,
-//!   no stealth.
+//!   the jar that came out is the session: a real browser, carrying the
+//!   transport's own shape.
 //! - A human handoff (the PRD's approval pattern) is the third backend an app
 //!   adds; it needs UI, so it lives above this crate.
 
@@ -371,6 +371,15 @@ fn wait_settled(
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+}
+
+/// The DevTools address of a browser holding `profile`, if one is running: the profile's `DevToolsActivePort`.
+pub(crate) fn live_endpoint_of(profile: &str) -> Option<String> {
+    let said = std::fs::read_to_string(std::path::Path::new(profile).join("DevToolsActivePort")).ok()?;
+    let mut lines = said.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let path = lines.next().unwrap_or("").trim();
+    path.starts_with('/').then(|| format!("ws://127.0.0.1:{port}{path}"))
 }
 
 impl BrowserMint {
@@ -792,12 +801,27 @@ fn pass_challenge(ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Result<b
     Ok(true)
 }
 
+/// The DevTools address of the browser holding this mint's profile, when one is running: the profile's
+/// `DevToolsActivePort` file is Chrome's own way back in (port, then the browser's path on it).
+pub(crate) fn live_endpoint(opts: &agent_browser_core::session::MintOptions) -> Option<String> {
+    let profile = opts.profile.as_deref()?;
+    let dir = std::path::Path::new(profile);
+    let said = std::fs::read_to_string(dir.join("DevToolsActivePort")).ok()?;
+    let mut lines = said.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let path = lines.next().unwrap_or("").trim();
+    if !path.starts_with('/') {
+        return None;
+    }
+    Some(format!("ws://127.0.0.1:{port}{path}"))
+}
+
 impl BrowserMint {
     /// The engine's own mint: one library call, no process boundary.
     fn mint_in_process(&self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| MintError::Browser(format!("mint runtime: {e}")))?;
-        let opts = agent_browser_core::session::MintOptions {
+        let mut opts = agent_browser_core::session::MintOptions {
             url: url.to_string(),
             session: self.session.clone(),
             capture_dir: Some(self.capture_dir.clone()),
@@ -836,6 +860,8 @@ impl BrowserMint {
             executable_path: chromium(),
             cookies: self.seed.clone(),
         };
+        // A retry needs the settings once they have been handed to the engine.
+        let retry = opts.clone();
         let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
             Ok(s) => s,
             Err(e) => {
@@ -845,6 +871,23 @@ impl BrowserMint {
                 // happened, and the CLI would only ask the same question again.
                 if e.starts_with("mint unresolved (") {
                     return Err(MintError::Browser(e));
+                }
+                // The site's profile is open in a browser already — this node's own signing browser, left open for the
+                // next call, or someone browsing. No second browser can open it, and the CLI path can't either: say so
+                // rather than walk nothing and answer an empty list of calls (trip.com's walk came back with none).
+                if e.contains("already open in a running browser") {
+                    // The profile is open in a browser the node already has — the one page signing visits, or an owner's.
+                    // Its DevTools address is the way back in: ask the browser that holds the profile instead of opening a
+                    // second one (a walk of a page-signed site could otherwise never mint again).
+                    if let Some(endpoint) = live_endpoint(&retry) {
+                        let mut again = retry.clone();
+                        again.cdp_endpoint = Some(endpoint.clone());
+                        match rt.block_on(agent_browser_core::session::mint(again)) {
+                            Ok(s) => return Ok(Some(s)),
+                            Err(e) => eprintln!("[mint] the browser at {endpoint} answered nothing: {e}"),
+                        }
+                    }
+                    return Err(MintError::Browser(format!("the site's browser is open, so this walk can't open it: {e}")));
                 }
                 eprintln!("[mint] in-process engine: {e}");
                 return Ok(None);
@@ -941,9 +984,9 @@ fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
 }
 
 /// Whether the page asks a person for an act a script cannot make (a slider, a captcha, an attestation). Such a door
-/// is the owner's by design; running its scripts in a sandbox earns nothing and must not pretend to. A person's act is
-/// shown in a frame of another site, and the walk's own traffic or the page's own markup says so: no vendor is named,
-/// because the frame is the page's evidence.
+/// needs the browser, the agent or the owner; running its scripts in a sandbox earns nothing and must not pretend to. A
+/// person's act is shown in a frame of another site, and the walk's own traffic or the page's own markup says so: no
+/// vendor is named, because the frame is the page's evidence.
 fn asks_a_person(html: &str, trace: &crate::trace::Trace, at: &url::Url) -> bool {
     let elsewhere = |u: &url::Url| u.host_str().is_some_and(|h| at.host_str().is_some_and(|here| !crate::identity::same_site(h, here)));
     if trace.exchanges.iter().any(|e| e.main_frame == Some(false) && elsewhere(&e.url)) {
@@ -988,7 +1031,7 @@ impl BrowserMint {
         };
         let html = page.response_body.clone()?;
         if asks_a_person(&html, trace, &page.url) {
-            eprintln!("   [door] {} asks a person; the browser or the owner meets it", page.url);
+            eprintln!("   [door] {} asks a person; the browser, the agent or the owner meets it", page.url);
             return None;
         }
         let at = if page.url.origin() == url.origin() { page.url.as_str().to_string() } else { url.to_string() };
@@ -1306,8 +1349,8 @@ mod tests {
         assert!(door_fingerprint(page)["ua"].as_str().unwrap().contains("Chrome/156"));
     }
 
-    /// A door that asks a person (a slider, a captcha) is theirs: the sandbox does not run it and does not pretend a
-    /// script can finish it.
+    /// A door that asks a person (a slider, a captcha) is not something the sandbox runs: it does not pretend a
+    /// script can finish it, and the agent or the owner meets that door instead.
     #[test]
     fn a_door_that_asks_a_person_is_left_to_them() {
         let url = url::Url::parse("https://www.etsy.com/search").unwrap();

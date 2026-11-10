@@ -21,6 +21,7 @@
       "unbrowse_do",
       "unbrowse_walk",
       "unbrowse_browse",
+      "unbrowse_challenge",
       "unbrowse_observe",
       "unbrowse_logins",
       "unbrowse_open",
@@ -44,6 +45,9 @@
       "sideEffecting": true
     },
     "unbrowse_browse": {
+      "sideEffecting": true
+    },
+    "unbrowse_challenge": {
       "sideEffecting": true
     },
     "unbrowse_observe": {

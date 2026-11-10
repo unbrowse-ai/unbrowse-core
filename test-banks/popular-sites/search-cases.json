@@ -367,7 +367,7 @@
    ],
    "category": "reference_lifestyle",
    "market": "GLOBAL",
-   "url_source": "known",
+   "url_source": "measured",
    "space": "-"
   },
   {
@@ -745,7 +745,19 @@
    "expect": [
     "price"
    ],
-   "value_not_shown": true
+   "value_not_shown": true,
+   "aliases": {
+    "bjs": [
+     "beijing"
+    ],
+    "sha": [
+     "shanghai"
+    ],
+    "can": [
+     "guangzhou",
+     "canton"
+    ]
+   }
   },
   {
    "site": "lazada.com",
