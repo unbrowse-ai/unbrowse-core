@@ -1234,6 +1234,28 @@ fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Clas
     }
 }
 
+/// The values of the call at `i` that the walk cannot source: no earlier answer, no static text of the page, no piece
+/// of what the caller sent. The page's own code is what made them, so a route on this call computes them in the
+/// sandbox — this is the reading `build` makes of every field, asked of one call so a candidate can say whether the
+/// browserless path can close it. Cookies are the jar's, and the caller's own values are theirs; neither is the page's
+/// to compute.
+pub fn unsourced(a: &Trace, i: usize, host: Option<&str>) -> Vec<Loc> {
+    let all = slots(&a.exchanges[i]);
+    all.iter()
+        .filter(|s| !matches!(s.loc, Loc::Cookie(_)))
+        // The browser's own shape is the walk's, not the page's: its client hints, fetch metadata, priority and
+        // languages are the transport's word about itself, and nothing on the page computes them.
+        .filter(|s| !matches!(&s.loc, Loc::Header(h) if {
+            let h = h.to_ascii_lowercase();
+            // The request line itself (`:path`, `:authority`) is the call's own address, not a value it carries.
+            h.starts_with(':') || crate::slots::is_browser_header(&h) || crate::slots::is_carried_browser_header(&h)
+        }))
+        .filter(|s| !a.inputs.iter().any(|inp| inp.value == s.value && !by_key_only(inp)))
+        .filter(|s| matches!(classify_single(a, i, &s.value, host), Class::Computed | Class::Unconfirmed { .. }))
+        .map(|s| s.loc.clone())
+        .collect()
+}
+
 /// Moves the header values seen once with no source out of the graph, for the session jar to keep. Such a value is
 /// one the page carried in from its own state (a bearer token, an API key it stored), the same kind of thing as a
 /// cookie: the jar is where the session lives, and the graph, which rides to disk and may be listed for others,
