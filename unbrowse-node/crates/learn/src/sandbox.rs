@@ -3549,4 +3549,21 @@ mod tests {
         drop(dir);
         assert!(!path.exists(), "the folder goes with the run");
     }
+
+    /// One classification of addresses holds everywhere a page's or a route's request could leave: the transport's
+    /// rule, the browser's proxy and the sandbox's line to the node all refuse an address the protocol sets aside,
+    /// written plainly or carried in an IPv6 address.
+    #[test]
+    fn one_classification_refuses_a_set_aside_address_everywhere() {
+        let page = url::Url::parse("https://shop.example.com/").unwrap();
+        for ip in ["192.0.0.1", "198.18.0.1", "240.0.0.1", "100.64.0.1", "::ffff:192.0.0.1", "64:ff9b::c000:1", "2002:c000:1::1", "fd00::1", "fe80::1"] {
+            let addr: std::net::IpAddr = ip.parse().unwrap();
+            assert!(!crate::egress::is_public_ip(addr), "{ip}");
+            assert!(crate::proxy::browser_may_reach(addr).is_err() || crate::egress::private_allowed(), "the browser's proxy lets {ip} through");
+            let host = if addr.is_ipv6() { format!("[{ip}]") } else { ip.to_string() };
+            let url = url::Url::parse(&format!("https://{host}/x")).unwrap();
+            assert!(crate::egress::Egress::Foreign.request(&url).is_err(), "the transport's rule lets {ip} through");
+            assert!(page_may_ask(Some(&page), &url).is_err(), "the sandbox's line lets {ip} through");
+        }
+    }
 }
