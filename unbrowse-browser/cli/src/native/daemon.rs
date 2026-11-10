@@ -77,6 +77,8 @@ pub async fn run_daemon(session: &str) {
 
     let pid_path = socket_dir.join(format!("{}.pid", session));
     let _ = fs::write(&pid_path, process::id().to_string());
+    // Which process this pid is: what lets another process stop this daemon and never a later one given its number.
+    crate::connection::record_process(process::id(), &socket_dir.join(format!("{}.started", session)));
 
     let version_path = socket_dir.join(format!("{}.version", session));
     let _ = fs::write(&version_path, env!("CARGO_PKG_VERSION"));
