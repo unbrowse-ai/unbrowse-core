@@ -649,7 +649,10 @@ let g = {
   // createHash/createHmac, and the page's own code never does. The capability is the runtime's, not a site's.
   crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle, createHash: require('crypto').createHash, createHmac: require('crypto').createHmac },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
-  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; }, createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa,       getElementById: (id) => { const e = q('#' + id); if (lookups.length < 24) lookups.push([String(id), !!e, e ? String(e.textContent || '').length : -1]); return e; }, getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [] },
+  location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; }, createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa,       getElementById: (id) => { const e = q('#' + id); if (lookups.length < 24) lookups.push([String(id), !!e, e ? String(e.textContent || '').length : -1]); return e; }, getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [],
+    // The implementation a page's code asks the document for (`new DOMImplementation().createHTMLDocument`): a
+    // document of its own, so a script that builds one to parse or to measure finds something that behaves.
+    implementation: { createHTMLDocument: (t) => ({ title: t || '', body: el(), documentElement: el(), querySelector: q, querySelectorAll: qa, createElement: create }) } },
   navigator: { userAgent: F.ua || spec.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36', language: F.lang || 'en-SG', languages: F.langs || ['en-SG', 'en'], platform: F.platform || 'MacIntel', vendor: F.vendor || 'Google Inc.', webdriver: false, cookieEnabled: true, hardwareConcurrency: F.cores || 8, maxTouchPoints: F.touch || 0, plugins: [], mimeTypes: [], connection: { effectiveType: '4g', rtt: 50, downlink: 10 },
     // The client hints the browser reported: a producer that reads the platform or the brand list from the high-
     // entropy API gets the walk's own answer, not a made-up one.
@@ -846,6 +849,19 @@ g.Storage.prototype = { getItem: () => null, setItem: noop, removeItem: noop, cl
 for (const name of ['DOMTokenList', 'AbortController', 'AbortSignal', 'Headers', 'Request', 'Response', 'FormData', 'Blob', 'File', 'DOMParser', 'XMLSerializer', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'ReadableStream', 'WritableStream', 'TransformStream', 'EventTarget', 'CustomEvent', 'Event', 'DOMException']) {
   try { if (typeof g[name] === 'undefined') g[name] = typeof globalThis !== 'undefined' && globalThis[name] ? globalThis[name] : function () {}; } catch (e) {}
 }
+// A DOM library may have the object and not the constructor that names it: happy-dom 21 answers
+// `document.implementation` and leaves `DOMImplementation` undefined, and a page's consent or polyfill script that
+// asks `new DOMImplementation()` throws "DOMImplementation is not defined" — which aborts the script before the page's
+// own module graph does anything (etsy.com's airgap.js, 2026-11-11). The document's own implementation answers, so the
+// constructor is the instance's own, with its prototype.
+try {
+  if (typeof g.DOMImplementation === 'undefined' && g.document && g.document.implementation) {
+    const impl = g.document.implementation;
+    const DOMImplementation = function DOMImplementation() { return impl; };
+    DOMImplementation.prototype = Object.getPrototypeOf(impl) || Object.prototype;
+    g.DOMImplementation = DOMImplementation;
+  }
+} catch (e) {}
 try { g.ReadableStream = ReadableStream; g.TextDecoder = TextDecoder; g.TextEncoder = TextEncoder; } catch (e) {}
 g.__ubImport = doImport; g.__ubMeta = { url: spec.pageUrl };
 g.Worker = UbWorker; g.SharedWorker = UbWorker;
@@ -2181,6 +2197,30 @@ mod tests {
         let run = door_pass(&bundle, "https://shop.example/", "", &Storage::default(), html, &serde_json::Value::Null, Some(&mut net)).expect("the page ran");
         assert!(asked, "the page's proof was sent: {:?}", run.calls.iter().map(|c| c.url.clone()).collect::<Vec<_>>());
         assert!(run.cookies.iter().any(|(k, v)| k == "cf_clearance" && v == "earned"), "{:?}", run.cookies);
+    }
+
+    /// A page's script that asks for a document of its own (`new DOMImplementation().createHTMLDocument`) gets one and
+    /// goes on to its call: a consent or polyfill script that throws on the constructor aborts the page's boot before
+    /// its own module graph runs (etsy.com's airgap.js, 2026-11-11).
+    #[test]
+    fn a_page_that_asks_for_a_dom_implementation_gets_one() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (function () {
+                var doc = new DOMImplementation().createHTMLDocument('probe');
+                if (!doc || !doc.createElement) throw new Error('no document from the implementation');
+                doc.createElement('div');
+                fetch('/api/call', { method: 'POST', headers: { 'x-implementation': doc.title }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/call", Some("{}"));
+        let mut net = |_r: &Request| -> Result<crate::trace::Exchange, String> { Err("not asked".into()) };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let said = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-implementation")).map(|(_, v)| v.as_str());
+        assert_eq!(said, Some("probe"), "the document the page made is a document: {:?}", signed.headers);
     }
 
     /// A page that reads a server-sent stream the way Trip's does (`response.body.getReader()`) and makes the call that
