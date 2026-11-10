@@ -589,8 +589,9 @@ class ClientTest(unittest.TestCase):
         b.eval("await slow()", timeout_ms=120000)
         self.assertEqual(last()["body"]["do"], ["eval", "--timeout", "120000", "await slow()"])
 
-    def test_the_mcp_server_config_points_at_mcp_with_the_token(self):
-        self.assertEqual(self.node().mcp_server(), {"type": "http", "url": f"{self.base}/mcp", "headers": {"Authorization": f"Bearer {TOKEN}"}})
+    def test_the_mcp_server_config_starts_the_signing_bridge_never_hands_the_token_to_a_transport(self):
+        cfg = self.node().mcp_server()
+        self.assertEqual(cfg, {"type": "stdio", "command": "unbrowse", "args": ["mcp"], "env": {"UNBROWSE_NODE": self.base, "UNBROWSE_AGENT_TOKEN": TOKEN}})
 
 
 if __name__ == "__main__":

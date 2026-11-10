@@ -406,10 +406,11 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
     if let Some(said) = http.get(format!("{base}/v1/health")).send().and_then(|r| r.json::<Value>()).ok().as_ref().and_then(waiting_on_owner) {
         eprintln!("{said}");
     }
-    let status = std::process::Command::new("claude")
-        .args(["mcp", "add", "--scope", "user", "--transport", "http", "unbrowse", &format!("{base}/mcp"), "--header"])
-        .arg(format!("Authorization: Bearer {token}"))
-        .status();
+    // Claude Code starts `unb mcp`, which signs each message with the token: Claude never sends the token itself. An
+    // earlier `connect`'s entry (an HTTP server handed the token as a bearer header) is replaced.
+    let unb = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("unb"));
+    let _ = std::process::Command::new("claude").args(["mcp", "remove", "--scope", "user", "unbrowse"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    let status = std::process::Command::new("claude").args(claude_mcp_add(base, &token, &unb)).status();
     match status {
         Ok(s) if s.success() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
@@ -418,6 +419,19 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The arguments to `claude mcp add` that register this node: `unb mcp`, given the node's address and the agent's token
+/// in its environment, never an HTTP server Claude would hand the token to.
+fn claude_mcp_add(base: &str, token: &str, unb: &std::path::Path) -> Vec<String> {
+    let mut args: Vec<String> = ["mcp", "add", "--scope", "user", "unbrowse", "--env"].map(String::from).to_vec();
+    args.push(format!("UNBROWSE_NODE={base}"));
+    args.push("--env".into());
+    args.push(format!("UNBROWSE_AGENT_TOKEN={token}"));
+    args.push("--".into());
+    args.push(unb.display().to_string());
+    args.push("mcp".into());
+    args
 }
 
 /// What a node's health says it waits on its owner for, if it does: a machine set up with `unbrowse connect` alone may
@@ -565,6 +579,16 @@ mod tests {
         assert_eq!(waiting_on_owner(&health("waiting: this node stays off the peer network")), Some("this node stays off the peer network"));
         assert_eq!(waiting_on_owner(&health("joined")), None);
         assert_eq!(waiting_on_owner(&json!({})), None);
+    }
+
+    /// `connect` gives Claude Code `unb mcp` to start, never an HTTP server and a bearer header to send.
+    #[test]
+    fn connect_gives_claude_the_signing_bridge_never_a_bearer_header() {
+        let args = claude_mcp_add("http://127.0.0.1:7788", "unb_tok", std::path::Path::new("/opt/unb"));
+        assert_eq!(args.iter().rev().take(2).collect::<Vec<_>>(), [&"mcp".to_string(), &"/opt/unb".to_string()]);
+        let line = args.join(" ");
+        assert!(!line.contains("--transport") && !line.contains("Bearer") && !line.contains("/mcp"), "{line}");
+        assert!(line.contains("UNBROWSE_AGENT_TOKEN=unb_tok") && line.contains("UNBROWSE_NODE=http://127.0.0.1:7788"), "{line}");
     }
 
     #[test]

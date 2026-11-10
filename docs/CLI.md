@@ -53,7 +53,8 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 
 | Command | What it does and prints |
 |---|---|
-| `agent new <name> [cap] [days]` | Makes an agent key derived from the root key, with a spending cap per epoch in USDC (default 5, `agent.key_cap`) and an expiry in days (default 30), and authorises it to pay on the chain (`authorizeAgent`, `chain::authorize`). Prints the key's setup once: the `claude mcp add … /mcp --header "Authorization: Bearer <token>"` line, and `export UNBROWSE_NODE=…` and `export UNBROWSE_AGENT_TOKEN=…` for any other agent or `unb`. If authorising fails it says the key works for free routes. The window's "New agent key" starts at 5 an epoch too |
+| `agent new <name> [cap] [days]` | Makes an agent key derived from the root key, with a spending cap per epoch in USDC (default 5, `agent.key_cap`) and an expiry in days (default 30), and authorises it to pay on the chain (`authorizeAgent`, `chain::authorize`). Prints the key's setup once: the `claude mcp add … -- unb mcp` line (the `unb` beside the node, which signs each request with the token), and `export UNBROWSE_NODE=…` and `export UNBROWSE_AGENT_TOKEN=…` for any other agent or `unb`. If authorising fails it says the key works for free routes. The window's "New agent key" starts at 5 an epoch too |
+| `agent bearer [on \| off]` | Whether the node takes a token sent as a plain `Authorization: Bearer` header, from a client of a release before signed requests. Off for a new install; on for a node upgraded from one (its agents were set up to send one) until turned off. Turning it on asks the owner first |
 | `agent token [index]` | Prints the token of a live agent key, alone on its line: `index`, else the key the node made itself. For a program that starts the node and talks to it as that agent (the SDKs' `Unbrowse.start()`); exits 3 while the node hasn't made its first key yet. Reads the root key as `unb connect` does |
 | `agent cap <index> <usdc>` | Under Advanced: what an agent key may spend an epoch, above 0 (`agent_set_cap`). The key the node makes for itself starts at 5; the node keeps the owner's cap at every renewal and grants it on the chain at once. Needs the node running |
 
@@ -304,7 +305,8 @@ exits 1 when the reply has an `error`.
 | `unb whoami` | `GET /v1/whoami` |
 | `unb judge <route id> <right\|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,…>] [--writes\|--reads]` | `POST /v1/routes/{id}/judge` (`--writes`: calling it changes the site, so it is held as a write, R1.25; `--reads` takes that back) |
 | `unb report <kind> <summary…> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]` | `POST /v1/report` |
-| `unb connect [agent index]` | Derives agent `index`'s token (default 0) from the root key, checks the agent is live on the node, and runs `claude mcp add --scope user --transport http unbrowse <node>/mcp` with it, so the token never passes through a terminal |
+| `unb connect [agent index]` | Derives agent `index`'s token (default 0) from the root key, checks the agent is live on the node, and registers `unb mcp` with Claude Code (`claude mcp add --scope user unbrowse --env … -- <unb> mcp`, replacing an earlier `unbrowse` entry), so the token never passes through a terminal and Claude never sends it |
+| `unb mcp` | The node's MCP server over stdio, for an agent's MCP config: each JSON-RPC message goes to the node's `/mcp` signed with `UNBROWSE_AGENT_TOKEN`, after the node proves itself, and an answer goes back only when the node signed it |
 
 An older script's `--pays-usd` is read past: the node pays a route's fee itself, up to the owner's per-fetch maximum.
 

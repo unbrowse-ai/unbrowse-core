@@ -311,14 +311,15 @@ that calls no model API.
 
 ## MCP
 
-The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
-`unbrowse_call`. `mcpServer()` returns the config agent frameworks take:
+The node is also an MCP server with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and `unbrowse_call`.
+`mcpServer()` returns the config agent frameworks take: `unbrowse mcp` over stdio, which signs each message with the
+token, so the framework never sends the token over a transport of its own:
 
 ```ts
-await node.mcpServer(); // { type: "http", url: "http://127.0.0.1:7788/mcp", headers: { Authorization: "Bearer …" } }
+await node.mcpServer(); // { type: "stdio", command: "unbrowse", args: ["mcp"], env: { UNBROWSE_NODE: "http://127.0.0.1:7788", UNBROWSE_AGENT_TOKEN: "…" } }
 ```
 
-It carries the token: keep it out of logs. For Claude Code, `unb connect` registers the node without the token ever
+It carries the token in the bridge's environment: keep it out of logs. For Claude Code, `unb connect` registers the node without the token ever
 passing through a terminal.
 
 ## The owner
@@ -433,7 +434,7 @@ bodies use the API's snake case; results come back camel-cased.
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `judge({ routeId, verdict, url?, why?, what?, fields? })` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
 | `report({ kind, summary, expected, got, ... })` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
-| `mcpServer()` | `GET /v1/node/proof`, then `POST /mcp` |
+| `mcpServer()` | `GET /v1/node/proof`; the bridge it names then sends each message to `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
 ## Develop

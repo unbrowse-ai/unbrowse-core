@@ -464,8 +464,9 @@ test("eval gives a long script its time", async () => {
   assert.deepEqual(last().body.do, ["eval", "--timeout", "120000", "await slow()"]);
 });
 
-test("the MCP server config points at /mcp with the token", async () => {
-  assert.deepEqual(await node().mcpServer(), { type: "http", url: `${base}/mcp`, headers: { Authorization: `Bearer ${TOKEN}` } });
+test("the MCP server config starts the signing bridge, never hands the token to a transport", async () => {
+  // `unbrowse mcp`, which signs each message: the framework is never handed the token for a transport of its own.
+  assert.deepEqual(await node().mcpServer(), { type: "stdio", command: "unbrowse", args: ["mcp"], env: { UNBROWSE_NODE: base, UNBROWSE_AGENT_TOKEN: TOKEN } });
 });
 
 test("cards come from the vault as references, never numbers", async () => {

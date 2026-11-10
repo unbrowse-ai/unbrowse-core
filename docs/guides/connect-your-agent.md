@@ -42,21 +42,19 @@ What each takes and returns: [CLI.md §5](../CLI.md#5-the-agent-api-and-mcp-tool
 ## Claude Code
 
 The Claude Code plugin ([integrations/claude-code](../../integrations/claude-code)) starts `unbrowse mcp`, which
-relays Claude's MCP messages to the node and sends the token only to a node that has just proved it holds it. By hand,
-with `npm install -g unbrowse`:
+relays Claude's MCP messages to the node, each signed with the token, so Claude never sends the token. The key's setup
+prints the same with `unb mcp` (the `unb` beside the node):
 
 ```sh
-claude mcp add --scope user unbrowse --env UNBROWSE_AGENT_TOKEN=<token> -- unbrowse mcp
+claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 --env UNBROWSE_AGENT_TOKEN=<token> -- unb mcp
 ```
-
-The key's setup still prints a `claude mcp add --transport http` line, which hands the token to Claude Code's own HTTP
-transport: that asks no proof of what answers at the node's address.
 
 Or let `unb` do it without the token passing through a terminal: `unbrowse connect [agent index]` starts the node
 if it isn't running and waits for it, takes the agent's token from `unbrowse-node agent token` (which reads the root
 key wherever the node keeps it: the Keychain, or `~/.unbrowse/root.key` on a Linux machine with no keystore), checks
-the agent is live on the node, and runs `claude mcp add --scope user --transport http unbrowse <node>/mcp` with it
-(`app/src/bin/unb.rs` `connect`). With no index it connects the agent the node makes itself on its first run, so
+the agent is live on the node, and registers `unb mcp` with Claude Code (`claude mcp add --scope user unbrowse … --
+<unb> mcp`, replacing an earlier `unbrowse` entry, such as one that sent the token as a bearer header;
+`app/src/bin/unb.rs` `connect`). With no index it connects the agent the node makes itself on its first run, so
 `npm i -g unbrowse && unbrowse connect` works on a fresh machine.
 
 Then give Claude Code the skill: a global npm install puts it in `~/.claude/skills/unbrowse`; otherwise
@@ -64,16 +62,13 @@ Then give Claude Code the skill: a global npm install puts it in `~/.claude/skil
 
 ## Any other MCP client
 
-A client that starts MCP servers as programs: `unbrowse mcp`, with `UNBROWSE_AGENT_TOKEN` (and `UNBROWSE_NODE` for a
-node elsewhere) in its environment. It proves the node before each message, as the SDKs do. Codex's plugin and
-`integrations/codex/install.sh` set it up that way.
-
-Otherwise point it at `http://127.0.0.1:7788/mcp` with the header `Authorization: Bearer <token>`. An MCP client sends the token
-to whatever answers there without asking it to prove it is the node, so a process that took the port while the node
-was away would get it; the SDKs and `unb` ask first. A framework that takes an MCP server as an object can have it
-from the SDK: `await node.mcpServer()` in TypeScript, `node.mcp_server()` in Python, which read `UNBROWSE_NODE` and
-`UNBROWSE_AGENT_TOKEN`, check the node's proof, and carry the token (keep it out of logs). Where the agent takes
-skills, copy [`skills/unbrowse`](../../skills/unbrowse) into its skills folder.
+Give it `unb mcp` (or `unbrowse mcp`) to start, with `UNBROWSE_AGENT_TOKEN` (and `UNBROWSE_NODE` for a node elsewhere)
+in its environment: it signs each message. Codex's plugin and `integrations/codex/install.sh` set it up that way. A
+framework that takes an MCP server as an object can have it from the SDK: `await node.mcpServer()` in TypeScript,
+`node.mcp_server()` in Python, which give that same stdio server with the token in its environment (keep it out of
+logs). An HTTP MCP client that can only send a header would send the token itself: the node refuses it unless the owner
+allows bearer tokens. Where the agent takes skills, copy [`skills/unbrowse`](../../skills/unbrowse) into its skills
+folder.
 
 ## A script, or a shell
 
