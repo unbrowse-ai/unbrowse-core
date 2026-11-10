@@ -16,7 +16,9 @@ Any agent that speaks MCP or HTTP can use the node. It needs a running node and 
 Each request is signed with the agent's token, and the token itself never goes over the wire: the request names the
 token by its key (`x-unbrowse-key`) and carries an HMAC-SHA256 keyed by the token over the method, the host and port it
 is sent to, the path with its query, the body's SHA-256, the time and a fresh nonce. No client follows a redirect on a
-request to the node, and a request signed for one address verifies at no other. The node takes each nonce once and signs its answer
+request to the node, and a request signed for one address verifies at no other. The node takes each nonce once, across
+restarts too, and never forgets one by a clock that went back: if the machine's clock is set back by more than a minute,
+signed requests are refused until it passes where it was (an owner who sets it back on purpose waits that long). The node takes each nonce once and signs its answer
 (`x-unbrowse-reply`, over the status, the body's SHA-256 and the nonce), and a client uses only an answer the node
 signed. A process that took the node's address, or relays it, gets one request it can't send again and no token, and
 can't hand the client an answer of its own (`unbrowse_core::signed`, `app/src/api/signed.rs`). The SDKs, `unb`,
