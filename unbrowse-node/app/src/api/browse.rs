@@ -360,7 +360,7 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
         // From the moment the owner is asked about a card for this site, the site and every host its checkout names
         // are held (`payhold`): nothing an agent sets off reaches them until the owner says the checkout is finished
         // or dismissed.
-        crate::browse::hold_checkout(&browser, &measured);
+        crate::browse::hold_checkout(&browser, &measured)?;
         // The owner already said yes to this card on this very page: its other fields ask nothing.
         if crate::browse::card_approved_here(&on, &label, &session2, &measured.document) {
             return Ok(None);

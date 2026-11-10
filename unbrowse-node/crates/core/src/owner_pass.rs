@@ -116,13 +116,34 @@ pub fn sealed_text(root: &RootKey, label: &str, text: &str, mac: &str) -> bool {
 }
 
 fn text_mac(root: &RootKey, label: &str, text: &str) -> Hmac<Sha256> {
+    key_mac(&text_seal_key(root, label), text)
+}
+
+/// The key `seal_text` uses for `label`: derived from the root key and the label, so it opens nothing else and seals
+/// nothing under another label. For a record sealed often (on every change), held by the caller in place of the root
+/// key, which is loaded only for one operation.
+pub fn text_seal_key(root: &RootKey, label: &str) -> Zeroizing<[u8; 32]> {
     let mut h = Keccak256::new();
     h.update(*root.secret());
     h.update(b"unbrowse/sealed/");
     h.update(label.as_bytes());
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&h.finalize());
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*key).expect("HMAC takes a key of any length");
+    key
+}
+
+/// `seal_text`, with the label's key from [`text_seal_key`].
+pub fn seal_text_with(key: &[u8; 32], text: &str) -> String {
+    hex::encode(key_mac(key, text).finalize().into_bytes())
+}
+
+/// `sealed_text`, with the label's key from [`text_seal_key`].
+pub fn sealed_text_with(key: &[u8; 32], text: &str, mac: &str) -> bool {
+    hex::decode(mac).is_ok_and(|m| key_mac(key, text).verify_slice(&m).is_ok())
+}
+
+fn key_mac(key: &[u8; 32], text: &str) -> Hmac<Sha256> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes a key of any length");
     mac.update(text.as_bytes());
     mac
 }
