@@ -418,8 +418,9 @@ module coins {
   def redeemLastMilli(c: Coin, u: int, n: int): int =
     if (n <= 0 or not(c.launched)) 0
     else if (c.graduated) {
-      val first = c.poolUnb * u / (c.poolCoins + u)
-      c.poolUnb * (u + n) * 1000 / (c.poolCoins + u + n) - first * 1000
+      // both quotes in thousandths: flooring `first` to a whole unit left an error of up to a unit in the difference
+      val first = c.poolUnb * u * 1000 / (c.poolCoins + u)
+      c.poolUnb * (u + n) * 1000 / (c.poolCoins + u + n) - first
     } else {
       val ur = c.curveUnb + route_coin_virtual_unb
       val cr = c.curveCoins + VC
@@ -1411,6 +1412,9 @@ module coins {
     if (ATTACKERS.contains(x)) { ...posOf(w, k, x), lots: [] } else posOf(w, k, x))) }
   /// (Compared on the weighted collateral, to within 3 thousandths of a UNB unit: the last-out value is a difference of
   /// two floored quotes, and a stake counted at a few coins moves it by a unit either way.)
+  /// The most the attackers' stake lowers any entry's weighted collateral (a diagnostic for the bound below).
+  val stakeGap = CONTENTS.fold(0, (a, e) => max(a,
+    weightedCollateralBy(attackerUnstaked(world), e, WALLETS.map(x => Set(x))) - weightedCollateralBy(world, e, WALLETS.map(x => Set(x)))))
   val a_stake_never_lowers_rank = CONTENTS.forall(e =>
     weightedCollateralBy(world, e, WALLETS.map(x => Set(x))) + 3 >= weightedCollateralBy(attackerUnstaked(world), e, WALLETS.map(x => Set(x))))
 
