@@ -164,12 +164,12 @@ pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<(S
     Ok(None)
 }
 
-/// Whether line `key` is spent, read with a witness at the final block (`spent_witnessed`): `None` when none stood
+/// Whether line `key` is spent, read with a witness at the final block (`spent_at`): `None` when none stood
 /// behind the reading. What lifts a payer's refusal early (R8-CHAIN-3).
-pub async fn line_spent_witnessed(chain: &Chain, key: FixedBytes<32>) -> Result<Option<bool>, String> {
+pub async fn line_spent_witnessed(chain: &Chain, key: FixedBytes<32>, head: &crate::rpc::Head) -> Result<Option<bool>, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    spent_witnessed(&p, d.settlement, key).await
+    spent_at(head, &p, d.settlement, key).await
 }
 
 /// One stream of a payer's (its agent and voucher epoch) that this server holds lines of, as far as the payer's
@@ -235,7 +235,9 @@ pub fn streams_of(payer: Address, held: &[PaidLine], also: Option<(Address, u64)
 }
 
 /// `payer`'s spendable deposit, and its streams among `held` (`streams_of`) with what the chain has paid of each.
-pub async fn exposure(chain: &Chain, payer: Address, held: &[PaidLine], also: Option<(Address, u64)>) -> Result<(U256, Vec<((Address, u64), Exposure)>), String> {
+///
+/// `head` is the operation's followed head (`rpc::Head`), where the agreed values are read.
+pub async fn exposure(chain: &Chain, payer: Address, held: &[PaidLine], also: Option<(Address, u64)>, head: &crate::rpc::Head) -> Result<(U256, Vec<((Address, u64), Exposure)>), String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
@@ -245,9 +247,9 @@ pub async fn exposure(chain: &Chain, payer: Address, held: &[PaidLine], also: Op
     // never at a block the first names alone (R9-CHAIN-1): what is claimed and what is left, and the deposit the less
     // of that and the head's.
     for ((agent, epoch), x) in streams.iter_mut() {
-        x.claimed = crate::rpc::call_agreed(&p, d.settlement, &LeanSettlement::claimedOfCall { payer, agent: *agent, epoch_: *epoch }).await?;
+        x.claimed = head.call_agreed(&p, d.settlement, &LeanSettlement::claimedOfCall { payer, agent: *agent, epoch_: *epoch }).await?;
     }
-    let settled = crate::rpc::call_agreed(&p, d.settlement, &LeanSettlement::spendableCall { payer }).await?;
+    let settled = head.call_agreed(&p, d.settlement, &LeanSettlement::spendableCall { payer }).await?;
     let head = s.spendable(payer).call().await.map_err(|e| e.to_string())?;
     Ok((settled.min(head), streams))
 }
@@ -449,8 +451,9 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
             // this server: those go now, before lines of its own can be claimed first (issue #181).
             let payers: std::collections::BTreeSet<Address> = all.iter().map(|o| o.payer).collect();
             let mut early = std::collections::BTreeSet::new();
+            let head = follow_head(chain).await?;
             for payer in payers {
-                let (spendable, streams) = exposure(chain, payer, &all, None).await?;
+                let (spendable, streams) = exposure(chain, payer, &all, None, &head).await?;
                 if claim_early(spendable, &streams.iter().map(|(_, s)| *s).collect::<Vec<_>>()) {
                     early.insert(payer);
                 }
@@ -510,7 +513,7 @@ pub struct Paid {
     pub tx: Option<String>,
     /// The lines it paid, by the receipts of its claims.
     pub claimed: Vec<PaidLine>,
-    /// Of those, the ones more than one RPC's word reads spent (`spent_witnessed`): settled, and let go. The others
+    /// Of those, the ones more than one RPC's word reads spent (`spent_at`): settled, and let go. The others
     /// (`unwitnessed` of them) are kept owed (R5-CHAIN-1).
     pub settled: Vec<(Address, Address, u64, U256)>,
     pub unwitnessed: usize,
@@ -537,7 +540,9 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     // The epoch by more than one RPC's word, when it can be read so: a line is let go as past its window only on it.
     // Whether a witness stands behind the chain now is this reading's result, never configuration (R9-CHAIN-1).
-    let seen_now = epoch_witnessed(&p, d.settlement).await?;
+    // One head for the screening below (`rpc::Head`): one `anchor::advance`, every witnessed reading of it there.
+    let head = crate::rpc::Head::follow(&p).await?;
+    let seen_now = epoch_at(&head, &p, d.settlement).await?;
     let witnessed = seen_now.is_some();
     let (mut todo, mut gone, mut set_aside) = (Vec::new(), Vec::new(), Vec::new());
     // Failed lines each voucher may still charge, read the first time one of its failed lines comes up: a failed line
@@ -556,7 +561,7 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
             Window::Gone(w) => {
                 // A served line whose window closed unclaimed: its payer skipped its backstop (R3.22), and this server
                 // stops serving it (spec §76.2 item 9). Both on more than one RPC's word.
-                if served && w > o.epoch.saturating_add(1) && l.passed && spent_witnessed(&p, d.settlement, key).await? == Some(false) {
+                if served && w > o.epoch.saturating_add(1) && l.passed && spent_at(&head, &p, d.settlement, key).await? == Some(false) {
                     crate::network::refuse(o.payer, "its backstop claim never came: a line it signed went unclaimed past its window", w);
                 }
                 gone.push(owed_key(&o));
@@ -587,7 +592,7 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
         if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
             // Let go of once the claim that spent it is final, by more than one RPC's word; until then it is kept, and
             // not sent again. On the one RPC's word alone it stays owed, and is claimed on any pass that reads it unspent.
-            if spent_witnessed(&p, d.settlement, key).await? == Some(true) {
+            if spent_at(&head, &p, d.settlement, key).await? == Some(true) {
                 gone.push(owed_key(&o));
             }
             continue;
@@ -644,8 +649,10 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     }
     // A claim's receipt is the one RPC's word: a line it paid is settled once more than that reads it spent.
     let mut settled = Vec::new();
+    // A head followed after the claims went (their blocks are past the one above), once for all of them.
+    let after = if claimed.is_empty() { crate::rpc::Head::default() } else { crate::rpc::Head::follow(&p).await? };
     for o in &claimed {
-        if spent_witnessed(&p, d.settlement, spent_key(&o.voucher(), line_leaf(&o.line()))).await? == Some(true) {
+        if spent_at(&after, &p, d.settlement, spent_key(&o.voucher(), line_leaf(&o.line()))).await? == Some(true) {
             settled.push(owed_key(o));
         }
     }

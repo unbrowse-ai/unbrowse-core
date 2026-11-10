@@ -2084,7 +2084,7 @@ async fn a_late_backstop_paid_by_a_tower_ends_the_refusal() {
     let me = owner_address(&keys).unwrap();
     let body = format!("sha256:{}", "ab".repeat(32));
     let ask = crate::network::sign_body_voucher(&keys, 0, &domain(&d), me, entry, &body, d.fee_units(0.25), now).unwrap();
-    let refused = crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25), witness_epoch(&chain).await.unwrap()).await.unwrap_err();
+    let refused = crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25), witness_epoch(&chain).await.unwrap(), &follow_head(&chain).await.unwrap()).await.unwrap_err();
     assert!(refused.contains("overdue"), "the backstop is late: {refused}");
     // The tower's claim, sent from a node that isn't this server.
     let tower = unbrowse_core::MemoryStore::default();
@@ -2093,7 +2093,7 @@ async fn a_late_backstop_paid_by_a_tower_ends_the_refusal() {
     let done = claim_for_others(&chain, &tower, vec![paid]).await.unwrap();
     assert_eq!(done.claimed.len(), 1, "the tower's claim paid the line");
     let ask = crate::network::sign_body_voucher(&keys, 0, &domain(&d), me, entry, &body, d.fee_units(0.25), now).unwrap();
-    crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25), witness_epoch(&chain).await.unwrap()).await.expect("a payer whose line was paid is served");
+    crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25), witness_epoch(&chain).await.unwrap(), &follow_head(&chain).await.unwrap()).await.expect("a payer whose line was paid is served");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }

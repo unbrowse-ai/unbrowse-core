@@ -102,7 +102,7 @@ pub fn domain(d: &Deployment) -> alloy::sol_types::Eip712Domain {
 
 /// What `agent` may still be paid for in `epoch` under `payer`'s cap (R1.22): the key's cap for that epoch, less what
 /// claims have already paid of it. The contract pays no line past it.
-pub async fn agent_room(chain: &Chain, payer: Address, agent: Address, epoch: u64) -> Result<U256, String> {
+pub async fn agent_room(chain: &Chain, payer: Address, agent: Address, epoch: u64, head: &crate::rpc::Head) -> Result<U256, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
@@ -110,8 +110,8 @@ pub async fn agent_room(chain: &Chain, payer: Address, agent: Address, epoch: u6
     let paid = s.claimedOf(payer, agent, epoch).call().await.map_err(|e| format!("reading what the agent's epoch has paid: {e}"))?;
     // And at the finalized head the node just followed, agreed by the second RPC when one is named (R9-CHAIN-1): the
     // room is the less of the two, so the first RPC alone can only shrink it.
-    let cap_final = crate::rpc::call_agreed(&p, d.settlement, &LeanSettlement::termsForCall { payer, agent, epoch_: epoch }).await?.capPerEpoch;
-    let paid_final = crate::rpc::call_agreed(&p, d.settlement, &LeanSettlement::claimedOfCall { payer, agent, epoch_: epoch }).await?;
+    let cap_final = head.call_agreed(&p, d.settlement, &LeanSettlement::termsForCall { payer, agent, epoch_: epoch }).await?.capPerEpoch;
+    let paid_final = head.call_agreed(&p, d.settlement, &LeanSettlement::claimedOfCall { payer, agent, epoch_: epoch }).await?;
     Ok(cap.min(cap_final).saturating_sub(paid.max(paid_final)))
 }
 
