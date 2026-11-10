@@ -337,10 +337,11 @@ pub fn held(site: &str) -> Option<String> {
 pub fn begin(site: &str, hosts: &[String]) -> Result<(), String> {
     // Never in the middle of a browser visit the node drives (a signing page's): it waits for one to end, and none
     // starts meanwhile (`unbrowse_learn::hold::with_no_visit`).
-    let begun = unbrowse_learn::hold::with_no_visit(|| with(|h| h.begin(site, hosts, store::now()))).map_err(|e| format!("the node couldn't keep the checkout hold on {site} ({e}), so it fills no card there"));
-    // Every connection the browsers carry meets the rule again (`unbrowse_learn::hold::changed`).
-    unbrowse_learn::hold::changed();
-    begun
+    // The hold is made durable and said under the commit lock every browser connection's final authorisation reads
+    // (`unbrowse_learn::hold::committing`): no connection checked before it can be committed after it. The visit lock is
+    // taken first, so a visit's own connections, which need the commit lock to be authorised, finish rather than wait.
+    unbrowse_learn::hold::with_no_visit(|| unbrowse_learn::hold::committing(|| with(|h| h.begin(site, hosts, store::now()))))
+        .map_err(|e| format!("the node couldn't keep the checkout hold on {site} ({e}), so it fills no card there"))
 }
 
 /// Notes `warning` for the owner about `site`'s checkout.
@@ -382,8 +383,7 @@ pub fn shown(h: &Hold) -> String {
 /// Ends the hold on `site` (`*`: all). The owner's own act only: a command in their window or dialog, their "done" on
 /// the hand-off, or their "no" to the card.
 pub fn release(site: &str) -> Result<usize, String> {
-    let released = with(|h| h.release(site));
-    unbrowse_learn::hold::changed();
+    let released = unbrowse_learn::hold::committing(|| with(|h| h.release(site)));
     // The last hold released: every page the hold paused runs again (`quiet::wake`).
     if released.is_ok() && list().is_ok_and(|l| l.is_empty()) {
         crate::quiet::wake();

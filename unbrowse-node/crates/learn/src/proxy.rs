@@ -231,14 +231,21 @@ fn is_this_machine(ip: IpAddr) -> bool {
 /// One client: greet, take its CONNECT, resolve and check the name, open the target, and tunnel.
 async fn serve(mut client: TcpStream, carries: Carries, label: Option<std::sync::Arc<str>>) {
     let Some((host, port)) = tokio::time::timeout(HELLO, handshake(&mut client)).await.ok().flatten() else { return };
-    // While a card checkout waits for the owner, the browsers reach only what the hold lets them (`hold`): checked
-    // before the name is even resolved.
+    // While a card checkout waits for the owner, a browser connects only as the hold lets it (`hold`). The connection
+    // listens for a change in the hold before its first check, so a hold that begins while it resolves or connects is
+    // heard; it is checked before the name is resolved, again under the commit lock just before success is replied,
+    // and again before the first byte is carried (`carry_while_allowed`).
+    let changes = (carries == Carries::Browser).then(crate::hold::watch);
     if carries == Carries::Browser {
-        if let Some(why) = crate::hold::browser_refused(label.as_deref(), &host) {
+        if let Err(why) = crate::hold::browser_authorized(label.as_deref(), &host) {
             eprintln!("browser proxy: {host}: {why}");
             let _ = reply(&mut client, false).await;
             return;
         }
+    }
+    #[cfg(test)]
+    if let Some(addr) = tests::target_for(&host) {
+        return serve_to(client, carries, label, host, changes, TcpStream::connect(addr).await.ok()).await;
     }
     let Some(addrs) = resolve(&host, port, carries).await else {
         // Say so, so the client stops waiting. The rule's own words go to the node's log, never to the page.
@@ -267,40 +274,61 @@ async fn serve(mut client: TcpStream, carries: Carries, label: Option<std::sync:
             direct
         }
     };
+    serve_to(client, carries, label, host, changes, target).await;
+}
+
+/// The end of [`serve`], once the target is connected (or not): the final authorisation, the reply, and the carrying.
+async fn serve_to(mut client: TcpStream, carries: Carries, label: Option<std::sync::Arc<str>>, host: String, changes: Option<tokio::sync::watch::Receiver<u64>>, target: Option<TcpStream>) {
     let Some(mut target) = target else {
         let _ = reply(&mut client, false).await;
         return;
     };
+    #[cfg(test)]
+    tests::pause(&host, "connected").await;
+    // The final authorisation, under the commit lock, immediately before success is said: a hold made durable while
+    // this connection resolved or connected is seen here, and the client hears a refusal.
+    if carries == Carries::Browser {
+        if let Err(why) = crate::hold::browser_authorized(label.as_deref(), &host) {
+            eprintln!("browser proxy: {host}: {why}");
+            let _ = reply(&mut client, false).await;
+            return;
+        }
+    }
     if reply(&mut client, true).await.is_err() {
         return;
     }
-    if carries == Carries::Browser {
-        carry_while_allowed(client, target, label, host).await;
-    } else {
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+    #[cfg(test)]
+    tests::pause(&host, "replied").await;
+    match changes {
+        Some(changes) => carry_while_allowed(client, target, label, host, changes).await,
+        None => {
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+        }
     }
 }
 
 /// Carries a browser's connection to `host` until it ends, or until the checkout hold changes so that it is refused
 /// (`hold::changed`): then it is closed, both ways. A keep-alive connection opened before a hold began carries nothing
 /// past it.
-async fn carry_while_allowed<A, B>(mut client: A, mut target: B, label: Option<std::sync::Arc<str>>, host: String)
+async fn carry_while_allowed<A, B>(mut client: A, mut target: B, label: Option<std::sync::Arc<str>>, host: String, mut changes: tokio::sync::watch::Receiver<u64>)
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut changes = crate::hold::watch();
     let copy = tokio::io::copy_bidirectional(&mut client, &mut target);
     tokio::pin!(copy);
     loop {
+        // A change is heard before any byte is carried: `changes` was subscribed before the connection's first check,
+        // so one that came while it was set up is waiting here already, and is met first.
         tokio::select! {
-            _ = &mut copy => return,
+            biased;
             heard = changes.changed() => {
-                if heard.is_err() || crate::hold::browser_refused(label.as_deref(), &host).is_some() {
+                if heard.is_err() || crate::hold::browser_authorized(label.as_deref(), &host).is_err() {
                     eprintln!("browser proxy: {host}: closed, a card checkout is waiting for the owner");
                     return;
                 }
             }
+            _ = &mut copy => return,
         }
     }
 }
@@ -541,6 +569,80 @@ mod tests {
 
     /// A pinned site leaves through its upstream, with the address this proxy resolved: the browser and the calls
     /// share one public address, so a credential the browser earned is spent by the call that sends it.
+    /// Hosts a test sends to a local target of its own, skipping resolution (a browser's rule refuses this machine).
+    static TARGETS: std::sync::Mutex<Vec<(String, std::net::SocketAddr)>> = std::sync::Mutex::new(Vec::new());
+    /// Points where a test holds a connection still: (host, stage, said when reached, let go).
+    #[allow(clippy::type_complexity)]
+    static PAUSES: std::sync::Mutex<Vec<(String, &'static str, std::sync::mpsc::Sender<()>, std::sync::Arc<tokio::sync::Notify>)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn target_for(host: &str) -> Option<std::net::SocketAddr> {
+        TARGETS.lock().unwrap().iter().find(|(h, _)| h == host).map(|(_, a)| *a)
+    }
+
+    pub(super) async fn pause(host: &str, stage: &str) {
+        let found = PAUSES.lock().unwrap().iter().find(|(h, s, ..)| h == host && *s == stage).map(|(.., said, go)| (said.clone(), go.clone()));
+        if let Some((said, go)) = found {
+            let _ = said.send(());
+            go.notified().await;
+        }
+    }
+
+    /// A browser connection being set up when a hold begins carries nothing to its target: held still once its
+    /// upstream connected (before success is said), and again once success was said (before any byte is carried),
+    /// while the hold is made durable. Held before the reply, the client hears a refusal; held after it, the connection
+    /// is closed before the first byte. Either way the target sees no application byte.
+    #[test]
+    fn a_connection_set_up_while_a_hold_begins_carries_nothing() {
+        for stage in ["connected", "replied"] {
+            let host = format!("late-{stage}.invalid");
+            let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = target.local_addr().unwrap();
+            let got = std::thread::spawn(move || {
+                let (mut s, _) = target.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut all = Vec::new();
+                let _ = s.read_to_end(&mut all);
+                all
+            });
+            TARGETS.lock().unwrap().push((host.clone(), addr));
+            let (said, reached) = std::sync::mpsc::channel();
+            let go = std::sync::Arc::new(tokio::sync::Notify::new());
+            PAUSES.lock().unwrap().push((host.clone(), stage, said, go.clone()));
+            let proxy = start(Carries::Browser, Some(std::sync::Arc::from("other-browser"))).expect("the proxy starts");
+            let h = host.clone();
+            let client = std::thread::spawn(move || {
+                let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                s.write_all(&[5, 1, 0]).unwrap();
+                let mut two = [0u8; 2];
+                s.read_exact(&mut two).unwrap();
+                let mut req = vec![5u8, 1, 0, 3, h.len() as u8];
+                req.extend_from_slice(h.as_bytes());
+                req.extend_from_slice(&443u16.to_be_bytes());
+                s.write_all(&req).unwrap();
+                let mut answer = [0u8; 10];
+                s.read_exact(&mut answer).unwrap();
+                if answer[1] == 0 {
+                    let _ = s.write_all(b"POST /act HTTP/1.1\r\nhost: x\r\n\r\n");
+                    let mut rest = Vec::new();
+                    let _ = s.read_to_end(&mut rest);
+                }
+                answer[1]
+            });
+            reached.recv_timeout(Duration::from_secs(10)).expect("the connection reached its pause");
+            // The hold is made durable, and said, while the connection is held still.
+            refuse_while_held(&[host.as_str()]);
+            crate::hold::committing(|| ());
+            go.notify_one();
+            let rep = client.join().unwrap();
+            if stage == "connected" {
+                assert_ne!(rep, 0, "the client hears a refusal");
+            }
+            assert!(got.join().unwrap().is_empty(), "{stage}: the target saw no application byte");
+            release(&[host.as_str()]);
+        }
+    }
+
     /// Hosts these tests' checkout rule refuses: each test names its own, so tests beside it are untouched.
     static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     /// Every host the rule refused, as the proxy asked it.
@@ -661,7 +763,7 @@ mod tests {
         rt.block_on(async {
             let (mut page, page_end) = tokio::io::duplex(1024);
             let (site_end, mut site) = tokio::io::duplex(1024);
-            let carried = tokio::spawn(carry_while_allowed(page_end, site_end, Some(std::sync::Arc::from("another-site")), "long-poll.invalid".to_string()));
+            let carried = tokio::spawn(carry_while_allowed(page_end, site_end, Some(std::sync::Arc::from("another-site")), "long-poll.invalid".to_string(), crate::hold::watch()));
             page.write_all(b"before").await.unwrap();
             let mut got = [0u8; 6];
             site.read_exact(&mut got).await.unwrap();
