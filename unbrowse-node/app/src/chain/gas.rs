@@ -74,6 +74,26 @@ where
     Ok((have < need).then(|| needs_gas(l.net, me, have, need)))
 }
 
+/// What the pool's first change in a block writes beyond a later change in the same block: the reserves the block
+/// began with and the price's running sum and anchors (`UnbPool._snap`, `Twap.note`). An estimate is made against the
+/// latest block, where the pool may already have changed, and the write lands in the next, where it may be the first:
+/// a write that swaps through the pool (a claim's withholding, `stakeHeld`) is sent with this much more than its
+/// estimate, or it runs out of gas once mined. Measured: a one-line claim estimated after a swap in the same block ran
+/// out at its estimate of 455,218 (11 November 2026).
+pub(crate) const FIRST_IN_BLOCK_GAS: u64 = 150_000;
+
+/// The gas limit for a write that may swap through the pool: its estimate, an eighth more, and `FIRST_IN_BLOCK_GAS`;
+/// `None` when the estimate fails, so the write goes out as it is and fails with the chain's own reason. Gas a write
+/// doesn't use isn't paid.
+pub(crate) async fn swap_limit<P, D>(call: &alloy::contract::CallBuilder<P, D>) -> Option<u64>
+where
+    P: Provider + Clone,
+    D: alloy::contract::CallDecoder + Clone,
+{
+    let est = call.estimate_gas().await.ok()?;
+    Some(est.saturating_add(est / 8).saturating_add(FIRST_IN_BLOCK_GAS))
+}
+
 /// Whether the write `call` would go out now: the node can pay for it.
 pub(crate) async fn can_send<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address) -> Result<(), String>
 where
