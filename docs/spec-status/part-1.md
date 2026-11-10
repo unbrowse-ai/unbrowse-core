@@ -7,7 +7,7 @@
 > it changes only when that PR merges.
 
 Where the code stands against every numbered rule in chapters 0 to 5 of the protocol specification
-([`papers/protocol.md`](../../papers/protocol.md), the draft of 29 October 2026): conventions, roles and keys, routes and listing, calling and
+([`papers/protocol.md`](../../papers/protocol.md), the draft of 29 October 2026, which predates route coins; the current design is `protocol/spec/` in unbrowse-papers): conventions, roles and keys, routes and listing, calling and
 paying, fees and the split, and reports and ranking. Chapters 6 to 11 and the annexes are part 2.
 
 The rows were re-checked against unbrowse-core `main` at `f30d4264` on 3 November 2026, first read at `e8f59f82`.

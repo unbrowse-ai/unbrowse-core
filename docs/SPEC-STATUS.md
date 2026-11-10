@@ -7,7 +7,9 @@
 > it changes only when that PR merges.
 
 This page tracks where the code stands against every numbered rule in the protocol specification,
-[`papers/protocol.md`](../papers/protocol.md). The papers are the design. This page says what unbrowse-core `main` does
+[`papers/protocol.md`](../papers/protocol.md). That copy is the specification as merged, from before route coins; the
+current design is `protocol/spec/` in unbrowse-papers (PR 105), and this page has not been redone against it. This
+page says what unbrowse-core `main` does
 about each rule. Where the two disagree, the page records what the code does, and the spec is left unchanged. The
 concept pages ([`concepts/`](concepts/papers.md)) explain the ideas, and each one ends with what is in the code today.
 

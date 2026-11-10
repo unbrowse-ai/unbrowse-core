@@ -7,7 +7,9 @@ These are lifecycle and design patterns taken from systems that have run at scal
 - **Design:** the design we will build.
 - **Code:** the files it touches.
 - **Done when:** the tests that say it is done.
-- **Spec:** any rule in [`papers/protocol.md`](../papers/protocol.md) that changes.
+- **Spec:** any rule in [`papers/protocol.md`](../papers/protocol.md) that changes. That copy is the specification
+  before route coins; the current design is `protocol/spec/` in unbrowse-papers (PR 105), so an item that touches the
+  economy (the bond, the route pool, the fee split) must be read against that.
 
 Items are built in three waves. A wave starts after the one it depends on has merged, so two waves never edit the same
 files at once.

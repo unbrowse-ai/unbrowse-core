@@ -36,7 +36,9 @@ what to do: `as_is` (run it again), `check_first` (ask the site what it holds) o
 ## Sharing it
 
 The node lists the routes it learns by itself (`autolist.rs`), so other nodes can find and use them and pay this node
-the contributor's 55% of each fetch fee ([MONEY.md §3](../MONEY.md#3-where-money-flows)). Listing holds nothing up
+the contributor's 55% of each fetch fee, as the built contracts split it ([MONEY.md §3](../MONEY.md#3-where-money-flows));
+the route-coin design, not yet built, pays the route's share through its coin
+([Payments and UNB](../concepts/payments-and-unb.md)). Listing holds nothing up
 front; its network fee comes out of the node's balance ([MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)).
 
 | `share_routes` | What is listed |

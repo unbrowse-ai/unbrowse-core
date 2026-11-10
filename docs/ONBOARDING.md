@@ -198,7 +198,9 @@ Arc's own CCTP v2 or Gateway (`other_chains`). A write the node can't pay for is
    route is listed once your agents have used it successfully on 3 days or 5 times, at most 5 a day; the first
    listing sets the node's fee to $0.01 ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 6. **Earn.** Another node's agent fetches your route and its use passes, and the usage is collected automatically. The
-   fee splits: 55% to you as contributor, 5% to the node that served the route, which is you when you served it. Your
+   fee splits as the built contracts pay it: 55% to you as contributor, 5% to the node that served the route, which is
+   you when you served it. (The route-coin design, not yet built, pays 65% to the route's coin: its earlier stakers
+   in USDC, then a buy of the coin for the payer. See [Payments and UNB](concepts/payments-and-unb.md).) Your
    share shows on Money in three parts: **On hold** for 14 days, then **Available**, which Cash out sends to your
    account; and part of it first fills your **Security hold**, in UNB, which stands behind the routes you list
    ([MONEY.md §3](MONEY.md#3-where-money-flows)).

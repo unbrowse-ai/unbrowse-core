@@ -7,7 +7,8 @@
 > it changes only when that PR merges.
 
 Where the code on unbrowse-core main stands against the protocol specification, [`papers/protocol.md`](../../papers/protocol.md) (draft of
-29 October 2026), for the entry bond, serving, bounties, supply, the constitution and launch, and for every parameter
+29 October 2026, which predates route coins; the current design is `protocol/spec/` in unbrowse-papers and has no
+entry bond), for the entry bond, serving, bounties, supply, the constitution and launch, and for every parameter
 in Annex A and every open item in Annex C. Part 1 covers §0 to §5.
 
 Each requirement has the side the spec says it binds (*contract*, *client*, or none marked), a status, and evidence.
