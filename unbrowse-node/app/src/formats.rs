@@ -77,6 +77,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::SERVED, at: "devnet/served.json", round: round::<Vec<crate::network::Served>>, found: |v| v[0]["epoch"] == 3 },
         Check { format: &f::OWED, at: "devnet/owed.json", round: round::<Vec<crate::chain::PaidLine>>, found: |v| v[0]["epoch"] == 3 && v[0]["holders"].as_array().is_some_and(|h| h.len() == 1) },
         Check { format: &f::PAID_OUT, at: "devnet/paid-out.json", round: round::<crate::chain::PaidOut>, found: |v| v["usdc"] == "0x4c4b40" },
+        Check { format: &f::ALLOWANCE_RESETS, at: "devnet/allowance-resets.json", round: round::<Vec<crate::chain::PendingReset>>, found: |v| v[0]["at"] == 1 },
         Check { format: &f::GAS_SPENT, at: "devnet/gas-spent.json", round: round::<crate::rpc::GasSpent>, found: |v| v["day"] == 20402 && v["spent"] == "0x0" },
         Check { format: &f::SENDING, at: "devnet/sending.json", round: round::<Vec<crate::inflight::Sending>>, found: |v| v[0]["key"] == "deposit" && v[0]["nonce"] == 7 && v[0]["book"].is_null() },
         Check { format: &f::WITNESS, at: "devnet/witness-0x00000000000000000000000000000000000000cc.json", round: round::<crate::witness::Duty>, found: |v| v["cursor"] == 3 && v["open"][1] == 3 && v["answers"]["2"].is_string() },

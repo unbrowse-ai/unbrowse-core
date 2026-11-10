@@ -459,7 +459,10 @@ Arc's gas. Nobody is sent USDC to spend.
   its domain proofs, its bounties), at the addresses the deployment check verified when the node took the deployment
   (`conform::check`), never at an address an RPC names later. It is for exactly what the one write pulls (a stake, a
   bounty post, a domain request's deposit), an older unlimited one brought down to it, and whatever the write didn't
-  pull is taken back once the chain has said what became of it (`chain::approve`, `chain::take_back_allowance`). A
+  pull is taken back once the chain has said what became of it (`chain::approve`, `chain::take_back_allowance`).
+  Each is confirmed at the chain's final block: an approval that doesn't read back as its amount sends nothing that
+  needs it, and a take-back that doesn't read as nothing is kept as owed (`<chain>/allowance-resets.json`), said to the
+  owner, and taken back before any other approval is made. A
   domain witness keeps one answer deposit allowed while it is on the list, and none off it.
 - **Fees.** Every write's gas and fee are set by the node (`rpc::price`): twice the chain's base fee plus a tip,
   never more than `max_gas_price_gwei` (default 500 gwei, 25 times Arc's floor) a unit of gas, and no write takes more

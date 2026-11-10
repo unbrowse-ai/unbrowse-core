@@ -433,6 +433,9 @@ pub async fn request(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), domain
     // What the request didn't pull goes back once its fate is known.
     if !deposit.is_zero() && sent.as_ref().err().is_none_or(|e| !crate::rpc::unsettled(e)) {
         chain::take_back_allowance(&p, d.domains, d.usdc, me).await?;
+    } else if !deposit.is_zero() {
+        // The request may still land and pull it; the allowance is owed back all the same, before the next.
+        chain::note_pending_reset(d.domains, d.usdc, "the request it was for may still land")?;
     }
     let r = sent?;
     if !r.status() {
