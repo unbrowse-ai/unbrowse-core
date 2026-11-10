@@ -1570,7 +1570,7 @@ pub(crate) struct DoorRun {
 /// Boots a challenge page's own scripts, with the session the walk had and a line to the node for its calls, and
 /// returns what it made and what it wrote. Not a route and not a site's data: the page's own proof, run in the
 /// page-shaped sandbox so a clearance the page earns is the site's, honestly computed. A page that asks for a
-/// person's act (a slider, a captcha) writes nothing here; a browser or a solver meets that door instead.
+/// person's act (a slider, a captcha) writes nothing here; the agent or the owner meets that door instead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn door_pass(scripts: &Bundle, page_url: &str, cookies: &str, storage: &Storage, html: &str, fingerprint: &serde_json::Value, net: Option<&mut Net<'_>>) -> Option<DoorRun> {
     let program = runtime()?;
