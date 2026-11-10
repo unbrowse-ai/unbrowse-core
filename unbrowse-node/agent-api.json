@@ -4,7 +4,44 @@
   "local": {
     "default_port": 7788,
     "call_wait_secs": 330,
-    "bounty_unit_unb": 1000
+    "bounty_unit_unb": 1000,
+    "node_proof": {
+      "method": "GET",
+      "path": "/v1/node/proof",
+      "auth": "none",
+      "query": {
+        "challenge": "32 random bytes the client draws, hex",
+        "key": "the key the client holds: an agent's or the owner's token's key, hex(keccak256(\"unbrowse/node-key\\n\" || token)); or the owner's address, for another node"
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "description": "only when the owner token's key was named: hex(keccak256(\"unbrowse/node-proof\\n\" || owner token || \"\\n\" || port || challenge))"
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "at most one: hex(keccak256(\"unbrowse/node-proof\\n\" || token || \"\\n\" || port, 2 bytes big-endian || challenge)) for the token whose key was named; empty for any other key"
+          },
+          "address": {
+            "type": "string",
+            "description": "only when the owner's address was the key named"
+          },
+          "signature": {
+            "type": "string",
+            "description": "only with address: the owner key's signature over keccak256(\"unbrowse/endpoint\\n\" || port || challenge)"
+          }
+        },
+        "required": [
+          "agents"
+        ]
+      },
+      "check": "send the token only if agents holds the proof the client computes for its own token, the port it dialled and its challenge"
+    }
   },
   "errors": [
     {
@@ -2678,6 +2715,12 @@
         },
         "next": {
           "type": "string"
+        },
+        "asked_network": {
+          "type": "boolean"
+        },
+        "not_asked": {
+          "type": "string"
         }
       },
       "required": [
@@ -3598,7 +3641,8 @@
             "already_sent",
             "limited",
             "off",
-            "refused"
+            "refused",
+            "waiting_for_owner"
           ]
         },
         "fingerprint": {
@@ -4197,6 +4241,9 @@
         "light": {
           "type": "boolean"
         },
+        "serve_kept": {
+          "type": "boolean"
+        },
         "auto_update": {
           "type": "boolean"
         },
@@ -4275,6 +4322,7 @@
         "terms_accepted",
         "peer_network",
         "light",
+        "serve_kept",
         "auto_update",
         "fetch_browser",
         "headless_only",
@@ -5995,7 +6043,7 @@
     },
     {
       "tool": "unbrowse_report",
-      "description": "Report a problem with Unbrowse itself so it gets fixed. It becomes a public GitHub issue on unbrowse-ai/unbrowse; the node scrubs it first and the reply shows what it sent. Call it once per distinct problem, then carry on with your task, when: a result is for a different thing than you asked, such as another repo, item or page (kind wrong_data); ok: true came back with a block page, captcha, login wall, error message or no data (false_success); a call failed, or you needed a workaround to get what you wanted (failed); a call was far slower than it should be (slow); the node's answer or error was wrong or confusing (confusing). Never for a site that is simply down or a page that doesn't have what you want, and never with personal data: describe the problem, not the user's content. The node adds the route's shape (method, host, path, input names: never values) and your last error; give route_id when you have it. The reply's report says sent (with the issue), queued (offline; sent later), already_sent (counted once a day), limited, or off (the owner turned reports off).",
+      "description": "Report a problem with Unbrowse itself so it gets fixed. Once the owner has read it in their window and sent it, it becomes a public GitHub issue on unbrowse-ai/unbrowse; the node scrubs it first and the reply shows what it would send. Call it once per distinct problem, then carry on with your task, when: a result is for a different thing than you asked, such as another repo, item or page (kind wrong_data); ok: true came back with a block page, captcha, login wall, error message or no data (false_success); a call failed, or you needed a workaround to get what you wanted (failed); a call was far slower than it should be (slow); the node's answer or error was wrong or confusing (confusing). Never for a site that is simply down or a page that doesn't have what you want, and never with personal data: describe the problem, not the user's content. The node adds the route's shape (method, host, path, input names: never values) and your last error; give route_id when you have it. The reply's report says waiting_for_owner (the owner reads it and sends it, or not), off (the owner turned reports off), or refused; a report the owner sends then goes as sent, queued, already_sent or limited.",
       "method": "POST",
       "path": "/v1/report",
       "renamed": [],
@@ -7621,12 +7669,18 @@
     },
     {
       "command": "open_link",
-      "description": "What an unbrowse:// link names: a site's routes, or one route, as the network lists them and the chain proves them. Calls nothing and pays nothing.",
+      "description": "What an unbrowse:// link names: a site's routes, or one route. Calls nothing and pays nothing. A link can come from any page, so by default only this node's own routes are shown and the peer network is asked nothing; `ask_network`, sent when the owner clicks for more, also shows the routes the network lists and the chain proves.",
       "input": {
         "type": "object",
         "properties": {
           "link": {
             "type": "string"
+          },
+          "ask_network": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -7845,6 +7899,93 @@
       }
     },
     {
+      "command": "report_discard",
+      "description": "Drops an agent's waiting bug report unsent.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fingerprint"
+        ]
+      },
+      "returns": {
+        "type": "null"
+      },
+      "sdk": {
+        "ts": "reportDiscard",
+        "py": "report_discard"
+      }
+    },
+    {
+      "command": "report_send",
+      "description": "Sends an agent's waiting bug report, as it waits, to be filed as a public issue: asked in the node's own dialog, which shows the report's text.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fingerprint"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/ReportResult"
+      },
+      "sdk": {
+        "ts": "reportSend",
+        "py": "report_send"
+      }
+    },
+    {
+      "command": "reports_waiting",
+      "description": "The bug reports agents wrote that wait for the owner: each with its fingerprint, when it was written, and what it would be filed with as a public issue. Nothing an agent writes is sent until the owner sends it.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "fingerprint": {
+              "type": "string"
+            },
+            "at": {
+              "type": "integer"
+            },
+            "contents": {
+              "$ref": "#/types/ReportContents"
+            },
+            "scrubbed": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer"
+              }
+            }
+          },
+          "required": [
+            "fingerprint",
+            "at",
+            "contents",
+            "scrubbed"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "sdk": {
+        "ts": "reportsWaiting",
+        "py": "reports_waiting"
+      }
+    },
+    {
       "command": "request_withdraw",
       "description": "Asks to take USDC out of the deposit, which withdraw completes two epochs later.",
       "input": {
@@ -8012,6 +8153,9 @@
                 "type": "boolean"
               },
               "light": {
+                "type": "boolean"
+              },
+              "serve_kept": {
                 "type": "boolean"
               },
               "auto_update": {
