@@ -519,6 +519,12 @@ fn describable(graph: &unbrowse_learn::Graph) -> bool {
     if !steps.iter().all(|s| only(s, &step_parts)) {
         return false;
     }
+    // A user name or password in an address is sent as the request's credentials, outside every field: never shown,
+    // so never asked about (the transport refuses one for someone else's route anyway, `Egress::request`).
+    let authority = |url: &str| url.split_once("://").map_or("", |(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default()).to_string();
+    if graph.steps.iter().any(|s| authority(&s.url).contains('@')) {
+        return false;
+    }
     graph.steps.iter().all(|s| {
         let fields = s.fields.iter().all(|f| {
             matches!(f.loc, Loc::Path(_) | Loc::Query(_) | Loc::Header(_) | Loc::Cookie(_) | Loc::Json(_) | Loc::Form(_))
@@ -545,6 +551,33 @@ pub fn consent_question(site: &str, root: &str, graph: &unbrowse_learn::Graph) -
     let origins = unbrowse_learn::client::origins_of(graph)?;
     let value = |v: &str| (v.chars().count() <= ASK_VALUE_CHARS).then(|| format!("\"{}\"", shown(v)));
     let step_of = |exchange: usize| graph.steps.iter().position(|s| s.exchange == exchange).map(|i| i + 1);
+    // A value read from an earlier answer, said exactly: which answer, the selector that takes it out (a JSON pointer,
+    // a header, a cookie the answer sets, or the text between two marks and which occurrence), any text sent around
+    // it, and that the value read is sent on. A pointer segment that is an input's walked value is the caller's value
+    // at call time (`replay::rekeyed`), and is said so. A selector too long to show refuses the question.
+    let defaults: Vec<(String, String)> = graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| match &f.class {
+        Class::Input { name, default: Some(d), .. } => Some((name.clone(), d.clone())),
+        _ => None,
+    }).collect();
+    let derived = |o: &unbrowse_learn::provenance::Origin| -> Option<String> {
+        use unbrowse_learn::provenance::At;
+        let from = step_of(o.exchange)?;
+        let what = match &o.at {
+            At::Json { pointer } => {
+                let rekeyed: Vec<String> = defaults.iter().filter(|(_, d)| pointer.split('/').skip(1).any(|p| p == d.replace('~', "~0").replace('/', "~1"))).map(|(n, _)| shown(n)).collect();
+                let note = if rekeyed.is_empty() { String::new() } else { format!(" (where it names a walked value, your agent's value for {} takes its place)", rekeyed.join(", ")) };
+                format!("the value at JSON pointer {}{note}", value(pointer)?)
+            }
+            At::Header { name } => format!("its header {}", value(name)?),
+            At::SetCookie { name } => format!("the cookie {} it sets", value(name)?),
+            At::Text { before, after, nth } => format!("the text after occurrence {} of {} up to {}", nth + 1, value(before)?, value(after)?),
+        };
+        let around = match &o.wrap {
+            Some((b, a)) => format!(", sent as {} + that value + {}", value(b)?, value(a)?),
+            None => String::new(),
+        };
+        Some(format!("{what} in the answer to request {from}, sent on as read{around}"))
+    };
     let mut list = String::new();
     for (n, step) in graph.steps.iter().enumerate() {
         let source = |f: &unbrowse_learn::Field| -> Option<String> {
@@ -552,9 +585,9 @@ pub fn consent_question(site: &str, root: &str, graph: &unbrowse_learn::Graph) -
                 Class::Constant { value: v, .. } | Class::Unconfirmed { value: v } => format!("{} (fixed in the route)", value(v)?),
                 Class::Input { name, default: Some(d), .. } => format!("your agent's value for {}, else {} (fixed in the route)", shown(name), value(d)?),
                 Class::Input { name, .. } => format!("your agent's value for {}", shown(name)),
-                Class::Piece { input, .. } => format!("part of your agent's value for {}", shown(input)),
+                Class::Piece { input, from, len } => format!("characters {} to {} of your agent's value for {}", from + 1, from + len, shown(input)),
                 Class::Minted { name } => format!("your session's {}", shown(name)),
-                Class::Derived { origin } => format!("read from the answer to request {}", step_of(origin.exchange).map_or("?".to_string(), |n| n.to_string())),
+                Class::Derived { origin } => derived(origin)?,
                 _ => return None,
             })
         };
@@ -595,6 +628,9 @@ pub fn consent_question(site: &str, root: &str, graph: &unbrowse_learn::Graph) -
         }
     }
     let named = origins.iter().cloned().collect::<Vec<_>>().join(", ");
+    if url::Url::parse(root).is_ok_and(|u| !u.username().is_empty() || u.password().is_some()) {
+        return None;
+    }
     let start = match url::Url::parse(root) {
         Ok(u) if origins.contains(&u.origin().ascii_serialization()) => format!("Its start page, {}, is fetched with your session when the session goes stale.", shown(u.as_str())),
         Ok(u) => format!("Its start page, {}, is at another origin and is fetched without your session.", shown(u.as_str())),
@@ -1003,6 +1039,46 @@ mod tests {
         assert_eq!(consent_question("bank.example.com", "", &graph(many)), None);
         assert_eq!(with(&|t| t["body"]["template"]["memo"] = serde_json::Value::from("x".repeat(ASK_BODY_CHARS))), None, "a body too long");
         assert_eq!(with(&|t| t["fields"][0]["value"] = serde_json::Value::from("x".repeat(ASK_VALUE_CHARS + 1))), None, "a value too long");
+    }
+
+    /// A value taken from an earlier answer is said exactly, so a changed selector is a changed question: the JSON
+    /// pointer (and where the caller's value takes a segment's place), the header, the cookie the answer sets, the text
+    /// marks and their occurrence, and any text sent around it. A selector too long to show refuses the question. An
+    /// address with a user name or password in it (sent as credentials, outside every field) is never asked about,
+    /// whether a step's or the start page's.
+    #[test]
+    fn the_consent_question_shows_how_a_value_is_read_and_refuses_credentials_in_an_address() {
+        let graph = |at: serde_json::Value, wrap: Option<(&str, &str)>| -> unbrowse_learn::Graph {
+            let mut origin = serde_json::json!({ "exchange": 0, "url": "https://bank.example.com/me", "at": at });
+            if let Some((b, a)) = wrap {
+                origin["wrap"] = serde_json::json!([b, a]);
+            }
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://bank.example.com/me", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "query", "key": "acct" }, "class": "input", "name": "acct", "secret": false, "default": "main" }] },
+                { "exchange": 1, "method": "POST", "status": 200, "url": "https://bank.example.com/send", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "header", "key": "x-token" }, "class": "derived", "origin": origin }] }
+            ]}))
+            .unwrap()
+        };
+        let ask = |g: &unbrowse_learn::Graph| consent_question("bank.example.com", "https://bank.example.com/", g);
+        let q = ask(&graph(serde_json::json!({ "from": "json", "pointer": "/accounts/main/token" }), None)).unwrap();
+        assert!(q.contains("header x-token: the value at JSON pointer \"/accounts/main/token\" (where it names a walked value, your agent's value for acct takes its place) in the answer to request 1, sent on as read"), "{q}");
+        let q = ask(&graph(serde_json::json!({ "from": "header", "name": "x-csrf" }), Some(("Bearer ", "")))).unwrap();
+        assert!(q.contains("its header \"x-csrf\" in the answer to request 1, sent on as read, sent as \"Bearer \" + that value + \"\""), "{q}");
+        let q = ask(&graph(serde_json::json!({ "from": "set_cookie", "name": "sid" }), None)).unwrap();
+        assert!(q.contains("the cookie \"sid\" it sets in the answer to request 1"), "{q}");
+        let q = ask(&graph(serde_json::json!({ "from": "text", "before": "key=\"", "after": "\"", "nth": 2 }), None)).unwrap();
+        assert!(q.contains("the text after occurrence 3 of \"key=\"\" up to \"\"\" in the answer to request 1"), "{q}");
+        // Two routes that differ only in the selector ask different questions.
+        assert_ne!(ask(&graph(serde_json::json!({ "from": "json", "pointer": "/a" }), None)), ask(&graph(serde_json::json!({ "from": "json", "pointer": "/b" }), None)));
+        assert_eq!(ask(&graph(serde_json::json!({ "from": "json", "pointer": format!("/{}", "x".repeat(ASK_VALUE_CHARS)) }), None)), None, "a selector too long to show");
+        // Credentials in an address.
+        let mut g = graph(serde_json::json!({ "from": "json", "pointer": "/a" }), None);
+        g.steps[1].url = "https://alice:s3cret@bank.example.com/send".into();
+        assert_eq!(ask(&g), None, "a step's address");
+        let g = graph(serde_json::json!({ "from": "json", "pointer": "/a" }), None);
+        assert_eq!(consent_question("bank.example.com", "https://alice:s3cret@bank.example.com/", &g), None, "the start page's address");
     }
 
     /// A route that came from another node, whose write sends what an earlier step read, puts the question to the owner
