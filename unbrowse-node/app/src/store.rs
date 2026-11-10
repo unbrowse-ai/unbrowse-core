@@ -1025,6 +1025,12 @@ pub struct Settings {
     /// that could take it past this waits for the next day. 0 sends no write at all.
     #[serde(default = "gas_budget")]
     pub gas_budget_usdc_per_day: f64,
+    /// A second RPC of the same chain the node checks the first against (`rpc::second`), named by the owner: every
+    /// receipt it acts on, the blocks they are in, the chain's ID, and the balances its writes are judged by are read
+    /// there too, and a different answer stops every write (`rpc::halt`). None by default: one RPC, whose receipts the
+    /// node proves against their blocks where it can (`proof`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_rpc: Option<String>,
     /// The most of what a batch of receipt lines pays that its gas may cost before the node claims it by itself
     /// (`chain::claim_due`): 0.1 sends a claim once its gas is a tenth of what it pays. Lines too small to be worth
     /// it still go once their epoch is over, a whole epoch before their window closes, so none is lost by waiting; the
@@ -1105,6 +1111,7 @@ pub const SPENDING: &[(&str, Loosens, &str)] = &[
     ("bounty_auto", Loosens::On, "take bounty steps for you"),
     ("private_network", Loosens::On, "let routes reach addresses on this computer's own network"),
     ("chain", Loosens::Any, "move it to another chain, where it pays with that chain's money"),
+    ("check_rpc", Loosens::Any, "change the second RPC it checks every receipt and balance against"),
 ];
 
 /// What a settings change from `now` to `to` (both as the settings file holds them; `to` may name only some fields)
@@ -1331,6 +1338,7 @@ impl Default for Settings {
             gas_reserve_usdc: GAS_RESERVE_USDC,
             max_gas_price_gwei: MAX_GAS_PRICE_GWEI,
             gas_budget_usdc_per_day: GAS_BUDGET_USDC_PER_DAY,
+            check_rpc: None,
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
             witness: false,
             bounty_auto: false,

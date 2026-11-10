@@ -550,7 +550,10 @@ pub async fn spendable(chain: &Chain, payer: Address) -> Result<U256, String> {
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
     let head = s.spendable(payer).call().await.map_err(|e| e.to_string())?;
-    let settled = s.spendable(payer).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())?;
+    // At the final block, and the same block of the owner's second RPC when there is one.
+    let call = s.spendable(payer);
+    let settled = crate::rpc::read_agreed(&p, d.settlement, call.calldata().clone()).await?;
+    let settled = <LeanSettlement::spendableCall as alloy::sol_types::SolCall>::abi_decode_returns(&settled).map_err(|e| e.to_string())?;
     Ok(head.min(settled))
 }
 

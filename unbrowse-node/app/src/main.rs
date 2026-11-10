@@ -40,6 +40,7 @@ mod recipe;
 mod report;
 mod reserve;
 mod routelink;
+mod proof;
 mod rpc;
 mod run;
 mod setups;

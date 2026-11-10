@@ -683,6 +683,7 @@ export type Settings = {
   gas_reserve_usdc: number;
   max_gas_price_gwei: number;
   gas_budget_usdc_per_day: number;
+  check_rpc?: string | null;
   claim_gas_share: number;
   witness: boolean;
   bounty_auto: boolean;
@@ -1410,6 +1411,7 @@ export interface OwnerCommandTypes {
         gas_reserve_usdc?: number;
         max_gas_price_gwei?: number;
         gas_budget_usdc_per_day?: number;
+        check_rpc?: string | null;
         claim_gas_share?: number;
         witness?: boolean;
         bounty_auto?: boolean;
@@ -1668,12 +1670,12 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"call_route">>("call_route", { id, inputs });
   }
 
-  /** Sets what agents may pay with a card on one site without asking you, a payment and a day (spec §103): past either, or with no amount stated, the node asks. A per_payment of 0 takes the limit away, so every payment asks again. */
+  /** Stores per-payment and per-day limits for a card on one site. Card fills and route calls currently always ask because the node cannot bind a checkout amount and currency to the outgoing charge. A per_payment of 0 removes the stored limit. */
   setCardLimit(card: string, site: string, perPayment: number, perDay: number): Promise<CardLimit | null> {
     return this.command<OwnerResult<"card_limit">>("card_limit", { card, site, per_payment: perPayment, per_day: perDay });
   }
 
-  /** What agents may pay with each card on each site without asking, and what went out today. */
+  /** Stored per-payment and per-day limits for each card and site, and what was counted today. Unknown or unbound charge amounts are never counted as within a limit. */
   cardLimits(): Promise<CardLimit[]> {
     return this.command<OwnerResult<"card_limits">>("card_limits");
   }

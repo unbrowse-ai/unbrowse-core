@@ -4297,6 +4297,12 @@
         "gas_budget_usdc_per_day": {
           "type": "number"
         },
+        "check_rpc": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "claim_gas_share": {
           "type": "number"
         },
@@ -8218,6 +8224,12 @@
               },
               "gas_budget_usdc_per_day": {
                 "type": "number"
+              },
+              "check_rpc": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "claim_gas_share": {
                 "type": "number"
