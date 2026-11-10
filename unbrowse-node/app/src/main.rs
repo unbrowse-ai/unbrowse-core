@@ -2620,7 +2620,8 @@ fn network_cli(args: &[String]) -> i32 {
                 terms::Standing::KeptOff => "off: the node stays off the peer network".into(),
                 terms::Standing::TermsDue => format!("waiting: {}", terms::due()),
                 terms::Standing::Joins if s.light => "on, light: the node asks the peer network, answers no lookups and seeds no body it fetched".into(),
-                terms::Standing::Joins => "on: the node joins the peer network and seeds the route bodies it fetched".to_string(),
+                terms::Standing::Joins if s.serve_kept => "on: the node joins the peer network and seeds the route bodies it fetched".to_string(),
+                terms::Standing::Joins => "on: the node joins the peer network and announces only the routes you list".to_string(),
             };
             println!("{how}");
             return 0;
@@ -2642,12 +2643,22 @@ fn network_cli(args: &[String]) -> i32 {
             s.light = true;
             "light: once no call is under way the node restarts, then only asks the peer network and seeds no body it fetched"
         }
+        // Serving kept routes: whether the node tells the network which sites' routes it used, by announcing and serving
+        // the copies it keeps for others. Off by default.
+        Some("kept") if args.len() == 2 && matches!(args[1].as_str(), "on" | "off") => {
+            s.serve_kept = args[1] == "on";
+            if s.serve_kept {
+                "kept on: the node announces and serves the routes it keeps for others, so they are found while their contributors are offline; peers can then see which sites' routes it used"
+            } else {
+                "kept off: the node announces only the routes you list; using a route says nothing to the network"
+            }
+        }
         Some("full") => {
             s.light = false;
-            "full: once no call is under way the node restarts, then answers lookups and seeds the route bodies it fetched"
+            "full: once no call is under way the node restarts, then answers lookups (and seeds the route bodies it fetched, if you serve kept routes)"
         }
         _ => {
-            eprintln!("usage: unbrowse-node network [on|off|light|full]");
+            eprintln!("usage: unbrowse-node network [on|off|light|full|kept on|kept off]");
             return 2;
         }
     };

@@ -341,7 +341,7 @@ Settlement's domain, that its payer pays at least the entry's fee for this body 
 fresh nonce. The server's node releases the body (`share::release`) only when:
 
 - the owner hasn't paused the node;
-- it serves that content id (a version of a route it lists, or, unless in light mode, a body it fetched and keeps);
+- it serves that content id (a version of a route it lists, or, when the owner serves kept routes, a body it fetched and keeps);
 - the entry is live on the chain;
 - the voucher is the agent's, for this entry and this body, and pays at least the fee (`check_body_voucher`);
 - the payer authorised the agent and the key is live, and the payer's deposit, less withdrawals asked for, covers it
@@ -402,13 +402,17 @@ is `api/goal.rs` `network_goal`, `api/call.rs` `call_entry`, `run_route`; the fe
 
 **Seeding.** A node provides the body of each route it lists, as its contributor, and each body it fetched, paid for
 and kept (`share::provide`, `share::provide_all` on joining, `share::keep` after a use). It announces only bodies it
-would serve: their bytes are on disk, the body isn't one it set aside (`Share::set_aside`), and, for a fetched one, it
-isn't in light mode. A kept body that fails is let go: its route is deleted and the node stops providing it
+would serve: their bytes are on disk, the body isn't one it set aside (`Share::set_aside`), and, for a fetched one, the
+owner chose to serve kept routes (`serve_kept`, off by default and after an upgrade) and the node isn't in light mode.
+Using a route says nothing to the network unless the owner turns that on: a node announces only the routes its owner
+lists. A kept body that fails is let go: its route is deleted and the node stops providing it
 (`share::drop_cached`).
 
 **Keeping serves the listing too (spec §103).** A node that fetched a body also serves that route's signed listing, the one
-it paid under, kept on disk with its proof (`listing::held_listing`), and announces itself under the site's key. So a
-route stays findable while its contributor is offline, with nothing to turn on. A seeker checks every listing itself, so a
+it paid under, kept on disk with its proof (`listing::held_listing`), and announces itself under the site's key, when its
+owner serves kept routes (`serve_kept`). So a route stays findable while its contributor is offline. It is off by
+default: a provider record for a site says to anyone who asks that this node, and the identity behind it, uses that
+site. A seeker checks every listing itself, so a
 keeper can't change one or make one up, and the serving share pays it for the bodies it serves. It serves a listing only
 while the body is on disk and the chain shows the listing standing, read at most once a minute (`KEPT_LISTINGS_FOR`), and
 stops when the route is delisted or let go. A light node serves none.

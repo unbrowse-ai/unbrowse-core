@@ -192,6 +192,7 @@ fn raised_limits(settings: &Value) -> Option<String> {
         ("private_network", "let routes reach addresses on this computer's own network", now.private_network),
         ("witness", "put your stake behind its answers as a domain witness", now.witness),
         ("bounty_auto", "take bounty steps for you", now.bounty_auto),
+        ("serve_kept", "tell the peer network which sites' routes you have used, by serving the copies it keeps", now.serve_kept),
     ] {
         if !was && settings.get(k).is_some_and(|v| v.as_bool() != Some(false) && !v.is_null()) {
             raised.push(what.to_string());
