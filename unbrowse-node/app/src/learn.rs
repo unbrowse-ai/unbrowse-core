@@ -4859,6 +4859,50 @@ mod tests {
         assert!(repeat_of(&trace, &first).is_some(), "the walk asked the same call twice");
     }
 
+    /// The candidate that carries the caller's word is the one kept, and it is a route of its own: a page asked for
+    /// `/search/gaza` whose own search call puts the word inside a GraphQL `variables` JSON gives a step that keeps the
+    /// JSON, records the word as held, and takes an id that the same endpoint asked with `variables={}` does not —
+    /// so re-picking the right call supersedes the stale route instead of merging into the one that binds nothing
+    /// (aljazeera.com's `SearchQuery`, 2026-11-11).
+    #[test]
+    fn a_picked_call_that_carries_the_callers_word_is_a_route_of_its_own() {
+        let root = "https://www.news.example/search/gaza";
+        let page = walked("GET", root, "<html></html>", true);
+        let variables = r#"{"query":"gaza","start":1,"sort":"relevance"}"#;
+        let carried = format!(
+            "https://www.news.example/graphql?wp-site=aje&operationName=SearchQuery&variables={}&extensions=%7B%7D",
+            url::form_urlencoded::byte_serialize(variables.as_bytes()).collect::<String>()
+        );
+        let with_word = walked("GET", &carried, r#"{"data":{"searchPosts":[{"title":"gaza"}]}}"#, false);
+        let empty = walked(
+            "GET",
+            "https://www.news.example/graphql?wp-site=aje&operationName=SearchQuery&variables=%7B%7D&extensions=%7B%7D",
+            r#"{"data":{"searchPosts":[]}}"#,
+            false,
+        );
+        // The walk named the word: the page was asked for it by its own address (`/search/gaza`), which is what
+        // `path_inputs` hands the graph for a page the caller reached by address.
+        // The walk that named the word (what `path_inputs` hands it for a page reached by address), and the earlier
+        // walk that did not — the one the stale route came from.
+        let named = Trace { exchanges: vec![page.clone(), with_word, empty.clone()], inputs: vec![unbrowse_learn::trace::Input::new("search", "gaza")] };
+        let unnamed = Trace { exchanges: vec![page, empty], inputs: Vec::new() };
+        let carried = route_of(&named, 1, "search the news", root, true, &[], &[]).expect("the call that carries the word");
+        let stale = route_of(&unnamed, 1, "search the news", root, true, &[], &[]).expect("the call that binds nothing");
+        let step = carried.graph.steps.last().expect("a target");
+        let held = step.held.iter().find(|h| h.sits == "gaza").unwrap_or_else(|| panic!("the word is held: {:?}", step.held));
+        assert_eq!(held.written, unbrowse_learn::graph::Written::Json, "it rides inside the JSON");
+        // The word rides inside a value the route takes: the `variables` JSON itself, which a caller sends anew.
+        assert!(
+            carried.inputs.iter().any(|i| i.name == "variables") || carried.inputs.iter().any(|i| i.name == held.input),
+            "the JSON the word rides in is the caller's: {:?}",
+            carried.inputs
+        );
+        assert_ne!(carried.id, stale.id, "the call that carries the word is a route of its own");
+        let stale_step = stale.graph.steps.last().expect("a target");
+        assert!(stale_step.held.iter().all(|h| h.sits != "gaza"), "the one from the walk that never named the word binds nothing");
+        assert!(stale_step.url.contains("%7B%7D"), "and keeps the empty JSON: {}", stale_step.url);
+    }
+
     fn walked(method: &str, url: &str, body: &str, doc: bool) -> Exchange {
         Exchange {
             method: method.into(),
