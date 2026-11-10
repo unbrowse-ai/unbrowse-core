@@ -5,10 +5,10 @@
 //! sign-in: it registers its ERC-8004 identity from its own wallet as it joins (`peers::start_serving`), grants its
 //! agents' capped spending keys on the chain and keeps them renewed (`agents::keep_granted`), and lists the routes it
 //! learns from then on by default, after showing which (`autolist`). A node the owner keeps off the network is local:
-//! it learns and calls its owner's routes and nothing leaves the machine, whenever it went off: having joined once
-//! is a date, not a standing, and what sends goes by `on_network` (on now), never `on_network_since`. It still claims
-//! what its agents already paid for (docs/NETWORK.md §10). A route learned while the node was local stays on the node
-//! for good (R2.8).
+//! it learns and calls its owner's routes and shares nothing, whenever it went off: having joined once is a date, not
+//! a standing, and what sends goes by `on_network` (on now), never `on_network_since`. Its chain work goes on: it still
+//! claims what its agents paid for, stakes, witnesses and tops up (`chain_pass_runs`, docs/NETWORK.md §10). A route
+//! learned while the node was local stays on the node for good (R2.8).
 //!
 //! Linking a wallet adds that wallet; it is never needed to join. The owner signs one message naming this node's key
 //! and a nonce only this node made, with Privy on the website (email or Google, an embedded wallet; the window's page

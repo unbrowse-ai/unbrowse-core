@@ -9,7 +9,8 @@
  * - Mac/Linux: Replaces symlink to point to native binary
  */
 
-import { existsSync, mkdirSync, chmodSync, createWriteStream, unlinkSync, writeFileSync, symlinkSync, lstatSync, realpathSync, renameSync, rmSync, statSync } from 'fs';
+import { existsSync, mkdirSync, chmodSync, createWriteStream, unlinkSync, writeFileSync, symlinkSync, lstatSync, realpathSync, renameSync, rmSync, statSync, readFileSync } from 'fs';
+import { createHash } from 'crypto';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { platform, arch } from 'os';
@@ -48,9 +49,25 @@ const packageJson = JSON.parse(
 );
 const version = packageJson.version;
 
-// GitHub release URL
-const GITHUB_REPO = 'vercel-labs/agent-browser';
-const DOWNLOAD_URL = `https://github.com/${GITHUB_REPO}/releases/download/v${version}/${binaryName}`;
+// Unbrowse fork: the binary comes from this repository's own release of this version, never upstream's, and only
+// when the release's SHA256SUMS lists its hash. Upstream's releases publish no checksums, so nothing it served could
+// be checked.
+const RELEASE_REPO = 'unbrowse-ai/unbrowse-core';
+const RELEASE_URL = `https://github.com/${RELEASE_REPO}/releases/download/v${version}`;
+const DOWNLOAD_URL = `${RELEASE_URL}/${binaryName}`;
+const SUMS_URL = `${RELEASE_URL}/SHA256SUMS`;
+
+/**
+ * Unbrowse fork: the SHA-256 that `sums` (sha256sum's output) lists for `name`, in lowercase hex, or null when it
+ * lists none.
+ */
+function expectedDigest(sums, name) {
+  for (const line of sums.split(/\r?\n/)) {
+    const m = /^([0-9a-fA-F]{64}) [ *](.+)$/.exec(line.trim());
+    if (m && m[2] === name) return m[1].toLowerCase();
+  }
+  return null;
+}
 
 /**
  * Unbrowse fork: whether the binary at `path` runs. A file being there says only
@@ -73,13 +90,12 @@ function runs(path) {
  * it arrived and it runs, so a failure at any point leaves nothing a later
  * install reads as done, and a working binary is never replaced by a broken one.
  */
-async function downloadFile(url, dest) {
-  const part = `${dest}.download${ext}`;
-  const response = await new Promise((resolve, reject) => {
+function fetchResponse(url) {
+  return new Promise((resolve, reject) => {
     const request = (url) => {
       get(url, (response) => {
         // Handle redirects
-        if (response.statusCode === 301 || response.statusCode === 302) {
+        if ([301, 302, 307, 308].includes(response.statusCode)) {
           response.resume();
           request(response.headers.location);
           return;
@@ -97,6 +113,26 @@ async function downloadFile(url, dest) {
 
     request(url);
   });
+}
+
+/** Unbrowse fork: a small text answer, whole (the release's SHA256SUMS). */
+async function fetchText(url) {
+  const response = await fetchResponse(url);
+  let text = '';
+  for await (const chunk of response) {
+    text += chunk;
+    if (text.length > 1_000_000) throw new Error('the answer is too long to be a checksum list');
+  }
+  return text;
+}
+
+/**
+ * Unbrowse fork: the file is kept only when its SHA-256 is `digest`, the one the release lists: anything else (a
+ * proxy's page, a file swapped on the way) is refused before it is ever run.
+ */
+async function downloadFile(url, dest, digest) {
+  const part = `${dest}.download${ext}`;
+  const response = await fetchResponse(url);
 
   try {
     await pipeline(response, createWriteStream(part));
@@ -105,6 +141,10 @@ async function downloadFile(url, dest) {
     const got = statSync(part).size;
     if (said && got !== said) {
       throw new Error(`Download cut short: got ${got} of ${said} bytes`);
+    }
+    const sha = createHash('sha256').update(readFileSync(part)).digest('hex');
+    if (sha !== digest) {
+      throw new Error(`Refused: its SHA-256 is ${sha}, and the release lists ${digest}`);
     }
     if (!runs(part)) {
       throw new Error('The downloaded file does not run');
@@ -166,21 +206,27 @@ async function main() {
   }
   console.log(`URL: ${DOWNLOAD_URL}`);
 
+  // The hash first: a release that lists none for this binary is skipped, and nothing unchecked is fetched.
+  let digest = null;
+  let why = '';
   try {
-    await downloadFile(DOWNLOAD_URL, binaryPath);
-
-    console.log(`✓ Downloaded native binary: ${binaryName}`);
+    digest = expectedDigest(await fetchText(SUMS_URL), binaryName);
   } catch (err) {
-    console.log(`Could not download native binary: ${err.message}`);
-    console.log('');
-    console.log('To build the native binary locally:');
-    console.log('  1. Install Rust: https://rustup.rs');
-    console.log('  2. Run: npm run build:native');
+    why = ` (${err.message})`;
+  }
+  if (!digest) {
+    return noBinary(
+      `Skipped the native binary: release v${version} of ${RELEASE_REPO} lists no SHA-256 for ${binaryName}${why}, ` +
+        'and a download that cannot be checked is never installed.'
+    );
+  }
 
-    // The global command stays on the JS wrapper, which says what is missing
-    writeInstallMethod();
-    showInstallReminder();
-    return;
+  try {
+    await downloadFile(DOWNLOAD_URL, binaryPath, digest);
+
+    console.log(`✓ Downloaded native binary: ${binaryName} (SHA-256 checked)`);
+  } catch (err) {
+    return noBinary(`Could not download native binary: ${err.message}`);
   }
 
   writeInstallMethod();
@@ -189,6 +235,18 @@ async function main() {
   // This avoids the /bin/sh error on Windows and provides zero-overhead execution
   await fixGlobalInstallBin();
 
+  showInstallReminder();
+}
+
+/** Says why there is no native binary and how to build one. The global command stays on the JS wrapper, which says what is missing. */
+function noBinary(message) {
+  console.log(message);
+  console.log('');
+  console.log('To build the native binary locally:');
+  console.log('  1. Install Rust: https://rustup.rs');
+  console.log('  2. Run: npm run build:native');
+
+  writeInstallMethod();
   showInstallReminder();
 }
 

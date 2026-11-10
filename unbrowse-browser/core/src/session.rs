@@ -241,7 +241,7 @@ mod tests {
         // rename can put it in its place.
         assert_eq!(std::path::Path::new(&accepted).parent(), Some(dir.as_path()));
 
-        replace_profile(&remembered.to_string_lossy(), &accepted);
+        replace_profile(&remembered.to_string_lossy(), &accepted, &dir.join("set-aside"));
         assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "new");
         assert!(!std::path::Path::new(&accepted).exists());
         let kept: Vec<String> = std::fs::read_dir(dir.join("refused"))
@@ -252,6 +252,36 @@ mod tests {
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert!(kept[0].starts_with("site.example."), "{kept:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A profile set aside is listed for the owner, with its size and age, and listing it removes nothing: any one may
+    /// hold a sign-in, so only the owner removes one.
+    #[test]
+    fn a_profile_set_aside_is_listed_for_the_owner_and_never_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("set-aside");
+        let profiles = dir.path().join("profiles");
+        for (site, bytes) in [("a.example", 1500usize), ("b.example", 20)] {
+            let remembered = profiles.join(site);
+            std::fs::create_dir_all(remembered.join("Default")).unwrap();
+            std::fs::write(remembered.join("Default").join("Cookies"), vec![0u8; bytes]).unwrap();
+            let accepted = fresh_beside(&remembered.to_string_lossy());
+            std::fs::create_dir_all(&accepted).unwrap();
+            replace_profile(&remembered.to_string_lossy(), &accepted, &index);
+        }
+        let noted = std::fs::read_to_string(&index).unwrap();
+        assert_eq!(noted.lines().collect::<Vec<_>>(), [profiles.join("refused").to_string_lossy()], "one folder, noted once");
+
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3 * 86_400);
+        let kept = set_aside_profiles(&index, later);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        let a = kept.iter().find(|k| k.path.file_name().unwrap().to_string_lossy().starts_with("a.example.")).unwrap();
+        assert_eq!(a.bytes, 1500);
+        assert!((3 * 86_400..3 * 86_400 + 60).contains(&a.age_secs), "{}", a.age_secs);
+
+        set_aside_profiles(&index, later);
+        assert!(kept.iter().all(|k| k.path.join("Default").join("Cookies").exists()), "listing removes nothing");
+        assert!(set_aside_profiles(&dir.path().join("no-index"), later).is_empty());
     }
 
     /// A refused profile that can't be moved aside (here a file stands where the `refused` folder goes) is never
@@ -267,7 +297,7 @@ mod tests {
         std::fs::create_dir_all(&accepted).unwrap();
         std::fs::write(dir.join("refused"), "a file, not a folder").unwrap();
 
-        replace_profile(&remembered.to_string_lossy(), &accepted);
+        replace_profile(&remembered.to_string_lossy(), &accepted, &dir.join("set-aside"));
         assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old", "the old profile is kept");
         assert!(std::path::Path::new(&accepted).exists(), "the clean browser is left beside it");
         let _ = std::fs::remove_dir_all(&dir);
@@ -327,7 +357,7 @@ mod tests {
         std::fs::write(remembered.join("marker"), "old").unwrap();
         let gone = dir.path().join("never-there");
 
-        replace_profile(&remembered.to_string_lossy(), &gone.to_string_lossy());
+        replace_profile(&remembered.to_string_lossy(), &gone.to_string_lossy(), &dir.path().join("set-aside"));
         assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old");
         assert!(!replacing_record(&remembered).exists());
     }
@@ -343,6 +373,66 @@ mod tests {
         Throwaway(Some(kept.to_string_lossy().into_owned())).keep();
         assert!(!dropped.exists());
         assert!(kept.exists());
+    }
+
+    #[test]
+    fn a_handoff_ends_when_the_person_finishes_closes_or_never_comes() {
+        assert_eq!(handoff_end(false, Some("challenge"), false), None, "still at the door");
+        assert_eq!(handoff_end(false, None, false), None, "between looks");
+        assert_eq!(handoff_end(false, Some("loading"), false), None, "a page on its way is not through");
+        assert_eq!(handoff_end(false, Some("ready"), false), Some(HandoffEnd::Finished));
+        assert_eq!(handoff_end(true, Some("ready"), false), Some(HandoffEnd::Closed), "a closed browser is closed");
+        assert_eq!(handoff_end(false, Some("challenge"), true), Some(HandoffEnd::NobodyCame));
+    }
+
+    /// A person finishing in a window opened on a throwaway profile ends the handoff: the window is closed and the
+    /// throwaway removed, and nothing takes the remembered profile's place.
+    #[test]
+    fn a_finished_handoff_closes_its_window_and_removes_its_throwaway() {
+        let dir = tempfile::tempdir().unwrap();
+        let remembered = dir.path().join("site.example");
+        std::fs::create_dir_all(&remembered).unwrap();
+        std::fs::write(remembered.join("marker"), "the owner's").unwrap();
+        let throwaway = dir.path().join("0b5e-throwaway");
+        std::fs::create_dir_all(throwaway.join("Default")).unwrap();
+
+        let mut states = ["challenge", "challenge", "ready"].into_iter();
+        let mut closed = None;
+        let end = run_handoff(
+            std::time::Duration::from_secs(30),
+            || false,
+            || states.next().map(String::from),
+            |end| closed = Some(end),
+            Some(&throwaway.to_string_lossy()),
+        );
+        assert_eq!(end, HandoffEnd::Finished);
+        assert_eq!(closed, Some(HandoffEnd::Finished), "the window is closed when the person is through");
+        assert!(!throwaway.exists(), "the throwaway goes with its window");
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "the owner's", "never adopted");
+        assert!(!dir.path().join("refused").exists(), "nothing was set aside for it");
+    }
+
+    /// However the handoff ends, a throwaway goes; a remembered profile a window was opened in stays.
+    #[test]
+    fn a_handoff_nobody_finishes_still_removes_its_throwaway_and_keeps_a_remembered_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let throwaway = dir.path().join("closed-by-hand");
+        std::fs::create_dir_all(&throwaway).unwrap();
+        let end = run_handoff(std::time::Duration::from_secs(30), || true, || None, |_| {}, Some(&throwaway.to_string_lossy()));
+        assert_eq!(end, HandoffEnd::Closed);
+        assert!(!throwaway.exists());
+
+        let throwaway = dir.path().join("nobody-came");
+        std::fs::create_dir_all(&throwaway).unwrap();
+        let end = run_handoff(std::time::Duration::ZERO, || false, || None, |_| {}, Some(&throwaway.to_string_lossy()));
+        assert_eq!(end, HandoffEnd::NobodyCame);
+        assert!(!throwaway.exists());
+
+        let remembered = dir.path().join("remembered");
+        std::fs::create_dir_all(&remembered).unwrap();
+        let mut states = ["ready"].into_iter();
+        run_handoff(std::time::Duration::from_secs(30), || false, || states.next().map(String::from), |_| {}, None);
+        assert!(remembered.exists(), "a window in the remembered profile leaves it where it is");
     }
 
     #[test]
@@ -755,6 +845,128 @@ impl Drop for Throwaway {
     }
 }
 
+/// How a browser left open for a person stopped being theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandoffEnd {
+    /// The page they were shown reads as the site's own page now: they got through.
+    Finished,
+    /// They closed the browser.
+    Closed,
+    /// Nobody came before the handoff's time ran out.
+    NobodyCame,
+}
+
+/// Whether a handoff is over, from what the browser and its page say. `state` is the walked page's state when it was
+/// last read (`None` between reads, or when it couldn't be read).
+fn handoff_end(exited: bool, state: Option<&str>, past_deadline: bool) -> Option<HandoffEnd> {
+    if exited {
+        Some(HandoffEnd::Closed)
+    } else if state == Some("ready") {
+        Some(HandoffEnd::Finished)
+    } else if past_deadline {
+        Some(HandoffEnd::NobodyCame)
+    } else {
+        None
+    }
+}
+
+/// Waits out a handoff and clears up after it, however it ends: `close` shuts the window (it is given how the
+/// handoff ended), then the throwaway profile it was opened in is removed. What a person finished in a throwaway is
+/// never adopted: nothing here gives it the remembered profile's name, so a window only ever answers the person who
+/// used it, and windows and folders don't pile up (ENGINE-09.1). `exited` and `look` are the browser's and its page's
+/// answers, passed in so a test needs no browser.
+fn run_handoff(
+    ttl: std::time::Duration,
+    mut exited: impl FnMut() -> bool,
+    mut look: impl FnMut() -> Option<String>,
+    close: impl FnOnce(HandoffEnd),
+    throwaway: Option<&str>,
+) -> HandoffEnd {
+    let deadline = std::time::Instant::now() + ttl;
+    let end = loop {
+        if let Some(end) = handoff_end(exited(), look().as_deref(), std::time::Instant::now() >= deadline) {
+            break end;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    close(end);
+    if let Some(dir) = throwaway {
+        // A browser just gone can hold its files a moment longer.
+        for attempt in 0..3 {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if attempt < 2 => std::thread::sleep(std::time::Duration::from_millis(200)),
+                Err(e) => eprintln!("   [mint] the handoff's throwaway profile {dir} couldn't be removed ({e})"),
+            }
+        }
+    }
+    end
+}
+
+/// Leaves a headed browser open for a person, on a thread of its own: the walk's caller may drop its runtime as soon
+/// as the walk returns, and the window must outlive it. The thread reads the walked tab (`target`) once a second over a
+/// connection of its own; when the person finishes there, the window is closed through Chrome, so a remembered
+/// profile writes what they did, and anything left is killed.
+fn leave_open_for_a_person(
+    chrome: crate::cdp::chrome::ChromeProcess,
+    target: Option<String>,
+    throwaway: Option<String>,
+    ttl: std::time::Duration,
+) {
+    std::thread::spawn(move || {
+        use crate::cdp::client::CdpClient;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok();
+        let ws = chrome.ws_url.clone();
+        let watcher = rt.as_ref().and_then(|rt| rt.block_on(CdpClient::connect(&ws)).ok());
+        let mut page: Option<String> = None;
+        let mut next_look = std::time::Instant::now();
+        let mut look = || {
+            let (Some(rt), Some(watcher), Some(target)) = (&rt, &watcher, &target) else { return None };
+            if std::time::Instant::now() < next_look {
+                return None;
+            }
+            next_look = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            rt.block_on(async {
+                if page.is_none() {
+                    page = watcher
+                        .send_command("Target.attachToTarget", Some(serde_json::json!({ "targetId": target, "flatten": true })), None)
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("sessionId").and_then(|s| s.as_str()).map(String::from));
+                }
+                let state = page_state(watcher, page.as_deref()?).await;
+                Some(state)
+            })
+        };
+        // Both ends below reach the browser: one asks whether it is gone, the other closes it.
+        let chrome = std::cell::RefCell::new(Some(chrome));
+        let end = run_handoff(
+            ttl,
+            || chrome.borrow_mut().as_mut().is_none_or(|c| c.has_exited()),
+            &mut look,
+            |end| {
+                let Some(mut c) = chrome.borrow_mut().take() else { return };
+                if end == HandoffEnd::Finished {
+                    if let (Some(rt), Some(watcher)) = (&rt, &watcher) {
+                        let _ = rt.block_on(watcher.send_command_no_params("Browser.close", None));
+                    }
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !c.has_exited() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+                // Kills and reaps whatever is left of the browser and its tree.
+                drop(c);
+            },
+            throwaway.as_deref(),
+        );
+        if end == HandoffEnd::Finished {
+            eprintln!("   [mint] the person finished in the window left open for them: it is closed");
+        }
+    });
+}
+
 /// A throwaway profile beside the remembered one, for asking the site whether
 /// its refusal was about what the remembered browser held. It shares the
 /// remembered profile's directory, so a rename can put it in its place.
@@ -821,7 +1033,10 @@ pub(crate) fn finish_replacing(remembered: &std::path::Path) {
 ///
 /// Two renames can't be one, so what they will do is written down first: a process that dies between them leaves the
 /// profile's name empty, and the next launch reads the record and finishes (`finish_replacing`).
-fn replace_profile(remembered: &str, accepted: &str) {
+///
+/// Nothing ever removes a profile set aside on its own, since any one may hold a sign-in (ENGINE-01.4). Its folder is
+/// noted in `index` (`paths::set_aside_index`), and `doctor` lists what is there, with size and age, for the owner.
+fn replace_profile(remembered: &str, accepted: &str, index: &std::path::Path) {
     let path = std::path::Path::new(remembered);
     let parent = path
         .parent()
@@ -848,6 +1063,9 @@ fn replace_profile(remembered: &str, accepted: &str) {
             eprintln!("   [mint] the site refused this browser's memory, but {remembered} couldn't be set aside ({e}): it is kept, and the clean browser stays at {accepted}");
             return;
         }
+        if let Err(e) = note_set_aside(index, &parent.join("refused")) {
+            eprintln!("   [mint] {} couldn't be noted for doctor to list ({e})", aside.display());
+        }
     }
     if let Err(e) = std::fs::rename(accepted, remembered) {
         // The name must not stay empty: the next walk would open a new profile there, with the owner's out of sight.
@@ -863,6 +1081,71 @@ fn replace_profile(remembered: &str, accepted: &str) {
         "   [mint] the site refused this browser's memory; a clean browser took its place, the old one kept at {}",
         aside.display()
     );
+}
+
+/// Notes a `refused/` folder in the index, once.
+fn note_set_aside(index: &std::path::Path, refused: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let line = refused.to_string_lossy();
+    let known = std::fs::read_to_string(index).unwrap_or_default();
+    if known.lines().any(|l| l == line) {
+        return Ok(());
+    }
+    if let Some(dir) = index.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(index)?;
+    writeln!(file, "{line}")
+}
+
+/// A profile kept under `refused/` after a site refused it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetAside {
+    pub path: std::path::PathBuf,
+    /// What it holds on disk, every file under it.
+    pub bytes: u64,
+    /// How long ago it was set aside: from the stamp in its name (`<profile>.<seconds>`), else its folder's time.
+    pub age_secs: u64,
+}
+
+/// Every profile kept in the `refused/` folders `index` names, oldest first. Only reads: the owner decides what goes.
+pub fn set_aside_profiles(index: &std::path::Path, now: std::time::SystemTime) -> Vec<SetAside> {
+    let now_secs = now.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let known = std::fs::read_to_string(index).unwrap_or_default();
+    let mut kept: Vec<SetAside> = Vec::new();
+    for folder in known.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(entries) = std::fs::read_dir(folder) else { continue };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let stamp = name.rsplit_once('.').and_then(|(_, s)| s.parse::<u64>().ok()).or_else(|| {
+                let made = entry.metadata().ok()?.modified().ok()?;
+                made.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+            });
+            kept.push(SetAside {
+                path: entry.path(),
+                bytes: size_under(&entry.path()),
+                age_secs: stamp.map(|s| now_secs.saturating_sub(s)).unwrap_or(0),
+            });
+        }
+    }
+    kept.sort_by(|a, b| b.age_secs.cmp(&a.age_secs).then_with(|| a.path.cmp(&b.path)));
+    kept
+}
+
+/// The bytes of every file under `dir`, links not followed.
+fn size_under(dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => size_under(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// Writes `text` to `path` and waits for the disk, so nothing that follows can reach it first.
@@ -881,9 +1164,10 @@ const IN_FLIGHT_GRACE: std::time::Duration = std::time::Duration::from_millis(5_
 ///
 /// This is the whole browser dependency in one call: launch, navigate, wait,
 /// harvest. An unresolved challenge returns an error, never a partial jar.
-/// Headed browsers remain open for a human handoff until closed by the user or
-/// the handoff times out ([`crate::cdp::chrome::HANDOFF_TTL`]), so a walk nobody
-/// finishes never keeps a browser running forever; attached browsers are always
+/// Headed browsers remain open for a human handoff until the person gets through
+/// (the window then closes), closes it, or the handoff times out
+/// ([`crate::cdp::chrome::HANDOFF_TTL`]), so a walk nobody finishes never keeps a
+/// browser running forever; attached browsers are always
 /// left under their original owner's control.
 pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     // How many browsers one walk may ask the site in: the remembered one, one that remembers nothing, a window, and a
@@ -1488,9 +1772,17 @@ async fn walk_tab(
     if state != "ready" {
         let handoff = if let Some(c) = chrome.take() {
             if opts.headed {
-                // Already headed: a person can see it. Keep it open for them.
+                // Already headed: a person can see it. Keep it open for them, until they finish, close it, or don't
+                // come. A profile opened only to ask the site (`adopt` set) is a throwaway and goes with the window;
+                // the remembered profile a window was opened in keeps what the person did there.
                 let endpoint = c.ws_url.clone();
-                c.preserve_until_closed();
+                let target = client
+                    .send_command("Target.getTargetInfo", None, Some(session_id))
+                    .await
+                    .ok()
+                    .and_then(|v| v.pointer("/targetInfo/targetId").and_then(|t| t.as_str()).map(String::from));
+                let throwaway = opts.adopt.as_ref().and(opts.profile.clone());
+                leave_open_for_a_person(c, target, throwaway, crate::cdp::chrome::HANDOFF_TTL);
                 format!("browser left open for verification; reconnect at {endpoint}")
             } else if asked >= ASKS {
                 // Every browser the walk can be has asked: this is the site's answer, not another question.
@@ -1548,8 +1840,9 @@ async fn walk_tab(
                             let throwaway = Throwaway(Some(clean));
                             let walked = Box::pin(mint_at(retry, asked + 1)).await;
                             // A refusal that ends the walk left no memory worth
-                            // keeping; one left open for a person keeps its
-                            // profile for whatever they finish there.
+                            // keeping. One left open for a person is the
+                            // handoff's to remove when its window closes
+                            // (`leave_open_for_a_person`), and is never adopted.
                             if !walked.as_ref().is_err_and(|e| !e.contains("browser left open")) {
                                 throwaway.keep();
                             }
@@ -1743,7 +2036,7 @@ async fn walk_tab(
     // launched is ours to move; one it attached to belongs to its owner.
     if ours {
         if let (Some(remembered), Some(clean)) = (&opts.adopt, &opts.profile) {
-            replace_profile(remembered, clean);
+            replace_profile(remembered, clean, &crate::paths::set_aside_index());
         }
     }
     Ok(session)

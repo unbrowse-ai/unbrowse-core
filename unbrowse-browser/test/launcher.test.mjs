@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -116,9 +117,14 @@ test('macOS ARM64 launcher keeps selecting the ARM64 executable', async (t) => {
   assert.deepEqual(result.stdout.trim().split('\n'), ['arm64-binary-ran', ...args]);
 });
 
-// The install, run for real against a fake network: `https.get` answers as `plan` says and `npm prefix -g` names `prefix`.
+// The install, run for real against a fake network: `https.get` answers the binary as `plan` says, the release's
+// SHA256SUMS as `plan.sums` says (by default, listing the binary that works), and `npm prefix -g` names `prefix`. Each
+// address asked for is written to stderr as `GET <url>`.
 const BINARY = 'agent-browser-darwin-arm64';
 const WORKS = '#!/bin/sh\necho agent-browser\n';
+const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+const SUMS = `${sha256('another file')}  agent-browser-linux-x64\n${sha256(WORKS)}  ${BINARY}\n`;
+const RELEASE = 'https://github.com/unbrowse-ai/unbrowse-core/releases/download/v0.0.1';
 
 async function packageAt(t, root) {
   const top = await mkdtemp(join(tmpdir(), 'agent-browser-install-'));
@@ -144,13 +150,16 @@ const require = createRequire(import.meta.url);
 const os = require('node:os');
 const https = require('node:https');
 const childProcess = require('node:child_process');
-const plan = ${JSON.stringify(plan)};
+const whole = ${JSON.stringify(plan)};
 os.platform = () => 'darwin';
 os.arch = () => 'arm64';
 https.get = (url, answer) => {
   const request = new EventEmitter();
+  process.stderr.write('GET ' + url + '\\n');
+  const sums = url.endsWith('/SHA256SUMS');
+  const plan = sums ? (whole.sums ?? { body: ${JSON.stringify(SUMS)} }) : whole;
   setImmediate(() => {
-    if (plan.refuse) return request.emit('error', new Error(plan.refuse));
+    if (plan.refuse || (sums && whole.refuse)) return request.emit('error', new Error(plan.refuse ?? whole.refuse));
     const response = new PassThrough();
     response.statusCode = plan.status ?? 200;
     response.headers = plan.length === undefined ? {} : { 'content-length': String(plan.length) };
@@ -198,6 +207,41 @@ for (const [what, plan] of [
     assert.doesNotMatch(next.stdout, /Native binary ready/);
     assert.match(next.stdout, /Downloaded native binary/);
     assert.equal(readFileSync(p.binary, 'utf8'), WORKS);
+  });
+}
+
+const asked = (result) => result.stderr.split('\n').filter((l) => l.startsWith('GET ')).map((l) => l.slice(4));
+
+test("the binary and its checksums come from this repository's release of the package's version", async (t) => {
+  const p = await packageAt(t, 'pkg');
+  const result = await install(p, { body: WORKS });
+  assert.deepEqual(asked(result), [`${RELEASE}/SHA256SUMS`, `${RELEASE}/${BINARY}`], result.stdout);
+  assert.match(result.stdout, /SHA-256 checked/);
+  assert.equal(readFileSync(p.binary, 'utf8'), WORKS);
+});
+
+test("a download whose SHA-256 isn't the release's is refused and kept nowhere, even one that runs", async (t) => {
+  const p = await packageAt(t, 'pkg');
+  const swapped = '#!/bin/sh\necho something else\n';
+  const result = await install(p, { body: swapped });
+  assert.equal(existsSync(p.binary), false, result.stdout);
+  assert.equal(existsSync(`${p.binary}.download`), false);
+  assert.match(result.stdout, new RegExp(`Refused: its SHA-256 is ${sha256(swapped)}, and the release lists ${sha256(WORKS)}`));
+  assert.doesNotMatch(result.stdout, /Downloaded native binary/);
+});
+
+for (const [what, sums] of [
+  ['a release with no SHA256SUMS', { status: 404, body: 'Not Found' }],
+  ['a release whose SHA256SUMS lists no file for this machine', { body: `${sha256(WORKS)}  agent-browser-linux-x64\n` }],
+  ['a SHA256SUMS that cannot be fetched', { refuse: 'no network here' }],
+]) {
+  test(`${what} is skipped, and nothing unchecked is fetched`, async (t) => {
+    const p = await packageAt(t, 'pkg');
+    const result = await install(p, { body: WORKS, sums });
+    assert.deepEqual(asked(result), [`${RELEASE}/SHA256SUMS`], 'the binary itself is never asked for');
+    assert.equal(existsSync(p.binary), false);
+    assert.match(result.stdout, /Skipped the native binary: release v0\.0\.1 of unbrowse-ai\/unbrowse-core lists no SHA-256 for agent-browser-darwin-arm64/);
+    assert.match(result.stdout, /npm run build:native/);
   });
 }
 

@@ -1,7 +1,6 @@
 //! The owner's commands: everything the window does, over `POST /owner/{command}` behind the owner's token. Each is
-//! one entry here, with what it takes and what it answers (`apischema`), whether the web window's page may send it
-//! (`window/src/door_commands.zig` is written from that), and the SDK methods that reach it. `owner()` runs them from
-//! this list and `agent-api.json` is written from it, so a command added here is in the file the SDKs and the window
+//! one entry here, with what it takes and what it answers (`apischema`), and the SDK methods that reach it. `owner()`
+//! runs them from this list and `agent-api.json` is written from it, so a command added here is in the file the SDKs
 //! are made from.
 
 use std::sync::Arc;
@@ -14,19 +13,6 @@ use crate::apischema::{list, r};
 /// A command's run, as `owner()` awaits it.
 type Owning<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, OwnerError>> + Send + 'a>>;
 
-/// Whether the web window's page may send a command over the app's bridge, which signs with the owner's token.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Web {
-    /// It sends it as it is.
-    Sent,
-    /// It sends it, and the node runs it only once the owner says yes in the node's own dialog (`asks_the_owner`): the
-    /// command hands out a secret, puts a new key in the node's place, or lets an agent spend more. The bridge asks
-    /// nothing itself, so the owner answers once, where nothing sent with the token can answer for them.
-    Asked,
-    /// Never: only the owner's own tools (the SDK, `unbrowse-node`) send it.
-    Never,
-}
-
 /// One owner command. The node runs it by its name alone; the rest is for `api::manifest`, which a test writes out.
 #[cfg_attr(not(test), allow(dead_code))]
 pub struct OwnerCommand {
@@ -36,7 +22,6 @@ pub struct OwnerCommand {
     pub input: fn() -> Value,
     /// What it answers when it succeeds.
     pub returns: fn() -> Value,
-    pub web: Web,
     /// The TypeScript SDK's method for it (`UnbrowseOwner`), and the Python one's.
     pub sdk_ts: &'static str,
     pub sdk_py: &'static str,
@@ -116,9 +101,8 @@ fn passkey_browser_args() -> Value {
 /// The owner commands the node runs only on the owner's yes (`owner_dialog`), whoever sent them: the owner's token is
 /// a file this user's other programs can read. They hand out a secret the node can never take back (the recovery
 /// phrase, a vault password, a backup of the node's key), put a new key in the node's place, let an agent key spend
-/// more (a new key, a higher cap, a higher spending limit), or name the wallet the node's withdrawals go to. These are the commands whose `web` is `Asked`: the web window's bridge sends them on and asks nothing itself,
-/// so the node's question is the only one. Answers the question for `cmd` with its arguments `a`, or `None` for a
-/// command that needs no such yes.
+/// more (a new key, a higher cap, a higher spending limit), or name the wallet the node's withdrawals go to. Answers
+/// the question for `cmd` with its arguments `a`, or `None` for a command that needs no such yes.
 pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
     let said = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("?").chars().take(120).collect::<String>();
     let number = |k: &str| a.get(k).map(Value::to_string).unwrap_or_else(|| "?".into()).chars().take(40).collect::<String>();
@@ -144,6 +128,11 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         "link_wallet" => Some(format!(
             "Something on this computer is asking Unbrowse to link this wallet to this node:\n\n{}\n\nThe node's withdrawals will go to it. Check it is your own wallet's address, as your wallet shows it. {only}",
             said("owner")
+        )),
+        "wallet_send" => Some(format!(
+            "Something on this computer is asking Unbrowse to send {} USDC from this node's wallet to:\n\n{}\n\nCheck it is your own wallet's address, as your wallet shows it: USDC sent can't be taken back. {only}",
+            number("amount"),
+            said("to")
         )),
         "bounty_verify" => Some(format!(
             "Something on this computer is asking Unbrowse to release your bounty stake {} to the builder of report {}: the node's next paid call to that report's entry releases it. {only}",
@@ -229,7 +218,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "This node's own address, the key that signs its writes and pays their gas, and whether this run made it.",
         input: none,
         returns: || r("Identity"),
-        web: Web::Sent,
         sdk_ts: "identity",
         sdk_py: "identity",
         run: |node, _| Box::pin(async move { out(identity(node)?) }),
@@ -239,7 +227,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The owner's wallet this node is linked to, if any, and whether a sign-in is being waited on.",
         input: none,
         returns: || r("OwnerLink"),
-        web: Web::Sent,
         sdk_ts: "linkStatus",
         sdk_py: "link_status",
         run: |node, _| Box::pin(async move { out(link::status(node)?) }),
@@ -249,7 +236,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there.",
         input: none,
         returns: || r("LinkStart"),
-        web: Web::Sent,
         sdk_ts: "linkStart",
         sdk_py: "link_start",
         run: |node, _| Box::pin(async move { out(link::start(node).await?) }),
@@ -259,7 +245,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it.",
         input: || args(json!({ "owner": s() }), &["owner"]),
         returns: || r("LinkMessage"),
-        web: Web::Sent,
         sdk_ts: "linkMessage",
         sdk_py: "link_message",
         run: |node, a| Box::pin(async move { out(link::link_message(node, &arg::<String>(a, "owner")?)?) }),
@@ -269,7 +254,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Signs the owner in with what their own wallet signed of link_message's message: from then on the node is on the network, registers its identity, grants its agents' keys and lists what it learns.",
         input: || args(json!({ "owner": s(), "nonce": s(), "signature": s() }), &["owner", "nonce", "signature"]),
         returns: || r("OwnerLink"),
-        web: Web::Asked,
         sdk_ts: "linkWallet",
         sdk_py: "link_wallet",
         run: |node, a| Box::pin(async move { out(link::link_wallet(node, &arg::<String>(a, "owner")?, &arg::<String>(a, "nonce")?, &arg::<String>(a, "signature")?)?) }),
@@ -279,7 +263,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Forgets the owner's signature, leaving the wallet itself untouched.",
         input: none,
         returns: empty,
-        web: Web::Sent,
         sdk_ts: "unlink",
         sdk_py: "unlink",
         run: |node, _| Box::pin(async move { out(link::unlink(node)?) }),
@@ -289,17 +272,15 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "What the node's own key needs in USDC on Arc, which is also its gas: what it lacks for a write, what its identity registration needs once, and its deposit against the floor it keeps.",
         input: none,
         returns: || r("Funding"),
-        web: Web::Sent,
         sdk_ts: "funding",
         sdk_py: "funding",
         run: |node, _| Box::pin(async move { out(link::funding(node).await?) }),
     },
     OwnerCommand {
         name: "money",
-        description: "Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings.",
+        description: "Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB), and the page that adds funds. Sums are decimal strings.",
         input: none,
         returns: || r("Money"),
-        web: Web::Sent,
         sdk_ts: "money",
         sdk_py: "money",
         run: |node, _| Box::pin(async move { out(money::of(node).await?) }),
@@ -309,7 +290,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Opens the page that adds funds to this node in the owner's browser (card, Apple Pay or bank through Circle's Arc Onramp Kit, or USDC sent by hand), at the smallest top-up that starts it. The USDC lands at the node's address and the node deposits it itself. Answers the page and whether it opened.",
         input: none,
         returns: || r("AddFunds"),
-        web: Web::Sent,
         sdk_ts: "addFunds",
         sdk_py: "add_funds",
         run: |node, _| Box::pin(async move { out(link::add_funds(node).await?) }),
@@ -319,7 +299,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Which routes the node lists by itself, today's listings against the day's cap, and where each route stands.",
         input: none,
         returns: || r("ShareStatus"),
-        web: Web::Sent,
         sdk_ts: "shareStatus",
         sdk_py: "share_status",
         // Reading it says nothing of what the owner wants: a window reads it on opening My routes, whoever is looking.
@@ -330,7 +309,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The owner has looked at the routes waiting to be shared and lets the first listing go now, rather than a day after the node told them (R2.8).",
         input: none,
         returns: nothing,
-        web: Web::Sent,
         sdk_ts: "shareApprove",
         sdk_py: "share_approve",
         run: |_, _| Box::pin(async move {
@@ -343,7 +321,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Shares one route, even one delisted before, or keeps it off the network from now on. Turning it off delists nothing: what is listed stays listed until delist_route.",
         input: || args(json!({ "id": s(), "on": yes() }), &["id", "on"]),
         returns: || r("KeptRoute"),
-        web: Web::Sent,
         sdk_ts: "shareRoute",
         sdk_py: "share_route",
         run: |node, a| Box::pin(async move { out(autolist::share_route(node, arg(a, "id")?, arg(a, "on")?).await?) }),
@@ -353,7 +330,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Delists every route this node lists and keeps each off the network until it is shared again, answering the ids delisted.",
         input: none,
         returns: || list(s()),
-        web: Web::Sent,
         sdk_ts: "delistAll",
         sdk_py: "delist_all",
         run: |node, _| Box::pin(async move { out(autolist::delist_all(node).await?) }),
@@ -363,7 +339,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The node's name, its version, the port it answers on and whether it is a dev build.",
         input: none,
         returns: || r("NodeInfo"),
-        web: Web::Sent,
         sdk_ts: "nodeInfo",
         sdk_py: "node_info",
         run: |node, _| Box::pin(async move { out(node_info(node)) }),
@@ -373,7 +348,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The sites the node's browser has walked, the latest first.",
         input: none,
         returns: || list(r("Site")),
-        web: Web::Sent,
         sdk_ts: "sites",
         sdk_py: "sites",
         run: |_, _| Box::pin(async move { out(sites()) }),
@@ -383,7 +357,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The sessions the node keeps for sites: how many cookies each holds and when it was last refreshed, never a value.",
         input: none,
         returns: || list(r("Session")),
-        web: Web::Sent,
         sdk_ts: "sessions",
         sdk_py: "sessions",
         run: |_, _| Box::pin(async move { out(sessions()) }),
@@ -393,7 +366,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Drops a site's kept session, so its next call walks the site again.",
         input: || args(json!({ "host": s() }), &["host"]),
         returns: nothing,
-        web: Web::Sent,
         sdk_ts: "forgetSession",
         sdk_py: "forget_session",
         run: |_, a| Box::pin(async move { out(forget_session(arg(a, "host")?)?) }),
@@ -403,7 +375,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The owner's settings.",
         input: none,
         returns: || r("Settings"),
-        web: Web::Sent,
         sdk_ts: "settings",
         sdk_py: "settings",
         run: |_, _| Box::pin(async move { out(settings()) }),
@@ -413,7 +384,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The terms of service and privacy policy this node asks its owner to acknowledge, as they are written.",
         input: none,
         returns: || r("TermsText"),
-        web: Web::Sent,
         sdk_ts: "termsText",
         sdk_py: "terms_text",
         run: |_, _| Box::pin(async move { out(terms::text()) }),
@@ -423,7 +393,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Records that the owner was shown the current terms, and their answer on the network: `keep_off` keeps the node off it, else it joins. Answers the settings as kept.",
         input: || args(json!({ "keep_off": yes() }), &["keep_off"]),
         returns: || r("Settings"),
-        web: Web::Sent,
         sdk_ts: "acceptTerms",
         sdk_py: "accept_terms",
         run: |_, a| Box::pin(async move { out(accept_terms(arg(a, "keep_off")?)?) }),
@@ -433,7 +402,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Checks and keeps the owner's settings, answering them as kept.",
         input: || args(json!({ "settings": apischema::settings(true) }), &["settings"]),
         returns: || r("Settings"),
-        web: Web::Asked,
         sdk_ts: "saveSettings",
         sdk_py: "save_settings",
         run: |_, a| Box::pin(async move { out(save_settings(arg(a, "settings")?)?) }),
@@ -444,7 +412,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Every route the node keeps, with its steps, its record of calls and its listing.",
         input: none,
         returns: || list(r("KeptRoute")),
-        web: Web::Sent,
         sdk_ts: "routes",
         sdk_py: "routes",
         run: |_, _| Box::pin(async move { out(routes()) }),
@@ -454,7 +421,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Deletes a kept route.",
         input: route_id,
         returns: nothing,
-        web: Web::Sent,
         sdk_ts: "deleteRoute",
         sdk_py: "delete_route",
         run: |_, a| Box::pin(async move { out(delete_route(arg(a, "id")?)?) }),
@@ -464,7 +430,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Runs a kept route as the owner, with no fee.",
         input: || args(json!({ "id": s(), "inputs": { "type": ["object", "null"], "additionalProperties": s() } }), &["id"]),
         returns: || r("OwnerCallResult"),
-        web: Web::Sent,
         sdk_ts: "callRoute",
         sdk_py: "call_route",
         run: |node, a| Box::pin(async move { out(call_route(node, arg(a, "id")?, arg::<Option<_>>(a, "inputs")?.unwrap_or_default()).await?) }),
@@ -474,7 +439,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "What happened on the node, the latest first: the last 200 lines unless limit says how many.",
         input: || args(json!({ "limit": { "type": ["integer", "null"] } }), &[]),
         returns: || list(r("Activity")),
-        web: Web::Sent,
         sdk_ts: "activity",
         sdk_py: "activity",
         run: |_, a| Box::pin(async move { out(activity(arg(a, "limit")?)) }),
@@ -485,7 +449,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The agent keys made on this node.",
         input: none,
         returns: || list(r("Agent")),
-        web: Web::Sent,
         sdk_ts: "agents",
         sdk_py: "agents_list",
         run: |_, _| Box::pin(async move { out(agents_list()) }),
@@ -501,7 +464,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
             )
         },
         returns: || r("NewAgent"),
-        web: Web::Asked,
         sdk_ts: "createAgent",
         sdk_py: "agent_create",
         // A client from before the rename sends only `cap_unb`: the same amount, taken the same way.
@@ -517,7 +479,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Revokes an agent key here at once, then on the chain.",
         input: || args(json!({ "index": { "type": "integer" } }), &["index"]),
         returns: || r("Agent"),
-        web: Web::Sent,
         sdk_ts: "revokeAgent",
         sdk_py: "agent_revoke",
         run: |node, a| Box::pin(async move { out(agent_revoke(node, arg(a, "index")?).await?) }),
@@ -527,7 +488,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Sets what agents may pay with a card on one site without asking you, a payment and a day (spec §103): past either, or with no amount stated, the node asks. A per_payment of 0 takes the limit away, so every payment asks again.",
         input: || args(json!({ "card": s(), "site": s(), "per_payment": num(), "per_day": num() }), &["card", "site", "per_payment", "per_day"]),
         returns: || apischema::or_null(r("CardLimit")),
-        web: Web::Asked,
         sdk_ts: "setCardLimit",
         sdk_py: "card_limit",
         run: |node, a| Box::pin(async move {
@@ -540,7 +500,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "What agents may pay with each card on each site without asking, and what went out today.",
         input: none,
         returns: || list(r("CardLimit")),
-        web: Web::Sent,
         sdk_ts: "cardLimits",
         sdk_py: "card_limits",
         run: |node, _| Box::pin(async move {
@@ -553,7 +512,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Whether the vault keeps card security codes (#185), off until the owner turns it on. Card rules (PCI DSS) forbid keeping a code after a payment is authorised, even encrypted. Off, a card is kept with no code and a checkout asks the owner to type it; on, a card added from then on keeps its code, and an agent pays with it where a checkout asks, a route call too. Turning it on asks the owner first; turning it off forgets every kept code at once. `on` sets it; null only reads it. Answers whether it is on and the cards whose code it just forgot.",
         input: || args(json!({ "on": { "type": ["boolean", "null"] } }), &[]),
         returns: || r("CardCodes"),
-        web: Web::Sent,
         sdk_ts: "keepCardCodes",
         sdk_py: "keep_card_codes",
         run: |node, a| Box::pin(async move {
@@ -566,7 +524,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Sets what an agent key may spend an epoch, in USDC, under Advanced: the node keeps it at every renewal and grants it on the chain at once. The node's own key starts at 5 USDC an epoch (agent.key_cap).",
         input: || args(json!({ "index": { "type": "integer" }, "cap_usdc": num() }), &["index", "cap_usdc"]),
         returns: || r("Agent"),
-        web: Web::Asked,
         sdk_ts: "setAgentCap",
         sdk_py: "agent_set_cap",
         run: |node, a| Box::pin(async move { out(agent_set_cap(node, arg(a, "index")?, arg(a, "cap_usdc")?)?) }),
@@ -576,7 +533,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "One wallet owning several nodes (spec §76.1): the calls the owner's wallet sends so this node's agent keys pay from the wallet's deposit, one authorizeAgent each at the key's cap and expiry, and the wallet's deposit. The node can't send them, since a grant is the wallet's own; once the chain has them, the node's vouchers name the wallet as payer.",
         input: none,
         returns: || r("WalletGrant"),
-        web: Web::Sent,
         sdk_ts: "walletGrant",
         sdk_py: "wallet_grant",
         run: |node, _| Box::pin(async move { out(owner_nodes::grant(node).await?) }),
@@ -586,17 +542,33 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Renews the owner's wallet's grants to this node's agent keys in one step before they run out (spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and answers its url and the same calls for a wallet of the owner's own. Each grant runs to its key's expiry, 30 days on; none is made without one.",
         input: none,
         returns: || r("WalletRenew"),
-        web: Web::Sent,
         sdk_ts: "walletRenew",
         sdk_py: "wallet_renew",
         run: |node, _| Box::pin(async move { out(link::renew(node).await?) }),
+    },
+    OwnerCommand {
+        name: "listings_to_sign",
+        description: "The listings this node keeps for the owner's wallet to sign. A node linked to the owner's wallet lists under the wallet's one identity, and only the wallet's own key signs a listing, never an agent key (issue #184), so a node that doesn't hold that key asks the owner to sign each one. Each is said in plain words and given as the EIP-712 typed data the wallet signs (eth_signTypedData_v4). Empty when the node lists under its own wallet.",
+        input: none,
+        returns: || list(r("ListingToSign")),
+        sdk_ts: "listingsToSign",
+        sdk_py: "listings_to_sign",
+        run: |node, _| Box::pin(async move { out(owner_nodes::to_sign(node).await?) }),
+    },
+    OwnerCommand {
+        name: "listing_sign",
+        description: "Hands the node the owner's wallet's signature of a listing listings_to_sign names, by its id. The node takes only the wallet's own signature, never an agent key's or anyone else's, then puts the listing under a root and spreads it under the wallet's identity. Signing sends no transaction.",
+        input: || args(json!({ "id": s(), "signature": s() }), &["id", "signature"]),
+        returns: || r("ListingSigned"),
+        sdk_ts: "signListing",
+        sdk_py: "listing_sign",
+        run: |node, a| Box::pin(async move { out(owner_nodes::sign_listing(node, &arg::<String>(a, "id")?, &arg::<String>(a, "signature")?).await?) }),
     },
     OwnerCommand {
         name: "owner_nodes",
         description: "The owner's wallet, its deposit, and every agent key it granted, on this node and its others: each spends from the one deposit up to its own cap, and this node's are marked.",
         input: none,
         returns: || r("OwnerNodes"),
-        web: Web::Sent,
         sdk_ts: "ownerNodes",
         sdk_py: "owner_nodes",
         run: |node, _| Box::pin(async move { out(owner_nodes::list(node).await?) }),
@@ -607,7 +579,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The logins in the vault, never a password.",
         input: none,
         returns: || list(r("VaultLogin")),
-        web: Web::Sent,
         sdk_ts: "vaultList",
         sdk_py: "vault_list",
         run: |_, _| Box::pin(async move { out(vault_list()) }),
@@ -621,7 +592,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
             ])
         },
         returns: || r("VaultLogin"),
-        web: Web::Sent,
         sdk_ts: "vaultAdd",
         sdk_py: "vault_add",
         run: |node, a| Box::pin(async move { out(vault_add(node, arg(a, "site")?, arg(a, "account")?, arg(a, "kind")?, arg(a, "password")?)?) }),
@@ -631,7 +601,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Removes a login from the vault.",
         input: login,
         returns: nothing,
-        web: Web::Sent,
         sdk_ts: "vaultRemove",
         sdk_py: "vault_remove",
         run: |node, a| Box::pin(async move { out(vault_remove(node, arg(a, "site")?, arg(a, "account")?)?) }),
@@ -641,7 +610,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "A login's password, in the clear.",
         input: login,
         returns: s,
-        web: Web::Asked,
         sdk_ts: "vaultReveal",
         sdk_py: "vault_reveal",
         run: |node, a| Box::pin(async move { out(vault_reveal(node, arg(a, "site")?, arg(a, "account")?)?) }),
@@ -651,7 +619,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Moves a derived login on to its next password; the old one is gone.",
         input: login,
         returns: || r("VaultLogin"),
-        web: Web::Sent,
         sdk_ts: "vaultRotate",
         sdk_py: "vault_rotate",
         run: |_, a| Box::pin(async move { out(vault_rotate(arg(a, "site")?, arg(a, "account")?)?) }),
@@ -661,7 +628,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Keeps a login's one-time code key, so agents fill its codes and no one reads them.",
         input: || args(json!({ "site": s(), "account": s(), "key": s() }), &["site", "account", "key"]),
         returns: || r("VaultLogin"),
-        web: Web::Sent,
         sdk_ts: "vaultCode",
         sdk_py: "vault_code",
         run: |node, a| {
@@ -675,7 +641,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Imports the logins of a browser's or a password manager's export, counting the rows it left out by why.",
         input: || args(json!({ "csv": s() }), &["csv"]),
         returns: || r("VaultImport"),
-        web: Web::Sent,
         sdk_ts: "vaultImport",
         sdk_py: "vault_import",
         run: |node, a| Box::pin(async move { out(vault_import(node, arg(a, "csv")?).await?) }),
@@ -686,7 +651,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The passkeys the node keeps, whether it makes them, and the sites it never does.",
         input: none,
         returns: || r("Passkeys"),
-        web: Web::Never,
         sdk_ts: "passkeys",
         sdk_py: "passkeys",
         run: |_, _| Box::pin(async move { out(serde_json::json!({ "on": passkey::enabled(), "never": passkey::never(), "passkeys": passkey::list() })) }),
@@ -696,7 +660,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Keeps passkeys off one site, or allows them there again, answering the site as the node keeps it.",
         input: || args(json!({ "site": s(), "never": { "type": ["boolean", "null"] } }), &["site"]),
         returns: s,
-        web: Web::Never,
         sdk_ts: "passkeyNever",
         sdk_py: "passkey_never",
         run: |_, a| Box::pin(async move { out(passkey::set_never(&arg::<String>(a, "site")?, arg::<Option<bool>>(a, "never")?.unwrap_or(true))?) }),
@@ -706,7 +669,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Deletes a kept passkey by its id.",
         input: || args(json!({ "id": s() }), &["id"]),
         returns: s,
-        web: Web::Never,
         sdk_ts: "passkeyRemove",
         sdk_py: "passkey_remove",
         run: |_, a| Box::pin(async move { out(passkey::remove(&arg::<String>(a, "id")?, "You")?) }),
@@ -716,7 +678,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Keeps the next passkey a site makes for some minutes, in the node's browser for it or in another one at a DevTools address.",
         input: passkey_browser_args,
         returns: || r("PasskeyArmed"),
-        web: Web::Never,
         sdk_ts: "passkeyEnrol",
         sdk_py: "passkey_enrol",
         run: |node, a| {
@@ -731,7 +692,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Holds a site's passkeys in a browser the node doesn't run, at a DevTools address, answering how many it holds.",
         input: passkey_browser_args,
         returns: || json!({ "type": "object", "properties": { "held": { "type": "integer" } }, "required": ["held"], "additionalProperties": false }),
-        web: Web::Never,
         sdk_ts: "passkeyUse",
         sdk_py: "passkey_use",
         run: |node, a| {
@@ -747,7 +707,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The node's recovery phrase, for the owner to write down and keep off this machine. 12 words are seed words: they open this node's wallet, the same address, in any wallet app, and bring the node back. 24 words are an older node's key: they bring back this node only, and its wallet goes into a wallet app through wallet_export.",
         input: none,
         returns: s,
-        web: Web::Asked,
         sdk_ts: "walletPhrase",
         sdk_py: "wallet_phrase",
         run: |node, _| Box::pin(async move { out(wallet_phrase(node)?) }),
@@ -757,7 +716,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Brings back the root key its words make, keeping the key it replaces: 12 seed words, or an older node's 24 words.",
         input: || args(json!({ "words": s() }), &["words"]),
         returns: || r("Restored"),
-        web: Web::Asked,
         sdk_ts: "walletRestore",
         sdk_py: "wallet_restore",
         run: |node, a| Box::pin(async move { out(wallet_restore(node, arg(a, "words")?)?) }),
@@ -767,7 +725,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens.",
         input: || args(json!({ "passphrase": s() }), &["passphrase"]),
         returns: || r("KeyBackup"),
-        web: Web::Asked,
         sdk_ts: "walletExport",
         sdk_py: "wallet_export",
         run: |node, a| Box::pin(async move { out(wallet_export(node, arg(a, "passphrase")?)?) }),
@@ -777,7 +734,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Brings back the key an encrypted backup holds, opened with its passphrase, on this machine or a new one, keeping the key it replaces. Sign in again after: a sign-in names the key it was made for.",
         input: || args(json!({ "backup": s(), "passphrase": s() }), &["backup", "passphrase"]),
         returns: || r("Restored"),
-        web: Web::Asked,
         sdk_ts: "walletImport",
         sdk_py: "wallet_import",
         run: |node, a| Box::pin(async move { out(wallet_import(node, arg(a, "backup")?, arg(a, "passphrase")?)?) }),
@@ -788,7 +744,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The questions a node with no screen to show a dialog on waits on the owner's yes for, each with its id and the seconds it has left: what `unbrowse-node confirm` shows on the owner's terminal.",
         input: none,
         returns: || list(json!({ "type": "object", "properties": { "id": s(), "question": s(), "seconds_left": { "type": "integer" } }, "required": ["id", "question", "seconds_left"], "additionalProperties": false })),
-        web: Web::Never,
         sdk_ts: "confirmations",
         sdk_py: "confirmations",
         run: |_, _| Box::pin(async move { out(crate::owner_dialog::confirmations()) }),
@@ -798,7 +753,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Answers one of the questions confirmations lists: with the owner passphrase (set with `unbrowse-node passphrase`) it is allowed, with none it is refused. A wrong passphrase leaves it waiting, three times at most, and five wrong in a row lock every question for 15 minutes. `unbrowse-node confirm` sends it from the owner's terminal: never put the passphrase where an agent reads it.",
         input: || args(json!({ "id": s(), "passphrase": { "type": ["string", "null"] } }), &["id"]),
         returns: s,
-        web: Web::Never,
         sdk_ts: "confirm",
         sdk_py: "confirm",
         run: |_, a| Box::pin(async move { out(crate::owner_dialog::confirm(arg(a, "id")?, arg(a, "passphrase")?).await?) }),
@@ -809,7 +763,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Whether the chain is up, the network the node runs on, and the contracts it uses there.",
         input: none,
         returns: || r("ChainStatus"),
-        web: Web::Sent,
         sdk_ts: "chainStatus",
         sdk_py: "chain_status",
         run: |node, _| Box::pin(async move { out(chain_status(node)) }),
@@ -819,7 +772,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split.",
         input: none,
         returns: || r("Wallet"),
-        web: Web::Sent,
         sdk_ts: "wallet",
         sdk_py: "wallet",
         run: |node, _| Box::pin(async move { out(wallet(node).await?) }),
@@ -829,7 +781,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Mints test USDC and test UNB to the owner, answering the transaction.",
         input: amount,
         returns: tx,
-        web: Web::Sent,
         sdk_ts: "faucet",
         sdk_py: "faucet",
         run: |node, a| Box::pin(async move { out(faucet(node, arg(a, "amount")?).await?) }),
@@ -839,7 +790,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Moves USDC from the wallet into the agents' deposit in Settlement, answering the transaction.",
         input: amount,
         returns: tx,
-        web: Web::Sent,
         sdk_ts: "deposit",
         sdk_py: "deposit",
         run: |node, a| Box::pin(async move { out(deposit(node, arg(a, "amount")?).await?) }),
@@ -849,7 +799,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Asks to take USDC out of the deposit, which withdraw completes two epochs later.",
         input: amount,
         returns: tx,
-        web: Web::Sent,
         sdk_ts: "requestWithdraw",
         sdk_py: "request_withdraw",
         run: |node, a| Box::pin(async move { out(request_withdraw(node, arg(a, "amount")?).await?) }),
@@ -859,7 +808,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Completes a withdrawal whose two epochs have passed, answering the transaction.",
         input: none,
         returns: tx,
-        web: Web::Sent,
         sdk_ts: "withdraw",
         sdk_py: "withdraw",
         run: |node, _| Box::pin(async move { out(withdraw(node).await?) }),
@@ -869,10 +817,18 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Withdraws every vested earning to the wallet, answering the transaction, or an empty string when nothing had vested.",
         input: none,
         returns: tx,
-        web: Web::Sent,
         sdk_ts: "withdrawVested",
         sdk_py: "withdraw_vested",
         run: |node, _| Box::pin(async move { out(withdraw_vested(node).await?) }),
+    },
+    OwnerCommand {
+        name: "wallet_send",
+        description: "Sends USDC from the node's own address to an address the owner names, answering the transaction: the way on for a withdrawal or earnings paid to the node with no linked wallet, which the node otherwise keeps out of the deposit. Where USDC is the chain's gas it keeps what a full claim batch needs.",
+        input: || args(json!({ "to": s(), "amount": num() }), &["to", "amount"]),
+        returns: tx,
+        sdk_ts: "walletSend",
+        sdk_py: "wallet_send",
+        run: |node, a| Box::pin(async move { out(wallet_send(node, arg(a, "to")?, arg(a, "amount")?).await?) }),
     },
     OwnerCommand {
         name: "stake_route",
@@ -880,7 +836,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
 
         input: || args(json!({ "id": s(), "amount": num() }), &["id", "amount"]),
         returns: tx,
-        web: Web::Sent,
         sdk_ts: "stakeRoute",
         sdk_py: "stake_route",
         run: |node, a| Box::pin(async move { out(stake_route(node, arg(a, "id")?, arg(a, "amount")?).await?) }),
@@ -890,7 +845,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Takes UNB of stake off a route at once, answering the transaction: it stops earning and cools for the unbonding delay, still reachable by a fraud proof about the route, before release_route frees it; what it earned stays to collect.",
         input: || args(json!({ "id": s(), "amount": num() }), &["id", "amount"]),
         returns: tx,
-        web: Web::Sent,
         sdk_ts: "unstakeRoute",
         sdk_py: "unstake_route",
         run: |node, a| Box::pin(async move { out(unstake_route(node, arg(a, "id")?, arg(a, "amount")?).await?) }),
@@ -900,7 +854,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked.",
         input: route_id,
         returns: tx,
-        web: Web::Sent,
         sdk_ts: "collectPool",
         sdk_py: "collect_pool",
         run: |node, a| Box::pin(async move { out(collect_pool(node, arg(a, "id")?).await?) }),
@@ -910,7 +863,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Frees stake taken off a route once it has cooled, answering the transaction.",
         input: route_id,
         returns: tx,
-        web: Web::Sent,
         sdk_ts: "releaseRoute",
         sdk_py: "release_route",
         run: |node, a| Box::pin(async move { out(release_route(node, arg(a, "id")?).await?) }),
@@ -920,7 +872,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2).",
         input: || args(json!({ "id": s(), "inputs": { "type": ["object", "null"], "additionalProperties": s() } }), &["id"]),
         returns: || r("Checked"),
-        web: Web::Sent,
         sdk_ts: "checkRoute",
         sdk_py: "check_route",
         run: |node, a| Box::pin(async move { out(check_route(node, arg(a, "id")?, arg::<Option<_>>(a, "inputs")?.unwrap_or_default()).await?) }),
@@ -930,7 +881,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, and from verifying (route pools), each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals.",
         input: none,
         returns: || r("Earnings"),
-        web: Web::Sent,
         sdk_ts: "earnings",
         sdk_py: "earnings",
         run: |node, _| Box::pin(async move { out(earnings::of(&node.chain, chain::owner_address(node.key()?)?).await?) }),
@@ -940,7 +890,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Collects everything still to collect: what this wallet's stake earned on each route's pool. Each collection vests like a claim. Answers the transactions.",
         input: none,
         returns: || list(s()),
-        web: Web::Sent,
         sdk_ts: "collectEarnings",
         sdk_py: "collect_earnings",
         run: |node, _| {
@@ -956,7 +905,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB of the bond the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks.",
         input: || args(json!({ "on": yes(), "budget_unb": { "type": ["number", "null"] } }), &["on"]),
         returns: || r("Earning"),
-        web: Web::Sent,
         sdk_ts: "earnFromUse",
         sdk_py: "earn_from_use",
         run: |node, a| {
@@ -972,7 +920,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The routes and entries this wallet backs with stake, which of them it staked on by its agents' use or pick (Earn from routes I use), the budget, and the risk: a fraud proof on one of those entries can take that stake and mark the wallet.",
         input: none,
         returns: || r("Backing"),
-        web: Web::Sent,
         sdk_ts: "backing",
         sdk_py: "backing",
         run: |node, _| Box::pin(async move { out(backing(node).await?) }),
@@ -982,7 +929,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Commits to a fraud proof: two listings one key signed for one route and one version with different bodies. Answers the transaction and the case's pair id; reveal it with fraud_reveal from the next epoch.",
         input: || args(json!({ "proof": r("ProofListings") }), &["proof"]),
         returns: || r("FraudCommitted"),
-        web: Web::Never,
         sdk_ts: "fraudCommit",
         sdk_py: "fraud_commit",
         run: |node, a| Box::pin(async move { out(fraud_commit(node, arg(a, "proof")?).await?) }),
@@ -992,7 +938,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Reveals a committed fraud proof, answering the transaction: the first reveal forfeits the signer's whole bond and freezes its route's backers while jurors vote.",
         input: || args(json!({ "proof": r("ProofListings") }), &["proof"]),
         returns: tx,
-        web: Web::Never,
         sdk_ts: "fraudReveal",
         sdk_py: "fraud_reveal",
         run: |node, a| Box::pin(async move { out(fraud_reveal(node, arg(a, "proof")?).await?) }),
@@ -1002,7 +947,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Freezes every backer of a route that an open fraud proof reaches, answering how many it judged.",
         input: route_id,
         returns: || json!({ "type": "integer" }),
-        web: Web::Sent,
         sdk_ts: "registerBackers",
         sdk_py: "register_backers",
         run: |node, a| Box::pin(async move { out(register_backers(node, arg(a, "id")?).await?) }),
@@ -1012,7 +956,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Closes a fraud case, answering the transaction: once its vote is over it decides and settles the route's frozen backers; once no earlier commitment can still be revealed (14 epochs after the first reveal) it pays the reporter's share.",
         input: || args(json!({ "pair": s(), "id": s() }), &["pair", "id"]),
         returns: tx,
-        web: Web::Sent,
         sdk_ts: "fraudClose",
         sdk_py: "fraud_close",
         run: |node, a| Box::pin(async move { out(fraud_close(node, arg(a, "pair")?, arg(a, "id")?).await?) }),
@@ -1022,7 +965,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers.",
         input: || args(json!({ "id": s(), "version": num() }), &["id", "version"]),
         returns: tx,
-        web: Web::Sent,
         sdk_ts: "markBroken",
         sdk_py: "mark_broken",
         run: |node, a| Box::pin(async move { out(mark_broken(node, arg(a, "id")?, arg(a, "version")?).await?) }),
@@ -1032,7 +974,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Commits this wallet's juror vote on a fraud case, answering the transaction and the salt to reveal it with.",
         input: || args(json!({ "pair": s(), "accidental": yes() }), &["pair", "accidental"]),
         returns: || r("VoteCommitted"),
-        web: Web::Never,
         sdk_ts: "voteCommit",
         sdk_py: "vote_commit",
         run: |node, a| Box::pin(async move { out(vote_commit(node, arg(a, "pair")?, arg(a, "accidental")?).await?) }),
@@ -1042,7 +983,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Reveals a committed juror vote in the vote's last epoch, answering the transaction.",
         input: || args(json!({ "pair": s(), "accidental": yes(), "salt": s() }), &["pair", "accidental", "salt"]),
         returns: tx,
-        web: Web::Never,
         sdk_ts: "voteReveal",
         sdk_py: "vote_reveal",
         run: |node, a| Box::pin(async move { out(vote_reveal(node, arg(a, "pair")?, arg(a, "accidental")?, arg(a, "salt")?).await?) }),
@@ -1052,7 +992,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Frees every route stake that has finished cooling and withdraws the wallet's own UNB out of the bond, answering the transaction. There is no second wait: the cooling was it.",
         input: none,
         returns: tx,
-        web: Web::Sent,
         sdk_ts: "unbond",
         sdk_py: "unbond",
         run: |node, _| Box::pin(async move { out(unbond(node).await?) }),
@@ -1062,7 +1001,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves; the stake leaves the bond after the unbonding delay (claims.unbond), and the node pays the UNB back to the wallet by itself. Stake frozen by a fraud proof must be settled first.",
         input: none,
         returns: || r("LeftNetwork"),
-        web: Web::Sent,
         sdk_ts: "leave",
         sdk_py: "leave",
         run: |node, _| Box::pin(async move { out(leave_network(node).await?) }),
@@ -1073,7 +1011,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "A site owner's proof of its domain by HTTP witnesses (R4.15): the file to serve at https://<domain>/.well-known/unbrowse-escrow naming this node's wallet, whether the site serves it now, and the deposit. With send, the request is sent (refused while the site doesn't serve the wallet) and the node tracks it: five drawn witnesses fetch the file, and three naming the wallet bind the domain.",
         input: || args(json!({ "domain": s(), "send": yes() }), &["domain"]),
         returns: || r("DomainProof"),
-        web: Web::Sent,
         sdk_ts: "domainProveHttp",
         sdk_py: "domain_prove_http",
         run: |node, a| Box::pin(async move { out(witness::prove_http(node, arg(a, "domain")?, arg::<Option<bool>>(a, "send")?.unwrap_or(false)).await?) }),
@@ -1083,7 +1020,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Who a domain's wallet is and how it was proven (DNSSEC or HTTP witnesses), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether its owner may set an execute price and hosts, and its open or binding round.",
         input: || args(json!({ "domain": s() }), &["domain"]),
         returns: || r("DomainStatus"),
-        web: Web::Sent,
         sdk_ts: "domainStatus",
         sdk_py: "domain_status",
         run: |node, a| Box::pin(async move { out(witness::status(node, arg(a, "domain")?).await?) }),
@@ -1093,7 +1029,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Moves the devnet's clock one epoch forward.",
         input: none,
         returns: nothing,
-        web: Web::Sent,
         sdk_ts: "advanceDay",
         sdk_py: "advance_day",
         run: |node, _| Box::pin(async move { out(advance_day(node).await?) }),
@@ -1103,7 +1038,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Lists a route on the network at the node's fee, so other nodes' agents can fetch it.",
         input: route_id,
         returns: || r("KeptRoute"),
-        web: Web::Sent,
         sdk_ts: "listRoute",
         sdk_py: "list_route",
         run: |node, a| Box::pin(async move { out(list_route(node, arg(a, "id")?).await?) }),
@@ -1113,7 +1047,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Sets the node's one fee for all its routes, in USDC, and whether demand may move it between a floor and a ceiling.",
         input: || args(json!({ "fee": num(), "auto": yes(), "floor": num(), "ceiling": num() }), &["fee", "auto", "floor", "ceiling"]),
         returns: || r("Pricing"),
-        web: Web::Sent,
         sdk_ts: "setPricing",
         sdk_py: "set_pricing",
         run: |node, a| Box::pin(async move { out(set_pricing(node, arg(a, "fee")?, arg(a, "auto")?, arg(a, "floor")?, arg(a, "ceiling")?).await?) }),
@@ -1123,7 +1056,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Delists a route and keeps it off the network until it is shared again.",
         input: route_id,
         returns: || r("KeptRoute"),
-        web: Web::Sent,
         sdk_ts: "delistRoute",
         sdk_py: "delist_route",
         run: |node, a| Box::pin(async move { out(delist_route(node, arg(a, "id")?).await?) }),
@@ -1133,7 +1065,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Says on the chain that this node holds a route, or no longer does.",
         input: || args(json!({ "id": s(), "on": yes() }), &["id", "on"]),
         returns: nothing,
-        web: Web::Sent,
         sdk_ts: "holdRoute",
         sdk_py: "hold_route",
         run: |node, a| Box::pin(async move { out(hold_route(node, arg(a, "id")?, arg(a, "on")?).await?) }),
@@ -1143,7 +1074,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "What the chain says of each kept route: whether it is listed and live, its fee, and whether this node holds it.",
         input: none,
         returns: || list(r("RouteChain")),
-        web: Web::Sent,
         sdk_ts: "routesOnChain",
         sdk_py: "routes_on_chain",
         run: |node, _| Box::pin(async move { out(routes_on_chain(node).await?) }),
@@ -1153,7 +1083,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "What each agent key has spent this epoch, against its cap.",
         input: none,
         returns: || list(r("AgentSpend")),
-        web: Web::Sent,
         sdk_ts: "agentsSpend",
         sdk_py: "agents_spend",
         run: |node, _| Box::pin(async move { out(agents_spend(node).await?) }),
@@ -1163,7 +1092,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Claims what the node's routes earned this epoch and the last, worth its gas or not, answering how many claims went through.",
         input: none,
         returns: || json!({ "type": "integer" }),
-        web: Web::Sent,
         sdk_ts: "claimNow",
         sdk_py: "claim_now",
         run: |node, _| Box::pin(async move { out(claim_now(node).await?) }),
@@ -1173,7 +1101,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The contributors' leaderboard, from the chain's own logs.",
         input: none,
         returns: || list(r("BoardRow")),
-        web: Web::Sent,
         sdk_ts: "board",
         sdk_py: "board",
         run: |node, _| Box::pin(async move { out(board(node).await?) }),
@@ -1183,7 +1110,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's.",
         input: || args(json!({ "site": s() }), &[]),
         returns: || list(r("RouteEntries")),
-        web: Web::Sent,
         sdk_ts: "entries",
         sdk_py: "entries",
         run: |node, a| Box::pin(async move { out(crate::api::entries(node, arg::<Option<String>>(a, "site")?.as_deref()).await?) }),
@@ -1193,7 +1119,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "What an unbrowse:// link names: a site's routes, or one route, as the network lists them and the chain proves them. Calls nothing and pays nothing.",
         input: || args(json!({ "link": s() }), &["link"]),
         returns: || r("LinkPreview"),
-        web: Web::Sent,
         sdk_ts: "openLink",
         sdk_py: "open_link",
         run: |node, a| Box::pin(async move { out(crate::api::do_open(node, &arg::<String>(a, "link")?).await.map_err(|(_, why)| why)?) }),
@@ -1204,7 +1129,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Stakes UNB from the wallet on an intent no route answers yet (\"index facebook\"), a whole number of 1,000 UNB, with no fee and no deadline. Only the owner's own passed paid call to a route a builder reports for it releases it: half to that builder, the rest staked on the route in the owner's name. Each report must be verified or declined within 30 epochs, or anyone may burn the stake.",
         input: || args(json!({ "intent": s(), "amount": num() }), &["intent", "amount"]),
         returns: || r("BountyDone"),
-        web: Web::Sent,
         sdk_ts: "bountyPost",
         sdk_py: "bounty_post",
         run: |node, a| Box::pin(async move { out(bounty::post(node, arg(a, "intent")?, arg(a, "amount")?).await?) }),
@@ -1214,7 +1138,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Reports a route this node lists (or an entry id of the wallet's) against one bounty stake, as the answer to its intent. It posts nothing and nobody judges it; the wallet holds one live report on a stake. Only the stake's poster's own named call to the entry releases the stake.",
         input: || args(json!({ "id": bounty_id(), "route": s() }), &["id", "route"]),
         returns: || r("BountyDone"),
-        web: Web::Sent,
         sdk_ts: "bountyReport",
         sdk_py: "bounty_report",
         run: |node, a| Box::pin(async move { out(bounty::report(node, arg(a, "id")?, arg(a, "route")?).await?) }),
@@ -1224,7 +1147,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The owner's word to release one of its open bounty stakes on a live report: the node's next passed paid call from the owner's wallet to that report's entry names the stake and the report in its receipt line, and the stake is released when that line is claimed. Nothing is sent now. A declined report never releases; calls that name nothing, and anyone else's, never count.",
         input: || args(json!({ "id": bounty_id(), "report": { "type": "integer", "minimum": 1 } }), &["id", "report"]),
         returns: || r("BountyDone"),
-        web: Web::Asked,
         sdk_ts: "bountyVerify",
         sdk_py: "bounty_verify",
         run: |node, a| Box::pin(async move { out(bounty::verify(node, arg(a, "id")?, arg(a, "report")?).await?) }),
@@ -1234,7 +1156,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Declines one live report on one of the owner's open bounty stakes, or, when `report` is null, every live report on it in one batch decline: one transaction, free, final, public, and it stops those reports' silence burn.",
         input: || args(json!({ "id": bounty_id(), "report": { "type": ["integer", "null"] } }), &["id"]),
         returns: || r("BountyDone"),
-        web: Web::Asked,
         sdk_ts: "bountyDecline",
         sdk_py: "bounty_decline",
         run: |node, a| Box::pin(async move { out(bounty::decline(node, arg(a, "id")?, arg(a, "report")?).await?) }),
@@ -1244,7 +1165,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Withdraws one of the owner's open bounty stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once a batch decline answers every report filed before the ask. Reports filed after the ask neither hold it up nor can burn it; a release inside the wait still pays.",
         input: || args(json!({ "id": bounty_id() }), &["id"]),
         returns: || r("BountyDone"),
-        web: Web::Sent,
         sdk_ts: "bountyWithdraw",
         sdk_py: "bounty_withdraw",
         run: |node, a| Box::pin(async move { out(bounty::withdraw(node, arg(a, "id")?).await?) }),
@@ -1254,7 +1174,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Every bounty stake on the network, newest first, each with its amount, state, reports, silence deadline and withdrawal; `mine` keeps the owner's own.",
         input: || args(json!({ "mine": { "type": ["boolean", "null"] } }), &[]),
         returns: || list(r("BountyView")),
-        web: Web::Sent,
         sdk_ts: "bountyList",
         sdk_py: "bounty_list",
         run: |node, a| Box::pin(async move { out(bounty::list(node, arg::<Option<bool>>(a, "mine")?.unwrap_or(false)).await?) }),
@@ -1264,7 +1183,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "One bounty stake: its intent, amount, state, the reports on its intent and which still owe an answer, the epoch after which silence lets anyone burn it, and where its withdrawal stands.",
         input: || args(json!({ "id": bounty_id() }), &["id"]),
         returns: || r("BountyView"),
-        web: Web::Sent,
         sdk_ts: "bountyShow",
         sdk_py: "bounty_show",
         run: |node, a| Box::pin(async move { out(bounty::show(node, arg(a, "id")?).await?) }),
@@ -1274,7 +1192,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Whether the node takes the bounty steps for the owner (spec §88), off until the owner turns them on: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route, says it does and the owner allows it, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way.",
         input: || args(json!({ "on": { "type": ["boolean", "null"] } }), &[]),
         returns: || r("BountyAuto"),
-        web: Web::Sent,
         sdk_ts: "bountyAuto",
         sdk_py: "bounty_auto",
         run: |_, a| Box::pin(async move { out(bounty::auto(arg::<Option<bool>>(a, "on")?)?) }),
@@ -1285,7 +1202,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The sites' browsers the owner can take over, the agents' asks waiting on them, and the site being watched.",
         input: none,
         returns: || r("Hands"),
-        web: Web::Sent,
         sdk_ts: "hands",
         sdk_py: "hands",
         run: |_, _| Box::pin(async move { out(hands::list().await) }),
@@ -1295,7 +1211,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Shows a site's page: its pictures come as hands_frame events.",
         input: || args(json!({ "site": s() }), &["site"]),
         returns: || r("HandsPage"),
-        web: Web::Sent,
         sdk_ts: "handsWatch",
         sdk_py: "hands_watch",
         run: |node, a| Box::pin(async move { out(hands::watch(&arg::<String>(a, "site")?, &node.events).await?) }),
@@ -1305,7 +1220,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Stops the pictures; a page the owner has stays theirs.",
         input: none,
         returns: empty,
-        web: Web::Sent,
         sdk_ts: "handsStop",
         sdk_py: "hands_stop",
         run: |_, _| {
@@ -1321,7 +1235,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         // The input's own fields sit beside the site, as `hands::input` reads them.
         input: || json!({ "allOf": [args(json!({ "site": s() }), &["site"]), r("HandsInput")] }),
         returns: || r("HandsPage"),
-        web: Web::Sent,
         sdk_ts: "handsInput",
         sdk_py: "hands_input",
         run: |node, a| Box::pin(async move { out(hands::input(&arg::<String>(a, "site")?, a, &node.events).await?) }),
@@ -1333,7 +1246,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || {
             json!({ "type": "object", "properties": { "site": s(), "answered": { "type": "integer" } }, "required": ["site", "answered"], "additionalProperties": false })
         },
-        web: Web::Sent,
         sdk_ts: "handsGiveBack",
         sdk_py: "hands_give_back",
         run: |node, a| {
@@ -1359,7 +1271,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The browser the node walks and browses in, the Chromium browsers on this machine it could use instead, its browser program, and whether it has its browser (state) and fetches it when needed (fetch).",
         input: none,
         returns: || r("Browsers"),
-        web: Web::Sent,
         sdk_ts: "browsers",
         sdk_py: "browsers",
         run: |_, _| Box::pin(async move { out(browsers::view()) }),
@@ -1369,7 +1280,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept.",
         input: || args(json!({ "host": s() }), &["host"]),
         returns: || json!({ "type": "object", "properties": { "cookies": { "type": "integer" } }, "required": ["cookies"], "additionalProperties": false }),
-        web: Web::Never,
         sdk_ts: "importSession",
         sdk_py: "import_session",
         // Off the node's runtime: an import drives a browser, and starts a runtime of its own to do it.
@@ -1384,7 +1294,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The node's own updates: the version running, the newest out, and one waiting to restart into.",
         input: none,
         returns: || r("UpdateStatus"),
-        web: Web::Sent,
         sdk_ts: "updateStatus",
         sdk_py: "update_status",
         run: |_, _| Box::pin(async move { out(update::status()) }),
@@ -1394,7 +1303,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Checks for a newer release on the node's channel now, whether or not updates are on, and restarts into it once no call is under way.",
         input: none,
         returns: || r("UpdateStatus"),
-        web: Web::Sent,
         sdk_ts: "updateNow",
         sdk_py: "update_now",
         run: |node, _| {
@@ -1409,7 +1317,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Restarts the node once no call is under way: into the newest release unpacked here, else the same one.",
         input: none,
         returns: || json!({ "type": "object", "properties": { "into": { "type": "string" } }, "required": ["into"], "additionalProperties": false }),
-        web: Web::Sent,
         sdk_ts: "restart",
         sdk_py: "restart",
         run: |node, _| Box::pin(async move { out(serde_json::json!({ "into": update::restart(node)? })) }),
@@ -1419,7 +1326,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Uses one of the browsers found, by its path, or with null lets the node pick again.",
         input: || args(json!({ "path": { "type": ["string", "null"] } }), &[]),
         returns: || r("Browsers"),
-        web: Web::Sent,
         sdk_ts: "chooseBrowser",
         sdk_py: "choose_browser",
         run: |_, a| Box::pin(async move { out(browsers::choose(arg(a, "path")?)?) }),
@@ -1429,7 +1335,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Starts fetching what the node's browser lacks: its browser program, from the release the node is, and Chrome for Testing when there's no Chromium; a browser event says when it ends.",
         input: none,
         returns: || r("Browsers"),
-        web: Web::Sent,
         sdk_ts: "downloadBrowser",
         sdk_py: "download_browser",
         run: |node, _| {
@@ -1483,55 +1388,23 @@ mod tests {
         }
     }
 
-    /// The quoted strings of the Zig array `const <name> = …};` in `door`, in order.
-    fn zig_strings(door: &str, name: &str) -> Vec<String> {
-        let from = format!("const {name} = ");
-        let start = door.find(&from).unwrap_or_else(|| panic!("door_commands.zig has no {name}")) + from.len();
-        let end = start + door[start..].find("};").unwrap();
-        door[start..end].split('"').skip(1).step_by(2).map(String::from).collect()
-    }
-
-    /// The web window's page reaches the node only through the app's bridge, which sends the commands
-    /// `door_commands.zig` lists and refuses the rest: that is each command's `web` here, word for word, so neither can
-    /// drift from the other. The lists are written from agent-api.json (`unbrowse-sdk/codegen/generate.py`), and
-    /// `door.zig` judges by them, never by its own.
+    /// External security review round 2, 2026-11-04, item 4 (Lewis: the node's dialog is enough). The owner answers in
+    /// the node's own dialog, whoever sends the command: exactly these commands wait on it, so none of them runs on the
+    /// owner's token alone, and no other command is held up by a question.
     #[test]
-    fn the_bridge_sends_exactly_what_the_registry_says() {
-        let judge = include_str!("../../window/src/door.zig");
-        assert!(judge.contains("@import(\"door_commands.zig\")"), "door.zig judges by the generated lists");
-        assert!(!judge.contains("const sent = ["), "door.zig keeps no list of its own");
-        let door = include_str!("../../window/src/door_commands.zig");
-        let mut sent = zig_strings(door, "sent");
-        sent.sort();
-        assert!(sent.len() > 40, "door_commands.zig was read: {sent:?}");
-        let mut want_sent: Vec<String> = OWNER_COMMANDS.iter().filter(|c| c.web != Web::Never).map(|c| c.name.to_string()).collect();
-        want_sent.sort();
-        assert_eq!(sent, want_sent, "door_commands.zig's sent list");
-    }
-
-    /// External security review round 2, 2026-11-04, item 4 (Lewis: the node's dialog is enough). The web window's
-    /// bridge asks the owner nothing of its own, so the owner answers once, in the node's dialog. Every command the
-    /// bridge used to ask about first is one the node asks about itself, whoever sends it: dropping the bridge's
-    /// question leaves none of them unasked.
-    #[test]
-    fn the_node_alone_asks_the_owner_and_asks_for_everything_the_bridge_did() {
-        let door = include_str!("../../window/src/door_commands.zig");
-        assert!(!door.contains("const asked"), "the bridge keeps no question of its own");
-        let bridge = include_str!("../../window/src/web.zig");
-        assert!(!bridge.contains("nanoui.dialog"), "the bridge opens no dialog");
-        let judge = include_str!("../../window/src/door.zig");
-        assert!(!judge.contains(".ask"), "door.zig has no verdict that asks");
+    fn the_node_asks_the_owner_for_exactly_the_commands_that_hand_out_a_secret_a_key_or_more_to_spend() {
         let _home = store::scratch_home("asked-invariant");
         let mut raised = serde_json::to_value(store::load_settings()).unwrap();
         raised["max_fetch_usdc"] = json!(store::load_settings().max_fetch_usdc + 1.0);
         let every = json!({ "index": 1, "cap_usdc": 20.0, "site": "a.example", "account": "me", "words": "w", "backup": "b", "passphrase": "p",
             "name": "n", "days": 7, "owner": "0x0000000000000000000000000000000000000001", "nonce": "00", "signature": "00", "settings": raised, "id": 1, "report": 1 });
-        for c in OWNER_COMMANDS {
-            assert_eq!(asks_the_owner(c.name, &every).is_some(), c.web == Web::Asked, "{}: the node asks the owner exactly for the commands marked Asked", c.name);
-        }
-        for name in ["agent_set_cap", "vault_reveal", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "agent_create", "save_settings", "link_wallet", "bounty_verify", "bounty_decline"] {
-            assert!(OWNER_COMMANDS.iter().any(|c| c.name == name && c.web == Web::Asked), "{name} is still asked about");
-        }
+        let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
+        asked.sort_unstable();
+        let want = [
+            "agent_create", "agent_set_cap", "bounty_decline", "bounty_verify", "card_limit", "link_wallet", "save_settings", "vault_reveal",
+            "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
+        ];
+        assert_eq!(asked, want, "the commands the node asks the owner about");
         // Turning bounty steps on, or raising the auto-stake budget, is asked about as `save_settings` asks it.
         assert!(asks_the_owner("bounty_auto", &json!({ "on": true })).is_some_and(|q| q.contains("bounty")));
         assert!(asks_the_owner("bounty_auto", &json!({ "on": false })).is_none() && asks_the_owner("bounty_auto", &json!({ "on": null })).is_none());
@@ -1654,6 +1527,7 @@ mod tests {
             ("request_withdraw", "writes to the chain"),
             ("withdraw", "writes to the chain"),
             ("withdraw_vested", "writes to the chain"),
+            ("wallet_send", "asks the owner, then writes to the chain"),
             ("unbond", "writes to the chain"),
             ("leave", "writes to the chain"),
             ("stake_route", "writes to the chain"),
@@ -1666,6 +1540,8 @@ mod tests {
             ("earnings", "reads the chain"),
             ("collect_earnings", "writes to the chain"),
             ("wallet_renew", "opens the owner's browser"),
+            ("listings_to_sign", "reads the chain (checked in owner_nodes' Anvil test)"),
+            ("listing_sign", "reads and writes the chain (checked in owner_nodes' Anvil test)"),
             ("owner_nodes", "reads the chain"),
             ("fraud_commit", "writes to the chain"),
             ("fraud_reveal", "writes to the chain"),
@@ -1875,9 +1751,8 @@ mod tests {
     }
 
     /// External security review round 2, 2026-11-04, item 4. Replacing the node's key, from words or a backup, and
-    /// raising what an agent key may spend wait on the owner's yes in the node's own dialog too: the web window's bridge
-    /// asked first for them, and with its question gone the node asks for them whoever sends them. No dialog, or a no,
-    /// and the node's key and the agent's cap stay as they were.
+    /// raising what an agent key may spend wait on the owner's yes in the node's own dialog too, whoever sends them. No
+    /// dialog, or a no, and the node's key and the agent's cap stay as they were.
     #[test]
     fn the_owners_token_alone_never_replaces_the_key_or_raises_a_cap() {
         let home = store::scratch_home("owner-token-no-replace");

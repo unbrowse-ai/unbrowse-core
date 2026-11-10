@@ -1,4 +1,4 @@
-//! Money (Money.tsx): one balance in dollars with Add funds, each agent's
+//! Money: one balance in dollars with Add funds, each agent's
 //! daily limit, earnings with Cash out, and an Advanced fold for the
 //! deposit, the security hold, the price and the addresses.
 const std = @import("std");
@@ -23,7 +23,7 @@ fn num(s: []const u8) f64 {
     return std.fmt.parseFloat(f64, s) catch 0;
 }
 
-/// Money (Money.tsx): one balance in dollars with Add funds and "Add $X to start", each agent's daily limit, earnings
+/// Money: one balance in dollars with Add funds and "Add $X to start", each agent's daily limit, earnings
 /// with Cash out, and an Advanced fold for everything that withdraws or puts money at risk. No control on the main
 /// path withdraws the balance.
 pub fn view(a: *App, c: *ui.Context) void {
@@ -60,7 +60,9 @@ pub fn view(a: *App, c: *ui.Context) void {
         const r = ui.div(c).row().wFull().gap(16).itemsStart();
         defer r.end();
         card(c);
-        look.stat(c, if (test_mode) "Balance (test mode)" else "Balance", dollars(c, m.balance), "", c.print("{s} available to spend now", .{dollars(c, m.available_to_spend)}), true);
+        // The balance counts to its new figure when funds arrive or go.
+        const balance = ui.motion.number(c, "balance", @floatCast(num(m.balance)), look.change);
+        look.stat(c, if (test_mode) "Balance (test mode)" else "Balance", dollars(c, c.print("{d:.2}", .{balance})), "", c.print("{s} available to spend now", .{dollars(c, m.available_to_spend)}), true);
         c.end();
     }
     if (a.money_arrived > 0 and a.now - a.money_arrived_at < 60) look.status(c, .ok, c.print("Your balance rose by ${s}.", .{fmt.usdcd(fa, a.money_arrived, 2)}));
@@ -79,7 +81,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     // Above the fold: past that date agents quietly pay from this node's own balance instead.
     renewBanner(a, c);
-    keys(a, c, m);
+    agentsSummary(a, c, m);
     earningsSummary(a, c, m);
     advancedFold(a, c);
     if (!a.money_advanced) return;
@@ -130,7 +132,7 @@ fn advancedFold(a: *App, c: *ui.Context) void {
     look.small(c, "Where the balance sits, the deposit, the security hold, your price and paying from your account");
 }
 
-/// Earnings in plain words: available to cash out, on hold, and the security hold in UNB points.
+/// Earnings in plain words: available to cash out, on hold, and the security hold in UNB.
 fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
     const signed = if (a.store.get(.link_status)) |l| l.owner != null else false;
     const p = look.panel(c, "Earnings", "From your routes other agents use");
@@ -143,7 +145,7 @@ fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
         defer r.end();
         look.stat(c, "Available", dollars(c, m.earnings.available), "", "Ready to cash out", false);
         look.stat(c, "On hold", dollars(c, m.earnings.on_hold), "", "Available 14 days after it is earned", false);
-        look.stat(c, "Security hold", m.earnings.security_hold, "UNB points", "Stands behind the routes you share; its value can change", false);
+        look.stat(c, "Security hold", m.earnings.security_hold, "UNB", "Staked behind the routes you share. Only a proven fraud can take it; its value can change", false);
     }
     const r = ui.div(c).row().gap(12).itemsCenter();
     defer r.end();
@@ -168,7 +170,7 @@ fn details(a: *App, c: *ui.Context, m: types.Money, w: types.Wallet) void {
     if (look.secondary(c, "Collect usage now", .{ .loading = a.store.isBusy("claim") })) a.store.act(.generic, "claim", "claim_now", "{}");
 }
 
-/// Advanced: the security hold (the bond), in UNB points: exactly the stake on routes, from zero (spec §85).
+/// Advanced: the security hold (the bond), in UNB: exactly the stake on routes, from zero (spec §85).
 fn bond(a: *App, c: *ui.Context, w: types.Wallet) void {
     const fa = c.alloc();
     const p = look.panel(c, "Security hold", "Staked on routes");
@@ -176,9 +178,9 @@ fn bond(a: *App, c: *ui.Context, w: types.Wallet) void {
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    ui.text(c, c.print("{s} UNB points staked on routes.", .{fmt.unbd(fa, w.bond, 0)}), .{ .size = 13.5, .wrap = true });
-    if (w.bond_cooling > 0) look.small(c, c.print("{s} UNB points taken off routes and cooling, still part of the hold.", .{fmt.unb(fa, w.bond_cooling)}));
-    if (w.bond_free > 0) look.small(c, c.print("{s} UNB points have cooled out of the hold and are yours to take back.", .{fmt.unb(fa, w.bond_free)}));
+    ui.text(c, c.print("{s} UNB staked on routes.", .{fmt.unbd(fa, w.bond, 0)}), .{ .size = 13.5, .wrap = true });
+    if (w.bond_cooling > 0) look.small(c, c.print("{s} UNB taken off routes and cooling, still part of the hold.", .{fmt.unb(fa, w.bond_cooling)}));
+    if (w.bond_free > 0) look.small(c, c.print("{s} UNB have cooled out of the hold and are yours to take back.", .{fmt.unb(fa, w.bond_free)}));
     bullets(c, &bond_said);
     const r2 = ui.div(c).row().gap(8);
     defer r2.end();
@@ -223,7 +225,7 @@ fn leaving(w: types.Wallet) f64 {
 
 /// The bond, said plainly (spec §74.3, §85: the bond is the UNB a listing wallet stakes on routes behind its identity).
 pub const bond_said = [_][]const u8{
-    "Your security hold is the UNB points you stake on routes, behind your identity. It is what a proven fraud takes, and the only thing it takes.",
+    "Your security hold is the UNB you stake on routes, behind your identity. It is what a proven fraud takes, and the only thing it takes.",
     "You put nothing in up front: it starts at zero. Half of every payout is staked on the routes that earned it, with no target, so this never stops.",
     "Stake you take off a route cools for 30 days, still in the hold, then comes back to you. Its value can change.",
     "Wrong data, downtime or a broken route never cost your hold. They cost you picks and ratings.",
@@ -236,7 +238,7 @@ pub fn bullets(c: *ui.Context, lines: []const []const u8) void {
     for (lines) |l| look.small(c, c.print("•  {s}", .{l}));
 }
 
-/// Where earnings come from, as the web window says it (`SOURCES` in Wallet.tsx).
+/// Where earnings come from.
 const Source = struct { label: []const u8, said: []const u8, always: bool, collects: bool };
 const sources = [_]Source{
     .{ .label = "From your routes", .said = "55% of each paid fetch of a route you learned, less the 30% of that its verifiers share", .always = true, .collects = false },
@@ -254,7 +256,7 @@ const earn_cols = [_]look.Col{
     .{ .name = "Held", .w = 72, .end = true },
 };
 
-pub const earnings_note = "In USDC. Every payout is on hold for 14 days before you can cash it out, so a fraud proof can still reach a recent one. Until your security hold is full, up to half goes into it as UNB points. Verifying earnings wait in their pools until you collect them; held is stake earnings frozen while a fraud vote runs, paid back if the vote spares you.";
+pub const earnings_note = "In USDC. Every payout is on hold for 14 days before you can cash it out, so a fraud proof can still reach a recent one. Until your security hold is full, up to half goes into it as UNB. Verifying earnings wait in their pools until you collect them; held is stake earnings frozen while a fraud vote runs, paid back if the vote spares you.";
 
 /// Earnings by where they came from (the owner, 1 Nov 2026): your own routes, verifying and serving, each apart, with
 /// what is vesting, ready to withdraw, held with stake a fraud proof froze, and still to collect (`earnings`).
@@ -371,6 +373,7 @@ pub fn copyButton(a: *App, c: *ui.Context, label: []const u8, value: []const u8,
     if (value.len > 0 and look.ghost(c, label, .{})) {
         c.clipboard.write(c.clipboard.ctx, value);
         a.toaster.push(.{ .status = .success, .title = said, .duration = 2 });
+        a.cheer();
     }
 }
 
@@ -549,9 +552,24 @@ const key_cols = [_]look.Col{
     .{ .name = "", .w = 72, .end = true },
 };
 
-/// Each agent with its daily limit and what it spent today, as `money` says; add one, or remove one.
-fn keys(a: *App, c: *ui.Context, m: types.Money) void {
+/// What agents spent today, in a line; their keys are kept on Agent access.
+fn agentsSummary(a: *App, c: *ui.Context, m: types.Money) void {
     const fa = c.alloc();
+    var n: f64 = 0;
+    for (a.store.list(.agents_list)) |ag| n += @floatFromInt(@intFromBool(!ag.revoked and ag.expires > a.now));
+    var spent: f64 = 0;
+    for (m.agents) |x| spent += num(x.spent_today);
+    const r = ui.div(c).row().wFull().gap(12).itemsCenter();
+    defer r.end();
+    look.body(c, if (n == 0) "No agents can reach this node yet." else c.print("{s} spent {s} today, each within its daily limit.", .{ fmt.plural(fa, n, "agent"), dollars(c, c.print("{d:.2}", .{spent})) }));
+    ui.spacer(c);
+    if (look.secondary(c, "Agent keys", .{})) a.go(.access);
+}
+
+/// Each agent with its daily limit and what it spent today, as `money` says; add one, or revoke one. On Agent access.
+pub fn keys(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const m = a.store.get(.money) orelse types.Money{};
     const agents = a.store.list(.agents_list);
     var live: f64 = 0;
     var usable: f64 = 0;
@@ -594,7 +612,7 @@ fn keys(a: *App, c: *ui.Context, m: types.Money) void {
         }
         const cell = look.cellBox(c, key_cols[3]);
         defer cell.end();
-        if (look.ghost(c, "Remove", .{})) {
+        if (look.ghost(c, "Revoke", .{})) {
             a.open(.revoke);
             a.index = ag.index;
             a.target.set(ag.name);
@@ -730,13 +748,13 @@ fn newKey(a: *App, c: *ui.Context) void {
 
 fn revoke(a: *App, c: *ui.Context) void {
     const name = a.target.get();
-    const d = kit.dialog(c, "revoke", &a.dialog_open, .{ .title = c.print("Remove {s}?", .{name}), .description = "It stops working at once. What it already used is still paid; nothing it asks for after is.", .ok = "", .cancel = "" }) orelse return;
+    const d = kit.dialog(c, "revoke", &a.dialog_open, .{ .title = c.print("Revoke {s}?", .{name}), .description = "It stops working at once. What it already used is still paid; nothing it asks for after is.", .ok = "", .cancel = "" }) orelse return;
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
         const f = footer(c);
         defer f.end();
         if (look.secondary(c, "Keep the key", .{ .size = .md })) a.close();
-        if (look.danger(c, c.print("Remove {s}", .{name}), .{ .loading = a.store.isBusy("revoke") })) a.store.actWith(.close, "revoke", "agent_revoke", .{ .index = a.index });
+        if (look.danger(c, c.print("Revoke {s}", .{name}), .{ .loading = a.store.isBusy("revoke") })) a.store.actWith(.close, "revoke", "agent_revoke", .{ .index = a.index });
     }
     _ = d.end();
 }

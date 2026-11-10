@@ -32,7 +32,7 @@ UNB carries no vote. Staked on a route its wallet has checked by use or serving,
 | Team, any investors | 8% | Locked 3 months | launch |
 | Airdrop | none | | launch |
 
-The team intends to buy up to 7% of supply at launch from disclosed wallets: team-held UNB, not outside demand or an allocation. A 4% trade tax (proposed) funds Unbrowse; whether it is the pool's 4% fee or on top of it is TBD.
+The team intends to buy up to 7% of supply at launch from disclosed wallets: team-held UNB, not outside demand or an allocation. A 4% trade tax funds Unbrowse: it is the pool's own 4% fee, not a charge on top.
 
 Unlocked supply, millions of UNB (reserve excluded):
 
@@ -57,4 +57,4 @@ Unlocked supply, millions of UNB (reserve excluded):
 
 **Founder trust:** the founder's wallet may hold bounty stakes across many routes, on the same terms as anyone's; nobody judges bounties. **Demand may not come:** the burn, bounties and the handover grow only with paid use. **UNB can fall,** and a thin early pool moves on small swaps; a fall cuts what a bond costs a cheater. **Insider buying:** the team's launch buy (up to 7%) is insider UNB, not demand. **The token came first:** UNB launched before the audit and the legal opinion, which now gate opening the network. **A fee share to verifiers** is the most yield-like rule, and checks cost verifiers fees. **The dollar:** USDC's issuer can freeze it.
 
-Nothing here is an offer of any token or a promise of any price or return. **TBD:** the LP lock; Unbrowse's own pool; whether the trade tax is the pool fee or on top of it; whether a market maker is engaged; what the reserve does now it pays no bounty, or its removal. The network opens on three gates, not a date: audited contracts, the legal opinion, the pilot's measurements.
+Nothing here is an offer of any token or a promise of any price or return. **TBD:** the LP lock; Unbrowse's own pool; whether a market maker is engaged; what the reserve does now it pays no bounty, or its removal. The network opens on three gates, not a date: audited contracts, the legal opinion, the pilot's measurements.

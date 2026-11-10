@@ -6578,6 +6578,10 @@ fn eval_timed_out(error: &str, within: std::time::Duration) -> String {
 
 async fn handle_close(state: &mut DaemonState) -> Result<Value, String> {
     super::capture::flush(state, true);
+    // The session ends here: the sealed list of the secrets its log names goes with it.
+    if let Some(log) = state.capture.as_mut() {
+        log.end();
+    }
     let save_result = auto_save_restore_state(state).await;
     close_all_browser_backends(state).await?;
     state.launched_with = None;
@@ -19922,6 +19926,19 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(handle_har_stop(&json!({ "action": "har_stop" }), &mut state).await.is_err());
         assert_eq!(state.har_entries.len(), 1);
         assert!(state.har_recording);
+    }
+
+    /// Closing the session wipes the sealed list of secrets its capture log kept for a restart.
+    #[tokio::test]
+    async fn closing_the_session_wipes_its_logs_kept_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = DaemonState::new();
+        let sealer = super::super::auth::key_sealer(&[7u8; 32]).unwrap();
+        state.capture = super::super::capture::CaptureLog::open_in_sealed(dir.path(), "walk", Some(Box::new(sealer)));
+        state.capture.as_mut().unwrap().keep_secret("hunter2-closing", None);
+        assert!(dir.path().join("walk.secrets").exists());
+        handle_close(&mut state).await.unwrap();
+        assert!(!dir.path().join("walk.secrets").exists());
     }
 
     /// A recording's `--content none` lasts as long as the recording, and even then the walk keeps its bodies.

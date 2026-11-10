@@ -1,12 +1,41 @@
-//! The look: Quartz's light palette (app.css and tokens.css: the film's ink
-//! #1F2550 on paper, a cool canvas behind) as a nanoui theme, its dark twin,
-//! and the few parts every screen is made of: page headers, panels, rows,
-//! status words, wells and tables.
+//! The look: Quartz's light palette (the film's ink #1F2550 on white, a cool canvas behind) as a nanoui theme, its
+//! dark twin, the painted landing page's motion, and the few parts every screen is made of: page headers, panels,
+//! rows, status words, wells and tables.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const Color = ui.Color;
+const motion = ui.motion;
+
+// ---- motion ----
+// The painted landing's motion identity (landing-painted's motion.tsx): one curve, three durations, one entrance.
+// Everything here moves only when it arrives or changes; nothing loops at rest. With reduced motion, ui.motion jumps.
+
+/// The one curve: cubic-bezier(.16, 1, .3, 1), quick out of the gate and landing softly.
+pub const ease: motion.Easing = .{ .bezier = .{ 0.16, 1, 0.3, 1 } };
+/// 160 ms: a control answering.
+pub const quick: motion.Transition = .{ .tween = .{ .duration = 0.16, .ease = ease } };
+/// 320 ms: a value changing, so the change reads as a change.
+pub const change: motion.Transition = .{ .tween = .{ .duration = 0.32, .ease = ease } };
+/// 700 ms: the entrance.
+pub const arrive: motion.Transition = .{ .tween = .{ .duration = 0.7, .ease = ease } };
+
+/// How many boxes have risen this frame: each waits 40 ms more than the one before, up to 200 ms, as the landing's
+/// lists cascade. The shell resets it at the top of every frame.
+var risen: usize = 0;
+
+pub fn newFrame() void {
+    risen = 0;
+}
+
+/// The entrance, for the next box: 14 points up and faded the first time it is drawn, rising into place. A box seen
+/// before stays where it is, so only what arrives moves: a screen opened, a row new to the list.
+pub fn rise(c: *ui.Context) motion.Frame {
+    const i = @min(risen, 5);
+    risen += 1;
+    return motion.frame(c, .{ .initial = .{ .y = 14, .opacity = 0 }, .delay = motion.stagger(i, 0.04), .transition = arrive });
+}
 
 /// Colors the theme has no field for.
 pub const Extra = struct {
@@ -112,7 +141,24 @@ pub fn body(c: *ui.Context, s: []const u8) void {
 }
 
 pub fn small(c: *ui.Context, s: []const u8) void {
-    ui.text(c, s, .{ .size = 12, .color = x(c).text3, .wrap = true });
+    ui.text(c, clip(c, s), .{ .size = 12, .color = x(c).text3, .wrap = true });
+}
+
+/// The most of a line of words a screen draws. What the node says can be as long as what a site sent it (a call's error
+/// can hold a whole page), and wrapping that every frame stalls the window; the whole of it stays in the node's log.
+pub const most_shown = 600;
+
+/// `s`, or its first `most_shown` bytes cut where a character starts, with "…".
+pub fn clip(c: *ui.Context, s: []const u8) []const u8 {
+    return clipTo(c, s, most_shown);
+}
+
+/// `s`, or its first `n` bytes cut where a character starts, with "…": a reason short enough for one line of a row.
+pub fn clipTo(c: *ui.Context, s: []const u8, n: usize) []const u8 {
+    if (s.len <= n) return s;
+    var end: usize = n;
+    while (end > 0 and s[end] & 0xC0 == 0x80) end -= 1;
+    return c.print("{s}\u{2026}", .{s[0..end]});
 }
 
 pub fn label(c: *ui.Context, s: []const u8) void {
@@ -124,7 +170,7 @@ pub fn mono(c: *ui.Context, s: []const u8, color: ?Color) void {
 }
 
 pub fn failText(c: *ui.Context, s: []const u8) void {
-    ui.text(c, s, .{ .size = 13, .color = x(c).fail_text, .wrap = true });
+    ui.text(c, clip(c, s), .{ .size = 13, .color = x(c).fail_text, .wrap = true });
 }
 
 // ---- page ----
@@ -139,7 +185,8 @@ pub const Header = struct {
 };
 
 pub fn header(c: *ui.Context, t: []const u8, description: []const u8) Header {
-    const r = ui.div(c).row().wFull().gap(16).itemsStart();
+    const f = rise(c);
+    const r = ui.div(c).row().wFull().gap(16).itemsStart().motion(f);
     {
         const words = ui.div(c).column().grow().gap(6).maxW(720);
         defer words.end();
@@ -191,7 +238,8 @@ pub fn panelBodyFill(c: *ui.Context) void {
 
 /// The grey frame of a panel or a table; 4px of it shows around the white body.
 fn frame(c: *ui.Context) ui.Div {
-    return ui.div(c).column().wFull().bg(x(c).panel).border(x(c).frame).rounded(12).px(4).pb(4).clip();
+    const f = rise(c);
+    return ui.div(c).column().wFull().bg(x(c).panel).border(x(c).frame).rounded(10).px(4).pb(4).clip().motion(f);
 }
 
 /// A frame's 40px header on the grey, with no rule under it: the title, then its meta, quieter. Left open for an
@@ -228,10 +276,11 @@ pub const Item = struct {
 
 pub fn item(c: *ui.Context, key: []const u8, t: []const u8, description: []const u8) Item {
     ui.key(c, key);
-    const r = ui.div(c).row().wFull().px(16).py(10).gap(12).itemsCenter();
+    const f = rise(c);
+    const r = ui.div(c).row().wFull().px(16).py(10).gap(12).itemsCenter().motion(f);
     const w = ui.div(c).column().grow().gap(2);
-    ui.text(c, t, .{ .size = 13.5, .weight = .medium, .wrap = true });
-    if (description.len > 0) ui.text(c, description, .{ .size = 12.5, .color = x(c).text2, .wrap = true });
+    ui.text(c, clip(c, t), .{ .size = 13.5, .weight = .medium, .wrap = true });
+    if (description.len > 0) ui.text(c, clip(c, description), .{ .size = 12.5, .color = x(c).text2, .wrap = true });
     return .{ .row = r, .words = w };
 }
 
@@ -275,7 +324,7 @@ pub fn status(c: *ui.Context, s: Status, word: []const u8) void {
 
 /// A small chip: a count or a word.
 pub fn chip(c: *ui.Context, s: []const u8, warn: bool) void {
-    const d = ui.div(c).px(8).py(2).rounded(6).bg(if (warn) Color.hex(0xd99a1e).alpha(0.18) else x(c).selected);
+    const d = ui.div(c).px(8).py(2).rounded(4).bg(if (warn) Color.hex(0xd99a1e).alpha(0.18) else x(c).selected);
     defer d.end();
     ui.text(c, s, .{ .size = 11.5, .weight = .medium, .color = if (warn) x(c).warn else c.theme.text });
 }
@@ -357,9 +406,11 @@ pub fn cellBox(c: *ui.Context, col: Col) ui.Div {
 
 /// A table's row, keyed; then its cells with `cellBox`.
 pub fn tableRow(c: *ui.Context, key: []const u8, failing: bool) ui.Div {
-    ui.key(c, key);
     rule(c);
-    var r = ui.div(c).row().wFull().px(12).py(10).gap(12).itemsStart();
+    // Keyed by what it shows, so a row new to the table (the next page, a search) rises in, and one seen stays put.
+    ui.key(c, key);
+    const f = rise(c);
+    var r = ui.div(c).row().wFull().px(12).py(10).gap(12).itemsStart().motion(f);
     if (failing) r = r.bg(c.theme.danger.alpha(0.05));
     return r;
 }
@@ -393,7 +444,8 @@ pub fn bars(c: *ui.Context, values: []const f64, labels: []const []const u8, hei
     defer r.end();
     for (values, 0..) |v, i| {
         ui.key(c, c.print("bar-{d}", .{i}));
-        const col = ui.div(c).column().grow().gap(4).itemsCenter();
+        // A few days are a few bars, not slabs across the panel.
+        const col = ui.div(c).column().grow().maxW(56).gap(4).itemsCenter();
         defer col.end();
         const h: f32 = @floatCast(@max(2, v / top * height));
         const b = ui.div(c).wFull().h(h).rounded(3).bg(Color.hex(0x7ea4ff));

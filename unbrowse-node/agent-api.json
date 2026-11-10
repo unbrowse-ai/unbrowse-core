@@ -2705,6 +2705,71 @@
       ],
       "additionalProperties": false
     },
+    "ListingSigned": {
+      "title": "ListingSigned",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "spread": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "spread"
+      ],
+      "additionalProperties": false
+    },
+    "ListingToSign": {
+      "title": "ListingToSign",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "route_id": {
+          "type": "string"
+        },
+        "site": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "price_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "wallet": {
+          "type": "string"
+        },
+        "what": {
+          "type": "string"
+        },
+        "typed_data": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "route_id",
+        "site",
+        "description",
+        "version",
+        "price_usdc",
+        "wallet",
+        "what",
+        "typed_data"
+      ],
+      "additionalProperties": false
+    },
     "Login": {
       "title": "Login",
       "type": "object",
@@ -5864,7 +5929,7 @@
     },
     {
       "tool": "unbrowse_verify",
-      "description": "Stake amount UNB points of the owner's security hold on a route and check it through the entry you pick (one from unbrowse_verify_candidates): the node pays one fetch of that entry at its fee, within the owner's check budget a day, activating the stake to earn from the route's pool without repeated check timers. amount 0 takes the stake off (it cools 30 days). The stake shares the owner's Earn from routes I use budget with stake by use. You answer for the entry: a fraud proof on it can take this stake and mark the owner's account.",
+      "description": "Stake amount UNB of the owner's security hold on a route and check it through the entry you pick (one from unbrowse_verify_candidates): the node pays one fetch of that entry at its fee, within the owner's check budget a day, activating the stake to earn from the route's pool without repeated check timers. amount 0 takes the stake off (it cools 30 days). The stake shares the owner's Earn from routes I use budget with stake by use. You answer for the entry: a fraud proof on it can take this stake and mark the owner's account.",
       "method": "POST",
       "path": "/v1/verify",
       "renamed": [],
@@ -5895,7 +5960,7 @@
           },
           "amount": {
             "type": "number",
-            "description": "UNB points to have staked on the route; 0 takes it off."
+            "description": "UNB to have staked on the route; 0 takes it off."
           }
         },
         "required": [
@@ -6041,7 +6106,6 @@
       "returns": {
         "$ref": "#/types/Settings"
       },
-      "web": "sent",
       "sdk": {
         "ts": "acceptTerms",
         "py": "accept_terms"
@@ -6068,7 +6132,6 @@
           "$ref": "#/types/Activity"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "activity",
         "py": "activity"
@@ -6085,7 +6148,6 @@
       "returns": {
         "$ref": "#/types/AddFunds"
       },
-      "web": "sent",
       "sdk": {
         "ts": "addFunds",
         "py": "add_funds"
@@ -6102,7 +6164,6 @@
       "returns": {
         "type": "null"
       },
-      "web": "sent",
       "sdk": {
         "ts": "advanceDay",
         "py": "advance_day"
@@ -6137,7 +6198,6 @@
       "returns": {
         "$ref": "#/types/NewAgent"
       },
-      "web": "asked",
       "sdk": {
         "ts": "createAgent",
         "py": "agent_create"
@@ -6160,7 +6220,6 @@
       "returns": {
         "$ref": "#/types/Agent"
       },
-      "web": "sent",
       "sdk": {
         "ts": "revokeAgent",
         "py": "agent_revoke"
@@ -6187,7 +6246,6 @@
       "returns": {
         "$ref": "#/types/Agent"
       },
-      "web": "asked",
       "sdk": {
         "ts": "setAgentCap",
         "py": "agent_set_cap"
@@ -6207,7 +6265,6 @@
           "$ref": "#/types/Agent"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "agents",
         "py": "agents_list"
@@ -6227,7 +6284,6 @@
           "$ref": "#/types/AgentSpend"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "agentsSpend",
         "py": "agents_spend"
@@ -6244,7 +6300,6 @@
       "returns": {
         "$ref": "#/types/Backing"
       },
-      "web": "sent",
       "sdk": {
         "ts": "backing",
         "py": "backing"
@@ -6264,7 +6319,6 @@
           "$ref": "#/types/BoardRow"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "board",
         "py": "board"
@@ -6288,7 +6342,6 @@
       "returns": {
         "$ref": "#/types/BountyAuto"
       },
-      "web": "sent",
       "sdk": {
         "ts": "bountyAuto",
         "py": "bounty_auto"
@@ -6318,7 +6371,6 @@
       "returns": {
         "$ref": "#/types/BountyDone"
       },
-      "web": "asked",
       "sdk": {
         "ts": "bountyDecline",
         "py": "bounty_decline"
@@ -6345,7 +6397,6 @@
           "$ref": "#/types/BountyView"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "bountyList",
         "py": "bounty_list"
@@ -6372,7 +6423,6 @@
       "returns": {
         "$ref": "#/types/BountyDone"
       },
-      "web": "sent",
       "sdk": {
         "ts": "bountyPost",
         "py": "bounty_post"
@@ -6400,7 +6450,6 @@
       "returns": {
         "$ref": "#/types/BountyDone"
       },
-      "web": "sent",
       "sdk": {
         "ts": "bountyReport",
         "py": "bounty_report"
@@ -6424,7 +6473,6 @@
       "returns": {
         "$ref": "#/types/BountyView"
       },
-      "web": "sent",
       "sdk": {
         "ts": "bountyShow",
         "py": "bounty_show"
@@ -6453,7 +6501,6 @@
       "returns": {
         "$ref": "#/types/BountyDone"
       },
-      "web": "asked",
       "sdk": {
         "ts": "bountyVerify",
         "py": "bounty_verify"
@@ -6477,7 +6524,6 @@
       "returns": {
         "$ref": "#/types/BountyDone"
       },
-      "web": "sent",
       "sdk": {
         "ts": "bountyWithdraw",
         "py": "bounty_withdraw"
@@ -6494,7 +6540,6 @@
       "returns": {
         "$ref": "#/types/Browsers"
       },
-      "web": "sent",
       "sdk": {
         "ts": "browsers",
         "py": "browsers"
@@ -6526,7 +6571,6 @@
       "returns": {
         "$ref": "#/types/OwnerCallResult"
       },
-      "web": "sent",
       "sdk": {
         "ts": "callRoute",
         "py": "call_route"
@@ -6568,7 +6612,6 @@
           }
         ]
       },
-      "web": "asked",
       "sdk": {
         "ts": "setCardLimit",
         "py": "card_limit"
@@ -6588,7 +6631,6 @@
           "$ref": "#/types/CardLimit"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "cardLimits",
         "py": "card_limits"
@@ -6605,7 +6647,6 @@
       "returns": {
         "$ref": "#/types/ChainStatus"
       },
-      "web": "sent",
       "sdk": {
         "ts": "chainStatus",
         "py": "chain_status"
@@ -6637,7 +6678,6 @@
       "returns": {
         "$ref": "#/types/Checked"
       },
-      "web": "sent",
       "sdk": {
         "ts": "checkRoute",
         "py": "check_route"
@@ -6661,7 +6701,6 @@
       "returns": {
         "$ref": "#/types/Browsers"
       },
-      "web": "sent",
       "sdk": {
         "ts": "chooseBrowser",
         "py": "choose_browser"
@@ -6678,7 +6717,6 @@
       "returns": {
         "type": "integer"
       },
-      "web": "sent",
       "sdk": {
         "ts": "claimNow",
         "py": "claim_now"
@@ -6698,7 +6736,6 @@
           "type": "string"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "collectEarnings",
         "py": "collect_earnings"
@@ -6721,7 +6758,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "sent",
       "sdk": {
         "ts": "collectPool",
         "py": "collect_pool"
@@ -6750,7 +6786,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "never",
       "sdk": {
         "ts": "confirm",
         "py": "confirm"
@@ -6787,7 +6822,6 @@
           "additionalProperties": false
         }
       },
-      "web": "never",
       "sdk": {
         "ts": "confirmations",
         "py": "confirmations"
@@ -6810,7 +6844,6 @@
       "returns": {
         "type": "null"
       },
-      "web": "sent",
       "sdk": {
         "ts": "deleteRoute",
         "py": "delete_route"
@@ -6830,7 +6863,6 @@
           "type": "string"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "delistAll",
         "py": "delist_all"
@@ -6853,7 +6885,6 @@
       "returns": {
         "$ref": "#/types/KeptRoute"
       },
-      "web": "sent",
       "sdk": {
         "ts": "delistRoute",
         "py": "delist_route"
@@ -6876,7 +6907,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "sent",
       "sdk": {
         "ts": "deposit",
         "py": "deposit"
@@ -6902,7 +6932,6 @@
       "returns": {
         "$ref": "#/types/DomainProof"
       },
-      "web": "sent",
       "sdk": {
         "ts": "domainProveHttp",
         "py": "domain_prove_http"
@@ -6925,7 +6954,6 @@
       "returns": {
         "$ref": "#/types/DomainStatus"
       },
-      "web": "sent",
       "sdk": {
         "ts": "domainStatus",
         "py": "domain_status"
@@ -6942,7 +6970,6 @@
       "returns": {
         "$ref": "#/types/Browsers"
       },
-      "web": "sent",
       "sdk": {
         "ts": "downloadBrowser",
         "py": "download_browser"
@@ -6971,7 +6998,6 @@
       "returns": {
         "$ref": "#/types/Earning"
       },
-      "web": "sent",
       "sdk": {
         "ts": "earnFromUse",
         "py": "earn_from_use"
@@ -6988,7 +7014,6 @@
       "returns": {
         "$ref": "#/types/Earnings"
       },
-      "web": "sent",
       "sdk": {
         "ts": "earnings",
         "py": "earnings"
@@ -7012,7 +7037,6 @@
           "$ref": "#/types/RouteEntries"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "entries",
         "py": "entries"
@@ -7035,7 +7059,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "sent",
       "sdk": {
         "ts": "faucet",
         "py": "faucet"
@@ -7058,7 +7081,6 @@
       "returns": {
         "type": "null"
       },
-      "web": "sent",
       "sdk": {
         "ts": "forgetSession",
         "py": "forget_session"
@@ -7085,7 +7107,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "sent",
       "sdk": {
         "ts": "fraudClose",
         "py": "fraud_close"
@@ -7108,7 +7129,6 @@
       "returns": {
         "$ref": "#/types/FraudCommitted"
       },
-      "web": "never",
       "sdk": {
         "ts": "fraudCommit",
         "py": "fraud_commit"
@@ -7131,7 +7151,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "never",
       "sdk": {
         "ts": "fraudReveal",
         "py": "fraud_reveal"
@@ -7148,7 +7167,6 @@
       "returns": {
         "$ref": "#/types/Funding"
       },
-      "web": "sent",
       "sdk": {
         "ts": "funding",
         "py": "funding"
@@ -7165,7 +7183,6 @@
       "returns": {
         "$ref": "#/types/Hands"
       },
-      "web": "sent",
       "sdk": {
         "ts": "hands",
         "py": "hands"
@@ -7207,7 +7224,6 @@
         ],
         "additionalProperties": false
       },
-      "web": "sent",
       "sdk": {
         "ts": "handsGiveBack",
         "py": "hands_give_back"
@@ -7237,7 +7253,6 @@
       "returns": {
         "$ref": "#/types/HandsPage"
       },
-      "web": "sent",
       "sdk": {
         "ts": "handsInput",
         "py": "hands_input"
@@ -7256,7 +7271,6 @@
         "properties": {},
         "additionalProperties": false
       },
-      "web": "sent",
       "sdk": {
         "ts": "handsStop",
         "py": "hands_stop"
@@ -7279,7 +7293,6 @@
       "returns": {
         "$ref": "#/types/HandsPage"
       },
-      "web": "sent",
       "sdk": {
         "ts": "handsWatch",
         "py": "hands_watch"
@@ -7306,7 +7319,6 @@
       "returns": {
         "type": "null"
       },
-      "web": "sent",
       "sdk": {
         "ts": "holdRoute",
         "py": "hold_route"
@@ -7323,7 +7335,6 @@
       "returns": {
         "$ref": "#/types/Identity"
       },
-      "web": "sent",
       "sdk": {
         "ts": "identity",
         "py": "identity"
@@ -7355,7 +7366,6 @@
         ],
         "additionalProperties": false
       },
-      "web": "never",
       "sdk": {
         "ts": "importSession",
         "py": "import_session"
@@ -7379,7 +7389,6 @@
       "returns": {
         "$ref": "#/types/CardCodes"
       },
-      "web": "sent",
       "sdk": {
         "ts": "keepCardCodes",
         "py": "keep_card_codes"
@@ -7396,7 +7405,6 @@
       "returns": {
         "$ref": "#/types/LeftNetwork"
       },
-      "web": "sent",
       "sdk": {
         "ts": "leave",
         "py": "leave"
@@ -7419,7 +7427,6 @@
       "returns": {
         "$ref": "#/types/LinkMessage"
       },
-      "web": "sent",
       "sdk": {
         "ts": "linkMessage",
         "py": "link_message"
@@ -7436,7 +7443,6 @@
       "returns": {
         "$ref": "#/types/LinkStart"
       },
-      "web": "sent",
       "sdk": {
         "ts": "linkStart",
         "py": "link_start"
@@ -7453,7 +7459,6 @@
       "returns": {
         "$ref": "#/types/OwnerLink"
       },
-      "web": "sent",
       "sdk": {
         "ts": "linkStatus",
         "py": "link_status"
@@ -7484,7 +7489,6 @@
       "returns": {
         "$ref": "#/types/OwnerLink"
       },
-      "web": "asked",
       "sdk": {
         "ts": "linkWallet",
         "py": "link_wallet"
@@ -7507,10 +7511,54 @@
       "returns": {
         "$ref": "#/types/KeptRoute"
       },
-      "web": "sent",
       "sdk": {
         "ts": "listRoute",
         "py": "list_route"
+      }
+    },
+    {
+      "command": "listing_sign",
+      "description": "Hands the node the owner's wallet's signature of a listing listings_to_sign names, by its id. The node takes only the wallet's own signature, never an agent key's or anyone else's, then puts the listing under a root and spreads it under the wallet's identity. Signing sends no transaction.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "signature": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "signature"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/ListingSigned"
+      },
+      "sdk": {
+        "ts": "signListing",
+        "py": "listing_sign"
+      }
+    },
+    {
+      "command": "listings_to_sign",
+      "description": "The listings this node keeps for the owner's wallet to sign. A node linked to the owner's wallet lists under the wallet's one identity, and only the wallet's own key signs a listing, never an agent key (issue #184), so a node that doesn't hold that key asks the owner to sign each one. Each is said in plain words and given as the EIP-712 typed data the wallet signs (eth_signTypedData_v4). Empty when the node lists under its own wallet.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/ListingToSign"
+        }
+      },
+      "sdk": {
+        "ts": "listingsToSign",
+        "py": "listings_to_sign"
       }
     },
     {
@@ -7534,7 +7582,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "sent",
       "sdk": {
         "ts": "markBroken",
         "py": "mark_broken"
@@ -7542,7 +7589,7 @@
     },
     {
       "command": "money",
-      "description": "Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings.",
+      "description": "Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB), and the page that adds funds. Sums are decimal strings.",
       "input": {
         "type": "object",
         "properties": {},
@@ -7551,7 +7598,6 @@
       "returns": {
         "$ref": "#/types/Money"
       },
-      "web": "sent",
       "sdk": {
         "ts": "money",
         "py": "money"
@@ -7568,7 +7614,6 @@
       "returns": {
         "$ref": "#/types/NodeInfo"
       },
-      "web": "sent",
       "sdk": {
         "ts": "nodeInfo",
         "py": "node_info"
@@ -7591,7 +7636,6 @@
       "returns": {
         "$ref": "#/types/LinkPreview"
       },
-      "web": "sent",
       "sdk": {
         "ts": "openLink",
         "py": "open_link"
@@ -7608,7 +7652,6 @@
       "returns": {
         "$ref": "#/types/OwnerNodes"
       },
-      "web": "sent",
       "sdk": {
         "ts": "ownerNodes",
         "py": "owner_nodes"
@@ -7643,7 +7686,6 @@
       "returns": {
         "$ref": "#/types/PasskeyArmed"
       },
-      "web": "never",
       "sdk": {
         "ts": "passkeyEnrol",
         "py": "passkey_enrol"
@@ -7672,7 +7714,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "never",
       "sdk": {
         "ts": "passkeyNever",
         "py": "passkey_never"
@@ -7695,7 +7736,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "never",
       "sdk": {
         "ts": "passkeyRemove",
         "py": "passkey_remove"
@@ -7739,7 +7779,6 @@
         ],
         "additionalProperties": false
       },
-      "web": "never",
       "sdk": {
         "ts": "passkeyUse",
         "py": "passkey_use"
@@ -7756,7 +7795,6 @@
       "returns": {
         "$ref": "#/types/Passkeys"
       },
-      "web": "never",
       "sdk": {
         "ts": "passkeys",
         "py": "passkeys"
@@ -7779,7 +7817,6 @@
       "returns": {
         "type": "integer"
       },
-      "web": "sent",
       "sdk": {
         "ts": "registerBackers",
         "py": "register_backers"
@@ -7802,7 +7839,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "sent",
       "sdk": {
         "ts": "releaseRoute",
         "py": "release_route"
@@ -7825,7 +7861,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "sent",
       "sdk": {
         "ts": "requestWithdraw",
         "py": "request_withdraw"
@@ -7851,7 +7886,6 @@
         ],
         "additionalProperties": false
       },
-      "web": "sent",
       "sdk": {
         "ts": "restart",
         "py": "restart"
@@ -7871,7 +7905,6 @@
           "$ref": "#/types/KeptRoute"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "routes",
         "py": "routes"
@@ -7891,7 +7924,6 @@
           "$ref": "#/types/RouteChain"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "routesOnChain",
         "py": "routes_on_chain"
@@ -8060,7 +8092,6 @@
       "returns": {
         "$ref": "#/types/Settings"
       },
-      "web": "asked",
       "sdk": {
         "ts": "saveSettings",
         "py": "save_settings"
@@ -8080,7 +8111,6 @@
           "$ref": "#/types/Session"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "sessions",
         "py": "sessions"
@@ -8115,7 +8145,6 @@
       "returns": {
         "$ref": "#/types/Pricing"
       },
-      "web": "sent",
       "sdk": {
         "ts": "setPricing",
         "py": "set_pricing"
@@ -8132,7 +8161,6 @@
       "returns": {
         "$ref": "#/types/Settings"
       },
-      "web": "sent",
       "sdk": {
         "ts": "settings",
         "py": "settings"
@@ -8149,7 +8177,6 @@
       "returns": {
         "type": "null"
       },
-      "web": "sent",
       "sdk": {
         "ts": "shareApprove",
         "py": "share_approve"
@@ -8176,7 +8203,6 @@
       "returns": {
         "$ref": "#/types/KeptRoute"
       },
-      "web": "sent",
       "sdk": {
         "ts": "shareRoute",
         "py": "share_route"
@@ -8193,7 +8219,6 @@
       "returns": {
         "$ref": "#/types/ShareStatus"
       },
-      "web": "sent",
       "sdk": {
         "ts": "shareStatus",
         "py": "share_status"
@@ -8213,7 +8238,6 @@
           "$ref": "#/types/Site"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "sites",
         "py": "sites"
@@ -8240,7 +8264,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "sent",
       "sdk": {
         "ts": "stakeRoute",
         "py": "stake_route"
@@ -8257,7 +8280,6 @@
       "returns": {
         "$ref": "#/types/TermsText"
       },
-      "web": "sent",
       "sdk": {
         "ts": "termsText",
         "py": "terms_text"
@@ -8274,7 +8296,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "sent",
       "sdk": {
         "ts": "unbond",
         "py": "unbond"
@@ -8293,7 +8314,6 @@
         "properties": {},
         "additionalProperties": false
       },
-      "web": "sent",
       "sdk": {
         "ts": "unlink",
         "py": "unlink"
@@ -8320,7 +8340,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "sent",
       "sdk": {
         "ts": "unstakeRoute",
         "py": "unstake_route"
@@ -8337,7 +8356,6 @@
       "returns": {
         "$ref": "#/types/UpdateStatus"
       },
-      "web": "sent",
       "sdk": {
         "ts": "updateNow",
         "py": "update_now"
@@ -8354,7 +8372,6 @@
       "returns": {
         "$ref": "#/types/UpdateStatus"
       },
-      "web": "sent",
       "sdk": {
         "ts": "updateStatus",
         "py": "update_status"
@@ -8395,7 +8412,6 @@
       "returns": {
         "$ref": "#/types/VaultLogin"
       },
-      "web": "sent",
       "sdk": {
         "ts": "vaultAdd",
         "py": "vault_add"
@@ -8426,7 +8442,6 @@
       "returns": {
         "$ref": "#/types/VaultLogin"
       },
-      "web": "sent",
       "sdk": {
         "ts": "vaultCode",
         "py": "vault_code"
@@ -8449,7 +8464,6 @@
       "returns": {
         "$ref": "#/types/VaultImport"
       },
-      "web": "sent",
       "sdk": {
         "ts": "vaultImport",
         "py": "vault_import"
@@ -8469,7 +8483,6 @@
           "$ref": "#/types/VaultLogin"
         }
       },
-      "web": "sent",
       "sdk": {
         "ts": "vaultList",
         "py": "vault_list"
@@ -8496,7 +8509,6 @@
       "returns": {
         "type": "null"
       },
-      "web": "sent",
       "sdk": {
         "ts": "vaultRemove",
         "py": "vault_remove"
@@ -8523,7 +8535,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "asked",
       "sdk": {
         "ts": "vaultReveal",
         "py": "vault_reveal"
@@ -8550,7 +8561,6 @@
       "returns": {
         "$ref": "#/types/VaultLogin"
       },
-      "web": "sent",
       "sdk": {
         "ts": "vaultRotate",
         "py": "vault_rotate"
@@ -8577,7 +8587,6 @@
       "returns": {
         "$ref": "#/types/VoteCommitted"
       },
-      "web": "never",
       "sdk": {
         "ts": "voteCommit",
         "py": "vote_commit"
@@ -8608,7 +8617,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "never",
       "sdk": {
         "ts": "voteReveal",
         "py": "vote_reveal"
@@ -8625,7 +8633,6 @@
       "returns": {
         "$ref": "#/types/Wallet"
       },
-      "web": "sent",
       "sdk": {
         "ts": "wallet",
         "py": "wallet"
@@ -8648,7 +8655,6 @@
       "returns": {
         "$ref": "#/types/KeyBackup"
       },
-      "web": "asked",
       "sdk": {
         "ts": "walletExport",
         "py": "wallet_export"
@@ -8665,7 +8671,6 @@
       "returns": {
         "$ref": "#/types/WalletGrant"
       },
-      "web": "sent",
       "sdk": {
         "ts": "walletGrant",
         "py": "wallet_grant"
@@ -8692,7 +8697,6 @@
       "returns": {
         "$ref": "#/types/Restored"
       },
-      "web": "asked",
       "sdk": {
         "ts": "walletImport",
         "py": "wallet_import"
@@ -8709,7 +8713,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "asked",
       "sdk": {
         "ts": "walletPhrase",
         "py": "wallet_phrase"
@@ -8726,7 +8729,6 @@
       "returns": {
         "$ref": "#/types/WalletRenew"
       },
-      "web": "sent",
       "sdk": {
         "ts": "walletRenew",
         "py": "wallet_renew"
@@ -8749,10 +8751,35 @@
       "returns": {
         "$ref": "#/types/Restored"
       },
-      "web": "asked",
       "sdk": {
         "ts": "walletRestore",
         "py": "wallet_restore"
+      }
+    },
+    {
+      "command": "wallet_send",
+      "description": "Sends USDC from the node's own address to an address the owner names, answering the transaction: the way on for a withdrawal or earnings paid to the node with no linked wallet, which the node otherwise keeps out of the deposit. Where USDC is the chain's gas it keeps what a full claim batch needs.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "to": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "to",
+          "amount"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "sdk": {
+        "ts": "walletSend",
+        "py": "wallet_send"
       }
     },
     {
@@ -8766,7 +8793,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "sent",
       "sdk": {
         "ts": "withdraw",
         "py": "withdraw"
@@ -8783,7 +8809,6 @@
       "returns": {
         "type": "string"
       },
-      "web": "sent",
       "sdk": {
         "ts": "withdrawVested",
         "py": "withdraw_vested"
