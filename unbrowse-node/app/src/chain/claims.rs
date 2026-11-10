@@ -1211,7 +1211,6 @@ pub async fn tell_lapsed(chain: &Chain, keys: &(dyn KeyStore + Sync), now: u64) 
     }
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    let s = LeanSettlement::new(d.settlement, &p);
     let Ok(files) = std::fs::read_dir(dir().join("receipts")) else { return Ok(()) };
     let agents = crate::agents::list();
     for f in files.flatten() {
@@ -1223,27 +1222,20 @@ pub async fn tell_lapsed(chain: &Chain, keys: &(dyn KeyStore + Sync), now: u64) 
         }
         let Some(key) = agents.iter().find(|a| a.index == agent).and_then(|a| a.address.parse::<Address>().ok()) else { continue };
         let payer = payer_of(keys, agent, epoch)?;
-        // What the chain paid under the stream decides it, by more than one RPC's word: on one RPC's alone, lines it says
-        // were all paid are kept unwitnessed (not claimed) and read again an epoch later (R5-CHAIN-1).
+        // What the chain paid under the stream decides it, read with a witness (`rpc::read_witnessed`). With none, the
+        // one RPC's total is never taken, either way: no line is marked lapsed or paid, each is kept unwitnessed, and
+        // the stream is read again an epoch later (R5-CHAIN-1, R6-CHAIN-1).
         let call = LeanSettlement::claimedOfCall { payer, agent: key, epoch_: epoch };
-        let (paid, witnessed) = match crate::rpc::read_witnessed(&p, d.settlement, alloy::sol_types::SolCall::abi_encode(&call).into()).await? {
-            Some(got) => (<LeanSettlement::claimedOfCall as alloy::sol_types::SolCall>::abi_decode_returns(&got).map_err(|e| e.to_string())?, true),
-            None => (s.claimedOf(payer, key, epoch).call().await.map_err(|e| e.to_string())?, false),
+        let paid = match crate::rpc::read_witnessed(&p, d.settlement, alloy::sol_types::SolCall::abi_encode(&call).into()).await? {
+            Some(got) => Some(d.usdc_f(<LeanSettlement::claimedOfCall as alloy::sol_types::SolCall>::abi_decode_returns(&got).map_err(|e| e.to_string())?)),
+            None => None,
         };
-        let unpaid = left_unpaid(&lines, d.usdc_f(paid));
+        let unpaid = paid.map(|paid| left_unpaid(&lines, paid));
         edit_receipts(agent, epoch, |all| {
-            for r in all.iter_mut().filter(|r| r.passed && !r.claimed) {
-                if unpaid > 1e-12 {
-                    r.lapsed = true;
-                } else if witnessed {
-                    r.claimed = true;
-                    r.unwitnessed = false;
-                } else {
-                    r.unwitnessed = true;
-                }
-            }
+            settle_lapsed(all, unpaid);
             Ok(())
         })?;
+        let Some(unpaid) = unpaid else { continue };
         if unpaid > 1e-12 {
             store::log_activity(&Activity {
                 at: store::now(),
@@ -1260,6 +1252,23 @@ pub async fn tell_lapsed(chain: &Chain, keys: &(dyn KeyStore + Sync), now: u64) 
         }
     }
     Ok(())
+}
+
+/// Records what a closed stream's passed, unclaimed lines came to, from `unpaid`: what the chain's witnessed total
+/// (`claimedOf`) leaves of them unpaid, or `None` when no witness stood behind a reading. Something left unpaid marks
+/// them lapsed, nothing left marks them claimed, and no witnessed reading marks neither: they are kept unwitnessed and
+/// read again (R6-CHAIN-1).
+pub(crate) fn settle_lapsed(all: &mut [Receipt], unpaid: Option<f64>) {
+    for r in all.iter_mut().filter(|r| r.passed && !r.claimed) {
+        match unpaid {
+            Some(u) if u > 1e-12 => r.lapsed = true,
+            Some(_) => {
+                r.claimed = true;
+                r.unwitnessed = false;
+            }
+            None => r.unwitnessed = true,
+        }
+    }
 }
 
 /// Tells the owner, once a line, that the chain won't pay a line this node signed, and `why`. The other lines are paid

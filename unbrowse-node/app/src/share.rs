@@ -561,6 +561,8 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     if under.is_empty() {
         return Err("this node doesn't serve that body".into());
     }
+    // A line this node couldn't keep would be dropped: with its books full, it takes on none (R6-CHAIN-3).
+    chain::may_take_paid_lines()?;
     if crate::leak::taken_down(content_id) {
         return Err("that body was proven to leak a credential and is taken down".into());
     }

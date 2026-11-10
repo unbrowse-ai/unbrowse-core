@@ -433,23 +433,36 @@ pub async fn keep_granted(node: &std::sync::Arc<crate::Node>) {
         let due = to_revoke(&all, &chain, store::now());
         let owed = revokes_owed();
         for index in owed.iter().copied().chain(due.iter().copied().filter(|i| !owed.contains(i))) {
-            // A revoke owed is let go of only on more than one RPC's word (R5-CHAIN-1): on the one RPC's alone it stays
-            // owed, isn't sent again while that RPC reads the key paying nothing, and is sent again if it ever reads
-            // the key paid.
-            let witnessed = crate::rpc::witnessed().unwrap_or(false);
+            // A revoke owed is let go of only on a reading of the grant that a witness stood behind and that says the
+            // chain pays the key nothing (R5-CHAIN-1, R6-CHAIN-2): a second RPC merely named is no witness of a read
+            // made on the first. Otherwise it stays owed, isn't sent again while the first RPC reads the key paying
+            // nothing, and is sent again whenever it reads the key paid.
             if !due.contains(&index) && grants.contains_key(&index) {
-                if witnessed {
-                    revoke_paid(index);
+                match crate::chain::own_grant_pays_witnessed(&node.chain, keys, index).await {
+                    Ok(Some(false)) => {
+                        revoke_paid(index);
+                        continue;
+                    }
+                    // A witness reads the key still paid, whatever the first RPC said: the revoke goes again below.
+                    Ok(Some(true)) => {}
+                    // No witnessed reading now: kept owed, read again on the next pass.
+                    _ => continue,
                 }
-                continue;
             }
             match crate::chain::revoke(&node.chain, keys, index).await {
-                Ok(_) if witnessed => revoke_paid(index),
+                Ok(_) if revoke_settled(crate::chain::own_grant_pays_witnessed(&node.chain, keys, index).await) => revoke_paid(index),
                 Ok(_) => owe_revoke(index),
                 Err(e) => eprintln!("agent keys: revoking key {index} on the chain: {e}"),
             }
         }
     }
+}
+
+/// Whether a revoke owed is done, from a witnessed reading of the grant (`chain::grant_pays_witnessed`): only when that
+/// reading was had and says the chain pays the key nothing. A reading no witness stood behind, or one that failed (a
+/// second RPC that disagreed included), leaves the revoke owed.
+pub(crate) fn revoke_settled(witnessed_pays: Result<Option<bool>, String>) -> bool {
+    matches!(witnessed_pays, Ok(Some(false)))
 }
 
 fn set_terms(index: u32, cap: f64, expires: u64) {
