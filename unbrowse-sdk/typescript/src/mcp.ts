@@ -1,9 +1,9 @@
 // `unbrowse mcp`: the node's MCP server for an agent that starts its MCP servers as programs (Claude Code, Codex).
 //
-// The agent speaks MCP over stdio to this process, and it sends each message on to the node's `/mcp` with the agent
-// token. The token goes only through the SDK's one sending function, so before every message the listener at the
-// node's address proves it is the node the token is for (`proveNode`): a process that took the node's port while it was
-// away never sees the token. An agent handed the token for its own HTTP transport can't check that.
+// The agent speaks MCP over stdio to this process, and it sends each message on to the node's `/mcp` through the SDK's
+// one sending function, signed with the agent token (`signed.ts`): the token never goes over the wire, and an answer
+// reaches the agent only when the node signed it. An agent handed the token for its own HTTP transport would send it to
+// whatever answers at the node's address.
 
 import { createInterface } from "node:readline";
 import { DEFAULT_NODE, env, send, trimBase, type Line } from "./http.js";

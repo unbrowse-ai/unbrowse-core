@@ -217,6 +217,7 @@ fn raised_limits(settings: &Value) -> Option<String> {
         ("witness", "put your stake behind its answers as a domain witness", now.witness),
         ("bounty_auto", "take bounty steps for you", now.bounty_auto),
         ("serve_kept", "tell the peer network which sites' routes you have used, by serving the copies it keeps", now.serve_kept),
+        ("accept_bearer", "take agents' tokens sent as plain bearer tokens, which whatever answers at the node's address while it is away would keep", now.accept_bearer),
         ("passkeys", "make passkeys on the sites it signs in to, and sign in with them as you", now.passkeys),
     ] {
         if !was && settings.get(k).is_some_and(|v| v.as_bool() != Some(false) && !v.is_null()) {

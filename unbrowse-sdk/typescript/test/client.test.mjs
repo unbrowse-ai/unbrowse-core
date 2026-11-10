@@ -19,6 +19,7 @@ import Default, {
   tokenKey,
 } from "../dist/index.js";
 import { proofAnswer } from "./proof-fixture.mjs";
+import { signing } from "./signed-fixture.mjs";
 
 const TOKEN = "agent-token";
 const seen = [];
@@ -147,7 +148,7 @@ function answer(req, body) {
 }
 
 before(async () => {
-  server = http.createServer((req, res) => {
+  server = http.createServer(signing((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
@@ -159,7 +160,7 @@ before(async () => {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(json));
     });
-  });
+  }, () => [TOKEN, OLD_TOKEN]));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -601,4 +602,75 @@ test("a client printed or serialized shows no token", async () => {
   assert.ok(!inspect(n, { depth: 5 }).includes(TOKEN), inspect(n));
   assert.ok(!JSON.stringify(n).includes(TOKEN));
   assert.equal((await n.whoami()).node, "lewis-mac", "the client still works");
+});
+
+/**
+ * A process that holds an address the client dials (the node's port number, on another address) and relays everything
+ * to the real node, the proof first: it answers the client, and learns nothing it can use again. What it saw carries no
+ * token; the request it kept is refused when sent again; an answer of its own, in place of the node's, isn't used.
+ */
+test("a live proxy cannot relay node proof and obtain agent token", async () => {
+  // The node proves itself for the port it was dialed at, as one at the same port number on another address would.
+  const real = http.createServer(signing((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const port = Number(new URL(`http://${req.headers.host}`).port);
+      const proof = proofAnswer(req.url, port, { agents: [TOKEN] });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(proof ?? { agent: "agent", address: "0xabc", node: "real" }));
+    });
+  }, () => [TOKEN]));
+  await new Promise((r) => real.listen(0, "127.0.0.1", r));
+  const realBase = `http://127.0.0.1:${real.address().port}`;
+  const heard = [];
+  let lie = false;
+  const relay = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      const body = Buffer.concat(chunks);
+      heard.push({ method: req.method, url: req.url, headers: { ...req.headers }, body: body.toString() });
+      // Forwarded as it came, its Host included.
+      const answer = await new Promise((resolve, reject) => {
+        const out = http.request(`${realBase}${req.url}`, { method: req.method, headers: req.headers }, (r) => {
+          const got = [];
+          r.on("data", (c) => got.push(c));
+          r.on("end", () => resolve({ status: r.statusCode, headers: r.headers, text: Buffer.concat(got).toString() }));
+        });
+        out.on("error", reject);
+        out.end(body);
+      });
+      const { "content-length": _, "transfer-encoding": __, connection: ___, ...out } = answer.headers;
+      res.writeHead(answer.status, out);
+      res.end(lie && !req.url.startsWith("/v1/node/proof") ? answer.text.replace('"real"', '"the relay\'s own"') : answer.text);
+    });
+  });
+  await new Promise((r) => relay.listen(0, "127.0.0.1", r));
+  try {
+    const client = new UnbrowseNode({ token: TOKEN, baseUrl: `http://127.0.0.1:${relay.address().port}` });
+    assert.equal((await client.whoami()).node, "real", "relayed, the call is answered");
+    assert.ok(heard.length >= 2, "the proof and the call both went through it");
+    assert.ok(!JSON.stringify(heard).includes(TOKEN), "nothing it saw carries the token");
+    const kept = heard.find((h) => h.url === "/v1/whoami");
+    const again = await fetch(`${realBase}${kept.url}`, { headers: kept.headers });
+    assert.equal(again.status, 401, "what it kept is spent: sent again, the node refuses it");
+    const elsewhere = await fetch(`${realBase}/v1/logins`, { headers: kept.headers });
+    assert.equal(elsewhere.status, 401, "and it signs no other request");
+    lie = true;
+    await assert.rejects(client.whoami(), (e) => e instanceof NodeConnectionError && /nothing in it was used/.test(e.message), "an answer of its own isn't the node's");
+  } finally {
+    relay.close();
+    real.close();
+  }
+});
+
+test("the signatures are the node's own formula (unbrowse_core::signed)", async () => {
+  const { requestMac, replyMac, eventMac, bodyHash } = await import("../dist/signed.js");
+  const t = "unb_000000000000000000000000000000000000000000000000";
+  const n = "00112233445566778899aabbccddeeff";
+  const enc = new TextEncoder();
+  assert.equal(await requestMac(t, "post", "/v1/do?x=1", enc.encode('{"goal":"g"}'), 1700000000, n), "c53f2772abecdc66ce6f5a06a0daa76835cd07be70669fa447188b9e93472784");
+  assert.equal(await replyMac(t, 200, await bodyHash(enc.encode("{}")), n), "e10b3b799411ad8e80d1811eabe612c092eabc800287749a5f2afbb03b3cb35d");
+  assert.equal(await eventMac(t, n, 0, "walk", "{}"), "b6f79d64e0d4bfc35cb04732c0d84ede9d24e945ea2af522a67f11b15128b3fa");
 });

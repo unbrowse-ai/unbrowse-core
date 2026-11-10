@@ -184,7 +184,9 @@ class Node:
             "map_while_browsing": False, "hold_routes": False, "signed_in_calls": True, "paused": False, "api_port": self.api,
             "storage_gb": 1.0, "excluded": [], "share_routes": "all", "share_notice_seen": True, "share_previewed": True, "private_network": True,
             "peer_network": True, "light": False, "auto_update": False, "passkeys": False,
-            "passkeys_never": [], "chain": "arc-testnet", "max_fetch_usdc": 0.5}))
+            "passkeys_never": [], "chain": "arc-testnet", "max_fetch_usdc": 0.5,
+            # The harness's clients send a plain bearer token (`_post`): a scratch node takes it.
+            "accept_bearer": True}))
         # The node holds off the network until its terms are acknowledged; a node with no window does it from a shell.
         subprocess.run([self.binary, "terms", "accept"], env=self.env(), stdout=subprocess.DEVNULL, check=True)
 

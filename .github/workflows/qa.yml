@@ -105,17 +105,17 @@ jobs:
           UNBROWSE_TELEMETRY=1 UNBROWSE_TELEMETRY_URL=http://127.0.0.1:9/v1/events \
           UNBROWSE_REPORTS=1 UNBROWSE_REPORTS_URL=http://127.0.0.1:9/v1/reports \
             nohup "$node" > "$RUNNER_TEMP/node.log" 2>&1 &
+          # `unb` signs each request with the token, as every client does: the node takes no bearer token.
+          unb="$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb"
+          echo "UNB=$unb" >> "$GITHUB_ENV"
           for _ in $(seq 60); do
-            curl -sf -H "Authorization: Bearer $token" http://127.0.0.1:7788/v1/whoami > /dev/null && break
+            UNBROWSE_AGENT_TOKEN="$token" "$unb" whoami > /dev/null 2>&1 && break
             sleep 2
           done
-          curl -sf -H "Authorization: Bearer $token" http://127.0.0.1:7788/v1/whoami > /dev/null || { cat "$RUNNER_TEMP/node.log"; exit 1; }
+          UNBROWSE_AGENT_TOKEN="$token" "$unb" whoami > /dev/null || { cat "$RUNNER_TEMP/node.log"; exit 1; }
 
-          owner=$(cat "$UNBROWSE_HOME/owner.token")
-          echo "::add-mask::$owner"
           for _ in $(seq 120); do
-            using=$(curl -s -X POST -H "Authorization: Bearer $owner" -H 'content-type: application/json' -d '{}' \
-              http://127.0.0.1:7788/owner/browsers | jq -r '.using // empty')
+            using=$("$node" browser status --json | jq -r '.chromium // empty')
             [ -n "$using" ] && break
             sleep 5
           done

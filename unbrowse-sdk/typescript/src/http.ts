@@ -1,5 +1,6 @@
 import { DEFAULT_PORT, ERRORS } from "./generated.js";
 import { answerHolds, hex, nodeProof, portOf, tokenKey } from "./proof.js";
+import { answerIsTheNodes, bodyHash, signRequest, STREAM, targetOf } from "./signed.js";
 
 export const DEFAULT_NODE = `http://127.0.0.1:${DEFAULT_PORT}`;
 
@@ -125,9 +126,10 @@ export function trimBase(url: string): string {
 }
 
 /**
- * Asks what listens at `line.baseUrl` to answer a fresh challenge with `token` before the token goes there: only the
- * node the token is for can (`/v1/node/proof`), so a process that took the node's port while it was away never sees
- * the token. Asked before every request that carries one, so a listener that changed between two requests is caught.
+ * Asks what listens at `line.baseUrl` to answer a fresh challenge for `token` (`/v1/node/proof`): only the node the token
+ * is for can. It doesn't keep the token safe by itself (a process that relays the challenge to the node passes it):
+ * the token is never sent at all, each request is signed with it (`signed.ts`). The proof keeps what a request says
+ * from a listener that took the node's port while it was away and can't reach the node.
  */
 export async function proveNode(line: Line, token: string, timeoutMs: number): Promise<void> {
   const port = portOf(line.baseUrl);
@@ -150,28 +152,39 @@ export async function proveNode(line: Line, token: string, timeoutMs: number): P
   }
 }
 
+/** The nonce a signed raw answer was signed over, for an event stream to check its events against. */
+export const signedNonce = new WeakMap<Response, string>();
+
 /**
  * One request to the node. Answers are JSON unless `raw`, which hands back the response itself. `timeoutMs` 0 waits
  * as long as the caller's signal lets it (a stream of events).
+ *
+ * With a token, the request is signed with it and the token never goes over the wire; an answer is used only when the
+ * node signed it for this request (`signed.ts`). Without one (a proxy in front of the node adds what it needs), it
+ * goes as it is.
  */
 export async function send(line: Line, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number; headers?: Record<string, string> } = {}): Promise<any> {
   const limit = opts.timeoutMs ?? line.timeoutMs;
   const timeout = limit > 0 ? AbortSignal.timeout(limit) : undefined;
   const signals = [opts.signal, timeout].filter((s): s is AbortSignal => !!s);
-  // The token goes only to a listener that has just proved it is the node the token is for.
   const token = line.token;
+  // What answers there proves first it is the node the token is for, so nothing a request says goes to a listener that
+  // can't reach the node.
   if (token) await proveNode(line, token, limit);
+  const url = `${line.baseUrl}${path}`;
+  const bytes = opts.body === undefined ? new Uint8Array() : new TextEncoder().encode(JSON.stringify(opts.body));
+  const signedBy = token ? await signRequest(token, method, targetOf(url), bytes) : undefined;
   let res: Response;
   try {
-    res = await line.fetch(`${line.baseUrl}${path}`, {
+    res = await line.fetch(url, {
       method,
       headers: {
         ...opts.headers,
-        ...(token && { authorization: `Bearer ${token}` }),
+        ...signedBy?.headers,
         ...(opts.body !== undefined && { "content-type": "application/json" }),
         ...(opts.accept && { accept: opts.accept }),
       },
-      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      body: opts.body === undefined ? undefined : bytes,
       signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0],
     });
   } catch (e) {
@@ -179,8 +192,22 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
     if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
     throw errorFor(`couldn't reach the node at ${line.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
   }
-  if (res.ok && opts.raw) return res;
-  const text = await res.text();
+  const streams = (res.headers.get("content-type") ?? "").startsWith("text/event-stream");
+  if (res.ok && opts.raw && streams) {
+    if (token && signedBy && !(await answerIsTheNodes(token, res.status, res.headers, STREAM, signedBy.nonce))) {
+      await res.body?.cancel().catch(() => undefined);
+      throw notTheNodes(line, res.status, "");
+    }
+    if (signedBy) signedNonce.set(res, signedBy.nonce);
+    return res;
+  }
+  const body = new Uint8Array(await res.arrayBuffer());
+  const text = new TextDecoder().decode(body);
+  const verified = !token || !signedBy || (await answerIsTheNodes(token, res.status, res.headers, await bodyHash(body), signedBy.nonce));
+  // A success is used only when it is the node's. A refusal isn't signed when the node couldn't tell whose it was, and
+  // is never acted on: it is said as a failure either way.
+  if (res.ok && !verified) throw notTheNodes(line, res.status, text);
+  if (res.ok && opts.raw) return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
   let parsed: any = undefined;
   try {
     parsed = text ? JSON.parse(text) : undefined;
@@ -194,4 +221,12 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
     throw errorFor(why, res.status, code, parsed ?? text);
   }
   return parsed;
+}
+
+function notTheNodes(line: Line, status: number, text: string): UnbrowseError {
+  return errorFor(
+    `what answered at ${line.baseUrl || "this page's origin"} didn't sign its answer as the node this token is for does (status ${status}${text ? `: ${text.slice(0, 200)}` : ""}): nothing in it was used`,
+    0,
+    "unreachable",
+  );
 }

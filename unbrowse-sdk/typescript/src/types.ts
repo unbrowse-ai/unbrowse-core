@@ -332,7 +332,7 @@ export type ReportResult = {
   /** `sent` (to the relay, which files or counts the issue), `queued` (offline: the node sends it later),
    * `already_sent` (this problem was reported from this node today), `limited`, `off` (the owner turned reports off)
    * or `refused`. */
-  report: "sent" | "queued" | "already_sent" | "limited" | "off" | "refused";
+  report: "sent" | "queued" | "already_sent" | "limited" | "off" | "refused" | "waiting_for_owner";
   /** The GitHub issue, once known. */
   issue: string | null;
   /** Whether this report opened the issue. */

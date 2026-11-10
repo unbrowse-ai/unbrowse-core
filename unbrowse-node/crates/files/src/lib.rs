@@ -291,8 +291,18 @@ fn unasked_namings_dropped(mut contents: Value) -> Result<Value, String> {
     Ok(contents)
 }
 
+/// Settings version 3 keeps bearer tokens working for a node upgraded from a release before signed requests: its agents
+/// were set up to send their token as one (an MCP client's `Authorization` header), and turning that off under them
+/// would stop every one at once. The owner turns it off (`accept_bearer`); a new install starts with it off.
+fn bearer_kept_on_upgrade(mut contents: Value) -> Result<Value, String> {
+    let Some(fields) = contents.as_object_mut() else { return Err("settings is an object".into()) };
+    fields.entry("accept_bearer").or_insert(Value::Bool(true));
+    Ok(contents)
+}
+
 // The node's own records (`app/src/store.rs`).
-pub const SETTINGS: Format = Format { name: "settings", file: "settings.json", shape: Shape::Fields, steps: &[as_it_was, risky_defaults_off] };
+pub const SETTINGS: Format =
+    Format { name: "settings", file: "settings.json", shape: Shape::Fields, steps: &[as_it_was, risky_defaults_off, bearer_kept_on_upgrade] };
 pub const ROUTE: Format = fields("route", "routes/<id>.json");
 /// One line of the activity log: the log is appended to, never written over, so each line carries its version.
 pub const ACTIVITY: Format = fields("activity", "activity.jsonl (each line)");
@@ -586,10 +596,22 @@ mod tests {
     fn an_upgraded_node_starts_with_witness_duty_and_bounty_steps_off() {
         let old = json!({ "v": 1, "paused": false, "witness": true, "bounty_auto": true, "max_fetch_usdc": 0.5 });
         let read = SETTINGS.decode(old.to_string().as_bytes()).unwrap();
-        assert_eq!(read, json!({ "paused": false, "witness": false, "bounty_auto": false, "max_fetch_usdc": 0.5 }));
-        assert_eq!(SETTINGS.decode(br#"{"paused": true}"#).unwrap(), json!({ "paused": true }), "a setting a file never had stays unset");
+        assert_eq!(read, json!({ "paused": false, "witness": false, "bounty_auto": false, "max_fetch_usdc": 0.5, "accept_bearer": true }));
+        assert_eq!(SETTINGS.decode(br#"{"paused": true}"#).unwrap(), json!({ "paused": true, "accept_bearer": true }), "a setting a file never had stays unset");
         let chosen = SETTINGS.to_vec(&json!({ "witness": true, "bounty_auto": true })).unwrap();
         assert_eq!(SETTINGS.decode(&chosen).unwrap(), json!({ "witness": true, "bounty_auto": true }), "turned on again after the upgrade");
+    }
+
+    /// A node upgraded from before signed requests keeps taking bearer tokens, as its agents were set up to send them;
+    /// a file this build wrote keeps the owner's choice, and a new install's has it off.
+    #[test]
+    fn an_upgraded_node_keeps_bearer_tokens_until_its_owner_turns_them_off() {
+        let old = json!({ "v": 2, "paused": false });
+        assert_eq!(SETTINGS.decode(old.to_string().as_bytes()).unwrap(), json!({ "paused": false, "accept_bearer": true }));
+        let off = SETTINGS.to_vec(&json!({ "accept_bearer": false })).unwrap();
+        assert_eq!(SETTINGS.decode(&off).unwrap(), json!({ "accept_bearer": false }), "the owner's off stays off");
+        let fresh = SETTINGS.to_vec(&json!({ "paused": false })).unwrap();
+        assert_eq!(SETTINGS.decode(&fresh).unwrap(), json!({ "paused": false }), "a new install's file says nothing, and reads as off");
     }
 
     /// A release named on an agent's word before releases needed the owner's yes is dropped on upgrade; one a line

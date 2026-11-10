@@ -323,7 +323,7 @@ against the same `agent-api.json` ([unbrowse-sdk/README.md](../unbrowse-sdk/READ
 
 ## 5. The agent API and MCP tools
 
-On `127.0.0.1` only, each request with an agent's token as `Authorization: Bearer`. Each primitive is one entry in
+On `127.0.0.1` only, each request signed with an agent's token (`x-unbrowse-key`, `x-unbrowse-time`, `x-unbrowse-nonce`, `x-unbrowse-signature`: an HMAC-SHA256 keyed by the token over the method, the path with its query, the body's SHA-256, the time and the nonce; `unbrowse_core::signed`), the token never sent; the node signs its answer (`x-unbrowse-reply`). A plain `Authorization: Bearer` is taken only while the owner allows it (`unbrowse-node agent bearer on`). Each primitive is one entry in
 `PRIMITIVES` (`app/src/api.rs`); the HTTP route and the MCP tool are both made from it and run the same code, and
 [`agent-api.json`](../unbrowse-node/agent-api.json) is written from that list
 (`UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current`). The tests of `unb`

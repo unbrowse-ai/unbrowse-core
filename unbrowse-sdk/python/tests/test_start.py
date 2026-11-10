@@ -25,6 +25,8 @@ STUB = f"""#!{sys.executable}
 import json, os, signal, sys, threading, time
 from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, {str(Path(__file__).resolve().parent.parent / "src")!r})
+sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
+from signed_fixture import Signing
 from unbrowse._proof import node_proof, token_key
 from http.server import BaseHTTPRequestHandler, HTTPServer
 home = os.environ["UNBROWSE_HOME"]
@@ -40,7 +42,8 @@ if sys.argv[1:3] == ["agent", "token"]:
     print(os.environ["STUB_TOKEN"])
     sys.exit(0)
 log("started " + os.environ.get("UNBROWSE_BROWSER", ""))
-class H(BaseHTTPRequestHandler):
+class H(Signing, BaseHTTPRequestHandler):
+    TOKENS = staticmethod(lambda: [os.environ["STUB_TOKEN"]])
     def do_GET(self):
         if self.path.startswith("/v1/node/proof"):
             q = parse_qs(urlparse(self.path).query)

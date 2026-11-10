@@ -29,6 +29,10 @@ sys.path.insert(0, str(SDK))
 
 from unbrowse._proof import node_proof, token_key  # noqa: E402
 
+# The node's signed door, as the SDK's own fake nodes have it.
+sys.path.insert(0, str(REPO / "unbrowse-sdk" / "python" / "tests"))
+from signed_fixture import Signing  # noqa: E402
+
 
 def load_plugin():
     """Import the plugin the way Hermes does: as hermes_plugins.<name>, so its relative imports resolve."""
@@ -80,7 +84,9 @@ def answer(method, path, headers, body):
     return 404, {"error": "no such route"}
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(Signing, BaseHTTPRequestHandler):
+    TOKENS = staticmethod(lambda: [TOKEN])
+
     def _handle(self):
         u = urlparse(self.path)
         n = int(self.headers.get("content-length") or 0)
