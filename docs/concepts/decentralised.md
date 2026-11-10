@@ -1,9 +1,8 @@
 # Decentralised from launch
 
-In the papers Unbrowse has no central server on the path. Nodes find each other and pay each other directly; a
+In the design Unbrowse has no central server on the path. Nodes find each other and pay each other directly; a
 contract on a public chain keeps the ledger; the contracts have no owner and no admin key, and nobody can change a
-split after deployment (spec R10.3). This page says how that holds together, and where the code still has a party in
-the middle.
+split after deployment (spec R10.3). This page says how that holds together, and where the code still differs.
 
 ## Finding each other
 
@@ -25,6 +24,14 @@ by **on-chain identity** (ERC-8004), not by address: a peer enters a routing tab
 ID under the identity it names, and its position in the table starts with bits fixed by that identity's registration
 (R7.25, R7.26). Crowding one site's key with fake peers then costs a paid registration per peer. A peer that can't be
 admitted may still ask questions, rate-limited, but never enters a routing table and its records are dropped.
+
+## Where each rule lives
+
+Rules that move money or stake live on chain, in Settlement and the route-coin contracts: a modified client can't pay
+itself a higher split or fake a check, because the contracts verify voucher signatures and Merkle proofs themselves.
+Rules that pick routes live in the client. Each client picks in proportion to rank, read from each route coin's price
+and the stake its users hold. A client that ranks otherwise, such as an old one that picks by pass rate, only picks
+differently for its own owner (`rank.pick`; rule names are the current spec's, `protocol/spec/` in unbrowse-papers).
 
 ## Changing a network nobody controls
 
@@ -58,31 +65,38 @@ That is said plainly, not called solved.
 - The version gate and signed updates: `app/src/update.rs` (`verify`, `network_minimum`, `below_minimum`), with the
   minimum in `unbrowse-node/MIN_VERSION` ([NETWORK.md §2](../NETWORK.md#2-who-counts-admission),
   [OPERATIONS.md §2](../OPERATIONS.md#2-cutting-a-release)).
-- Settlement has no upgrade path and no function that moves a deposit, bond or earnings except to its owner
-  (`unbrowse-settlement/src/lean/LeanSettlement.sol`; the [contracts reference](../../unbrowse-settlement/README.md)).
+- Settlement has no upgrade path, no owner and no admin, and no function that moves a deposit, bond or earnings except
+  to its owner (`unbrowse-settlement/src/lean/LeanSettlement.sol`; the
+  [contracts reference](../../unbrowse-settlement/README.md)). The UNB/USDC pool is fixed at construction (`pool` is
+  immutable).
+- Domains proven without an admin: a DNSSEC proof (`Domains.claimEscrow`) or HTTP witnesses drawn on chain
+  (`requestDomain`, `draw`, `recheck` in `unbrowse-settlement/src/lean/Domains.sol`).
+- Arc testnet's contracts are deployed and recorded in `unbrowse-node/app/networks/arc-testnet.json`.
 - Arc as the chain: the networks the node knows are in `app/src/arc.rs` and `app/networks/*.json`; fees are Arc's own
   USDC ([ARCHITECTURE.md §8](../ARCHITECTURE.md#8-on-chain-the-money)).
 
-**Differs from the papers.**
+**Differs from the design.**
 
-- **Two privileged roles in the contract.** The admin, the deployer, binds each domain to the wallet its escrow pays
-  (`bindDomain`), on every deployment, live ones included; DNSSEC proofs are meant to replace it (R4.14). The platform
-  address may replace the UNB/USDC pool every swap goes through (`setPool`), though only with a pool of the same two
-  tokens, and the contract never leaves a balance approved to it. The spec allows neither (R1.10, R10.3).
+- **The contracts on chain are the earlier economy's.** Settlement, `RouteStakes.sol`, `RoutePool.sol`, `FraudCourt.sol`
+  and `Bounties.sol` hold the five-way split (55/30/5/5/5), the entry bond and the route pool; there are no route-coin
+  contracts. Route coins are specified and modelled
+  ([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)), not built, and in the design
+  they ship as a new deployment that nodes move to by choice (R10.14). See
+  [Payments and UNB](payments-and-unb.md#in-the-code-today).
+- **A witness pledges route stake.** An HTTP witness enlists with its own counted stake on routes (`Domains.enlist`),
+  which is the earlier economy's stake. In the design what backs a pledge is open.
 - **Rate limits are partial.** Bodies are rate-limited per peer (`crates/net/src/body.rs`, `BODY_RATE`), and listings
   answers share 16 slots across all peers (`node.rs`, `MAX_ANSWERING`). Kademlia's own `GET_PROVIDERS` is not limited
   per peer, which R7.18 and R7.26 ask for ([NETWORK.md §13](../NETWORK.md#13-not-built-yet)).
 - **A build from source defaults to a devnet.** It runs its own local Anvil chain, forking Arc testnet so the real
   identity registry is there (`app/src/build_config.rs`); a release runs on Arc testnet unless its variable names
-  another (`UNBROWSE_DEFAULT_CHAIN`, [OPERATIONS.md §1](../OPERATIONS.md#1-build-time-flags)). A devnet's admin is that
-  node's own key.
+  another (`UNBROWSE_DEFAULT_CHAIN`, [OPERATIONS.md §1](../OPERATIONS.md#1-build-time-flags)).
 
 **Not built yet.**
 
-- **Nothing is deployed on Arc testnet or mainnet.** Both network files say `"deployment": null`
-  (`unbrowse-node/app/networks/arc-testnet.json`, `arc-mainnet.json`), so the shared ledger the papers describe doesn't
-  exist yet.
-- DNSSEC domain proofs, and the closed pilot and token gates of spec §11, which are launch steps, not code.
+- **Nothing is deployed on Arc mainnet.** Its network file says `"deployment": null`
+  (`unbrowse-node/app/networks/arc-mainnet.json`).
+- The closed pilot and the gates of spec chapter 11, which are launch steps, not code.
 - A real position anchor on a devnet that forks nothing, and receipts sent between machines (they go over HTTP through
   a folder on one machine; [NETWORK.md §13](../NETWORK.md#13-not-built-yet)).
 

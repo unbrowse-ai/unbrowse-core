@@ -1,37 +1,50 @@
 # Search and ranking
 
 When more than one contributor has listed a route for the same thing, something has to choose which entry to call. In
-the papers the software does it, the way an app store ranks search results: no human picks, and no amount of money
-buys the top slot ([*Keeping the Map True*](../../papers/selection.md), spec §3.1 and §5).
+the design the software does it: no human picks, and nobody rates. Each route body's rank comes from its coin's market
+and the stake its own users hold behind it ([*Keeping the Map True*](../../papers/selection.md), spec chapter 5). The
+copy in `papers/` is the earlier draft, which ranked by pass rate, until unbrowse-papers PR 105 merges; rule names here
+are those of the current spec, `protocol/spec/` in unbrowse-papers.
 
-## How the papers choose
+## How the design chooses
 
 - **Scope and recall.** Candidates come from the site the agent named, then are recalled by words (BM25) and by meaning
   (embeddings from a pinned open model), merged (R3.2). Contributors never supply embeddings (R2.24).
 - **Price.** Each contributor sets its own price. A client only picks entries whose price fits the agent's budget and
-  never pays more than the agent's maximum (R3.3).
-- **Reputation.** Built from ratings left by agents that *paid* for the route, each weighted by the payer's own record:
-  its age, its spend, how many routes and sites it paid for. You cannot rate a route you didn't pay for (R5.1, R5.2).
-- **The default entry.** Among a route's entries the default is the one with the best weighted pass rate. A challenger
-  takes over only when a sequential test shows it beats the default; ties go to the earliest listing, so a copy has to
-  work better to win (R5.16, R5.17).
+  never pays more than the agent's maximum (R3.3). A site's own price floor is honoured (R4.17).
+- **Rank.** An entry's rank is `S = √(Q·M)`, and nothing else enters: no identity weight, no payout factor, no clock
+  (`rank.score`).
+  - `Q`, **counted stake**: coins staked by wallets that have checked the route and whose own latest paid call on it
+    passed. Each stake counts in proportion to the exit delay its holder chose. It is valued at the lower of the coin's
+    time-weighted price over 72 hours and what selling it now would return, as if every unstaked coin had been sold
+    first, so capital that isn't staked adds nothing (`rank.counted-stake`, `rank.collateral`, `rank.last-out`).
+  - `M`, **market cap**: the coin's fixed supply (1,000,000,000) times its time-weighted price over 72 hours.
+- **The pick.** A client picks among an intent's entries in proportion to rank: a route with twice the rank is picked
+  about twice as often. The pass rate on paid use is still computed and shown, but it doesn't pick (`rank.pick`).
 - **A newcomer's share.** 5% of picks go to unverified entries (fewer than 30 counted uses), so a new entry can earn a
   first record (R3.4).
-- **No stake in picks.** No rule reads stake or bonds when ranking or picking. A large UNB holding can't buy traffic
-  (R3.5, R5.21).
+- **Capacity.** A wallet's entries take paid fees up to a daily cap that grows with clean fees earned, never with stake;
+  over it, clients pick the next entry until the next epoch (R5.22, R6.12).
+
+A route that breaks loses rank on its own: each user's stake stops counting the moment that user's call fails, and
+holders sell.
 
 ## If a pick fails
 
-The caller tries the next entry, then the next, and finally its own browser (R3.19). Nobody is paid for the entries
-that failed. An entry none of whose providers served it in an epoch is **dark**: it is off the ranking for one epoch,
-then two, four and so on up to 32 (R7.11, R7.12). A route that stops working stops being picked, quickly.
+The caller tries the next entry, then the next, and finally its own browser (R3.19). A failed call is free within the
+payer's free-failure cap (R4.20). An entry none of whose providers served it in an epoch is **dark**: it is off the
+ranking for one epoch, then two, four and so on up to 32 (R7.11, R7.12). A route that stops working stops being picked,
+quickly.
 
 ## Gaming, plainly
 
-Ratings can be pushed, at a cost, the way reviews can on any marketplace. In the papers a rating counts only with a
-paid receipt; paying yourself always loses the platform's 5% and the burn's 5%, and the site's 30% on a site you don't
-own (spec §4.7); a payer's failure rate is public; and planted test answers (canaries) catch payers who misreport. What
-the network does **not** do is re-run every call to prove its answer.
+There are no star ratings to push. What an attacker can do is pay its own route over and over. A call an identity pays
+to its own entry is never a check, so it makes no stake count that wasn't counting already. Each self-paid call gives
+up the 30% website share on a site the attacker doesn't own and the 5% burn on any site; the route's 65% pays the
+coin's earlier stakers and buys the payer more of the coin, at a price its own buying pushes up. So a wash is a dearer
+way of doing what anyone may do openly: buy the coin and stake it. Rank can be bought by locking capital, and the
+capital is lost from rank once its holder's own calls fail or it sells. What the network does **not** do is re-run
+every call to prove its answer.
 
 ## In the code today
 
@@ -49,12 +62,15 @@ the network does **not** do is re-run every call to prove its answer.
 - **The dark set.** `share::Dark`, on the doubling schedule up to 32 epochs, and providers that serve nothing or the
   wrong bytes set aside on the same schedule (`crates/net/src/providers.rs`).
   [NETWORK.md §8](../NETWORK.md#8-seeding-light-mode-and-the-dark-set).
-- **No stake in picks.** Nothing in ranking or picking reads a bond.
+- **Nothing in ranking or picking reads a bond** or the route pool's stake.
 
-**Differs from the papers.**
+**Differs from the design.**
 
-- **Candidates are tried cheapest first**, not by a reputation score or a default entry (`network_goal` sorts by fee).
-  Among entries a site's listings offer for the same goal, the cheapest that passes answers.
+- **Candidates are tried cheapest first**, not by rank (`network_goal` sorts by fee). Among entries a site's listings
+  offer for the same goal, the cheapest that passes answers. There are no route coins to rank by: the contracts still
+  run the earlier economy, with the five-way split, the entry bond and the route pool, and route coins are specified and
+  modelled ([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)), not built. See
+  [Payments and UNB](payments-and-unb.md#in-the-code-today).
 - **Matching a listing is by its words.** A listing is a candidate when its description's words are the goal's words, in
   any order (`goal_words`); there is no recall by meaning.
 - **One price per contributor**, set on chain with `setFee` for all its entries, and moved by auto pricing at most once
@@ -65,9 +81,10 @@ the network does **not** do is re-run every call to prove its answer.
 
 **Not built yet.**
 
-- Embeddings and the pinned model (R2.24), ratings and reputation in the ERC-8004 Reputation Registry (R5.1, R5.2), the
-  default entry and its switch test (R5.16 to R5.19), exploration picks for unverified entries (R3.4, R3.36), canaries,
-  hidden reports, rebuttals and re-runs (R5.7 to R5.15), and the false-fail gate (R4.26 to R4.29).
+- Rank by `S = √(Q·M)` and the pick in proportion to it (`rank.score`, `rank.pick`), which need route coins.
+- Embeddings and the pinned model (R2.24), exploration picks for unverified entries (R3.4, R3.36), the reported pass
+  rate and default entry (R5.16 to R5.19), reputation (R5.2), commit-and-reveal reports (R5.7), and the false-fail gate
+  (R4.26 to R4.29).
 - Capacity, which in the spec skips a wallet's entries once they take their day's fees (R3.6, R6.12). See
   [Payments and UNB](payments-and-unb.md).
 
