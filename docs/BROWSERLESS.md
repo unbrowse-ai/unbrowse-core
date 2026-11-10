@@ -197,9 +197,10 @@ that are not are the rendering pipeline (layout, GPU, audio, timing) and behavio
    `export`/`import` syntax error) and evaluated as a module with `vm.SourceTextModule`, its dependencies linked
    through the same line. A script the page's code creates is a **harness node**, not a DOM node: `append` runs it
    over the same line in the page's context, so a bundle's own loader (`createElement('script')`, `src`, `onload`)
-   works and the runtime registers the chunk in its own realm. happy-dom, when configured (`UNBROWSE_DOM_MODULE`),
-   is the DOM only and never a second loader; its own fetch would fire `error` on the node and webpack would reject
-   the chunk before the harness's load landed. Gate: `a_chunk_loaded_lazily_is_fetched_and_run`,
+   works and the runtime registers the chunk in its own realm. There is no real-DOM mode (`UNBROWSE_DOM_MODULE` is
+   gone): a DOM module such as happy-dom is the runtime's own code, its every object leads back to the process, and
+   the page's realm must hold none (`sandbox.rs::a_page_cannot_reach_the_host_process_through_a_constructor_chain`).
+   A framework page that needs a real DOM goes to the browser. Gate: `a_chunk_loaded_lazily_is_fetched_and_run`,
    `an_es_module_chunk_is_evaluated_as_a_module`.
 2. **A worker in the sandbox.** *Built*: `new Worker(url)` fetches the worker script over the same line, runs it in
    its own context (no DOM, its own messages, the page's `fetch`), and the calls it makes join the page's signed map;

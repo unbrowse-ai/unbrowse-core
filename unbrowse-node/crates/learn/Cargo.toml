@@ -34,6 +34,10 @@ scraper = "0.20"
 # The bundled roots the test CA is added to (feature `test-roots` only).
 webpki-root-certs = { version = "1.0.11", optional = true }
 
+# The page sandbox holds its child to CPU, core and file-size limits, reads its memory, and on Linux takes its network.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 webpki-roots = "1.0.11"
 webpki-root-certs = "1.0.11"
