@@ -104,14 +104,17 @@ pub const Net = struct {
         var ubuf: [256]u8 = undefined;
         var out: std.Io.Writer.Allocating = .init(n.gpa);
         defer out.deinit();
-        _ = n.client.fetch(.{
+        // A redirect is never followed: what answers on the node's port proves itself there, or not at all.
+        const res = n.client.fetch(.{
             .location = .{ .url = n.url(&ubuf, path) },
             .method = .GET,
+            .redirect_behavior = .unhandled,
             .response_writer = &out.writer,
         }) catch |e| return switch (e) {
             error.ConnectionRefused => .unreached,
             else => .no,
         };
+        if (res.status != .ok) return .no;
         const want = std.fmt.bytesToHex(nodeProof(token, port, &challenge), .lower);
         return if (answerHolds(n.gpa, out.written(), &want)) .yes else .no;
     }
@@ -164,7 +167,7 @@ pub const Net = struct {
         var ubuf: [256]u8 = undefined;
         const uri = std.Uri.parse(n.url(&ubuf, path)) catch return error.Failed;
         var s: Signed = undefined;
-        s.init(n.io, token, @tagName(method), path, body orelse "", std.Io.Clock.real.now(n.io).toSeconds());
+        s.init(n.io, token, @tagName(method), n.port.load(.acquire), path, body orelse "", std.Io.Clock.real.now(n.io).toSeconds());
         const headers = s.headers();
         var req = n.client.request(method, uri, .{
             .keep_alive = false,
@@ -291,7 +294,7 @@ pub const Net = struct {
         };
         const uri = try std.Uri.parse(n.url(&ubuf, "/owner/events"));
         var s: Signed = undefined;
-        s.init(n.io, token, "GET", "/owner/events", "", std.Io.Clock.real.now(n.io).toSeconds());
+        s.init(n.io, token, "GET", n.port.load(.acquire), "/owner/events", "", std.Io.Clock.real.now(n.io).toSeconds());
         const signed = s.headers();
         var req = try n.client.request(.GET, uri, .{
             .keep_alive = false,
@@ -356,7 +359,7 @@ pub const Net = struct {
 const Auth = union(enum) { ok: []const u8, no_token, unproven, unreached };
 
 /// A request signed with a token that never leaves the window (`unbrowse_core::signed`): the token named by its key,
-/// and an HMAC-SHA256 keyed by it over the method, the path with its query, the body's SHA-256, the time and a fresh
+/// and an HMAC-SHA256 keyed by it over the method, the host and port it is sent to, the path with its query, the body's SHA-256, the time and a fresh
 /// nonce. The node takes each nonce once.
 const Signed = struct {
     key: [64]u8,
@@ -365,13 +368,16 @@ const Signed = struct {
     nonce: [32]u8,
     sig: [64]u8,
 
-    fn init(s: *Signed, io: std.Io, token: []const u8, method: []const u8, target: []const u8, body: []const u8, now: i64) void {
+    /// Signed for the authority the window sends to (`url`): 127.0.0.1 at the node's port.
+    fn init(s: *Signed, io: std.Io, token: []const u8, method: []const u8, port: u16, target: []const u8, body: []const u8, now: i64) void {
         var raw: [16]u8 = undefined;
         io.randomSecure(&raw) catch io.random(&raw);
         s.nonce = std.fmt.bytesToHex(raw, .lower);
         s.key = std.fmt.bytesToHex(tokenKey(token), .lower);
         s.time_len = (std.fmt.bufPrint(&s.time, "{d}", .{now}) catch unreachable).len;
-        s.sig = requestMac(token, method, target, body, s.time[0..s.time_len], &s.nonce);
+        var ab: [32]u8 = undefined;
+        const authority = std.fmt.bufPrint(&ab, "127.0.0.1:{d}", .{port}) catch unreachable;
+        s.sig = requestMac(token, method, authority, target, body, s.time[0..s.time_len], &s.nonce);
     }
 
     fn headers(s: *const Signed) [4]std.http.Header {
@@ -403,10 +409,12 @@ pub fn bodyHash(body: []const u8) [64]u8 {
     return std.fmt.bytesToHex(out, .lower);
 }
 
-pub fn requestMac(token: []const u8, method: []const u8, target: []const u8, body: []const u8, time: []const u8, nonce: []const u8) [64]u8 {
+/// `authority` is the host and port the request goes to, `host:port` in lower case: signed for one, it verifies at no
+/// other (`unbrowse_core::signed::request_mac`).
+pub fn requestMac(token: []const u8, method: []const u8, authority: []const u8, target: []const u8, body: []const u8, time: []const u8, nonce: []const u8) [64]u8 {
     var up: [16]u8 = undefined;
     const m = std.ascii.upperString(up[0..@min(method.len, up.len)], method[0..@min(method.len, up.len)]);
-    return mac(token, &.{ "unbrowse/request/v1", m, target, &bodyHash(body), time, nonce });
+    return mac(token, &.{ "unbrowse/request/v2", m, authority, target, &bodyHash(body), time, nonce });
 }
 
 pub fn replyMac(token: []const u8, status: u16, hash: []const u8, nonce: []const u8) [64]u8 {
@@ -553,7 +561,7 @@ test "the window signs as the node checks, and takes only what the node signed" 
     // The node's own vectors (unbrowse_core::signed), worked out apart from this code.
     const t = "unb_000000000000000000000000000000000000000000000000";
     const n = "00112233445566778899aabbccddeeff";
-    try std.testing.expectEqualStrings("c53f2772abecdc66ce6f5a06a0daa76835cd07be70669fa447188b9e93472784", &requestMac(t, "post", "/v1/do?x=1", "{\"goal\":\"g\"}", "1700000000", n));
+    try std.testing.expectEqualStrings("cdcc36e12c9a4077bb5da315826c623c3c3ca50927b0c6bc4b795ba45c03b767", &requestMac(t, "post", "127.0.0.1:7788", "/v1/do?x=1", "{\"goal\":\"g\"}", "1700000000", n));
     try std.testing.expectEqualStrings("e10b3b799411ad8e80d1811eabe612c092eabc800287749a5f2afbb03b3cb35d", &replyMac(t, 200, &bodyHash("{}"), n));
     const ev = eventMac(t, n, 0, "walk", "{}");
     try std.testing.expectEqualStrings("b6f79d64e0d4bfc35cb04732c0d84ede9d24e945ea2af522a67f11b15128b3fa", &ev);
@@ -565,4 +573,97 @@ test "the window signs as the node checks, and takes only what the node signed" 
     try std.testing.expect(!eventHolds(t, n, 0, "walk", "{\"forged\":1}", good));
     try std.testing.expect(!eventHolds(t, n, 0, "walk", "{}", ""));
     try std.testing.expect(!eventHolds(t, n, 0, "walk", "{}", "0.zz"));
+}
+
+/// A fake node for the redirect test: it proves itself to `token` when `prove` (else redirects the proof too), and
+/// answers everything else with a 307 to `to`.
+const Redirector = struct {
+    server: *std.Io.net.Server,
+    to: u16,
+    port: u16,
+    prove: bool,
+    token: []const u8,
+
+    fn run(r: *const Redirector) void {
+        const io = std.testing.io;
+        var served: usize = 0;
+        while (served < 2) : (served += 1) {
+            const c = r.server.accept(io) catch return;
+            defer c.close(io);
+            var rb: [8192]u8 = undefined;
+            var reader = c.reader(io, &rb);
+            const first = (reader.interface.takeDelimiter('\n') catch return) orelse return;
+            const line = std.mem.trimEnd(u8, first, "\r");
+            while (true) {
+                const h = (reader.interface.takeDelimiter('\n') catch break) orelse break;
+                if (std.mem.trimEnd(u8, h, "\r").len == 0) break;
+            }
+            var wb: [512]u8 = undefined;
+            var w = c.writer(io, &wb);
+            if (r.prove and std.mem.indexOf(u8, line, "/v1/node/proof?challenge=") != null) {
+                const at = std.mem.indexOf(u8, line, "challenge=").? + "challenge=".len;
+                var challenge: [32]u8 = undefined;
+                _ = std.fmt.hexToBytes(&challenge, line[at .. at + 64]) catch return;
+                const proof = std.fmt.bytesToHex(nodeProof(r.token, r.port, &challenge), .lower);
+                w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{{\"agents\":[],\"owner\":\"{s}\"}}", .{ proof.len + 24, proof }) catch {};
+            } else {
+                w.interface.print("HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:{d}/owner/wallet_send\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", .{r.to}) catch {};
+            }
+            w.interface.flush() catch {};
+        }
+    }
+};
+
+test "the window never follows a redirect to another address" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var second = try any.listen(io, .{});
+    defer second.deinit(io);
+    const there = second.socket.address.getPort();
+    var heard = std.atomic.Value(bool).init(false);
+    const Listen = struct {
+        fn run(s: *std.Io.net.Server, h: *std.atomic.Value(bool)) void {
+            const c = s.accept(std.testing.io) catch return;
+            h.store(true, .release);
+            c.close(std.testing.io);
+        }
+    };
+    const listening = try std.Thread.spawn(.{}, Listen.run, .{ &second, &heard });
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".unbrowse");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".unbrowse/owner.token", .data = "the-owners-token" });
+    var hbuf: [256]u8 = undefined;
+    const home = try std.fmt.bufPrint(&hbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    for ([_]bool{ false, true }) |prove| {
+        var first = try any.listen(io, .{});
+        defer first.deinit(io);
+        const here = first.socket.address.getPort();
+        const r: Redirector = .{ .server = &first, .to = there, .port = here, .prove = prove, .token = "the-owners-token" };
+        const serving = try std.Thread.spawn(.{}, Redirector.run, .{&r});
+        var n: Net = undefined;
+        try n.init(gpa, io, home, ".");
+        defer n.client.deinit();
+        defer gpa.free(n.dir);
+        n.port.store(here, .release);
+        n.spawned_at.store(std.Io.Clock.real.now(io).toSeconds(), .release);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        // A redirected proof proves nothing; a redirected command is not the node's, and goes nowhere else.
+        const reply = n.get(arena.allocator(), "/owner/frame?walk=x");
+        try std.testing.expectEqual(@as(u16, 0), reply.status);
+        // Let the fake node's loop end.
+        if (std.Io.net.IpAddress.parse("127.0.0.1", here)) |a| {
+            if (a.connect(io, .{ .mode = .stream })) |c| c.close(io) else |_| {}
+        } else |_| {}
+        serving.join();
+    }
+    try std.testing.expect(!heard.load(.acquire));
+    if (std.Io.net.IpAddress.parse("127.0.0.1", there)) |a| {
+        if (a.connect(io, .{ .mode = .stream })) |c| c.close(io) else |_| {}
+    } else |_| {}
+    listening.join();
 }

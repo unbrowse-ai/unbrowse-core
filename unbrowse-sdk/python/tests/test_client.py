@@ -665,7 +665,7 @@ class SignedTest(unittest.TestCase):
 
         t = "unb_000000000000000000000000000000000000000000000000"
         n = "00112233445566778899aabbccddeeff"
-        self.assertEqual(request_mac(t, "post", "/v1/do?x=1", b'{"goal":"g"}', 1700000000, n), "c53f2772abecdc66ce6f5a06a0daa76835cd07be70669fa447188b9e93472784")
+        self.assertEqual(request_mac(t, "post", "127.0.0.1:7788", "/v1/do?x=1", b'{"goal":"g"}', 1700000000, n), "cdcc36e12c9a4077bb5da315826c623c3c3ca50927b0c6bc4b795ba45c03b767")
         self.assertEqual(reply_mac(t, 200, body_hash(b"{}"), n), "e10b3b799411ad8e80d1811eabe612c092eabc800287749a5f2afbb03b3cb35d")
         self.assertEqual(event_mac(t, n, 0, "walk", "{}"), "b6f79d64e0d4bfc35cb04732c0d84ede9d24e945ea2af522a67f11b15128b3fa")
 
@@ -741,3 +741,62 @@ class SignedTest(unittest.TestCase):
         with self.assertRaises(NodeConnectionError) as e:
             client.whoami()
         self.assertIn("nothing in it was used", str(e.exception))
+
+
+class RedirectTest(unittest.TestCase):
+    def test_a_redirect_never_carries_a_signed_request_to_another_address(self):
+        """A listener that relays the proof to the real node and answers the signed call with a redirect, or redirects the
+        proof itself, gets nothing sent on: the second address hears nothing."""
+        from unbrowse import UnbrowseError
+
+        heard = []
+
+        class Second(BaseHTTPRequestHandler):
+            def do_GET(self):
+                heard.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            do_POST = do_GET
+
+            def log_message(self, *a):
+                pass
+
+        second = ThreadingHTTPServer(("127.0.0.1", 0), Second)
+        threading.Thread(target=second.serve_forever, daemon=True).start()
+        self.addCleanup(second.server_close)
+        self.addCleanup(second.shutdown)
+        elsewhere = f"http://127.0.0.1:{second.server_address[1]}"
+        for status in (307, 308):
+            for what in ("call", "proof"):
+
+                class Relay(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        proof = proof_answer(self.path, self.server.server_address[1], agents=(TOKEN,))
+                        if proof is not None and what == "call":
+                            data = json.dumps(proof).encode()
+                            self.send_response(200)
+                            self.send_header("content-length", str(len(data)))
+                            self.end_headers()
+                            self.wfile.write(data)
+                            return
+                        self.send_response(status)
+                        self.send_header("location", f"{elsewhere}{self.path}")
+                        self.send_header("content-length", "0")
+                        self.end_headers()
+
+                    do_POST = do_GET
+
+                    def log_message(self, *a):
+                        pass
+
+                relay = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+                threading.Thread(target=relay.serve_forever, daemon=True).start()
+                try:
+                    client = UnbrowseNode(token=TOKEN, base_url=f"http://127.0.0.1:{relay.server_address[1]}")
+                    with self.assertRaises(UnbrowseError, msg=f"a {status} on the {what}"):
+                        client.do("buy the thing", inputs={"card": "4242"})
+                finally:
+                    relay.shutdown()
+                    relay.server_close()
+        self.assertEqual(heard, [], "the second address heard nothing")

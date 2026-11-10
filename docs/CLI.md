@@ -54,7 +54,7 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 | Command | What it does and prints |
 |---|---|
 | `agent new <name> [cap] [days]` | Makes an agent key derived from the root key, with a spending cap per epoch in USDC (default 5, `agent.key_cap`) and an expiry in days (default 30), and authorises it to pay on the chain (`authorizeAgent`, `chain::authorize`). Prints the key's setup once: the `claude mcp add … -- unb mcp` line (the `unb` beside the node, which signs each request with the token), and `export UNBROWSE_NODE=…` and `export UNBROWSE_AGENT_TOKEN=…` for any other agent or `unb`. If authorising fails it says the key works for free routes. The window's "New agent key" starts at 5 an epoch too |
-| `agent bearer [on \| off]` | Whether the node takes a token sent as a plain `Authorization: Bearer` header, from a client of a release before signed requests. Off for a new install; on for a node upgraded from one (its agents were set up to send one) until turned off. Turning it on asks the owner first |
+| `agent bearer [on \| off]` | Whether the node takes a token sent as a plain `Authorization: Bearer` header, from a client that doesn't sign its requests. Off on every node, new or upgraded; turning it on asks the owner first. A client refused for sending one hears what to do instead (`unbrowse connect`, `unb mcp`, the SDK or `unb`) |
 | `agent token [index]` | Prints the token of a live agent key, alone on its line: `index`, else the key the node made itself. For a program that starts the node and talks to it as that agent (the SDKs' `Unbrowse.start()`); exits 3 while the node hasn't made its first key yet. Reads the root key as `unb connect` does |
 | `agent cap <index> <usdc>` | Under Advanced: what an agent key may spend an epoch, above 0 (`agent_set_cap`). The key the node makes for itself starts at 5; the node keeps the owner's cap at every renewal and grants it on the chain at once. Needs the node running |
 
@@ -325,7 +325,7 @@ against the same `agent-api.json` ([unbrowse-sdk/README.md](../unbrowse-sdk/READ
 
 ## 5. The agent API and MCP tools
 
-On `127.0.0.1` only, each request signed with an agent's token (`x-unbrowse-key`, `x-unbrowse-time`, `x-unbrowse-nonce`, `x-unbrowse-signature`: an HMAC-SHA256 keyed by the token over the method, the path with its query, the body's SHA-256, the time and the nonce; `unbrowse_core::signed`), the token never sent; the node signs its answer (`x-unbrowse-reply`). A plain `Authorization: Bearer` is taken only while the owner allows it (`unbrowse-node agent bearer on`). Each primitive is one entry in
+On `127.0.0.1` only, each request signed with an agent's token (`x-unbrowse-key`, `x-unbrowse-time`, `x-unbrowse-nonce`, `x-unbrowse-signature`: an HMAC-SHA256 keyed by the token over the method, the host and port it is sent to, the path with its query, the body's SHA-256, the time and the nonce; `unbrowse_core::signed`), the token never sent; the node signs its answer (`x-unbrowse-reply`). A plain `Authorization: Bearer` is taken only while the owner allows it (`unbrowse-node agent bearer on`). Each primitive is one entry in
 `PRIMITIVES` (`app/src/api.rs`); the HTTP route and the MCP tool are both made from it and run the same code, and
 [`agent-api.json`](../unbrowse-node/agent-api.json) is written from that list
 (`UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current`). The tests of `unb`

@@ -591,7 +591,7 @@ def prove_node(base_url: str, token: str, timeout: Optional[float]) -> None:
     url = f"{base_url}/v1/node/proof?challenge={challenge.hex()}&key={token_key(token)}"
     wait = min(timeout, 30.0) if timeout else 30.0
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=wait) as res:
+        with _NO_REDIRECT.open(urllib.request.Request(url, method="GET"), timeout=wait) as res:
             answer = _json(res.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         answer = _json(e.read().decode("utf-8", "replace"))
@@ -607,6 +607,18 @@ def prove_node(base_url: str, token: str, timeout: Optional[float]) -> None:
         raise refused(f"what answers at {base_url} couldn't prove it is the node this token is for (or the node no longer holds the token)")
 
 
+class _Unfollowed(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect: a request to the node goes to its address and nowhere else, and an answer that points
+    elsewhere ends it (as the ``HTTPError`` it is)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+#: Every request to the node, the proof included, goes through this opener.
+_NO_REDIRECT = urllib.request.build_opener(_Unfollowed)
+
+
 def _send(base_url: str, token: Optional[str], method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float], raw: bool = False) -> Any:
     """One request to the node: the answer as JSON, or with ``raw`` the open response itself (a stream) or its bytes (a
     picture), which the caller closes. Without a token it goes as it is, for a proxy in front of the node that adds what
@@ -620,14 +632,12 @@ def _send(base_url: str, token: Optional[str], method: str, path: str, body: Opt
     headers: Dict[str, str] = {}
     nonce = ""
     if token:
-        parts = urllib.parse.urlsplit(url)
-        target = parts.path + (f"?{parts.query}" if parts.query else "")
-        headers, nonce = sign_request(token, method, target, data or b"")
+        headers, nonce = sign_request(token, method, url, data or b"")
     if data is not None:
         headers["content-type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        res = urllib.request.urlopen(req, timeout=timeout)
+        res = _NO_REDIRECT.open(req, timeout=timeout)
         streams = (res.headers.get("content-type") or "").startswith("text/event-stream")
         if raw and streams:
             if token and not answer_is_the_nodes(token, res.status, res.headers, STREAM, nonce):
@@ -639,6 +649,8 @@ def _send(base_url: str, token: Optional[str], method: str, path: str, body: Opt
             got = res.read()
             status, answer_headers = res.status, res.headers
     except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            raise error_for(f"what answered at {base_url} pointed elsewhere (status {e.code}): a request to the node is never sent on", 0, "unreachable") from None
         # A refusal is said as a failure whether or not it is the node's, and nothing in it is acted on.
         text = e.read().decode("utf-8", "replace")
         parsed = _json(text)

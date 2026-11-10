@@ -36,24 +36,93 @@ pub(crate) struct SignedBy {
 }
 
 /// What a client that sends its token as a bearer token hears while the owner hasn't allowed it.
-pub(crate) const BEARER_OFF: &str = "this node takes signed requests only, never a bearer token: a client of this release signs each request with its token (the SDKs, `unb`, the window, `unb mcp` for an MCP client). To let an older client send its token, the owner runs `unbrowse agent bearer on`.";
+pub(crate) const BEARER_OFF: &str = "this node takes signed requests only, never a bearer token, which whatever answers at its address could keep. An MCP client set up with an Authorization header (Claude Code from an earlier setup): run `unbrowse connect` on this machine to set it up again, or give it `unb mcp` to start, with UNBROWSE_AGENT_TOKEN in its environment. A script: use the Unbrowse SDK or `unb`, which sign each request. Only if a client can't be changed, the owner can let bearer tokens in with `unbrowse agent bearer on` (asked first).";
 
-/// The nonces taken, each with when it may be forgotten.
-fn nonces() -> &'static Mutex<HashMap<String, u64>> {
-    static N: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// The nonces a node's home has taken, each with when it may be forgotten, and how many lines its journal holds.
+#[derive(Default)]
+struct Taken {
+    held: HashMap<String, u64>,
+    lines: usize,
+}
+
+/// The nonces taken, by the node home that took them (a test runs many homes in one process; a node, one).
+fn nonces() -> &'static Mutex<HashMap<std::path::PathBuf, Taken>> {
+    static N: OnceLock<Mutex<HashMap<std::path::PathBuf, Taken>>> = OnceLock::new();
     N.get_or_init(Default::default)
 }
 
-/// Takes `nonce` for `key` once: false when it was taken already (a replay) or the node holds too many to be sure.
+/// Where a node keeps the nonces it took, so a restart doesn't forget them: a request captured before it, still inside
+/// its time window after it, is taken no more than once (`restore_nonces`). One line a nonce, `<until> <key>/<nonce>`.
+fn journal() -> std::path::PathBuf {
+    store::home().join("nonces-taken")
+}
+
+/// The journal rewritten with the nonces still held, once it holds this many more lines than that.
+const JOURNAL_SLACK: usize = 10_000;
+
+fn rewrite(path: &std::path::Path, held: &HashMap<String, u64>) -> std::io::Result<()> {
+    let text: String = held.iter().map(|(k, until)| format!("{until} {k}\n")).collect();
+    let fresh = path.with_extension("tmp");
+    unbrowse_files::private::write(&fresh, text.as_bytes())?;
+    std::fs::rename(&fresh, path)
+}
+
+/// Takes `nonce` for `key` once: false when it was taken already (a replay), the node holds too many to be sure, or it
+/// couldn't write the nonce down (a restart would then forget it).
 fn take_nonce(key: &str, nonce: &str, now: u64) -> bool {
-    let mut held = nonces().lock().unwrap_or_else(|e| e.into_inner());
-    if held.len() >= NONCES_HELD / 2 {
-        held.retain(|_, until| *until > now);
+    use std::io::Write;
+    let path = journal();
+    let mut all = nonces().lock().unwrap_or_else(|e| e.into_inner());
+    let taken = all.entry(store::home()).or_default();
+    if taken.held.len() >= NONCES_HELD / 2 {
+        taken.held.retain(|_, until| *until > now);
     }
-    if held.len() >= NONCES_HELD {
+    if taken.held.len() >= NONCES_HELD {
         return false;
     }
-    held.insert(format!("{key}/{nonce}"), now + 2 * signed::WINDOW_SECS).is_none()
+    let id = format!("{key}/{nonce}");
+    if taken.held.contains_key(&id) {
+        return false;
+    }
+    let until = now + 2 * signed::WINDOW_SECS;
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let written = open.open(&path).and_then(|mut f| f.write_all(format!("{until} {id}\n").as_bytes()));
+    if written.is_err() {
+        return false;
+    }
+    taken.held.insert(id, until);
+    taken.lines += 1;
+    if taken.lines > taken.held.len() + JOURNAL_SLACK {
+        taken.held.retain(|_, u| *u > now);
+        if rewrite(&path, &taken.held).is_ok() {
+            taken.lines = taken.held.len();
+        }
+    }
+    true
+}
+
+/// Reads back the nonces this node's home took before it started, those still inside their window, so a request seen
+/// before a restart is not taken after it. Run once, as the node starts serving.
+pub(super) fn restore_nonces() {
+    let path = journal();
+    let now = store::now();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut all = nonces().lock().unwrap_or_else(|e| e.into_inner());
+    let taken = all.entry(store::home()).or_default();
+    for line in text.lines() {
+        if let Some((until, id)) = line.split_once(' ') {
+            if let Ok(until) = until.parse::<u64>() {
+                if until > now {
+                    taken.held.insert(id.to_string(), until);
+                }
+            }
+        }
+    }
+    let _ = rewrite(&path, &taken.held);
+    taken.lines = taken.held.len();
 }
 
 /// The token whose key is `key` (hex): the owner's, or a live agent's. `Err` when the node can't yet tell (locked).
@@ -113,13 +182,17 @@ pub(super) async fn signed_door(State(door): State<Door>, req: Request, next: Ne
         Err((status, why)) => return refuse(status, &why).into_response(),
     };
     let method = req.method().as_str().to_string();
+    // The authority the client signed for is the one it sent its request to: the Host this listener answers to, which
+    // `own_host_only` has held to its own loopback address and port before any route. A request signed for any other
+    // authority (the address a redirect or a relay first took it to) doesn't verify here.
+    let authority = header(&req, axum::http::header::HOST.as_str()).unwrap_or_default().to_ascii_lowercase();
     let target = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| req.uri().path().to_string());
     let (mut parts, body) = req.into_parts();
     let Ok(body) = axum::body::to_bytes(body, BODY_LIMIT).await else {
         return refuse(StatusCode::PAYLOAD_TOO_LARGE, "the request's body is too large").into_response();
     };
-    if !signed::matches(&signed::request_mac(&token, &method, &target, &body, time, &nonce), &sig) {
-        return unauthorized("the request's signature doesn't match it: sign the method, the path with its query, the body, the time and the nonce with your token");
+    if !signed::matches(&signed::request_mac(&token, &method, &authority, &target, &body, time, &nonce), &sig) {
+        return unauthorized("the request's signature doesn't match it: sign the method, the node's host and port, the path with its query, the body, the time and the nonce with your token");
     }
     if !take_nonce(&key, &nonce, now) {
         return unauthorized("this request was sent already: each signed request is taken once");
@@ -189,6 +262,7 @@ mod tests {
             share: crate::share::Share::default(),
         });
         let owner = "the-owners-token-0123456789abcdef".to_string();
+        AUTHORITY.with(|a| *a.borrow_mut() = format!("127.0.0.1:{port}"));
         tokio::spawn(super::super::serve(node.clone(), port, owner.clone()));
         for _ in 0..200 {
             if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
@@ -202,11 +276,20 @@ mod tests {
     /// A request signed with `token`, as a client of this release sends it: its headers, and the nonce its answer is
     /// signed over.
     fn signed_request(token: &str, method: &str, target: &str, body: &[u8]) -> (Vec<(&'static str, String)>, String) {
+        signed_for(token, method, &AUTHORITY.with(|a| a.borrow().clone()), target, body)
+    }
+
+    thread_local! {
+        /// The authority the test's node listens at, which a client signs for.
+        static AUTHORITY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+
+    fn signed_for(token: &str, method: &str, authority: &str, target: &str, body: &[u8]) -> (Vec<(&'static str, String)>, String) {
         let mut n = [0u8; 16];
         getrandom::fill(&mut n).unwrap();
         let nonce = hex::encode(n);
         let time = store::now();
-        let sig = hex::encode(signed::request_mac(token, method, target, body, time, &nonce));
+        let sig = hex::encode(signed::request_mac(token, method, authority, target, body, time, &nonce));
         let key = hex::encode(unbrowse_core::token_key(token));
         (vec![(signed::KEY, key), (signed::TIME, time.to_string()), (signed::NONCE, nonce.clone()), (signed::SIGNATURE, sig)], nonce)
     }
@@ -268,7 +351,8 @@ mod tests {
         let bearer = || vec![("authorization", format!("Bearer {token}"))];
         let refused = send(port, reqwest::Method::GET, "/v1/whoami", &bearer(), vec![]).await;
         assert_eq!(refused.status(), 401);
-        assert!(refused.text().await.unwrap().contains("signed requests only"));
+        let said = refused.text().await.unwrap();
+        assert!(said.contains("signed requests only") && said.contains("unbrowse connect") && said.contains("unb mcp"), "an old client hears what to do: {said}");
         store::save_settings(&store::Settings { accept_bearer: true, ..store::load_settings() }).unwrap();
         assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &bearer(), vec![]).await.status(), 200);
         // The owner's command, signed with the owner's token.
@@ -306,7 +390,7 @@ mod tests {
         let ask = |port: u16| {
             let token = token.clone();
             tokio::task::spawn_blocking(move || {
-                crate::signed_client::send(&reqwest::blocking::Client::new(), reqwest::Method::GET, &format!("http://127.0.0.1:{port}/v1/whoami"), &token, None, &[], None).map(|a| a.status)
+                crate::signed_client::send(reqwest::Method::GET, &format!("http://127.0.0.1:{port}/v1/whoami"), &token, None, &[], None).map(|a| a.status)
             })
         };
         assert_eq!(ask(port).await.unwrap().unwrap(), 200);
@@ -314,6 +398,68 @@ mod tests {
             Err(crate::signed_client::Failed::NotTheNodes(why)) => assert!(why.contains("nothing in it was used"), "{why}"),
             other => panic!("an impostor's answer was taken: {:?}", other.map_err(|e| e.to_string())),
         }
+    }
+
+    /// A listener that answers a signed request with a redirect gets the exchange ended: the CLI and `unb` follow no
+    /// redirect, so the request, its body and its signature reach no second address.
+    #[tokio::test]
+    async fn a_redirect_never_carries_a_signed_request_elsewhere() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = second.local_addr().unwrap().port();
+        let heard = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h = heard.clone();
+        tokio::spawn(async move {
+            while let Ok((_c, _)) = second.accept().await {
+                h.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let here = first.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = first.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf).await;
+                let _ = c.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:{there}/v1/do\r\ncontent-length: 0\r\n\r\n").as_bytes()).await;
+            }
+        });
+        let got = tokio::task::spawn_blocking(move || {
+            crate::signed_client::send(reqwest::Method::POST, &format!("http://127.0.0.1:{here}/v1/do"), "unb_tok", Some(br#"{"goal":"secret inputs"}"#), &[], None).map(|a| a.status)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(got, Err(crate::signed_client::Failed::NotTheNodes(ref why)) if why.contains("pointed elsewhere")), "{:?}", got.map_err(|e| e.to_string()));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!heard.load(std::sync::atomic::Ordering::SeqCst), "the second address heard nothing");
+    }
+
+    /// The node writes down each nonce it takes, and a node starting reads them back: a request captured before a
+    /// restart and sent again inside its time window after it is refused, as it was before the restart.
+    #[tokio::test]
+    async fn a_request_seen_before_a_restart_is_not_taken_after_it() {
+        let (_node, port, token, _) = a_node().await;
+        let (headers, _) = signed_request(&token, "GET", "/v1/whoami", b"");
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &headers, vec![]).await.status(), 200);
+        // A restart: the process forgets what it held, and the node that starts reads its home's journal.
+        nonces().lock().unwrap().remove(&store::home());
+        restore_nonces();
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &headers, vec![]).await.status(), 401, "taken once, restart or not");
+        // A fresh request still goes.
+        let (fresh, _) = signed_request(&token, "GET", "/v1/whoami", b"");
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &fresh, vec![]).await.status(), 200);
+    }
+
+    /// A request is signed for the host and port the client believes it is talking to. Signed for another authority
+    /// (where a redirect or a relay first took it), it doesn't verify at the node, whatever Host it is sent on with.
+    #[tokio::test]
+    async fn a_request_signed_for_another_authority_verifies_nowhere_else() {
+        let (_node, port, token, _) = a_node().await;
+        let (elsewhere, _) = signed_for(&token, "GET", &format!("127.0.0.1:{}", port + 1), "/v1/whoami", b"");
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &elsewhere, vec![]).await.status(), 401);
+        let (named, _) = signed_for(&token, "GET", &format!("localhost:{port}"), "/v1/whoami", b"");
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &named, vec![]).await.status(), 401, "signed for localhost, sent to 127.0.0.1");
+        let (here, _) = signed_request(&token, "GET", "/v1/whoami", b"");
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &here, vec![]).await.status(), 200);
     }
 
     /// Each event the owner's stream sends carries its place and the node's signature over it, so none can be added,
@@ -347,6 +493,7 @@ mod tests {
     /// A nonce is taken once: the same request sent again is refused, another nonce is taken.
     #[test]
     fn a_nonce_is_taken_once() {
+        let _home = store::scratch_home("nonce-once");
         let now = 1_000;
         let n = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
         assert!(take_nonce("k", n, now));

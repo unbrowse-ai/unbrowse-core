@@ -58,12 +58,12 @@ fn main() -> ExitCode {
         eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--intent <intent id> | --bounty <id> --report <id>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
-    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
+    let http = signed_client::plain(std::time::Duration::from_secs(330));
     if let Err(e) = proven(&http, &base, &token) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    match ask(&http, &base, &token, req) {
+    match ask(&base, &token, req) {
         Ok(v) => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             if v.get("error").is_some() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
@@ -76,7 +76,7 @@ fn main() -> ExitCode {
 }
 
 /// One request to the node, signed with `token`, and the node's signed answer as JSON.
-fn ask(http: &reqwest::blocking::Client, base: &str, token: &str, req: Req) -> Result<Value, String> {
+fn ask(base: &str, token: &str, req: Req) -> Result<Value, String> {
     let (method, url, body) = match req {
         Req::Get(path, None) => (reqwest::Method::GET, format!("{base}{path}"), None),
         Req::Get(path, Some(q)) => {
@@ -86,7 +86,7 @@ fn ask(http: &reqwest::blocking::Client, base: &str, token: &str, req: Req) -> R
         }
         Req::Post(path, body) => (reqwest::Method::POST, format!("{base}{path}"), Some(serde_json::to_vec(&body).map_err(|e| e.to_string())?)),
     };
-    let answer = signed_client::send(http, method, &url, token, body.as_deref(), &[], None).map_err(|e| match e {
+    let answer = signed_client::send(method, &url, token, body.as_deref(), &[], None).map_err(|e| match e {
         signed_client::Failed::Send(e) => format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?"),
         signed_client::Failed::NotTheNodes(why) => why,
     })?;
@@ -101,7 +101,7 @@ fn ask(http: &reqwest::blocking::Client, base: &str, token: &str, req: Req) -> R
 fn mcp(base: &str, token: &str) -> ExitCode {
     use std::io::{BufRead, Write};
     use std::sync::{Arc, Mutex};
-    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
+    let http = signed_client::plain(std::time::Duration::from_secs(330));
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let session: Arc<Mutex<Option<String>>> = Arc::default();
     let mut running = Vec::new();
@@ -155,7 +155,7 @@ fn mcp_one(http: &reqwest::blocking::Client, base: &str, token: &str, message: &
     let body = serde_json::to_vec(message).ok()?;
     let held = session.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let extra: Vec<(&str, &str)> = held.as_deref().map(|s| vec![("mcp-session-id", s)]).unwrap_or_default();
-    let answer = match signed_client::send(http, reqwest::Method::POST, &format!("{base}/mcp"), token, Some(&body), &extra, None) {
+    let answer = match signed_client::send(reqwest::Method::POST, &format!("{base}/mcp"), token, Some(&body), &extra, None) {
         Ok(a) => a,
         Err(signed_client::Failed::Send(e)) => return refuse(format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?")),
         Err(signed_client::Failed::NotTheNodes(why)) => return refuse(why),
@@ -362,7 +362,7 @@ fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<Strin
 /// it to make its first key, so `npm i -g unbrowse && unbrowse connect` works on a fresh machine.
 fn connect(base: &str, index: Option<u32>) -> ExitCode {
     let program = node_program();
-    let probe = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(2)).build().expect("client");
+    let probe = signed_client::plain(std::time::Duration::from_secs(2));
     let started = !answers(&probe, base);
     if started {
         eprintln!("starting the Unbrowse node ({})...", program.display());
@@ -386,13 +386,13 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let http = reqwest::blocking::Client::new();
+    let http = signed_client::plain(std::time::Duration::from_secs(330));
     if let Err(e) = proven(&http, base, &token) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
     let which = index.map(|i| format!("agent {i}")).unwrap_or_else(|| "your first agent".into());
-    match ask(&http, base, &token, Req::Get("/v1/whoami".into(), None)) {
+    match ask(base, &token, Req::Get("/v1/whoami".into(), None)) {
         Ok(v) if v.get("error").is_none() => eprintln!("{which} is live on the node: {}", v.get("agent").and_then(Value::as_str).unwrap_or("unnamed")),
         Ok(_) => {
             eprintln!("{which} isn't live on the node. The node makes your first agent itself; for another one, or one you removed, add an agent in the Unbrowse app (Money, Agents), then run this again.");

@@ -14,8 +14,9 @@ Any agent that speaks MCP or HTTP can use the node. It needs a running node and 
 | `http://127.0.0.1:7788/v1/*` | the same primitives as HTTP |
 
 Each request is signed with the agent's token, and the token itself never goes over the wire: the request names the
-token by its key (`x-unbrowse-key`) and carries an HMAC-SHA256 keyed by the token over the method, the path with its
-query, the body's SHA-256, the time and a fresh nonce. The node takes each nonce once and signs its answer
+token by its key (`x-unbrowse-key`) and carries an HMAC-SHA256 keyed by the token over the method, the host and port it
+is sent to, the path with its query, the body's SHA-256, the time and a fresh nonce. No client follows a redirect on a
+request to the node, and a request signed for one address verifies at no other. The node takes each nonce once and signs its answer
 (`x-unbrowse-reply`, over the status, the body's SHA-256 and the nonce), and a client uses only an answer the node
 signed. A process that took the node's address, or relays it, gets one request it can't send again and no token, and
 can't hand the client an answer of its own (`unbrowse_core::signed`, `app/src/api/signed.rs`). The SDKs, `unb`,
@@ -89,9 +90,10 @@ is why the token is never sent at all. Every request must also name the node's o
 
 `unbrowse agent bearer on` lets the node take a token sent as a plain `Authorization: Bearer` header, from a client of a
 release before signed requests (an MCP client set up with that header), and `unbrowse agent bearer off` stops it; turning
-it on asks the owner first. A new install has it off. A node upgraded from a release before signed requests has it on
-(its agents were set up to send one), until the owner turns it off; `unbrowse connect` sets Claude Code up again
-without one. What still sends a bearer token: an MCP config an earlier `unbrowse connect`, `agent new` setup or the
+it on asks the owner first. Every node has it off, new or upgraded: an agent still set up to send a bearer token is
+refused with a 401 that says what to do (run `unbrowse connect` again, which sets Claude Code up with `unb mcp`; give
+another MCP client `unb mcp`; use the SDK or `unb` in a script). Turn it on only for a client that can't be changed.
+What can still send a bearer token: an MCP config an earlier `unbrowse connect`, `agent new` setup or the
 docs set up with an `Authorization` header, a script of the owner's that sends one, and this repository's own test
 harnesses (`test-banks/popular-sites/scratch-node.sh` and the Antithesis setup write the setting on for their scratch
 nodes).

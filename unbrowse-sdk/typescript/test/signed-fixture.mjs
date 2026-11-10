@@ -9,7 +9,7 @@ import { tokenKey } from "../dist/proof.js";
 
 const mac = (token, parts) => createHmac("sha256", token).update(parts.join("\n")).digest("hex");
 export const bodyHash = (b) => createHash("sha256").update(b).digest("hex");
-export const requestMac = (token, method, target, body, time, nonce) => mac(token, ["unbrowse/request/v1", method.toUpperCase(), target, bodyHash(body), String(time), nonce]);
+export const requestMac = (token, method, authority, target, body, time, nonce) => mac(token, ["unbrowse/request/v2", method.toUpperCase(), authority.toLowerCase(), target, bodyHash(body), String(time), nonce]);
 export const replyMac = (token, status, hash, nonce) => mac(token, ["unbrowse/reply/v1", String(status), hash, nonce]);
 export const eventMac = (token, nonce, seq, name, data) => mac(token, ["unbrowse/event/v1", nonce, String(seq), name, data]);
 
@@ -25,7 +25,7 @@ export function signing(handler, tokens) {
       if (!key) return handler(fresh, res);
       const token = tokens().find((t) => tokenKey(t) === key);
       const { "x-unbrowse-time": time, "x-unbrowse-nonce": nonce, "x-unbrowse-signature": sig } = req.headers;
-      const good = token && sig === requestMac(token, req.method, req.url, body, time, nonce) && Math.abs(Date.now() / 1000 - Number(time)) <= 60 && !seen.has(nonce);
+      const good = token && sig === requestMac(token, req.method, req.headers.host ?? "", req.url, body, time, nonce) && Math.abs(Date.now() / 1000 - Number(time)) <= 60 && !seen.has(nonce);
       if (!good) {
         res.writeHead(401, { "content-type": "application/json" });
         return res.end(JSON.stringify({ error: "the request's signature doesn't match it" }));

@@ -139,7 +139,7 @@ done
 if [ -z "${UNBROWSE_AGENT_TOKEN:-}" ]; then
   cat << EOF
 
-UNBROWSE_AGENT_TOKEN isn't set here. Codex sends it to the node as the bearer token, so set it where Codex starts
+UNBROWSE_AGENT_TOKEN isn't set here. Codex hands it to \`unbrowse mcp\`, which signs each request with it, so set it where Codex starts
 (your shell profile, for example). \`unbrowse agent token\` prints the token of the key the node made on its first run;
 \`unbrowse agent new codex\` makes a key of Codex's own and prints its setup once:
 

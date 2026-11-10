@@ -78,7 +78,7 @@ print(node.whoami())   # Whoami(agent=..., address=..., node=...)
 minute). The client is synchronous; in async code, wrap calls in `asyncio.to_thread`.
 
 The token never goes over the wire. Each request is signed with it: the request names the token by its key and carries
-an HMAC-SHA256 keyed by the token over the method, the path with its query, the body's SHA-256, the time and a fresh
+an HMAC-SHA256 keyed by the token over the method, the host and port it is sent to, the path with its query, the body's SHA-256, the time and a fresh
 nonce, which the node takes once. The node signs its answer over the status, the body's SHA-256 and the nonce (and each
 event of the owner's stream with its place in it), and the client uses only an answer the node signed. A process that
 took the node's address, or relays it, gets the one request it relayed and nothing it can use again, and can't hand the
