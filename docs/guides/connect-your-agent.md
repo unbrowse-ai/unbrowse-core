@@ -13,7 +13,14 @@ Any agent that speaks MCP or HTTP can use the node. It needs a running node and 
 | `POST http://127.0.0.1:7788/mcp` | MCP over Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list`, `tools/call` |
 | `http://127.0.0.1:7788/v1/*` | the same primitives as HTTP |
 
-Each request carries `Authorization: Bearer <token>`. Both surfaces are made from one list, `PRIMITIVES` in
+Each request is signed with the agent's token, and the token itself never goes over the wire: the request names the
+token by its key (`x-unbrowse-key`) and carries an HMAC-SHA256 keyed by the token over the method, the path with its
+query, the body's SHA-256, the time and a fresh nonce. The node takes each nonce once and signs its answer
+(`x-unbrowse-reply`, over the status, the body's SHA-256 and the nonce), and a client uses only an answer the node
+signed. A process that took the node's address, or relays it, gets one request it can't send again and no token, and
+can't hand the client an answer of its own (`unbrowse_core::signed`, `app/src/api/signed.rs`). The SDKs, `unb`,
+`unb mcp`, `unbrowse mcp` and the window sign. A plain `Authorization: Bearer <token>` is refused unless the owner
+allows it (below). Both surfaces are made from one list, `PRIMITIVES` in
 `unbrowse-node/app/src/api.rs`, and written out as [`agent-api.json`](../../unbrowse-node/agent-api.json):
 
 | MCP tool | HTTP | What it does |
@@ -35,21 +42,19 @@ What each takes and returns: [CLI.md §5](../CLI.md#5-the-agent-api-and-mcp-tool
 ## Claude Code
 
 The Claude Code plugin ([integrations/claude-code](../../integrations/claude-code)) starts `unbrowse mcp`, which
-relays Claude's MCP messages to the node and sends the token only to a node that has just proved it holds it. By hand,
-with `npm install -g unbrowse`:
+relays Claude's MCP messages to the node, each signed with the token, so Claude never sends the token. The key's setup
+prints the same with `unb mcp` (the `unb` beside the node):
 
 ```sh
-claude mcp add --scope user unbrowse --env UNBROWSE_AGENT_TOKEN=<token> -- unbrowse mcp
+claude mcp add --scope user unbrowse --env UNBROWSE_NODE=http://127.0.0.1:7788 --env UNBROWSE_AGENT_TOKEN=<token> -- unb mcp
 ```
-
-The key's setup still prints a `claude mcp add --transport http` line, which hands the token to Claude Code's own HTTP
-transport: that asks no proof of what answers at the node's address.
 
 Or let `unb` do it without the token passing through a terminal: `unbrowse connect [agent index]` starts the node
 if it isn't running and waits for it, takes the agent's token from `unbrowse-node agent token` (which reads the root
 key wherever the node keeps it: the Keychain, or `~/.unbrowse/root.key` on a Linux machine with no keystore), checks
-the agent is live on the node, and runs `claude mcp add --scope user --transport http unbrowse <node>/mcp` with it
-(`app/src/bin/unb.rs` `connect`). With no index it connects the agent the node makes itself on its first run, so
+the agent is live on the node, and registers `unb mcp` with Claude Code (`claude mcp add --scope user unbrowse … --
+<unb> mcp`, replacing an earlier `unbrowse` entry, such as one that sent the token as a bearer header;
+`app/src/bin/unb.rs` `connect`). With no index it connects the agent the node makes itself on its first run, so
 `npm i -g unbrowse && unbrowse connect` works on a fresh machine.
 
 Then give Claude Code the skill: a global npm install puts it in `~/.claude/skills/unbrowse`; otherwise
@@ -57,16 +62,13 @@ Then give Claude Code the skill: a global npm install puts it in `~/.claude/skil
 
 ## Any other MCP client
 
-A client that starts MCP servers as programs: `unbrowse mcp`, with `UNBROWSE_AGENT_TOKEN` (and `UNBROWSE_NODE` for a
-node elsewhere) in its environment. It proves the node before each message, as the SDKs do. Codex's plugin and
-`integrations/codex/install.sh` set it up that way.
-
-Otherwise point it at `http://127.0.0.1:7788/mcp` with the header `Authorization: Bearer <token>`. An MCP client sends the token
-to whatever answers there without asking it to prove it is the node, so a process that took the port while the node
-was away would get it; the SDKs and `unb` ask first. A framework that takes an MCP server as an object can have it
-from the SDK: `await node.mcpServer()` in TypeScript, `node.mcp_server()` in Python, which read `UNBROWSE_NODE` and
-`UNBROWSE_AGENT_TOKEN`, check the node's proof, and carry the token (keep it out of logs). Where the agent takes
-skills, copy [`skills/unbrowse`](../../skills/unbrowse) into its skills folder.
+Give it `unb mcp` (or `unbrowse mcp`) to start, with `UNBROWSE_AGENT_TOKEN` (and `UNBROWSE_NODE` for a node elsewhere)
+in its environment: it signs each message. Codex's plugin and `integrations/codex/install.sh` set it up that way. A
+framework that takes an MCP server as an object can have it from the SDK: `await node.mcpServer()` in TypeScript,
+`node.mcp_server()` in Python, which give that same stdio server with the token in its environment (keep it out of
+logs). An HTTP MCP client that can only send a header would send the token itself: the node refuses it unless the owner
+allows bearer tokens. Where the agent takes skills, copy [`skills/unbrowse`](../../skills/unbrowse) into its skills
+folder.
 
 ## A script, or a shell
 
@@ -74,11 +76,25 @@ skills, copy [`skills/unbrowse`](../../skills/unbrowse) into its skills folder.
   ([your-first-call.md](../start/your-first-call.md#4-from-your-own-code)).
 - **`unb`.** `unbrowse do …`, `unbrowse browse …`, `unbrowse search …` and the rest, with the two `export` lines from
   the setup ([CLI.md §4](../CLI.md#4-unb-the-agents-shell-client)).
-- **HTTP.** `curl` the `/v1` routes with the bearer header. Agent access in the window has example requests to copy.
+- **HTTP.** Sign each request as above (the SDKs' `signed.ts` and `_signed.py` are short to copy). A plain bearer
+  header is refused unless the owner allows it.
 
-Before it sends the token, `unb` asks the node to prove it is the node the token is for (`GET /v1/node/proof`), so a
-process that took the port never sees it. Every request must also name the node's own host and port
-(`api.rs` `own_host_only`), so a web page in a browser can't reach it by another name.
+Before each request the SDKs, `unb` and the window ask what answers at the node's address to prove it is the node the
+token is for (`GET /v1/node/proof`). That keeps what a request says from a listener that took the port and can't reach
+the node; it doesn't keep the token safe by itself (a process that relays the challenge to the node passes it), which
+is why the token is never sent at all. Every request must also name the node's own host and port (`api.rs`
+`own_host_only`), so a web page in a browser can't reach it by another name.
+
+### Bearer tokens, for an older client
+
+`unbrowse agent bearer on` lets the node take a token sent as a plain `Authorization: Bearer` header, from a client of a
+release before signed requests (an MCP client set up with that header), and `unbrowse agent bearer off` stops it; turning
+it on asks the owner first. A new install has it off. A node upgraded from a release before signed requests has it on
+(its agents were set up to send one), until the owner turns it off; `unbrowse connect` sets Claude Code up again
+without one. What still sends a bearer token: an MCP config an earlier `unbrowse connect`, `agent new` setup or the
+docs set up with an `Authorization` header, a script of the owner's that sends one, and this repository's own test
+harnesses (`test-banks/popular-sites/scratch-node.sh` and the Antithesis setup write the setting on for their scratch
+nodes).
 
 Not built: plugins that connect an agent for you (no `integrations/` directory in this repository).
 

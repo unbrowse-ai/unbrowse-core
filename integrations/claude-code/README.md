@@ -9,9 +9,9 @@ A Claude Code plugin that connects Claude to the Unbrowse node on your machine. 
   (`unbrowse-map` isn't included: it works only from a checkout of this repository)
 
 It needs a running node ([docs/start/install.md](../../docs/start/install.md)) and the `unbrowse` command on PATH
-(`npm install -g unbrowse`): the plugin starts `unbrowse mcp`, which relays Claude's MCP messages to the node and sends
-the agent token only to a node that has just proved it holds it, so a process that took the node's port while it was
-away never sees the token. Claude Code never holds the token's HTTP connection itself. The node needs no account and no
+(`npm install -g unbrowse`): the plugin starts `unbrowse mcp`, which relays Claude's MCP messages to the node, each signed
+with the agent token: the token never goes over the wire, and an answer reaches Claude only when the node signed it, so a
+process that took or relays the node's port keeps nothing it can use. Claude Code never sends the token itself. The node needs no account and no
 sign-in: it joins the network with its own wallet (spec §86), and linking a wallet of yours is optional, only for
 cashing out ([ONBOARDING.md](../../docs/ONBOARDING.md#2-linking-a-wallet-optional)).
 
@@ -26,7 +26,7 @@ Claude Code asks for two values when the plugin is enabled:
 
 | Value | What to give |
 |---|---|
-| Agent token | `unbrowse agent token` prints the token of the agent key the node made on its first run. For a key of its own, `unbrowse agent new <name>` (or the window's Money, Add agent) makes one and prints its setup once; the token is the one after `Bearer`. Kept in the system's secure storage, not in `settings.json` |
+| Agent token | `unbrowse agent token` prints the token of the agent key the node made on its first run. For a key of its own, `unbrowse agent new <name>` (or the window's Money, Add agent) makes one and prints its setup once; the token is the one after `UNBROWSE_AGENT_TOKEN=`. Kept in the system's secure storage, not in `settings.json` |
 | Node address | Where the node listens. Defaults to `http://127.0.0.1:7788` |
 
 Change them later in `/config`, or with `/plugin` on the plugin's page.

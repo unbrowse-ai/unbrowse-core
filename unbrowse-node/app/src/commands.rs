@@ -205,6 +205,7 @@ fn raised_limits(settings: &Value) -> Option<String> {
     for (k, what, was) in [
         ("serve_kept", "tell the peer network which sites' routes you have used, by serving the copies it keeps", kept.serve_kept),
         ("passkeys", "make passkeys on the sites it signs in to, and sign in with them as you", kept.passkeys),
+        ("accept_bearer", "take agents' tokens sent as plain bearer tokens, which whatever answers at the node's address while it is away would keep", kept.accept_bearer),
     ] {
         if !was && settings.get(k).is_some_and(|v| v.as_bool() != Some(false) && !v.is_null()) {
             raised.push(what.to_string());

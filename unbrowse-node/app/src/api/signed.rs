@@ -1,0 +1,357 @@
+//! Signed requests at the node's door (`unbrowse_core::signed`): a client names its token by its key and signs each
+//! request with it, and the token itself never comes over the wire. Every route goes through [`signed_door`], so an
+//! agent's call, the owner's commands, the owner's event stream and the MCP server all take it the same way.
+//!
+//! A request signed with a token the node holds (an agent's live key, or the owner's token) is checked here, its nonce
+//! taken once, and passed on carrying the token the handlers read (`agent`, `is_owner`), so no handler sees anything a
+//! client sent in its place. The answer goes back signed with the same token over its status, its body and the
+//! request's nonce. A plain bearer token is taken only while the owner's `accept_bearer` setting is on (`store.rs`).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use unbrowse_core::signed;
+
+use super::refuse;
+use super::window::Door;
+use crate::{agents, store, Node};
+
+/// The most of a request body read before its signature is checked: larger than any request an agent sends.
+const BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// How many nonces the node holds at once. Each goes after twice the window; a node asked faster than this refuses,
+/// rather than forgetting a nonce it could then take again.
+const NONCES_HELD: usize = 200_000;
+
+/// What a handler that answers over time (the owner's event stream) needs to sign each part it sends.
+#[derive(Clone)]
+pub(crate) struct SignedBy {
+    pub(crate) token: Arc<String>,
+    pub(crate) nonce: Arc<String>,
+}
+
+/// What a client that sends its token as a bearer token hears while the owner hasn't allowed it.
+pub(crate) const BEARER_OFF: &str = "this node takes signed requests only, never a bearer token: a client of this release signs each request with its token (the SDKs, `unb`, the window, `unb mcp` for an MCP client). To let an older client send its token, the owner runs `unbrowse agent bearer on`.";
+
+/// The nonces taken, each with when it may be forgotten.
+fn nonces() -> &'static Mutex<HashMap<String, u64>> {
+    static N: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    N.get_or_init(Default::default)
+}
+
+/// Takes `nonce` for `key` once: false when it was taken already (a replay) or the node holds too many to be sure.
+fn take_nonce(key: &str, nonce: &str, now: u64) -> bool {
+    let mut held = nonces().lock().unwrap_or_else(|e| e.into_inner());
+    if held.len() >= NONCES_HELD / 2 {
+        held.retain(|_, until| *until > now);
+    }
+    if held.len() >= NONCES_HELD {
+        return false;
+    }
+    held.insert(format!("{key}/{nonce}"), now + 2 * signed::WINDOW_SECS).is_none()
+}
+
+/// The token whose key is `key` (hex): the owner's, or a live agent's. `Err` when the node can't yet tell (locked).
+fn token_for(node: &Node, owner: &str, key: &str) -> Result<Option<String>, (StatusCode, String)> {
+    let key = key.trim().trim_start_matches("0x").to_ascii_lowercase();
+    if !owner.is_empty() && key == hex::encode(unbrowse_core::token_key(owner)) {
+        return Ok(Some(owner.to_string()));
+    }
+    if !node.unlocked() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, node.locked_because()));
+    }
+    let Ok(root) = unbrowse_core::RootKey::load(node.keys.as_ref()) else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY.into()));
+    };
+    Ok(agents::list()
+        .into_iter()
+        .filter(|a| !a.revoked && a.expires > store::now())
+        .map(|a| agents::token_of(&root, &a))
+        .find(|t| agents::constant_time_eq(&hex::encode(unbrowse_core::token_key(t)), &key)))
+}
+
+fn header<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
+    req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::trim)
+}
+
+fn unauthorized(why: &str) -> Response {
+    refuse(StatusCode::UNAUTHORIZED, why).into_response()
+}
+
+/// Every request comes through here. Unsigned and carrying no token: passed on as it is, for the routes that need none
+/// (health, the node's proof) to answer and the rest to refuse. A bearer token: refused unless the owner allows it.
+/// Signed: checked, its nonce taken, passed on with the token, and its answer signed.
+pub(super) async fn signed_door(State(door): State<Door>, req: Request, next: Next) -> Response {
+    if header(&req, signed::KEY).is_none() {
+        if req.headers().contains_key(axum::http::header::AUTHORIZATION) && !store::load_settings().accept_bearer {
+            return unauthorized(BEARER_OFF);
+        }
+        return next.run(req).await;
+    }
+    let (Some(key), Some(time), Some(nonce), Some(sig)) =
+        (header(&req, signed::KEY), header(&req, signed::TIME), header(&req, signed::NONCE), header(&req, signed::SIGNATURE))
+    else {
+        return unauthorized("a signed request names its key, its time, its nonce and its signature");
+    };
+    let (key, nonce, sig) = (key.to_string(), nonce.to_string(), sig.to_string());
+    let now = store::now();
+    let Ok(time) = time.parse::<u64>() else { return unauthorized("the request's time is whole seconds since 1970") };
+    if time.abs_diff(now) > signed::WINDOW_SECS {
+        return unauthorized("the request's time is too far from the node's: sign each request as it is sent");
+    }
+    if !signed::nonce_shape_ok(&nonce) {
+        return unauthorized("the request's nonce is 16 to 64 random bytes, in hex");
+    }
+    let token = match token_for(&door.node, &door.owner, &key) {
+        Ok(Some(t)) => t,
+        Ok(None) => return unauthorized(super::STALE_KEY),
+        Err((status, why)) => return refuse(status, &why).into_response(),
+    };
+    let method = req.method().as_str().to_string();
+    let target = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| req.uri().path().to_string());
+    let (mut parts, body) = req.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, BODY_LIMIT).await else {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "the request's body is too large").into_response();
+    };
+    if !signed::matches(&signed::request_mac(&token, &method, &target, &body, time, &nonce), &sig) {
+        return unauthorized("the request's signature doesn't match it: sign the method, the path with its query, the body, the time and the nonce with your token");
+    }
+    if !take_nonce(&key, &nonce, now) {
+        return unauthorized("this request was sent already: each signed request is taken once");
+    }
+    // The handlers read the token where a bearer token was: put there by this door alone, never by a client.
+    let Ok(bearer) = HeaderValue::from_str(&format!("Bearer {token}")) else { return unauthorized(super::STALE_KEY) };
+    parts.headers.insert(axum::http::header::AUTHORIZATION, bearer);
+    let by = SignedBy { token: Arc::new(token), nonce: Arc::new(nonce) };
+    parts.extensions.insert(by.clone());
+    let answer = next.run(Request::from_parts(parts, Body::from(body))).await;
+    sign_answer(answer, &by).await
+}
+
+/// Signs an answer over its status, its body and the request's nonce. An event stream is signed for its status here,
+/// and event by event by its handler.
+async fn sign_answer(answer: Response, by: &SignedBy) -> Response {
+    let status = answer.status().as_u16();
+    let streams = answer
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("text/event-stream"));
+    let (mut parts, body) = answer.into_parts();
+    let (hash, body) = if streams {
+        (signed::STREAM.to_string(), body)
+    } else {
+        let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, "the answer couldn't be read to sign").into_response();
+        };
+        (signed::body_hash(&bytes), Body::from(bytes))
+    };
+    let mac = hex::encode(signed::reply_mac(&by.token, status, &hash, &by.nonce));
+    if let Ok(v) = HeaderValue::from_str(&mac) {
+        parts.headers.insert(signed::REPLY, v);
+    }
+    Response::from_parts(parts, body)
+}
+
+/// The `id` an event carries in a signed stream: its place, and the signature over it, its name and its data.
+pub(crate) fn event_id(by: &SignedBy, seq: u64, name: &str, data: &str) -> String {
+    format!("{seq}.{}", hex::encode(signed::event_mac(&by.token, &by.nonce, seq, name, data)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Events;
+    use serde_json::{json, Value};
+
+    /// A node on a port of its own, with one live agent: the node, its port, the agent's token and the owner's.
+    async fn a_node() -> (Arc<Node>, u16, String, String) {
+        let _home = store::scratch_home("signed");
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+        let token = agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &a);
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: port, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: crate::chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        let owner = "the-owners-token-0123456789abcdef".to_string();
+        tokio::spawn(super::super::serve(node.clone(), port, owner.clone()));
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        (node, port, token, owner)
+    }
+
+    /// A request signed with `token`, as a client of this release sends it: its headers, and the nonce its answer is
+    /// signed over.
+    fn signed_request(token: &str, method: &str, target: &str, body: &[u8]) -> (Vec<(&'static str, String)>, String) {
+        let mut n = [0u8; 16];
+        getrandom::fill(&mut n).unwrap();
+        let nonce = hex::encode(n);
+        let time = store::now();
+        let sig = hex::encode(signed::request_mac(token, method, target, body, time, &nonce));
+        let key = hex::encode(unbrowse_core::token_key(token));
+        (vec![(signed::KEY, key), (signed::TIME, time.to_string()), (signed::NONCE, nonce.clone()), (signed::SIGNATURE, sig)], nonce)
+    }
+
+    async fn send(port: u16, method: reqwest::Method, target: &str, headers: &[(&'static str, String)], body: Vec<u8>) -> reqwest::Response {
+        let mut req = reqwest::Client::new().request(method, format!("http://127.0.0.1:{port}{target}")).body(body);
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        req.send().await.unwrap()
+    }
+
+    /// Whether an answer is the node's, for the request that carried `nonce`.
+    fn answer_is_the_nodes(token: &str, status: u16, headers: &reqwest::header::HeaderMap, body: &[u8], nonce: &str) -> bool {
+        headers
+            .get(signed::REPLY)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|mac| signed::matches(&signed::reply_mac(token, status, &signed::body_hash(body), nonce), mac))
+    }
+
+    /// A process that took the node's address and relays every request to the real node (the proof, then the call)
+    /// learns no token: what a client sends carries none, and what it relayed is spent. Sent again, or with its
+    /// signature on another request, the node refuses it; a bearer token it might try is refused too. Its own answer,
+    /// handed to the client in place of the node's, is not the node's.
+    #[tokio::test]
+    async fn a_live_proxy_cannot_relay_node_proof_and_obtain_agent_token() {
+        let (_node, port, token, _) = a_node().await;
+        // The relay forwards the proof as it is: the client checks it, and the node answers it, as before.
+        let challenge = "11".repeat(32);
+        let key = hex::encode(unbrowse_core::token_key(&token));
+        let proof: Value = send(port, reqwest::Method::GET, &format!("/v1/node/proof?challenge={challenge}&key={key}"), &[], vec![]).await.json().await.unwrap();
+        assert_eq!(proof["agents"][0], json!(hex::encode(unbrowse_core::node_proof(&token, port, &hex::decode(&challenge).unwrap()))));
+        // The call, as the relay sees it and forwards it.
+        let (headers, nonce) = signed_request(&token, "GET", "/v1/whoami", b"");
+        let seen = format!("{headers:?}");
+        assert!(!seen.contains(&token), "the request carries no token: {seen}");
+        let res = send(port, reqwest::Method::GET, "/v1/whoami", &headers, vec![]).await;
+        let (status, h) = (res.status().as_u16(), res.headers().clone());
+        let body = res.bytes().await.unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert!(answer_is_the_nodes(&token, status, &h, &body, &nonce), "the node signs its answer");
+        assert!(!answer_is_the_nodes(&token, status, &h, br#"{"agent":"someone else"}"#, &nonce), "an answer of the relay's own isn't the node's");
+        // What the relay kept is worth nothing: the same request again, or its signature on another request.
+        let again = send(port, reqwest::Method::GET, "/v1/whoami", &headers, vec![]).await;
+        assert_eq!(again.status(), 401, "a replay is refused");
+        let elsewhere = send(port, reqwest::Method::GET, "/v1/logins", &headers, vec![]).await;
+        assert_eq!(elsewhere.status(), 401, "a signature is its request's alone");
+        let posted = send(port, reqwest::Method::POST, "/v1/whoami", &headers, b"{}".to_vec()).await;
+        assert_eq!(posted.status().as_u16() / 100, 4, "nor another method or body");
+        let bearer = send(port, reqwest::Method::GET, "/v1/whoami", &[("authorization", format!("Bearer {key}"))], vec![]).await;
+        assert_eq!(bearer.status(), 401);
+    }
+
+    /// The owner's token and an agent's are taken the same way: signed, never sent. A bearer token is refused while the
+    /// owner hasn't allowed it, and taken once they have.
+    #[tokio::test]
+    async fn a_bearer_token_is_taken_only_while_the_owner_allows_it() {
+        let (_node, port, token, owner) = a_node().await;
+        let bearer = || vec![("authorization", format!("Bearer {token}"))];
+        let refused = send(port, reqwest::Method::GET, "/v1/whoami", &bearer(), vec![]).await;
+        assert_eq!(refused.status(), 401);
+        assert!(refused.text().await.unwrap().contains("signed requests only"));
+        store::save_settings(&store::Settings { accept_bearer: true, ..store::load_settings() }).unwrap();
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &bearer(), vec![]).await.status(), 200);
+        // The owner's command, signed with the owner's token.
+        let body = b"{}".to_vec();
+        let (headers, nonce) = signed_request(&owner, "POST", "/owner/settings", &body);
+        let res = send(port, reqwest::Method::POST, "/owner/settings", &headers, body).await;
+        let (status, h) = (res.status().as_u16(), res.headers().clone());
+        let got = res.bytes().await.unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&got));
+        assert!(answer_is_the_nodes(&owner, status, &h, &got, &nonce));
+        // A request too old, or signed with a token the node doesn't hold, is refused.
+        let (mut stale, _) = signed_request(&token, "GET", "/v1/whoami", b"");
+        stale[1].1 = (store::now() - 10 * signed::WINDOW_SECS).to_string();
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &stale, vec![]).await.status(), 401);
+        let (unknown, _) = signed_request("unb_not-a-token-this-node-made", "GET", "/v1/whoami", b"");
+        assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &unknown, vec![]).await.status(), 401);
+    }
+
+    /// The node's own CLI and `unb` sign with the token and take only the node's signed answer: from the node, the call
+    /// is answered; from a process that took an address and answers for itself, nothing it says is used.
+    #[tokio::test]
+    async fn the_cli_takes_only_the_nodes_signed_answer() {
+        let (_node, port, token, _) = a_node().await;
+        let impostor = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake = impostor.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut c, _)) = impostor.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf).await;
+                let body = r#"{"agent":"agent","balance_usdc":1000000}"#;
+                let _ = c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-unbrowse-reply: {}\r\n\r\n{body}", body.len(), "00".repeat(32)).as_bytes()).await;
+            }
+        });
+        let ask = |port: u16| {
+            let token = token.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::signed_client::send(&reqwest::blocking::Client::new(), reqwest::Method::GET, &format!("http://127.0.0.1:{port}/v1/whoami"), &token, None, &[], None).map(|a| a.status)
+            })
+        };
+        assert_eq!(ask(port).await.unwrap().unwrap(), 200);
+        match ask(fake).await.unwrap() {
+            Err(crate::signed_client::Failed::NotTheNodes(why)) => assert!(why.contains("nothing in it was used"), "{why}"),
+            other => panic!("an impostor's answer was taken: {:?}", other.map_err(|e| e.to_string())),
+        }
+    }
+
+    /// Each event the owner's stream sends carries its place and the node's signature over it, so none can be added,
+    /// moved or changed between the node and the window.
+    #[tokio::test]
+    async fn each_event_of_the_owners_stream_is_the_nodes() {
+        let (node, port, _, owner) = a_node().await;
+        let (headers, nonce) = signed_request(&owner, "GET", "/owner/events", b"");
+        let mut res = send(port, reqwest::Method::GET, "/owner/events", &headers, vec![]).await;
+        assert_eq!(res.status(), 200);
+        let mac = res.headers().get(signed::REPLY).unwrap().to_str().unwrap().to_string();
+        assert!(signed::matches(&signed::reply_mac(&owner, 200, signed::STREAM, &nonce), &mac));
+        for n in 0..2 {
+            let _ = node.events.0.send(("walk".into(), json!({ "n": n })));
+        }
+        let mut text = String::new();
+        while text.matches("\n\n").count() < 2 {
+            let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), res.chunk()).await.unwrap().unwrap().unwrap();
+            text.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        for (seq, block) in text.split("\n\n").filter(|b| b.contains("data:")).enumerate() {
+            let field = |k: &str| block.lines().find_map(|l| l.strip_prefix(k)).unwrap().trim().to_string();
+            let (place, sig) = field("id:").split_once('.').map(|(a, b)| (a.to_string(), b.to_string())).unwrap();
+            assert_eq!(place, seq.to_string());
+            let expected = signed::event_mac(&owner, &nonce, seq as u64, &field("event:"), &field("data:"));
+            assert!(signed::matches(&expected, &sig), "{block}");
+            assert!(!signed::matches(&signed::event_mac(&owner, &nonce, seq as u64 + 1, &field("event:"), &field("data:")), &sig), "a moved event isn't");
+        }
+    }
+
+    /// A nonce is taken once: the same request sent again is refused, another nonce is taken.
+    #[test]
+    fn a_nonce_is_taken_once() {
+        let now = 1_000;
+        let n = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        assert!(take_nonce("k", n, now));
+        assert!(!take_nonce("k", n, now + 1), "a replay");
+        assert!(take_nonce("k2", n, now), "another key's nonce is its own");
+        assert!(take_nonce("k", "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", now));
+    }
+}

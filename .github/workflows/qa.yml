@@ -105,25 +105,26 @@ jobs:
           UNBROWSE_TELEMETRY=1 UNBROWSE_TELEMETRY_URL=http://127.0.0.1:9/v1/events \
           UNBROWSE_REPORTS=1 UNBROWSE_REPORTS_URL=http://127.0.0.1:9/v1/reports \
             nohup "$node" > "$RUNNER_TEMP/node.log" 2>&1 &
+          # `unb` signs each request with the token, as every client does: the node takes no bearer token.
+          unb="$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb"
+          echo "UNB=$unb" >> "$GITHUB_ENV"
           for _ in $(seq 60); do
-            curl -sf -H "Authorization: Bearer $token" http://127.0.0.1:7788/v1/whoami > /dev/null && break
+            UNBROWSE_AGENT_TOKEN="$token" "$unb" whoami > /dev/null 2>&1 && break
             sleep 2
           done
-          curl -sf -H "Authorization: Bearer $token" http://127.0.0.1:7788/v1/whoami > /dev/null || { cat "$RUNNER_TEMP/node.log"; exit 1; }
+          UNBROWSE_AGENT_TOKEN="$token" "$unb" whoami > /dev/null || { cat "$RUNNER_TEMP/node.log"; exit 1; }
 
-          owner=$(cat "$UNBROWSE_HOME/owner.token")
-          echo "::add-mask::$owner"
           for _ in $(seq 120); do
-            using=$(curl -s -X POST -H "Authorization: Bearer $owner" -H 'content-type: application/json' -d '{}' \
-              http://127.0.0.1:7788/owner/browsers | jq -r '.using // empty')
+            using=$("$node" browser status --json | jq -r '.chromium // empty')
             [ -n "$using" ] && break
             sleep 5
           done
           [ -n "$using" ] || { echo "::error::the node has no browser"; cat "$RUNNER_TEMP/node.log"; exit 1; }
           echo "Browsing in $using"
 
-          jq -n --arg auth "Bearer $token" \
-            '{mcpServers: {unbrowse: {type: "http", url: "http://127.0.0.1:7788/mcp", headers: {Authorization: $auth}}}}' \
+          # The node's MCP server as a shipped setup gives it: `unb mcp`, which signs each message.
+          jq -n --arg unb "$unb" --arg token "$token" \
+            '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: "http://127.0.0.1:7788", UNBROWSE_AGENT_TOKEN: $token}}}}' \
             > "$RUNNER_TEMP/mcp.json"
 
       # Whether an agent reaches for the node when nothing tells it to: the QA below turns every other web tool off, so it
@@ -142,8 +143,8 @@ jobs:
           echo "::add-mask::$(cat "$scratch/token")"
           printf 'SuperSecretPassword!\n' | env -i HOME="$scratch/home" UNBROWSE_HOME="$scratch/home/node" PATH=/usr/bin:/bin \
             unbrowse-node/target/debug/unbrowse-node vault add the-internet.herokuapp.com tomsmith --stored
-          jq -n --arg auth "Bearer $(cat "$scratch/token")" \
-            '{mcpServers: {unbrowse: {type: "http", url: "http://127.0.0.1:17820/mcp", headers: {Authorization: $auth}}}}' \
+          jq -n --arg unb "$UNB" --arg token "$(cat "$scratch/token")" \
+            '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: "http://127.0.0.1:17820", UNBROWSE_AGENT_TOKEN: $token}}}}' \
             > "$scratch/mcp.json"
 
       # Only the pinned CLI process receives a model credential. PR scripts, setup and scoring run in separate steps

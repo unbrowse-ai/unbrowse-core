@@ -5,6 +5,7 @@ import http from "node:http";
 import { PassThrough } from "node:stream";
 import { bridge } from "../dist/mcp.js";
 import { proofAnswer } from "./proof-fixture.mjs";
+import { signing } from "./signed-fixture.mjs";
 
 const TOKEN = ["mcp", "agent", Date.now().toString(36)].join("-");
 
@@ -12,7 +13,7 @@ const TOKEN = ["mcp", "agent", Date.now().toString(36)].join("-");
  * `holds`. What it heard is in `heard`. */
 async function node({ holds }) {
   const heard = [];
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(signing((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
@@ -29,7 +30,7 @@ async function node({ holds }) {
       if (message.method === "initialize") res.setHeader("mcp-session-id", "s1");
       res.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { method: message.method } }));
     });
-  });
+  }, () => holds));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   return { server, heard, base: `http://127.0.0.1:${server.address().port}` };
 }
@@ -44,7 +45,7 @@ async function run(base, lines) {
   return said;
 }
 
-test("the bridge sends the token only to the node that proves it holds it, and carries the session", async () => {
+test("the bridge signs each message with the token, never sending it, and carries the session", async () => {
   const { server, heard, base } = await node({ holds: [TOKEN] });
   try {
     const said = await run(base, [

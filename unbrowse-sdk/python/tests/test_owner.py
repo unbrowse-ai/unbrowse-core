@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from proof_fixture import proof_answer  # noqa: E402
+from signed_fixture import Signing  # noqa: E402
 
 from unbrowse import BOUNTY_UNIT, AuthenticationError, BadRequestError, NotFoundError, OwnerCommands, UnbrowseError, UnbrowseOwner, check_bounty_amount  # noqa: E402
 from unbrowse.local import node_address, node_port, owner_token  # noqa: E402
@@ -81,7 +82,9 @@ class Refused(Exception):
         self.error = error
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(Signing, BaseHTTPRequestHandler):
+    TOKENS = staticmethod(lambda: [NODE["token"]])
+
     def _handle(self):
         proof = proof_answer(self.path, self.server.server_address[1], owner=NODE["token"])
         if proof is not None:
@@ -100,6 +103,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("content-type", "text/event-stream")
             self.end_headers()
             self.wfile.write(b": keep-alive\n\nevent: activity\ndata: null\n\n")
+            if NODE.get("forge"):
+                # A process between the node and the window adds an event of its own.
+                self.wfile.unsigned(b'event: activity\ndata: {"forged": true}\n\n')
+                return
             self.wfile.write(b'event: call\ndata: {"phase":"start",\ndata: "route":"hn-search"}\n\n')
             self.wfile.write(b"event: eye\r\ndata: not json\r\n\r\n")
             return
@@ -303,6 +310,18 @@ class OwnerTest(unittest.TestCase):
         got = list(self.owner().events())
         self.assertEqual(SEEN[-1]["url"], "/owner/events")
         self.assertEqual(got, [("open", None), ("activity", None), ("call", {"phase": "start", "route": "hn-search"}), ("eye", "not json")])
+
+    def test_an_event_the_node_didnt_sign_is_never_passed_on(self):
+        from unbrowse import UnbrowseError
+
+        NODE["forge"] = True
+        self.addCleanup(NODE.pop, "forge")
+        got = []
+        with self.assertRaises(UnbrowseError) as e:
+            for pair in self.owner().events():
+                got.append(pair)
+        self.assertEqual(got, [("open", None), ("activity", None)], "the added event never reached the caller")
+        self.assertIn("isn't the node's", str(e.exception))
 
     def test_events_called_again_after_a_restart_reads_the_nodes_fresh_token(self):
         held = {"token": TOKEN}

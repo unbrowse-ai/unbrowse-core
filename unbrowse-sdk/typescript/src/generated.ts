@@ -687,6 +687,7 @@ export type Settings = {
   witness: boolean;
   bounty_auto: boolean;
   keep_card_codes: boolean;
+  accept_bearer: boolean;
 };
 export type ShareBlocked =
   | { kind: "locked" | "network_off" }
@@ -1414,6 +1415,7 @@ export interface OwnerCommandTypes {
         witness?: boolean;
         bounty_auto?: boolean;
         keep_card_codes?: boolean;
+        accept_bearer?: boolean;
       };
     };
     result: Settings;

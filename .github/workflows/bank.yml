@@ -59,7 +59,7 @@ jobs:
       - name: Build the node and its browser
         run: |
           cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
-          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
 
       - name: Start a scratch node
         run: |
@@ -72,8 +72,9 @@ jobs:
             unbrowse-node/target/debug/unbrowse-node vault add the-internet.herokuapp.com tomsmith --stored; then
             echo "Demo login in the vault"
           fi
-          jq -n --arg auth "Bearer $token" \
-            '{mcpServers: {unbrowse: {type: "http", url: "http://127.0.0.1:17810/mcp", headers: {Authorization: $auth}}}}' \
+          # The node's MCP server as a shipped setup gives it: `unb mcp`, which signs each message.
+          jq -n --arg unb "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" --arg token "$token" \
+            '{mcpServers: {unbrowse: {command: $unb, args: ["mcp"], env: {UNBROWSE_NODE: "http://127.0.0.1:17810", UNBROWSE_AGENT_TOKEN: $token}}}}' \
             > "$RUNNER_TEMP/mcp.json"
 
       # Five sites a batch, as the bank's limits say. A batch that stops short leaves its sites untested, which the

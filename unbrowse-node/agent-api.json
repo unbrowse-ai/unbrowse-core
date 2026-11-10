@@ -4291,6 +4291,12 @@
         "gas_reserve_usdc": {
           "type": "number"
         },
+        "max_gas_price_gwei": {
+          "type": "number"
+        },
+        "gas_budget_usdc_per_day": {
+          "type": "number"
+        },
         "claim_gas_share": {
           "type": "number"
         },
@@ -4301,6 +4307,9 @@
           "type": "boolean"
         },
         "keep_card_codes": {
+          "type": "boolean"
+        },
+        "accept_bearer": {
           "type": "boolean"
         }
       },
@@ -4335,10 +4344,13 @@
         "auto_stake_unb",
         "check_budget_usdc",
         "gas_reserve_usdc",
+        "max_gas_price_gwei",
+        "gas_budget_usdc_per_day",
         "claim_gas_share",
         "witness",
         "bounty_auto",
-        "keep_card_codes"
+        "keep_card_codes",
+        "accept_bearer"
       ],
       "additionalProperties": false
     },
@@ -8205,6 +8217,12 @@
               "gas_reserve_usdc": {
                 "type": "number"
               },
+              "max_gas_price_gwei": {
+                "type": "number"
+              },
+              "gas_budget_usdc_per_day": {
+                "type": "number"
+              },
               "claim_gas_share": {
                 "type": "number"
               },
@@ -8215,6 +8233,9 @@
                 "type": "boolean"
               },
               "keep_card_codes": {
+                "type": "boolean"
+              },
+              "accept_bearer": {
                 "type": "boolean"
               }
             },

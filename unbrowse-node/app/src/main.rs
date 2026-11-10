@@ -4,6 +4,7 @@ mod agents;
 mod agent_user;
 mod api;
 mod apischema;
+mod signed_client;
 mod applinks;
 mod arc;
 mod autobounty;
@@ -871,6 +872,7 @@ fn shell_write(argv: &[&str]) -> Option<(&'static str, serde_json::Value)> {
             settings(&|s| s.update_channel = update::Channel::parse(which).map(|c| c.name().to_string()))
         }
         ["network", "kept", "on"] => settings(&|s| s.serve_kept = true),
+        ["agent", "bearer", "on"] => settings(&|s| s.accept_bearer = true),
         ["passkey", "on"] => settings(&|s| s.passkeys = true),
         ["passkey", "remove", id] => Some(("passkey_remove", json!({ "id": id }))),
         ["session", "import", host] => Some(("import_session", json!({ "host": host }))),
@@ -2122,6 +2124,35 @@ fn nodes_cli(args: &[String]) -> i32 {
 
 /// `unbrowse-node agent cap <index> <usdc>`: under Advanced, what an agent key may spend an epoch (the node's own key
 /// starts at 5 USDC, `agent.key_cap`). The running node keeps it at every renewal and grants it on the chain.
+/// `agent bearer [on | off]`: whether the node takes an agent's or the owner's token sent as a plain bearer token, from
+/// a client that doesn't sign its requests (`api/signed.rs`). On is asked about first (`shell_write`): a bearer token goes
+/// to whatever answers at the node's address, and one that took or relays it keeps the token.
+fn agent_bearer_cli(args: &[String]) -> i32 {
+    let _held = store::settings_held();
+    let mut s = store::load_settings();
+    match args.first().map(String::as_str) {
+        None => {}
+        Some("on") => s.accept_bearer = true,
+        Some("off") => s.accept_bearer = false,
+        Some(_) => {
+            eprintln!("usage: unbrowse-node agent bearer [on | off]");
+            return 2;
+        }
+    }
+    if !args.is_empty() {
+        if let Err(e) = store::save_settings(&s) {
+            eprintln!("{e}");
+            return 1;
+        }
+    }
+    if s.accept_bearer {
+        println!("on: the node takes a token sent as a plain bearer token, from a client of a release before signed requests (an MCP client set up with an Authorization header). Whatever answers at the node's address while it is away gets such a token. `agent bearer off` once every client signs (`unbrowse connect` sets Claude Code up again).");
+    } else {
+        println!("off: the node takes signed requests only; a token is never sent. Clients of this release sign (the SDKs, `unb`, `unb mcp`, the window).");
+    }
+    0
+}
+
 fn agent_cap_cli(args: &[String]) -> i32 {
     let parsed = match args {
         [i, cap] => i.parse::<u32>().ok().zip(cap.parse::<f64>().ok()),
@@ -3581,18 +3612,21 @@ fn owner_ask(cmd: &str, body: serde_json::Value, wait: std::time::Duration) -> R
 /// `body` posted to `url` with the owner's `token`. A connection refused is no node; one that times out reached a node
 /// that is still busy (a timed-out connect included: something listens there), and any other failure happened after
 /// the node took the command.
+///
+/// The request is signed with the token, which never leaves this process, and the answer is used only when the node
+/// signed it (`signed_client`).
 fn ask_at(url: &str, token: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, Unanswered> {
-    let r = reqwest::blocking::Client::new().post(url).bearer_auth(token).json(&body).timeout(wait).send().map_err(|e| {
-        if e.is_timeout() {
+    let bytes = serde_json::to_vec(&body).map_err(|e| Unanswered::Node(e.to_string()))?;
+    let r = signed_client::send(&reqwest::blocking::Client::new(), reqwest::Method::POST, url, token, Some(&bytes), &[], Some(wait)).map_err(|e| match e {
+        signed_client::Failed::Send(e) if e.is_timeout() => {
             Unanswered::Node(format!("the node hasn't answered in {}s: it is running, and may still be doing it", wait.as_secs()))
-        } else if e.is_connect() {
-            Unanswered::NoNode("the node isn't answering: start it first (`unbrowse-node` or the app)".into())
-        } else {
-            Unanswered::Node(format!("the node took the command but its answer never came: {e}"))
         }
+        signed_client::Failed::Send(e) if e.is_connect() => Unanswered::NoNode("the node isn't answering: start it first (`unbrowse-node` or the app)".into()),
+        signed_client::Failed::Send(e) => Unanswered::Node(format!("the node took the command but its answer never came: {e}")),
+        signed_client::Failed::NotTheNodes(why) => Unanswered::Node(why),
     })?;
-    let ok = r.status().is_success();
-    let v: serde_json::Value = r.json().map_err(|e| Unanswered::Node(e.to_string()))?;
+    let ok = (200..300).contains(&r.status);
+    let v: serde_json::Value = serde_json::from_slice(&r.body).map_err(|e| Unanswered::Node(e.to_string()))?;
     if ok {
         Ok(v)
     } else {
@@ -3980,6 +4014,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("browser") {
         std::process::exit(browser_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("bearer") {
+        std::process::exit(agent_bearer_cli(&args[3..]));
+    }
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("cap") {
         std::process::exit(agent_cap_cli(&args[3..]));
     }
@@ -4357,8 +4394,19 @@ mod tests {
             // The whole command, read until the client has nothing more to send.
             s.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
             let mut buf = [0u8; 4096];
-            while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
-            let _ = write!(s, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let mut got = Vec::new();
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            // Signed as the node signs, with the token the tests send ("t"), over the nonce the request carried.
+            let head = String::from_utf8_lossy(&got).to_ascii_lowercase();
+            let nonce = head.lines().find_map(|l| l.strip_prefix("x-unbrowse-nonce:")).unwrap_or_default().trim().to_string();
+            let code: u16 = status.split(' ').next().unwrap().parse().unwrap();
+            let mac = hex::encode(unbrowse_core::signed::reply_mac("t", code, &unbrowse_core::signed::body_hash(body.as_bytes()), &nonce));
+            let _ = write!(s, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-unbrowse-reply: {mac}\r\nconnection: close\r\n\r\n{body}", body.len());
         });
         url
     }

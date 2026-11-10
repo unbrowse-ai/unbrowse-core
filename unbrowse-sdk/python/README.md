@@ -77,11 +77,15 @@ print(node.whoami())   # Whoami(agent=..., address=..., node=...)
 `UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeout` is in seconds (`do` may walk a page, which can take a
 minute). The client is synchronous; in async code, wrap calls in `asyncio.to_thread`.
 
-Before every request that carries a token, the client asks what listens at `base_url` to prove it is the node the token
-is for (`GET /v1/node/proof` with a fresh challenge and the token's key, never the token). A listener that can't (a
-process that took the node's port while it was away, or a node that no longer holds the token) gets nothing, and the
-request raises `AuthenticationError` saying the token wasn't sent. `UnbrowseOwner` does the same with the owner's
-token.
+The token never goes over the wire. Each request is signed with it: the request names the token by its key and carries
+an HMAC-SHA256 keyed by the token over the method, the path with its query, the body's SHA-256, the time and a fresh
+nonce, which the node takes once. The node signs its answer over the status, the body's SHA-256 and the nonce (and each
+event of the owner's stream with its place in it), and the client uses only an answer the node signed. A process that
+took the node's address, or relays it, gets the one request it relayed and nothing it can use again, and can't hand the
+client an answer of its own: an unsigned or wrongly signed answer is a `NodeConnectionError`. Before each request the
+client also asks what listens at `base_url` to prove it is the node the token is for (`GET /v1/node/proof`, with a fresh
+challenge and the token's key): a listener that took the port and can't reach the node gets nothing of what a request
+says. The proof alone doesn't keep the token safe (a relay passes it); the signing does.
 
 ## Say what you want
 
@@ -269,14 +273,15 @@ that calls no model API.
 
 ## MCP
 
-The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
-`unbrowse_call`. `mcp_server()` returns the config agent frameworks take:
+The node is also an MCP server with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and `unbrowse_call`.
+`mcp_server()` returns the config agent frameworks take: `unbrowse mcp` over stdio (`unb mcp`), which signs each message
+with the token, so the framework never sends the token over a transport of its own:
 
 ```python
-node.mcp_server()  # {"type": "http", "url": "http://127.0.0.1:7788/mcp", "headers": {"Authorization": "Bearer …"}}
+node.mcp_server()  # {"type": "stdio", "command": "unbrowse", "args": ["mcp"], "env": {"UNBROWSE_NODE": "http://127.0.0.1:7788", "UNBROWSE_AGENT_TOKEN": "…"}}
 ```
 
-It carries the token: keep it out of logs. (`repr(node)` never shows it.)
+It carries the token in the bridge's environment: keep it out of logs. (`repr(node)` never shows it.)
 
 ## The owner
 
@@ -363,7 +368,7 @@ except NodeConnectionError:
 
 ## HTTP
 
-Each method is one request to the node's agent API, authenticated with `Authorization: Bearer <token>`.
+Each method is one request to the node's agent API, signed with the token (above).
 
 | Method | Route |
 |---|---|
@@ -376,7 +381,7 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `judge(route_id, verdict, url=None, why=None, what=None, fields=None)` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
 | `report(kind, summary, expected, got, route_id=None, goal=None, url=None, tool=None, error=None)` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
-| `mcp_server()` | `GET /v1/node/proof`, then `POST /mcp` |
+| `mcp_server()` | `GET /v1/node/proof`; the bridge it names then sends each message to `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
 ## Develop

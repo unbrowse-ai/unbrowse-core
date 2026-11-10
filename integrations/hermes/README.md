@@ -111,8 +111,8 @@ mcp_servers:
     timeout: 330   # unbrowse_do may walk a page, which can take minutes
 ```
 
-`unbrowse mcp` (from `npm install -g unbrowse`) relays Hermes's MCP messages to the node and sends the token only to a
-node that has just proved it holds it, so a process that took the node's port while it was away never sees it. Hermes
+`unbrowse mcp` (from `npm install -g unbrowse`) relays Hermes's MCP messages to the node, each signed with the token: the token
+never goes over the wire, so a process that took or relays the node's port keeps nothing it can use. Hermes
 resolves `${UNBROWSE_AGENT_TOKEN}` from your environment and `~/.hermes/.env` when it starts the server. The tools then
 show as `mcp__unbrowse__unbrowse_do` and so on. The skill isn't included this way; copy the repository's
 [skills/unbrowse](../../skills/unbrowse) into `~/.hermes/skills/` if you want it.

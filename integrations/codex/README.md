@@ -63,7 +63,7 @@ The server's settings:
 
 | Key | Value | Why |
 |---|---|---|
-| `command`, `args` | `unbrowse`, `["mcp"]` | `unbrowse mcp` (from `npm install -g unbrowse`) relays Codex's MCP messages to the node, and sends the token only to a node that has just proved it holds it. Codex never sends the token itself, so a process that took the node's port while it was away never sees it |
+| `command`, `args` | `unbrowse`, `["mcp"]` | `unbrowse mcp` (from `npm install -g unbrowse`) relays Codex's MCP messages to the node, each signed with the token: the token never goes over the wire, and Codex never sends it, so a process that took or relays the node's port keeps nothing it can use |
 | `env_vars` | `["UNBROWSE_AGENT_TOKEN"]` | The token, passed from Codex's environment to `unbrowse mcp` |
 | `env` | `{ UNBROWSE_NODE = "http://127.0.0.1:7788" }` | Where the node listens |
 | `startup_timeout_sec` | `20` | Codex's default is 10 |

@@ -545,16 +545,16 @@ export class UnbrowseNode {
   }
 
   /**
-   * The node as an MCP server (Streamable HTTP), for agent frameworks that take one: tools `unbrowse_do`,
-   * `unbrowse_browse`, `unbrowse_search`, `unbrowse_call` and `unbrowse_report`. Carries the token: keep it out of logs.
-   * The node is asked to prove itself first, so the token is handed out only for the node it is for. The framework
-   * connects later without that check: hand it the config just before it connects.
+   * The node as an MCP server, for agent frameworks that take one: tools `unbrowse_do`, `unbrowse_browse`,
+   * `unbrowse_search`, `unbrowse_call` and `unbrowse_report`. It is `unbrowse mcp` over stdio, which signs each message
+   * with the token: the framework never sends the token, so it never reaches a process that took or relays the node's
+   * address. The config carries the token in the bridge's environment: keep it out of logs.
    */
-  async mcpServer(): Promise<{ type: "http"; url: string; headers: Record<string, string> }> {
+  async mcpServer(): Promise<{ type: "stdio"; command: string; args: string[]; env: Record<string, string> }> {
     await this.ensureStarted();
     const token = this.line.token;
     if (!token) throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
     await proveNode(this.line, token, this.line.timeoutMs);
-    return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: `Bearer ${token}` } };
+    return { type: "stdio", command: "unbrowse", args: ["mcp"], env: { UNBROWSE_NODE: this.baseUrl, UNBROWSE_AGENT_TOKEN: token } };
   }
 }
