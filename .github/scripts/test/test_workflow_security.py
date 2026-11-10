@@ -2,10 +2,80 @@ from pathlib import Path
 import re
 import unittest
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
 class WorkflowSecurityTest(unittest.TestCase):
+    def test_no_job_with_id_token_or_a_secret_executes_a_file_from_an_artifact(self):
+        workflows = [
+            *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
+            *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml")),
+        ]
+        for workflow_path in workflows:
+            workflow = yaml.safe_load(workflow_path.read_text())
+            for job_name, job in workflow.get("jobs", {}).items():
+                body = str(job)
+                permissions = job.get("permissions", workflow.get("permissions", {})) or {}
+                permission_values = permissions.values() if isinstance(permissions, dict) else ()
+                has_authority = bool(re.search(r"\$\{\{\s*secrets\.", body)) or any(
+                    str(value).lower() == "write" for value in permission_values
+                ) or str(permissions).lower() == "write-all"
+                if not has_authority:
+                    continue
+
+                steps = job.get("steps", [])
+                artifact_paths = []
+                for step in steps:
+                    if not isinstance(step, dict):
+                        continue
+                    if str(step.get("uses", "")).startswith("actions/checkout@"):
+                        ref = str((step.get("with") or {}).get("ref", ""))
+                        self.assertNotRegex(
+                            ref,
+                            r"(?i)pull_request|refs/pull/|github\.head_ref|event\.pull_request",
+                            f"{workflow_path}:{job_name} checks out a PR-controlled ref",
+                        )
+                    if str(step.get("uses", "")).startswith("actions/download-artifact@"):
+                        inputs = step.get("with") or {}
+                        self.assertNotEqual(
+                            inputs.get("name"),
+                            "npm-cli",
+                            f"{workflow_path}:{job_name} downloads an executable npm CLI",
+                        )
+                        path = str(inputs.get("path", ""))
+                        if path:
+                            artifact_paths.append(path.rstrip("/"))
+                            self.assertNotRegex(
+                                path,
+                                r"(?i)(?:^|/)node_modules(?:/|$)|\.bin(?:/|$)",
+                                f"{workflow_path}:{job_name} downloads executable dependencies",
+                            )
+                run_text = "\n".join(str(step.get("run", "")) for step in steps if isinstance(step, dict))
+                self.assertNotRegex(
+                    run_text,
+                    r"(?im)^\s*(?:node|python(?:\d+)?|bash|sh)\s+(?:\"?\$?(?:GITHUB_WORKSPACE|RUNNER_TEMP)/)?(?:\./)?(?:dist|updates|release-artifacts)(?:/|\s)",
+                    f"{workflow_path}:{job_name} executes a downloaded artifact",
+                )
+                for artifact_path in artifact_paths:
+                    self.assertNotRegex(
+                        run_text,
+                        rf"(?im)^\s*(?:node|python(?:\d+)?|bash|sh)\s+(?:-[A-Za-z0-9]+\s+)*[\"']?(?:\$(?:GITHUB_WORKSPACE|RUNNER_TEMP)/)?(?:\./)?{re.escape(artifact_path)}/",
+                        f"{workflow_path}:{job_name} executes a program from artifact path {artifact_path}",
+                    )
+                    self.assertNotRegex(
+                        run_text,
+                        rf"(?im)^\s*(?:\./|source\s+|\.\s+)[\"']?(?:\$(?:GITHUB_WORKSPACE|RUNNER_TEMP)/)?{re.escape(artifact_path)}/",
+                        f"{workflow_path}:{job_name} sources or directly executes a downloaded artifact",
+                    )
+
+                # Downloaded artifacts may be verified or passed to a trusted publisher, but the publisher CLI must
+                # be installed in this job from the trusted checkout's integrity-locked file with scripts disabled.
+                if "npm publish" in run_text or "npm-publish.sh" in run_text:
+                    self.assertIn("npm ci --ignore-scripts --prefix .github/tools/npm", run_text, f"{workflow_path}:{job_name}")
+                    self.assertNotIn("npm-cli.js", run_text, f"{workflow_path}:{job_name}")
+
     def test_model_secrets_are_unavailable_to_pull_request_controlled_workflow_code(self):
         workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]
         for workflow in workflows:
