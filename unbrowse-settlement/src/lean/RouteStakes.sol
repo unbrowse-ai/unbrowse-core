@@ -120,8 +120,15 @@ contract RouteStakes {
     mapping(bytes32 => bool) public takenDown;
 
     /// @notice Stake on a route that came from a bounty (R8.27), per route and wallet, as Settlement's bounties
-    ///         assigned it, less what the wallet took off the route since. A proof burns none of it (R8.30).
-    mapping(bytes32 => mapping(address => uint256)) internal bountyOn;
+    ///         assigned it, less what the wallet took off the route since. A proof burns none of it (R8.30). Kept with the
+    ///         wallet generation it was staked in: a fraud proof against the wallet takes it with the bond (R6.16), so it
+    ///         never shelters stake the wallet stakes after, nor lets a reopen pull that stake off uncooled.
+    mapping(bytes32 => mapping(address => BountyPart)) private _bountyOn;
+
+    struct BountyPart {
+        uint224 amount;
+        uint32 gen;
+    }
 
     /// @notice The key a leak proof's takedown of `contributor`'s entries on `route` is kept under:
     ///         `keccak256(abi.encode(contributor, route))`.
@@ -202,8 +209,8 @@ contract RouteStakes {
     function unstakeFrom(bytes32 route, uint256 amount) external {
         if (amount == 0) revert ZeroAmount();
         // Stake taken off a route leaves its bounty part first, so stake staked later can't shelter under it.
-        uint256 d = bountyOn[route][msg.sender];
-        bountyOn[route][msg.sender] = d > amount ? d - amount : 0;
+        uint256 d = _bountyOf(route, msg.sender);
+        _setBounty(route, msg.sender, d > amount ? d - amount : 0);
         _unstake(route, msg.sender, amount);
     }
 
@@ -220,17 +227,17 @@ contract RouteStakes {
         if (from != 0) {
             // Stake a proof reaches must be judged first (`register`): what it froze stays frozen, still bounty (R8.30).
             (uint256 staked,,) = _book.stakeOf(from, who, now_);
-            uint256 d = bountyOn[from][who];
+            uint256 d = _bountyOf(from, who);
             amount = d < staked ? d : staked;
             if (amount == 0) return 0;
-            bountyOn[from][who] = d - amount;
+            _setBounty(from, who, d - amount);
             _book.unstake(from, who, amount, now_, 0);
             _staked(who, from, -int256(amount));
             return amount;
         }
         // The poster's own UNB left on the route, not earned stake: it weighs its UNB (R6.38).
         _stakeAs(who, to, amount, amount, now_);
-        bountyOn[to][who] += amount;
+        _setBounty(to, who, _bountyOf(to, who) + amount);
         _staked(who, to, int256(amount));
         return amount;
     }
@@ -379,7 +386,7 @@ contract RouteStakes {
         // The bounty part of what was frozen is spared (R8.30): verifying a builder by use is not backing it. It goes back
         // on the route as bounty stake, so the bounty can still take it back when the route has failed (R8.5). Stake a
         // conviction since took with the wallet's bond has nothing to go back.
-        uint256 d = own ? bountyOn[route][wallet] : 0;
+        uint256 d = own ? _bountyOf(route, wallet) : 0;
         if (d > frozen) d = frozen;
         burn -= burn * d / frozen;
         if (d != 0) _book.stake(route, wallet, d, type(uint256).max, epoch());
@@ -490,7 +497,17 @@ contract RouteStakes {
     /// @notice `wallet`'s bounty stake on `route` (R8.27) not yet taken off it or back to its bounty: on the route, or
     ///         frozen by a proof until that is judged. A void record has none: the proof against the wallet took it.
     function bountyStakeOf(bytes32 route, address wallet) external view returns (uint256) {
-        return _book.isVoid(route, wallet) ? 0 : bountyOn[route][wallet];
+        return _book.isVoid(route, wallet) ? 0 : _bountyOf(route, wallet);
+    }
+
+    /// @dev `wallet`'s bounty stake on `route` of its generation now: none of an earlier one, which a proof took.
+    function _bountyOf(bytes32 route, address wallet) private view returns (uint256) {
+        BountyPart storage p = _bountyOn[route][wallet];
+        return p.gen == _book.gen[wallet] ? p.amount : 0;
+    }
+
+    function _setBounty(bytes32 route, address wallet, uint256 amount) private {
+        _bountyOn[route][wallet] = BountyPart(uint224(amount), _book.gen[wallet]);
     }
 
     /// @notice `wallet`'s checks on `route`: the epoch its stake began counting (zero: it isn't, so its next check starts

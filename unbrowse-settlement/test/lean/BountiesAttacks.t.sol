@@ -53,6 +53,28 @@ contract BountiesAttacksTest is BountiesBase {
         );
     }
 
+    /// A fraud proof against the poster takes its bounty stake with the rest of its bond. What it stakes on the route
+    /// after rejoining is ordinary stake: no bounty record of the old generation shelters it, and a reopen can't pull it
+    /// off the route uncooled.
+    function test_bounty_stake_does_not_survive_its_owners_conviction() public {
+        uint256 id = _post(poster, 10 * K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
+        assertEq(st.bountyStakeOf(ROUTE_A, poster), 5 * K);
+        vm.prank(address(st.court()));
+        st.forfeitLeak(poster, ROUTE_A, ENTRY_A);
+        _list(poster, _id("poster-own"), "poster.example"); // it lists again, and so rejoins
+        _unb(poster, 2 * K);
+        vm.prank(poster);
+        st.stakeOn(ROUTE_A, 2 * K);
+        assertEq(st.bountyStakeOf(ROUTE_A, poster), 0, "the convicted generation's bounty stake is gone");
+        vm.prank(builder);
+        s.delistEntry(ENTRY_A);
+        b.reopen(id);
+        assertEq(_staked(ROUTE_A, poster), 2 * K, "the new stake stays on the route");
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Withdrawn), "nothing came back");
+    }
+
     // ─────────────────────────────────────────── B-1: a release is the poster's named call, bound to one report
 
     /// A builder reports an entry that never answered the intent and the poster declines it. The poster later pays
