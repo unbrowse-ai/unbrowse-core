@@ -222,6 +222,11 @@ browser download authority or raise the minimum when metadata is missing, expire
 offline devices or key stores. Root and targets need at least two distinct public keys; timestamp needs one. Keep all
 private keys and backups offline and outside the repository. Do not invent keys.
 
+**Order matters:** first merge and ship the release tooling that contains `co-sign` to `main`. The `targets-cosign`
+workflow checks out `main`, so switching the targets role to 2-of-N before that code is on `main` makes co-signed
+changes fail closed. `root-check` rejects a targets threshold of 2 or more unless the trusted `main` checkout contains
+the co-sign command.
+
 ```sh
 umask 077
 checkout=$PWD
@@ -276,10 +281,42 @@ first target signature is valid and distinct; and that the proposed target paylo
 the requested action. For a release, it has also checked the manifest signature and package integrity values against the
 signed artifact inventory and actual package bytes. Review the human-readable target diff before approving. The release
 workflow's co-signer uses the verifier on protected `main`, so merge this verifier to `main` before activating a 2-of-N
-targets role. `root-check` also runs in PR CI and before update metadata signing. Keep `UNBROWSE_RELEASE_KEY` only while
-legacy nodes need the older `manifest.sig`; metadata tooling refuses to use it for targets or timestamp after root 2 is
-current. Remove repository-level copies after any needed secrets are in the environment. The node cannot tell whether
-GitHub has environment reviewers or whether a secret is repository-scoped: those settings are outside the repository.
+targets role. Until that verifier is on `main`, any change needing a second targets signature fails closed. `root-check`
+also runs in PR CI and before update metadata signing.
+
+`UNBROWSE_RELEASE_KEY` has a lasting CI role: it is the build-attestation key. The `release` environment uses it to
+sign `manifest.sig` and `release-artifacts.json`, and the co-signer verifies those signatures and package hashes for
+each release. Keep it in the protected `release` environment after legacy nodes stop needing `manifest.sig`; do not put
+it in node trust after the offline-root transition, or use it for targets or timestamp signatures. The built-in offline
+root must name only the offline root, targets and timestamp keys. Removing the attestation key requires first changing
+the manifest and artifact-inventory signing and verification to a replacement key, then migrating the release
+environment and verifier together. Remove repository-level secret copies after the environment secrets are configured.
+The node cannot tell whether GitHub has environment reviewers or whether a secret is repository-scoped: those settings
+are outside the repository.
+
+**Co-signer independence depends on GitHub settings.** If the repository's plan does not provide branch protection and
+environment reviewers/secrets for private repositories, the co-signature's independence rests only on the security of
+every account and token with write access. In that case, keep `UNBROWSE_TARGETS_KEY_2` offline and run the co-signer by
+hand from a clean checkout of `main`. The command fetches current published metadata itself; keep the partial output
+and release inputs as data, and inspect the targets summary before signing:
+
+```sh
+cd /path/to/unbrowse-core
+git checkout main
+test -z "$(git status --porcelain)"
+UNBROWSE_TARGETS_KEY_2="$(cat "$KEYDIR/targets-b.pem")" \
+UNBROWSE_TIMESTAMP_KEY="$(cat "$KEYDIR/timestamp.pem")" \
+node .github/scripts/updates.mjs co-sign "$PARTIAL_DIR" --action "$ACTION" --value "$VALUE" --out "$OUTPUT_DIR"
+```
+
+For a release, use the release inputs instead of `--value`:
+
+```sh
+UNBROWSE_TARGETS_KEY_2="$(cat "$KEYDIR/targets-b.pem")" \
+UNBROWSE_TIMESTAMP_KEY="$(cat "$KEYDIR/timestamp.pem")" \
+node .github/scripts/updates.mjs co-sign "$PARTIAL_DIR" --action release --release-version "$VERSION" \
+  --manifest-dir "$DIST_DIR" --inventory-dir "$INVENTORY_DIR" --out "$OUTPUT_DIR"
+```
 
 **GitHub-side checklist (owner action).** In Settings → Environments → `release`, require named reviewers and restrict
 deployments to the intended branch and tag allowlist (`staging`, `release/*`, and reviewed `v*` tags). Move release,
