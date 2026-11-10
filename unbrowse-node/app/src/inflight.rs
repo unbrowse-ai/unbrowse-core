@@ -166,7 +166,9 @@ pub async fn settle<P: Provider>(p: &P, key: &str) -> Result<Settled, String> {
         let Ok(r) = rpc::finalized(p, r).await else { return Ok(Settled::Waiting(s)) };
         let at = r.block_number.ok_or("the receipt names no block")?;
         let proven = match crate::proof::prove_on(p, s.tx, at, None).await {
-            Ok(crate::proof::Inclusion::Proven(proven)) => Some(proven.ran),
+            // A once-only write's outcome needs more than the one RPC's word behind its block (`Proven::agreed`).
+            Ok(crate::proof::Inclusion::Proven(proven)) if proven.agreed => Some(proven.ran),
+            Ok(crate::proof::Inclusion::Proven(_)) => None,
             Ok(crate::proof::Inclusion::Unprovable(_)) => None,
             Err(e) => {
                 rpc::halt(&e);
@@ -200,12 +202,12 @@ pub async fn settle<P: Provider>(p: &P, key: &str) -> Result<Settled, String> {
         let Ok(r) = rpc::finalized(p, r).await else { continue };
         let at = r.block_number.ok_or("the receipt names no block")?;
         match crate::proof::prove_on(p, *h, at, None).await {
-            Ok(crate::proof::Inclusion::Proven(_)) => {
+            Ok(crate::proof::Inclusion::Proven(other)) if other.agreed => {
                 done(key)?;
                 tell(&s, "failed", "It never took effect: another of the node's own transactions, proven final, took its nonce. Nothing moved, and the node sends it again if it is still wanted");
                 return Ok(Settled::Clear);
             }
-            Ok(crate::proof::Inclusion::Unprovable(_)) => {}
+            Ok(crate::proof::Inclusion::Proven(_)) | Ok(crate::proof::Inclusion::Unprovable(_)) => {}
             Err(e) => {
                 rpc::halt(&e);
                 return Ok(Settled::Waiting(s));
@@ -364,7 +366,7 @@ where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
 {
-    rpc::write_gate(&call.provider, wallet.chain()).await.map_err(|e| format!("{what}: {e}"))?;
+    rpc::write_gate(&call.provider, wallet.chain(), rpc::Signs::Once).await.map_err(|e| format!("{what}: {e}"))?;
     if let Some(short) = crate::chain::short_of(call, me).await.map_err(|e| format!("{what}: {e}"))? {
         return Err(format!("{what}: {short}"));
     }
@@ -388,7 +390,7 @@ where
     let mined = rpc::receipt_of(p, tx, rpc::RECEIPT_TIMEOUT).await.map_err(|e| rpc::unsettled_error(what, e))?;
     let receipt = rpc::finalized(p, mined).await.map_err(|e| rpc::unsettled_error(what, e))?;
     let proven = rpc::settle_proven(p, spend, tx, &receipt, Some(crate::proof::signed_fee(&signed))).await.map_err(|e| rpc::unsettled_error(what, e))?;
-    match verdict(receipt.status(), proven.map(|p| p.ran)) {
+    match verdict(receipt.status(), proven.filter(|p| p.agreed).map(|p| p.ran)) {
         Verdict::Landed => Ok(receipt),
         Verdict::Reverted => {
             done(key)?;
