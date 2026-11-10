@@ -1354,8 +1354,9 @@ mod tests {
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     }
 
-    /// While a checkout on any site waits for the owner, a route that changes state sends nothing, though its host is
-    /// one the checkout never named (where an order may be committed that the node hasn't seen yet); a read route goes.
+    /// While a checkout on any site waits for the owner, no route reaches any host, though its host is one the
+    /// checkout never named (where an order may be committed that the node hasn't seen yet): a POST route, and a GET
+    /// route too, since a GET can commit as well. The agent hears why. Released, both go.
     #[test]
     fn a_route_to_a_host_no_checkout_named_changes_nothing_while_one_waits() {
         use std::io::{BufRead, Write};
@@ -1395,9 +1396,13 @@ mod tests {
         let why = match &refused { Ok(c) => c.error.clone().unwrap_or_default(), Err(e) => e.clone() };
         assert!(refused.as_ref().map(|c| !c.ok).unwrap_or(true) && why.contains("waiting for the owner"), "{why}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the other host");
-        assert!(call("read-elsewhere", &HashMap::new(), "an agent").unwrap().ok, "a read route goes on");
+        let get = call("read-elsewhere", &HashMap::new(), "an agent");
+        let why = match &get { Ok(c) => c.error.clone().unwrap_or_default(), Err(e) => e.clone() };
+        assert!(get.as_ref().map(|c| !c.ok).unwrap_or(true) && why.contains("waiting for the owner"), "a GET route waits too: {why}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the other host");
         crate::payhold::release("a-checkout.example").unwrap();
         assert!(call("confirm-elsewhere", &HashMap::new(), "an agent").unwrap().ok, "released, the write goes");
+        assert!(call("read-elsewhere", &HashMap::new(), "an agent").unwrap().ok, "and the GET");
     }
 
     /// A list longer than 25 comes back whole when the answer fits a reply (183 rows of a day's numbers); one too big

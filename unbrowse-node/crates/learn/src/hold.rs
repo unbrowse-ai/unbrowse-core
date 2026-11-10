@@ -8,11 +8,11 @@
 //! [`crate::replay::HttpFetch`]), and the browser the node drives for a walled step, a heal's walk, a signing page and
 //! a mint ([`crate::mint::BrowserMint`]). A request it refuses is never sent.
 //!
-//! A second rule covers what no host list can: while any checkout waits for the owner ([`set_waiting`]), nothing the
-//! node sends may change state anywhere, since the order may be committed through a host the checkout reaches only
-//! later. Every request but a `GET` or `HEAD` is refused on every host ([`check_request`]), a route the write rules
-//! class as a write sends nothing at all (`RouteClient`), and the browser the node drives (which can send anything)
-//! takes no step. Reads to other hosts go on.
+//! A second rule covers what no host list can: while any checkout waits for the owner ([`set_waiting`]), the node sends
+//! no request at all, of any method, to any host ([`check_request`]), runs no route (`RouteClient`), and drives no page
+//! in its own browser, since the order may be committed through a host the checkout reaches only later, and a `GET`
+//! can commit as well as a `POST`: a request's method is no evidence that it changes nothing. The agent's own reads of
+//! pages in the browser on sites the hold doesn't cover are judged apart (`browse::reads_a_page`).
 
 use std::sync::{Arc, RwLock};
 
@@ -41,10 +41,6 @@ pub fn waiting() -> Option<String> {
     rule()
 }
 
-/// Whether `method` only reads: `GET` or `HEAD`. Anything else, an unknown method included, may change state.
-pub fn reads(method: &str) -> bool {
-    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
-}
 
 /// Why a request to `url` may not be sent now, if it may not.
 pub fn refused(url: &url::Url) -> Option<String> {
@@ -60,11 +56,11 @@ pub fn check(url: &url::Url) -> Result<(), crate::replay::ReplayError> {
     }
 }
 
-/// Both rules for one request: refused to a held host, and, while a checkout waits, refused anywhere unless it only
-/// reads ([`reads`]). Nothing refused is sent.
-pub fn check_request(url: &url::Url, method: &str) -> Result<(), crate::replay::ReplayError> {
+/// Both rules for one request: refused to a held host, and, while a checkout waits, refused to every host, whatever
+/// its method (`_method` is no evidence of safety: a `GET` can commit an order). Nothing refused is sent.
+pub fn check_request(url: &url::Url, _method: &str) -> Result<(), crate::replay::ReplayError> {
     check(url)?;
-    match waiting().filter(|_| !reads(method)) {
+    match waiting() {
         Some(why) => Err(crate::replay::ReplayError::Refused(why)),
         None => Ok(()),
     }
@@ -105,29 +101,28 @@ mod tests {
         assert!(super::refused(&url::Url::parse("https://other.invalid/").unwrap()).is_none());
     }
 
-    /// While a checkout waits for the owner, nothing that may change state is sent to any host, however unrelated:
-    /// a POST (or any method but GET and HEAD) is refused by both transports before it leaves, and so is the browser the
-    /// node drives. A read to an unrelated host goes. When nothing waits, the POST goes as before.
+    /// While a checkout waits for the owner, no request of any method leaves for any host, however unrelated: a GET to
+    /// a processor's `/confirm?order=…` commits as surely as a POST, so method is no evidence of safety. Both transports
+    /// refuse a GET and a HEAD as they refuse a POST, before anything leaves, and so does the browser the node drives.
+    /// When nothing waits, they go as before.
     #[test]
-    fn while_a_checkout_waits_nothing_that_changes_state_leaves_for_any_host() {
-        // The rule reads this thread's flag alone: tests beside this one are never waiting.
+    fn a_state_changing_get_to_an_unheld_destination_is_blocked_while_any_hold_waits() {
         super::wait_here(true);
-        let url = url::Url::parse("https://unrelated-processor.invalid/v1/confirm").unwrap();
-        for method in ["POST", "PUT", "PATCH", "DELETE", "PURGE"] {
+        let url = url::Url::parse("https://ninth-processor.invalid/confirm?order=42").unwrap();
+        for method in ["GET", "HEAD", "get", "POST", "PUT", "PATCH", "DELETE", "PURGE"] {
             let e = super::check_request(&url, method).unwrap_err();
             assert!(matches!(&e, crate::replay::ReplayError::Refused(why) if why.contains("waiting")), "{method}: {e:?}");
         }
-        let req = crate::replay::Request { method: "POST".into(), url: url.clone(), exchange: 0, headers: vec![], body: Some(b"go".to_vec()) };
-        let mut plain = crate::replay::HttpFetch::new().unwrap();
-        let mut chrome = crate::http::ChromeFetch::new().unwrap();
-        for e in [crate::replay::Fetch::fetch(&mut plain, &req).unwrap_err(), crate::replay::Fetch::fetch(&mut chrome, &req).unwrap_err()] {
-            assert!(matches!(&e, crate::replay::ReplayError::Refused(why) if why.contains("waiting")), "{e:?}");
+        for method in ["GET", "HEAD", "POST"] {
+            let req = crate::replay::Request { method: method.into(), url: url.clone(), exchange: 0, headers: vec![], body: None };
+            let mut plain = crate::replay::HttpFetch::new().unwrap();
+            let mut chrome = crate::http::ChromeFetch::new().unwrap();
+            for e in [crate::replay::Fetch::fetch(&mut plain, &req).unwrap_err(), crate::replay::Fetch::fetch(&mut chrome, &req).unwrap_err()] {
+                assert!(matches!(&e, crate::replay::ReplayError::Refused(why) if why.contains("waiting")), "{method}: {e:?}");
+            }
         }
         assert!(super::refused_in_a_browser(&url).is_some(), "the browser the node drives takes no step");
-        for method in ["GET", "HEAD", "get"] {
-            assert!(super::check_request(&url, method).is_ok(), "a read to an unrelated host goes: {method}");
-        }
         super::wait_here(false);
-        assert!(super::check_request(&url, "POST").is_ok());
+        assert!(super::check_request(&url, "GET").is_ok() && super::check_request(&url, "POST").is_ok());
     }
 }
