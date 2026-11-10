@@ -273,15 +273,23 @@ impl Page for CdpPage {
         self.url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
         self.title = v.get("title").and_then(|t| t.as_str()).unwrap_or_default().to_string();
         let html = v.get("html").and_then(|h| h.as_str()).unwrap_or_default().to_string();
+        let text = v.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string();
         let at = url::Url::parse(&self.url).ok();
         // A widget that has answered (its `<widget>-response` field holds a token) is the site's own word that the check
         // passed, wherever its frame still sits: the page is no longer asking, even before it navigates.
         let answered = v.get("answered").and_then(|a| a.as_bool()).unwrap_or(false);
-        let asks = at.as_ref().is_some_and(|at| page_act::asks_a_person(&html, at)) && !answered;
+        // A page that says, in its own words, that it wants a person: a code to type, a slide, a robot check. The same
+        // generic words the test bank labels a challenge by, never a vendor's name; the agent's look settles it.
+        let lower = text.to_lowercase();
+        let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+        let cue = says(&["captcha", "验证码", "verify you are human", "verify you're a human", "verify you’re a human", "please slide to verify", "slide to verify", "i'm not a robot", "i am not a robot", "human verification", "security check"]);
+        // The site's own word that the check was passed, on the page itself: a code challenge whose page stays put.
+        let passed = says(&["验证成功", "verification successful", "captcha is passed", "challenge success"]);
+        let asks = !answered && !passed && (at.as_ref().is_some_and(|at| page_act::asks_a_person(&html, at)) || cue);
         Ok(State {
             url: self.url.clone(),
             title: self.title.clone(),
-            text: v.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string(),
+            text,
             asks_a_person: asks,
         })
     }
