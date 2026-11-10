@@ -128,8 +128,8 @@ shows is that the rank is all it buys.
 ### The pick, and buying rank on a working copy (finding F18)
 
 The pick (`rank.pick`, R3.4) is an action in the random runs (`pickPay`): an honest payer new to a route calls the
-entry its draw gives it, in proportion to rank, with a 5% exploration share for entries with no rank yet, and picks
-again after a failed call. `the_pick_follows_rank_outside_its_exploration_share` is an invariant, and three witnesses
+entry its draw gives it, in proportion to rank, with a 5% exploration share for entries with no rank yet. Each
+action is one pick and one paid line; after a failed call the payer may pick again. `the_pick_follows_rank_outside_its_exploration_share` is an invariant, and three witnesses
 show the rank pick, the exploration pick and the retry are reached. Honest payers pay an entry once, as before.
 
 The scenarios read the pick as its expected value: of ten paid lines a day for the route, each entry gets its share by
@@ -160,7 +160,7 @@ against one is a rule against the other. Lewis accepted it as competition on 10 
 
 | File | What |
 |---|---|
-| [`coins.qnt`](coins.qnt) | module `coins`: the coins, their curves and pools, UNB's swap pool, staking, checks, paid calls and the fetch that buys, bounties, the rank and the pick, the attacker's moves, every invariant, the `witness_never_*` reachability witnesses, and 42 `run` scenario tests with the `*_report` vals that hold their numbers. Thirteen `const` switches, and fourteen modules at the end that set them ([Switches](#switches)) |
+| [`coins.qnt`](coins.qnt) | module `coins`: the coins, their curves and pools, UNB's swap pool, staking, checks, paid calls and the fetch that buys, bounties, the rank and the pick, the attacker's moves, every invariant, the `witness_never_*` reachability witnesses, and 42 `run` scenario tests (21 written for `coins_before`, 21 `n_` tests for `coins_current`), most with a `*_report` val that holds their numbers. Thirteen `const` switches, and fourteen modules at the end that set them ([Switches](#switches)) |
 | [`check.sh`](check.sh) | runs every result in [Results](#results) with its seed and prints one line each; exits non-zero on any unexpected result |
 | [`traces.sh`](traces.sh), [`itf-to-steps.mjs`](itf-to-steps.mjs) | write the trace fixtures under `test/coins/fixtures/quint/` that a Foundry replay will run. Last committed on 10 Nov 2026 at 16:05, before the fetch paid stakers, before UNB's swap pool and before the 65/30/5 split: they are stale |
 | [`violations.sh`](violations.sh), [`violations/`](violations) | the shortest counterexample the simulator finds for each open finding, in the same step format plus a `broken` field. The eight files were written on 10 Nov 2026 at about 14:35, before the second round: they are stale |
@@ -404,7 +404,7 @@ under up to ten seeds, stopping at the first that finds it; every one here was f
 | `no_attacker_nets_unb_from_honest_non_traders` | **violation** | **violation** | **violation** | **violation** | **violation** | **violation** |
 
 **Witnesses:** all 31 that should be reached are, at 10,000 samples of 30 steps. Two lines of the run were marked
-UNEXPECTED, and neither is a finding. `witness_never_an_exploration_pick` printed no verdict once, under load; re-run
+UNEXPECTED, and neither is a finding. `witness_never_an_exploration_pick` ended in an error with no verdict once, under load; re-run
 with seeds `0x5` and `0x1` it is a violation (reached). `witness_never_a_broken_route_ranked_beside_a_working_one` was
 expected to hold when the run started and is a violation (reached, seed `0x7`); `check.sh` now expects that.
 `witness_never_a_graduation` holds in `coins_no_graduation` and `witness_never_a_fraud_proof` in `coins_current`, as
@@ -566,7 +566,7 @@ The model follows the graph first, then Lewis's decisions, then the fork, then #
 
 **Lewis's decisions against the graph at `c10c1ae`, the fork and #236:**
 
-6. *The fee split.* R4.1's adopted split is 55/30/5/5/5, and the fork's `[route_coin]` takes a lister cut and a platform
+6. *The fee split.* R4.1's split in the fork is 55/30/5/5/5 (the one the deployed contracts pay), and the fork's `[route_coin]` takes a lister cut and a platform
    cut from the contributor share. The model follows `decide.one-part-to-stake`: 65/30/5, nothing to the server or
    the platform, no lister cut.
 7. *What a paid line does with the route's share.* The fork and #236 pay it to holders and the lister in USDC. The
