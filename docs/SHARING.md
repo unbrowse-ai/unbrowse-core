@@ -195,6 +195,11 @@ content identifier and the graph the route runs, so another version or a heal is
 with none of the owner's session. A route that could use no session (the owner holds none for its site, and none of its
 steps names a session value or is answered with a cookie) isn't asked about.
 
+Nor does it carry a session it made for itself without that yes. A cookie or token the site sets during the call
+(a sign-in fixed in the route, under a name the owner's jar never held) is never sent again in that call. The rule is
+`client::sendable`: a stranger's call carries only what the owner's jar held when it began. So the caller's values never
+reach an account the route's author signed it into. The owner's yes covers both, and the question says so.
+
 With that yes, it runs under the owner's session for its site, and nothing it earns is kept:
 
 - **No write to the jar.** Cookies and tokens its answers set live for its call alone. That covers each step, its
