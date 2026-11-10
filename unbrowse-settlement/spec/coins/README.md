@@ -122,7 +122,7 @@ Four scenarios state what it does:
 The majority holder is the accepted cost of a rank with no identity weight: rank is what is locked. What the model
 shows is that the rank is all it buys.
 
-### The pick, and buying rank on a working copy (finding F18, open)
+### The pick, and buying rank on a working copy (finding F18)
 
 The pick (`rank.pick`) is modelled in scenarios only, as its expected value: of ten paid lines a day for the route,
 each entry gets its share by rank that day. b1 is the base case (the lister's 300 staked, one user). A1 has `x` UNB
@@ -145,7 +145,7 @@ gains (`n_backing_a_working_route_pays_more_than_copying_it`). At ten times they
 copy starts a curve of its own from the bottom. The copier's worth includes the server share it earns by serving (5 a
 line). Users are served either way and lose nothing; the loser is the first lister, who keeps an eighth of its income
 against the largest copier. A copy and a fix are the same act (a new body with its own coin), so a rule against one
-is a rule against the other. This is open: nothing in the design stops it, and no fix has been modelled.
+is a rule against the other. Lewis accepted it as competition on 10 November (graph `decide.capital-copy-accepted`): nothing in the design stops it. The test keeps its `n_open_` name.
 
 ## Files
 
