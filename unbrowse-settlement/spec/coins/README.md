@@ -70,16 +70,20 @@ What this accepts, and what is still open:
 - **Money held in the coin lifts rank for as long as it is held**, staked or not, through the market cap.
 - **A limit protects only a poster who sets one.**
 - **Release by use releases little** (15.5% of what the lines paid).
-- **The fee split**: the site, server, platform and burn shares are paid in USDC as adopted (30/5/5/5). The 55%
-  contributor share is paid to earlier stake and buys the coin (`FETCH_PAYS`, Lewis's word of 10 November; steefpls is
-  asked on graph PR 6). UNB is priced at one USDC unit per UNB unit through a "swap" account, so one model fetch is a
-  sixth of the lister's launch buy: read the directions, not the sizes.
+- **The fee split** is the graph's (`decide.one-part-to-stake`, Lewis, 10 November): the route 65%, the site 30%, the
+  burn 5%, nothing to a server or the platform. The route's 65% is paid to earlier stake and buys the coin
+  (`FETCH_PAYS`). This spec ran the earlier 55/30/5/5/5 until late on 10 November; every figure below is on 65/30/5.
+- **UNB's price is a pool's.** The "swap" account is a constant-product UNB/USDC pool that opens at one USDC unit per
+  UNB unit. A fetch's buy moves it, honest wallets trade in it in the random runs, and `the_swap_pool_never_loses` is an
+  invariant. One model fetch is still about a fifth of the lister's launch buy: read the directions, not the sizes.
+- **The release cap of 15.5%** was the platform's and burn's part of the old split. Under 65/30/5 that part is 5%.
+  The number is Lewis's and is kept; whether it follows the split is open (graph `open.use-match-after-split`).
 - **`a_stake_never_lowers_rank` and `a_sale_never_raises_rank`** hold only to within a rounding bound: 3 thousandths
   of a UNB unit for a stake, and five UNB units of collateral for a sale (the market cap never rises on a sale). The
   random runs found rises above one unit and none at five; that this is all rounding is not proven.
 
-`all_invariants` is eighteen invariants. There are 41 scenario tests: the 21 of the first round on `coins_before`, and
-20 (`n_`) on `coins_current`, `coins_small_net`, `coins_weighted`, `coins_bounty_dev_buy` and `coins_all_buy` (the
+`all_invariants` is twenty invariants. There are 42 scenario tests: the 21 of the first round on `coins_before`, and
+21 (`n_`) on `coins_current`, `coins_small_net`, `coins_weighted`, `coins_bounty_dev_buy` and `coins_all_buy` (the
 design with the whole share buying).
 
 ### The fix overtakes the broken route
@@ -90,62 +94,66 @@ user's fetch counts as the first user's second does, so four wallets stand for a
 
 | Fetches of the fix | 0 | 4 | 5 | 6 | 7 | 8 | 16 |
 |---|---|---|---|---|---|---|---|
-| Fix's rank as a share of the broken route's | 0% | 79% | 89% | 98% | 108% | 117% | 188% |
+| Fix's rank as a share of the broken route's | 0% | 84% | 95% | 105% | 116% | 126% | 206% |
 
-The seventh fetch crosses, and it crosses the same with the fetches a day apart. The count is this scenario's: it moves
+The sixth fetch crosses, and the eighth is ahead with the fetches a day apart. The count is this scenario's: it moves
 with how much the stayer holds against the size of a fetch.
 
 ### A fetch pays the stake before it, then buys (`FETCH_PAYS`)
 
 Lewis asked on 10 November for a clean way to pay stakers in USDC and buy the coin, and took this one ("i loike the
 design yes"). `coins_current` has it on; `coins_all_buy` is the design with the whole share buying. Every coin of the
-fixed supply earns the same part of the contributor share of a paid line. Staked, checked coins that were staked before
+fixed supply earns the same part of the route's share of a paid line. Staked, checked coins that were staked before
 this epoch are paid their part in USDC. The part of every other coin (unsold on the curve, held unstaked, staked too
 recently) buys the coin for the payer, staked as before. It sets no new number: the split is the staked part of the
 supply.
 
 | Fetches so far, one a day | 1 | 4 | 16 | 48 |
 |---|---|---|---|---|
-| Supply staked | 2% | 8% | 22% | 42% |
-| Of the next fetch's share of 55: paid to stakers in USDC | 1 | 4 | 12 | 23 |
-| Coins the next fetch buys (with all 55 buying) | 17,866 (18,198) | 15,297 (16,440) | 9,415 (11,454) | 4,111 (5,517) |
-
-Four scenarios state what it does:
+| Supply staked | 3% | 9% | 25% | 45% |
+| Of the next fetch's share of 65: paid to stakers in USDC | 2 | 5 | 16 | 29 |
+| Coins the next fetch buys | 20,393 | 17,349 | 9,757 | 4,043 |
 
 | Test | What it shows |
 |---|---|
-| `n_a_fetch_pays_those_before_it_and_not_its_payer` | Of a ten-line fetch's share of 550, the lister's stake is paid 53 and the payer nothing; the next fetch pays that payer 66 and 127 in all |
+| `n_a_fetch_pays_those_before_it_and_not_its_payer` | Of a ten-line fetch's share of 650, the lister's stake is paid 63 and the payer nothing; the next fetch pays that payer 90 and 165 in all |
 | `n_a_broken_route_pays_its_stakers_nothing` | After the break ten failed lines pay no staker and cost the caller nothing |
-| `n_a_wash_gets_back_only_its_part_of_the_supply` | A washer holding 11% of the supply staked pays 10,000 and gets 624 back as a staker, 500 as the server and coins worth 4,776: it loses 4,100, the site, platform and burn shares |
-| `n_a_majority_holder_buys_rank_and_nothing_else` | A holder staking 3,000 on a rival route (ten times the lister's stake) outranks it six to one. When its route breaks, the callers it draws lose nothing, it earns nothing, and its 3,000 sells for 2,979 |
+| `n_a_wash_gets_back_only_its_part_of_the_supply` | A washer holding 11% of the supply staked pays 10,000 and gets 755 back as a staker and coins worth 5,308: it loses 3,937, the site's and the burn's shares and the price it moved |
+| `n_a_majority_holder_buys_rank_and_nothing_else` | A holder staking 3,000 on a rival route (ten times the lister's stake) outranks it about six to one. When its route breaks, the callers it draws lose nothing, it earns nothing, and its 3,000 sells for 2,986 |
+| `n_use_lifts_unb_and_a_dearer_unb_buys_less_coin` | 100 paid lines (6,500 into a pool of 100,000) lift UNB's price 13%. With UNB at 2.25 the same lines buy 30% fewer coins and leave the rank at 42% |
 
 The majority holder is the accepted cost of a rank with no identity weight: rank is what is locked. What the model
 shows is that the rank is all it buys.
 
 ### The pick, and buying rank on a working copy (finding F18)
 
-The pick (`rank.pick`) is modelled in scenarios only, as its expected value: of ten paid lines a day for the route,
-each entry gets its share by rank that day. b1 is the base case (the lister's 300 staked, one user). A1 has `x` UNB
-and either lists a working near copy b1n, launches it with `x` and stakes (one line from S checks it), or pays one line
-on b1, buys `x` of b1's coin and stakes that. After 16 days (160 lines), in USDC units of worth gained (USDC held and
-owed, UNB, coins at their sale value):
+The pick (`rank.pick`, R3.4) is an action in the random runs (`pickPay`): an honest payer new to a route calls the
+entry its draw gives it, in proportion to rank, with a 5% exploration share for entries with no rank yet, and picks
+again after a failed call. `the_pick_follows_rank_outside_its_exploration_share` is an invariant, and three witnesses
+show the rank pick, the exploration pick and the retry are reached. Honest payers pay an entry once, as before.
+
+The scenarios read the pick as its expected value: of ten paid lines a day for the route, each entry gets its share by
+rank that day. b1 is the base case (the lister's 300 staked, one user). A1 has `x` UNB and either lists a working near
+copy b1n, launches it with `x` and stakes (one line from S checks it), or pays one line on b1, buys `x` of b1's coin
+and stakes that. After 16 days (160 lines), worth gained over doing nothing (A1's idle UNB gains 1,249 as use lifts
+UNB's price), in USDC units:
 
 | A1's `x` | A1 copying | A1 backing b1 | Lister, A1 copying | Lister, A1 backing | Copy's lines of 160 |
 |---|---|---|---|---|---|
-| nothing | | | 2,806 | 2,806 | 0 |
-| 30 (a tenth of the lister's stake) | 308 | 474 | 1,991 | 2,821 | 49 |
-| 300 | 1,196 | 1,834 | 1,684 | 2,855 | 67 |
-| 1,000 | 3,303 | 3,906 | 1,154 | 2,957 | 97 |
-| 3,000 | 6,167 | 6,166 | 667 | 3,353 | 124 |
-| 10,000 | 7,709 | 4,030 | 324 | 6,699 | 143 |
+| nothing | | | 2,447 | 2,447 | 0 |
+| 30 (a tenth of the lister's stake) | 386 | 664 | 1,779 | 2,455 | 49 |
+| 300 | 1,336 | 2,213 | 1,528 | 2,490 | 66 |
+| 1,000 | 3,537 | 4,539 | 1,083 | 2,591 | 95 |
+| 10,000 | 7,998 | 4,422 | 315 | 6,619 | 141 |
 
 Up to about three times the lister's stake, backing the original pays its backer more than copying, and the lister
-gains (`n_backing_a_working_route_pays_more_than_copying_it`). At ten times they tie, and beyond it copying wins
-(`n_open_a_copy_with_thirty_times_the_stake_beats_backing`): buying that much of the original climbs its curve, while a
-copy starts a curve of its own from the bottom. The copier's worth includes the server share it earns by serving (5 a
-line). Users are served either way and lose nothing; the loser is the first lister, who keeps an eighth of its income
-against the largest copier. A copy and a fix are the same act (a new body with its own coin), so a rule against one
-is a rule against the other. Lewis accepted it as competition on 10 November (graph `decide.capital-copy-accepted`): nothing in the design stops it. The test keeps its `n_open_` name.
+gains (`n_backing_a_working_route_pays_more_than_copying_it`). Far above it copying wins
+(`n_open_a_copy_with_thirty_times_the_stake_beats_backing`; with ten times the stake, over 48 days, copying earns
+18,087 against 15,914): buying that much of the original climbs its curve, while a copy starts a curve of its own from
+the bottom. Users are served either way and lose nothing; the loser is the first lister, who keeps about an eighth of
+its income against the largest copier. A copy and a fix are the same act (a new body with its own coin), so a rule
+against one is a rule against the other. Lewis accepted it as competition on 10 November (graph
+`decide.capital-copy-accepted`): nothing in the design stops it. The test keeps its `n_open_` name.
 
 ## Files
 
