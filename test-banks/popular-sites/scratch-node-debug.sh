@@ -11,6 +11,11 @@
 # ALLOW_HEADED=1 lets the node ask again in a window, as an owner's node may: the guards stop refusing `--headed` and a
 # launch without `--headless`, and the node runs with windows allowed (`UNBROWSE_HEADLESS=0`). Use it to check a site
 # whose door refuses a headless browser; the default run stays headless, as CI's does.
+#
+# UNBROWSE_DOM_MODULE points the signing sandbox at a real DOM (a module exporting `Window`, such as happy-dom). A
+# framework page (Etsy's jQuery/polyfills) does not boot on the hand-built shim: install it where the variable points,
+# e.g. `npm --prefix /tmp/dom-test install happy-dom`, and pass `/tmp/dom-test/node_modules/happy-dom`. The sandbox now
+# says when the configured module cannot be loaded instead of silently using the shim.
 set -eu
 
 dir=${1:?usage: scratch-node.sh <folder>}

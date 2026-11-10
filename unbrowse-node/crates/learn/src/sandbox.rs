@@ -56,7 +56,17 @@ const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 // A real DOM, when one is configured (`UNBROWSE_DOM_MODULE`, the path to a module exporting `Window`): a page's
 // framework mounts only on a DOM that is one, and the hand-built shim is not. Optional: without it the shim runs.
 let HD = null;
-try { if (process.env.UNBROWSE_DOM_MODULE) HD = require(process.env.UNBROWSE_DOM_MODULE); } catch (e) { HD = null; }
+try {
+  if (process.env.UNBROWSE_DOM_MODULE) {
+    try { HD = require(process.env.UNBROWSE_DOM_MODULE); }
+    catch (e) {
+      // Silent degradation was the bug: a configured DOM that isn't there leaves the hand-built shim, and a framework
+      // page (jQuery, a polyfill) fails in ways that look like the engine's. Say it.
+      try { process.stderr.write('[sign] the DOM module at ' + process.env.UNBROWSE_DOM_MODULE + ' did not load (' + String((e && e.message) || e) + '); the page boots on the shim, which framework pages do not mount on\n'); } catch (_) {}
+      HD = null;
+    }
+  }
+} catch (e) { HD = null; }
 // A runtime takes its own time to start (a loaded machine, a cold module cache): the parent waits for this mark before
 // it starts the clock, so a slow start is not read as a page that said nothing.
 try { fs.writeFileSync('ready', '1'); } catch (e) {}
