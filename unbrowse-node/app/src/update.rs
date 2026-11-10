@@ -47,8 +47,13 @@ use sha2::{Digest, Sha256, Sha512};
 use crate::store;
 use crate::sync::Locked;
 
-/// The public half of Unbrowse's release key (Ed25519): every role of the built-in root.
+/// The public half of Unbrowse's online release key (Ed25519): targets and timestamp, and root 1 until offline keys
+/// exist. Never use it as a successor root key.
 const RELEASE_KEY: &str = "45e1a25e4ea96bb07b65176cb2d4a2eb754ce8b8eeb4b1b2164ceaf5fce4b0c6";
+
+/// Offline root public keys. Replace this empty placeholder with the owner's generated public keys before producing
+/// a release; private keys are never stored in the repository. See docs/OPERATIONS.md §2 for the ceremony.
+const OFFLINE_ROOT_KEYS: &[&str] = &[];
 
 /// The package on npm the metadata comes in.
 pub const METADATA_PACKAGE: &str = "@unbrowse/updates";
@@ -347,16 +352,38 @@ fn signed_by(file: &Signed, role: &Role, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The root a node trusts before it has checked any: the release key for every role, one signature each. It never
-/// expires, since nothing can sign it again; the owner's root 2, signed by the release key and by the root keys it
-/// names, takes its place and every root after it expires.
+/// The root a node trusts before it has checked any. Targets and timestamp are signed online; once configured, root
+/// signatures are held by the offline keys instead.
 pub fn builtin_root() -> Root {
-    builtin_root_of(RELEASE_KEY)
+    builtin_root_with_roles(RELEASE_KEY, OFFLINE_ROOT_KEYS)
 }
 
 fn builtin_root_of(key: &str) -> Root {
     let one = Role { keys: vec![key.to_string()], threshold: 1 };
     Root { kind: "root".into(), version: 1, expires: u64::MAX, roles: Roles { root: one.clone(), targets: one.clone(), timestamp: one } }
+}
+
+fn builtin_root_with_roles(online_key: &str, offline_keys: &[&str]) -> Root {
+    if offline_keys.is_empty() {
+        return builtin_root_of(online_key);
+    }
+    let online = Role { keys: vec![online_key.to_string()], threshold: 1 };
+    let root = Role { keys: offline_keys.iter().map(|key| (*key).to_string()).collect(), threshold: 2 };
+    Root { kind: "root".into(), version: 1, expires: 4_102_444_800, roles: Roles { root, targets: online.clone(), timestamp: online } }
+}
+
+#[cfg(test)]
+fn offline_root_keys_are_configured(keys: &[&str]) -> bool {
+    keys.len() >= 2 && keys.iter().all(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && *key != RELEASE_KEY)
+}
+
+#[cfg(test)]
+#[test]
+fn release_build_requires_configured_offline_root_keys() {
+    if option_env!("UNBROWSE_RELEASE") == Some("1") {
+        assert!(offline_root_keys_are_configured(OFFLINE_ROOT_KEYS), "release builds require generated offline root public keys");
+    }
+    assert!(!offline_root_keys_are_configured(&[]));
 }
 
 /// The root after `trusted`, if `file` is it: the very next version, signed by enough of `trusted`'s root keys and of
@@ -368,6 +395,22 @@ pub fn next_root(trusted: &Root, file: &[u8]) -> Result<Root, String> {
     }
     signed_by(&s, &trusted.roles.root, &format!("root {} (by root {}'s keys)", new.version, trusted.version))?;
     signed_by(&s, &new.roles.root, &format!("root {} (by its own keys)", new.version))?;
+    if new.roles.root.threshold < 2 {
+        return Err("a successor root needs at least two root keys".into());
+    }
+    if new.expires == u64::MAX {
+        return Err("a successor root must expire".into());
+    }
+    let forbidden: BTreeSet<_> = new.roles.targets.keys.iter()
+        .chain(new.roles.timestamp.keys.iter())
+        .chain(trusted.roles.targets.keys.iter())
+        .chain(trusted.roles.timestamp.keys.iter())
+        .map(|key| key.to_ascii_lowercase())
+        .chain(std::iter::once(RELEASE_KEY.to_string()))
+        .collect();
+    if new.roles.root.keys.iter().any(|key| forbidden.contains(&key.to_ascii_lowercase())) {
+        return Err("successor root keys must be separate from online roles and the release key".into());
+    }
     Ok(new)
 }
 
@@ -1612,6 +1655,31 @@ mod tests {
         assert!(next_root(&builtin, &sign(&root2, &[&release])).is_err());
         assert!(next_root(&builtin, &sign(&root2, &[&release, &root_a])).is_err());
         assert!(next_root(&builtin, &sign(&root2, &[&release, &root_a, &root_b])).is_ok());
+    }
+
+    #[test]
+    fn a_root_signed_by_the_online_key_and_its_own_new_keys_is_refused_unless_its_root_is_offline() {
+        let (release, release_pub) = test_key(1);
+        let (root_a, root_a_pub) = test_key(2);
+        let (root_b, root_b_pub) = test_key(3);
+        let (_, targets_pub) = test_key(4);
+        let (_, timestamp_pub) = test_key(5);
+        let builtin = builtin_root_of(&release_pub);
+
+        let attacker_threshold_one = root_json(
+            2, role(&[&root_a_pub, &root_b_pub], 1), role(&[&targets_pub], 1), role(&[&timestamp_pub], 1),
+        );
+        assert!(next_root(&builtin, &sign(&attacker_threshold_one, &[&release, &root_a])).is_err());
+
+        let attacker_reuses_online_key = root_json(
+            2, role(&[&root_a_pub, &release_pub], 2), role(&[&targets_pub], 1), role(&[&timestamp_pub], 1),
+        );
+        assert!(next_root(&builtin, &sign(&attacker_reuses_online_key, &[&release, &root_a])).is_err());
+
+        let legitimate = root_json(
+            2, role(&[&root_a_pub, &root_b_pub], 2), role(&[&targets_pub], 1), role(&[&timestamp_pub], 1),
+        );
+        assert!(next_root(&builtin, &sign(&legitimate, &[&release, &root_a, &root_b])).is_ok());
     }
 
     /// Once a node has checked a timestamp and targets, older ones are refused even when every signature is good: a
