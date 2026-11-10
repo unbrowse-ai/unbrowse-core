@@ -23,6 +23,20 @@ pub struct ListedEntry {
 /// The entries `Listings` credited from `from` to `to`, each with the contributor its latest credit named, in the
 /// order credited (`Credited`). The chain learns of a listing only at its first claim (R2.18), so this is every entry
 /// some claim has shown, never every listing: listings no claim has shown yet are found between nodes (R2.15).
+/// `credited` over `from` to `to`, its logs checked against the second RPC when one is named (`agreed_logs`).
+pub(super) async fn credited_agreed(p: &impl Provider, d: &Deployment, from: u64, to: u64) -> Result<Vec<(FixedBytes<32>, Address, (u64, u64))>, String> {
+    use alloy::sol_types::SolEvent;
+    let at = listings_of(p, d).await?;
+    let filter = alloy::rpc::types::Filter::new().address(at).event_signature(ListingsDigest::Credited::SIGNATURE_HASH);
+    let mut out: Vec<(FixedBytes<32>, Address, (u64, u64))> = Vec::new();
+    for l in agreed_logs(p, filter, from, to).await? {
+        let Ok(ev) = ListingsDigest::Credited::decode_log(&l.inner) else { continue };
+        out.retain(|(e, _, _)| *e != ev.entryId);
+        out.push((ev.entryId, ev.contributor, (l.block_number.unwrap_or(from), l.log_index.unwrap_or(0))));
+    }
+    Ok(out)
+}
+
 pub(super) async fn credited(p: &impl Provider, d: &Deployment, from: u64, to: Option<u64>) -> Result<Vec<(FixedBytes<32>, Address, (u64, u64))>, String> {
     use alloy::sol_types::SolEvent;
     let at = listings_of(p, d).await?;
