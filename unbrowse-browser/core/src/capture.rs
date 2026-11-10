@@ -67,6 +67,14 @@ impl CaptureLog {
     /// there too (ENGINE-10.2): the list itself is never written in the clear.
     pub fn open_in_sealed(dir: &Path, session: &str, sealer: Option<Box<dyn Sealer>>) -> Option<Self> {
         std::fs::create_dir_all(dir).ok()?;
+        // The logs hold the traffic of signed-in sessions: their folder is the owner's alone, as each log is.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if std::fs::metadata(dir).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() }) {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
         let name: String = session
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -462,6 +470,23 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    /// A capture log holds a signed-in session's traffic: it is the owner's alone, 0600, in a folder that is too, even
+    /// one an earlier version made open to all.
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_log_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("browse");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut log = CaptureLog::open_in(&dir, "site").unwrap();
+        log.write(serde_json::json!({ "type": "action", "action": "open" }));
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("site.jsonl")), 0o600);
     }
 
     /// A log an older engine wrote, with a password as typed, holds only its name once it opens again, and the
