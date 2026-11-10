@@ -198,3 +198,10 @@ the owner may change, which is a new deployment.
   (`VoidMatched`). A contributor paying its own entry from an unlinked wallet used to burn a reporter's 1% for one
   line's platform and burn shares. A lift past the window takes nothing. The constructor refuses a zero
   `FALSE_REPORT_SLASH_BPS`, and a report whose risk rounds to zero reverts `NoExit`.
+- **A self-conviction costs backers no more than it costs the fraudster (R6.31, R6.33).** `RouteStakes.BACKING_CAP`
+  (10x) became `BACKING_CAP_BPS` = 7,500 of the fraudster's forfeited bond: what it loses even when it reports itself.
+  `RoutePool.unfreeze` burns a backer's held earnings in the share its stake was burned and returns the rest to its
+  record; `RouteStakes.unfreeze` marks it for that share of `MARK_EPOCHS`. `convict` opens no proof (returns `k` = 0)
+  when the forfeited bond is under `MIN_BACKING_BOND` = 1,000 UNB, so a no-bond or dust-bond wallet can't freeze a
+  route's backers and every proof that does costs its fraudster at least 750 UNB. `papers/params-map.json` lists
+  `fraud.backing_cap` as unmapped until the papers follow.

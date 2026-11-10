@@ -31,9 +31,10 @@ import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IER
 ///         - **Backing (R6.31, R6.33, R6.34, spec §91).** The proof reaches the stake of wallets that checked the route
 ///           through the fraudulent entry at or before the fraud's epoch, whatever entries their later checks went
 ///           through, as of the fraud's epoch, cooling included. It freezes that stake, and holds what it had earned on the route, while the
-///           court's vote runs; then, unless the backers are spared, it burns it, at most `fraud.backing_cap` times the
-///           fraudster's own forfeited bond in all, pro rata, burns the held earnings, and marks each backer whose stake
-///           it took for `fraud.mark_epochs` from the vote's end. Spared backers get their stake and their held
+///           court's vote runs; then, unless the backers are spared, it burns it, at most `fraud.backing_cap` (75%) of
+///           the fraudster's own forfeited bond in all, pro rata, burns the same share of each backer's held earnings
+///           (the rest is its own again), and marks each backer whose stake it took for that share of
+///           `fraud.mark_epochs` from the vote's end. A forfeited bond under `MIN_BACKING_BOND` opens no proof at all. Spared backers get their stake and their held
 ///           earnings back. While marked, what the wallet's stake earns on any route is burned when
 ///           collected.
 ///         - **Checks (R6.27, R6.29, §73.5 items 2 and 5).** A line checks the route for its contributor only when
@@ -50,9 +51,17 @@ contract RouteStakes {
 
     /// @notice How long a backer whose stake a proof took stays marked, from the vote's end (`fraud.mark_epochs`).
     uint64 internal constant MARK_EPOCHS = 90;
-    /// @notice The most a proof takes from backers in all, as a multiple of the fraudster's own forfeited bond
-    ///         (`fraud.backing_cap`).
-    uint256 internal constant BACKING_CAP = 10;
+    /// @notice The most a proof takes from backers in all, in basis points of the fraudster's own forfeited bond
+    ///         (`fraud.backing_cap`). OPEN (owner-tunable); the conservative default is 75%: what the fraudster loses
+    ///         even when it reports itself and takes the reporter's quarter back. A wallet can sign two listings of its
+    ///         own and reveal them, so whatever a proof costs third parties is a price the fraudster can choose to
+    ///         make them pay; at this cap it never costs them more than it costs the fraudster.
+    uint256 internal constant BACKING_CAP_BPS = 7_500;
+    /// @notice The least forfeited bond that opens a proof against the route's backers (`fraud.min_backing_bond`, OPEN,
+    ///         owner-tunable; one bounty unit, 1,000 UNB). Below it the fraudster still loses its whole bond, but nobody
+    ///         is frozen, burned or marked: a wallet with no bond or a dust bond can't freeze a route's backers, and
+    ///         each proof that does costs its fraudster at least this.
+    uint256 internal constant MIN_BACKING_BOND = 1_000e18;
     /// @notice Distinct payers counted per contributor, as far as the court's juror rule needs (`fraud.juror_payers`).
     uint256 internal constant PAYERS_COUNTED = 10;
 
@@ -353,8 +362,8 @@ contract RouteStakes {
     /// @notice The court found `w` signed conflicting listings of `entry` on `route` (R6.15 (a)), the fraud's epoch being
     ///         `fraudAt`. Forfeits `w`'s whole bond, its claims still vesting and its pool earnings; the
     ///         reporter's share of that bond, all of it `w`'s own, goes to the court (R6.32). Opens a proof on the
-    ///         route that freezes its backers until `until`, capped at BACKING_CAP times `w`'s forfeited bond, which it
-    ///         returns with the proof's number.
+    ///         route that freezes its backers until `until`, capped at BACKING_CAP_BPS of `w`'s forfeited bond, which
+    ///         it returns with the proof's number; a bond below MIN_BACKING_BOND opens none (`k` zero).
     function convict(address w, bytes32 route, bytes32 entry, uint64 fraudAt, uint64 until)
         external
         onlyCourt
@@ -362,8 +371,8 @@ contract RouteStakes {
     {
         uint64 now_ = epoch();
         own = _forfeit(w, route, now_);
-        k = _book.openProof(route, entry, fraudAt, until, own * BACKING_CAP, now_);
-        _mark(w, now_);
+        if (own >= MIN_BACKING_BOND) k = _book.openProof(route, entry, fraudAt, until, own * BACKING_CAP_BPS / 10_000, now_);
+        _mark(w, now_, MARK_EPOCHS);
         _settleForfeit(w, own);
         emit Convicted(w, route, k, entry, own);
     }
@@ -428,7 +437,10 @@ contract RouteStakes {
         uint64 markedUntil;
         if (burn != 0) {
             settlement.forfeit(wallet, burn, address(0), 0);
-            markedUntil = _mark(wallet, until);
+            // Marked for the share of its frozen stake the proof took (R6.33): a backer the cap burns a sliver of is
+            // marked for a sliver of MARK_EPOCHS, so what the mark costs it scales with the cap like the burn does.
+            uint64 epochs = uint64(MARK_EPOCHS * burn / frozen);
+            if (epochs != 0) markedUntil = _mark(wallet, until, epochs);
         }
         emit Unfrozen(wallet, route, k, frozen, burn, markedUntil);
     }
@@ -443,9 +455,9 @@ contract RouteStakes {
         _burnUsdc += _book.clearVoid(route, wallet, now_);
     }
 
-    function _mark(address w, uint64 at) private returns (uint64 until) {
+    function _mark(address w, uint64 at, uint64 epochs) private returns (uint64 until) {
         Mark storage m = _marks[w];
-        until = at + MARK_EPOCHS;
+        until = at + epochs;
         if (until > m.until) m.until = until;
         m.count += 1;
     }

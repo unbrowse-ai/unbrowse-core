@@ -956,6 +956,12 @@ contract ListingsFraudTest is ListingsBase {
         court = st.court();
         // Alice's listing of the route is credited and serves lines, so she has claims vesting.
         _claimWith(_one(_postOne(ALICE_PK, CONTENT)), _id(CONTENT), 10 ether);
+        // And a bond that opens a proof against the route's backers (`MIN_BACKING_BOND`), staked where nobody calls.
+        unb.faucet(alice, 1_000 ether);
+        vm.startPrank(alice);
+        unb.approve(address(s), type(uint256).max);
+        st.stakeOn(HOME, 1_000 ether);
+        vm.stopPrank();
         // The payer is also a verifier: it stakes on the route, and its lines are its checks.
         unb.faucet(payer, 10 ether);
         vm.startPrank(payer);
@@ -1174,7 +1180,7 @@ contract ListingsFraudTest is ListingsBase {
     // ── the backers (R6.31, R6.33; §73.5 items 1 and 4)
 
     /// The proof reaches only stake whose last check in the window went through the fraudulent entry, as of the fraud,
-    /// cooling included; the submitter isn't exempt; the backers' total is at most ten times the fraudster's own bond,
+    /// cooling included; the submitter isn't exempt; the backers' total is at most 75% of the fraudster's own bond,
     /// pro rata; and only backers whose stake is taken are marked, from the vote's end.
     function test_fraud_burnsOnlyStakeThatCheckedThroughTheEntryUpToTheCap() public {
         // The copier serves a copy on the route and stakes there: its checks go through its own entry.
@@ -1193,7 +1199,7 @@ contract ListingsFraudTest is ListingsBase {
         (uint32 count, uint32 k) = st.proofsOn(route, _id(CONTENT));
         assertEq(count, 1);
         (,,,,, uint256 cap) = st.proofOf(route, k);
-        assertEq(cap, 10 * own, "ten times her own bond");
+        assertEq(cap, own * 7_500 / 10_000, "her bond less the reporter's share");
         st.register(route, payer, k);
         st.register(route, copier, k);
         st.register(route, mallory, k);
@@ -1219,10 +1225,11 @@ contract ListingsFraudTest is ListingsBase {
         assertEq(onRoute, copierOn, "untouched");
     }
 
-    /// A fraudster with almost nothing filled burns at most ten times that of anyone else's stake, whoever reports it
-    /// (§73.5 item 1). A check must pay at least `MIN_CHECK_CENTS` (R-8), so the fresh entry a payer checks through
-    /// always fills its contributor's bond a little; the self-report takes back at most a quarter of that.
-    function test_fraud_aDustBondSelfReportBurnsAtMostTenTimesIt() public {
+    /// A fraudster with almost nothing filled convicts itself through a sybil (§73.5 item 1). A check must pay at least
+    /// `MIN_CHECK_CENTS` (R-8), so the fresh entry a payer checks through always fills its contributor's bond a little;
+    /// the self-report takes back at most a quarter of that. Under `MIN_BACKING_BOND` it opens no proof against the
+    /// route's backers: nobody is frozen, burned or marked, so a dust bond can't be spent to freeze them again and again.
+    function test_fraud_aDustBondSelfConvictionReachesNoBacker() public {
         address fresh = vm.addr(FRESH_PK);
         Listings.Shown memory f = _postOne(FRESH_PK, CONTENT);
         ls.show(_one(f)); // credited without a line: nothing withheld into a bond
@@ -1250,17 +1257,21 @@ contract ListingsFraudTest is ListingsBase {
         _warp(1);
         vm.prank(sybil);
         court.reveal(a, sa, b, sb);
+        assertEq(_filled(fresh), 0, "the fraudster loses its whole bond");
         (, uint32 k) = st.proofsOn(route, _id("sha256:fresh-body"));
-        st.register(route, payer, k);
-        (uint256 fp,,) = st.frozenOf(route, k, payer);
-        assertEq(fp, 6 ether, "frozen while the vote runs");
-        _warp(court.VOTE_EPOCHS());
+        assertEq(k, 0, "no proof against the backers");
+        (uint256 staked,,) = st.stakeOf(route, payer);
+        assertEq(staked, 6 ether, "nothing frozen");
+        _warp(court.VEST_EPOCHS() + 1);
         court.close(pair);
-        uint256 supply = unb.totalSupply();
-        st.unfreeze(route, k, payer);
-        assertLe(supply - unb.totalSupply(), 10 * dust, "at most ten times the fraudster's bond burned");
-        assertGe(_filled(payer), 10 ether - 10 * dust);
+        assertEq(_filled(payer), 10 ether + _withheldOf(payer), "nothing burned");
+        assertFalse(st.marked(payer));
         assertLe(unb.balanceOf(sybil), dust / 4, "and the sybil takes back at most a quarter of its own bond");
+    }
+
+    /// What the payer holds of its own beyond the 10 UNB it staked: withheld stake from its own entries' lines, if any.
+    function _withheldOf(address w) internal view returns (uint256) {
+        return _filled(w) - 10 ether;
     }
 
     /// An equivocation spares its backers when the contributor marked the version broken before any commitment, and
@@ -1637,8 +1648,14 @@ contract ListingsVoteTest is ListingsBase {
                 _pay(payers[t % 10], keys[t % 10], jurorIds[j], 0.01 ether, 1_000 + t * 20 + j);
             }
         }
-        // Alice's entry on the route; the payer stakes, checks through it, and the equivocation is proven.
+        // Alice's entry on the route; the payer stakes, checks through it, and the equivocation is proven. Alice holds a
+        // bond that opens a proof against the route's backers (`MIN_BACKING_BOND`).
         _claimWith(_one(_postOne(ALICE_PK, CONTENT)), _id(CONTENT), 1 ether);
+        unb.faucet(alice, 1_000 ether);
+        vm.startPrank(alice);
+        unb.approve(address(s), type(uint256).max);
+        st.stakeOn(HOME, 1_000 ether);
+        vm.stopPrank();
         unb.faucet(payer, 10 ether);
         vm.startPrank(payer);
         unb.approve(address(s), type(uint256).max);

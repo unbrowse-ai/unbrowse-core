@@ -696,16 +696,6 @@
       ]
     },
     {
-      "key": "fraud.backing_cap",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/RouteStakes.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant BACKING_CAP = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
       "key": "fraud.reveal_delay",
       "sites": [
         {
@@ -1101,6 +1091,7 @@
     ]
   },
   "unmapped": {
+    "fraud.backing_cap": "core caps the backing forfeit at RouteStakes.BACKING_CAP_BPS = 7,500 basis points of the fraudster's forfeited bond (what it loses even as its own reporter), stricter than params' 10x, and opens no proof below MIN_BACKING_BOND (1,000 UNB): owner-tunable defaults of the 10 November 2026 security fixes, pending the papers' update",
     "allocation.airdrop": "launch allocation: not in core code",
     "allocation.public_pool": "launch allocation: not in core code",
     "allocation.reserve": "launch allocation: not in core code",

@@ -425,8 +425,9 @@ library RoutePool {
 
     /// @notice Unfreezes `who`'s stake frozen by proof `k` of `r` once the proof is decided. It leaves the wallet's
     ///         assignment; returns what of it is burned: none when the backers are spared, else its share of the cap,
-    ///         pro rata over all the proof froze (§73.5 item 1). Its held earnings are paid back to its record on the
-    ///         route when spared, to be taken as any earnings are, and burned otherwise (R6.34). When the wallet was itself
+    ///         pro rata over all the proof froze (§73.5 item 1). Its held earnings burn in the same share as its stake;
+    ///         the rest, all of it when spared, is paid back to its record on the route, to be taken as any earnings are
+    ///         (R6.34). When the wallet was itself
     ///         convicted since the freeze, the stake went with its whole bond (R6.16) and no longer stands in `assigned`,
     ///         which now counts only stake of its later generation: nothing more is taken, and its earnings go with its
     ///         bond (`own` false).
@@ -441,14 +442,24 @@ library RoutePool {
         delete bk.frozen[r][k][who];
         until = P.until;
         own = f.gen == bk.gen[who];
-        if (own) bk.assigned[who] -= x;
-        if (!own || P.state == 1) {
-            if (own) burn = P.frozen <= P.cap ? x : x * P.cap / P.frozen;
-            bk.burnUsdc += f.usdc;
-        } else if (f.usdc != 0) {
+        uint256 back = f.usdc;
+        if (!own) {
+            bk.burnUsdc += back;
+            return (0, until, false);
+        }
+        bk.assigned[who] -= x;
+        if (P.state == 1) {
+            burn = P.frozen <= P.cap ? x : x * P.cap / P.frozen;
+            // The held earnings burn in the share the stake does, so the cap bounds what a proof costs a backer in
+            // earnings as it bounds what it costs in stake.
+            uint256 u = back * burn / x;
+            bk.burnUsdc += u;
+            back -= u;
+        }
+        if (back != 0) {
             Route storage R = _fold(bk, r, now_);
-            bk.stakes[r][who].owed += f.usdc;
-            R.held += f.usdc;
+            bk.stakes[r][who].owed += uint128(back);
+            R.held += uint96(back);
         }
     }
 

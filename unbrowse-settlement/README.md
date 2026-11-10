@@ -708,10 +708,13 @@ once. `register(route, wallet, k)`, which anyone may call, judges a record again
 (`frozen[route][k][wallet]`); a wallet's own write is judged against the route's latest proof first, and a check through
 an entry against the proof about it before it is recorded, all O(1). What a frozen backer had earned on the route is held
 with its stake (`frozenOf(...).held`). Freezing ends with the vote; `unfreeze` then burns each backer's share of the cap,
-`fraud.backing_cap` (10) times the fraudster's own forfeited bond, pro rata over all the proof froze, burns its held
-earnings, and marks the backer for 90 epochs from the vote's end; spared, the stake is free bond again and the held
-earnings go back to its record on the route, collected as any are. A fraudster with nothing filled burns nobody. There is
-no submitter exemption. While marked, all of a wallet's pool earnings are burned when taken (R6.33).
+`BACKING_CAP_BPS` (7,500: 75%) of the fraudster's own forfeited bond, pro rata over all the proof froze, burns the same
+share of its held earnings (the rest goes back to its record), and marks the backer for that share of 90 epochs from the
+vote's end; spared, the stake is free bond again and the held earnings go back to its record on the route, collected as
+any are. A forfeited bond under `MIN_BACKING_BOND` (1,000 UNB) opens no proof at all: nobody is frozen. A wallet can
+convict itself, so the cap is what the fraudster loses even as its own reporter (its bond less the reporter's quarter),
+and each conviction that freezes backers costs it at least 750 UNB; both values are owner-tunable defaults of the 10
+November 2026 fixes (spec's `fraud.backing_cap` is 10x). There is no submitter exemption. While marked, all of a wallet's pool earnings are burned when taken (R6.33).
 
 **The vote (R6.34, §73.5 items 4 and 6).** For 7 epochs (`fraud.vote_epochs`) jurors commit votes for the first six and
 reveal them in the last. At `close` the backers are spared when the contributor had marked the version broken
@@ -1048,6 +1051,7 @@ deployment). [MIGRATION.md](MIGRATION.md) has the detail.
 |---|---|---|
 | Unlinked-wallet early weight | earned stake weighs early only when its source added paid use: a contributor whose entry served a counting line on the route in the same transaction, and none that added no paid use; bounty builder parts, servers' shares and `stakeHeld` stake at par (`RouteStakes.stakeFor`, `_source`) | `test_a_bounty_from_a_wallet_the_chain_cannot_link_builds_at_par`, `test_earned_stake_from_a_line_that_added_no_paid_use_weighs_at_par`, `test_withheld_usdc_that_waited_is_staked_at_par` |
 | Voids cheap for the contributor | a void burns the reporter's risk only by burning as much of its caller's own UNB (`Breaks.VOID_MATCH_BPS` = 100%); `FALSE_REPORT_SLASH_BPS` = 0, or a risk that rounds to zero, is refused | `test_a_void_costs_its_caller_what_it_burns_of_the_reporter`, `test_a_report_always_puts_something_at_risk` |
+| Self-conviction freezing and burning backers | a proof takes at most `BACKING_CAP_BPS` (75%) of the fraudster's forfeited bond from backers in all; each backer's held earnings burn and its mark lasts in the share its stake was burned; a forfeited bond under `MIN_BACKING_BOND` (1,000 UNB) opens no proof, so a dust-bond self-conviction freezes nobody and each one that does costs the fraudster at least 750 UNB | `test_a_self_conviction_costs_backers_no_more_than_the_fraudster_loses`, `test_a_dust_bond_self_conviction_reaches_no_backer`, `test_fraud_aDustBondSelfConvictionReachesNoBacker` |
 
 ### The 2026-11-02 audit fixes
 
