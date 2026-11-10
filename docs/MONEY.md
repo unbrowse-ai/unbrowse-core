@@ -493,7 +493,17 @@ Arc's gas. Nobody is sent USDC to spend.
     block's hash, and the balances and allowances its writes are judged by are read there too, and any disagreement
     stops every write until the node restarts. A write is signed only once the node has followed the chain to its
     finalized head on that very call with the second RPC standing behind it: a second RPC behind, or not answering,
-    and every write waits, and the owner is told (`rpc::followed_now`). Code can't prove two operators independent: a
+    and every write waits, and the owner is told (`rpc::followed_now`). The second stands behind a head only as its
+    own: its finalized head must be within `anchor::HEAD_SKEW` (64) blocks of the first's, and hold the first's block
+    there by the same hash. A first RPC that names an old finalized block, which an honest second still has and would
+    answer for, is no head a witness stands behind (R9-CHAIN-1); the owner is told the two are apart.
+  - **Every witnessed reading is made at that head.** `rpc::read_witnessed`, `call_witnessed`, `read_agreed`,
+    `call_agreed` and `second_agrees_on_balance` read at the finalized head the node followed and anchored on that
+    very call (`rpc::followed_head`, `anchor::advance`), never at a block number the first RPC names alone, and the
+    second reads the same block. Whether a reading is witnessed is that result, obtained in the operation that acts
+    on it: never whether a second RPC is configured. The epoch a voucher is held to, the floor, the reservation
+    bounds of a release (lifted only when that release's own epoch reading was witnessed) and every record cleared
+    on a reading all take it from there. Code can't prove two operators independent: a
     second RPC under the first's registrable domain, or resolving to any address the first resolves to (another port of
     the same host, a DNS alias), is refused (`rpc::independent`), and whether the two that remain are really run by
     different operators is the owner's judgement.
@@ -506,9 +516,9 @@ Arc's gas. Nobody is sent USDC to spend.
     its word. A chain on this machine (the devnet, a node of the owner's own) needs no second RPC.
   - **Nothing is forgotten on one RPC's word.** An ordinary write may go on one RPC, but what its proof or a reading
     says is never written into the node's books as settled unless more than that RPC's word stands behind it: a
-    second RPC agreeing at the final block, or a chain on this machine. A record is cleared only by a value that was
-    itself read with a witness (`rpc::read_witnessed`); that a second RPC is named (`rpc::witnessed`) never stands in
-    for that reading.
+    second RPC standing behind the head the node just followed and agreeing at it, or a chain on this machine. A
+    record is cleared only by a value that was itself read with a witness (`rpc::read_witnessed`); that a second RPC
+    is named never stands in for that reading.
     Each place a one-RPC answer used to change durable state, and what a lying RPC can now make the node forget:
     - *Its own claims* (`chain::claim`, receipts): a line the claim's receipt, or the contract's `spentLine`, says is
       paid is marked claimed only when a witness reads it spent; otherwise it is kept *unwitnessed*: still owed against
@@ -546,12 +556,18 @@ Arc's gas. Nobody is sent USDC to spend.
       later of the epoch given and the floor; one for an overdue backstop is lifted early only when its line reads
       spent with a witness (`chain::line_spent_witnessed`), never on the one RPC's `spentLine`. With one RPC and
       nothing witnessed, a refusal stands: a denial of that payer, never one ended by a lie. Nothing.
-    - *What the one RPC still decides for a release, in the moment*: whether the payer authorised the agent and its
-      cap and deposit cover the fee (`check_agent`, `agent_room`, `exposure`), whether the listing is posted and live
-      (`listing::verify`), whether a backstop is overdue, and, for a line sent back, its key, entry and fee. A lie
-      there can serve a body whose line the chain won't pay (one body per voucher: the spent set and the floor hold
-      it), or turn a payer or a line away; it clears no record, and a line turned away keeps its note and can be sent
-      again.
+    - *What the first RPC still decides for a release, in the moment*: whether the payer authorised the agent
+      (`check_agent`), whether the listing is posted and live (`listing::verify`), whether a backstop is overdue, the
+      head-side of the cap and deposit, and, for a line sent back, its key, entry and fee. The cap, what the epoch has
+      paid and the deposit are also read at the followed head, agreed by the second RPC when one is named
+      (`agent_room`, `exposure`), and the less room of the two is taken, so the first alone can only shrink it. With one
+      RPC, a lie in these can serve a body whose line the chain won't pay, or turn a payer or a line away; it clears no
+      record, and a line turned away keeps its note and can be sent again. What bounds that is the count of bodies,
+      not money: each distinct signed voucher (a nonce) buys at most one body, never a second (the spent set and the
+      floor hold it), but a payer may sign as many vouchers as it likes, each for a body's fee, so it is not one body
+      in all and not a cap in USDC. The bodies whose lines haven't come are held to 500 for one payer or one agent key
+      and 10,000 in all, after which the node takes no more paid releases until those lines come or a witness lets
+      their notes age out.
     - *Lines it holds as a watchtower* (`watching.json`): a line the one RPC says is spent is kept and not sent until
       a witness reads it spent, and a line goes as past its window only by a witnessed epoch; one only the one RPC
       calls past it is neither tried nor dropped, held within the store's bounds (which refuse new hand-overs, not old
