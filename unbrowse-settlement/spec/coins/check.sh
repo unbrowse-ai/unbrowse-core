@@ -97,9 +97,9 @@ for w in $WITNESSES $extra; do
     witness_never_holders_paid|witness_never_a_holder_claims|witness_never_a_bounty_buys_launch_coins)
       sd=$(find coins_before "$w"); [ "$sd" = none ] && sd=0x5; run coins_before "$w" "$sd" 10000 30 violation ;;
     witness_never_a_fraud_proof) run coins_fraud_proofs "$w" 0x7 10000 30 violation ;;
-    # Sampling doesn't reach a broken entry and a working one of the same route both ranked within 30 steps, so
-    # a_stayer_cant_keep_a_broken_route_on_top holds there for nothing; the scenario test in section 4 reaches it.
-    witness_never_a_broken_route_ranked_beside_a_working_one) run coins_current "$w" 0x7 10000 30 ok ;;
+    # Since the pick became an action (10 Nov), sampling does reach a broken entry and a working one of the same
+    # route both ranked, so a_stayer_cant_keep_a_broken_route_on_top is exercised by the random runs too.
+    witness_never_a_broken_route_ranked_beside_a_working_one) run coins_current "$w" 0x7 10000 30 violation ;;
     *) sd=$(find coins_current "$w"); [ "$sd" = none ] && sd=0x5; run coins_current "$w" "$sd" 10000 30 violation ;;
   esac
 done
