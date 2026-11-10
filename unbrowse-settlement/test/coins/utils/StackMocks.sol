@@ -28,7 +28,8 @@ contract MockUnbPool is IUnbPool {
         Unsteady,
         Dry,
         Spin,
-        Short
+        Short,
+        Reenter
     }
 
     IERC20 private immutable _usdc;
@@ -36,8 +37,25 @@ contract MockUnbPool is IUnbPool {
     uint256 public reserveUsdc;
     uint256 public reserveUnb;
     Mode public mode;
+    address public target;
+    bytes[] private _calls;
+    uint256 public reentered;
+    bytes[] public errors;
 
     error Broken();
+
+    /// @dev In `Reenter` mode a swap first makes these calls to `target`, recording whether each got through.
+    function arm(address target_, bytes[] calldata calls) external {
+        target = target_;
+        delete _calls;
+        for (uint256 i; i < calls.length; ++i) {
+            _calls.push(calls[i]);
+        }
+    }
+
+    function errorCount() external view returns (uint256) {
+        return errors.length;
+    }
 
     constructor(IERC20 usdc_, IERC20 unb_) {
         (_usdc, _unb) = (usdc_, unb_);
@@ -84,6 +102,13 @@ contract MockUnbPool is IUnbPool {
 
     function swapUsdcForUnb(uint256 usdcIn, uint256 minUnbOut, address to) external returns (uint256 out) {
         _misbehave();
+        if (mode == Mode.Reenter) {
+            for (uint256 i; i < _calls.length; ++i) {
+                (bool ok, bytes memory ret) = target.call(_calls[i]);
+                if (ok) ++reentered;
+                else errors.push(ret);
+            }
+        }
         out = reserveUnb * usdcIn / (reserveUsdc + usdcIn);
         if (mode == Mode.Short) out = minUnbOut == 0 ? 0 : minUnbOut - 1;
         else if (out < minUnbOut) revert Broken();
