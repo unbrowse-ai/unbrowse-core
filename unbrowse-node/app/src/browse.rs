@@ -1725,7 +1725,16 @@ pub(crate) fn refuse_where_a_card_sits(site: &str, args: &[String]) -> Result<()
 /// the node's reaches the site meanwhile.
 pub fn card_holds_host(host: &str) -> Option<String> {
     let site = site_of(host);
-    site_holds_a_card(&site).then(|| format!("a card is in a checkout on {site}, or the owner is deciding on one, so the node sends {site} nothing until the owner has submitted it or the tab is closed"))
+    // The checkout's own site, and every site whose frame the checkout page holds (a payment provider's): a payment on
+    // that page may be confirmed through either.
+    let checkouts: Vec<String> = CARD_APPROVALS
+        .locked()
+        .iter()
+        .filter(|a| a.approved.frames.iter().any(|f| url::Url::parse(f).ok().and_then(|u| u.host_str().map(site_of)).as_deref() == Some(site.as_str())))
+        .map(|a| a.browser.clone())
+        .collect();
+    let held = site_holds_a_card(&site) || checkouts.iter().any(|b| site_holds_a_card(b));
+    held.then(|| format!("a card is in a checkout on {site}, or the owner is deciding on one, so the node sends {site} nothing until the owner has submitted it or the tab is closed"))
 }
 
 /// Sets [`card_holds_host`] as the rule every request the node sends crosses. Once a process is enough.
@@ -3222,6 +3231,21 @@ mod tests {
         unlock_card(&live);
         let _ = lock_for_a_card("gate.example", "1:pay", store::now() - 1);
         assert_eq!(card_gate("gate.example", &tab_of("1:pay"), &args(&["scroll", "down"])), Ok(None), "a lapsed lock");
+    }
+
+    /// A route to the site of a frame the checkout page holds (a payment provider's) is held with the checkout: a
+    /// payment on that page may be confirmed through either. Once the checkout is gone, it isn't.
+    #[test]
+    fn a_payment_providers_frame_is_held_with_its_checkout() {
+        use crate::checkout::fixture;
+        approve_card("frames.example", "frames.example", "visa", "1:f", fixture("document:FR1", "10.00", ""));
+        let lock = lock_for_a_card("frames.example", "1:f", store::now() + 60);
+        assert!(card_holds_host("js.provider.example").is_some(), "the provider whose frame the checkout holds");
+        assert!(card_holds_host("www.frames.example").is_some(), "the checkout's own site");
+        assert!(card_holds_host("unrelated.example").is_none());
+        unlock_card(&lock);
+        forget_approvals("frames.example", None);
+        assert!(card_holds_host("js.provider.example").is_none(), "once the checkout is gone");
     }
 
     /// The agent API refuses a command on a site a card sits in before the node does anything of its own in its pages

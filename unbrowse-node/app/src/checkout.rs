@@ -49,6 +49,9 @@ pub struct Measured {
     pub url: String,
     /// Every control of every frame of the page, in document order.
     pub controls: Vec<Control>,
+    /// The addresses of the frames of other origins the page holds (a payment provider's, say), as the browser
+    /// attached them: the sites a payment on this page may be sent through.
+    pub frames: Vec<String>,
 }
 
 /// The key the node's digests of field values are made with, made fresh for each run of the node and never written
@@ -221,6 +224,7 @@ async fn measure_with(cdp: &CdpClient, target: &str) -> Result<Measured, String>
         let mut sessions = vec![(session.clone(), 0usize)];
         let mut children = Vec::new();
         let mut attaching: Vec<String> = Vec::new();
+        let mut frames: Vec<String> = Vec::new();
         let mut at = 0;
         while at < sessions.len() {
             let (s, depth) = sessions[at].clone();
@@ -235,6 +239,9 @@ async fn measure_with(cdp: &CdpClient, target: &str) -> Result<Measured, String>
             let until = tokio::time::Instant::now() + FRAMES_WAIT;
             while let Ok(Ok(e)) = tokio::time::timeout_at(until, events.recv()).await {
                 if e.method == "Target.attachedToTarget" && e.session_id.as_deref() == Some(s.as_str()) {
+                    if let Some(url) = e.params["targetInfo"]["url"].as_str() {
+                        frames.push(url.to_string());
+                    }
                     if let Some(child) = e.params["sessionId"].as_str() {
                         children.push(child.to_string());
                         sessions.push((child.to_string(), depth + 1));
@@ -255,6 +262,7 @@ async fn measure_with(cdp: &CdpClient, target: &str) -> Result<Measured, String>
             frame: frame["id"].as_str().unwrap_or_default().to_string(),
             url: frame["url"].as_str().unwrap_or_default().to_string(),
             controls,
+            frames,
         })
     }
     .await;
@@ -289,6 +297,7 @@ pub(crate) fn fixture(document: &str, amount: &str, pan: &str) -> Measured {
         frame: "F1".into(),
         url: "https://pay.example/checkout".into(),
         controls: vec![control("INPUT", "amount", amount), control("INPUT", "pan", pan), control("INPUT", "exp", "")],
+        frames: vec!["https://js.provider.example/elements".into()],
     }
 }
 
@@ -339,7 +348,7 @@ mod tests {
             ] },
             { "frame": "F2", "nodes": [ { "tag": "INPUT", "attrs": ["name", "tip"], "value": "0" } ] },
         ]));
-        Measured { document: "document:L1".into(), frame: "F1".into(), url: "https://pay.example/checkout".into(), controls: controls_of(&snap) }
+        Measured { document: "document:L1".into(), frame: "F1".into(), url: "https://pay.example/checkout".into(), controls: controls_of(&snap), frames: Vec::new() }
     }
 
     /// The order is what the owner approved, measured from the browser's own snapshot: a card field going from empty to
@@ -487,6 +496,7 @@ mod tests {
             let names: Vec<String> = approved.controls.iter().flat_map(|c| c.attrs.iter().filter(|(k, _)| k == "name").map(|(_, v)| v.clone())).collect();
             assert!(names.contains(&"amount".to_string()) && names.contains(&"pan".to_string()), "the page's controls: {names:?}");
             assert!(names.contains(&"tip".to_string()), "the other origin's frame is measured too: {names:?}");
+            assert!(approved.frames.iter().any(|f| f.starts_with("http://localhost")), "and named: {:?}", approved.frames);
             assert!(approved.document.starts_with("document:") && approved.url.contains("/checkout"));
             assert_eq!(eval(page.clone(), "window.fired").await?, json!(0), "measuring fired none of the page's handlers");
             // The page's own script changes the hidden amount: caught, though every global a page-side digest uses lies.
