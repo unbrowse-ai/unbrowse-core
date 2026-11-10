@@ -89,7 +89,7 @@ abstract contract StackBase is Test {
                 bounties: bountiesAt,
                 feeRecipient: platform,
                 graduation: ICoinGraduation(address(graduation)),
-                graduationGas: 2_000_000,
+                graduationGas: 700_000, // measured need 446,215
                 supply: s.supply,
                 curveShareBps: 7800,
                 virtualUnb: s.virtualUnb,

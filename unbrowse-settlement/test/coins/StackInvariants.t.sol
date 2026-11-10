@@ -379,7 +379,7 @@ contract StackInvariantsTest is StackBase {
         // At the model's numbers each fetch moves a curve about 4%, so the 1% drift bound would park nearly every buy;
         // the bound has its own tests, and here it is opened so that buys, payouts and grants happen.
         Scale memory s = _modelScale();
-        s.driftBps = 9999;
+        s.driftBps = 1000; // the most CoinFetch takes
         _deployStack(s);
         settlement.setEpochSeconds(1 days);
         for (uint256 i; i < 5; ++i) {

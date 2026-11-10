@@ -361,15 +361,16 @@ contract RouteCoinsTest is CoinsBase {
         assertEq(IERC20(coin).balanceOf(address(rc)), rc.HELD()); // the failed try unwound its transfers
         assertEq(unb.balanceOf(address(graduation)), 0);
 
-        // Sold out: no buy and no sale until it graduates (the model's `isTrading`).
+        // Sold out: a buy retries graduation, which still fails, and has nothing on the curve to buy.
         _fund(bob, 1 ether);
         vm.prank(bob);
         vm.expectRevert(abi.encodeWithSelector(RouteCoins.WrongState.selector, CoinState.SoldOut));
         rc.buy(coin, 1 ether, 0, _now(), bob);
-        vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(RouteCoins.WrongState.selector, CoinState.SoldOut));
-        rc.sell(coin, 1, 0, _now(), alice);
         assertEq(rc.quoteUnbForCoins(coin, 1), type(uint256).max);
+        // A sale retries graduation too; a sale of dust pays nothing either way, and is refused before it reopens.
+        vm.prank(alice);
+        vm.expectRevert(RouteCoins.NothingSold.selector);
+        rc.sell(coin, 1, 0, _now(), alice);
 
         vm.expectRevert(MockGraduation.Refused.selector);
         rc.graduate(coin);
@@ -412,20 +413,46 @@ contract RouteCoinsTest is CoinsBase {
         rc.graduate(address(0xBEEF));
         vm.prank(stranger);
         vm.expectRevert(RouteCoins.NotSelf.selector);
-        rc.graduateFromBuy(coin);
+        rc.graduateFromTrade(coin);
     }
 
-    function test_a_graduated_coin_no_longer_trades_on_the_curve() public {
+    /// Audit Medium 2: a graduated coin's buy and sale go to its pool through the same calls, with the minimum and the
+    /// deadline forwarded, no curve fee or tax, and no allowance left behind.
+    function test_a_graduated_coin_trades_in_its_pool_through_buy_and_sell() public {
         (address coin,) = _launch(lister, ENTRY, 1000 ether);
         _buy(alice, coin, _fillAmount(coin));
-        _fund(bob, 1 ether);
+        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Graduated));
+        uint256 fees0 = rc.feesOf(platform);
+        (uint256 q, uint256 used, uint256 fee, uint256 tax) = rc.quoteBuy(coin, 1000 ether);
+        assertEq(q, graduation.quoteBuy(coin, 1000 ether));
+        assertEq(used, 1000 ether);
+        assertEq(fee + tax, 0);
+        _fund(bob, 1000 ether);
         vm.prank(bob);
-        vm.expectRevert(abi.encodeWithSelector(RouteCoins.WrongState.selector, CoinState.Graduated));
-        rc.buy(coin, 1 ether, 0, _now(), bob);
-        (uint256 q,,,) = rc.quoteBuy(coin, 1 ether);
-        assertEq(q, 0);
-        (uint256 s,) = rc.quoteSell(coin, 1 ether);
-        assertEq(s, 0);
+        vm.expectRevert(MockGraduation.Slippage.selector);
+        rc.buy(coin, 1000 ether, q + 1, _now(), bob); // the minimum goes through
+        vm.prank(bob);
+        vm.expectRevert(RouteCoins.PastDeadline.selector);
+        rc.buy(coin, 1000 ether, q, _now() - 1, bob);
+        vm.expectEmit(true, true, true, true, address(rc));
+        emit IRouteCoins.Bought(coin, bob, bob, 1000 ether, q, 0, 0, 0, 0);
+        vm.prank(bob);
+        assertEq(rc.buy(coin, 1000 ether, q, _now(), bob), q);
+        assertEq(IERC20(coin).balanceOf(bob), q);
+        assertEq(rc.feesOf(platform), fees0); // no curve fee on a pool trade
+        assertEq(unb.allowance(address(rc), address(graduation)), 0);
+        assertEq(unb.balanceOf(address(rc)), fees0); // nothing stays behind
+
+        (uint256 s,) = rc.quoteSell(coin, q);
+        assertEq(s, graduation.quoteSell(coin, q));
+        vm.startPrank(bob);
+        IERC20(coin).approve(address(rc), q);
+        assertEq(rc.sell(coin, q, s, _now(), bob), s);
+        vm.stopPrank();
+        assertEq(unb.balanceOf(bob), s);
+        assertEq(IERC20(coin).allowance(address(rc), address(graduation)), 0);
+        assertEq(rc.snipeTaxBps(coin), 0);
+        assertEq(rc.lastTradeAt(coin), _now());
     }
 
     function test_a_launch_buy_that_sells_the_curve_out_graduates_at_launch() public {

@@ -52,7 +52,7 @@ contract StackModelTest is StackBase {
     /// fetches come in the same minute replays with the bound at its widest.
     function _deployModelWithoutDriftBound() private {
         Scale memory s = _modelScale();
-        s.driftBps = 9999;
+        s.driftBps = 1000; // the most CoinFetch takes
         _deployModel(s);
     }
 

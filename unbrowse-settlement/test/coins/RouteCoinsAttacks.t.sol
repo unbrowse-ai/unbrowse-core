@@ -45,7 +45,7 @@ contract RouteCoinsAttacksTest is CoinsBase {
         calls[2] = abi.encodeCall(RouteCoins.launch, (ENTRY2, 1 ether, 0, type(uint256).max, address(r)));
         calls[3] = abi.encodeCall(RouteCoins.graduate, (coin));
         calls[4] = abi.encodeCall(RouteCoins.withdrawFees, ());
-        calls[5] = abi.encodeCall(RouteCoins.graduateFromBuy, (coin));
+        calls[5] = abi.encodeCall(RouteCoins.graduateFromTrade, (coin));
 
         // In a buy: the pull of UNB calls back.
         r.arm(address(rc), calls);
@@ -221,11 +221,12 @@ contract RouteCoinsAttacksTest is CoinsBase {
         rc.graduate(coin);
         assertEq(unb.balanceOf(alice), unbBefore);
         assertEq(IERC20(coin).balanceOf(alice), out);
+        // Brief Part 3 item 2: unwinding in the pool at once returns less than the fill cost: the forced fill nets < 0.
         vm.startPrank(alice);
         IERC20(coin).approve(address(rc), out);
-        vm.expectRevert(abi.encodeWithSelector(RouteCoins.WrongState.selector, CoinState.Graduated));
-        rc.sell(coin, out, 0, _now(), alice);
+        uint256 back = rc.sell(coin, out, 0, _now(), alice);
         vm.stopPrank();
+        assertLt(back, used);
     }
 
     // ─────────────────────────────────────────────────────────────── the snipe tax with a UNB that cannot burn

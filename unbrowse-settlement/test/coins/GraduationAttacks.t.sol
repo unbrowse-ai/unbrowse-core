@@ -176,7 +176,7 @@ contract GraduationAttacksTest is GraduationBase {
     ///         less than it was told (balance check on receipt), and a pool buy refuses to settle short. Nothing seeds
     ///         or trades at a wrong amount; it graduates once the token behaves.
     function test_a_unb_that_delivers_less_is_refused_on_receipt() public {
-        graduationGas = 30_000;
+        graduationGas = 300_000; // the least RouteCoins takes; too little for graduation (446,215 cold)
         _deploy(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB, true);
         (address coin,) = _launch(lister, ENTRY, 3_000_000 ether);
         _warpBy(10 minutes);
@@ -263,7 +263,7 @@ contract GraduationAttacksTest is GraduationBase {
     /// @dev A coin sold out on a hooked UNB, its graduation left for a separate call (so the token's calls run with a
     ///      whole transaction's gas, not the filling buy's `GRADUATION_GAS`).
     function _soldOutHooked() internal returns (address coin) {
-        graduationGas = 30_000;
+        graduationGas = 300_000; // the least RouteCoins takes; too little for graduation (446,215 cold)
         _deploy(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB, true);
         (coin,) = _launch(lister, ENTRY, 3_000_000 ether);
         _warpBy(10 minutes);

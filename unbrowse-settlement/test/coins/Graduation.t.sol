@@ -18,7 +18,8 @@ import {Pool} from "@uniswap/v4-core/src/libraries/Pool.sol";
 import {Position} from "@uniswap/v4-core/src/libraries/Position.sol";
 import {ClankMigrationMath} from "../../lib/clank/contracts/libraries/ClankMigrationMath.sol";
 import {RouteCoins} from "../../src/coins/RouteCoins.sol";
-import {CoinGraduation, ICoinGraduationPool} from "../../src/coins/CoinGraduation.sol";
+import {CoinGraduation} from "../../src/coins/CoinGraduation.sol";
+import {ICoinGraduationPool} from "../../src/coins/ICoins.sol";
 import {CoinInitGuardHook} from "../../src/coins/CoinInitGuardHook.sol";
 import {CoinState, ICoinGraduation, ICoinSettlement, ICoinStakes, IRouteCoins} from "../../src/coins/ICoins.sol";
 import {GraduationBase} from "./utils/GraduationBase.sol";
@@ -648,7 +649,7 @@ contract GraduationTest is GraduationBase {
     function test_graduation_refuses_curve_numbers_that_could_never_seed() public {
         uint256 supply = type(uint128).max;
         manager = IPoolManager(deployCode(POOL_MANAGER_ARTIFACT, abi.encode(address(this))));
-        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
+        address predicted = _freshStakes();
         rc = new RouteCoins(
             RouteCoins.Config({
                 unb: unb,
@@ -672,10 +673,10 @@ contract GraduationTest is GraduationBase {
 
     // ─────────────────────────────────────────────────────────────── gas: what GRADUATION_GAS must cover
 
-    /// @notice The gas the filling buy's try (`RouteCoins.graduateFromBuy`) needs, every storage slot cold, found by
+    /// @notice The gas the filling buy's try (`RouteCoins.graduateFromTrade`) needs, every storage slot cold, found by
     ///         bisection; and `graduate` measured cold. `GRADUATION_GAS` is set at about 1.5× the first.
     function test_gas_of_graduation_measured_cold() public {
-        graduationGas = 30_000; // too little: the filling buy leaves the coin sold out, to measure graduation alone
+        graduationGas = 300_000; // the least RouteCoins takes, and too little: the coin stays sold out, to measure
         _deploy(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB, false);
         (address coin,) = _launch(lister, ENTRY, 3_000_000 ether);
         _warpBy(10 minutes);
@@ -689,13 +690,13 @@ contract GraduationTest is GraduationBase {
             uint256 snap = vm.snapshotState();
             _coolAll(coin);
             vm.prank(address(rc));
-            (bool ok,) = address(rc).call{gas: mid}(abi.encodeCall(RouteCoins.graduateFromBuy, (coin)));
+            (bool ok,) = address(rc).call{gas: mid}(abi.encodeCall(RouteCoins.graduateFromTrade, (coin)));
             ok = ok && rc.stateOf(coin) == CoinState.Graduated;
             vm.revertToState(snap);
             if (ok) hi = mid;
             else lo = mid;
         }
-        emit log_named_uint("least gas graduateFromBuy needs, cold", hi);
+        emit log_named_uint("least gas graduateFromTrade needs, cold", hi);
 
         _coolAll(coin);
         uint256 g = gasleft();
@@ -737,15 +738,12 @@ contract GraduationTest is GraduationBase {
         assertApproxEqAbs(grad.priceOf(coin), _curveLastPrice(u, h), 1);
     }
 
-    // ─────────────────────────────────────────────────────────────── a known gap in RouteCoins
+    // ─────────────────────────────────────────────────────────────── the gap, closed (audit Medium 1)
 
-    /// @notice KNOWN GAP (RouteCoins, not this contract): `RouteCoins` takes any graduation address and never checks
-    ///         it. If the deploy puts nothing at the address it names (a nonce slip), or anything that can't seed, every
-    ///         coin that sells out is frozen for good: graduation reverts on every retry, and a sold-out coin can be
-    ///         neither bought nor sold. Its UNB is not lost, only locked. The fix is in RouteCoins (see the report):
-    ///         refuse a launch unless `GRADUATION.seedable(coin, terminal reserves)` is true, check it again on the
-    ///         filling buy, and let a sold-out coin's holders sell back into the curve while it waits.
-    function test_KNOWN_GAP_a_curve_wired_to_no_graduation_freezes_its_coins_sold_out() public {
+    /// @notice Regression for audit Medium 1 (this was `test_KNOWN_GAP_a_curve_wired_to_no_graduation_freezes_its_coins_sold_out`):
+    ///         a RouteCoins whose graduation address has nothing at it (a nonce slip in the deploy) launches no coin, so
+    ///         no coin can ever sell out into a graduation that can't run. It fails closed.
+    function test_a_curve_wired_to_no_graduation_launches_nothing() public {
         address nothing = makeAddr("no graduation here");
         rc = new RouteCoins(
             RouteCoins.Config({
@@ -763,26 +761,14 @@ contract GraduationTest is GraduationBase {
                 snipeWindow: SNIPE_WINDOW
             })
         );
-        vm.prank(lister);
+        _fund(lister, 3_000_000 ether);
+        vm.startPrank(lister);
         unb.approve(address(rc), type(uint256).max);
-        vm.prank(alice);
-        unb.approve(address(rc), type(uint256).max);
-        (address coin,) = _launch(lister, ENTRY, 3_000_000 ether);
-        _warpBy(10 minutes);
-        uint256 got = _fill(alice, coin);
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.SoldOut), "sold out, graduation failed");
-        for (uint256 i; i < 3; ++i) {
-            _warpBy(30 days);
-            vm.expectRevert();
-            rc.graduate(coin);
-        }
-        vm.startPrank(alice);
-        IERC20(coin).approve(address(rc), got);
-        vm.expectRevert(abi.encodeWithSelector(RouteCoins.WrongState.selector, CoinState.SoldOut));
-        rc.sell(coin, got, 0, _now(), alice);
+        vm.expectRevert(abi.encodeWithSelector(RouteCoins.NotSeedable.selector, rc.predict(ENTRY)));
+        rc.launch(ENTRY, 3_000_000 ether, 0, _now(), lister);
         vm.stopPrank();
-        (,, uint256 locked,) = rc.curveOf(coin);
-        assertGt(locked, 70_000_000 ether, "the curve's UNB, locked for good");
+        assertEq(rc.coinOf(ENTRY), address(0));
+        assertEq(unb.balanceOf(lister), 3_000_000 ether);
     }
 
     // ─────────────────────────────────────────────────────────────── helpers
@@ -818,7 +804,7 @@ contract GraduationTest is GraduationBase {
 
     /// @dev A fresh RouteCoins naming the next deployment, and a graduation config with a salt mined for it.
     function _freshWiring() internal returns (CoinGraduation.Config memory cfg) {
-        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
+        address predicted = _freshStakes();
         rc = new RouteCoins(
             RouteCoins.Config({
                 unb: unb,

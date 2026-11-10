@@ -80,6 +80,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     error Unsteady();
     error NothingToRefund();
     error UnbNotReceived(uint256 expected, uint256 received);
+    error NotWired(address named);
 
     constructor(
         IRouteCoins coins,
@@ -93,8 +94,13 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
             address(coins) == address(0) || address(stakes) == address(0) || address(settlement) == address(0)
                 || address(pool) == address(0)
         ) revert ZeroAddress();
-        if (coins.BOUNTIES() != address(this) || pool.unb() != coins.UNB()) revert BadConfig();
-        if (listerShareBps > BPS || useCapBps > BPS) revert BadConfig();
+        if (pool.unb() != coins.UNB()) revert BadConfig();
+        // `RouteCoins` and the stakes contract name this contract, and all three read one Settlement.
+        if (coins.BOUNTIES() != address(this)) revert NotWired(coins.BOUNTIES());
+        if (stakes.BOUNTIES() != address(this)) revert NotWired(stakes.BOUNTIES());
+        if (address(stakes.COINS()) != address(coins)) revert NotWired(address(stakes.COINS()));
+        if (address(coins.SETTLEMENT()) != address(settlement)) revert NotWired(address(coins.SETTLEMENT()));
+        if (listerShareBps > BPS || useCapBps == 0 || useCapBps > BPS) revert BadConfig();
         COINS = coins;
         STAKES = stakes;
         SETTLEMENT = settlement;
@@ -160,8 +166,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         (address contributor, bytes32 site,,) = SETTLEMENT.entry(entryId);
         if (block.timestamp > openUntil[site]) return; // no bounty open for the site: nothing to count for
         lastCounted[entryId][payer] = uint64(block.timestamp);
-        // A line from the contributor's own party releases nothing by use (F16; the cap bounds what unlinked wallets do).
-        if (usdc == 0 || SETTLEMENT.controllerOf(payer) == SETTLEMENT.controllerOf(contributor)) return;
+        if (usdc == 0 || !_countsForUse(payer, contributor)) return;
         uint48 t = SafeCast.toUint48(block.timestamp);
         _entryUse[entryId].push(t, SafeCast.toUint208(_entryUse[entryId].latest() + usdc));
         _siteUse[site].push(t, SafeCast.toUint208(_siteUse[site].latest() + usdc));
@@ -253,6 +258,15 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         emit Settled(id, use, reserved);
     }
 
+    /// @dev Whether a counting line by `payer` releases anything by use from an entry credited to `contributor`.
+    ///      DEPARTURE (README): `coin.bounty-by-use` says lines "from any wallet" release; this refuses lines from the
+    ///      contributor's own party (`controllerOf`), the self-dealing class the security audits asked to design out
+    ///      (F16; the 5% cap still bounds what wallets the chain can't link do). To follow the spec's letter, return
+    ///      true here.
+    function _countsForUse(address payer, address contributor) private view returns (bool) {
+        return SETTLEMENT.controllerOf(payer) != SETTLEMENT.controllerOf(contributor);
+    }
+
     /// @dev The USDC counted in `trace` after the bounty was posted and up to its deadline.
     function _useOf(Checkpoints.Trace208 storage trace, Bounty storage b) private view returns (uint256) {
         return
@@ -271,7 +285,8 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         returns (uint256 spent, uint256 got)
     {
         address coin = COINS.coinOf(entryId);
-        (uint256 unbIn, uint256 least) = _fill(coin, budget, limit);
+        bool inPool = coin != address(0) && COINS.stateOf(coin) == CoinState.Graduated;
+        (uint256 unbIn, uint256 least) = inPool ? _poolFill(coin, budget, limit) : _fill(coin, budget, limit);
         if (unbIn != 0) {
             (spent, got) = _buy(coin, entryId, contributor, poster, unbIn, least);
         }
@@ -327,6 +342,23 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
             uint256 g = CoinMath.unbForCoins(k.ur, k.cr, n, _FEE_BPS, k.tax);
             if (Math.mulDiv(g, PRICE_SCALE, n, Math.Rounding.Ceil) <= limit) return (g, n);
             n -= n / 1e6 + 1;
+        }
+        return (0, 0);
+    }
+
+    /// @dev A graduated coin fills in its pool (audit Medium 2). The pool has no exact-out quote, so, as the model's
+    ///      `bountyBuy` does, the fill is the largest of the budget, a half, a quarter, an eighth or a sixteenth that
+    ///      buys at least `amount · 1e18 / limit` coins, rounded up: never above the limit. With no limit, the whole
+    ///      budget at the pool's quote now. The pool's own 1% fee is in its quote; there is no curve fee or tax.
+    function _poolFill(address coin, uint256 budget, uint256 limit) private view returns (uint256, uint256) {
+        for (uint256 d = 1; d <= 16; d *= 2) {
+            uint256 amount = budget / d;
+            if (amount == 0) break;
+            (uint256 out,,,) = COINS.quoteBuy(coin, amount);
+            if (out == 0) continue;
+            if (limit == 0) return (amount, out);
+            uint256 least = Math.mulDiv(amount, PRICE_SCALE, limit, Math.Rounding.Ceil);
+            if (out >= least) return (amount, least);
         }
         return (0, 0);
     }

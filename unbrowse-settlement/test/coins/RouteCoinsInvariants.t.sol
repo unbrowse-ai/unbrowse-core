@@ -142,7 +142,7 @@ contract CoinsHandler is Test {
             try rc.graduate(coin) {} catch {}
         }
         if (which == 3) {
-            try rc.graduateFromBuy(coin) {} catch {}
+            try rc.graduateFromTrade(coin) {} catch {}
         }
         if (which == 4) {
             try rc.withdrawFees() {} catch {}
@@ -208,7 +208,7 @@ contract RouteCoinsInvariantsTest is CoinsBase {
         excludeSender(address(rc));
     }
 
-    /// `coin.curve`: every UNB a buyer paid in, less what sellers were paid, is in a curve, a seeded pool, the fee
+    /// `coin.curve`: every UNB a buyer paid in, less what sellers were paid, is in a curve, a graduated pool, the fee
     /// account (or withdrawn from it) or burned. Donations sit beside the books and are nobody's.
     function invariant_unb_is_conserved() public view {
         uint256 inCurves;
@@ -216,7 +216,7 @@ contract RouteCoinsInvariantsTest is CoinsBase {
         for (uint256 i; i < _coins.length; ++i) {
             (uint256 u,) = _reserves(_coins[i]);
             inCurves += u;
-            seeded += graduation.seededUnb(_coins[i]);
+            seeded += graduation.poolUnb(_coins[i]); // seeded, then moved by pool trades routed through RouteCoins
         }
         uint256 burned = _setupMinted() + h.minted() - unb.totalSupply();
         assertEq(

@@ -8,22 +8,29 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {CoinMath} from "./CoinMath.sol";
 import {RouteCoin} from "./RouteCoin.sol";
-import {CoinState, ICoinGraduation, ICoinSettlement, IRouteCoins} from "./ICoins.sol";
+import {CoinState, ICoinGraduation, ICoinGraduationPool, ICoinSettlement, IRouteCoins} from "./ICoins.sol";
 
 /// @dev UNB as an ERC-20 its holder can burn (`UNB.sol`'s `ERC20Burnable`).
 interface IUnbBurn {
     function burn(uint256 amount) external;
 }
 
-/// @title Route coins: the factory and every coin's curve (`coin.per-entry`, `coin.launch`, `coin.curve`,
-///        `coin.snipe-tax`, `coin.no-expiry`, `build.clank`)
+/// @title Route coins: the factory, every coin's curve, and the door to its pool once graduated (`coin.per-entry`,
+///        `coin.launch`, `coin.curve`, `coin.snipe-tax`, `coin.graduate`, `coin.no-expiry`, `build.clank`)
 /// @notice One contract holds every coin's curve. A launch deploys the entry's coin, opens its curve and makes its
 ///         first buy in one transaction, so nothing exists on chain for an entry before it launches. Each coin trades
 ///         against UNB on a constant-product curve with virtual reserves (`CoinMath`); every trade names a deadline and
 ///         the least it accepts (CL-03) and pays the trade fee, and a buy within the snipe window pays a falling snipe
 ///         tax, burned. When the curve's last coin for sale is bought it is `SoldOut`, and graduation is tried in that
-///         same buy; anyone may retry it. There is no owner, admin, pause, expiry or refund: nothing moves a curve's
-///         reserves but a trade or graduation, and graduation pays nobody (CL-02).
+///         same buy. A graduated coin trades in its pool through the same `buy` and `sell`.
+///
+///         A curve can't sell out into a graduation that can't take it: a launch needs the graduation contract to say
+///         the coin's terminal reserves can seed a pool, and the filling buy asks again with the reserves it leaves.
+///         If graduation still fails at the filling buy (it ran inside another contract's PoolManager unlock, say), the
+///         coin is `SoldOut` and nobody is trapped: every later `buy` or `sell` of it first retries graduation, and a
+///         sale whose retry fails is paid by the curve, which reopens (`coin.no-expiry`: a holder exits by selling into
+///         the curve). No owner, admin, pause, expiry or refund: nothing moves a curve's reserves but a trade or
+///         graduation, and graduation pays nobody (CL-02).
 /// @dev Reserves are counted here, never read from balances, so tokens sent unasked change nothing. Every number of
 ///      `route_coin.*` is a constructor immutable (brief Q10), so a test can deploy at the Quint model's numbers.
 contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
@@ -31,8 +38,8 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
 
     /// @notice A deployment's addresses and `route_coin.*` numbers.
     /// @param graduation zero exactly when nothing is held back (`curveShareBps == 10_000`): such a curve never sells
-    ///        out, so it never graduates.
-    /// @param graduationGas the gas the buy that sells a curve out forwards to graduation.
+    ///        out, so it never graduates. Otherwise the contract that will be deployed there; a launch checks it.
+    /// @param graduationGas the gas a trade forwards to graduation; zero when there is no graduation.
     struct Config {
         IERC20 unb;
         ICoinSettlement settlement;
@@ -62,6 +69,15 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
 
     uint256 private constant BPS = 10_000;
     address private constant DEAD = 0x000000000000000000000000000000000000dEaD;
+    /// @notice The largest amount a trade or quote takes: more UNB or coins than any supply can hold.
+    uint256 public constant MAX_AMOUNT = type(uint128).max;
+    /// @notice Bounds on the deployment's numbers (`route_coin.trade_fee` 1%, `snipe_start` 50%, `snipe_window` 5 min).
+    uint256 public constant MAX_TRADE_FEE_BPS = 1000;
+    uint256 public constant MAX_SNIPE_START_BPS = 9000;
+    uint256 public constant MAX_SNIPE_WINDOW = 1 days;
+    /// @notice Bounds on the gas a trade forwards to graduation (measured need: 446,215; tests forward 700,000).
+    uint256 public constant MIN_GRADUATION_GAS = 300_000;
+    uint256 public constant MAX_GRADUATION_GAS = 10_000_000;
 
     address public immutable UNB;
     ICoinSettlement public immutable SETTLEMENT;
@@ -69,11 +85,15 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     address public immutable FEE_RECIPIENT;
     ICoinGraduation public immutable GRADUATION;
     uint256 public immutable GRADUATION_GAS;
+    /// @dev `GRADUATION_GAS` plus EIP-150's 1/64 with room: what a trade must have left to forward it.
+    uint256 private immutable _GRADUATION_GAS_NEEDED;
     address public immutable IMPLEMENTATION;
     uint256 public immutable SUPPLY;
     uint256 public immutable HELD;
     uint256 public immutable VIRTUAL_UNB;
     uint256 public immutable VIRTUAL_COINS;
+    /// @notice The real UNB a curve holds when it sells out, before rounding: `⌈VU·(SUPPLY + VC)/(HELD + VC)⌉ − VU`.
+    uint256 public immutable TERMINAL_UNB;
     uint256 public immutable TRADE_FEE_BPS;
     uint256 public immutable SNIPE_START_BPS;
     uint256 public immutable SNIPE_WINDOW;
@@ -94,6 +114,8 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     error NothingSold();
     error Slippage(uint256 got, uint256 least);
     error UnbNotReceived(uint256 expected, uint256 received);
+    error AmountTooLarge(uint256 amount);
+    error NotSeedable(address coin);
     error LowGas();
     error NotSelf();
     error NothingToWithdraw();
@@ -103,14 +125,22 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
             address(cfg.unb) == address(0) || address(cfg.settlement) == address(0) || cfg.bounties == address(0)
                 || cfg.feeRecipient == address(0)
         ) revert ZeroAddress();
-        // A curve sells more than it holds back (so `supply − 2·held > 0`), and the fee and tax leave a buy some UNB.
+        // A curve sells more than it holds back (so `supply − 2·held > 0`).
         if (cfg.curveShareBps <= BPS / 2 || cfg.curveShareBps > BPS) revert BadConfig();
-        if (cfg.supply == 0 || cfg.supply > type(uint128).max) revert BadConfig();
-        if (cfg.virtualUnb == 0 || cfg.virtualUnb > type(uint128).max) revert BadConfig();
-        if (cfg.tradeFeeBps + cfg.snipeStartBps >= BPS) revert BadConfig();
+        if (cfg.supply == 0 || cfg.supply > MAX_AMOUNT || cfg.virtualUnb == 0 || cfg.virtualUnb > MAX_AMOUNT) {
+            revert BadConfig();
+        }
+        // A trade always pays a fee; the fee and the tax always leave a buy some UNB; a tax needs a window to fall over.
+        if (cfg.tradeFeeBps == 0 || cfg.tradeFeeBps > MAX_TRADE_FEE_BPS) revert BadConfig();
+        if (cfg.snipeStartBps > MAX_SNIPE_START_BPS || cfg.tradeFeeBps + cfg.snipeStartBps >= BPS) revert BadConfig();
+        if ((cfg.snipeStartBps == 0) != (cfg.snipeWindow == 0) || cfg.snipeWindow > MAX_SNIPE_WINDOW) {
+            revert BadConfig();
+        }
         uint256 held = CoinMath.heldOf(cfg.supply, cfg.curveShareBps);
         if ((held == 0) != (address(cfg.graduation) == address(0))) revert BadConfig();
-        if (held != 0 && cfg.graduationGas == 0) revert BadConfig();
+        if (held == 0
+                ? cfg.graduationGas != 0
+                : cfg.graduationGas < MIN_GRADUATION_GAS || cfg.graduationGas > MAX_GRADUATION_GAS) revert BadConfig();
 
         UNB = address(cfg.unb);
         SETTLEMENT = cfg.settlement;
@@ -118,10 +148,15 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         FEE_RECIPIENT = cfg.feeRecipient;
         GRADUATION = cfg.graduation;
         GRADUATION_GAS = cfg.graduationGas;
+        _GRADUATION_GAS_NEEDED = cfg.graduationGas + cfg.graduationGas / 32 + 10_000;
         SUPPLY = cfg.supply;
         HELD = held;
         VIRTUAL_UNB = cfg.virtualUnb;
-        VIRTUAL_COINS = held == 0 ? 0 : CoinMath.virtualCoinsOf(cfg.supply, held);
+        uint256 vc = held == 0 ? 0 : CoinMath.virtualCoinsOf(cfg.supply, held);
+        VIRTUAL_COINS = vc;
+        TERMINAL_UNB = held == 0
+            ? 0
+            : Math.mulDiv(cfg.virtualUnb, cfg.supply + vc, held + vc, Math.Rounding.Ceil) - cfg.virtualUnb;
         TRADE_FEE_BPS = cfg.tradeFeeBps;
         SNIPE_START_BPS = cfg.snipeStartBps;
         SNIPE_WINDOW = cfg.snipeWindow;
@@ -139,6 +174,8 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         _checkDeadline(deadline);
         _checkLauncher(entryId);
         if (coinOf[entryId] != address(0)) revert AlreadyLaunched();
+        // Audit Medium 1: no coin opens a curve its graduation could never take. A missing contract fails closed.
+        if (HELD != 0) _requireSeedable(predict(entryId), TERMINAL_UNB);
         coin = Clones.cloneDeterministicWithImmutableArgs(IMPLEMENTATION, abi.encode(entryId), entryId);
         coinOf[entryId] = coin;
         Curve storage c = _curves[coin];
@@ -158,7 +195,11 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         returns (uint256 coinsOut)
     {
         _checkDeadline(deadline);
-        coinsOut = _buy(coin, _trading(coin), unbIn, minCoins, to, snipeTaxBps(coin));
+        Curve storage c = _curves[coin];
+        if (c.state == CoinState.SoldOut) _tryGraduate(coin);
+        if (c.state == CoinState.Graduated) return _poolBuy(coin, unbIn, minCoins, deadline, to);
+        if (c.state != CoinState.Trading) revert WrongState(c.state);
+        coinsOut = _buy(coin, c, unbIn, minCoins, to, snipeTaxBps(coin));
     }
 
     /// @inheritdoc IRouteCoins
@@ -170,7 +211,12 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         _checkDeadline(deadline);
         if (to == address(0)) revert ZeroAddress();
         if (coinsIn == 0) revert ZeroAmount();
-        Curve storage c = _trading(coin);
+        if (coinsIn > MAX_AMOUNT) revert AmountTooLarge(coinsIn);
+        Curve storage c = _curves[coin];
+        // A sold-out coin graduates first if it can; only a sale whose retry failed is paid by the curve, which reopens.
+        if (c.state == CoinState.SoldOut) _tryGraduate(coin);
+        if (c.state == CoinState.Graduated) return _poolSell(coin, coinsIn, minUnbOut, deadline, to);
+        if (c.state == CoinState.None) revert WrongState(c.state);
         (uint256 out, uint256 fee, uint256 gross) =
             CoinMath.quoteSell(c.unb + VIRTUAL_UNB, c.coins + VIRTUAL_COINS, c.unb, coinsIn, TRADE_FEE_BPS);
         if (out == 0) revert NothingSold();
@@ -179,6 +225,10 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         c.unb -= gross;
         c.coins += coinsIn;
         _accrueFee(fee);
+        if (c.state == CoinState.SoldOut) {
+            c.state = CoinState.Trading;
+            emit Reopened(coin);
+        }
         IERC20(coin).safeTransferFrom(msg.sender, address(this), coinsIn);
         IERC20(UNB).safeTransfer(to, out);
         emit Sold(coin, msg.sender, to, coinsIn, out, fee, c.unb, c.coins);
@@ -190,8 +240,8 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         _graduate(coin);
     }
 
-    /// @notice Graduation as the filling buy tries it: a call to itself, so a failure unwinds only the graduation.
-    function graduateFromBuy(address coin) external {
+    /// @notice Graduation as a trade tries it: a call to itself, so a failure unwinds only the graduation.
+    function graduateFromTrade(address coin) external {
         if (msg.sender != address(this)) revert NotSelf();
         _graduate(coin);
     }
@@ -238,6 +288,11 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         returns (uint256 coinsOut, uint256 unbUsed, uint256 fee, uint256 tax)
     {
         Curve storage c = _curves[coin];
+        if (unbIn == 0 || unbIn > MAX_AMOUNT) return (0, 0, 0, 0);
+        if (c.state == CoinState.Graduated) {
+            coinsOut = _pool().quoteBuy(coin, unbIn);
+            return (coinsOut, coinsOut == 0 ? 0 : unbIn, 0, 0);
+        }
         if (c.state != CoinState.Trading) return (0, 0, 0, 0);
         CoinMath.Buy memory q = _quoteBuy(c, unbIn, snipeTaxBps(coin));
         return (q.coinsOut, q.used, q.fee, q.tax);
@@ -256,14 +311,16 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     /// @inheritdoc IRouteCoins
     function quoteSell(address coin, uint256 coinsIn) external view returns (uint256 unbOut, uint256 fee) {
         Curve storage c = _curves[coin];
-        if (c.state != CoinState.Trading) return (0, 0);
+        if (coinsIn == 0 || coinsIn > MAX_AMOUNT) return (0, 0);
+        if (c.state == CoinState.Graduated) return (_pool().quoteSell(coin, coinsIn), 0);
+        if (c.state != CoinState.Trading && c.state != CoinState.SoldOut) return (0, 0);
         (unbOut, fee,) = CoinMath.quoteSell(c.unb + VIRTUAL_UNB, c.coins + VIRTUAL_COINS, c.unb, coinsIn, TRADE_FEE_BPS);
     }
 
     /// @inheritdoc IRouteCoins
     function snipeTaxBps(address coin) public view returns (uint256) {
         Curve storage c = _curves[coin];
-        if (c.state == CoinState.None) return 0;
+        if (c.state == CoinState.None || c.state == CoinState.Graduated) return 0;
         return CoinMath.snipeTaxBps(SNIPE_START_BPS, SNIPE_WINDOW, block.timestamp - c.launchedAt);
     }
 
@@ -276,8 +333,10 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     }
 
     /// @inheritdoc IRouteCoins
-    function lastTradeAt(address coin) external view returns (uint64) {
-        return _curves[coin].observedAt;
+    function lastTradeAt(address coin) external view returns (uint64 at) {
+        Curve storage c = _curves[coin];
+        if (c.state != CoinState.Graduated) return c.observedAt;
+        (,,, at) = _pool().recordOf(coin);
     }
 
     /// @inheritdoc IRouteCoins
@@ -288,7 +347,7 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         return c.cumulative + _price(c) * (block.timestamp - c.observedAt);
     }
 
-    // ─────────────────────────────────────────────────────────────── internals
+    // ─────────────────────────────────────────────────────────────── internals: the curve
 
     function _buy(address coin, Curve storage c, uint256 unbIn, uint256 minCoins, address to, uint256 taxBps)
         private
@@ -296,35 +355,41 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     {
         if (to == address(0)) revert ZeroAddress();
         if (unbIn == 0) revert ZeroAmount();
+        if (unbIn > MAX_AMOUNT) revert AmountTooLarge(unbIn);
         CoinMath.Buy memory q = _quoteBuy(c, unbIn, taxBps);
         if (q.coinsOut == 0) revert NothingBought();
         // `minCoins` is a price: on the filling buy it scales with the UNB actually used.
         uint256 least = Math.mulDiv(minCoins, q.used, unbIn, Math.Rounding.Ceil);
         if (q.coinsOut < least) revert Slippage(q.coinsOut, least);
+        // Only a curve that holds coins back can sell out: with none held, a buy always leaves coins on it.
+        bool soldOut = HELD != 0 && c.coins - q.coinsOut == HELD;
+        // Audit Medium 1: the filling buy asks again with the reserves it leaves; refused, it does not happen.
+        if (soldOut) _requireSeedable(coin, c.unb + q.net);
 
         _observe(c);
         c.unb += q.net;
         c.coins -= q.coinsOut;
         _accrueFee(q.fee);
-        // Only a curve that holds coins back can sell out: with none held, a buy always leaves coins on it.
-        bool soldOut = HELD != 0 && c.coins == HELD;
         if (soldOut) c.state = CoinState.SoldOut;
 
         _pullUnb(q.used);
         if (q.tax != 0) _burnUnb(q.tax);
         IERC20(coin).safeTransfer(to, q.coinsOut);
         emit Bought(coin, msg.sender, to, q.used, q.coinsOut, q.fee, q.tax, c.unb, c.coins);
-        if (soldOut) _tryGraduate(coin);
+        if (soldOut) {
+            emit SoldOut(coin);
+            _tryGraduate(coin);
+        }
         return q.coinsOut;
     }
 
-    /// @dev Brief Q4: graduation happens in the transaction of the buy that sells the curve out. It is given gas it is
-    ///      sure of, and a buy with too little left for that is refused (EIP-150 keeps 1/64 back from the call), so a
-    ///      buy's gas estimate always covers graduation. A graduation that still fails leaves the buy standing.
+    /// @dev Brief Q4: graduation happens in the transaction of the buy that sells the curve out, and is retried by
+    ///      every later trade of a sold-out coin. It is given gas it is sure of, and a trade with too little left for
+    ///      that is refused whole (EIP-150 keeps 1/64 back from the call), so an estimate always covers graduation and
+    ///      nobody can starve the retry to reopen a curve that could graduate. A failure leaves the trade standing.
     function _tryGraduate(address coin) private {
-        emit SoldOut(coin);
-        if (gasleft() < GRADUATION_GAS + GRADUATION_GAS / 32) revert LowGas();
-        try this.graduateFromBuy{gas: GRADUATION_GAS}(coin) {}
+        if (gasleft() < _GRADUATION_GAS_NEEDED) revert LowGas();
+        try this.graduateFromTrade{gas: GRADUATION_GAS}(coin) {}
         catch {
             emit GraduationFailed(coin);
         }
@@ -342,6 +407,18 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         IERC20(coin).safeTransfer(address(GRADUATION), coinAmount);
         GRADUATION.seed(coin, unbAmount, coinAmount);
         emit Graduated(coin, unbAmount, coinAmount);
+    }
+
+    /// @dev Reverts unless the graduation contract exists and says `unb` UNB and the held-back coins can seed `coin`'s
+    ///      pool. A contract that reverts, or isn't there, is a no.
+    function _requireSeedable(address coin, uint256 unb) private view {
+        address g = address(GRADUATION);
+        if (g.code.length == 0) revert NotSeedable(coin);
+        try ICoinGraduationPool(g).seedable(coin, unb, HELD) returns (bool ok) {
+            if (!ok) revert NotSeedable(coin);
+        } catch {
+            revert NotSeedable(coin);
+        }
     }
 
     function _quoteBuy(Curve storage c, uint256 unbIn, uint256 taxBps) private view returns (CoinMath.Buy memory) {
@@ -366,6 +443,44 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         }
     }
 
+    // ─────────────────────────────────────────────────────────────── internals: the pool
+
+    /// @dev Audit Medium 2: a graduated coin's buy runs in its pool. This contract takes exactly `unbIn`, lets the
+    ///      graduation contract pull exactly that, and leaves no allowance. The pool's 1% goes to its position (for the
+    ///      coin's stakers); no curve fee or tax is charged here.
+    function _poolBuy(address coin, uint256 unbIn, uint256 minCoins, uint256 deadline, address to)
+        private
+        returns (uint256 coinsOut)
+    {
+        if (to == address(0)) revert ZeroAddress();
+        if (unbIn == 0) revert ZeroAmount();
+        if (unbIn > MAX_AMOUNT) revert AmountTooLarge(unbIn);
+        _pullUnb(unbIn);
+        address g = address(GRADUATION);
+        IERC20(UNB).forceApprove(g, unbIn);
+        coinsOut = ICoinGraduationPool(g).buy(coin, unbIn, minCoins, deadline, to);
+        IERC20(UNB).forceApprove(g, 0);
+        emit Bought(coin, msg.sender, to, unbIn, coinsOut, 0, 0, 0, 0);
+    }
+
+    function _poolSell(address coin, uint256 coinsIn, uint256 minUnbOut, uint256 deadline, address to)
+        private
+        returns (uint256 unbOut)
+    {
+        IERC20(coin).safeTransferFrom(msg.sender, address(this), coinsIn);
+        address g = address(GRADUATION);
+        IERC20(coin).forceApprove(g, coinsIn);
+        unbOut = ICoinGraduationPool(g).sell(coin, coinsIn, minUnbOut, deadline, to);
+        IERC20(coin).forceApprove(g, 0);
+        emit Sold(coin, msg.sender, to, coinsIn, unbOut, 0, 0, 0);
+    }
+
+    function _pool() private view returns (ICoinGraduationPool) {
+        return ICoinGraduationPool(address(GRADUATION));
+    }
+
+    // ─────────────────────────────────────────────────────────────── internals: money in and out
+
     /// @dev Where the trade fee goes (`coin.curve`: "to the platform"; brief Q3 is the owner's to decide). It accrues to
     ///      the one fee recipient, who withdraws it (pull). Changing the destination changes only this function.
     function _accrueFee(uint256 fee) private {
@@ -388,11 +503,6 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         catch {
             IERC20(UNB).safeTransfer(DEAD, amount);
         }
-    }
-
-    function _trading(address coin) private view returns (Curve storage c) {
-        c = _curves[coin];
-        if (c.state != CoinState.Trading) revert WrongState(c.state);
     }
 
     function _checkLauncher(bytes32 entryId) private view {

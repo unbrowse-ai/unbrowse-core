@@ -21,7 +21,7 @@ import {BitMath} from "@uniswap/v4-core/src/libraries/BitMath.sol";
 import {ProtocolFeeLibrary} from "@uniswap/v4-core/src/libraries/ProtocolFeeLibrary.sol";
 // Clank, MIT, byte for byte (lib/clank/UPSTREAM): the square-root price of a reserve ratio.
 import {ClankMigrationMath} from "../../lib/clank/contracts/libraries/ClankMigrationMath.sol";
-import {ICoinGraduation, ICoinStakes, IRouteCoins} from "./ICoins.sol";
+import {ICoinGraduation, ICoinGraduationPool, ICoinStakes, IRouteCoins} from "./ICoins.sol";
 import {CoinInitGuardHook} from "./CoinInitGuardHook.sol";
 
 /// @title A v4 PoolManager's pool state, read through `extsload`
@@ -75,58 +75,6 @@ library CoinPoolReads {
     function _state(PoolId id) private pure returns (bytes32) {
         return keccak256(abi.encodePacked(PoolId.unwrap(id), POOLS_SLOT));
     }
-}
-
-/// @title What a graduated coin's pool offers beyond `ICoinGraduation`: trades, quotes, its price record and the
-///        preflight the curve can read
-/// @notice `IRouteCoins.buy`/`sell` are to route a graduated coin here (`coin.fetch-buys`: "on the coin's curve, or in
-///         its pool once graduated"); `ICoinGraduation` (in `ICoins.sol`) does not name these yet.
-interface ICoinGraduationPool is ICoinGraduation {
-    event Seeded(
-        address indexed coin,
-        uint160 sqrtPriceX96,
-        uint128 liquidity,
-        uint256 unbSeeded,
-        uint256 coinsSeeded,
-        uint256 unbDust,
-        uint256 coinDust
-    );
-    event FeesCollected(address indexed coin, uint256 unb, uint256 coins);
-    event FeesPaid(address indexed coin, uint256 unb, uint256 coins);
-    event FeesHeld(address indexed coin, uint256 unb, uint256 coins);
-    event PoolBought(address indexed coin, address indexed buyer, address indexed to, uint256 unbIn, uint256 coinsOut);
-    event PoolSold(address indexed coin, address indexed seller, address indexed to, uint256 coinsIn, uint256 unbOut);
-
-    /// @notice Buys `coin` in its pool with exactly `unbIn` of the caller's UNB (approve this contract first), at least
-    ///         `minCoins` to `to`, by `deadline` (CL-03). Reverts if the pool can't take all of `unbIn`, or if it would
-    ///         buy nothing.
-    function buy(address coin, uint256 unbIn, uint256 minCoins, uint256 deadline, address to)
-        external
-        returns (uint256 coinsOut);
-
-    /// @notice Sells exactly `coinsIn` of the caller's coins in the pool, at least `minUnbOut` UNB to `to`, by `deadline`.
-    function sell(address coin, uint256 coinsIn, uint256 minUnbOut, uint256 deadline, address to)
-        external
-        returns (uint256 unbOut);
-
-    /// @notice What `buy` of `unbIn` would pay now, to the unit; zero when it would revert (not seeded, partial fill).
-    function quoteBuy(address coin, uint256 unbIn) external view returns (uint256 coinsOut);
-
-    /// @notice What `sell` of `coinsIn` would pay now, to the unit; zero when it would revert.
-    function quoteSell(address coin, uint256 coinsIn) external view returns (uint256 unbOut);
-
-    /// @notice Anyone takes a sample of the pool's price for `observe` (as `V4UnbPool.poke` does for UNB's pool).
-    function poke(address coin) external;
-
-    /// @notice The checks `seed` makes before it touches the PoolManager: the price and full-range liquidity `seed`
-    ///         would use for `unbAmount` UNB and `coinAmount` coins, or a revert naming what fails.
-    function preflight(address coin, uint256 unbAmount, uint256 coinAmount)
-        external
-        view
-        returns (uint160 sqrtPriceX96, uint128 liquidity);
-
-    /// @notice `preflight` as a yes or no, for the curve to read on a buy.
-    function seedable(address coin, uint256 unbAmount, uint256 coinAmount) external view returns (bool);
 }
 
 /// @title Graduation: a sold-out curve becomes a full-range Uniswap v4 pool whose liquidity is locked for good
@@ -269,6 +217,9 @@ contract CoinGraduation is ICoinGraduationPool, IUnlockCallback, ReentrancyGuard
         if (address(cfg.routeCoins.GRADUATION()) != address(this)) {
             revert NotWired(address(cfg.routeCoins.GRADUATION()));
         }
+        // The stakes contract it pays fees to reads the same deployment and takes fees only from this contract.
+        if (cfg.stakes.GRADUATION() != address(this)) revert NotWired(cfg.stakes.GRADUATION());
+        if (address(cfg.stakes.COINS()) != address(cfg.routeCoins)) revert NotWired(address(cfg.stakes.COINS()));
         if (cfg.lpFee >= MAX_LP_FEE) revert BadConfig();
         if (cfg.tickSpacing < TickMath.MIN_TICK_SPACING || cfg.tickSpacing > TickMath.MAX_TICK_SPACING) {
             revert BadConfig();
@@ -465,8 +416,8 @@ contract CoinGraduation is ICoinGraduationPool, IUnlockCallback, ReentrancyGuard
         return (p.liquidity, p.seededAt);
     }
 
-    /// @notice `coin`'s price record: `observe` up to `observedAt`, the value the seconds since then count at, the last
-    ///         sample, and when it was booked. A node pokes when `observedAt` grows old, as it does for UNB's pool.
+    /// @inheritdoc ICoinGraduationPool
+    /// @dev A node pokes when `observedAt` grows old, as it does for UNB's pool.
     function recordOf(address coin)
         external
         view

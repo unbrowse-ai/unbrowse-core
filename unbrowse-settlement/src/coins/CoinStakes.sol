@@ -93,6 +93,8 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     mapping(bytes32 entryId => mapping(address wallet => Latest)) private _latest;
     /// @dev A wallet's fetch delay plus one; zero when it named none.
     mapping(address wallet => uint64) private _fetchDelay;
+    /// @dev The highest epoch Settlement has reported: the clock never runs back here, whatever Settlement says.
+    uint64 private _lastEpoch;
 
     error ZeroAddress();
     error ZeroAmount();
@@ -105,13 +107,18 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     error NotReady(uint64 readyAt);
     error NothingOwed();
     error AmountNotReceived(uint256 expected, uint256 received);
+    error NotWired(address named);
 
     constructor(IRouteCoins coins, IERC20 usdc, ICoinSettlement settlement, address fetch, uint64 defaultDelay) {
         if (
             address(coins) == address(0) || address(usdc) == address(0) || address(settlement) == address(0)
                 || fetch == address(0)
         ) revert ZeroAddress();
-        if (defaultDelay > MAX_DELAY) revert BadDelay();
+        if (address(usdc).code.length == 0) revert ZeroAddress();
+        if (defaultDelay == 0 || defaultDelay > MAX_DELAY) revert BadDelay();
+        // The coins and this contract read one Settlement; the fetch, deployed next, checks that it is the one named.
+        if (address(coins.SETTLEMENT()) != address(settlement)) revert NotWired(address(coins.SETTLEMENT()));
+        if (fetch == address(coins) || fetch == coins.BOUNTIES()) revert NotWired(fetch);
         COINS = coins;
         USDC = usdc;
         UNB = IERC20(coins.UNB());
@@ -157,7 +164,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     /// @inheritdoc ICoinStakes
     function requestUnstake(address coin, uint64 delay, uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
-        uint64 ep = SETTLEMENT.epoch();
+        uint64 ep = _epoch();
         Book storage b = _roll(coin, ep);
         Position storage p = _positions[coin][msg.sender];
         bool isChecked = checked[b.entryId][msg.sender];
@@ -218,14 +225,14 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     /// @inheritdoc ICoinStakes
     function reportFailed(bytes32 entryId) external {
         Latest storage l = _latest[entryId][msg.sender];
-        _note(entryId, msg.sender, uint64(Math.max(l.epoch, SETTLEMENT.epoch())), false);
+        _note(entryId, msg.sender, uint64(Math.max(l.epoch, _epoch())), false);
     }
 
     // ─────────────────────────────────────────────────────────────── income
 
     /// @inheritdoc ICoinStakes
     function payHolders(address coin, uint256 routeShare) external nonReentrant returns (uint256 toHolders) {
-        Book storage b = _roll(coin, SETTLEMENT.epoch());
+        Book storage b = _roll(coin, _epoch());
         uint256 e = b.earning;
         if (e == 0) return 0;
         // Each coin of the fixed supply earns the same part; only the earning, checked ones are paid it here.
@@ -240,7 +247,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     function addPoolFees(address coin, uint256 unb, uint256 coins) external nonReentrant {
         if (msg.sender != GRADUATION) revert NotAllowed();
         if (COINS.stateOf(coin) == CoinState.None) revert UnknownCoin();
-        Book storage b = _roll(coin, SETTLEMENT.epoch());
+        Book storage b = _roll(coin, _epoch());
         _pullExact(UNB, unb);
         _pullExact(IERC20(coin), coins);
         unb += b.waitingUnb;
@@ -259,7 +266,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
 
     /// @inheritdoc ICoinStakes
     function claim(address coin) external nonReentrant returns (uint256 usdc, uint256 unb, uint256 coins) {
-        uint64 ep = SETTLEMENT.epoch();
+        uint64 ep = _epoch();
         Book storage b = _roll(coin, ep);
         Position storage p = _positions[coin][msg.sender];
         _settle(coin, b, p, checked[b.entryId][msg.sender], ep);
@@ -277,7 +284,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     /// @inheritdoc ICoinStakes
     function lotsOf(address coin, address wallet) external view returns (Lot[] memory lots) {
         Position storage p = _positions[coin][wallet];
-        bool due = p.pending != 0 && p.pendingFrom <= SETTLEMENT.epoch();
+        bool due = p.pending != 0 && p.pendingFrom <= _epochView();
         lots = new Lot[](p.lots.length);
         for (uint256 i; i < lots.length; ++i) {
             Slot storage s = p.lots[i];
@@ -300,7 +307,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     /// @inheritdoc ICoinStakes
     function earningOf(address coin) external view returns (uint256) {
         Book storage b = _books[coin];
-        bool due = b.pendingFrom != 0 && b.pendingFrom <= SETTLEMENT.epoch();
+        bool due = b.pendingFrom != 0 && b.pendingFrom <= _epochView();
         return due ? b.earning + b.pending : b.earning;
     }
 
@@ -312,7 +319,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
         if (checked[b.entryId][wallet]) {
             Sums memory snap = p.snap;
             uint256 weight = p.earning;
-            if (p.pending != 0 && p.pendingFrom <= SETTLEMENT.epoch()) {
+            if (p.pending != 0 && p.pendingFrom <= _epochView()) {
                 // Not rolled yet, the bucket's sums at its epoch are the sums now: no payout has come since.
                 Sums memory at = b.pendingFrom == p.pendingFrom ? b.acc : _accAt[coin][p.pendingFrom];
                 _addEarnedView(owed, weight, snap, at);
@@ -339,7 +346,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     // ─────────────────────────────────────────────────────────────── internals
 
     function _stake(address coin, address wallet, address from, uint256 amount, uint64 delay) private {
-        uint64 ep = SETTLEMENT.epoch();
+        uint64 ep = _epoch();
         Book storage b = _book(coin, ep);
         Position storage p = _positions[coin][wallet];
         bool isChecked = checked[b.entryId][wallet];
@@ -371,7 +378,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
         emit Checked(entryId, wallet);
         address coin = COINS.coinOf(entryId);
         if (coin == address(0)) return;
-        uint64 ep = SETTLEMENT.epoch();
+        uint64 ep = _epoch();
         Book storage b = _roll(coin, ep);
         Position storage p = _positions[coin][wallet];
         _settle(coin, b, p, false, ep);
@@ -384,6 +391,18 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
         if (epoch < l.epoch) return; // a late claim of an earlier line never overwrites a later result
         (l.epoch, l.passed) = (epoch, passed);
         emit LineNoted(entryId, wallet, epoch, passed);
+    }
+
+    /// @dev The epoch now: Settlement's, never below one this contract has already acted in. A Settlement that reported
+    ///      an epoch and then an earlier one would otherwise let a stake earn before the epoch it was staked in.
+    function _epoch() private returns (uint64 ep) {
+        ep = SETTLEMENT.epoch();
+        if (ep < _lastEpoch) return _lastEpoch;
+        if (ep > _lastEpoch) _lastEpoch = ep;
+    }
+
+    function _epochView() private view returns (uint64) {
+        return uint64(Math.max(SETTLEMENT.epoch(), _lastEpoch));
     }
 
     /// @dev A coin's books, rolled to epoch `ep`, with its entry id cached; reverts for an address that is no coin.

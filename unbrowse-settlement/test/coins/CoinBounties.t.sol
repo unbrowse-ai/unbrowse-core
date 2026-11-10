@@ -47,7 +47,7 @@ contract CoinBountiesTest is StackBase {
     // ─────────────────────────────────────────────────────────────── constructor, post
 
     function test_constructor_checks_it_is_the_bounty_contract_named() public {
-        vm.expectRevert(CoinBounties.BadConfig.selector);
+        vm.expectRevert(abi.encodeWithSelector(CoinBounties.NotWired.selector, address(bounties)));
         new CoinBounties(rc, stakes, settlement, pool, 5000, 500);
         vm.expectRevert(CoinBounties.ZeroAddress.selector);
         new CoinBounties(rc, ICoinStakes(address(0)), settlement, pool, 5000, 500);

@@ -18,7 +18,7 @@ abstract contract CoinsBase is Test {
     uint256 internal constant TRADE_FEE_BPS = 100; // route_coin.trade_fee
     uint256 internal constant SNIPE_START_BPS = 5000; // route_coin.snipe_start
     uint256 internal constant SNIPE_WINDOW = 5 minutes; // route_coin.snipe_window
-    uint256 internal constant GRADUATION_GAS = 2_000_000;
+    uint256 internal constant GRADUATION_GAS = 700_000; // measured need 446,215
 
     bytes32 internal constant ENTRY = keccak256(abi.encodePacked("unbrowse/content/", "bafy-entry-one"));
     bytes32 internal constant ENTRY2 = keccak256(abi.encodePacked("unbrowse/content/", "bafy-entry-two"));

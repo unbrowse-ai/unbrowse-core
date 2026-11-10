@@ -43,8 +43,28 @@ contract GradStakesMock {
     error NotGraduation();
     error Refused();
 
+    address public coinsAddr;
+
+    /// @dev Born naming the graduation and the RouteCoins it serves, as the real `CoinStakes` reads them.
+    constructor(address graduation_, address coins_) {
+        (graduation, coinsAddr) = (graduation_, coins_);
+    }
+
     function wire(address graduation_, address unb_) external {
         (graduation, unb) = (graduation_, unb_);
+    }
+
+    function wireCoins(address coins_) external {
+        coinsAddr = coins_;
+    }
+
+    /// @dev The two wiring views `CoinGraduation`'s constructor checks.
+    function GRADUATION() external view returns (address) {
+        return graduation;
+    }
+
+    function COINS() external view returns (address) {
+        return coinsAddr;
     }
 
     function setMode(Mode m) external {

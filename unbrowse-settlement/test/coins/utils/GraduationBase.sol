@@ -75,8 +75,7 @@ abstract contract GraduationBase is Test {
         hookedUnb = hooked;
         unb = hooked ? IERC20(address(new HookedUNB())) : IERC20(address(new UNB()));
         settlement = new MockSettlement();
-        stakes = new GradStakesMock();
-        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
+        address predicted = _freshStakes();
         rc = new RouteCoins(
             RouteCoins.Config({
                 unb: unb,
@@ -106,6 +105,14 @@ abstract contract GraduationBase is Test {
             unb.approve(address(grad), type(uint256).max);
             vm.stopPrank();
         }
+    }
+
+    /// @dev A stakes mock naming the RouteCoins and graduation the next two creates make (top-level calls bump the
+    ///      test contract's nonce, so nothing may be called between them). Returns the graduation's address.
+    function _freshStakes() internal returns (address graduationAt) {
+        uint256 n = vm.getNonce(address(this));
+        graduationAt = vm.computeCreateAddress(address(this), n + 2);
+        stakes = new GradStakesMock(graduationAt, vm.computeCreateAddress(address(this), n + 1));
     }
 
     function _gradConfig(bytes32 salt) internal view returns (CoinGraduation.Config memory) {

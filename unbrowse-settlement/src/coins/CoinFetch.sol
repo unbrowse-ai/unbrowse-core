@@ -5,7 +5,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {IUnbPool} from "../lean/IUnbPool.sol";
-import {CoinState, ICoinFetch, ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
+import {CoinState, ICoinFetch, ICoinGraduationPool, ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
 
 /// @title What a claimed line pays the route (`coin.fetch-pays`, `coin.fetch-buys`, `coin.fetch-stakes`, `coin.split`)
 /// @notice Settlement sends the route's share of a claimed line here and calls `onLine`. The share first pays the stake
@@ -55,6 +55,11 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
     }
 
     uint256 private constant BPS = 10_000;
+    /// @notice Bounds on the deployment's numbers.
+    uint256 public constant MIN_FETCH_GAS = 300_000;
+    uint256 public constant MAX_FETCH_GAS = 10_000_000;
+    uint256 public constant MAX_DRIFT_LIMIT_BPS = 1000;
+    uint256 public constant MAX_WINDOW = 1 days;
 
     ICoinSettlement public immutable SETTLEMENT;
     IRouteCoins public immutable COINS;
@@ -81,6 +86,7 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
     error NothingParked();
     error NothingOwed();
     error Refused(Why why);
+    error NotWired(address named);
 
     constructor(Config memory cfg) {
         if (
@@ -89,9 +95,19 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
                 || address(cfg.usdc) == address(0)
         ) revert ZeroAddress();
         if (cfg.pool.usdc() != address(cfg.usdc) || cfg.pool.unb() != cfg.coins.UNB()) revert BadConfig();
-        if (cfg.stakes.FETCH() != address(this)) revert BadConfig();
-        if (cfg.window < cfg.coins.SNIPE_WINDOW() || cfg.window == 0 || cfg.fetchGas == 0) revert BadConfig();
-        if (cfg.maxDriftBps >= BPS) revert BadConfig();
+        // The stakes contract names this fetch, and all of them read one deployment.
+        if (cfg.stakes.FETCH() != address(this)) revert NotWired(cfg.stakes.FETCH());
+        if (address(cfg.stakes.COINS()) != address(cfg.coins)) revert NotWired(address(cfg.stakes.COINS()));
+        if (address(cfg.stakes.USDC()) != address(cfg.usdc)) revert NotWired(address(cfg.stakes.USDC()));
+        if (address(cfg.stakes.SETTLEMENT()) != address(cfg.settlement)) {
+            revert NotWired(address(cfg.stakes.SETTLEMENT()));
+        }
+        if (address(cfg.coins.SETTLEMENT()) != address(cfg.settlement)) {
+            revert NotWired(address(cfg.coins.SETTLEMENT()));
+        }
+        if (cfg.window < cfg.coins.SNIPE_WINDOW() || cfg.window == 0 || cfg.window > MAX_WINDOW) revert BadConfig();
+        if (cfg.fetchGas < MIN_FETCH_GAS || cfg.fetchGas > MAX_FETCH_GAS) revert BadConfig();
+        if (cfg.maxDriftBps == 0 || cfg.maxDriftBps > MAX_DRIFT_LIMIT_BPS) revert BadConfig();
         SETTLEMENT = cfg.settlement;
         COINS = cfg.coins;
         STAKES = cfg.stakes;
@@ -110,7 +126,8 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
         if (msg.sender != address(SETTLEMENT)) revert NotSettlement();
         if (payer == address(0)) revert ZeroAddress();
         if (usdc == 0) return;
-        if (USDC.balanceOf(address(this)) < accounted + usdc) revert NotFunded();
+        uint256 held = USDC.balanceOf(address(this));
+        if (held < accounted || usdc > held - accounted) revert NotFunded();
         address coin = COINS.coinOf(entryId);
         uint256 toHolders;
         uint256 coins;
@@ -156,7 +173,10 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
     ///         failure unwinds all three. Reverts `Refused(why)` when the buy should not run now.
     function buyFor(address coin, address payer, uint256 usdcIn) external returns (uint256 coins) {
         if (msg.sender != address(this)) revert NotSelf();
-        if (COINS.stateOf(coin) != CoinState.Trading) revert Refused(Why.NotTrading);
+        // A sold-out coin waits for its graduation (anyone's trade or `graduate` retries it); a graduated one buys in
+        // its pool through `RouteCoins` (audit Medium 2).
+        CoinState state = COINS.stateOf(coin);
+        if (state != CoinState.Trading && state != CoinState.Graduated) revert Refused(Why.NotTrading);
         uint256 unbOut = _steadyQuote(usdcIn);
         if (unbOut == 0) revert Refused(_spotQuote(usdcIn) == 0 ? Why.TooSmall : Why.Unsteady);
         (uint256 quoted,,,) = COINS.quoteBuy(coin, unbOut);
@@ -169,11 +189,18 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
 
     /// @notice The coin's time-weighted price over at least `WINDOW` seconds and the price now, or (0, price) when it
     ///         has no reference a window old yet. A fetch buys only when the price is at most `MAX_DRIFT_BPS` above it.
+    ///         The record is the curve's, or the pool's once graduated (`IRouteCoins.observe`).
     function referenceOf(address coin) public view returns (uint256 mean, uint256 spot) {
         spot = COINS.priceOf(coin);
         uint256 nowT = block.timestamp;
-        // No trade within the window: the price has stood all of it, so it is its own mean.
-        if (nowT - COINS.lastTradeAt(coin) >= WINDOW) return (spot, spot);
+        // The record has not moved for a window: over all of it the record grew at one rate, which is its mean. On the
+        // curve that rate is the price itself; in the pool it is the record's held value, which a push the pool's own
+        // record hasn't sampled twice can't move (`CoinGraduation.observe`).
+        if (nowT - COINS.lastTradeAt(coin) >= WINDOW) {
+            if (COINS.stateOf(coin) != CoinState.Graduated) return (spot, spot);
+            (, uint256 rate,,) = ICoinGraduationPool(address(COINS.GRADUATION())).recordOf(coin);
+            return (rate, spot);
+        }
         Anchor storage a = _anchors[coin];
         (uint256 cum, uint256 t) = nowT - a.t1 >= WINDOW ? (a.cum1, uint256(a.t1)) : (a.cum0, uint256(a.t0));
         if (t == 0 || nowT - t < WINDOW) return (0, spot);
@@ -224,8 +251,7 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
 
     /// @dev Moves the coin's anchors on, at most once a window: the newer becomes the older and now the newer.
     function _poke(address coin) private {
-        CoinState s = COINS.stateOf(coin);
-        if (s != CoinState.Trading && s != CoinState.SoldOut) return;
+        if (COINS.stateOf(coin) == CoinState.None) return;
         Anchor storage a = _anchors[coin];
         uint64 nowT = uint64(block.timestamp);
         if (a.t1 == 0) {

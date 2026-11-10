@@ -52,19 +52,21 @@ library CoinMath {
         pure
         returns (Buy memory q)
     {
-        uint256 cutBps = feeBps + taxBps;
         q.used = unbIn;
-        q.net = ClankCurveMath.netFromGross(unbIn, cutBps);
+        q.net = ClankCurveMath.netFromGross(unbIn, feeBps + taxBps);
         q.coinsOut = ClankCurveMath.buyOutput(ur, cr, q.net);
-        if (q.coinsOut >= sellable) {
-            q.coinsOut = sellable;
-            q.net = ClankCurveMath.requiredBuyInput(ur, cr, sellable);
-            // Never above `unbIn`: the floored net of `unbIn` already bought `sellable`, so it covers this net.
-            q.used = ClankCurveMath.grossFromNet(q.net, cutBps);
-        }
+        if (q.coinsOut >= sellable) _fillTo(q, ur, cr, sellable, feeBps + taxBps);
         q.fee = ClankCurveMath.feeFromGross(q.used, feeBps);
         // The cut `used − net` is at least `used · cutBps / BPS` rounded up, so it covers the fee rounded up.
         q.tax = q.used - q.net - q.fee;
+    }
+
+    /// @dev The buy that takes every coin for sale: exactly `sellable`, for the net they need and its gross. Never above
+    ///      the buyer's offer: its floored net already bought `sellable`, so it covers this net.
+    function _fillTo(Buy memory q, uint256 ur, uint256 cr, uint256 sellable, uint256 cutBps) private pure {
+        q.coinsOut = sellable;
+        q.net = ClankCurveMath.requiredBuyInput(ur, cr, sellable);
+        q.used = ClankCurveMath.grossFromNet(q.net, cutBps);
     }
 
     /// @notice The least UNB that buys at least `coinsOut` coins (`coinsOut ≤ sellable`): the net they need, rounded
