@@ -286,12 +286,17 @@ async fn serve_to(mut client: TcpStream, carries: Carries, label: Option<std::sy
     #[cfg(test)]
     tests::pause(&host, "connected").await;
     // The final authorisation, under the commit lock, immediately before success is said: a hold made durable while
-    // this connection resolved or connected is seen here, and the client hears a refusal.
+    // this connection resolved or connected is seen here, and the client hears a refusal. Its generation is what each
+    // carried write is held to (`forward`).
+    let mut seen = 0;
     if carries == Carries::Browser {
-        if let Err(why) = crate::hold::browser_authorized(label.as_deref(), &host) {
-            eprintln!("browser proxy: {host}: {why}");
-            let _ = reply(&mut client, false).await;
-            return;
+        match crate::hold::browser_authorized(label.as_deref(), &host) {
+            Ok(generation) => seen = generation,
+            Err(why) => {
+                eprintln!("browser proxy: {host}: {why}");
+                let _ = reply(&mut client, false).await;
+                return;
+            }
         }
     }
     if reply(&mut client, true).await.is_err() {
@@ -300,7 +305,7 @@ async fn serve_to(mut client: TcpStream, carries: Carries, label: Option<std::sy
     #[cfg(test)]
     tests::pause(&host, "replied").await;
     match changes {
-        Some(changes) => carry_while_allowed(client, target, label, host, changes).await,
+        Some(changes) => carry_while_allowed(client, target, label, host, changes, seen).await,
         None => {
             let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
         }
@@ -308,15 +313,21 @@ async fn serve_to(mut client: TcpStream, carries: Carries, label: Option<std::sy
 }
 
 /// Carries a browser's connection to `host` until it ends, or until the checkout hold changes so that it is refused
-/// (`hold::changed`): then it is closed, both ways. A keep-alive connection opened before a hold began carries nothing
-/// past it.
-async fn carry_while_allowed<A, B>(mut client: A, mut target: B, label: Option<std::sync::Arc<str>>, host: String, mut changes: tokio::sync::watch::Receiver<u64>)
+/// (`hold::changed`): then it is closed, both ways. What the page sends goes through [`forward`], whose every write is
+/// held to the hold's generation; what the site answers is copied as it comes. A keep-alive connection opened before a
+/// hold began carries nothing past it, not even a chunk read just as the hold was made durable.
+async fn carry_while_allowed<A, B>(client: A, target: B, label: Option<std::sync::Arc<str>>, host: String, mut changes: tokio::sync::watch::Receiver<u64>, seen: u64)
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let copy = tokio::io::copy_bidirectional(&mut client, &mut target);
-    tokio::pin!(copy);
+    let (mut client_rd, mut client_wr) = tokio::io::split(client);
+    let (mut target_rd, mut target_wr) = tokio::io::split(target);
+    let up = forward(&mut client_rd, &mut target_wr, label.as_deref(), &host, seen);
+    let down = tokio::io::copy(&mut target_rd, &mut client_wr);
+    tokio::pin!(up);
+    tokio::pin!(down);
+    let (mut up_done, mut down_done) = (false, false);
     loop {
         // A change is heard before any byte is carried: `changes` was subscribed before the connection's first check,
         // so one that came while it was set up is waiting here already, and is met first.
@@ -328,7 +339,64 @@ where
                     return;
                 }
             }
-            _ = &mut copy => return,
+            sent = &mut up, if !up_done => {
+                if sent.is_err() {
+                    return;
+                }
+                up_done = true;
+            }
+            _ = &mut down, if !down_done => {
+                down_done = true;
+            }
+        }
+        if up_done && down_done {
+            return;
+        }
+    }
+}
+
+/// How long one carried write may take: a commit waits for writes under way, so none may hold it long.
+const WRITE_WAIT: Duration = Duration::from_secs(10);
+
+/// Copies what the page sends to the site, a chunk at a time, each write held to the hold's generation: a chunk is
+/// read, then written only while nothing changed since the connection was last authorised (`hold::Writing`), and a
+/// commit waits for a write under way. When the hold changed, the commit is let finish and the connection is
+/// authorised again before the chunk goes; refused, the chunk is dropped and the connection ends.
+async fn forward<R, W>(from: &mut R, to: &mut W, label: Option<&str>, host: &str, mut seen: u64) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            let _ = to.shutdown().await;
+            return Ok(());
+        }
+        #[cfg(test)]
+        tests::pause(host, "read").await;
+        loop {
+            if let Some(writing) = crate::hold::Writing::may(seen) {
+                let wrote = tokio::time::timeout(WRITE_WAIT, to.write_all(&buf[..n])).await;
+                drop(writing);
+                match wrote {
+                    Ok(Ok(())) => break,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the site didn't take the bytes")),
+                }
+            }
+            // A commit is under way or came since: wait for it, then meet the rule again.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            match crate::hold::browser_authorized(label, host) {
+                Ok(generation) if generation % 2 == 0 => seen = generation,
+                Ok(_) => continue,
+                Err(why) => {
+                    eprintln!("browser proxy: {host}: a chunk dropped and the connection closed: {why}");
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why));
+                }
+            }
         }
     }
 }
@@ -587,6 +655,47 @@ mod tests {
         }
     }
 
+    /// A chunk a carried connection read just as a hold was made durable is never written: the page-to-site copy
+    /// (`forward`, driven alone here, so no watcher on the hold's changes can close the connection first) is held still
+    /// between reading a chunk and writing it, a hold is committed, and it is let go; the site sees none of those bytes
+    /// and the copy ends refused. Before the hold, a chunk is carried as read.
+    #[test]
+    fn a_chunk_read_as_a_hold_commits_is_never_written_upstream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let host = "streaming-write.invalid".to_string();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (mut page, mut page_end) = tokio::io::duplex(64 * 1024);
+        let (mut site_end, mut site) = tokio::io::duplex(64 * 1024);
+        let seen = crate::hold::browser_authorized(Some("another-site"), &host).unwrap();
+        let h = host.clone();
+        let copying = rt.spawn(async move { forward(&mut page_end, &mut site_end, Some("another-site"), &h, seen).await });
+        rt.block_on(async {
+            page.write_all(b"before").await.unwrap();
+            let mut got = [0u8; 6];
+            site.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"before", "carried while nothing is held");
+        });
+        // The next chunk is held still once read, before it is written.
+        let (said, reached) = std::sync::mpsc::channel();
+        let go = std::sync::Arc::new(tokio::sync::Notify::new());
+        PAUSES.lock().unwrap().push((host.clone(), "read", said, go.clone()));
+        rt.block_on(async { page.write_all(b"POST /act HTTP/1.1\r\n\r\n").await.unwrap() });
+        reached.recv_timeout(Duration::from_secs(10)).expect("the chunk was read");
+        // The hold is made durable while the chunk sits between read and write.
+        refuse_while_held(&[host.as_str()]);
+        crate::hold::committing(|| ());
+        go.notify_one();
+        rt.block_on(async {
+            let ended = tokio::time::timeout(Duration::from_secs(5), copying).await.expect("the copy ends").unwrap();
+            assert!(ended.is_err(), "the copy ended refused");
+            let mut more = [0u8; 64];
+            let n = tokio::time::timeout(Duration::from_millis(500), site.read(&mut more)).await.ok().and_then(|r| r.ok()).unwrap_or(0);
+            assert_eq!(n, 0, "the chunk read as the hold committed never reached the site: {:?}", String::from_utf8_lossy(&more[..n]));
+        });
+        PAUSES.lock().unwrap().retain(|(h, ..)| *h != host);
+        release(&[host.as_str()]);
+    }
+
     /// A browser connection being set up when a hold begins carries nothing to its target: held still once its
     /// upstream connected (before success is said), and again once success was said (before any byte is carried),
     /// while the hold is made durable. Held before the reply, the client hears a refusal; held after it, the connection
@@ -763,7 +872,7 @@ mod tests {
         rt.block_on(async {
             let (mut page, page_end) = tokio::io::duplex(1024);
             let (site_end, mut site) = tokio::io::duplex(1024);
-            let carried = tokio::spawn(carry_while_allowed(page_end, site_end, Some(std::sync::Arc::from("another-site")), "long-poll.invalid".to_string(), crate::hold::watch()));
+            let carried = tokio::spawn(carry_while_allowed(page_end, site_end, Some(std::sync::Arc::from("another-site")), "long-poll.invalid".to_string(), crate::hold::watch(), crate::hold::browser_authorized(Some("another-site"), "long-poll.invalid").unwrap()));
             page.write_all(b"before").await.unwrap();
             let mut got = [0u8; 6];
             site.read_exact(&mut got).await.unwrap();

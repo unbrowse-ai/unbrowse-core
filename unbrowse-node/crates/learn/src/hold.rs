@@ -74,20 +74,59 @@ pub fn changed() {
 /// before a hold is durable, and then hears the change it subscribed to before its first check, or it sees the hold.
 static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Runs `f` (making a hold durable, or releasing one) and says the hold changed, under the commit lock.
+/// The hold's generation: even while it is settled, odd while a commit is under way. Every commit moves it on twice.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many carried writes are under way (`Writing`): a commit waits for them before it makes a hold durable.
+static WRITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Runs `f` (making a hold durable, or releasing one) and says the hold changed, under the commit lock. The generation
+/// is made odd first, so no carried write starts from here on (`Writing::may`); the commit waits for the writes already
+/// under way, which began before it and finish before the hold is durable; then `f` runs and the generation is even
+/// again, a step on.
 pub fn committing<T>(f: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::Ordering::SeqCst;
     let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    GENERATION.fetch_add(1, SeqCst);
+    while WRITING.load(SeqCst) != 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let out = f();
+    GENERATION.fetch_add(1, SeqCst);
     changed();
     out
 }
 
-/// A browser connection's authorisation, read under the commit lock: Err with why it may not be made.
-pub fn browser_authorized(label: Option<&str>, host: &str) -> Result<(), String> {
+/// A browser connection's authorisation, read under the commit lock: the settled generation it holds for, or Err with
+/// why it may not be made.
+pub fn browser_authorized(label: Option<&str>, host: &str) -> Result<u64, String> {
     let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
     match browser_refused(label, host) {
         Some(why) => Err(why),
-        None => Ok(()),
+        None => Ok(GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
+    }
+}
+
+/// One carried write under way, from before the generation is read until its bytes are written: a commit waits for it.
+pub struct Writing(());
+
+impl Writing {
+    /// Starts a write for a connection authorised at generation `seen`: `Some` when nothing changed since, so the bytes
+    /// may go; `None` when a commit is under way or came since, and the connection must be authorised again first.
+    pub fn may(seen: u64) -> Option<Writing> {
+        use std::sync::atomic::Ordering::SeqCst;
+        WRITING.fetch_add(1, SeqCst);
+        if GENERATION.load(SeqCst) == seen {
+            Some(Writing(()))
+        } else {
+            WRITING.fetch_sub(1, SeqCst);
+            None
+        }
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
