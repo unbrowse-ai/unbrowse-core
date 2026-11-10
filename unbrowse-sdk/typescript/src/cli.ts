@@ -13,6 +13,8 @@
 //   unbrowse agent|vault|wallet|passkey|session|share|sign-in|telemetry|max-fetch|auto-stake|bounty …   the node's own commands
 //   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
 //   unbrowse where                  where the programs are
+//   unbrowse mcp                    the node's MCP server over stdio, for an agent's config: it proves the node before
+//                                   the token goes (UNBROWSE_AGENT_TOKEN, UNBROWSE_NODE)
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
 
 import { spawn, spawnSync } from "node:child_process";
@@ -21,6 +23,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bridge } from "./mcp.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
@@ -188,6 +191,7 @@ function main(args: string[]): number {
         "usage: unbrowse app | unbrowse start | unbrowse update [channel stable|canary|auto] | unbrowse restart\n" +
           "       unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words]\n" +
           "       unbrowse call <id> [name=value …] | unbrowse logins | unbrowse whoami | unbrowse connect\n" +
+          "       unbrowse mcp (the node's MCP server over stdio, for an agent's MCP config)\n" +
           "       unbrowse agent new | unbrowse vault … | unbrowse session … | unbrowse passkey … | unbrowse wallet … | unbrowse skill [dir] | unbrowse where\n" +
           "       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-in [--wallet <address>]\n" +
           "       unbrowse browser [status] | unbrowse browser install [--from <path>] | unbrowse browser remove [--chromium] | unbrowse browser fetch on|off\n" +
@@ -221,5 +225,17 @@ function main(args: string[]): number {
 
 // Run as the command (npm links it, so the path is followed), not when imported.
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.exit(main(process.argv.slice(2)));
+  const args = process.argv.slice(2);
+  if (args[0] === "mcp") {
+    // Runs until the agent closes its end.
+    bridge().then(
+      () => process.exit(0),
+      (e) => {
+        console.error(`unbrowse mcp: ${(e as Error).message}`);
+        process.exit(1);
+      },
+    );
+  } else {
+    process.exit(main(args));
+  }
 }

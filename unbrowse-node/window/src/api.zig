@@ -69,17 +69,52 @@ pub const Net = struct {
         n.port.store(parsed.value.api_port, .release);
     }
 
-    /// "Bearer <token>" into `buf`, read fresh each time: the node writes a new
-    /// token every start.
-    fn bearer(n: *Net, buf: []u8) ?[]const u8 {
+    /// "Bearer <token>" into `buf`, read fresh each time (the node writes a new
+    /// token every start), and only once what listens on the port has proved
+    /// it is the node holding that token (`proven`): a process that took the
+    /// port while the node was away gets neither the token nor a hearing.
+    fn bearer(n: *Net, buf: []u8) Auth {
         var pbuf: [512]u8 = undefined;
-        const path = std.fmt.bufPrint(&pbuf, "{s}/owner.token", .{n.dir}) catch return null;
+        const path = std.fmt.bufPrint(&pbuf, "{s}/owner.token", .{n.dir}) catch return .no_token;
         var tbuf: [256]u8 = undefined;
-        const raw = std.Io.Dir.cwd().readFile(n.io, path, &tbuf) catch return null;
-        const token = std.mem.trim(u8, raw, " \r\n\t");
         defer std.crypto.secureZero(u8, &tbuf);
-        if (token.len == 0) return null;
-        return std.fmt.bufPrint(buf, "Bearer {s}", .{token}) catch null;
+        const raw = std.Io.Dir.cwd().readFile(n.io, path, &tbuf) catch return .no_token;
+        const token = std.mem.trim(u8, raw, " \r\n\t");
+        if (token.len == 0) return .no_token;
+        switch (n.proven(token)) {
+            .yes => {},
+            .no => return .unproven,
+            .unreached => return .unreached,
+        }
+        return .{ .ok = std.fmt.bufPrint(buf, "Bearer {s}", .{token}) catch return .no_token };
+    }
+
+    /// Asks what listens on the node's port to answer a fresh challenge with
+    /// the owner's token (`GET /v1/node/proof`): only the node holding the
+    /// token can. The token itself never goes; its key names it.
+    fn proven(n: *Net, token: []const u8) Proof {
+        var challenge: [32]u8 = undefined;
+        // Fresh from the system each time: a challenge anyone could guess, they could have asked the node beforehand.
+        n.io.randomSecure(&challenge) catch return .no;
+        const port = n.port.load(.acquire);
+        var pbuf: [200]u8 = undefined;
+        const path = std.fmt.bufPrint(&pbuf, "/v1/node/proof?challenge={s}&key={s}", .{
+            std.fmt.bytesToHex(challenge, .lower),
+            std.fmt.bytesToHex(tokenKey(token), .lower),
+        }) catch return .no;
+        var ubuf: [256]u8 = undefined;
+        var out: std.Io.Writer.Allocating = .init(n.gpa);
+        defer out.deinit();
+        _ = n.client.fetch(.{
+            .location = .{ .url = n.url(&ubuf, path) },
+            .method = .GET,
+            .response_writer = &out.writer,
+        }) catch |e| return switch (e) {
+            error.ConnectionRefused => .unreached,
+            else => .no,
+        };
+        const want = std.fmt.bytesToHex(nodeProof(token, port, &challenge), .lower);
+        return if (answerHolds(n.gpa, out.written(), &want)) .yes else .no;
     }
 
     fn url(n: *Net, buf: []u8, path: []const u8) []const u8 {
@@ -112,7 +147,12 @@ pub const Net = struct {
         const path = std.fmt.bufPrint(&pbuf, "/owner/{s}", .{cmd}) catch return error.Failed;
         var abuf: [300]u8 = undefined;
         defer std.crypto.secureZero(u8, &abuf);
-        const auth = n.bearer(&abuf) orelse return error.Unreachable;
+        const auth = switch (n.bearer(&abuf)) {
+            .ok => |auth| auth,
+            .no_token, .unreached => return error.Unreachable,
+            // Something answers that isn't the node: no command, and nothing of what it says, reaches the owner.
+            .unproven => return .{ .status = 401, .body = @constCast(unproven_text) },
+        };
         var out: std.Io.Writer.Allocating = .init(a);
         const res = n.client.fetch(.{
             .location = .{ .url = n.url(&ubuf, path) },
@@ -135,7 +175,10 @@ pub const Net = struct {
         var ubuf: [256]u8 = undefined;
         var abuf: [300]u8 = undefined;
         defer std.crypto.secureZero(u8, &abuf);
-        const auth = n.bearer(&abuf) orelse return .{ .status = 0, .body = &.{} };
+        const auth = switch (n.bearer(&abuf)) {
+            .ok => |auth| auth,
+            else => return .{ .status = 0, .body = &.{} },
+        };
         var out: std.Io.Writer.Allocating = .init(a);
         const res = n.client.fetch(.{
             .location = .{ .url = n.url(&ubuf, path) },
@@ -213,7 +256,13 @@ pub const Net = struct {
         var ubuf: [256]u8 = undefined;
         var abuf: [300]u8 = undefined;
         defer std.crypto.secureZero(u8, &abuf);
-        const auth = n.bearer(&abuf) orelse return .unreached;
+        const auth = switch (n.bearer(&abuf)) {
+            .ok => |auth| auth,
+            .no_token, .unreached => return .unreached,
+            // Something holds the port and can't prove it is the node: it is never shown, and no node is started to
+            // fight it for the port.
+            .unproven => return .refused,
+        };
         const uri = try std.Uri.parse(n.url(&ubuf, "/owner/events"));
         var req = try n.client.request(.GET, uri, .{
             .keep_alive = false,
@@ -253,6 +302,46 @@ pub const Net = struct {
         return .ended;
     }
 };
+
+const Auth = union(enum) { ok: []const u8, no_token, unproven, unreached };
+const Proof = enum { yes, no, unreached };
+
+const unproven_text = "What answers on the node's port couldn't prove it is your node, so the window sent it nothing. Quit whatever else is using that port, then restart Unbrowse.";
+
+/// What the node answers for `token` at `port` to `challenge`:
+/// keccak256("unbrowse/node-proof\n" || token || "\n" || port (big endian) || challenge)
+/// (`unbrowse_core::node_proof`).
+pub fn nodeProof(token: []const u8, port: u16, challenge: *const [32]u8) [32]u8 {
+    var h = std.crypto.hash.sha3.Keccak256.init(.{});
+    h.update("unbrowse/node-proof\n");
+    h.update(token);
+    h.update("\n");
+    h.update(&[2]u8{ @intCast(port >> 8), @intCast(port & 0xff) });
+    h.update(challenge);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// The name the node finds a token by, without the token (`unbrowse_core::token_key`).
+pub fn tokenKey(token: []const u8) [32]u8 {
+    var h = std.crypto.hash.sha3.Keccak256.init(.{});
+    h.update("unbrowse/node-key\n");
+    h.update(token);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Whether a proof answer holds `want` (hex): among the agents' proofs, or as the owner's.
+pub fn answerHolds(gpa: std.mem.Allocator, body: []const u8, want: []const u8) bool {
+    const P = struct { agents: []const []const u8 = &.{}, owner: ?[]const u8 = null };
+    const parsed = std.json.parseFromSlice(P, gpa, body, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    if (parsed.value.owner) |o| if (std.ascii.eqlIgnoreCase(o, want)) return true;
+    for (parsed.value.agents) |p| if (std.ascii.eqlIgnoreCase(p, want)) return true;
+    return false;
+}
 
 /// How long nothing must answer before the window starts a node: a service
 /// restarting its node has it back within that.
@@ -317,4 +406,22 @@ test "sse fields" {
     try std.testing.expectEqualStrings("eye", field("event: eye", "event").?);
     try std.testing.expectEqualStrings("{}", field("data:{}", "data").?);
     try std.testing.expect(field("id: 1", "data") == null);
+}
+
+test "the window refuses a node that cannot prove the owner token" {
+    const gpa = std.testing.allocator;
+    // The node's own formula, computed with Rust's sha3 Keccak256 (unbrowse_core::node_proof, token_key).
+    const zero: [32]u8 = @splat(0);
+    try std.testing.expectEqualStrings("1394404167674c857f246c84149229696dc3f4e2d829f893914b4945e032bae9", &std.fmt.bytesToHex(nodeProof("tok", 7788, &zero), .lower));
+    try std.testing.expectEqualStrings("0d7754b49bec69cd9f8059ca68ae6ccbe9c94d48193c7563570389509a9a4dd6", &std.fmt.bytesToHex(tokenKey("tok"), .lower));
+    const want = std.fmt.bytesToHex(nodeProof("owner", 7788, &zero), .lower);
+    var good: [200]u8 = undefined;
+    try std.testing.expect(answerHolds(gpa, try std.fmt.bufPrint(&good, "{{\"agents\":[],\"owner\":\"{s}\"}}", .{want}), &want));
+    // What a node says to a key it doesn't hold, another port's proof, or anything else: not the node.
+    try std.testing.expect(!answerHolds(gpa, "{\"agents\":[]}", &want));
+    const other = std.fmt.bytesToHex(nodeProof("owner", 7789, &zero), .lower);
+    var bad: [200]u8 = undefined;
+    try std.testing.expect(!answerHolds(gpa, try std.fmt.bufPrint(&bad, "{{\"owner\":\"{s}\"}}", .{other}), &want));
+    try std.testing.expect(!answerHolds(gpa, "not json", &want));
+    try std.testing.expect(!answerHolds(gpa, "{\"agents\":[1]}", &want));
 }

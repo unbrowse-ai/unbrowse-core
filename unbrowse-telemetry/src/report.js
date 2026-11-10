@@ -15,7 +15,11 @@ export const MAX_CHARS = { summary: 140, expected: 600, got: 1500, goal: 200, ur
 export const MAX_INPUTS = 30;
 export const MAX_STEPS = 100;
 export const MAX_BODY_BYTES = 16_384;
-export const PER_INSTALL_PER_DAY = 20;
+/** What one signer (one node's report key) may file a day, and how many new issues of those. */
+export const PER_SIGNER_PER_DAY = 20;
+export const NEW_ISSUES_PER_SIGNER_PER_DAY = 5;
+/** The old name of `PER_SIGNER_PER_DAY`, from when the limit was keyed on the sender's install id. */
+export const PER_INSTALL_PER_DAY = PER_SIGNER_PER_DAY;
 export const NEW_ISSUES_PER_DAY = 30;
 export const COMMENTS_PER_DAY = 100;
 

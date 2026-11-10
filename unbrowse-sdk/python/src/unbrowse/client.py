@@ -11,6 +11,7 @@ import warnings
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from . import _generated as wire
+from ._proof import answer_holds, node_proof, port_of, token_key
 from ._generated import primitive_request
 from .browser import Browser
 from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, JudgeResult, LinkPreview, Login, PagesResult, ReportResult, Route, Whoami
@@ -560,15 +561,54 @@ class UnbrowseNode:
 
         Tools ``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search``, ``unbrowse_call`` and ``unbrowse_report``.
         Carries the token: keep it out of logs.
+        The node is asked to prove itself first, so the token is handed out only for the node it is for. The framework
+        connects later without that check: hand it the config just before it connects.
         """
-        if not self._token:
+        self._ensure_started()
+        token = self._token
+        if not token:
             raise error_for("no agent token: pass token= or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized")
-        return {"type": "http", "url": f"{self.base_url}/mcp", "headers": {"Authorization": f"Bearer {self._token}"}}
+        prove_node(self.base_url, token, self.timeout)
+        return {"type": "http", "url": f"{self.base_url}/mcp", "headers": {"Authorization": f"Bearer {token}"}}
+
+
+def prove_node(base_url: str, token: str, timeout: Optional[float]) -> None:
+    """Asks what listens at ``base_url`` to answer a fresh challenge with ``token`` before the token goes there: only the
+    node the token is for can (``/v1/node/proof``). Raises ``AuthenticationError`` when it can't (the listener isn't the
+    node, or the node no longer holds the token), and the token is never sent."""
+    port = port_of(base_url)
+
+    def refused(why: str) -> UnbrowseError:
+        return error_for(f"{why}; the token wasn't sent", 401, "unauthorized")
+
+    if port is None:
+        raise refused(f"the node's address ({base_url}) names no port to prove")
+    challenge = os.urandom(32)
+    url = f"{base_url}/v1/node/proof?challenge={challenge.hex()}&key={token_key(token)}"
+    wait = min(timeout, 30.0) if timeout else 30.0
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=wait) as res:
+            answer = _json(res.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        answer = _json(e.read().decode("utf-8", "replace"))
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, (socket.timeout, TimeoutError)):
+            raise error_for(f"the node didn't answer within {wait} s", 0, "timeout") from None
+        raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({e.reason})", 0, "unreachable") from None
+    except (socket.timeout, TimeoutError):
+        raise error_for(f"the node didn't answer within {wait} s", 0, "timeout") from None
+    except ConnectionError as e:
+        raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({e})", 0, "unreachable") from None
+    if not answer_holds(answer, node_proof(token, port, challenge)):
+        raise refused(f"what answers at {base_url} couldn't prove it is the node this token is for (or the node no longer holds the token)")
 
 
 def _send(base_url: str, token: Optional[str], method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float], raw: bool = False) -> Any:
     """One request to the node: the answer as JSON, or with ``raw`` the open response itself (a stream, a picture),
-    which the caller closes. Without a token it goes unsigned, for a proxy in front of the node that signs it."""
+    which the caller closes. Without a token it goes unsigned, for a proxy in front of the node that signs it. With one,
+    the listener proves first that it is the node the token is for (``prove_node``), before every request."""
+    if token:
+        prove_node(base_url, token, timeout)
     headers = {"authorization": f"Bearer {token}"} if token else {}
     data = None
     if body is not None:

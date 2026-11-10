@@ -438,7 +438,7 @@ pub(super) async fn relay_command_to_daemon(
         cmd["id"] = json!(id);
     }
 
-    let mut json_str = serde_json::to_string(&cmd).map_err(|e| e.to_string())?;
+    let mut json_str = serde_json::to_string(&crate::connection::for_the_door(&cmd, session_name)).map_err(|e| e.to_string())?;
     json_str.push('\n');
 
     #[cfg(unix)]

@@ -91,12 +91,19 @@ export async function handle(request, env, now = Date.now(), fetcher = (url, ini
 // is scrubbed again here (./report.js), whatever the node did. Reports of one problem (one fingerprint) share one
 // issue: the first opens it, later ones bump its count and add a comment that says only the count, at most once a
 // day per issue and at most COMMENTS_PER_DAY a day in all. A problem whose issue was closed opens a new one. D1 keeps
-// the fingerprint, its issue and its counts, and a count of reports per install per day under a hash of the install
-// id and the day; never a report's text, which lives only in the public issue.
+// the fingerprint, its issue and its counts, and a count of reports per signer per day under a hash of the signer
+// key and the day; never a report's text, which lives only in the public issue.
 //
-// The install id is the sender's own word, so the per-install limit only slows an honest node: the daily caps on new
-// issues and comments hold whatever ids are sent, and a rate limit by IP at Cloudflare's edge (README) slows one
-// sender, without the worker ever seeing the IP.
+// Only a node files: a report is signed by the node that sends it, with its own report key (Ed25519, kept by the node,
+// apart from its wallet so a report names no one), over "unbrowse/report\n" and the body's exact bytes. The key and the
+// signature ride in `x-unbrowse-key` and `x-unbrowse-signature` (hex). An unsigned or badly signed report is refused
+// (401) before anything is read or kept. The limits are per signer: what one key files a day, and how many new issues
+// of those, so one sender can't spend the day's issues or comments. A key costs nothing to make, so the daily caps
+// on new issues and comments still hold for everyone, and a rate limit by IP at Cloudflare's edge (README) slows one
+// sender without the worker ever seeing the IP. The install id is the sender's own word and limits nothing.
+//
+// While nodes from before signing are still out, REPORTS_ACCEPT_UNSIGNED=1 takes unsigned reports too, all of them
+// under one shared signer's limits.
 
 const DAY_MS = 86_400_000;
 const REPO = "unbrowse-ai/unbrowse";
@@ -152,11 +159,35 @@ async function write(stmt) {
   }
 }
 
+const SIGNED = new TextEncoder().encode("unbrowse/report\n");
+
+const unhex = (h) => Uint8Array.from(h.match(/../g) ?? [], (b) => parseInt(b, 16));
+
+/** The report key that signed `text`, in hex: `x-unbrowse-key` (32 bytes) and `x-unbrowse-signature` (64 bytes, over
+ *  "unbrowse/report\n" and the body), checked with Ed25519. Null when either is missing, malformed or doesn't verify. */
+export async function signerOf(request, text) {
+  const key = (request.headers.get("x-unbrowse-key") || "").toLowerCase();
+  const sig = (request.headers.get("x-unbrowse-signature") || "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(key) || !/^[0-9a-f]{128}$/.test(sig)) return null;
+  const body = new TextEncoder().encode(text);
+  const message = new Uint8Array(SIGNED.length + body.length);
+  message.set(SIGNED);
+  message.set(body, SIGNED.length);
+  try {
+    const k = await crypto.subtle.importKey("raw", unhex(key), { name: "Ed25519" }, false, ["verify"]);
+    return (await crypto.subtle.verify({ name: "Ed25519" }, k, unhex(sig), message)) ? key : null;
+  } catch {
+    return null;
+  }
+}
+
 async function relay(request, env, now, fetcher) {
   if (request.method !== "POST") return answer(405, { error: "POST a report" });
   if (!isJson(request)) return answer(415, { error: "send JSON" });
   const text = await readCapped(request, report.MAX_BODY_BYTES);
   if (text === null) return answer(413, { error: `at most ${report.MAX_BODY_BYTES} bytes a report` });
+  const signer = (await signerOf(request, text)) ?? (env.REPORTS_ACCEPT_UNSIGNED === "1" ? "unsigned" : null);
+  if (signer === null) return answer(401, { error: "a report is signed by the node that sends it (x-unbrowse-key, x-unbrowse-signature)" });
   let body;
   try {
     body = JSON.parse(text);
@@ -174,9 +205,9 @@ async function relay(request, env, now, fetcher) {
   try {
     // Yesterday's counts go (report_limits is indexed by day).
     await db.prepare("DELETE FROM report_limits WHERE day < ?").bind(day).run();
-    const mine = await db.prepare(BUMP).bind(await report.sha256hex(`${body.install_id}:${day}`), day).first();
-    if (mine.count > report.PER_INSTALL_PER_DAY) {
-      return answer(429, { error: `at most ${report.PER_INSTALL_PER_DAY} reports an install a day` });
+    const mine = await db.prepare(BUMP).bind(await report.sha256hex(`signer:${signer}:${day}`), day).first();
+    if (mine.count > report.PER_SIGNER_PER_DAY) {
+      return answer(429, { error: `at most ${report.PER_SIGNER_PER_DAY} reports a node a day` });
     }
     let row = await db.prepare(CLAIM).bind(fp, r.kind, day, day).first();
 
@@ -194,6 +225,8 @@ async function relay(request, env, now, fetcher) {
 
     /** Opens the problem's issue (`previous`: the closed one it follows), within the day's cap. */
     const file = async (previous) => {
+      const own = await db.prepare(BUMP).bind(await report.sha256hex(`issues:${signer}:${day}`), day).first();
+      if (own.count > report.NEW_ISSUES_PER_SIGNER_PER_DAY) return { capped: true };
       const filed = await db.prepare(BUMP).bind(`issues:${day}`, day).first();
       if (filed.count > report.NEW_ISSUES_PER_DAY) return { capped: true };
       const res = await github(env, fetcher, "/issues", { title: report.title(r), body: report.issueBody(r, fp, previous), labels: ["agent-report", r.kind] }).catch(() => undefined);

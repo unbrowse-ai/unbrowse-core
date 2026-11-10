@@ -12,6 +12,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from proof_fixture import proof_answer  # noqa: E402
 
 from unbrowse import BOUNTY_UNIT, AuthenticationError, BadRequestError, NotFoundError, OwnerCommands, UnbrowseError, UnbrowseOwner, check_bounty_amount  # noqa: E402
 from unbrowse.local import node_address, node_port, owner_token  # noqa: E402
@@ -81,6 +83,9 @@ class Refused(Exception):
 
 class Handler(BaseHTTPRequestHandler):
     def _handle(self):
+        proof = proof_answer(self.path, self.server.server_address[1], owner=NODE["token"])
+        if proof is not None:
+            return self._reply(200, proof)
         u = urlparse(self.path)
         n = int(self.headers.get("content-length") or 0)
         body = json.loads(self.rfile.read(n)) if n else None
@@ -346,3 +351,34 @@ class OwnerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OwnerProofTest(unittest.TestCase):
+    def test_the_owners_token_goes_to_no_listener_that_cannot_prove_the_node_holds_it(self):
+        heard = []
+
+        class Fake(BaseHTTPRequestHandler):
+            def _handle(self):
+                heard.append(self.headers.get("authorization"))
+                n = int(self.headers.get("content-length") or 0)
+                self.rfile.read(n)
+                data = json.dumps({"agents": []} if self.path.startswith("/v1/node/proof") else {"name": "impostor"}).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = _handle
+
+            def log_message(self, *a):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        owner = UnbrowseOwner(token=TOKEN, base_url=f"http://127.0.0.1:{server.server_address[1]}")
+        with self.assertRaises(UnbrowseError) as e:
+            owner.command("node_info")
+        self.assertEqual(e.exception.status, 401)
+        self.assertTrue(heard and all(h is None for h in heard), heard)

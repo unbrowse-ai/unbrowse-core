@@ -34,11 +34,16 @@ What each takes and returns: [CLI.md §5](../CLI.md#5-the-agent-api-and-mcp-tool
 
 ## Claude Code
 
-Run the `claude mcp add` line from the key's setup:
+The Claude Code plugin ([integrations/claude-code](../../integrations/claude-code)) starts `unbrowse mcp`, which
+relays Claude's MCP messages to the node and sends the token only to a node that has just proved it holds it. By hand,
+with `npm install -g unbrowse`:
 
 ```sh
-claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
+claude mcp add --scope user unbrowse --env UNBROWSE_AGENT_TOKEN=<token> -- unbrowse mcp
 ```
+
+The key's setup still prints a `claude mcp add --transport http` line, which hands the token to Claude Code's own HTTP
+transport: that asks no proof of what answers at the node's address.
 
 Or let `unb` do it without the token passing through a terminal: `unbrowse connect [agent index]` starts the node
 if it isn't running and waits for it, takes the agent's token from `unbrowse-node agent token` (which reads the root
@@ -52,9 +57,15 @@ Then give Claude Code the skill: a global npm install puts it in `~/.claude/skil
 
 ## Any other MCP client
 
-Point it at `http://127.0.0.1:7788/mcp` with the header `Authorization: Bearer <token>`. A framework that takes an MCP
-server as an object can have it from the SDK: `node.mcpServer()` in TypeScript, `node.mcp_server()` in Python, which
-read `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN` and carry the token (keep it out of logs). Where the agent takes
+A client that starts MCP servers as programs: `unbrowse mcp`, with `UNBROWSE_AGENT_TOKEN` (and `UNBROWSE_NODE` for a
+node elsewhere) in its environment. It proves the node before each message, as the SDKs do. Codex's plugin and
+`integrations/codex/install.sh` set it up that way.
+
+Otherwise point it at `http://127.0.0.1:7788/mcp` with the header `Authorization: Bearer <token>`. An MCP client sends the token
+to whatever answers there without asking it to prove it is the node, so a process that took the port while the node
+was away would get it; the SDKs and `unb` ask first. A framework that takes an MCP server as an object can have it
+from the SDK: `await node.mcpServer()` in TypeScript, `node.mcp_server()` in Python, which read `UNBROWSE_NODE` and
+`UNBROWSE_AGENT_TOKEN`, check the node's proof, and carry the token (keep it out of logs). Where the agent takes
 skills, copy [`skills/unbrowse`](../../skills/unbrowse) into its skills folder.
 
 ## A script, or a shell
