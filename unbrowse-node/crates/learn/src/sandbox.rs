@@ -2288,6 +2288,49 @@ mod tests {
         assert!(run.cookies.iter().any(|(k, v)| k == "cf_clearance" && v == "earned"), "{:?}", run.cookies);
     }
 
+    /// A tracker that wraps the XHR answer by descriptor (`Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,
+    /// 'response')`) finds both halves — and the page still works through them. Etsy's consent script stopped on
+    /// exactly this read when the answer's fields were plain instance properties (2026-11-11).
+    #[test]
+    fn a_page_that_wraps_the_xhr_answer_finds_its_accessors() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (function () {
+                var proto = XMLHttpRequest.prototype;
+                ['readyState', 'status', 'responseText', 'response', 'responseType'].forEach(function (n) {
+                    var d = Object.getOwnPropertyDescriptor(proto, n);
+                    if (!d || typeof d.get !== 'function' || typeof d.set !== 'function') throw new Error(n + ' is not an accessor');
+                });
+                var x = new XMLHttpRequest();
+                x.open('GET', '/warm');
+                // The wrapper's own write path: a value set through the accessor reads back through it.
+                x.responseType = 'json';
+                if (x.responseType !== 'json') throw new Error('responseType did not round-trip: ' + x.responseType);
+                x.send(null);
+                fetch('/api/call', { method: 'POST', headers: { 'x-answer': String(x.responseType) }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/call", Some("{}"));
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/warm" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some("{\"warm\":true}".into()), response_mime: "application/json".into(),
+                    resource_type: None, main_frame: None,
+                })
+            } else {
+                Err("not asked".into())
+            }
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let said = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-answer")).map(|(_, v)| v.as_str());
+        assert_eq!(said, Some("json"), "the wrapper wrote and read the answer through its accessors: {:?}", signed.headers);
+    }
+
     /// A page's script that asks for a document of its own (`new DOMImplementation().createHTMLDocument`) gets one and
     /// goes on to its call: a consent or polyfill script that throws on the constructor aborts the page's boot before
     /// its own module graph runs (etsy.com's airgap.js, 2026-11-11).
