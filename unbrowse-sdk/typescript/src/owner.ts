@@ -247,7 +247,8 @@ export class UnbrowseOwner extends OwnerCommands {
   }
 
   /**
-   * Make an agent key. `setup` carries its token and is shown once: hand it to the agent, then let it go. What the key
+   * Make an agent key. `setup` names the agent, never its token; `token` is the token, on this answer alone: hand it to
+   * the agent, then let it go. What the key
    * may spend an epoch is its cap, in USDC; what the node pays for one fetch is the owner's maximum (`setMaxFetch`).
    */
   createAgent(key: {

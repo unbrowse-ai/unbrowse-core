@@ -45,13 +45,24 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("connect") {
         return connect(&base, args.get(1).and_then(|i| i.parse().ok()));
     }
+    if args.first().map(String::as_str) == Some("mcp") {
+        let token = match mcp_agent(&args[1..]) {
+            Ok(Some(index)) => agent_token(&node_program(), index, None),
+            Ok(None) => std::env::var("UNBROWSE_AGENT_TOKEN").map_err(|_| "name the agent: `unb mcp --agent <index>` (or `--agent first`), which reads its token from the node's keystore, or set UNBROWSE_AGENT_TOKEN where the MCP client starts".to_string()),
+            Err(usage) => Err(usage),
+        };
+        return match token {
+            Ok(token) => mcp(&base, &token),
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let Ok(token) = std::env::var("UNBROWSE_AGENT_TOKEN") else {
         eprintln!("set UNBROWSE_AGENT_TOKEN, or run `unbrowse connect`: add an agent in the Unbrowse app (Money, Agents) to get its setup");
         return ExitCode::from(2);
     };
-    if args.first().map(String::as_str) == Some("mcp") {
-        return mcp(&base, &token);
-    }
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
@@ -88,7 +99,7 @@ fn ask(base: &str, token: &str, req: Req) -> Result<Value, String> {
     };
     let answer = signed_client::send(method, &url, token, body.as_deref(), &[], None).map_err(|e| match e {
         signed_client::Failed::Send(e) => format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?"),
-        signed_client::Failed::NotTheNodes(why) => why,
+        refused => refused.to_string(),
     })?;
     serde_json::from_slice(&answer.body).map_err(|e| format!("the node's answer didn't read: {e}"))
 }
@@ -158,7 +169,7 @@ fn mcp_one(http: &reqwest::blocking::Client, base: &str, token: &str, message: &
     let answer = match signed_client::send(reqwest::Method::POST, &format!("{base}/mcp"), token, Some(&body), &extra, None) {
         Ok(a) => a,
         Err(signed_client::Failed::Send(e)) => return refuse(format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?")),
-        Err(signed_client::Failed::NotTheNodes(why)) => return refuse(why),
+        Err(other) => return refuse(other.to_string()),
     };
     if message.get("method").and_then(Value::as_str) == Some("initialize") {
         if let Some(s) = answer.headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
@@ -406,11 +417,13 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
     if let Some(said) = http.get(format!("{base}/v1/health")).send().and_then(|r| r.json::<Value>()).ok().as_ref().and_then(waiting_on_owner) {
         eprintln!("{said}");
     }
-    // Claude Code starts `unb mcp`, which signs each message with the token: Claude never sends the token itself. An
-    // earlier `connect`'s entry (an HTTP server handed the token as a bearer header) is replaced.
+    // Claude Code starts `unb mcp --agent <index>`, which reads the agent's token from the node's keystore when it starts
+    // and signs each message with it: the token is in no command line and no config, and Claude never sends it. An
+    // earlier `connect`'s entry (a bearer header, or the token in its environment) is replaced.
+    drop(token);
     let unb = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("unb"));
     let _ = std::process::Command::new("claude").args(["mcp", "remove", "--scope", "user", "unbrowse"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-    let status = std::process::Command::new("claude").args(claude_mcp_add(base, &token, &unb)).status();
+    let status = std::process::Command::new("claude").args(claude_mcp_add(base, index, &unb)).status();
     match status {
         Ok(s) if s.success() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
@@ -421,17 +434,31 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
     }
 }
 
-/// The arguments to `claude mcp add` that register this node: `unb mcp`, given the node's address and the agent's token
-/// in its environment, never an HTTP server Claude would hand the token to.
-fn claude_mcp_add(base: &str, token: &str, unb: &std::path::Path) -> Vec<String> {
+/// The arguments to `claude mcp add` that register this node: `unb mcp`, naming the agent (`index`, else the node's own
+/// first key), never its token, so no command line and no config holds it.
+fn claude_mcp_add(base: &str, index: Option<u32>, unb: &std::path::Path) -> Vec<String> {
     let mut args: Vec<String> = ["mcp", "add", "--scope", "user", "unbrowse", "--env"].map(String::from).to_vec();
     args.push(format!("UNBROWSE_NODE={base}"));
-    args.push("--env".into());
-    args.push(format!("UNBROWSE_AGENT_TOKEN={token}"));
     args.push("--".into());
     args.push(unb.display().to_string());
     args.push("mcp".into());
+    args.push("--agent".into());
+    args.push(index.map(|i| i.to_string()).unwrap_or_else(|| "first".into()));
     args
+}
+
+/// The agent `unb mcp` speaks for: `--agent <index>` or `--agent first` names it, and its token is read from the node's
+/// keystore; nothing named means UNBROWSE_AGENT_TOKEN (an agent run as an OS user of its own has it there).
+/// `Ok(Some(None))` is the node's first key.
+#[allow(clippy::type_complexity)]
+fn mcp_agent(args: &[String]) -> Result<Option<Option<u32>>, String> {
+    let usage = "usage: unb mcp [--agent <index> | --agent first]".to_string();
+    match args {
+        [] => Ok(None),
+        [flag, which] if flag == "--agent" && which == "first" => Ok(Some(None)),
+        [flag, which] if flag == "--agent" => which.parse().map(|i| Some(Some(i))).map_err(|_| usage),
+        _ => Err(usage),
+    }
 }
 
 /// What a node's health says it waits on its owner for, if it does: a machine set up with `unbrowse connect` alone may
@@ -581,14 +608,20 @@ mod tests {
         assert_eq!(waiting_on_owner(&json!({})), None);
     }
 
-    /// `connect` gives Claude Code `unb mcp` to start, never an HTTP server and a bearer header to send.
+    /// `connect` gives Claude Code `unb mcp` to start, naming the agent: no token is on its command line or in the config
+    /// it writes, and no HTTP server or bearer header is handed one.
     #[test]
-    fn connect_gives_claude_the_signing_bridge_never_a_bearer_header() {
-        let args = claude_mcp_add("http://127.0.0.1:7788", "unb_tok", std::path::Path::new("/opt/unb"));
-        assert_eq!(args.iter().rev().take(2).collect::<Vec<_>>(), [&"mcp".to_string(), &"/opt/unb".to_string()]);
-        let line = args.join(" ");
-        assert!(!line.contains("--transport") && !line.contains("Bearer") && !line.contains("/mcp"), "{line}");
-        assert!(line.contains("UNBROWSE_AGENT_TOKEN=unb_tok") && line.contains("UNBROWSE_NODE=http://127.0.0.1:7788"), "{line}");
+    fn connect_puts_no_token_on_a_command_line_or_in_a_config() {
+        for (index, named) in [(None, "first"), (Some(3), "3")] {
+            let args = claude_mcp_add("http://127.0.0.1:7788", index, std::path::Path::new("/opt/unb"));
+            let line = args.join(" ");
+            assert!(line.ends_with(&format!("-- /opt/unb mcp --agent {named}")), "{line}");
+            assert!(!line.contains("UNBROWSE_AGENT_TOKEN") && !line.contains("unb_") && !line.contains("Bearer") && !line.contains("--transport"), "{line}");
+        }
+        assert_eq!(mcp_agent(&[]), Ok(None));
+        assert_eq!(mcp_agent(&["--agent".into(), "first".into()]), Ok(Some(None)));
+        assert_eq!(mcp_agent(&["--agent".into(), "2".into()]), Ok(Some(Some(2))));
+        assert!(mcp_agent(&["--token".into(), "unb_x".into()]).is_err(), "a token is never taken on the command line");
     }
 
     #[test]

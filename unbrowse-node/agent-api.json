@@ -3086,11 +3086,15 @@
         },
         "setup": {
           "type": "string"
+        },
+        "token": {
+          "type": "string"
         }
       },
       "required": [
         "agent",
-        "setup"
+        "setup",
+        "token"
       ],
       "additionalProperties": false
     },

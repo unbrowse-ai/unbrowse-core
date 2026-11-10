@@ -68,7 +68,7 @@ node's address and the agent's token:
 
 ```bash
 export UNBROWSE_NODE=http://127.0.0.1:7788
-export UNBROWSE_AGENT_TOKEN=<token>
+export UNBROWSE_AGENT_TOKEN="$(unbrowse agent token)"
 ```
 
 ```ts
@@ -335,7 +335,7 @@ import { ownerToken } from "unbrowse/local"; // Node.js only
 const owner = new UnbrowseOwner({ token: ownerToken }); // the function: each request reads the token
 
 const { agent, setup } = await owner.createAgent({ name: "claude", capUsdc: 5, days: 30 }); // spends up to 5 USDC an epoch
-// setup carries the agent's token and is shown once: hand it to the agent.
+// setup names the agent, never its token; the token comes on this answer alone (`token`): hand it to the agent, then let it go.
 await owner.setMaxFetch(0.1); // the most the node pays to fetch one route, in USDC; agents spend up to it on their own
 
 const events = owner.events();

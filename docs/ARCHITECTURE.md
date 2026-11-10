@@ -171,7 +171,8 @@ runs the claim loop once a minute; and serves the agent and owner APIs, without 
 `agents.json` and `vault.json` (small indexes, no secret in them; `store.rs`), `jars/<host>.json` (each site's session)
 with `jars/<host>.json.scope` (how far each of its cookies reaches — the `Domain` the site set it for, so a call
 sends a clearance down the site as the browser that earned it would), `profiles/` (each site's browser profile),
-`devnet/` (the local chain), `versions/` (unpacked releases), `owner.token` (readable only by the owner) and `nonces-taken` (the signed requests the node took in the last two minutes, so a restart takes none of them again).
+`devnet/` (the local chain), `versions/` (unpacked releases), `owner.token` (readable only by the owner) and `nonces-taken` (the signed requests the node took in the last two minutes and the latest its clock has read, written
+to disk before each request runs, so neither a restart nor a clock set back takes one of them again).
 
 ```mermaid
 flowchart TB

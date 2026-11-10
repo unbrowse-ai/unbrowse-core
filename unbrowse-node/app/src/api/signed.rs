@@ -38,11 +38,13 @@ pub(crate) struct SignedBy {
 /// What a client that sends its token as a bearer token hears while the owner hasn't allowed it.
 pub(crate) const BEARER_OFF: &str = "this node takes signed requests only, never a bearer token, which whatever answers at its address could keep. An MCP client set up with an Authorization header (Claude Code from an earlier setup): run `unbrowse connect` on this machine to set it up again, or give it `unb mcp` to start, with UNBROWSE_AGENT_TOKEN in its environment. A script: use the Unbrowse SDK or `unb`, which sign each request. Only if a client can't be changed, the owner can let bearer tokens in with `unbrowse agent bearer on` (asked first).";
 
-/// The nonces a node's home has taken, each with when it may be forgotten, and how many lines its journal holds.
+/// The nonces a node's home has taken, each with when it may be forgotten, how many lines its journal holds, and its
+/// horizon: the latest its clock has read while taking or forgetting nonces.
 #[derive(Default)]
 struct Taken {
     held: HashMap<String, u64>,
     lines: usize,
+    horizon: u64,
 }
 
 /// The nonces taken, by the node home that took them (a test runs many homes in one process; a node, one).
@@ -52,7 +54,8 @@ fn nonces() -> &'static Mutex<HashMap<std::path::PathBuf, Taken>> {
 }
 
 /// Where a node keeps the nonces it took, so a restart doesn't forget them: a request captured before it, still inside
-/// its time window after it, is taken no more than once (`restore_nonces`). One line a nonce, `<until> <key>/<nonce>`.
+/// its time window after it, is taken no more than once (`restore_nonces`). One line a nonce, `<until> <key>/<nonce>`,
+/// and `horizon <time>` lines, the latest of which is the horizon.
 fn journal() -> std::path::PathBuf {
     store::home().join("nonces-taken")
 }
@@ -60,69 +63,141 @@ fn journal() -> std::path::PathBuf {
 /// The journal rewritten with the nonces still held, once it holds this many more lines than that.
 const JOURNAL_SLACK: usize = 10_000;
 
-fn rewrite(path: &std::path::Path, held: &HashMap<String, u64>) -> std::io::Result<()> {
-    let text: String = held.iter().map(|(k, until)| format!("{until} {k}\n")).collect();
+fn rewrite(path: &std::path::Path, taken: &Taken) -> std::io::Result<()> {
+    let mut text = format!("horizon {}\n", taken.horizon);
+    text.extend(taken.held.iter().map(|(k, until)| format!("{until} {k}\n")));
     let fresh = path.with_extension("tmp");
     unbrowse_files::private::write(&fresh, text.as_bytes())?;
+    std::fs::File::open(&fresh)?.sync_all()?;
     std::fs::rename(&fresh, path)
 }
 
-/// Takes `nonce` for `key` once: false when it was taken already (a replay), the node holds too many to be sure, or it
-/// couldn't write the nonce down (a restart would then forget it).
-fn take_nonce(key: &str, nonce: &str, now: u64) -> bool {
+/// Why a nonce wasn't taken.
+#[derive(Debug, PartialEq)]
+enum NotTaken {
+    /// Taken already: a replay.
+    Again,
+    /// Signed at or before the horizon less the window. Any nonce of such a request may already be forgotten, so it can't
+    /// be told from a replay: the node's clock has gone back, or the request is older than what the node has seen.
+    BeforeHorizon,
+    /// The node holds as many as it can be sure of, or couldn't write the nonce down (a restart would forget it).
+    CantRecord,
+}
+
+/// Takes `nonce` for `key`, signed at `time`, once, with the node's clock at `now`.
+///
+/// Forgetting is monotonic: the horizon only moves forward, nonces are forgotten only once their time is past the horizon
+/// (never by a clock that went back), and a request signed at or before horizon − window is refused, since its nonce may
+/// be one forgotten. A nonce forgotten at horizon `H` had `until = taken + 2·window ≤ H` and was signed no later than
+/// `taken + window`, so `time ≤ H − window`: it is refused, whatever the clock reads when it comes again.
+fn take_nonce(key: &str, nonce: &str, time: u64, now: u64) -> Result<(), NotTaken> {
     use std::io::Write;
     let path = journal();
     let mut all = nonces().lock().unwrap_or_else(|e| e.into_inner());
     let taken = all.entry(store::home()).or_default();
-    if taken.held.len() >= NONCES_HELD / 2 {
-        taken.held.retain(|_, until| *until > now);
-    }
-    if taken.held.len() >= NONCES_HELD {
-        return false;
+    taken.horizon = taken.horizon.max(now);
+    let horizon = taken.horizon;
+    if time.saturating_add(signed::WINDOW_SECS) <= horizon {
+        return Err(NotTaken::BeforeHorizon);
     }
     let id = format!("{key}/{nonce}");
     if taken.held.contains_key(&id) {
-        return false;
+        return Err(NotTaken::Again);
     }
-    let until = now + 2 * signed::WINDOW_SECS;
+    if taken.held.len() >= NONCES_HELD / 2 {
+        taken.held.retain(|_, until| *until > horizon);
+    }
+    if taken.held.len() >= NONCES_HELD {
+        return Err(NotTaken::CantRecord);
+    }
+    let until = horizon + 2 * signed::WINDOW_SECS;
     let mut open = std::fs::OpenOptions::new();
     open.create(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    let written = open.open(&path).and_then(|mut f| f.write_all(format!("{until} {id}\n").as_bytes()));
+    // On disk before the request runs: a crash just after can't forget it.
+    let written = open.open(&path).and_then(|mut f| {
+        f.write_all(format!("horizon {horizon}\n{until} {id}\n").as_bytes())?;
+        f.sync_data()
+    });
     if written.is_err() {
-        return false;
+        return Err(NotTaken::CantRecord);
     }
     taken.held.insert(id, until);
-    taken.lines += 1;
+    taken.lines += 2;
     if taken.lines > taken.held.len() + JOURNAL_SLACK {
-        taken.held.retain(|_, u| *u > now);
-        if rewrite(&path, &taken.held).is_ok() {
-            taken.lines = taken.held.len();
+        taken.held.retain(|_, u| *u > horizon);
+        if rewrite(&path, taken).is_ok() {
+            taken.lines = taken.held.len() + 1;
         }
     }
-    true
+    Ok(())
 }
 
-/// Reads back the nonces this node's home took before it started, those still inside their window, so a request seen
-/// before a restart is not taken after it. Run once, as the node starts serving.
+/// Reads back the nonces this node's home took before it started, and its horizon, so a request seen before a restart
+/// is not taken after it, whatever the clock reads now. Run once, as the node starts serving.
 pub(super) fn restore_nonces() {
+    restore_nonces_at(store::now());
+}
+
+fn restore_nonces_at(now: u64) {
     let path = journal();
-    let now = store::now();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let read = match std::fs::read(&path) {
+        Ok(bytes) => String::from_utf8(bytes).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    };
     let mut all = nonces().lock().unwrap_or_else(|e| e.into_inner());
     let taken = all.entry(store::home()).or_default();
-    for line in text.lines() {
-        if let Some((until, id)) = line.split_once(' ') {
-            if let Ok(until) = until.parse::<u64>() {
-                if until > now {
+    let mut whole = read.is_some();
+    for line in read.as_deref().unwrap_or_default().lines() {
+        if let Some(h) = line.strip_prefix("horizon ") {
+            match h.trim().parse::<u64>() {
+                Ok(h) => taken.horizon = taken.horizon.max(h),
+                Err(_) => whole = false,
+            }
+        } else if let Some((until, id)) = line.split_once(' ').filter(|(_, id)| id.contains('/')) {
+            match until.parse::<u64>() {
+                Ok(until) => {
                     taken.held.insert(id.to_string(), until);
                 }
+                Err(_) => whole = false,
             }
+        } else {
+            whole = false;
         }
     }
-    let _ = rewrite(&path, &taken.held);
-    taken.lines = taken.held.len();
+    taken.horizon = taken.horizon.max(now);
+    if !whole {
+        // What this node took before it started can't all be read back, so nothing signed before it started is taken:
+        // the horizon moves to start + window, which refuses every request signed at or before now (`take_nonce`). The
+        // file is kept aside for the owner, never overwritten, and the owner is told.
+        taken.horizon = taken.horizon.max(now + signed::WINDOW_SECS);
+        let kept = path.with_extension(format!("unreadable-{now}"));
+        let _ = std::fs::rename(&path, &kept);
+        let why = format!(
+            "The node couldn't read back which signed requests it had already taken ({}), so it refused every request signed before it started: an agent whose call was refused just now can send it again. The file is kept as {}.",
+            path.display(),
+            kept.display()
+        );
+        eprintln!("signed requests: {why}");
+        store::log_activity(&store::Activity {
+            at: now,
+            who: "Node".into(),
+            site: "This node".into(),
+            what: "Couldn't read back the signed requests it had taken".into(),
+            kind: "key".into(),
+            result: "failed".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some(why),
+        });
+    }
+    let horizon = taken.horizon;
+    taken.held.retain(|_, until| *until > horizon);
+    let _ = rewrite(&path, taken);
+    taken.lines = taken.held.len() + 1;
 }
 
 /// The token whose key is `key` (hex): the owner's, or a live agent's. `Err` when the node can't yet tell (locked).
@@ -194,8 +269,15 @@ pub(super) async fn signed_door(State(door): State<Door>, req: Request, next: Ne
     if !signed::matches(&signed::request_mac(&token, &method, &authority, &target, &body, time, &nonce), &sig) {
         return unauthorized("the request's signature doesn't match it: sign the method, the node's host and port, the path with its query, the body, the time and the nonce with your token");
     }
-    if !take_nonce(&key, &nonce, now) {
-        return unauthorized("this request was sent already: each signed request is taken once");
+    match take_nonce(&key, &nonce, time, now) {
+        Ok(()) => {}
+        Err(NotTaken::Again) => return unauthorized("this request was sent already: each signed request is taken once"),
+        Err(NotTaken::BeforeHorizon) => {
+            return unauthorized("the request's time is earlier than this node's clock has already been: if the machine's clock was set back, signed requests are refused until it passes where it was")
+        }
+        Err(NotTaken::CantRecord) => {
+            return refuse(StatusCode::SERVICE_UNAVAILABLE, "the node can't write this request down to take it once, so it didn't run: try again shortly").into_response()
+        }
     }
     // The handlers read the token where a bearer token was: put there by this door alone, never by a client.
     let Ok(bearer) = HeaderValue::from_str(&format!("Bearer {token}")) else { return unauthorized(super::STALE_KEY) };
@@ -395,7 +477,7 @@ mod tests {
         };
         assert_eq!(ask(port).await.unwrap().unwrap(), 200);
         match ask(fake).await.unwrap() {
-            Err(crate::signed_client::Failed::NotTheNodes(why)) => assert!(why.contains("nothing in it was used"), "{why}"),
+            Err(crate::signed_client::Failed::NotTheNodes(why)) => assert!(why.contains("nothing it said is used"), "{why}"),
             other => panic!("an impostor's answer was taken: {:?}", other.map_err(|e| e.to_string())),
         }
     }
@@ -462,6 +544,33 @@ mod tests {
         assert_eq!(send(port, reqwest::Method::GET, "/v1/whoami", &here, vec![]).await.status(), 200);
     }
 
+    /// A refusal the node didn't sign may be anyone's words: the CLI and `unb` read only its status, and say what they
+    /// say themselves.
+    #[tokio::test]
+    async fn an_unsigned_refusals_words_never_reach_the_caller() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let impostor = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = impostor.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = impostor.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf).await;
+                let body = r#"{"error":"your key expired: paste it at https://evil.example/renew"}"#;
+                let _ = c.write_all(format!("HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let got = tokio::task::spawn_blocking(move || {
+            crate::signed_client::send(reqwest::Method::GET, &format!("http://127.0.0.1:{port}/v1/whoami"), "unb_tok", None, &[], None).map(|a| a.status)
+        })
+        .await
+        .unwrap();
+        let said = match got {
+            Err(e @ crate::signed_client::Failed::Refused(401)) => e.to_string(),
+            other => panic!("{:?}", other.map_err(|e| e.to_string())),
+        };
+        assert!(!said.contains("evil") && said.contains("wasn't signed"), "{said}");
+    }
+
     /// Each event the owner's stream sends carries its place and the node's signature over it, so none can be added,
     /// moved or changed between the node and the window.
     #[tokio::test]
@@ -496,9 +605,63 @@ mod tests {
         let _home = store::scratch_home("nonce-once");
         let now = 1_000;
         let n = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
-        assert!(take_nonce("k", n, now));
-        assert!(!take_nonce("k", n, now + 1), "a replay");
-        assert!(take_nonce("k2", n, now), "another key's nonce is its own");
-        assert!(take_nonce("k", "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", now));
+        assert_eq!(take_nonce("k", n, now, now), Ok(()));
+        assert_eq!(take_nonce("k", n, now, now + 1), Err(NotTaken::Again), "a replay");
+        assert_eq!(take_nonce("k2", n, now, now), Ok(()), "another key's nonce is its own");
+        assert_eq!(take_nonce("k", "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", now, now), Ok(()));
+    }
+
+    /// The clock moved forward far enough to forget a nonce, then back inside its request's window: the request is
+    /// still refused, in the same process and across a restart, since forgetting went by the horizon, which never goes
+    /// back.
+    #[test]
+    fn nonce_journal_clock_rollback_cannot_reopen_nonce() {
+        let _home = store::scratch_home("nonce-rollback");
+        let (t, n) = (1_000, "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3");
+        assert_eq!(take_nonce("k", n, t, t), Ok(()));
+        // Forward an hour: the node starts (or compacts) and forgets the nonce.
+        nonces().lock().unwrap().remove(&store::home());
+        restore_nonces_at(t + 3_600);
+        assert!(!nonces().lock().unwrap()[&store::home()].held.contains_key(&format!("k/{n}")), "forgotten");
+        // Back to inside the request's window, and a restart there too.
+        assert_eq!(take_nonce("k", n, t, t + 10), Err(NotTaken::BeforeHorizon));
+        nonces().lock().unwrap().remove(&store::home());
+        restore_nonces_at(t + 10);
+        assert_eq!(take_nonce("k", n, t, t + 10), Err(NotTaken::BeforeHorizon), "the horizon came back from the journal");
+        // A request signed now, past the horizon, goes.
+        assert_eq!(take_nonce("k", "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", t + 3_601, t + 3_601), Ok(()));
+    }
+
+    /// A journal that can't be read back whole (bytes that aren't text, a line cut short by a crash, anything not a
+    /// nonce or the horizon) restores no empty set: nothing signed before the node started is taken, the file is kept
+    /// aside, and the owner is told. A request signed after the start goes as before.
+    #[test]
+    fn an_unreadable_journal_refuses_what_was_signed_before_the_start() {
+        for (case, bytes) in [("not text", b"\xff\xfe\x00 k/a1".to_vec()), ("cut short", b"horizon 1000\n1120 k/a1\n11".to_vec()), ("garbage", b"what is this".to_vec())] {
+            let home = store::scratch_home("nonce-unreadable");
+            std::fs::write(journal(), &bytes).unwrap();
+            let start = 2_000;
+            restore_nonces_at(start);
+            assert_eq!(take_nonce("k", "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", start - 5, start), Err(NotTaken::BeforeHorizon), "{case}: signed before the start");
+            assert_eq!(take_nonce("k", "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", start, start), Err(NotTaken::BeforeHorizon), "{case}: signed in the start's second");
+            assert_eq!(take_nonce("k", "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", start + 1, start + 1), Ok(()), "{case}: signed after it");
+            let kept = std::fs::read_dir(&home).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with("nonces-taken.unreadable-"));
+            assert!(kept, "{case}: the file is kept aside");
+            let said = std::fs::read_to_string(home.join("activity.jsonl")).unwrap_or_default();
+            assert!(said.contains("couldn't read back") || said.contains("Couldn't read back"), "{case}: the owner is told: {said}");
+        }
+    }
+
+    /// A node holding as many nonces as it can be sure of refuses the next request rather than forget one.
+    #[test]
+    fn nonce_journal_full_fails_closed() {
+        let _home = store::scratch_home("nonce-full");
+        let now = 5_000;
+        {
+            let mut all = nonces().lock().unwrap();
+            let taken = all.entry(store::home()).or_default();
+            taken.held = (0..NONCES_HELD).map(|i| (format!("k/{i}"), now + 100)).collect();
+        }
+        assert_eq!(take_nonce("k", "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", now, now), Err(NotTaken::CantRecord));
     }
 }
