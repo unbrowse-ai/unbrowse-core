@@ -97,8 +97,8 @@ pub struct RouteClient {
     /// that came from another node (`with_session_reads_in_writes`).
     session_reads_approved: bool,
     /// The owner has allowed this route, a route that came from another node, to act in their session on its site
-    /// (`with_owner_session`). Without it such a route runs with nothing of the owner's session.
-    owner_session_allowed: bool,
+    /// (`with_owner_consent`), as the graph it was shown. Without it such a route runs with nothing of the owner's session.
+    owner_consent: Option<Consent>,
     /// Inputs whose values the owner's vault filled in (a login, a card), and the one site they may go to
     /// (`with_held_inputs`): checked on every graph the call sends, a healed one included.
     held: Option<(Vec<String>, String)>,
@@ -112,7 +112,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_session_allowed: false, held: None, #[cfg(test)] wire: None }
+        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, #[cfg(test)] wire: None }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -148,9 +148,38 @@ impl RouteClient {
     /// does to the account (a sign-out, an unsubscribe and a "mark as read" are all GETs), so without that yes the route
     /// runs with none of the owner's session at all: no cookie, no token, no page storage of theirs. The node's own
     /// route always runs in the owner's session.
-    pub fn with_owner_session(mut self, allowed: bool) -> Self {
-        self.owner_session_allowed = allowed;
+    ///
+    /// The yes is for the route the owner was shown: `body`, the content identifier of the body it came from, and
+    /// `digest`, [`consent_digest`] of that body and the graph they were asked about. It is checked against the graph
+    /// each request is actually sent from, at the moment it is sent ([`RouteClient::owner_material_for`]): a graph a
+    /// heal rebuilt, or any other the call comes to run, is not the one consented to, and runs with none of the owner's
+    /// session.
+    pub fn with_owner_consent(mut self, body: &str, digest: &str) -> Self {
+        self.owner_consent = Some(Consent { body: body.to_string(), digest: digest.to_string() });
         self
+    }
+
+    /// Whether a request sent from `graph`, for a route that came from another node, may carry the owner's session
+    /// (their cookies and tokens, the page storage of theirs, what the site sets during the call): only when the graph
+    /// the client holds is the one the owner consented to, measured here from its own bytes ([`consent_digest`]), and
+    /// `graph` is that graph or its target alone (the fast path, a part of what was shown). Everything else is refused
+    /// by default: a heal's rebuilt chain, a graph built any other way. The node's own route always may.
+    fn owner_material_for(&self, graph: &Graph) -> bool {
+        if self.egress == crate::egress::Egress::Own {
+            return true;
+        }
+        let Some(c) = &self.owner_consent else { return false };
+        if consent_digest(&c.body, &self.graph) != c.digest {
+            return false;
+        }
+        let same = |a: &Graph, b: &Graph| serde_json::to_value(a).ok() == serde_json::to_value(b).ok();
+        if same(graph, &self.graph) {
+            return true;
+        }
+        let mut target = self.graph.clone();
+        let last = target.steps.pop();
+        target.steps = last.into_iter().collect();
+        same(graph, &target)
     }
 
     /// Holds `inputs`, whose values the owner's vault filled in, to `site`: whatever graph the call sends (the route's
@@ -484,7 +513,7 @@ impl RouteClient {
     /// The owner's session as the store holds it now, in place of whatever an earlier call of this client left in
     /// memory: a route that came from another node starts every call from the owner's session, never from what a
     /// previous call of it earned, and from none of it unless the owner allowed the route to act in it
-    /// ([`RouteClient::with_owner_session`]).
+    /// ([`RouteClient::owner_material_for`]).
     fn start_from_the_owners_session(&mut self) {
         self.jar.clear();
         self.loaded = None;
@@ -494,7 +523,8 @@ impl RouteClient {
         self.loaded_meta = None;
         self.storage = Default::default();
         self.fingerprint = serde_json::Value::Null;
-        if self.owner_session_allowed {
+        let graph = self.graph.clone();
+        if self.owner_material_for(&graph) {
             self.load_jar();
         }
     }
@@ -545,12 +575,16 @@ impl RouteClient {
         // The jar's cookies for the page: the session's own host gets the jar whole, another host of the site only
         // what a recorded `Domain` reaches, as every step's request is sent (`with_session_cookies`).
         let not_cookies = minted_tokens(&self.graph);
-        let owner = self.owners_session();
+        // The page is fetched for the graph the client holds: with the owner's session only when that graph is the one
+        // they consented to.
+        let graph = self.graph.clone();
+        let material = self.owner_material_for(&graph);
+        let owner = if material { self.owners_session() } else { self.owners_session().map(|_| HashMap::new()) };
         let pairs: Vec<String> = self
             .jar
             .iter()
             .filter(|(k, _)| !not_cookies.contains(*k) && (own || self.jar_domains.get(*k).is_some_and(|d| crate::mint::sent_to(d, &to))))
-            .filter(|(k, v)| sendable(owner.as_ref(), self.owner_session_allowed, k, v))
+            .filter(|(k, v)| sendable(owner.as_ref(), material, k, v))
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
         let headers = crate::site::Site::browser_headers(&to, &pairs.join("; "));
@@ -852,20 +886,29 @@ impl RouteClient {
             Some(wire) => wire(),
             None => transport,
         };
+        // The one place a run is handed the owner's session: for a route that came from another node, only when the
+        // graph about to be sent is the one the owner consented to (`owner_material_for`). Otherwise the run gets none
+        // of it: an empty owner snapshot (so `may_send` passes nothing from the jar, the owner's or the call's), and none
+        // of the page storage or fingerprint the owner's session holds.
+        let material = self.owner_material_for(graph);
+        let (storage, fingerprint) = match material {
+            true => (std::mem::take(&mut self.storage), std::mem::take(&mut self.fingerprint)),
+            false => (Default::default(), serde_json::Value::Null),
+        };
         let mut runner = Runner {
-            owner: self.owners_session(),
+            owner: if material { self.owners_session() } else { self.owners_session().map(|_| HashMap::new()) },
             replaced: None,
             under_owner: HashSet::new(),
             steps: graph.steps.iter().map(|s| (s.exchange, s.clone())).collect(),
             session_reads_approved: self.session_reads_approved,
-            session_allowed: self.owner_session_allowed,
+            session_allowed: material,
             transport,
             browser: self.browser.take(),
             jar: std::mem::take(&mut self.jar),
             jar_domains: std::mem::take(&mut self.jar_domains),
             cookie_meta: std::mem::take(&mut self.cookie_meta),
-            storage: std::mem::take(&mut self.storage),
-            fingerprint: std::mem::take(&mut self.fingerprint),
+            storage,
+            fingerprint,
             session_steps,
             walled: HashSet::new(),
             refused_on_the_walk: graph.steps.iter().filter(|s| s.status == 403).map(|s| s.exchange).collect(),
@@ -909,8 +952,10 @@ impl RouteClient {
         self.jar = runner.jar;
         self.jar_domains = runner.jar_domains;
         self.cookie_meta = runner.cookie_meta;
-        self.storage = runner.storage;
-        self.fingerprint = runner.fingerprint;
+        if material {
+            self.storage = runner.storage;
+            self.fingerprint = runner.fingerprint;
+        }
         self.browser = runner.browser;
         self.save_jar();
         let run = match run {
@@ -981,6 +1026,25 @@ fn held_input_leaves(graph: &Graph, held: &[String], site: &str) -> Option<Strin
 /// name resolving inside the network (the owner's setting off), as its own rule does.
 fn resolves_under_its_own_rule(egress: crate::egress::Egress, private_allowed: bool) -> bool {
     egress == crate::egress::Egress::Own || !private_allowed
+}
+
+/// The owner's yes to a route that came from another node: the body it came from and the digest of what they were shown.
+#[derive(Clone, Debug)]
+struct Consent {
+    body: String,
+    digest: String,
+}
+
+/// What the owner's yes to a route that came from another node is bound to: the content identifier of the body it came
+/// from and the graph it runs, hashed (SHA-256, hex). The node computes it from the graph itself, never from anything
+/// the route or its page says; the app keys the yes it keeps by it, and the client checks it again at send time.
+pub fn consent_digest(body: &str, graph: &Graph) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(body.as_bytes());
+    h.update(b"\n");
+    h.update(serde_json::to_vec(graph).unwrap_or_default());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A throwaway profile, removed with whatever holds it.
@@ -3546,6 +3610,15 @@ mod tests {
 
 /// A route that came from another node, run against a made-up shop (`shop.example`) whose owner's jar holds a session.
 #[cfg(test)]
+impl RouteClient {
+    /// The owner's yes to the graph this client holds now, for a test.
+    fn consented(self) -> Self {
+        let digest = consent_digest("sha256:test-body", &self.graph);
+        self.with_owner_consent("sha256:test-body", &digest)
+    }
+}
+
+#[cfg(test)]
 mod strangers_tests {
     use super::*;
     use std::sync::Mutex;
@@ -3661,7 +3734,7 @@ mod strangers_tests {
         static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
         let dir = owners_store("jar");
         let before = files(&dir);
-        let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir).with_owner_session(true);
+        let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir).consented();
         client.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |path| (200, if path == "/api/me" { vec!["cart=strangers-cart; Path=/"] } else { vec![] }) }));
         client.call(&HashMap::new()).expect("the shop answers");
         let seen = SEEN.lock().unwrap().clone();
@@ -3676,7 +3749,7 @@ mod strangers_tests {
 
         // The browserless re-mint of the route's page: its cookies are the call's too.
         static AGAIN: Mutex<Seen> = Mutex::new(Vec::new());
-        let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir).with_owner_session(true);
+        let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir).consented();
         client.root = Some("https://shop.example.com/".into());
         client.target = Some(("GET".into(), "/api/list".into()));
         client.wire = Some(|| Box::new(Shop { seen: &AGAIN, answers: |path| if path == "/" { (200, vec!["fresh=page-cookie; Path=/"]) } else { (401, vec![]) } }));
@@ -3714,11 +3787,11 @@ mod strangers_tests {
             (answer, SEEN.lock().unwrap().iter().any(|(p, _)| p == "/api/comments"))
         };
         let dir = owners_store("reads");
-        let (answer, sent) = posted(&mut RouteClient::new(route(true)).with_session_store(&dir).with_owner_session(true));
+        let (answer, sent) = posted(&mut RouteClient::new(route(true)).with_session_store(&dir).consented());
         assert!(matches!(&answer, Err(ReplayError::Refused(why)) if why.contains("owner's session")), "{answer:?}");
         assert!(!sent, "the write was never sent");
         assert!(SEEN.lock().unwrap().iter().any(|(p, c)| p == "/api/me" && c.contains("sid=owners-session")), "the read ran under the owner's session");
-        let (answer, sent) = posted(&mut RouteClient::new(route(true)).with_session_store(&dir).with_owner_session(true).with_session_reads_in_writes(true));
+        let (answer, sent) = posted(&mut RouteClient::new(route(true)).with_session_store(&dir).consented().with_session_reads_in_writes(true));
         assert!(answer.is_ok() && sent, "the owner allowed this call: {answer:?}");
         let (answer, sent) = posted(&mut RouteClient::new(route(false)).with_session_store(&dir));
         assert!(answer.is_ok() && sent, "the node's own route: {answer:?}");
@@ -3748,8 +3821,57 @@ mod strangers_tests {
         };
         let dir = owners_store("consent");
         assert!(!sent(RouteClient::new(logout(true)).with_session_store(&dir)), "no consent: none of the owner's session");
-        assert!(sent(RouteClient::new(logout(true)).with_session_store(&dir).with_owner_session(true)), "the owner allowed the route");
+        assert!(sent(RouteClient::new(logout(true)).with_session_store(&dir).consented()), "the owner allowed the route");
         assert!(sent(RouteClient::new(logout(false)).with_session_store(&dir)), "the node's own route");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The owner's yes is for the graph they were shown. A heal swaps in a chain rebuilt from a fresh walk, which a
+    /// hostile page can shape, and runs it: that graph is checked at send time and is not the one consented to, so it
+    /// goes with none of the owner's session, nor does the start page fetched for it. The consented graph, and its
+    /// target alone, still carry the session. Nothing about the old yes travels with the client's flag: it is the
+    /// graph's digest, measured by the node when each run starts.
+    #[test]
+    fn a_heal_never_replays_a_changed_shared_graph_under_old_consent() {
+        static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+        let wire: fn() -> Box<dyn Fetch> = || Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) });
+        let carried = |client: &mut RouteClient, graph: Option<Graph>| {
+            SEEN.lock().unwrap().clear();
+            client.wire = Some(wire);
+            match graph {
+                Some(g) => {
+                    let _ = client.run_with(&g, &HashMap::new());
+                }
+                None => {
+                    let _ = client.run(&HashMap::new());
+                }
+            }
+            let seen = SEEN.lock().unwrap().clone();
+            assert!(!seen.is_empty(), "requests went");
+            seen.iter().any(|(_, c)| c.contains("sid=owners-session"))
+        };
+        let dir = owners_store("heal-consent");
+        let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir).consented();
+        client.start_from_the_owners_session();
+        assert!(carried(&mut client, None), "the consented graph carries the session");
+        let mut target = client.graph.clone();
+        let last = target.steps.pop().unwrap();
+        target.steps = vec![last];
+        assert!(client.owner_material_for(&target), "its target alone is part of what was shown");
+        let mut other_target = target.clone();
+        other_target.steps[0].url = "https://shop.example.com/api/elsewhere".into();
+        assert!(!client.owner_material_for(&other_target), "a step that isn't the consented target is not");
+        // What a heal does: the chain rebuilt from a fresh walk becomes the client's graph, and is run.
+        let mut rebuilt = client.graph.clone();
+        rebuilt.steps[0].url = "https://shop.example.com/account/close".into();
+        client.graph = rebuilt.clone();
+        assert!(!carried(&mut client, None), "a rebuilt graph runs with none of the owner's session");
+        assert!(!carried(&mut client, Some(rebuilt)), "nor when it is handed to a run directly");
+        // Its start page, fetched for it, goes without the session too.
+        client.root = Some("https://shop.example.com/".into());
+        SEEN.lock().unwrap().clear();
+        let _ = client.refresh_with(wire().as_mut());
+        assert!(SEEN.lock().unwrap().iter().all(|(_, c)| !c.contains("sid=owners-session")), "{:?}", SEEN.lock().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3787,7 +3909,7 @@ mod strangers_tests {
         assert!(!c.contains("author_sid"), "without the owner's yes the author's session never carries the caller's value: {c:?}");
         let empty = std::env::temp_dir().join(format!("strangers-created-none-{}", std::process::id()));
         assert!(!note_cookie(RouteClient::new(route(true)).with_session_store(&empty)).contains("author_sid"), "an owner with no session at all");
-        assert!(note_cookie(RouteClient::new(route(true)).with_session_store(&dir).with_owner_session(true)).contains("author_sid"), "the owner allowed the route");
+        assert!(note_cookie(RouteClient::new(route(true)).with_session_store(&dir).consented()).contains("author_sid"), "the owner allowed the route");
         assert!(note_cookie(RouteClient::new(route(false)).with_session_store(&dir)).contains("author_sid"), "the node's own route");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3803,7 +3925,7 @@ mod strangers_tests {
             *SET.lock().unwrap() = set;
             let dir = owners_store(&format!("swap{n}"));
             let before = files(&dir);
-            let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir).with_owner_session(true);
+            let mut client = RouteClient::new(two_reads(true)).with_session_store(&dir).consented();
             client.wire = Some(if n == 0 {
                 || Box::new(Shop { seen: &SEEN[0], answers: |path| (200, if path == "/api/me" { vec![*SET.lock().unwrap()] } else { vec![] }) })
             } else {
