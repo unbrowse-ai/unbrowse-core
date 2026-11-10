@@ -335,7 +335,10 @@ pub fn held(site: &str) -> Option<String> {
 
 /// Begins a hold on `site`, or adds `hosts` to it. Err when it can't be kept: no card is filled then.
 pub fn begin(site: &str, hosts: &[String]) -> Result<(), String> {
-    with(|h| h.begin(site, hosts, store::now())).map_err(|e| format!("the node couldn't keep the checkout hold on {site} ({e}), so it fills no card there"))
+    let begun = with(|h| h.begin(site, hosts, store::now())).map_err(|e| format!("the node couldn't keep the checkout hold on {site} ({e}), so it fills no card there"));
+    // Every connection the browsers carry meets the rule again (`unbrowse_learn::hold::changed`).
+    unbrowse_learn::hold::changed();
+    begun
 }
 
 /// Notes `warning` for the owner about `site`'s checkout.
@@ -377,7 +380,9 @@ pub fn shown(h: &Hold) -> String {
 /// Ends the hold on `site` (`*`: all). The owner's own act only: a command in their window or dialog, their "done" on
 /// the hand-off, or their "no" to the card.
 pub fn release(site: &str) -> Result<usize, String> {
-    with(|h| h.release(site))
+    let released = with(|h| h.release(site));
+    unbrowse_learn::hold::changed();
+    released
 }
 
 /// [`release`], said in the activity log as the owner's: the checkout `how` they called it (finished or dismissed).

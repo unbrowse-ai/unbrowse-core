@@ -1845,6 +1845,29 @@ pub fn hold_checkout(browser: &str, measured: &crate::checkout::Measured) -> Res
     Ok(())
 }
 
+/// Why a connection from one of the node's browsers (`label`: the site whose own browser it is, `None` for one with no
+/// listener of its own) to `host` may not be made now: while any card checkout waits, a browser reaches only the held
+/// checkout's site and the hosts its hold lists, except the checkout's own browser, which reaches any host (its page,
+/// the owner's, may need its card issuer's or a provider's host the node never saw). Fails closed: a hold record that
+/// can't be trusted refuses every connection.
+pub fn browser_may_connect(label: Option<&str>, host: &str) -> Option<String> {
+    let holds = match crate::payhold::list() {
+        Err(e) => return Some(format!("the node's record of card checkouts can't be trusted ({e}), so its browsers reach nothing until the owner dismisses them all")),
+        Ok(holds) => holds,
+    };
+    if holds.is_empty() {
+        return None;
+    }
+    if label.is_some_and(|l| holds.iter().any(|h| h.site == l)) {
+        return None;
+    }
+    let site = site_of(host);
+    if holds.iter().any(|h| h.covers(&site)) {
+        return None;
+    }
+    Some(format!("a card checkout on {} is waiting for the owner: until they say it is finished or dismissed, the node's other browsers reach only the checkout's hosts, and {host} isn't one", holds[0].site))
+}
+
 /// Sets [`card_holds_host`] as the rule every request the node sends crosses. Once a process is enough.
 pub fn hold_requests_where_a_card_sits() {
     static SET: std::sync::Once = std::sync::Once::new();
@@ -1852,6 +1875,8 @@ pub fn hold_requests_where_a_card_sits() {
         unbrowse_learn::hold::set(card_holds_host);
         // While any checkout waits, nothing that changes state goes anywhere (`payhold::waiting`).
         unbrowse_learn::hold::set_waiting(crate::payhold::waiting);
+        // And the node's browsers reach only what the hold lets them (`browser_may_connect`).
+        unbrowse_learn::hold::set_browser(browser_may_connect);
     });
 }
 
@@ -2251,7 +2276,8 @@ fn launch(sockets: &Path, profiles: &Path, site: &str) -> Result<Vec<String>, St
     // agent opens, a redirect or a script can't take it to this machine, the owner's network or a metadata address.
     // The tunnel carries the browser's own TLS, so a site still reads the browser's handshake. No proxy, no browser:
     // the command is refused rather than launched outside the rule.
-    switches.extend(unbrowse_learn::proxy::switches()?);
+    // On a listener of the site's own, so the checkout hold can tell this browser's connections from every other's.
+    switches.extend(unbrowse_learn::proxy::switches_for(&site_of(site))?);
     // The CLI takes one value after `--args`, its switches separated by commas: a second argument after it is read as
     // the command, and every command fails ("Unknown command: --proxy-server=…", 13.16.0).
     Ok(vec!["--profile".into(), profile_of(sockets, profiles, site), "--args".into(), switches.join(",")])
@@ -3116,7 +3142,8 @@ mod tests {
         let switches: Vec<&str> = l[3].split(',').collect();
         assert!(switches.iter().all(|s| s.starts_with("--")), "every switch whole, none split by a comma: {switches:?}");
         assert!(switches.contains(&"--disable-blink-features=AutomationControlled"), "{switches:?}");
-        for f in &unbrowse_learn::proxy::switches().expect("the egress proxy starts") {
+        // The site's own listener (`proxy::switches_for`), so the checkout hold can tell this browser's connections.
+        for f in &unbrowse_learn::proxy::switches_for("shop.example").expect("the egress proxy starts") {
             assert!(switches.contains(&f.as_str()), "the egress proxy's {f} goes in --args: {switches:?}");
         }
         let _ = std::fs::remove_dir_all(&sockets);
@@ -3433,6 +3460,21 @@ mod tests {
         crate::payhold::release("waiting-shop.example").unwrap();
         assert_eq!(card_gate("unrelated.example", &tab, &args(&["get", "text", "body"])), Ok(None), "released, reads go");
         assert_eq!(card_gate("unrelated.example", &tab, &args(&["click", "@e1"])), Ok(None), "and steps");
+    }
+
+    /// While a checkout waits, the node's browsers reach only the held checkout's site and the hosts its hold lists,
+    /// whatever page or tab asks (a page another session left open, a timer, a worker); the checkout's own browser
+    /// reaches any host its page needs. Released, every browser reaches every host again.
+    #[test]
+    fn a_browser_reaches_only_the_checkouts_hosts_while_it_waits() {
+        crate::payhold::begin("proxy-shop.example", &["proxy-pay.example".into()]).unwrap();
+        assert!(browser_may_connect(Some("unheld-site.example"), "www.unheld-site.example").is_some(), "another site's own browser, to its own site");
+        assert!(browser_may_connect(None, "api.unheld-site.example").is_some(), "a browser with no listener of its own");
+        assert!(browser_may_connect(Some("unheld-site.example"), "checkout.proxy-shop.example").is_none(), "the checkout's site");
+        assert!(browser_may_connect(Some("unheld-site.example"), "js.proxy-pay.example").is_none(), "a host the hold lists");
+        assert!(browser_may_connect(Some("proxy-shop.example"), "acs.card-issuer.example").is_none(), "the checkout's own browser reaches its issuer");
+        crate::payhold::release("proxy-shop.example").unwrap();
+        assert!(browser_may_connect(Some("unheld-site.example"), "www.unheld-site.example").is_none(), "released");
     }
 
     /// A checkout adds at most a few other hosts to its hold, and the owner is shown every one it holds and how many
