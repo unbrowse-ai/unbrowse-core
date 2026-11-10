@@ -183,6 +183,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         },
         None => false,
     };
+    // A route this node didn't learn acts in the owner's session on its site only once the owner allowed that route,
+    // as it is now; otherwise it runs with none of their session.
+    let owner_session = egress != unbrowse_learn::egress::Egress::Own && owner_session_for(&route, &mut |q| ask_on_this_thread(node.as_deref(), q).unwrap_or_else(|| Err("no one to ask".into())));
     let mut values: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     values.extend(filled.values.iter().map(|(k, v)| (k.clone(), v.clone())));
     if let Some(missing) = route.inputs.iter().find(|i| !i.optional && !values.contains_key(&i.name)) {
@@ -230,7 +233,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         // A route learned before graphs said their page goes out from the page it was learned on all the same.
         let mut graph = route.graph.clone();
         graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
-        let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded).with_session_reads_in_writes(session_reads);
+        let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded).with_session_reads_in_writes(session_reads).with_owner_session(owner_session);
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
         let client = client.with_session_store(store::jars_dir()).with_shared_mint(store::load_settings().shared_mint);
@@ -415,6 +418,57 @@ pub fn session_reads_in_writes(route: &store::Route) -> Option<String> {
         route.site,
         carried.join("\n")
     ))
+}
+
+/// What a route another node listed is, for the owner's yes to it: its body's content identifier and the graph it runs
+/// now, hashed. A heal that rebuilt the chain, or another version of the body, is another route, and is asked about
+/// again. None for a route this node learned.
+fn session_key(route: &store::Route) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let f = route.fetched.as_ref()?;
+    let graph = serde_json::to_vec(&route.graph).ok()?;
+    let mut h = Sha256::new();
+    h.update(f.content_id.as_bytes());
+    h.update(b"\n");
+    h.update(&graph);
+    Some(hex::encode(h.finalize()))
+}
+
+fn shared_sessions_path() -> std::path::PathBuf {
+    store::home().join("shared-sessions.json")
+}
+
+/// Whether a route another node listed may act in the owner's session on its site: the owner said yes to this route,
+/// as it is now, in the owner dialog (`ask`), and the yes is kept for it. A route that could use no session (the owner
+/// holds none for the site, and none of its steps names a session value or is answered with a cookie) isn't asked
+/// about and runs with none. A no, or no one to ask, runs it with none of the owner's session, and is asked again next
+/// time.
+pub fn owner_session_for(route: &store::Route, ask: &mut dyn FnMut(String) -> Result<(), String>) -> bool {
+    let Some(key) = session_key(route) else { return false };
+    let mut allowed: std::collections::BTreeMap<String, String> = store::read_json(&shared_sessions_path(), &unbrowse_files::SHARED_SESSIONS);
+    if allowed.contains_key(&key) {
+        return true;
+    }
+    let jar: HashMap<String, String> = unbrowse_learn::client::jar_name(&route.graph).map(|h| store::read_json(&store::jar_path(&h), &unbrowse_files::JAR)).unwrap_or_default();
+    let names_a_session = route.graph.steps.iter().any(|s| {
+        s.sets_cookie || s.fields.iter().any(|f| matches!(f.class, unbrowse_learn::graph::Class::Minted { .. }) || matches!(f.loc, unbrowse_learn::Loc::Cookie(_)))
+    });
+    if jar.is_empty() && !names_a_session {
+        return false;
+    }
+    let path = |url: &str| url.split_once("://").map_or(url, |(_, rest)| rest.find('/').map_or("/", |i| &rest[i..])).split('?').next().unwrap_or_default().to_string();
+    let steps: Vec<String> = route.graph.steps.iter().map(|s| format!("{} {}", s.method, path(&s.url))).collect();
+    let question = format!(
+        "A route another contributor listed for {site} asks to act in your session on {site}. Each call would send your cookies and session tokens for the site, and keep for the rest of that call any cookie the site sets during it, which can be a sign-in of the route's own. Any of its requests can change your account, whatever its method. Its requests:\n\n{}\n\nAllow this route to act in your session on {site}? You are asked again if the route changes. A no runs it with none of your session.",
+        steps.join("\n"),
+        site = route.site
+    );
+    if ask(question).is_err() {
+        return false;
+    }
+    allowed.insert(key, route.site.clone());
+    let _ = store::write_json(&shared_sessions_path(), &unbrowse_files::SHARED_SESSIONS, &allowed);
+    true
 }
 
 /// The owner's answer to `question`, asked from the blocking thread a call runs on: None when there is no one to ask
@@ -732,6 +786,34 @@ mod tests {
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .expect("a route")
+    }
+
+    /// A route another node listed acts in the owner's session only on their yes to that route as it is: asked once and
+    /// kept, asked again when the route changes (a heal, another body), not kept on a no, and not asked at all when the
+    /// route could use no session. The node's own route is never asked about.
+    #[test]
+    fn the_owner_allows_a_shared_route_their_session_once_per_route() {
+        store::scratch_home("run-shared-session");
+        let step = |path: &str| serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": format!("https://shop.example.com{path}"), "fields": [], "needs_browser": false, "foreign": true });
+        let mut r = route();
+        r.site = "shop.example.com".into();
+        r.graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [step("/account/sign-out")] })).unwrap();
+        let fetched = |r: &mut store::Route| r.fetched = Some(store::Fetched { entry_id: "0x1".into(), route_id: "r".into(), agent_id: "7".into(), content_id: "sha256:ab".into(), listed_as: "x".into(), fetched_at: 1 });
+        let asked = std::cell::Cell::new(0);
+        let mut yes = |_: String| { asked.set(asked.get() + 1); Ok(()) };
+        // Its own route: no key, never asked.
+        assert!(!owner_session_for(&r, &mut yes) && asked.get() == 0);
+        fetched(&mut r);
+        assert!(!owner_session_for(&r, &mut yes) && asked.get() == 0, "no session of the owner's and none named: nothing to ask");
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        store::write_json(&store::jar_path("shop.example.com"), &unbrowse_files::JAR, &HashMap::from([("sid", "owners")])).unwrap();
+        let mut shown = String::new();
+        assert!(!owner_session_for(&r, &mut |q| { shown = q; Err("no".into()) }), "a no runs it with none");
+        assert!(shown.contains("GET /account/sign-out") && shown.contains("whatever its method"), "{shown}");
+        assert!(owner_session_for(&r, &mut yes) && asked.get() == 1, "asked again after a no, and the yes holds");
+        assert!(owner_session_for(&r, &mut yes) && asked.get() == 1, "kept: not asked twice");
+        r.graph.steps[0].url = "https://shop.example.com/account/unsubscribe".into();
+        assert!(owner_session_for(&r, &mut yes) && asked.get() == 2, "a changed route is asked about again");
     }
 
     /// A route that came from another node, whose write sends what an earlier step read, puts the question to the owner
