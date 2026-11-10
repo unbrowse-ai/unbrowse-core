@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 
 use regex::bytes::Regex;
 
+pub mod card;
 mod cloud;
 mod code;
 pub mod exclude;

@@ -335,8 +335,13 @@ pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
 /// What every refusal of the detector's starts with, so a caller can tell it from the compiler's own.
 pub const LEAK_REFUSAL: &str = "this route can't be shared: the credential detector";
 
-/// Refuses bytes the pinned detector flags, naming each pattern it matched (R6.36). The value is never repeated.
+/// Refuses bytes the pinned detector flags, naming each pattern it matched (R6.36), and bytes that hold a card number
+/// (`unbrowse_detector::card`: a Luhn-valid run of 13 to 19 digits, however grouped), which a walk on a checkout can
+/// capture as a constant. The value is never repeated.
 pub fn leaks(bytes: &[u8]) -> Result<(), String> {
+    if unbrowse_detector::card::find(bytes).is_some() {
+        return Err(format!("{LEAK_REFUSAL} found a card number in the body (a run of 13 to 19 digits that passes the card check digit). Nothing was listed; take it out of the route and list it again"));
+    }
     let hits = unbrowse_detector::scan(bytes);
     if hits.is_empty() {
         return Ok(());
@@ -1069,6 +1074,24 @@ mod tests {
         assert_eq!(recipe.session, SessionType::Cookie);
         assert_eq!(recipe.root, "https://shop.example/search");
         assert_eq!(recipe.response, Some(serde_json::json!({ "items": [{ "id": "number", "name": "string" }] })));
+    }
+
+    /// A card number a walk on a checkout kept as a constant never goes out in a listed body, however the page grouped
+    /// it; a long id that fails the card check digit is listed as it is. The reason never repeats the number.
+    #[test]
+    fn a_listed_body_never_carries_a_card_number() {
+        let with = |value: &str| {
+            let seen = serde_json::json!({ "exchange": 0, "url": "https://shop.example/checkout", "at": { "from": "text", "before": "v=\"", "after": "\"" } });
+            route_of(serde_json::json!([step("https://shop.example/api/pay?pan={pan}", serde_json::json!([
+                field(serde_json::json!({ "in": "query", "key": "pan" }), serde_json::json!({ "class": "constant", "value": value, "origin": seen })),
+            ]))]))
+        };
+        for card in ["4242424242424242", "4242 4242 4242 4242", "3782-822463-10005"] {
+            let e = of_route(&with(card)).unwrap_err();
+            assert!(e.starts_with(LEAK_REFUSAL) && e.contains("card number"), "{card}: {e}");
+            assert!(!e.contains("4242") && !e.contains("3782"), "{e}");
+        }
+        assert!(of_route(&with("4242424242424241")).is_ok(), "a number that fails the check digit is no card");
     }
 
     /// A bearer token the session carries makes the route a bearer route; the token itself is never in the body.

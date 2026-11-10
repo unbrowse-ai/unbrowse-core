@@ -373,7 +373,8 @@ fn rewrite(path: &Path, secrets: &[(String, String)]) -> std::io::Result<()> {
         let mut out = BufWriter::new(create_private(&tmp)?);
         for line in BufReader::new(File::open(path)?).lines() {
             let line = line?;
-            let holds = forms.iter().any(|f| !f.is_empty() && line.contains(f.as_str()));
+            let holds = forms.iter().any(|f| !f.is_empty() && line.contains(f.as_str()))
+                || secrets.iter().any(|(s, _)| is_card_shaped(s) && holds_digits_of(&line, s));
             match serde_json::from_str::<Value>(&line) {
                 Ok(mut v) if holds => {
                     scrub(&mut v, secrets);
@@ -430,6 +431,9 @@ fn scrub(v: &mut Value, secrets: &[(String, String)]) {
                         *s = if short { replace_standalone(s, &form, &named) } else { s.replace(&form, &named) };
                     }
                 }
+                if is_card_shaped(secret) && holds_digits_of(s, secret) {
+                    *s = replace_digit_runs(s, secret, name);
+                }
             }
         }
         Value::Array(a) => a.iter_mut().for_each(|x| scrub(x, secrets)),
@@ -463,6 +467,59 @@ fn replace_standalone(text: &str, from: &str, to: &str) -> String {
     }
     out.push_str(&text[at..]);
     out
+}
+
+/// Whether a secret is a run of digits as long as a card number (13 to 19): one a page may send back grouped, with
+/// spaces, dashes or dots between its digits, so it is matched as its digits in order, however they are separated.
+fn is_card_shaped(secret: &str) -> bool {
+    (13..=19).contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// What may stand between two digits of a grouped number: one separator, as typed or as a request encodes it.
+const DIGIT_SEPARATORS: &[&str] = &["%20", "%2D", "%2d", "%2E", "%2e", "%C2%A0", "%c2%a0", "\\u00a0", "\\u0020", " ", "-", ".", "+", "\u{a0}"];
+
+/// The end of `digits` said at `at` in `text`, each digit in order with at most one separator before the next, or
+/// `None` when they aren't said there.
+fn digit_run_at(text: &[u8], at: usize, digits: &[u8]) -> Option<usize> {
+    let mut j = at;
+    for (k, d) in digits.iter().enumerate() {
+        if k > 0 {
+            if let Some(sep) = DIGIT_SEPARATORS.iter().find(|sep| text[j..].starts_with(sep.as_bytes())) {
+                j += sep.len();
+            }
+        }
+        if text.get(j) != Some(d) {
+            return None;
+        }
+        j += 1;
+    }
+    Some(j)
+}
+
+/// Whether `text` says the card-shaped `secret`'s digits on their own anywhere, grouped or not.
+fn holds_digits_of(text: &str, secret: &str) -> bool {
+    let (t, d) = (text.as_bytes(), secret.as_bytes());
+    (0..t.len()).any(|i| t[i] == d[0] && (i == 0 || !t[i - 1].is_ascii_digit()) && digit_run_at(t, i, d).is_some_and(|end| !t.get(end).is_some_and(u8::is_ascii_digit)))
+}
+
+/// `text` with every place it says `secret`'s digits on their own, grouped or not, said as `name`.
+fn replace_digit_runs(text: &str, secret: &str, name: &str) -> String {
+    let (t, d) = (text.as_bytes(), secret.as_bytes());
+    let mut out: Vec<u8> = Vec::with_capacity(t.len());
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] == d[0] && (i == 0 || !t[i - 1].is_ascii_digit()) {
+            if let Some(end) = digit_run_at(t, i, d).filter(|end| !t.get(*end).is_some_and(u8::is_ascii_digit)) {
+                out.extend_from_slice(name.as_bytes());
+                i = end;
+                continue;
+            }
+        }
+        out.push(t[i]);
+        i += 1;
+    }
+    // Only whole ASCII runs (and whole separators) were cut, so what is left is the text's own UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 /// A secret and its name the ways a request writes them.
@@ -701,6 +758,33 @@ mod tests {
         ended.end();
         drop(ended);
         assert!(CaptureLog::open_in_sealed(other.path(), "s", Some(Box::new(Keyed(0x5a)))).is_some());
+    }
+
+    /// A card number goes out of the record however the page groups it before sending: spaced, dashed or dotted in
+    /// fours, as 4-6-5, or as a request encodes the space.
+    #[test]
+    fn a_card_number_is_named_in_the_capture_however_it_is_grouped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = CaptureLog::open_in(dir.path(), "s").unwrap();
+        log.keep_secret("378282246310005", Some("vault:card:amex:number"));
+        log.keep_secret("4242424242424242", Some("vault:card:visa:number"));
+        for body in [
+            "pan=4242 4242 4242 4242",
+            "pan=4242-4242-4242-4242",
+            "pan=4242.4242.4242.4242",
+            "pan=4242+4242+4242+4242",
+            "pan=4242%204242%204242%204242",
+            r#"{"pan":"3782 822463 10005"}"#,
+            "pan=3782-822463-10005&x=1",
+        ] {
+            log.write(serde_json::json!({ "type": "request", "body": body }));
+        }
+        let text = std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap();
+        for digits in ["4242 4242", "4242-4242", "4242.4242", "4242+4242", "4242%204242", "822463", "3782"] {
+            assert!(!text.contains(digits), "{digits}: {text}");
+        }
+        assert_eq!(text.matches("vault:card:visa:number").count(), 5, "{text}");
+        assert_eq!(text.matches("vault:card:amex:number").count(), 2, "{text}");
     }
 
     fn sealed(dir: &Path) -> CaptureLog {
