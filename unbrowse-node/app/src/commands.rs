@@ -1117,12 +1117,15 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "open_link",
-        description: "What an unbrowse:// link names: a site's routes, or one route, as the network lists them and the chain proves them. Calls nothing and pays nothing.",
-        input: || args(json!({ "link": s() }), &["link"]),
+        description: "What an unbrowse:// link names: a site's routes, or one route. Calls nothing and pays nothing. A link can come from any page, so by default only this node's own routes are shown and the peer network is asked nothing; `ask_network`, sent when the owner clicks for more, also shows the routes the network lists and the chain proves.",
+        input: || args(json!({ "link": s(), "ask_network": { "type": ["boolean", "null"] } }), &["link"]),
         returns: || r("LinkPreview"),
         sdk_ts: "openLink",
         sdk_py: "open_link",
-        run: |node, a| Box::pin(async move { out(crate::api::do_open(node, &arg::<String>(a, "link")?).await.map_err(|(_, why)| why)?) }),
+        run: |node, a| Box::pin(async move {
+            let network = arg::<Option<bool>>(a, "ask_network")?.unwrap_or(false);
+            out(crate::api::do_open(node, &arg::<String>(a, "link")?, network).await.map_err(|(_, why)| why)?)
+        }),
     },
     // ---- bounties (spec §80): UNB staked on a route that doesn't exist yet ----
     OwnerCommand {
