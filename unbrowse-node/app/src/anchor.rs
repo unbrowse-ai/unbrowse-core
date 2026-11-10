@@ -162,7 +162,7 @@ pub async fn advance(chain_id: u64) -> Result<Anchored, String> {
     };
     let (number, hash) = (head.header.inner.number, head.header.inner.hash_slow());
     if hash != head.header.hash {
-        let why = format!("the RPC's finalized header for block {number} doesn't hash to the hash it gives");
+        let why = format!("the RPC's finalized header for block {number} doesn't hash to the hash it gives: the RPC is lying, or this build can't rehash this chain's headers (`arc_headers_rehash_in_this_build`), and either way nothing about its blocks can be proven");
         crate::rpc::halt(&why);
         return Err(why);
     }
