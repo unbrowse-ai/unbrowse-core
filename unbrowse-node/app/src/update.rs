@@ -1548,6 +1548,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// The online release key is only a one-time root-rotation cosigner: it cannot satisfy the new offline root
+    /// threshold alone or sign targets after the root moves it out of that role.
+    #[test]
+    fn online_signer_cannot_authorize_new_root_or_binary() {
+        let (release, release_pub) = test_key(1);
+        let (root_a, root_a_pub) = test_key(2);
+        let (root_b, root_b_pub) = test_key(3);
+        let (targets_key, targets_pub) = test_key(4);
+        let (timestamp_key, timestamp_pub) = test_key(5);
+        let builtin = builtin_root_of(&release_pub);
+        let home = scratch("online-signer-boundary");
+        let root2 = root_json(
+            2,
+            role(&[&root_a_pub, &root_b_pub], 2),
+            role(&[&targets_pub], 1),
+            role(&[&timestamp_pub], 1),
+        );
+
+        let release_only_root = sign(&root2, &[&release]);
+        assert!(next_root(&builtin, &release_only_root).unwrap_err().contains("by its own keys"));
+
+        let mut files = metadata(
+            &targets_json(1, "13.2.0", None, 0, None, json!({})),
+            &release,
+            1,
+            NOW + DAY,
+            &timestamp_key,
+        );
+        files.insert("root/2.root.json".into(), sign(&root2, &[&release, &root_a, &root_b]));
+        // Even a valid root rotation cannot make the old online signer a targets signer or authorize a binary.
+        let error = check_metadata(&builtin, &reader(&files), &home, NOW).unwrap_err();
+        assert!(error.contains("targets isn't signed"), "{error}");
+
+        // The distinct online targets and timestamp roles can authorize metadata after the rotation.
+        let mut authorized = metadata(
+            &targets_json(2, "13.2.0", None, 0, None, json!({})),
+            &targets_key,
+            2,
+            NOW + DAY,
+            &timestamp_key,
+        );
+        authorized.insert("root/2.root.json".into(), files["root/2.root.json"].clone());
+        check_metadata(&builtin, &reader(&authorized), &home, NOW).expect("the new online roles remain usable");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Only the offline root threshold, not the online release signer alone or with one cosigner, can authorize a new root.
+    #[test]
+    fn offline_root_is_required_to_rotate_online_keys() {
+        let (release, release_pub) = test_key(1);
+        let (root_a, root_a_pub) = test_key(2);
+        let (root_b, root_b_pub) = test_key(3);
+        let (_targets, targets_pub) = test_key(4);
+        let (_, timestamp_pub) = test_key(5);
+        let builtin = builtin_root_of(&release_pub);
+        let root2 = root_json(
+            2,
+            role(&[&root_a_pub, &root_b_pub], 2),
+            role(&[&targets_pub], 1),
+            role(&[&timestamp_pub], 1),
+        );
+        assert!(next_root(&builtin, &sign(&root2, &[&release])).is_err());
+        assert!(next_root(&builtin, &sign(&root2, &[&release, &root_a])).is_err());
+        assert!(next_root(&builtin, &sign(&root2, &[&release, &root_a, &root_b])).is_ok());
+    }
+
     /// Once a node has checked a timestamp and targets, older ones are refused even when every signature is good: a
     /// registry, or someone answering for it, can't roll the metadata back.
     #[test]

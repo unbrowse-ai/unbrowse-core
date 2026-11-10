@@ -36,7 +36,7 @@ async function world() {
   mkdirSync(roots);
   const opts = ["--roots", roots, "--release-key", release.id];
   const file = join(roots, "2.root.json");
-  await main(["root-new", file, "--root", `${rootA.id},${rootB.id}:2`, "--targets", `${targetsKey.id}:1`, "--timestamp", `${timestampKey.id}:1`, ...opts, "--now", String(NOW)]);
+  await main(["root-rotate", file, "--root", `${rootA.id},${rootB.id}:2`, "--targets", `${targetsKey.id}:1`, "--timestamp", `${timestampKey.id}:1`, ...opts, "--now", String(NOW)]);
   for (const seed of [1, 2, 3]) {
     writeFileSync(join(dir, `${seed}.pem`), pem(seed));
     await main(["root-sign", file, join(dir, `${seed}.pem`), ...opts]);
@@ -102,6 +102,26 @@ test("a targets or timestamp key the trusted root doesn't name is refused before
   process.env.UNBROWSE_TIMESTAMP_KEY = pem(1);
   await assert.rejects(main(["release", "13.5.0", dist(dir, "13.5.0"), "--from", empty, "--out", join(dir, "x"), ...opts]), /isn't a timestamp key root 2 names/);
   assert.ok(stranger.id);
+});
+
+test("root rotation requires distinct threshold root keys and disables release-key fallback", async () => {
+  const { dir, opts, empty } = await world();
+  const roots = opts[1];
+  const file = join(roots, "bad.root.json");
+  await assert.rejects(
+    main(["root-rotate", file, "--root", `${release.id},${rootA.id}:2`, "--targets", `${targetsKey.id}:1`, "--timestamp", `${timestampKey.id}:1`, ...opts]),
+    /exclude the built-in release key/,
+  );
+
+  process.env.UNBROWSE_RELEASE_KEY = pem(1);
+  delete process.env.UNBROWSE_TARGETS_KEY;
+  const output = join(dir, "fallback-forbidden");
+  await assert.rejects(
+    main(["release", "13.5.0", dist(dir, "13.5.0"), "--from", empty, "--out", output, ...opts]),
+    /root 2 disables the release-key fallback/,
+  );
+  delete process.env.UNBROWSE_RELEASE_KEY;
+  process.env.UNBROWSE_TARGETS_KEY = pem(4);
 });
 
 test("a root signed by too few keys is refused", async () => {

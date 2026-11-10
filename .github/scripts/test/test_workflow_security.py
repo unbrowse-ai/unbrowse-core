@@ -1,0 +1,64 @@
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+class WorkflowSecurityTest(unittest.TestCase):
+    def test_sdk_polish_dependency_scripts_cannot_read_write_credentials(self):
+        workflow = (ROOT / ".github/workflows/sdk-polish.yml").read_text()
+        polish = workflow.split("  polish:\n", 1)[1]
+        self.assertIn("permissions: {}", workflow)
+        self.assertIn("persist-credentials: false", polish)
+        self.assertNotRegex(polish, r"(?m)^\s*run:.*\b(?:npm|pnpm|pip|cargo)\s+(?:ci|install|add)\b")
+        self.assertNotIn("npm ci", polish)
+        self.assertIn("Do not install dependencies", polish)
+
+    def test_release_secret_jobs_use_immutable_action_refs(self):
+        from importlib.util import spec_from_file_location
+
+        path = ROOT / ".github/scripts/check-pinned-actions.py"
+        spec = spec_from_file_location("check_pinned_actions", path)
+        module = __import__("importlib.util").util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        workflows = [
+            *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
+            *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml")),
+        ]
+        errors = [error for workflow in workflows for error in module.check(workflow)]
+        self.assertEqual(errors, [])
+
+    def test_claude_secret_workflows_require_trusted_authors(self):
+        claude = (ROOT / ".github/workflows/claude.yml").read_text()
+        review = (ROOT / ".github/workflows/claude-review.yml").read_text()
+        self.assertIn("github.event.comment.author_association", claude)
+        self.assertIn("github.event.review.author_association", claude)
+        self.assertIn("github.event.issue.author_association", claude)
+        self.assertIn("github.event.pull_request.author_association", review)
+        self.assertIn("persist-credentials: false", claude)
+        self.assertIn("persist-credentials: false", review)
+
+    def test_qa_does_not_run_secret_bearing_pr_code_from_untrusted_forks(self):
+        qa = (ROOT / ".github/workflows/qa.yml").read_text()
+        self.assertIn("github.event.pull_request.author_association", qa)
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/staging'", qa)
+
+    def test_release_builds_do_not_restore_shared_caches(self):
+        release_workflows = [
+            ROOT / ".github/workflows/release.yml",
+            ROOT / "unbrowse-browser/.github/workflows/release.yml",
+        ]
+        for path in release_workflows:
+            text = path.read_text()
+            self.assertNotIn("actions/cache/restore", text, str(path))
+            self.assertNotIn("Swatinem/rust-cache", text, str(path))
+
+    def test_bank_does_not_run_secret_bearing_agent_on_pull_request_code(self):
+        bank = (ROOT / ".github/workflows/bank.yml").read_text()
+        writes = bank.split("      - name: Writes\n", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("if: github.event_name != 'pull_request'", writes)
+        self.assertIn('if [ "$EVENT_NAME" != pull_request ]; then', bank)
+
+
+if __name__ == "__main__":
+    unittest.main()
