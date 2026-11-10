@@ -96,8 +96,9 @@ contract V4UnbPool is IUnbPool {
     /// @notice How old the last sample may grow before a new one is due (`sampleDue`): an eighth of the window.
     uint64 public constant SAMPLE_BLOCKS = WINDOW_BLOCKS / 8;
     /// @dev The adapter's samples of the pool's price (UNB per USDC, a 96-bit fraction), summed over blocks: the
-    ///      blocks between two samples count at the better of the two for a buyer (`Twap.note`), so a sample taken at a
-    ///      pushed price weighs nothing unless the price is held to the next one.
+    ///      blocks between two samples count at whichever of the two is nearer what the stretch before counted at
+    ///      (`Twap.note`), so a sample taken at a price pushed either way weighs nothing unless the price is held to the
+    ///      next one.
     Twap.State private _twap;
 
     /// @notice The pool's price and active liquidity as this adapter last saw them, in block `at`.
@@ -142,9 +143,9 @@ contract V4UnbPool is IUnbPool {
     // ─────────────────────────────────────────────────────────────── the reference price
 
     /// @notice Samples the pool's price and liquidity now. Anyone may; a swap through this adapter does it too, and a
-    ///         node does once a sample is due (`sampleDue`). A sample alone can't move the reference: the blocks around
-    ///         it count at the better price for a buyer of it and its neighbours, so a price pushed for one sample and let
-    ///         go weighs nothing; only a price held across samples, at arbitrage risk, moves the mean (`Twap`).
+    ///         node does once a sample is due (`sampleDue`). A sample alone can't move the reference, either way: the
+    ///         blocks around it count at its neighbours' price, so a price pushed for one sample and let go weighs
+    ///         nothing; only a price held across samples, at arbitrage risk, moves the mean (`Twap`).
     function poke() external {
         _see();
     }

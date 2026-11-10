@@ -272,3 +272,16 @@ its burn batch can't swap and the adapter's last sighting is more than a twenty-
   undo) can move the mean without holding the price, at a round trip's fees per sample, two windows' worth (about 16)
   before it gains, for a profit of at most `d` times one capped swap. A buyer-favourable push sampled once can raise the
   mean and refuse Settlement's swaps for up to a window: liveness only (the withheld half waits, the batch waits).
+- **A v4 sample can't price the blocks before it (R3-CONTRACTS-1).** `Twap.note` valued the blocks between two of the
+  adapter's samples at the better end for a buyer, so a buyer-favourable price pushed for one `poke` and undone in the
+  same block priced every block since the last sample, and the next stretch too, raising the mean and keeping
+  Settlement's swaps refused. Now a stretch counts at whichever end is nearer what the stretch before counted at
+  (`held`), the blocks since the last sample count at `held`, and no stretch steps more than `STEP_BPS` (100) from the
+  one before. A sample pushed either way and let go weighs nothing; a run of pushed samples moves the mean at most 1%
+  per stretch, so moving it by `d` takes about `d/1%` stretches in a row at the pushed price, held across that many
+  samples. What remains, and its bound: a genuine move of the price is followed at 1% a stretch (`SAMPLE_BLOCKS`, 112
+  blocks while a node samples), so after a real rise of UNB of `d` Settlement's swaps through a v4 pool wait about
+  `d/1%` stretches plus a window before they go again; the withheld half waits as USDC meanwhile and the node's claim
+  pass stakes it (`stakeHeld`) once they do. An attacker that keeps conversion stalled must keep pushing at every
+  sample, a round trip's fees each, and once it stops the stall ends within that bound. `UnbPool` is unchanged: it
+  sees every block's opening price.

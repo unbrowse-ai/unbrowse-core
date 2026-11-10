@@ -631,4 +631,43 @@ contract V4QuoteGasTest is Test {
         }
         assertGt(a.steadyQuoteUnbOut(1e18), 0, "held two windows, it is the price");
     }
+
+    /// A sample at a price pushed either way and let go in the same block weighs nothing (R3-CONTRACTS-1): the blocks
+    /// before it keep their price, so a trader can't raise the mean with a moment's buyer-favourable price and keep
+    /// Settlement's swaps refused, nor lower it with a moment's unfavourable one. Settlement's quote goes on at once.
+    function test_transient_v4_sample_does_not_retroactively_price_elapsed_blocks() public {
+        (V4UnbPool a, DenseTicksManager m) = _adapter(60);
+        uint160 honest = m.sqrtP();
+        for (uint256 dir; dir < 2; ++dir) {
+            vm.roll(block.number + a.SAMPLE_BLOCKS());
+            a.poke();
+            uint256 before = a.meanPrice();
+            assertGt(a.steadyQuoteUnbOut(1e18), 0);
+            // USDC is currency0: a higher √P is more UNB per USDC, better for a buyer; lower, worse.
+            uint160 pushed = uint160(uint256(honest) * (dir == 0 ? 10_500 : 9_500) / 10_000);
+            vm.roll(block.number + a.SAMPLE_BLOCKS());
+            m.setPrice(pushed);
+            a.poke();
+            m.setPrice(honest);
+            assertEq(a.meanPrice(), before, "the elapsed blocks keep the price they held");
+            assertGt(a.steadyQuoteUnbOut(1e18), 0, "Settlement's swap is not held up");
+            vm.roll(block.number + a.SAMPLE_BLOCKS());
+            a.poke();
+            assertEq(a.meanPrice(), before, "and the blocks after the push keep it too");
+            assertGt(a.steadyQuoteUnbOut(1e18), 0);
+        }
+        // Two samples in a row at a price pushed 20% in a buyer's favour, a block apart, let go after: the stretches
+        // they reach step at most 1% from the one before, so the mean moves a sliver and the quote goes on.
+        uint256 was = a.meanPrice();
+        vm.roll(block.number + a.SAMPLE_BLOCKS());
+        m.setPrice(uint160(uint256(honest) * 12_000 / 10_000));
+        a.poke();
+        vm.roll(block.number + 1);
+        a.poke();
+        m.setPrice(honest);
+        vm.roll(block.number + a.SAMPLE_BLOCKS());
+        a.poke();
+        assertLt(a.meanPrice(), was * 10_010 / 10_000, "a pushed pair moves the mean less than 0.1%");
+        assertGt(a.steadyQuoteUnbOut(1e18), 0, "and Settlement's swap goes on");
+    }
 }
