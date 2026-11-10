@@ -604,6 +604,6 @@ the model is [`unbrowse-settlement/spec/coins/`](../unbrowse-settlement/spec/coi
 | Who backs a route | wallets that stake UNB on it and verify it | whoever holds and stakes its coin; each passed fetch buys and stakes some for the payer |
 | Leaving | unstake cools for 30 epochs | the staker names its own exit delay (24 hours by default), and stake counts in rank by it |
 | Fraud | proofs in `FraudCourt` forfeit stake | no fraud proofs and nothing forfeits; a broken route loses rank as its users' calls fail |
-| Bounties | bounty stakes released by confirmation and silence | limit orders: the poster names the most it pays per coin; release by use is capped at 5% of the USDC paid |
+| Bounties | bounty stakes released by the poster's own named call, with a respond window | limit orders: the poster names the most it pays per coin; release by use is capped at 5% of the USDC paid |
 | Rank | not on chain; the client picks by pass rate | not on chain; the client picks in proportion to `S = sqrt(Q * M)`, counted stake and the coin's market cap |
 | Kept | website escrow and its claim, the free-failure cap (25% of at least 20 lines over 30 epochs), the buy-and-burn | the same |
