@@ -98,9 +98,6 @@ jobs:
           - { platform: linux-arm64, runner: blacksmith-4vcpu-ubuntu-2204-arm }
           - { platform: win32-x64, runner: blacksmith-4vcpu-windows-2025 }
     runs-on: ${{ matrix.runner }}
-    # A Mac build runs in the `release` environment, where the Developer ID and notary secrets live (when they are
-    # set), as the release key does: every other machine's build runs outside it.
-    environment: ${{ startsWith(matrix.platform, 'darwin') && 'release' || '' }}
     defaults:
       run:
         shell: bash
@@ -162,9 +159,18 @@ jobs:
         working-directory: unbrowse-node/window
         # A bundle's version is numbers alone (CFBundleShortVersionString): a prerelease's is its X.Y.Z.
         run: zig build app -Doptimize=ReleaseSafe -Dversion="${VERSION%%-*}"
+      - if: startsWith(matrix.platform, 'darwin')
+        name: Archive unsigned Mac build inputs
+        run: tar -czf mac-inputs.tar.gz unbrowse-node/target/release/unbrowse-node unbrowse-node/target/release/unb unbrowse-browser/cli/target/release/agent-browser unbrowse-node/window/zig-out/Unbrowse.app && shasum -a 256 mac-inputs.tar.gz > mac-inputs.tar.gz.sha256
+      - if: startsWith(matrix.platform, 'darwin')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-inputs-${{ matrix.platform }}
+          path: mac-inputs.tar.gz*
+          if-no-files-found: error
       # The Developer ID Application certificate (MACOS_CERTIFICATE, a base64 .p12, and MACOS_CERTIFICATE_PASSWORD) in a
       # keychain of this run's own. Without them the app is signed ad hoc, as before.
-      - if: startsWith(matrix.platform, 'darwin')
+      - if: false
         name: Load the Developer ID
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
@@ -185,7 +191,7 @@ jobs:
           if [ -z "$identity" ]; then echo "::error::MACOS_CERTIFICATE holds no Developer ID Application identity"; exit 1; fi
           echo "MACOS_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
       # Notarized when the Developer ID is loaded and the notary's three secrets are set (package-macos.sh).
-      - if: startsWith(matrix.platform, 'darwin')
+      - if: false
         name: Pack the Mac app
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -193,7 +199,7 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: sh .github/scripts/package-macos.sh "$VERSION" dist
       # The disk image opens to the app, sealed, beside the link to drag it onto.
-      - if: startsWith(matrix.platform, 'darwin')
+      - if: false
         name: Check the disk image
         run: |
           dmg=$(ls dist/Unbrowse-"$VERSION"-macos-*.dmg)
@@ -220,7 +226,8 @@ jobs:
           # unb says its usage and exits 2.
           { UNBROWSE_AGENT_TOKEN=check unbrowse-node/target/release/unb$EXE 2>&1 || true; } | grep -q '^usage: unb'
           unbrowse-browser/cli/target/release/agent-browser$EXE --version
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: ${{ !startsWith(matrix.platform, 'darwin') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: programs-${{ matrix.platform }}
           path: dist/*
@@ -236,6 +243,63 @@ jobs:
           path: browser/*
           if-no-files-found: error
 
+  # This runner receives only hashed build artifacts, installs no dependencies, and performs no compilation.
+  mac-sign:
+    permissions:
+      contents: read
+    name: Sign Mac app (${{ matrix.platform }})
+    needs: [version, programs]
+    if: needs.version.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-latest }
+          - { platform: darwin-x64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mac-inputs-${{ matrix.platform }}
+          path: inputs
+      - run: (cd inputs && shasum -a 256 -c mac-inputs.tar.gz.sha256) && tar -xzf inputs/mac-inputs.tar.gz
+      - name: Load Developer ID and package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [ -n "$MACOS_CERTIFICATE" ]; then
+            keychain=$RUNNER_TEMP/signing.keychain-db
+            pass=$(openssl rand -hex 16)
+            security create-keychain -p "$pass" "$keychain"
+            security set-keychain-settings -lut 3600 "$keychain"
+            security unlock-keychain -p "$pass" "$keychain"
+            printf %s "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+            security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            rm "$RUNNER_TEMP/developer-id.p12"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            identity=$(security find-identity -v -p codesigning "$keychain" | grep -o '"Developer ID Application: [^"]*"' | head -n 1 | tr -d '"')
+            test -n "$identity"
+            export MACOS_SIGN_IDENTITY="$identity"
+          fi
+          mkdir -p dist
+          sh .github/scripts/package-macos.sh "$VERSION" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
   # Each machine's package and the manifest of their hashes. No secret: what runs here (setup-node, the packing
   # scripts) never shares a runner with a signing key.
   platforms:
@@ -244,7 +308,7 @@ jobs:
     name: Machine packages
     outputs:
       hashes: ${{ steps.hashes.outputs.hashes }}
-    needs: [version, programs]
+    needs: [version, programs, mac-sign]
     if: needs.version.outputs.version != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404
     env:
