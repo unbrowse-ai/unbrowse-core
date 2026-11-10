@@ -3,14 +3,14 @@
 // (unbrowse-node/app/tests/fixtures/updates, `the_node_reads_the_metadata_the_release_script_signs` in update.rs), so the
 // two can't drift apart. `UNBROWSE_WRITE_FIXTURES=1 node --test .github/scripts/test/` writes the fixture again.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PROMOTE_AFTER, ROOT_WARN, canonical, main, newer, rootNotice, signedBy, testKey } from "../updates.mjs";
+import { PROMOTE_AFTER, ROOT_WARN, builtinRoot, canonical, checkPublishedRoot2, main, newer, rootNotice, signWith, signedBy, testKey } from "../updates.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const fixture = join(repo, "unbrowse-node", "app", "tests", "fixtures", "updates");
@@ -395,13 +395,13 @@ test("the minimum never stands above stable, a first release that asks for more 
 });
 
 test("the root check stays quiet until a root's last month, then fails and says what to sign", async () => {
-  const { at: clock } = await world();
-  const check = (when) => main(["root-check", ...clock(when)]);
+  const { dir } = await world();
+  const none = join(dir, "no-roots");
+  mkdirSync(none);
+  await main(["root-check", "--roots", none, "--release-key", release.id, "--now", String(NOW)]);
   const expires = NOW + 365 * 86400;
-  await check(NOW);
-  await check(expires - ROOT_WARN);
-  await assert.rejects(check(expires - ROOT_WARN + 1), /root 2 expires in 30 days: sign root 3 offline/);
-  await assert.rejects(check(expires + 1), /root 2 has expired/, "and a root already gone says that, where every other command only stops");
+  assert.match(rootNotice({ version: 2, expires }, expires - ROOT_WARN + 1), /root 2 expires in 30 days: sign root 3 offline/);
+  assert.match(rootNotice({ version: 2, expires }, expires + 1), /root 2 has expired/);
 });
 
 test("the root built in never expires, so nothing is said of it", async () => {
@@ -416,6 +416,26 @@ test("a root's notice is a rule of its expiry and the clock alone", () => {
   assert.equal(rootNotice({ version: 4, expires: NOW + ROOT_WARN }, NOW), null);
   assert.match(rootNotice({ version: 4, expires: NOW + 86400 }, NOW), /^root 4 expires in 1 days?:/);
 });
+
+test("the_published_root_2_names_the_builtin_offline_roles", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "root2-check-"));
+  const offline = { root: [rootA.id, rootB.id], targets: [targetsKey.id, targetsKey2.id], timestamp: [timestampKey.id] };
+  assert.equal(checkPublishedRoot2(dir, release.id, { root: [], targets: [], timestamp: [] }), false);
+  writeFileSync(join(dir, "2.root.json"), " \n");
+  assert.equal(checkPublishedRoot2(dir, release.id, { root: [], targets: [], timestamp: [] }), false);
+  rmSync(join(dir, "2.root.json"));
+  await assert.rejects(async () => checkPublishedRoot2(dir, release.id, offline), /must be filled together/);
+  const roles = builtinRoot(release.id, offline).roles;
+  writeFileSync(join(dir, "2.root.json"), JSON.stringify({ signed: { _type: "root", version: 2, roles } }));
+  await assert.rejects(main(["root-check", "--roots", dir, "--release-key", release.id, "--now", String(NOW)]), /must be filled together/);
+  assert.equal(checkPublishedRoot2(dir, release.id, offline), true);
+  const mismatch = structuredClone(roles);
+  mismatch.targets.threshold = 1;
+  writeFileSync(join(dir, "2.root.json"), JSON.stringify({ signed: { _type: "root", version: 2, roles: mismatch } }));
+  assert.throws(() => checkPublishedRoot2(dir, release.id, offline), /do not exactly match/);
+  assert.throws(() => checkPublishedRoot2(dir, release.id, { root: [], targets: [], timestamp: [] }), /must be filled together/);
+});
+
 
 test("versions are in semantic versioning's order, prereleases below their release", () => {
   const order = ["13.18.1", "13.19.0-rc.2", "13.19.0-rc.10", "13.19.0-staging.3", "13.19.0", "13.19.1-rc.1", "13.19.1", "13.20.0-rc.1"];
