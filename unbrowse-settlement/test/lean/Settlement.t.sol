@@ -4297,30 +4297,30 @@ contract LeanSettlementTest is Test {
         }
     }
 
-    /// Finding 7a: a key that signed for the wallet is the wallet's party while its grant is live, and stops being so once
-    /// the wallet revokes it or it expires: links clear.
-    function test_http_aRevokedOrExpiredKeyNoLongerLinksAWitness() public {
+    /// Finding 7a and the controller sets: a key that signed for the wallet is the wallet's party, and stays so once the
+    /// wallet revokes it or it expires (`controllerOf`): both signed for the join, and undoing it would let one operator
+    /// take a seat back by revoking its own key. The key's `linked` flag clears; its seat doesn't come back. A wallet
+    /// that signed its own vouchers first is no exception.
+    function test_http_aKeyThatSignedForTheWalletStaysItsPartyAfterRevocation() public {
         address[] memory ws = _enlist(5);
         _actAsKeyOf(siteWallet, ws[0], 0);
+        assertEq(s.controllerOf(ws[0]), s.controllerOf(siteWallet), "one set, though the witness signed for itself first");
         uint256 id = _request(DOMAIN, siteWallet, claimant);
         _draw(id, keccak256("one is the wallet's key"));
         assertEq(uint256(_outcome(id)), uint256(Domains.State.Done), "a key that signed for the wallet is never drawn");
 
         vm.prank(siteWallet);
         s.revokeAgent(ws[0]);
+        assertFalse(s.linked(siteWallet, ws[0]), "the grant is gone");
         id = _request(DOMAIN, siteWallet, claimant);
         _draw(id, keccak256("revoked"));
-        assertEq(uint256(_outcome(id)), uint256(Domains.State.Drawn), "a revoked key is no longer the wallet's");
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Done), "but the key is still the wallet's party");
 
-        // An expiring key: excluded while it lasts, drawn once it has expired.
+        // An expiring key: excluded while it lasts, and after.
         _actAsKeyOf(claimant, ws[1], uint64(vm.getBlockNumber() + EPOCH));
-        id = _request(DOMAIN_B, siteWallet, claimant);
-        _draw(id, keccak256("expiring"));
-        assertEq(uint256(_outcome(id)), uint256(Domains.State.Done), "a live key that signed for the claimant is out");
         _warpEpochs(2);
-        id = _request(DOMAIN_B, siteWallet, claimant);
-        _draw(id, keccak256("expired"));
-        assertEq(uint256(_outcome(id)), uint256(Domains.State.Drawn), "an expired key is no longer the claimant's");
+        assertFalse(s.linked(claimant, ws[1]));
+        assertEq(s.controllerOf(ws[1]), s.controllerOf(claimant), "an expired key is still the claimant's party");
     }
 
     function test_http_tooFewWitnessesEndsTheRequestWithTheDepositBack() public {

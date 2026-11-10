@@ -246,3 +246,13 @@ docs/OPERATIONS.md §3) and ships the new network file with a node release; the 
 `unbrowse-node/app/contracts/runtime.json` are regenerated from this build, so nodes refuse the old runtimes. A new
 pool is swapped through from the block after it is seeded; the node notes a v4 pool's price (`V4UnbPool.poke`) when
 its burn batch can't swap and the adapter's last sighting is more than a twenty-fourth of an epoch old.
+
+## Third audit round (11 November 2026)
+
+- **A controller is the root of its whole key set (R2-CONTRACTS-2).** `controllerOf` read one hop (`_firstPayer`), so
+  two wallets each the other's key, or a key of a key, were separate controllers and could fill several witness seats.
+  `LeanSettlement` now keeps a union-find (`_up`, `_below`): each first claimed voucher of a (payer, key) pair joins the
+  two sets, the smaller under the larger's root (the payer's on a tie), so a path is at most log2 of its set's size.
+  `controllerOf` returns the root; `Domains.draw`, `FailureCap._apart` and every party test compare roots. A wallet that
+  signed its own vouchers first no longer escapes the join, and a join is never undone (revoking or expiring the key
+  clears `linked`, not the set). No claim reverts for it. LeanSettlement grew to 24,342 bytes (234 to spare).

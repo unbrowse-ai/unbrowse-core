@@ -329,8 +329,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     mapping(address => Account) private _accounts;
     mapping(address => mapping(address => AgentKey)) private _agents;
-    /// @dev agent key => the first payer it signed a claimed voucher for: its controller (`controllerOf`).
-    mapping(address => address) private _firstPayer;
+    /// @dev The controller sets (`controllerOf`), a union-find: each wallet's parent in its set, zero for the set's root,
+    ///      and a root's members less one. Sets are joined by size, so no wallet is more than log2 of its set's size
+    ///      from its root.
+    mapping(address => address) private _up;
+    mapping(address => uint256) private _below;
     /// @dev payer => agent => voucher epoch => the terms kept for it when the key was re-authorised.
     mapping(address => mapping(address => mapping(uint64 => Terms))) private _kept;
     /// @dev payer => agent => epoch => total claimed under that epoch's vouchers.
@@ -719,14 +722,16 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return k.used && !k.revoked && (k.expiry == 0 || k.expiry > block.number);
     }
 
-    /// @notice The one controller the chain can see behind `who`: the first payer `who` signed a claimed voucher for as
-    ///         its agent key, else `who` itself. Two wallets with one controller are one party wherever the contracts
-    ///         count parties (a witness seat, a bounty's builder and its poster). Both sides signed for the relation (the
-    ///         grant and the voucher), and revoking or letting the key expire later doesn't undo it: what the key did for
-    ///         the payer it did as the payer's. A wallet that never signed for another is its own controller.
-    function controllerOf(address who) external view returns (address) {
-        address payer = _firstPayer[who];
-        return payer == address(0) ? who : payer;
+    /// @notice The one controller the chain can see behind `who`: the root of the set of wallets joined to it by agent
+    ///         keys, each pair of a payer and a key that signed a claimed voucher for it; `who` itself when it never
+    ///         signed for another or had a key sign for it. It is the same for every wallet of the set, however the keys
+    ///         ran (a key of a key, two wallets each the other's key, one key of several payers), so wallets with one
+    ///         controller are one party wherever the contracts count parties (a witness seat, a payer's paid use). Both
+    ///         sides signed for each join (the grant and the voucher), and revoking or letting a key expire later doesn't
+    ///         undo it: what the key did for the payer it did as the payer's.
+    function controllerOf(address who) public view returns (address) {
+        for (address u = _up[who]; u != address(0); u = _up[who]) who = u;
+        return who;
     }
 
     /// @notice The first voucher epoch refused after revocation, stored as the revoking epoch + 1;
@@ -1336,7 +1341,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         // The key has now acted for the payer: its signature, checked above, is its consent to be the payer's.
         if (!k.used) {
             k.used = true;
-            if (_firstPayer[v.agent] == address(0)) _firstPayer[v.agent] = v.payer;
+            // Joins the payer's and the key's sets, the smaller under the larger's root (the payer's, on a tie).
+            address a = controllerOf(v.payer);
+            address b = controllerOf(v.agent);
+            if (a != b) {
+                if (_below[a] < _below[b]) (a, b) = (b, a);
+                _up[b] = a;
+                _below[a] += _below[b] + 1;
+            }
         }
     }
 
