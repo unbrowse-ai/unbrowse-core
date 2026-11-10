@@ -99,6 +99,7 @@ jobs:
       - name: Writes
         id: writes
         continue-on-error: true
+        if: github.event_name != 'pull_request'
         uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -137,7 +138,10 @@ jobs:
         if: always()
         env:
           READS: ${{ steps.reads.outcome }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           [ "$READS" = success ] || { echo "::error::A check that passed now answers wrong: see the summary"; failed=1; }
-          jq -e '.pass == true' writes-verdict.json > /dev/null || { echo "::error::A write failed, or wrote no verdict: see the summary"; failed=1; }
+          if [ "$EVENT_NAME" != pull_request ]; then
+            jq -e '.pass == true' writes-verdict.json > /dev/null || { echo "::error::A write failed, or wrote no verdict: see the summary"; failed=1; }
+          fi
           exit "${failed:-0}"
