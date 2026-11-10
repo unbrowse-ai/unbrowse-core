@@ -346,6 +346,25 @@ fn spent_with(spent: &mut Vec<Spent>, v: &BodyVoucher, seen: Option<u64>, room: 
     Ok(())
 }
 
+/// Whether a body voucher for epoch `voucher` may be served: in its window by the one RPC's epoch `primary`, and not
+/// past it by any epoch a witness stood behind, read now (`seen`) or kept as the floor (`floor`, `chain::epoch_floor`),
+/// whatever the one RPC says. With a witness named (`witness_named`) a reading of it is required: one that can't be had
+/// now refuses. A spent voucher is forgotten only once the floor is past its window (`spent_with`), and from then on
+/// the floor refuses it here, so the two together leave no voucher a second body (R8-CHAIN-2).
+pub(crate) fn voucher_open(voucher: u64, primary: u64, seen: Option<u64>, floor: u64, witness_named: bool) -> Result<(), String> {
+    let witnessed = seen.unwrap_or(0).max(floor);
+    if voucher.saturating_add(1) < witnessed {
+        return Err("the voucher's epoch is over".into());
+    }
+    if witness_named && seen.is_none() {
+        return Err("no epoch a witness stands behind can be read now, so no voucher is served; try again".into());
+    }
+    if !claimable(voucher, primary) {
+        return Err("the voucher's epoch is over".into());
+    }
+    Ok(())
+}
+
 /// Marks a voucher spent (`spent_with`), before the body goes out. A record that can't be read or kept refuses the body:
 /// the caller loses a try, and the other way the same voucher could buy again after a restart.
 fn spend(v: &BodyVoucher, seen: Option<u64>, room: U256) -> Result<(), String> {
@@ -364,29 +383,29 @@ fn spend(v: &BodyVoucher, seen: Option<u64>, room: U256) -> Result<(), String> {
 pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id: FixedBytes<32>, content_id: &str, fee: U256) -> Result<(), String> {
     let d = chain.deployed()?;
     check_body_voucher(v, &d, entry_id, content_id, fee)?;
+    // The epoch a witness stands behind, read first: it raises the floor every decision below is held to (R8-CHAIN-2).
+    let seen = chain::witness_epoch(chain).await?;
+    let floor = chain::epoch_floor()?;
     let now = chain::current_epoch(chain).await?;
     // A payer this server stopped serving (R3.22, R4.21, spec §76.2 items 5 and 9). *(client)*: a server isn't paid for
-    // a free failure, nor by a payer that skips its backstop, so it gains by refusing.
-    if let Some(r) = refusal(v.payer, now) {
+    // a free failure, nor by a payer that skips its backstop, so it gains by refusing. A refusal ends only by the
+    // witnessed floor, and early only on its line read paid with a witness (R8-CHAIN-3): never on the one RPC's word.
+    if let Some(r) = refusal(v.payer) {
         let paid = match r.line {
-            Some(key) => chain::line_spent(chain, key).await?,
-            None => false,
+            Some(key) => chain::line_spent_witnessed(chain, key).await?,
+            None => None,
         };
-        if stands(&r, now, paid) {
-            return Err(format!("this server doesn't serve {:#x}: {}", v.payer, r.why));
-        }
-        lift(v.payer);
+        held_by_refusal(v.payer, floor, paid)?;
     }
     if let Some((why, line)) = chain::backstop_overdue(chain, v.payer).await? {
         let why = format!("its backstop claim is overdue: {why}");
-        refuse_until_paid(v.payer, &why, now, line);
+        refuse_until_paid(v.payer, &why, now.max(floor), line);
         return Err(format!("this server doesn't serve {:#x}: {why}", v.payer));
     }
     chain::check_agent(chain, v.payer, v.agent).await?;
-    let epoch = chain::current_epoch(chain).await?;
-    if !claimable(v.epoch, epoch) {
-        return Err("the voucher's epoch is over".into());
-    }
+    // The voucher's window, against the one RPC's epoch and, whatever it says, against every epoch a witness stood
+    // behind (R8-CHAIN-2): read just now (a contradiction refused above), and the floor kept across restarts.
+    voucher_open(v.epoch, now, seen, floor, crate::rpc::witnessed()?)?;
     let room = chain::agent_room(chain, v.payer, v.agent, v.epoch).await?;
     // A deposit pays lines in the order they are claimed, so it must cover the stream's whole signed total and what
     // the payer's other streams owe this server, not this fee alone (issue #181).
@@ -439,12 +458,49 @@ pub(crate) fn reserve_served_with(server: Address, v: &BodyVoucher, seen: Option
     let _one = SERVED.locked();
     let mut all = store::read_json_strict::<Vec<Served>>(&served_path(), &unbrowse_files::SERVED)?;
     all.retain(|n| !past_by_witness(n.epoch, seen));
+    // One payer, or one agent key, holds at most its share of the places no witness can free (R8-CHAIN-1): a peer that
+    // takes bodies and sends no lines fills its own share, never every other payer's.
+    if !witnessed {
+        if let Err(e) = pending_room(&all, v.payer, v.agent) {
+            store::tell_once(&chain::dir().join(format!("pinned-{:#x}", v.payer)), &format!("Payer {:#x} (agent {:#x}) {e}. It is refused paid bodies until its lines come or a second RPC (check_rpc in Settings) lets its notes age out; every other payer is still served.", v.payer, v.agent));
+            return Err(format!("this server doesn't serve {:#x} now: it {e}", v.payer));
+        }
+    }
     if !chain::ledger_has_room(chain::held_lines_locked()? + all.len(), witnessed) {
-        store::tell_once(&chain::dir().join("unwitnessed.json"), &format!("The node {}.", chain::LEDGER_FULL));
+        let most = most_pending(&all).map(|(p, n)| format!(" The payer holding the most places is {p:#x}, with {n}.")).unwrap_or_default();
+        store::tell_once(&chain::dir().join("unwitnessed.json"), &format!("The node {}.{most}", chain::LEDGER_FULL));
         return Err(chain::LEDGER_FULL.into());
     }
     all.push(Served { server, payer: v.payer, agent: v.agent, entry: v.entry_id, epoch: v.epoch });
     store::write_json(&served_path(), &unbrowse_files::SERVED, &all)
+}
+
+/// The most places, of `chain::MAX_HELD_LINES`, one payer's bodies awaiting their lines may hold where no witness can
+/// free them; and the same for one agent key, which may spend for more than one payer (R8-CHAIN-1).
+pub const MAX_PENDING_PER_PAYER: usize = 500;
+pub const MAX_PENDING_PER_AGENT: usize = 500;
+
+/// Whether one more body may be released to `payer`'s `agent` beside the notes `all` still waiting: an error naming
+/// what it holds when its payer or its key is at its share.
+pub(crate) fn pending_room(all: &[Served], payer: Address, agent: Address) -> Result<(), String> {
+    let by_payer = all.iter().filter(|n| n.payer == payer).count();
+    if by_payer >= MAX_PENDING_PER_PAYER {
+        return Err(format!("holds {by_payer} bodies whose lines never came, its share of what this node keeps"));
+    }
+    let by_agent = all.iter().filter(|n| n.agent == agent).count();
+    if by_agent >= MAX_PENDING_PER_AGENT {
+        return Err(format!("has an agent key holding {by_agent} bodies whose lines never came, its share of what this node keeps"));
+    }
+    Ok(())
+}
+
+/// The payer whose bodies hold the most places, and how many.
+fn most_pending(all: &[Served]) -> Option<(Address, usize)> {
+    let mut by: std::collections::HashMap<Address, usize> = std::collections::HashMap::new();
+    for n in all {
+        *by.entry(n.payer).or_default() += 1;
+    }
+    by.into_iter().max_by_key(|(_, n)| *n)
 }
 
 /// How many served notes wait for their lines.
@@ -553,8 +609,8 @@ pub(crate) struct Refused {
 /// on an overdue backstop before the line's window closes, and a watchtower claims in the last quarter of it
 /// (`watchtower::tower_lead`): once the line is paid the server has lost nothing, so nothing is left to refuse the
 /// payer for. Spec §76.2 item 9 stops a payer that skips its backstop, and one whose lines all get paid hasn't.
-pub(crate) fn stands(r: &Refused, now: u64, paid: bool) -> bool {
-    refusal_stands(r.until, now) && !(paid && r.line.is_some())
+pub(crate) fn stands(r: &Refused, floor: u64, paid: bool) -> bool {
+    refusal_stands(r.until, floor) && !(paid && r.line.is_some())
 }
 
 fn refused_path() -> PathBuf {
@@ -574,6 +630,9 @@ fn refuse_until_paid(payer: Address, why: &str, now: u64, line: FixedBytes<32>) 
 }
 
 fn keep_refusal(payer: Address, why: &str, now: u64, line: Option<FixedBytes<32>>) {
+    // Counted from the later of the epoch given and the witnessed floor: an RPC that says the chain is behind can't make
+    // a refusal end as soon as it is made.
+    let now = now.max(chain::seen_epoch().unwrap_or(0));
     let _one = REFUSED.locked();
     let mut all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
     prune_refusals(&mut all, chain::seen_epoch());
@@ -601,16 +660,29 @@ fn prune_refusals(all: &mut std::collections::BTreeMap<String, Refused>, seen: O
     }
 }
 
-/// Whether a refusal until epoch `until` stands at `now`. One ending further off than `REFUSED_FOR` was counted on another
-/// deployment's epochs (`chain::claimable`), and must not stand for years on this one.
-fn refusal_stands(until: u64, now: u64) -> bool {
-    now < until && until <= now + REFUSED_FOR
+/// Whether a refusal until epoch `until` still stands at `floor`, an epoch a witness stood behind (`chain::epoch_floor`):
+/// until the floor reaches it. Never ended by the one RPC's epoch (R8-CHAIN-3); a deployment's refusals are set aside
+/// with its other state when the chain's contracts change.
+fn refusal_stands(until: u64, floor: u64) -> bool {
+    floor < until
 }
 
-/// This server's refusal of `payer` in epoch `now`, while one runs.
-fn refusal(payer: Address, now: u64) -> Option<Refused> {
+/// Whether this server's refusal of `payer` still holds it off, given the witnessed `floor` and its line's witnessed
+/// reading (`paid`, `None` when no witness stood behind one): an error while it stands; lifted from disk once it doesn't.
+/// Only a witnessed `Some(true)` ends a line's refusal early (R8-CHAIN-3).
+pub(crate) fn held_by_refusal(payer: Address, floor: u64, paid: Option<bool>) -> Result<(), String> {
+    let Some(r) = refusal(payer) else { return Ok(()) };
+    if stands(&r, floor, paid == Some(true)) {
+        return Err(format!("this server doesn't serve {payer:#x}: {}", r.why));
+    }
+    lift(payer);
+    Ok(())
+}
+
+/// This server's refusal of `payer`, if it keeps one: whether it still stands is `stands`, by the witnessed floor.
+fn refusal(payer: Address) -> Option<Refused> {
     let all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
-    all.get(&format!("{payer:#x}")).filter(|r| refusal_stands(r.until, now)).cloned()
+    all.get(&format!("{payer:#x}")).cloned()
 }
 
 /// Ends the refusal of `payer`, whose line was paid after all.
@@ -776,13 +848,14 @@ mod tests {
         assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), &other, fee(&d, 0.5)).unwrap_err().contains("another body"));
     }
 
-    /// A refusal counted on another deployment's epochs (`chain::claimable`) doesn't stand for years on this one.
+    /// A refusal stands until the witnessed floor reaches its end, and ends there; a floor that lags (or none at all)
+    /// only keeps it longer (R8-CHAIN-3).
     #[test]
-    fn a_refusal_from_another_deployments_epochs_lapses() {
+    fn a_refusal_ends_only_when_the_witnessed_floor_reaches_it() {
         let until = 20_764 + REFUSED_FOR;
         assert!(refusal_stands(until, 20_765), "it stands on its own count");
+        assert!(refusal_stands(until, 0), "no epoch witnessed yet: it stands");
         assert!(!refusal_stands(until, until), "and ends");
-        assert!(!refusal_stands(until, 418), "and not on a lower one");
     }
 
     #[test]
@@ -989,6 +1062,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// R8-CHAIN-1: one payer, or one agent key, can hold only its share of the places no witness can free: at its
+    /// share it is refused while other payers are still served, its notes settle as its lines come, and the global
+    /// ceiling stays hard.
+    #[test]
+    fn one_payer_can_pin_only_its_share_of_the_pending_places() {
+        let _home = crate::store::scratch_home("pinned-share");
+        let d = domain(5042, Address::repeat_byte(1));
+        let v = signed(&d);
+        let me = Address::repeat_byte(0x0a);
+        std::fs::create_dir_all(chain::dir()).unwrap();
+        let note = |payer: Address, agent: Address, i: u8| Served { server: me, payer, agent, entry: FixedBytes::repeat_byte(i), epoch: 3 };
+        let mut pinned: Vec<Served> = (0..MAX_PENDING_PER_PAYER).map(|i| note(v.payer, v.agent, (i % 250) as u8)).collect();
+        store::write_json(&served_path(), &unbrowse_files::SERVED, &pinned).unwrap();
+        assert!(reserve_served_with(me, &v, None, false).unwrap_err().contains("never came"), "the payer at its share is refused");
+        let mut other = v.clone();
+        other.payer = Address::repeat_byte(0x55);
+        other.agent = Address::repeat_byte(0x56);
+        reserve_served_with(me, &other, None, false).expect("another payer is still served");
+        // The same agent key spending for another payer is held to the key's share too.
+        let mut same_key = v.clone();
+        same_key.payer = Address::repeat_byte(0x57);
+        assert!(reserve_served_with(me, &same_key, None, false).is_err(), "one key can't pin past its share either");
+        // A line comes and takes its note: the payer has room again.
+        assert!(take_served(me, v.payer, v.agent, FixedBytes::repeat_byte(0)));
+        reserve_served_with(me, &v, None, false).expect("its notes settle, and it is served again");
+        // With a witness, notes age out and nothing is held back.
+        assert!(reserve_served_with(me, &v, None, true).is_ok());
+        // And the global ceiling stays hard: many payers, each under its share, fill it.
+        pinned.clear();
+        for i in 0..chain::MAX_HELD_LINES {
+            pinned.push(note(Address::with_last_byte((i / MAX_PENDING_PER_PAYER) as u8), Address::with_last_byte((i / MAX_PENDING_PER_AGENT) as u8), 1));
+        }
+        store::write_json(&served_path(), &unbrowse_files::SERVED, &pinned).unwrap();
+        let mut fresh = v.clone();
+        fresh.payer = Address::repeat_byte(0x77);
+        fresh.agent = Address::repeat_byte(0x78);
+        assert_eq!(reserve_served_with(me, &fresh, None, false).unwrap_err(), chain::LEDGER_FULL);
+    }
+
     /// R7-CHAIN-2: the note of a body released is the evidence its line is kept against, so it outlives any epoch the
     /// one RPC claims: a release made while that RPC says the chain is far ahead drops no note, the payer's line is
     /// still kept and claimable, and only a witnessed epoch past the note's window lets it go.
@@ -1038,7 +1150,55 @@ mod tests {
         assert!(all.is_empty(), "ended at a witnessed epoch");
     }
 
-    /// A refusal ends with its epochs, and early only when it named a line and that line was paid.
+    /// R8-CHAIN-2: a voucher whose window a witness has seen close is never served again, whatever the one RPC says
+    /// the epoch is, after its spent entry was let go and after a restart; a named witness that can't be read refuses.
+    #[test]
+    fn an_expired_voucher_is_never_served_again_whatever_the_rpc_says() {
+        let _home = crate::store::scratch_home("voucher-floor");
+        let d = domain(5042, Address::repeat_byte(1));
+        let v = signed(&d);
+        std::fs::create_dir_all(chain::dir()).unwrap();
+        assert!(voucher_open(v.epoch, v.epoch, None, 0, false).is_ok(), "one RPC, nothing witnessed: its window by that RPC");
+        spend(&v, chain::seen_epoch(), U256::MAX).unwrap();
+        // A witness reads the chain two epochs on: the floor rises and is kept; the spent entry may then go.
+        chain::note_seen_epoch(v.epoch + 2);
+        let mut spent: Vec<Spent> = store::read_json_strict(&spent_path(), &unbrowse_files::SPENT_VOUCHERS).unwrap();
+        let mut other = v.clone();
+        other.nonce = FixedBytes::repeat_byte(4);
+        spent_with(&mut spent, &other, chain::seen_epoch(), U256::MAX).unwrap();
+        assert!(!spent.iter().any(|s| s.nonce == v.nonce), "pruned once the floor passed its window");
+        // A restart: the floor comes back from disk, and a lower witnessed epoch never lowers it.
+        chain::forget_seen_in_memory();
+        chain::note_seen_epoch(v.epoch);
+        chain::forget_seen_in_memory();
+        assert_eq!(chain::epoch_floor().unwrap(), v.epoch + 2);
+        // The one RPC rolls back to the voucher's own epoch: refused by the floor.
+        assert!(voucher_open(v.epoch, v.epoch, None, chain::epoch_floor().unwrap(), false).unwrap_err().contains("over"));
+        assert!(voucher_open(v.epoch, v.epoch, Some(v.epoch + 3), 0, true).is_err(), "a witnessed epoch read now, past its window");
+        assert!(voucher_open(v.epoch, v.epoch, None, 0, true).unwrap_err().contains("witness"), "a named witness that can't be read refuses");
+        // A floor file that doesn't read serves nothing old: it is an error, never no floor.
+        std::fs::write(chain::dir().join("epoch-floor.json"), "not json").unwrap();
+        assert!(chain::epoch_floor().is_err());
+    }
+
+    /// R8-CHAIN-3: a refusal for an overdue backstop is kept, and the payer refused, whatever the one RPC says of its
+    /// line, until a witness reads the line paid; with one, it is lifted from disk.
+    #[test]
+    fn a_refusal_is_lifted_only_on_a_witnessed_paid_line() {
+        let _home = crate::store::scratch_home("refusal-witnessed");
+        std::fs::create_dir_all(chain::dir()).unwrap();
+        let payer = Address::repeat_byte(0x91);
+        refuse_until_paid(payer, "its backstop claim is overdue", 10, FixedBytes::repeat_byte(1));
+        // The one RPC says the line is spent; no witness stands behind it.
+        assert!(held_by_refusal(payer, 0, None).is_err(), "refused");
+        assert!(refusal(payer).is_some(), "and the refusal kept on disk");
+        assert!(held_by_refusal(payer, 0, Some(false)).is_err(), "a witness reads it unpaid");
+        assert!(held_by_refusal(payer, 0, Some(true)).is_ok(), "a witness reads it paid");
+        assert!(refusal(payer).is_none(), "lifted");
+    }
+
+    /// A refusal ends with its epochs, by the witnessed floor, and early only when it named a line and that line was
+    /// read paid with a witness (the caller passes `paid` only for a witnessed `Some(true)`, R8-CHAIN-3).
     #[test]
     fn only_a_paid_line_ends_a_refusal_early() {
         let curable = Refused { why: "late".into(), until: 40, line: Some(FixedBytes::repeat_byte(1)) };

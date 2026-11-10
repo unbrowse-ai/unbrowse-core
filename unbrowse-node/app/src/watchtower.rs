@@ -119,7 +119,8 @@ pub async fn hold(chain: &chain::Chain, lines: Vec<PaidLine>) -> Result<(), Stri
         return Err(format!("a hand-over is at most {PART} lines"));
     }
     chain::check_stream(chain, &lines).await?;
-    keep(lines, chain::witness_epoch(chain).await)
+    chain::witness_epoch(chain).await?;
+    keep(lines, chain::seen_epoch())
 }
 
 /// The node's side of `/unbrowse/tower/1`: what a peer hands it is one stream's lines, as JSON.
@@ -242,7 +243,8 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
     }
     let d = node.chain.deployed()?;
     let (at, length) = (chain::chain_block(&node.chain).await?, d.blocks_per_epoch());
-    let seen = chain::witness_epoch(&node.chain).await;
+    chain::witness_epoch(&node.chain).await?;
+    let seen = chain::seen_epoch();
     let (open, closed) = by_window(all, chain::current_epoch(&node.chain).await?, seen);
     if !closed.is_empty() {
         forget(&closed)?;

@@ -79,6 +79,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::OWED, at: "devnet/owed.json", round: round::<Vec<crate::chain::PaidLine>>, found: |v| v[0]["epoch"] == 3 && v[0]["holders"].as_array().is_some_and(|h| h.len() == 1) },
         Check { format: &f::PAID_OUT, at: "devnet/paid-out.json", round: round::<crate::chain::PaidOut>, found: |v| v["usdc"] == "0x4c4b40" },
         Check { format: &f::HEADER_CHAIN, at: "devnet/headers.json", round: round::<crate::anchor::Anchored>, found: |v| v["chain_id"] == 1337 },
+        Check { format: &f::EPOCH_FLOOR, at: "devnet/epoch-floor.json", round: round::<crate::chain::EpochFloor>, found: |v| v["epoch"] == 7 },
         Check { format: &f::UNWITNESSED, at: "devnet/unwitnessed.json", round: round::<Vec<crate::chain::PaidLine>>, found: |v| v[0]["epoch"] == 3 },
         Check { format: &f::TOWER_GAS, at: "devnet/tower-gas.json", round: round::<crate::watchtower::TowerGas>, found: |v| v["epoch"] == 5 },
         Check { format: &f::ALLOWANCE_RESETS, at: "devnet/allowance-resets.json", round: round::<Vec<crate::chain::PendingReset>>, found: |v| v[0]["at"] == 1 },
