@@ -606,13 +606,13 @@ Every run gave the verdict the script expects:
 |---|---|---|
 | 1. `all_invariants` on ten modules, 2,000 runs of 20 steps, seed `0x1` | 10 | ok on all ten |
 | 2. Each finding invariant on six modules ([the expected results](#the-invariants)) | 60 | 17 ok and 43 violations, each as expected |
-| 3. Reachability witnesses (10,000 runs of 30 steps) | 40 | 37 reached; the three that must not be on `coins_current` (a graduation, a fraud proof, a slash) are not |
-| 4. Scenario tests on eight modules | 8 sets | 21 of 21 passing on each |
-| 5. `all_invariants` on the four bond and slashing designs, then the six griefing invariants on all five ([step 3](#step-3-the-invariants-under-a-b-c-b-and-c)), then the `g_` tests | 34 and 5 sets | 11 ok and 23 violations, each as expected; 12 of 12 passing on each |
+| 3. Reachability witnesses (10,000 runs of 30 steps; the kept share's later fill at 20,000 runs of 40) | 42 | 39 reached; the three that must not be on `coins_current` (a graduation, a fraud proof, a slash) are not |
+| 4. Scenario tests on eight modules, and the kept-share scenario on `coins_current` | 9 sets | 21 of 21 passing on each of the eight; 1 of 1 |
+| 5. `all_invariants` on the four bond and slashing designs, then the six griefing invariants on all five ([step 3](#step-3-the-invariants-under-a-b-c-b-and-c)), then the `g_` tests | 34 and 5 sets | 13 ok and 21 violations, each as expected; 12 of 12 passing on each |
 
-Three runs of section 5 failed to start when the machine's disk filled (`no_exit_is_lengthened_by_anothers_act` on
-`coins_stake_slash_on_reports`; `no_honest_wallet_is_slashed` on `coins_current` and `coins_lister_bond`). Each was run
-again by itself with the script's own arguments and gave the expected verdict: a violation, ok and ok.
+This is the run made after the model took the kept by-use share (audit round 3 H-2): 165 lines of output, none
+unexpected and none in error. An earlier run the same day, before that change, gave the same verdicts for the runs the
+two have in common.
 
 The separate runs below were made earlier the same day, one at a time.
 
