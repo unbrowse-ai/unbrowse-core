@@ -7413,6 +7413,8 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
         (json!({ "id": "c16", "action": "press", "key": "Alt+k" }), true),
         (json!({ "id": "c17", "action": "press", "key": "Control+Alt+k" }), true),
         (json!({ "id": "c18", "action": "press", "key": "k" }), false),
+        // `find` clicks when it names no action: held to the same guard.
+        (json!({ "id": "c19", "action": "getbytext", "text": "run", "subaction": "click", "exact": true }), true),
     ] {
         let resp = execute_command(&command, &mut state).await;
         assert_eq!(resp.to_string().contains("script address"), refused, "{command}: {resp}");
@@ -7453,10 +7455,11 @@ fn guard_route(_method: &str, path: &str) -> (u16, String, String) {
         // A benign access key: the chord goes through.
         "/benign" => "<title>benign</title><input id=plain><a accesskey=k href=\"#reached\">ok</a>".to_string(),
         // The race: a button whose form owner the agent's own timer swaps.
-        "/race" => "<title>race</title><form id=safe action=\"javascript:void(0)\"></form>\
+        "/race" => "<title>race</title><form id=safe action=\"javascript:void(0)\"><button id=b3>in a form</button></form>\
             <form id=jsform action=\"javascript:document.title='race won'\"></form><button id=b form=safe>go</button>\
-            <input type=submit id=s formaction=\"javascript:document.title='label race won'\"><input type=checkbox id=c>\
-            <label id=l for=c>label</label>"
+            <form id=safe2 action=\"javascript:void(0)\"><button id=b2>moved</button></form>\
+            <input type=submit id=s form=jsform formaction=\"javascript:document.title='label race won'\"><label id=l2>label</label>\
+            <a id=jl href=\"javascript:document.title='link race won'\">a script link</a><span id=b4>outside any link</span>"
             .to_string(),
         // The page's own handler rewrites the link it was clicked on.
         "/pagerace" => "<title>pagerace</title><a id=pl href=\"#benign\">x</a><script>\
@@ -7513,13 +7516,14 @@ async fn e2e_an_access_key_reaches_no_script_address_in_any_frame() {
     server.abort();
 }
 
-/// The race between the guard's read and the dispatch. The agent's own timer, in its world, swaps a button's form owner
-/// and a label's control between a no-op target and a script one while the browser clicks again and again: it can't
-/// write a script address, and no swap may slip a script target through. (Fails at 52a31e00: a swap of the button's
-/// `form` attribute between the guard's read and the click submits to the script `action`, and the page becomes
-/// "race won".) And a page's own
-/// click handler that rewrites its link to a `javascript:` address during the click: the record says what this
-/// browser then does.
+/// The race between the guard's read and the dispatch, and the dispatch itself. The agent's own script may not change
+/// where an activation goes (a control's `form`, a label's `for`, `type`) nor stop an event; what it still may do is
+/// move nodes. So its timer moves a button between a no-op form and a script-action one, and a script-`formaction`
+/// submit into and out of a label, while the browser clicks again and again; and its listener on a button, running
+/// during the click's dispatch, moves the button into the script-action form before the default action. None of it
+/// may run a script address: the guard's check at the moment of activation reads the click and the submit as they
+/// happen. And a page's own click handler that rewrites its link to a `javascript:` address during the click: the
+/// record says what this browser then does (SECURITY.md, limit 1).
 #[tokio::test]
 #[ignore]
 async fn e2e_the_race_between_the_guard_and_the_click() {
@@ -7527,29 +7531,59 @@ async fn e2e_the_race_between_the_guard_and_the_click() {
     let mut state = DaemonState::new();
     assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
     open_page(&mut state, &format!("{base_url}/race")).await;
-    let arm = "(() => { const b = document.getElementById('b'), l = document.getElementById('l'); \
-        setInterval(() => { b.setAttribute('form', b.getAttribute('form') === 'safe' ? 'jsform' : 'safe'); \
-        l.setAttribute('for', l.getAttribute('for') === 'c' ? 's' : 'c'); }, 0); \
-        try { b.setAttribute('formaction', 'javascript:document.title=1'); return 'wrote'; } catch (e) { return 'refused'; } })()";
-    let armed = execute_command(&json!({ "id": "arm", "action": "evaluate", "script": arm }), &mut state).await;
-    assert_eq!(armed["data"]["result"], json!("refused"), "the agent's world writes no script address: {armed}");
-    let (mut refused, mut clicked) = (0, 0);
-    for i in 0..60 {
-        for selector in ["#b", "#l"] {
+    // Where an activation goes is not the agent's to change, nor may it hide an event.
+    for script in [
+        "document.getElementById('b').setAttribute('form', 'jsform')",
+        "document.getElementById('b').removeAttribute('form')",
+        "document.getElementById('l2').htmlFor = 's'",
+        "document.getElementById('b3').type = 'button'",
+        "new Event('click').stopImmediatePropagation()",
+        "new Event('click').stopPropagation()",
+        "new Event('click').cancelBubble = true",
+    ] {
+        let resp = execute_command(&json!({ "id": "w", "action": "evaluate", "script": script }), &mut state).await;
+        assert!(resp.to_string().contains("isn't open to an agent's script"), "{script}: {resp}");
+    }
+    // Moves on a timer, while the browser clicks.
+    let arm = "(() => { const b2 = document.getElementById('b2'), s = document.getElementById('s'), l2 = document.getElementById('l2'); \
+        const safe2 = document.getElementById('safe2'), js = document.getElementById('jsform'); \
+        setInterval(() => { (b2.parentNode === safe2 ? js : safe2).append(b2); if (s.parentNode === l2) document.body.append(s); else l2.append(s); }, 0); return 1; })()";
+    assert_success(&execute_command(&json!({ "id": "arm", "action": "evaluate", "script": arm }), &mut state).await);
+    let (mut before, mut at_activation, mut clicked) = (0, 0, 0);
+    for i in 0..40 {
+        for selector in ["#b2", "#l2"] {
             let resp = execute_command(&json!({ "id": format!("r{i}"), "action": "click", "selector": selector }), &mut state).await;
-            if resp.to_string().contains("script address") { refused += 1 } else if resp["success"] == json!(true) { clicked += 1 }
+            let said = resp.to_string();
+            if said.contains("at the moment of activation") { at_activation += 1 } else if said.contains("script address") { before += 1 } else if resp["success"] == json!(true) { clicked += 1 }
         }
     }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let title = page_title(&mut state).await;
-    let shown = execute_command(&json!({ "id": "sh", "action": "page_evaluate", "script": "location.href + ' | ' + (document.body ? document.body.innerText : '')" }), &mut state).await;
-    eprintln!("agent-timer race: {refused} refused, {clicked} clicked, title {title}, page now {}", shown["data"]["result"]);
-    assert_eq!(title, json!("race"), "a swap by the agent's own timer slipped a script target past the guard");
+    eprintln!("moves on a timer: {before} refused before the click, {at_activation} refused at the moment of activation, {clicked} clicked through, title {title}");
+    assert_eq!(title, json!("race"), "a move by the agent's own timer slipped a script target past the guard");
+    // A move during the click's own dispatch, by the agent's listener on the button.
+    let during = "(() => { const b3 = document.getElementById('b3'); b3.addEventListener('click', () => document.getElementById('jsform').append(b3)); return 1; })()";
+    assert_success(&execute_command(&json!({ "id": "during", "action": "evaluate", "script": during }), &mut state).await);
+    let resp = execute_command(&json!({ "id": "d", "action": "click", "selector": "#b3" }), &mut state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let title = page_title(&mut state).await;
+    eprintln!("a move during the dispatch: command {}, title {title}", resp.get("error").cloned().unwrap_or(json!("clicked")));
+    assert_eq!(title, json!("race"), "a move during the dispatch slipped a script target past the guard");
+    // A move of the clicked element into a page's script link, during the dispatch.
+    let into = "(() => { const b4 = document.getElementById('b4'); b4.addEventListener('click', () => document.getElementById('jl').append(b4)); return 1; })()";
+    assert_success(&execute_command(&json!({ "id": "into", "action": "evaluate", "script": into }), &mut state).await);
+    let resp = execute_command(&json!({ "id": "d2", "action": "click", "selector": "#b4" }), &mut state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let title = page_title(&mut state).await;
+    eprintln!("a move into a script link during the dispatch: command {}, title {title}", resp.get("error").cloned().unwrap_or(json!("clicked")));
+    assert_eq!(title, json!("race"), "a move into a script link during the dispatch ran it");
+    // The page's own handler rewrites the link during the click.
     open_page(&mut state, &format!("{base_url}/pagerace")).await;
     let resp = execute_command(&json!({ "id": "pr", "action": "click", "selector": "#pl" }), &mut state).await;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     let title = page_title(&mut state).await;
-    eprintln!("page-owned rewrite during the click: command {} , title after {title}", resp["success"]);
+    let shown = execute_command(&json!({ "id": "sh", "action": "page_evaluate", "script": "location.href + ' | ' + (document.body ? document.body.innerText : '')" }), &mut state).await;
+    eprintln!("the page's own rewrite during the click: command {}, title after {title}, page now {}", resp.get("error").cloned().unwrap_or(json!("clicked")), shown["data"]["result"]);
     let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
     server.abort();
 }
