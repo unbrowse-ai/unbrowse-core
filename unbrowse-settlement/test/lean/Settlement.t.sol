@@ -4328,6 +4328,39 @@ contract LeanSettlementTest is Test {
         assertEq(dm.ticketCount() - dm.from(), 5);
     }
 
+    /// Eligibility is read at the draw, not fixed at the request: what a wallet can change after it sees the seed (its
+    /// stake, its allowance, its place on the list) can only take it out. The seats are the first eligible probes in an
+    /// order the seed fixes, so a party that drops one of its drawn wallets lets in the next probe's wallet, which is
+    /// never more of its own than the seat it gave up: dropping out never raises a party's seats.
+    function testFuzz_http_droppingOutAfterTheSeedNeverGainsASeat(bytes32 seed, uint8 drop) public {
+        vm.assume(seed != 0);
+        address[] memory party = _enlistWith(4, 10 ether);
+        _enlistWith(6, 10 ether);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        uint256 snap = vm.snapshotState();
+        _draw(id, seed);
+        uint256 before = _seatsOf(_witnessesOf(id), party);
+        vm.revertToState(snap);
+        // After the seed, some of the party's wallets leave the list, and one drops its allowance.
+        for (uint256 j; j < party.length; ++j) {
+            if (drop & (1 << j) == 0) continue;
+            vm.prank(party[j]);
+            if (j == 0) unb.approve(address(dm), 0);
+            else dm.unenlist();
+        }
+        _draw(id, seed);
+        if (_outcome(id) != Domains.State.Drawn) return; // too few left: the round ends with its deposit back
+        assertLe(_seatsOf(_witnessesOf(id), party), before, "never more seats");
+    }
+
+    function _seatsOf(address[5] memory ws, address[] memory party) internal pure returns (uint256 n) {
+        for (uint256 i; i < 5; ++i) {
+            for (uint256 j; j < party.length; ++j) {
+                if (ws[i] == party[j]) ++n;
+            }
+        }
+    }
+
     /// The seed is the hash of a block the request fixes, past the block holding it: the claimer can't choose it, can't
     /// know it when it asks, and gets the same witnesses whoever draws and whenever. Nobody can re-roll by waiting.
     function test_http_theClaimerCannotPickItsWitnesses() public {
