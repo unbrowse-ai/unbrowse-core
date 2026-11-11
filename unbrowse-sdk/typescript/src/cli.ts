@@ -18,10 +18,11 @@
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
 
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bridge } from "./mcp.js";
 
@@ -127,12 +128,54 @@ export function route(args: string[]): { program: string; args: string[] } {
   return { program: "unb", args };
 }
 
-function installSkill(to = join(homedir(), ".claude", "skills", "unbrowse")): string {
+/** What an install leaves beside the skill it wrote: each file's SHA-256, so a later install can tell its copy is untouched. */
+const WRITTEN = ".unbrowse-installed.json";
+
+/** Every file under `dir` but `WRITTEN`, by its path there, with its SHA-256. */
+function hashes(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (d: string) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.name !== WRITTEN || d !== dir) out[relative(dir, p)] = createHash("sha256").update(readFileSync(p)).digest("hex");
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+/**
+ * Whether `to` holds nothing, or exactly the skill an install wrote there: a real folder (no link to the owner's own
+ * copy), with the record that install left, every file it wrote unchanged and none added.
+ */
+export function onlyOursAt(to: string): boolean {
+  if (!existsSync(to)) return true;
+  try {
+    if (!lstatSync(to).isDirectory()) return false;
+    const written = JSON.parse(readFileSync(join(to, WRITTEN), "utf8")) as Record<string, string>;
+    const now = hashes(to);
+    const names = Object.keys(written);
+    return names.length === Object.keys(now).length && names.every((n) => now[n] === written[n]);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Puts the skill in `to`, replacing what is there whole (a file an earlier skill of this name left would read as part
+ * of this one), and leaves the record of what it wrote. With `onlyOurs` (an install, which no one asked for by name) it
+ * replaces only a skill an install wrote and nobody changed since: an agent's instructions the owner edited, linked
+ * from their own copy, or that came from elsewhere are theirs, and an install never rewrites them. `undefined` when it
+ * left `to` as it was.
+ */
+function installSkill(to = join(homedir(), ".claude", "skills", "unbrowse"), onlyOurs = false): string | undefined {
   const from = skillDir();
   if (!from) throw new Error("this package carries no skill");
-  // Replaced whole: a file an earlier skill of this name left would read as part of this one.
+  if (onlyOurs && !onlyOursAt(to)) return undefined;
   rmSync(to, { recursive: true, force: true });
   cpSync(from, to, { recursive: true });
+  writeFileSync(join(to, WRITTEN), JSON.stringify(hashes(to), null, 2));
   return to;
 }
 
@@ -208,10 +251,14 @@ function main(args: string[]): number {
       console.log(`the unbrowse skill is in ${installSkill(args[1])}`);
       return 0;
     case "postinstall":
-      // A global install puts the skill where Claude Code reads skills, when Claude Code is here. It never fails the
-      // install.
+      // A global install puts the skill where Claude Code reads skills, when Claude Code is here, unless a skill of
+      // that name there isn't the one an install wrote, unchanged (`installSkill`). It never fails the install.
       try {
-        if (process.env.npm_config_global === "true" && existsSync(join(homedir(), ".claude"))) installSkill();
+        if (process.env.npm_config_global === "true" && existsSync(join(homedir(), ".claude")) && !installSkill(undefined, true)) {
+          console.error(
+            "unbrowse: left ~/.claude/skills/unbrowse as it is: it isn't the copy an install wrote, or it was changed since. `unbrowse skill` replaces it.",
+          );
+        }
       } catch {
         // `unbrowse skill` does it by hand.
       }
