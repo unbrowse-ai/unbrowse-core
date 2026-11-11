@@ -2579,20 +2579,42 @@ pub fn cookies_answer(site: &str) -> String {
 
 /// Every cookie value the cookie store of each of the node's running site browsers holds, HttpOnly or not, whatever
 /// its domain: what the node holds as the sites' sessions, read now (`session_held`). The browser's own store is asked
-/// (`Storage.getCookies` at its DevTools address), not a page, which holds only what it can send. A browser that
-/// answers at its door but whose cookies can't be read fails the whole: its session can't be hidden.
+/// (`Storage.getCookies` at its DevTools address), not a page, which holds only what it can send. The browsers are
+/// asked at once, and all of them within [`ASK_WAIT`]: one that answers at its door but whose cookies aren't read by
+/// then fails the whole, since its session can't be hidden.
 pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
     let Ok(dir) = std::fs::read_dir(sockets()) else { return Ok(Vec::new()) };
+    let doors: Vec<PathBuf> = dir
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some(if cfg!(windows) { "port" } else { "sock" }) && answers(p))
+        .collect();
+    if doors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unread = |e: String| format!("the node couldn't read what a running browser holds as a site's session ({e}), so it can't keep it out of this answer");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    let asked = doors.len();
+    for door in doors {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let read = send_at(&door, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT).and_then(|data| {
+                let ws = data.get("cdpUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("ws")).ok_or_else(|| "no DevTools address".to_string())?.to_string();
+                cookie_values_at(&ws)
+            });
+            let _ = tx.send(read);
+        });
+    }
+    drop(tx);
     let mut out = Vec::new();
-    for e in dir.flatten() {
-        let path = e.path();
-        if path.extension().and_then(|x| x.to_str()) != Some(if cfg!(windows) { "port" } else { "sock" }) || !answers(&path) {
-            continue;
+    for _ in 0..asked {
+        let left = ASK_WAIT.saturating_sub(started.elapsed());
+        match rx.recv_timeout(left) {
+            Ok(Ok(values)) => out.extend(values),
+            Ok(Err(e)) => return Err(unread(e)),
+            Err(_) => return Err(unread(format!("it didn't answer within {} s", ASK_WAIT.as_secs()))),
         }
-        let unread = |e: String| format!("the node couldn't read what a running browser holds as a site's session ({e}), so it can't keep it out of this answer");
-        let data = send_at(&path, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT).map_err(unread)?;
-        let ws = data.get("cdpUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("ws")).ok_or_else(|| unread("no DevTools address".into()))?.to_string();
-        out.extend(cookie_values_at(&ws).map_err(unread)?);
     }
     Ok(out)
 }
@@ -2931,6 +2953,30 @@ mod tests {
         assert_eq!(last_site("1:went"), None);
         assert!(!typed_on(site));
         assert!(!profile_file(&sockets(), site).exists(), "the next browser is launched afresh");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The running browsers are asked for their cookies at once, within one bound: two that answer at their door and then
+    /// say nothing fail the read once [`ASK_WAIT`] has passed, not one wait after the other, and fail it closed.
+    #[cfg(unix)]
+    #[test]
+    fn running_browsers_are_asked_at_once_and_a_silent_one_fails_closed() {
+        let home = short_home("silent");
+        std::fs::create_dir_all(sockets()).unwrap();
+        for site in ["a.example", "b.example"] {
+            let l = std::os::unix::net::UnixListener::bind(door(site)).unwrap();
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for s in l.incoming().flatten() {
+                    held.push(s);
+                }
+            });
+        }
+        let started = std::time::Instant::now();
+        let read = session_cookies();
+        let took = started.elapsed();
+        assert!(read.unwrap_err().contains("can't keep it out of this answer"));
+        assert!(took < ASK_WAIT + ASK_WAIT / 2, "asked at once: {took:?}");
         let _ = std::fs::remove_dir_all(home);
     }
 

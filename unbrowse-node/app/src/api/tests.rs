@@ -540,6 +540,43 @@ fn an_owners_value_however_written_is_never_sent_for_an_agent_nor_shared() {
     }
 }
 
+/// A token the site handed the walk in an answer's body, and the walk sent back later in a body or an address, is the
+/// session's (`provenance::session_values`, the learner's own reading): it never reaches an agent, nor does a value the
+/// page kept in its storage beside a jar, marked as the session's or not. What the site only showed, and nothing sent
+/// back, is page content.
+#[test]
+fn a_token_the_site_handed_over_never_reaches_an_agent() {
+    let home = store::scratch_home("session-handed");
+    let (rt, node, agent) = agent_node(&home);
+    let (refresh, handle, kept) = ("r3freshTokenZ1x3c5v7b9Q", "h4ndle9921kq", "st0rageTok3n88291x");
+    let ex = |method: &str, url: &str, body: Option<String>, answer: String| unbrowse_learn::trace::Exchange {
+        method: method.into(),
+        url: url.parse().unwrap(),
+        request_headers: vec![("Content-Type".into(), "application/json".into())],
+        request_body: body,
+        status: 200,
+        response_headers: vec![("content-type".into(), "application/json".into())],
+        response_body: Some(answer),
+        response_mime: "application/json".into(),
+        resource_type: Some("XHR".into()),
+        main_frame: Some(true),
+    };
+    crate::session_held::note_trace(&unbrowse_learn::Trace {
+        exchanges: vec![
+            ex("POST", "https://shop.example/login", None, json!({ "refresh_token": refresh, "handle": handle, "shown": "onlyShownNeverSent42" }).to_string()),
+            ex("POST", &format!("https://shop.example/api/renew?h={handle}"), Some(json!({ "refresh": refresh }).to_string()), "{}".into()),
+        ],
+        inputs: Vec::new(),
+    });
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    let storage = unbrowse_learn::sandbox::Storage { local: HashMap::from([("authState".to_string(), kept.to_string())]), session: HashMap::new() };
+    store::write_json(&unbrowse_learn::client::storage_path(&store::jars_dir(), "shop.example"), &unbrowse_files::JAR, &storage).unwrap();
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!({ "data": { "refresh": refresh, "next": format!("/api/renew?h={handle}"), "state": kept, "shown": "onlyShownNeverSent42" } }));
+    assert!(!heard.contains(refresh) && !heard.contains(handle) && !heard.contains(kept), "{heard}");
+    assert!(heard.contains("onlyShownNeverSent42"), "what nothing sent back is page content: {heard}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// What comes back from an agent's own call, answer or error, says nothing the owner's own session gave the route: a
 /// site that remembers what the owner searched says it back, and the agent hears `{q}` there. What the agent sent
 /// itself it hears back as it was.
