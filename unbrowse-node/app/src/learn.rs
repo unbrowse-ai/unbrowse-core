@@ -3677,7 +3677,7 @@ fn frame_values(session: &unbrowse_learn::session::Session, since: f64, until: f
     let mut out: Vec<(String, String, bool)> = session
         .actions
         .iter()
-        .filter(|a| a.t > since && a.t <= until && matches!(a.kind.as_str(), "fill" | "type" | "select"))
+        .filter(|a| a.t > since && a.t <= until && a.gives_a_value())
         .filter_map(|a| {
             let name = a.field.clone().or_else(|| a.selector.clone())?;
             let value = a.value.clone().filter(|v| v.trim().len() >= 2)?;
@@ -3854,7 +3854,7 @@ fn learn_from_session(
     let typed: Vec<&unbrowse_learn::Action> = session
         .actions
         .iter()
-        .filter(|a| within(a.t) && matches!(a.kind.as_str(), "fill" | "type" | "select") && !a.secret)
+        .filter(|a| within(a.t) && a.gives_a_value() && !a.secret)
         .filter(|a| a.value.as_deref().is_some_and(|v| v.trim().len() >= 2))
         .collect();
     // A page only opened, that the site doesn't have or sent elsewhere, teaches nothing: the same as a walk of it.
@@ -4013,7 +4013,7 @@ fn learn_from_session(
         session
             .actions
             .iter()
-            .filter(|a| within(a.t) && matches!(a.kind.as_str(), "fill" | "type" | "select"))
+            .filter(|a| within(a.t) && a.gives_a_value())
             .filter_map(|a| {
                 let name = a.field.clone().or_else(|| a.selector.clone())?;
                 let value = a.value.clone()?;

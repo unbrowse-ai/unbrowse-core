@@ -91,6 +91,21 @@ enum Line {
     },
 }
 
+impl Action {
+    /// Whether the step gives the page a value of the caller's: text typed or an option selected, or a choice made by
+    /// a click that the capture logged with the name and the value its form sends (a radio, a box). The one reading
+    /// of it: a session's inputs and every part of the learner that asks what the agent supplied read it here, so a
+    /// kind of step one of them counts is one all of them count.
+    pub fn gives_a_value(&self) -> bool {
+        match self.kind.as_str() {
+            "fill" | "type" | "select" => true,
+            // A choice has a name and something to send; a click logged with neither, or with an empty value, is a step.
+            "click" | "check" => self.field.as_deref().is_some_and(|f| !f.is_empty()) && self.value.as_deref().is_some_and(|v| !v.is_empty()),
+            _ => false,
+        }
+    }
+}
+
 impl Session {
     pub fn from_log(log: &str) -> Result<Self, TraceError> {
         let mut actions = Vec::new();
@@ -138,9 +153,10 @@ impl Session {
         let mut inputs: Vec<Input> = Vec::new();
         for a in &actions {
             match a.kind.as_str() {
-                // What the agent typed: a field the caller supplies, named after
-                // the field itself when the sidecar could read it, else its selector.
-                "fill" | "type" | "select" => {
+                // What the agent typed or chose (`Action::gives_a_value`): a field the caller supplies, named after
+                // the field itself when the sidecar could read it, else its selector. A click on anything but a
+                // choice carries no value, and is a step.
+                _ if a.gives_a_value() => {
                     if let Some(value) = a.value.clone() {
                         let name = a.field.clone().or_else(|| a.selector.clone());
                         if let Some(name) = name {
@@ -239,5 +255,28 @@ impl Session {
 fn push_input(inputs: &mut Vec<Input>, input: Input) {
     if !inputs.iter().any(|i| i.name == input.name && i.value == input.value) {
         inputs.push(input);
+    }
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::Session;
+
+    /// A choice made by a click is the caller's value: a radio or a box the capture logged with the name and the
+    /// value its form sends is an input, as a typed field is. A click that carries neither (a button, a link) is a
+    /// step. An order form's size and topping were sent as first chosen for every later order.
+    #[test]
+    fn a_choice_made_by_a_click_is_the_callers_value() {
+        let log = [
+            r#"{"type":"action","t":1.0,"action":"fill","selector":"@e1","field":"custname","value":"Ada","secret":false}"#,
+            r#"{"type":"action","t":2.0,"action":"click","selector":"@e2","field":"size","value":"medium","secret":false}"#,
+            r#"{"type":"action","t":3.0,"action":"check","selector":"@e3","field":"topping","value":"bacon","secret":false}"#,
+            r#"{"type":"action","t":4.0,"action":"click","selector":"@e4","field":null,"value":null,"secret":false}"#,
+            r#"{"type":"action","t":5.0,"action":"click","selector":"@e5","field":"Send","value":"","secret":false}"#,
+        ]
+        .join("\n");
+        let session = Session::from_log(&log).unwrap();
+        let said: Vec<(&str, &str)> = session.trace.inputs.iter().map(|i| (i.name.as_str(), i.value.as_str())).collect();
+        assert_eq!(said, [("custname", "Ada"), ("size", "medium"), ("topping", "bacon")]);
     }
 }
