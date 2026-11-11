@@ -5,11 +5,12 @@ import {Test, Vm} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {V4UnbPool, V4PoolKey, IV4PoolManager} from "../../src/lean/V4UnbPool.sol";
 import {USDC} from "../../src/lean/USDC.sol";
+import {UNB} from "../../src/lean/UNB.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {IIdentityRegistry, Listings} from "../../src/lean/Listings.sol";
-import {booksFor} from "../utils/Stakes.sol";
-import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {Domains} from "../../src/lean/Domains.sol";
+import {ICoinFetch, ICoinStakes} from "../../src/coins/ICoins.sol";
+import {LeanStack} from "../utils/LeanStack.sol";
 import {Merkle} from "../utils/Merkle.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
 
@@ -27,7 +28,13 @@ interface IV4Liquidity {
         returns (int256 callerDelta, int256 feesAccrued);
 }
 
-/// Adds a position to the forked pool, so a test can put initialized ticks in a buy's way.
+/// v4's `initialize`, for a pool made on a manager deployed here.
+interface IV4Initialize {
+    function initialize(V4PoolKey memory key, uint160 sqrtPriceX96) external returns (int24 tick);
+}
+
+/// Adds a position to the pool, so a test can put initialized ticks in a buy's way, or give a pool made here its
+/// liquidity.
 contract Provider {
     IV4PoolManager immutable manager;
 
@@ -58,6 +65,38 @@ contract Provider {
     }
 }
 
+/// The adapter and the v4 pool behind it, wherever the pool is: on a fork of the network UNB trades on (`V4Fork`), or
+/// on a PoolManager deployed here (`V4Local`). It is a `LeanStack`, so a test can deploy the whole set on the adapter.
+abstract contract V4Pool is LeanStack {
+    IV4PoolManager manager;
+    V4PoolKey key;
+    IERC20 usdc;
+    IERC20 unb;
+    V4UnbPool adapter;
+    uint256 buyFeeBps;
+    uint24 lpFee;
+    address payer = makeAddr("payer");
+
+    function setUp() public virtual;
+
+    /// Buys with `usdcIn` from the payer, and returns what it got and what the payer and the manager's USDC moved by.
+    function _buy(uint256 usdcIn, uint256 minOut) internal returns (uint256 got, uint256 paid, uint256 kept) {
+        uint256 u0 = usdc.balanceOf(payer);
+        uint256 m0 = usdc.balanceOf(address(manager));
+        uint256 b0 = unb.balanceOf(payer);
+        vm.prank(payer);
+        uint256 out = adapter.swapUsdcForUnb(usdcIn, minOut, payer);
+        got = unb.balanceOf(payer) - b0;
+        assertEq(out, got, "the swap returns what it paid");
+        paid = u0 - usdc.balanceOf(payer);
+        kept = usdc.balanceOf(address(manager)) - m0;
+    }
+
+    function _cut(uint256 usdcIn) internal view returns (uint256) {
+        return (usdcIn * buyFeeBps + 9_999) / 10_000;
+    }
+}
+
 /// The v4 pool behind UNB on a fork of the network it trades on. Every address comes from the environment, and the
 /// suite skips when it isn't set:
 ///
@@ -73,19 +112,11 @@ contract Provider {
 ///
 /// Arc's USDC moves the native balance through a precompile Foundry's EVM doesn't have, so the fork carries a
 /// 6-decimal test USDC at its address, holding what the real one held for the manager.
-abstract contract V4Fork is Test {
+abstract contract V4Fork is V4Pool {
     address constant ARC_USDC = 0x3600000000000000000000000000000000000000;
 
-    IV4PoolManager manager;
-    V4PoolKey key;
-    IERC20 usdc = IERC20(ARC_USDC);
-    IERC20 unb;
-    V4UnbPool adapter;
-    uint256 buyFeeBps;
-    uint24 lpFee;
-    address payer = makeAddr("payer");
-
-    function setUp() public virtual {
+    function setUp() public virtual override {
+        usdc = IERC20(ARC_USDC);
         string memory rpc = vm.envOr("UNBROWSE_ARC_MAINNET_RPC", string(""));
         address unb_ = vm.envOr("UNBROWSE_ARC_MAINNET_UNB", address(0));
         address manager_ = vm.envOr("UNBROWSE_ARC_MAINNET_V4_MANAGER", address(0));
@@ -119,22 +150,35 @@ abstract contract V4Fork is Test {
         vm.prank(payer);
         usdc.approve(address(adapter), type(uint256).max);
     }
+}
 
-    /// Buys with `usdcIn` from the payer, and returns what it got and what the payer and the manager's USDC moved by.
-    function _buy(uint256 usdcIn, uint256 minOut) internal returns (uint256 got, uint256 paid, uint256 kept) {
-        uint256 u0 = usdc.balanceOf(payer);
-        uint256 m0 = usdc.balanceOf(address(manager));
-        uint256 b0 = unb.balanceOf(payer);
+/// A v4 pool made here, on a PoolManager from `out/v4` (`FOUNDRY_PROFILE=v4 forge build`), so the suites built on the
+/// adapter run where no fork is set: UNB against a 6-decimal USDC at 100 UNB a USDC, a million USDC deep over the whole
+/// range, a static 0.3% fee and no hook (so the adapter's in-fee is zero).
+abstract contract V4Local is V4Pool {
+    function setUp() public virtual override {
+        UNB u = new UNB();
+        USDC d = new USDC(6);
+        (usdc, unb) = (IERC20(address(d)), IERC20(address(u)));
+        manager = IV4PoolManager(deployCode(POOL_MANAGER_ARTIFACT, abi.encode(address(this))));
+        bool usdcIs0 = address(d) < address(u);
+        (address c0, address c1) = usdcIs0 ? (address(d), address(u)) : (address(u), address(d));
+        key = V4PoolKey(c0, c1, 3000, 60, address(0));
+        // 100 UNB (1e20 units) a USDC (1e6 units): √P is 1e7 with USDC as currency0, 1e-7 with it as currency1.
+        uint160 sqrtP = usdcIs0 ? uint160(uint256(1e7) << 96) : uint160(uint256(1 << 96) / 1e7);
+        IV4Initialize(address(manager)).initialize(key, sqrtP);
+        // L = 1e19 over the whole range: 1e12 USDC units against 1e26 UNB units.
+        Provider p = new Provider(manager);
+        d.faucet(address(p), 2_000_000e6);
+        u.faucet(address(p), 200_000_000 ether);
+        p.add(key, -887_220, 887_220, 1e19);
+        (buyFeeBps, lpFee) = (0, 3000);
+        adapter = new V4UnbPool(manager, key, address(d), buyFeeBps, lpFee);
+        // The steady quotes need a mean over a whole window of samples since the adapter was made.
+        vm.roll(block.number + 2 * 900);
+        d.faucet(payer, 1e15);
         vm.prank(payer);
-        uint256 out = adapter.swapUsdcForUnb(usdcIn, minOut, payer);
-        got = unb.balanceOf(payer) - b0;
-        assertEq(out, got, "the swap returns what it paid");
-        paid = u0 - usdc.balanceOf(payer);
-        kept = usdc.balanceOf(address(manager)) - m0;
-    }
-
-    function _cut(uint256 usdcIn) internal view returns (uint256) {
-        return (usdcIn * buyFeeBps + 9_999) / 10_000;
+        usdc.approve(address(adapter), type(uint256).max);
     }
 }
 
@@ -302,96 +346,146 @@ contract V4UnbPoolForkTest is V4Fork {
     }
 }
 
-/// A Settlement built on the adapter, on the fork: a claim's withheld half buys UNB through the real pool, staked on
-/// the claim's route, and the burn batch buys and burns through it, each swap at its quote.
-contract SettlementOnV4ForkTest is V4Fork {
+/// A Settlement built on the adapter, the whole set deployed on it (`LeanStack`): a claim's route share buys the
+/// entry's coin for its payer through the pool (`CoinFetch`, `coin.fetch-buys`), and the burn batch buys and burns
+/// through it, each swap at its quote. Run on the fork (`SettlementOnV4ForkTest`, which skips without one) and on a
+/// pool made here (`SettlementOnV4LocalTest`).
+abstract contract SettlementOnV4 is V4Pool {
     uint64 constant EPOCH = 1 days;
-    uint64 constant UNBOND = 30;
     uint64 constant ESCROW_WAIT = 14;
     address constant BURN = 0x000000000000000000000000000000000000dEaD;
 
     LeanSettlement s;
-    address platform = makeAddr("platform");
+    Domains dm;
     address submitter = makeAddr("submitter");
     uint256 agentPk = 0xA11CE;
     address agent;
+    uint256 earnerPk = uint256(keccak256("v4-earner"));
     address earner;
     bytes32 entry;
     string constant CONTENT = "v4-entry";
+    /// A 10-USDC line's route share: 65% of it.
+    uint256 constant ROUTE = 6.5e6;
 
-    function setUp() public override {
-        super.setUp();
+    /// Deploys the set on the adapter, gives the payer a deposit and a key, and lists the entry, crediting it to the
+    /// earner.
+    function _openSettlement() internal {
         // The fork keeps its own clock: the hook refuses a swap timed before the pool launched.
-        (RouteStakes books, Domains dm) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
-        s = new LeanSettlement(
-            usdc, unb, EPOCH, UNBOND, platform, adapter, IIdentityRegistry(address(0)), books, dm, address(0)
-        );
+        (s, dm) = _deployLean(usdc, unb, adapter, EPOCH, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)));
+        // Settlement's and the fetch's swaps are held to the adapter's mean, which needs a whole window of samples.
+        vm.roll(block.number + 2 * 900);
         agent = vm.addr(agentPk);
         vm.startPrank(payer);
         usdc.approve(address(s), type(uint256).max);
         s.deposit(1_000e6);
         s.authorizeAgent(agent, 1_000e6, 0);
         vm.stopPrank();
-        uint256 pk = uint256(keccak256("v4-earner"));
-        earner = vm.addr(pk);
+        earner = vm.addr(earnerPk);
         entry = keccak256(abi.encodePacked("unbrowse/content/", CONTENT));
-        _list(pk);
+        _list(earnerPk);
     }
 
-    function test_aClaimsWithheldHalfIsStakedThroughThePool() public {
-        (uint256 bond0,,,,) = s.bondOf(earner);
-        assertEq(bond0, 0);
-        // A 10-USDC line pays the contributor 55%; half of that, 2.75, is withheld and buys UNB for the bond.
-        uint256 withheld = 2.75e6;
-        uint256 bought = adapter.quoteUnbOut(withheld);
+    /// A 10-USDC line's route share, 65% of it, 6.5 USDC, goes to the fetch, which pays no earlier stake (none is
+    /// checked yet), swaps all of it to UNB through the pool at the adapter's quote and buys the entry's coin with it at
+    /// the curve's, staked for the payer. The pool keeps the USDC less the hook's share; the fetch keeps none of it.
+    function test_aClaimsRouteShareBuysTheCoinThroughThePool() public {
+        address coin = _launch();
+        // Past the snipe window and a whole fetch price window, so the fetch buys at once.
+        vm.warp(block.timestamp + 16 minutes);
+        uint256 bought = adapter.quoteUnbOut(ROUTE);
         assertGt(bought, 0);
+        (uint256 coinsOut,,,) = coins.quoteBuy(coin, bought);
+        assertGt(coinsOut, 0);
         uint256 kept = usdc.balanceOf(address(manager));
+        assertEq(_claimPaid(), abi.encode(ROUTE, uint256(0), coinsOut), "no earlier stake paid; the rest bought");
+        ICoinStakes.Lot[] memory lots = coinStakes.lotsOf(coin, payer);
+        assertEq(lots.length, 1, "the payer's coins are staked");
+        assertEq(lots[0].pending + lots[0].earning, coinsOut, "the coins the two quotes named");
+        assertEq(usdc.balanceOf(address(manager)) - kept, ROUTE - _cut(ROUTE), "the pool kept it less the hook's");
+        assertEq(usdc.balanceOf(address(coinFetch)), 0, "the fetch keeps none of it");
+        assertEq(coinFetch.parked(coin, payer), 0, "nothing parked");
+        assertEq(coinFetch.owedOf(earner), 0, "nothing owed: it all bought");
+        (, bytes32 site,,) = s.entry(entry);
+        assertEq(s.escrow(site), 3e6, "30% to the site's escrow");
+        assertEq(s.burnBuffer(), 0.5e6, "5% to the burn buffer");
+    }
+
+    /// Claims a 10-USDC line on the entry and returns the data of the fetch's `LinePaid` for it.
+    function _claimPaid() internal returns (bytes memory data) {
         vm.recordLogs();
         uint256 g = gasleft();
         _claim(0, 10e6, 10e6);
-        emit log_named_uint("claim with a swap, gas", g - gasleft());
+        emit log_named_uint("claim with the fetch's swap and buy, gas", g - gasleft());
         Vm.Log[] memory logs = vm.getRecordedLogs();
-        bool seen;
         for (uint256 i; i < logs.length; ++i) {
-            if (logs[i].emitter != address(s) || logs[i].topics[0] != LeanSettlement.BondWithheld.selector) continue;
-            assertEq(logs[i].topics[1], bytes32(uint256(uint160(earner))));
-            assertEq(logs[i].data, abi.encode(withheld, bought, bought));
-            seen = true;
+            if (logs[i].emitter != address(coinFetch) || logs[i].topics[0] != ICoinFetch.LinePaid.selector) continue;
+            assertEq(logs[i].topics[1], entry);
+            assertEq(logs[i].topics[2], bytes32(uint256(uint160(payer))));
+            return logs[i].data;
         }
-        assertTrue(seen, "the claim withheld into the bond, through the pool");
-        (uint256 bond1,,,,) = s.bondOf(earner);
-        assertEq(bond1, bought, "the bond is the UNB the quote named, staked");
-        assertEq(unb.balanceOf(address(s)), bought, "Settlement holds it");
-        assertEq(usdc.balanceOf(address(manager)) - kept, withheld - _cut(withheld), "the pool kept it less the hook's");
+        revert("the fetch paid no line");
     }
 
     function test_theBurnBatchBuysAndBurnsThroughThePool() public {
         _claim(0, 10e6, 10e6);
         uint256 buffer = s.burnBuffer();
-        assertGt(buffer, 0);
+        assertEq(buffer, 0.5e6, "the line's 5%");
         uint256 bought = adapter.quoteUnbOut(buffer);
         uint256 dead = unb.balanceOf(BURN);
+        uint256 supply = unb.totalSupply();
         uint256 held = unb.balanceOf(address(s));
+        // At a base fee of zero the caller is repaid nothing, so the whole buffer swaps.
+        vm.fee(0);
         vm.prank(submitter);
         uint256 g = gasleft();
         (uint256 usdcIn, uint256 burned,) = s.burnBatch();
         emit log_named_uint("burn batch, gas", g - gasleft());
         assertEq(usdcIn, buffer);
         assertEq(burned, bought, "the batch burns what the quote named");
-        assertEq(unb.balanceOf(BURN) - dead, bought, "UNB has no burn, so it goes to the burn address");
+        assertEq(
+            unb.balanceOf(BURN) - dead + (supply - unb.totalSupply()),
+            bought,
+            "burned, or sent to the burn address when UNB has no burn"
+        );
         assertEq(unb.balanceOf(address(s)), held, "none of it stays");
         assertEq(s.burnBuffer(), 0);
     }
 
     function test_aBurnBatchTakesAtMostItsShareOfThePool() public {
         // A buffer far past half a percent of the pool's depth: one batch takes the share, the rest waits.
-        deal(ARC_USDC, address(s), usdc.balanceOf(address(s)) + 1_000_000e6);
+        deal(address(usdc), address(s), usdc.balanceOf(address(s)) + 1_000_000e6);
         vm.store(address(s), _bufferSlot(), bytes32(uint256(1_000_000e6)));
         assertEq(s.burnBuffer(), 1_000_000e6);
         uint256 most = adapter.reserveUsdc() * 50 / 10_000;
+        vm.fee(0);
         (uint256 usdcIn,,) = s.burnBatch();
         assertEq(usdcIn, most);
         assertEq(s.burnBuffer(), 1_000_000e6 - most);
+    }
+
+    /// One burn batch as a chain runs it, measured for `BATCH_GAS`: every contract it touches cold (Settlement, the
+    /// adapter, the PoolManager, USDC, UNB, and the pool's hook when it has one), the pool steady over a whole price
+    /// window, a buffer big enough that the 0.5% cap binds, and a base fee above zero, so the caller's repayment is
+    /// transferred. Logs the batch's execution gas plus the transaction's 21,000, and asserts nothing against
+    /// `BATCH_GAS`.
+    function test_aBurnBatchsGasThroughThePool() public {
+        deal(address(usdc), address(s), usdc.balanceOf(address(s)) + 1_000_000e6);
+        vm.store(address(s), _bufferSlot(), bytes32(uint256(1_000_000e6)));
+        uint256 most = adapter.reserveUsdc() * 50 / 10_000;
+        vm.fee(20 gwei);
+        vm.cool(address(s));
+        vm.cool(address(adapter));
+        vm.cool(address(manager));
+        vm.cool(address(usdc));
+        vm.cool(address(unb));
+        if (key.hooks != address(0)) vm.cool(key.hooks);
+        vm.prank(submitter);
+        (uint256 usdcIn,, uint256 repaid) = s.burnBatch();
+        Vm.Gas memory used = vm.lastCallGas();
+        assertEq(usdcIn, most, "the cap binds");
+        assertGt(repaid, 0, "the caller is repaid");
+        emit log_named_uint("burn batch through the v4 adapter, cold, gas with the 21,000", used.gasTotalUsed + 21_000);
+        emit log_named_int("refunded at the transaction's end", used.gasRefunded);
     }
 
     // ─────────────────────────────────────────── helpers, as in Settlement.t.sol
@@ -401,6 +495,15 @@ contract SettlementOnV4ForkTest is V4Fork {
         s.burnBuffer();
         (bytes32[] memory reads,) = vm.accesses(address(s));
         slot = reads[reads.length - 1];
+    }
+
+    /// The earner launches the entry's coin with 1,000 UNB.
+    function _launch() internal returns (address coin) {
+        deal(address(unb), earner, 1_000 ether);
+        vm.startPrank(earner);
+        unb.approve(address(coins), 1_000 ether);
+        (coin,) = coins.launch(entry, 1_000 ether, 0, block.timestamp, earner);
+        vm.stopPrank();
     }
 
     function _list(uint256 pk) internal {
@@ -448,6 +551,22 @@ contract SettlementOnV4ForkTest is V4Fork {
         ps[0] = Merkle.proof(leaves, 0);
         vm.prank(submitter);
         s.claimBatch(vs, sigs, ls, ps);
+    }
+}
+
+/// The set on the adapter, on the fork.
+contract SettlementOnV4ForkTest is V4Fork, SettlementOnV4 {
+    function setUp() public override(V4Pool, V4Fork) {
+        V4Fork.setUp();
+        _openSettlement();
+    }
+}
+
+/// The set on the adapter, on a pool made here: the same tests, run without a fork.
+contract SettlementOnV4LocalTest is V4Local, SettlementOnV4 {
+    function setUp() public override(V4Pool, V4Local) {
+        V4Local.setUp();
+        _openSettlement();
     }
 }
 
@@ -549,8 +668,9 @@ contract DenseTicksManager {
     }
 }
 
-/// The gas a Settlement swap's quotes take through the adapter, measured against `POOL_GAS` (1,000,000), the most a
-/// swap may use (`LeanSettlement.poolBuy`), and the steady quote's drift guard.
+/// The gas a swap's quotes take through the adapter, measured against `POOL_GAS` (1,000,000), the gas budget of one
+/// swap inside a claim (two-thirds of the fetch's `FETCH_GAS`, which its swap, its coin buy and the stake share), and
+/// the steady quote's drift guard.
 contract V4QuoteGasTest is Test {
     uint256 constant POOL_GAS = 1_000_000;
     address constant USDC_ = address(0xA);
@@ -567,9 +687,8 @@ contract V4QuoteGasTest is Test {
     /// guard lets through, fits both quotes in a quarter of `POOL_GAS` at a common tick spacing (60), leaving the rest
     /// for the swap itself (about 150k on the fork): about 86k measured with cold reads. At spacing 1 with every tick
     /// initialized, the worst a pool can be shaped, the quotes alone take about 895k of `POOL_GAS`'s 1,000,000, too
-    /// little left for the swap: such a swap fails for gas, and the claim's withheld
-    /// half waits as USDC (`WithholdHeld`) and a burn batch waits, never paid out. The fork's own pool is measured by
-    /// `V4UnbPoolForkTest.test_swapGas`.
+    /// little left for the swap: a fetch's buy that runs out of its gas parks its USDC (`BuyParked`), never paid out.
+    /// The fork's own pool is measured by `V4UnbPoolForkTest.test_swapGas`.
     function test_theV4QuotesFitPoolGas() public {
         uint256 usdcIn = 5e21; // about 0.5% of √P at L = 1e24: about 1% of price
         (V4UnbPool wide,) = _adapter(60);
