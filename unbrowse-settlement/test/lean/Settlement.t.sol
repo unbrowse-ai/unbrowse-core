@@ -2010,6 +2010,42 @@ contract LeanSettlementTest is Test {
         dm.claimEscrow("shop..example", TestZone.shop());
     }
 
+    /// Every name canonicalisation takes is one a DNSSEC proof could be made for: labels of 1 to 63 bytes, and a name
+    /// short enough that its `_unbrowse.<name>.` record fits DNS's 255-byte wire limit (243 bytes as text). A name past
+    /// either bound would be keyed, accrue escrow and never be provable, so it is refused as it is read.
+    function test_canonicalDomain_takesOnlyNamesARecordCouldProve() public view {
+        bytes memory l63 = _letters(63);
+        assertEq(dnssec.canonicalDomain(string.concat(string(l63), ".example")), bytes.concat(l63, ".example"));
+        assertEq(dnssec.canonicalDomain(string(_letters(1))), _letters(1));
+        // 60.60.60.60 with dots: 243 bytes, the longest; with a trailing dot the same name.
+        string memory longest = string.concat(string(_letters(60)), ".", string(_letters(60)), ".", string(_letters(60)), ".", string(_letters(60)));
+        assertEq(bytes(longest).length, 243);
+        assertEq(dnssec.canonicalDomain(longest), bytes(longest));
+        assertEq(dnssec.canonicalDomain(string.concat(longest, ".")), bytes(longest));
+        string[6] memory bad = [
+            string.concat(string(_letters(64)), ".example"), // a 64-byte label
+            string(_letters(64)),
+            string.concat("shop.", string(_letters(64))), // the last label too
+            string.concat(longest, "a"), // 244 bytes
+            string.concat(string(_letters(62)), ".", string(_letters(62)), ".", string(_letters(62)), ".", string(_letters(62))), // 251
+            string.concat(string(_letters(63)), ".", string(_letters(63)), ".", string(_letters(63)), ".", string(_letters(61))) // 253
+        ];
+        for (uint256 i; i < bad.length; ++i) {
+            try dnssec.canonicalDomain(bad[i]) returns (bytes memory) {
+                revert(string.concat("took a name no record could prove: case ", vm.toString(i)));
+            } catch (bytes memory why) {
+                assertEq(bytes4(why), FixedDNSSEC.BadDomain.selector);
+            }
+        }
+    }
+
+    function _letters(uint256 n) internal pure returns (bytes memory b) {
+        b = new bytes(n);
+        for (uint256 i; i < n; ++i) {
+            b[i] = bytes1(uint8(97 + i % 26));
+        }
+    }
+
     // ─────────────────────────────────────────── the entry bond, listing, holding (R6.1 to R6.14, spec §85)
 
     function test_bond_startsAtZeroAndIsTheStakeOnRoutes() public {
