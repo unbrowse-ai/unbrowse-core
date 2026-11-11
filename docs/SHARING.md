@@ -238,7 +238,7 @@ sandbox, a door's own page) reads in `document.cookie` only what a browser shows
 go with a request to it and are known not to be HttpOnly (`client::Runner::page_cookies`). The page's own code asks, through the
 node, only the origins the route's graph names, redirects included, as every step of the call does
 (`client::Runner::page_asks`); a sibling host of the site is refused with nothing sent. A door's own page that a call computes instead of opening a browser (`client::RouteClient::compute_the_door`) is held to the same rules: its scripts and calls go through the call's `Within`, carry only the cookies a browser would send them and this call may carry, its script reads only cookies known not to be HttpOnly, and what it earns joins the jar through the checks an answer's cookies meet, never replacing the owner's session. A cookie whose HttpOnly was
-never recorded (a jar from before it was kept) is treated as HttpOnly: kept from the script, and set HttpOnly when a walk's
+never recorded (a jar from before it was kept) is treated as HttpOnly: kept from the script. What was once known hidden stays hidden for that value: a site setting the same value again without HttpOnly, or a browser saying so, leaves it hidden (`client::kept_from_script`); a new value takes its own line's word, as a browser does. A cookie whose HttpOnly was never recorded is, and set HttpOnly when a walk's
 browser is seeded with it (`session::seed_params`). A sibling subdomain, which may be someone
 else's, gets nothing. A route that could use no session (the owner holds none for its site, and none of its steps names
 a session value or is answered with a cookie) isn't asked about.
