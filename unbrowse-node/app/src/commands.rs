@@ -1810,6 +1810,7 @@ mod tests {
         }
         // Signing in with the owner's own wallet: the message, then what the wallet signed of it.
         {
+            let _sign_in = link::SIGN_IN_TESTS.blocking_lock();
             use alloy::signers::SignerSync;
             let wallet = alloy::signers::local::PrivateKeySigner::random();
             let a = json!({ "owner": wallet.address().to_string() });
@@ -1931,6 +1932,7 @@ mod tests {
         budget["check_budget_usdc"] = json!(kept.check_budget_usdc + 50.0);
         let thief = alloy::signers::local::PrivateKeySigner::random();
         let me = crate::identity(&node).unwrap().address;
+        let _sign_in = link::SIGN_IN_TESTS.blocking_lock();
         let started = rt.block_on(owner(&node, "link_message", json!({ "owner": thief.address().to_checksum(None) }))).ok().unwrap();
         let nonce = started["nonce"].as_str().unwrap().to_string();
         let signature = hex::encode(thief.sign_message_sync(link::message(&me, &thief.address().to_checksum(None), &nonce).as_bytes()).unwrap().as_bytes());
