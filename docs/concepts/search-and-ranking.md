@@ -50,6 +50,7 @@ every call to prove its answer.
 
 **Built.**
 
+- **Route coins are built.** The contracts are in [`unbrowse-settlement/src/coins/`](../../unbrowse-settlement/src/coins/README.md) (the coin, its curve, staking, the fetch path and bounties), Settlement pays the 65 / 30 / 5 split and calls them on every claimed line, and the node trades, stakes, claims and ranks through them (`unbrowse-node/app/src/chain/coins.rs`, `rank/coin.rs`). The earlier economy (entry bond, route pool, fraud court, HTTP domain witnesses) is removed. Nothing is deployed yet: Arc mainnet has no deployment, and the earlier Arc testnet contracts are no longer supported.
 - **Words.** The node ranks by BM25 over what each route does, its site, its path, and the names of its answer's
   fields, with its own routes and other nodes' scored as one list (`unbrowse-node/app/src/rank.rs` `scores`,
   `ranked`; `unbrowse_search`).
@@ -62,15 +63,10 @@ every call to prove its answer.
 - **The dark set.** `share::Dark`, on the doubling schedule up to 32 epochs, and providers that serve nothing or the
   wrong bytes set aside on the same schedule (`crates/net/src/providers.rs`).
   [NETWORK.md §8](../NETWORK.md#8-seeding-light-mode-and-the-dark-set).
-- **Nothing in ranking or picking reads a bond** or the route pool's stake.
+- **Rank and the pick.** The node computes `S = √(Q·M)` for each entry from chain reads: the stake lots of wallets that checked the entry and whose latest paid call on it passed, each weighted by its exit delay, valued at the lower of the 24-hour average price and what selling would return, and the coin's market cap (`unbrowse-node/app/src/rank/coin.rs`, `chain/coins.rs`). It picks in proportion to rank, with 5% of picks for entries with no rank yet. The pass rate is still computed and shown.
 
 **Differs from the design.**
 
-- **Candidates are tried cheapest first**, not by rank (`network_goal` sorts by fee). Among entries a site's listings
-  offer for the same goal, the cheapest that passes answers. There are no route coins to rank by: the contracts still
-  run the earlier economy, with the five-way split, the entry bond and the route pool, and route coins are specified and
-  modelled ([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)), not built. See
-  [Payments and UNB](payments-and-unb.md#in-the-code-today).
 - **Matching a listing is by its words.** A listing is a candidate when its description's words are the goal's words, in
   any order (`goal_words`); there is no recall by meaning.
 - **One price per contributor**, set on chain with `setFee` for all its entries, and moved by auto pricing at most once
@@ -81,7 +77,6 @@ every call to prove its answer.
 
 **Not built yet.**
 
-- Rank by `S = √(Q·M)` and the pick in proportion to it (`rank.score`, `rank.pick`), which need route coins.
 - Embeddings and the pinned model (R2.24), exploration picks for unverified entries (R3.4, R3.36), the reported pass
   rate and default entry (R5.16 to R5.19), reputation (R5.2), commit-and-reveal reports (R5.7), and the false-fail gate
   (R4.26 to R4.29).

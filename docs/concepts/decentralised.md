@@ -58,6 +58,7 @@ That is said plainly, not called solved.
 
 **Built.**
 
+- **Route coins are built.** The contracts are in [`unbrowse-settlement/src/coins/`](../../unbrowse-settlement/src/coins/README.md) (the coin, its curve, staking, the fetch path and bounties), Settlement pays the 65 / 30 / 5 split and calls them on every claimed line, and the node trades, stakes, claims and ranks through them (`unbrowse-node/app/src/chain/coins.rs`, `rank/coin.rs`). The earlier economy (entry bond, route pool, fraud court, HTTP domain witnesses) is removed. Nothing is deployed yet: Arc mainnet has no deployment, and the earlier Arc testnet contracts are no longer supported.
 - The swarm, admission, fixed positions, joining with no bootstrap list, and failure behaviour:
   `unbrowse-node/crates/net` (`admission.rs` `admit`, `position.rs`, `node.rs`) and `app/src/peers.rs`, `erc8004.rs`.
   [NETWORK.md](../NETWORK.md) is the whole story; [§12](../NETWORK.md#12-failure-behaviour) is what happens when the
@@ -65,26 +66,17 @@ That is said plainly, not called solved.
 - The version gate and signed updates: `app/src/update.rs` (`verify`, `network_minimum`, `below_minimum`), with the
   minimum in `unbrowse-node/MIN_VERSION` ([NETWORK.md §2](../NETWORK.md#2-who-counts-admission),
   [OPERATIONS.md §2](../OPERATIONS.md#2-cutting-a-release)).
-- Settlement has no upgrade path, no owner and no admin, and no function that moves a deposit, bond or earnings except
-  to its owner (`unbrowse-settlement/src/lean/LeanSettlement.sol`; the
+- Settlement has no upgrade path, no owner and no admin, and no function that moves a deposit, a coin, a stake or earnings except
+  at its owner's own call (`unbrowse-settlement/src/lean/LeanSettlement.sol`; the
   [contracts reference](../../unbrowse-settlement/README.md)). The UNB/USDC pool is fixed at construction (`pool` is
   immutable).
-- Domains proven without an admin: a DNSSEC proof (`Domains.claimEscrow`) or HTTP witnesses drawn on chain
-  (`requestDomain`, `draw`, `recheck` in `unbrowse-settlement/src/lean/Domains.sol`).
-- Arc testnet's contracts are deployed and recorded in `unbrowse-node/app/networks/arc-testnet.json`.
+- Domains proven without an admin or any committee: a DNSSEC proof alone (`Domains.claimEscrow` in
+  `unbrowse-settlement/src/lean/Domains.sol`). A domain without DNSSEC cannot be bound until it enables it.
 - Arc as the chain: the networks the node knows are in `app/src/arc.rs` and `app/networks/*.json`; fees are Arc's own
   USDC ([ARCHITECTURE.md §8](../ARCHITECTURE.md#8-on-chain-the-money)).
 
 **Differs from the design.**
 
-- **The contracts on chain are the earlier economy's.** Settlement, `RouteStakes.sol`, `RoutePool.sol`, `FraudCourt.sol`
-  and `Bounties.sol` hold the five-way split (55/30/5/5/5), the entry bond and the route pool; there are no route-coin
-  contracts. Route coins are specified and modelled
-  ([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)), not built, and in the design
-  they ship as a new deployment that nodes move to by choice (R10.14). See
-  [Payments and UNB](payments-and-unb.md#in-the-code-today).
-- **A witness pledges route stake.** An HTTP witness enlists with its own counted stake on routes (`Domains.enlist`),
-  which is the earlier economy's stake. In the design what backs a pledge is open.
 - **Rate limits are partial.** Bodies are rate-limited per peer (`crates/net/src/body.rs`, `BODY_RATE`), and listings
   answers share 16 slots across all peers (`node.rs`, `MAX_ANSWERING`). Kademlia's own `GET_PROVIDERS` is not limited
   per peer, which R7.18 and R7.26 ask for ([NETWORK.md §13](../NETWORK.md#13-not-built-yet)).

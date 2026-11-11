@@ -54,6 +54,7 @@ identity, and they share its record, its deposit and the route coins the wallet 
 
 **Built.**
 
+- **Route coins are built.** The contracts are in [`unbrowse-settlement/src/coins/`](../../unbrowse-settlement/src/coins/README.md) (the coin, its curve, staking, the fetch path and bounties), Settlement pays the 65 / 30 / 5 split and calls them on every claimed line, and the node trades, stakes, claims and ranks through them (`unbrowse-node/app/src/chain/coins.rs`, `rank/coin.rs`). The earlier economy (entry bond, route pool, fraud court, HTTP domain witnesses) is removed. Nothing is deployed yet: Arc mainnet has no deployment, and the earlier Arc testnet contracts are no longer supported.
 - The node and its parts: [ARCHITECTURE.md §2](../ARCHITECTURE.md#2-the-pieces) and
   [§5](../ARCHITECTURE.md#5-runtime-agent-node-site-window); `unbrowse-node/app/src/main.rs` (startup and the owner
   commands), `api.rs` (the agent API and MCP).
@@ -66,19 +67,11 @@ identity, and they share its record, its deposit and the route coins the wallet 
 
 **Differs from the design.**
 
-- **The code still runs the earlier economy, not route coins.** The contracts split each fee five ways: 55% to the
-  contributor, 30% to the website's escrow, 5% to the platform, 5% to the nodes that served the body, and the remainder,
-  at least 5%, burned (`unbrowse-settlement/src/lean/LeanSettlement.sol` `CONTRIB_PCT`, `SITE_PCT`, `PLATFORM_PCT`,
-  `HOLDERS_PCT`, in `_claim` and `_payHolders`; `SPLIT` in `unbrowse-node/app/src/chain/wallet.rs`;
-  [MONEY.md §3](../MONEY.md#3-where-money-flows)). Of the contributor's 55%, 30% goes to the route's pool of UNB stake
-  while stake counts there, and a listing wallet owes an entry bond filled from its claims. There are no route coins:
-  they are specified and modelled ([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)),
-  not built. See [Payments and UNB](payments-and-unb.md#in-the-code-today).
 - A server that is the payer, its agent, or any key the payer authorised is paid nothing, so a payer can't name
   itself to win back the serving share (`_payHolders`). The design has no serving share.
 - The design has no skills and no execute prices (`skills.none`, `execute.none`). The contract still pays a listing that
   names no site as a skill: 90% to its author, 5% to the platform, the rest burned (`SKILL_AUTHOR_PCT` in `_claim`).
-- The spec pays every share to `getAgentWallet(agentId)` and keys deposits by the ERC-8004 `agentId` (R1.16). Settlement keys everything by the node's own address, the root key's: deposit, bond, earnings and
+- The spec pays every share to `getAgentWallet(agentId)` and keys deposits by the ERC-8004 `agentId` (R1.16). Settlement keys everything by the node's own address, the root key's: deposit, coins, stake, earnings and
   listings all sit at that address ([MONEY.md §1](../MONEY.md#1-three-balances)).
 - One identity, many nodes: each node runs as index 0 of its identity (`peers::INDEX`), so a second node of the same
   owner is a second identity today ([NETWORK.md §13](../NETWORK.md#13-not-built-yet)). Admission already allows up to

@@ -49,6 +49,7 @@ also serves other nodes and joins a peer network should not hold every account y
 
 **Built.**
 
+- **Route coins are built.** The contracts are in [`unbrowse-settlement/src/coins/`](../../unbrowse-settlement/src/coins/README.md) (the coin, its curve, staking, the fetch path and bounties), Settlement pays the 65 / 30 / 5 split and calls them on every claimed line, and the node trades, stakes, claims and ranks through them (`unbrowse-node/app/src/chain/coins.rs`, `rank/coin.rs`). The earlier economy (entry bond, route pool, fraud court, HTTP domain witnesses) is removed. Nothing is deployed yet: Arc mainnet has no deployment, and the earlier Arc testnet contracts are no longer supported.
 - The root key and everything derived from it: `unbrowse-node/crates/core/src/derive.rs` (`RootKey::agent`,
   `vault_key`, `password`), the keystore and the file fallback in `keystore.rs`, a new node's 12 seed words in
   `seed.rs`, and the recovery phrase in `recovery.rs`: 12 seed words, which open the node's wallet in any wallet app,
@@ -92,14 +93,9 @@ also serves other nodes and joins a peer network should not hold every account y
 
 **Differs from the design.**
 
-- **The wallet holds a bond, not route coins.** The contracts still run the earlier economy: a wallet that lists owes
-  one UNB bond, filled by withholding half of its claims and staked on routes (`Bond.sol` `WITHHOLD_BPS`,
-  `LeanSettlement.sol` `_withhold`, `RouteStakes.sol`). Route coins are specified and modelled
-  ([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)), not built. See
-  [Payments and UNB](payments-and-unb.md#in-the-code-today).
 - **The node's key is the wallet.** The spec has the person's wallet own the identity and certify each node's peer key
   (R1.12, R1.18). In the code the node's root key is the wallet: it registers the ERC-8004 identity, holds the deposit,
-  bond and earnings, and signs every write. The owner's Privy wallet only signs a link to the node, kept off chain in
+  coins and earnings, and signs every write. The owner's Privy wallet only signs a link to the node, kept off chain in
   `~/.unbrowse/owner.json`; it holds nothing and pays for nothing ([MONEY.md §1](../MONEY.md#1-three-balances)).
 - **One identity per node.** A second node of the same owner registers its own identity; each runs as index 0
   (`peers::INDEX`). The spec allows 16 nodes under one identity (R7.22). Several nodes of one wallet now share its

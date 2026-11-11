@@ -71,23 +71,14 @@ the browser and learns the route again. The network degrades to slow, never to b
 
 **Built.**
 
+- **Route coins are built.** The contracts are in [`unbrowse-settlement/src/coins/`](../../unbrowse-settlement/src/coins/README.md) (the coin, its curve, staking, the fetch path and bounties), Settlement pays the 65 / 30 / 5 split and calls them on every claimed line, and the node trades, stakes, claims and ranks through them (`unbrowse-node/app/src/chain/coins.rs`, `rank/coin.rs`). The earlier economy (entry bond, route pool, fraud court, HTTP domain witnesses) is removed. Nothing is deployed yet: Arc mainnet has no deployment, and the earlier Arc testnet contracts are no longer supported.
 - Learning a route from one walk and replaying it without a browser: the pipeline in
   [ARCHITECTURE.md §3](../ARCHITECTURE.md#3-the-pipeline-browse-once-call-forever), `unbrowse-node/crates/learn`
   (`build`, `RouteClient`) and `unbrowse-node/app/src/learn.rs`.
-- Sharing routes with other nodes and paying for them in USDC, automatically: [SHARING.md](../SHARING.md),
-  `unbrowse-node/app/src/autolist.rs`, `share.rs`, and the fee split in
-  `unbrowse-settlement/src/lean/LeanSettlement.sol` (`_claim`), described in
-  [MONEY.md §3](../MONEY.md#3-where-money-flows). That split is the earlier economy's, not route coins' (below).
 - Falling back to the browser and relearning when no route serves: `api/goal.rs` `network_goal`, then the walk.
 
 **Differs from the design.**
 
-- **The code runs the earlier economy, not route coins.** The contracts pay the contributor 55% of each fee, the
-  website 30%, the platform 5% and the serving nodes 5%, and burn the remainder, at least 5%
-  (`LeanSettlement.sol` `CONTRIB_PCT`, `SITE_PCT`, `PLATFORM_PCT`, `HOLDERS_PCT`). A wallet that lists owes an entry
-  bond in UNB filled from its claims, and 30% of the contributor's share goes to the route's pool of stake. Route coins
-  are specified and modelled ([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)), not
-  built. See [Payments and UNB](payments-and-unb.md#in-the-code-today).
 
 **Not built yet.**
 

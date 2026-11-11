@@ -1,17 +1,8 @@
 # Payments and UNB
 
-> **Status, 11 November 2026.** The design changed on 10 November 2026 to **route coins**, and the first part of this
-> page describes them. The contracts and the node have not been rebuilt for route coins. They still run the earlier
-> economy: the five-way fee split, the entry bond and the route pool. The last section, "In the code today", says what
-> is built. Route coins are specified in unbrowse-papers PR 105 and modelled in Quint in
-> [`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md), and nothing here implements them yet.
-
 Agents pay for routes in dollars (USDC, a dollar stablecoin), never in UNB. UNB is a fixed-supply token with three jobs
 in the design: each route's coin trades against it, bounties are posted in it, and a share of every fee buys it and
-burns it. The money is the subject of [*Paying for the Map*](../../papers/economy.md). The copy in `papers/` is the
-earlier draft, from before route coins, until unbrowse-papers PR 105 merges; rule names on this page (R4.1,
-`coin.split`) are those of the current spec, `protocol/spec/` in unbrowse-papers, which wins where this page and it
-disagree about the design. For what runs, the code wins, and the last section says where they differ.
+burns it. The money is the subject of [*Paying for the Map*](../../papers/economy.md). Rule names on this page are those of the protocol specification ([`papers/protocol.md`](../../papers/protocol.md)).
 
 ## Who pays, and in what
 
@@ -59,11 +50,11 @@ exact copy is the same entry and can't launch a second coin; a changed body is a
 (`coin.per-entry`). Listing is free and launches nothing. A coin launches only with a buy: the credited lister's own,
 or a bounty's (`coin.launch`).
 
-**78%** of the supply sells on a curve against UNB, and the price rises as coins are bought, so the earliest buyers pay
+The whole supply sells on a curve against UNB, and the price rises as coins are bought, so the earliest buyers pay
 least. Each curve trade pays **1%** of its UNB to the platform. A buy in the first **5 minutes** after launch also pays
-a snipe tax that starts at **50%** and falls to nothing, and the tax is burned. When the curve sells out, anyone may
-graduate the coin into a pool whose position is locked forever; whether graduation stays is open (`coin.curve`,
-`coin.snipe-tax`, `coin.graduate`).
+a snipe tax that starts at **50%** and falls to nothing, and the tax is burned. The curve is the
+coin's permanent market: nothing is held back, and a coin never moves to a pool (`coin.curve`, `coin.snipe-tax`,
+`decide.no-graduation`).
 
 ### What a fetch does
 
@@ -89,7 +80,7 @@ new route almost nothing is staked, so nearly all of a fetch buys; as more of th
 - **Exit delay.** The staker names its exit delay when it stakes. Unstaking takes that long, earning nothing, and a
   longer delay counts for more in rank; how much is open (`rank.exit-delay`).
 - **Claim.** Earnings are USDC claims of the wallet, taken whenever it chooses (`coin.claims`).
-- **Sell.** A holder exits by selling into the curve, or into the pool once the coin has graduated. Coins never expire
+- **Sell.** A holder exits by selling into the curve. Coins never expire
   (`coin.no-expiry`).
 
 Beyond what a fetch buys, a node buys, stakes or sells a coin only when its owner asks.
@@ -103,8 +94,8 @@ from route coins is open (R6.13).
 ## What you can lose
 
 There is no bond, no withholding, no slashing and no fraud court, and nothing can forfeit stake (`bond.none`,
-`fraud.none`). Claims are paid whole in USDC. Whether claims still vest for 14 epochs, now that no forfeit needs it, is
-open. A holder's only risk is the route's coin losing its price and its calls. A slow site, downtime or a changed page
+`fraud.none`). Claims are paid whole in USDC, at once: nothing vests
+(`decide.no-claims-vest`). A holder's only risk is the route's coin losing its price and its calls. A slow site, downtime or a changed page
 costs the route picks and fees.
 
 ## Bounties
@@ -160,84 +151,39 @@ Nothing here is an offer of any token or a promise of any price or return.
 
 ## In the code today
 
-**The code runs the earlier economy, not route coins.** The deployed contracts and the node implement the design that
-came before 10 November 2026. There is no route-coin contract and no route-coin code in the node on this branch. Route
-coins are specified and modelled in Quint ([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)),
-not built. What the code has instead:
+**Built.** Everything above that is a contract rule is in this repository, and the node uses it.
 
-- **The five-way split, 55/30/5/5/5.** Each fee pays 55% to the contributor, 30% to the website's escrow, 5% to the
-  platform, 5% to the nodes that served the body, and the remainder, at least 5%, buys UNB and burns it
-  (`unbrowse-settlement/src/lean/LeanSettlement.sol` `CONTRIB_PCT`, `SITE_PCT`, `PLATFORM_PCT`, `HOLDERS_PCT`, used in
-  `_claim`; the node's copy is `SPLIT` in `unbrowse-node/app/src/chain/wallet.rs`;
-  [MONEY.md §3](../MONEY.md#3-where-money-flows)).
-- **The route pool.** Of the contributor's 55%, 70% goes to the entry that served and 30% to the pool of its route,
-  shared among the UNB staked there; with no stake counting on the route, the entry is paid all of it (`Bond.sol`
-  `ENTRY_SHARE_BPS`, `poolPart`; `RoutePool.sol`, `RouteStakes.sol`, `collectPool`). Stake counts once the wallet checks
-  the route, and stake earned while the route is new weighs up to 12 times as much (`RouteStakes.sol`
-  `EARLY_MULTIPLIER_BPS`).
-- **The entry bond.** One UNB bond per wallet that lists, its stake on routes, from zero. Half of every claim of such a
-  wallet is withheld, swapped for UNB through the UNB/USDC pool and staked on the claim's routes (`Bond.sol`
-  `WITHHOLD_BPS`, `LeanSettlement.sol` `_withhold`, `Pool.sol`). When the swap can't be made, the half waits as USDC
-  until the wallet's `stakeHeld` swaps it (`WithholdHeld`). Stake taken off a route cools 30 epochs and then leaves the
-  bond (`unstakeFrom`, `release`, `unbond`; the node's `UNBOND` in `unbrowse-node/app/src/chain.rs`). A top-up is the
-  wallet's own `stakeOn`, and the contract records no backer.
-- **Fraud proofs and vesting.** Proofs are committed and revealed to `FraudCourt.sol`, with the backers' freeze, the
-  accident vote and marks. Claims vest 14 epochs in per-epoch buckets, so a proof can still reach them (`VEST_EPOCHS`,
-  `_vest`, `withdrawVested`). The detector version is fixed at deployment (`FraudCourt.DETECTOR`).
-- **Bounty stakes.** `Bounties.sol` holds the earlier bounty kind: stakes in multiples of 1,000 UNB (`UNIT`), released by
-  the poster's named call, 50% to the builder (`BUILDER_SHARE_BPS`) less 5% burned and 5% to the platform (`BURN_BPS`,
-  `PLATFORM_BPS`), and a 30-epoch respond window (`RESPOND_WINDOW`). The node files reports, releases and declines for
-  the owner only once the owner turns it on (`unbrowse-node bounty auto on`; off by default, `bounty_auto` in
-  `unbrowse-node/app/src/store.rs`).
+- **The split.** Settlement pays 65% to the route, 30% to the website's escrow, and buffers the rest, at least 5%, to
+  buy and burn UNB (`unbrowse-settlement/src/lean/LeanSettlement.sol`; the node's copy is `SPLIT` in
+  `unbrowse-node/app/src/chain/wallet.rs`).
+- **Route coins.** One fixed-supply coin per entry, launched with a first buy, sold on a curve with the 1% trade fee and
+  the snipe tax (`RouteCoin`, `RouteCoins`); staking in lots, each with its own exit delay, checks, and USDC paid from
+  a running sum (`CoinStakes`); the fetch that pays earlier stake and buys and stakes for the payer, held and completed
+  later when a buy can't run safely (`CoinFetch`); bounties as limit orders with release by use (`CoinBounties`). The
+  reference is [`unbrowse-settlement/src/coins/README.md`](../../unbrowse-settlement/src/coins/README.md).
+- **Free failures.** `FailureCap`: the floor of free failures, and past it failed value free only within 5% of counted
+  paid value.
+- **Website escrow.** A domain claims with a DNSSEC proof (`Domains`); there are no HTTP witnesses.
+- **The node.** It launches its listing's coin with a first buy of 1% of the wallet's UNB by default, shows what each
+  fetch bought and staked, stakes, asks back, withdraws and claims on the owner's word, completes its own held buys,
+  posts and confirms bounties, and ranks entries from chain reads
+  ([CLI.md](../CLI.md), [MONEY.md](../MONEY.md)).
+- **The model.** The rules were written first as an executable model and the contracts are replayed against its traces
+  step by step ([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)).
 
-The windows explain the bond and verifying where their controls are (Wallet: Your bond; Settings: Earn from routes I
-use), and show earnings by source: from your routes, from verifying and from serving ([MONEY.md](../MONEY.md)).
+**Differs from the design.**
 
-**Built as the route-coin design also has it.**
+- **The curve's 1% trade fee goes to one address fixed at deployment**, which pulls it. Who that should be is the
+  owner's open decision.
+- **A fetch's buy is held, not made, when the coin's price has moved** more than 1% from its 15-minute average or from
+  its settled price, and for a coin younger than 15 minutes. Those two numbers are deployment settings, not yet protocol
+  parameters.
+- **Capacity (R6.12) is not built**: nothing skips a wallet's entries once they have taken a day's fees.
 
-- USDC fees on Arc, with 6 decimals ([MONEY.md §6](../MONEY.md#6-decimals)). Deposits, agent keys with a cap per epoch
-  and an expiry, running vouchers and direct claims, and a two-epoch withdrawal delay: `deposit`, `authorizeAgent`,
-  `claim` / `claimBatch`, `requestWithdraw` (`WITHDRAW_DELAY`).
-- The free-failure cap: a failed line within the cap is recorded and pays nobody; past it, it pays as passed. The cap
-  is 25% of the larger of the payer's paid lines and 20, over 30 epochs (`unbrowse-settlement/src/lean/FailureCap.sol`
-  `FAIL_RATE_BPS`, `FAIL_MIN_LINES`, `FAIL_WINDOW`; `failures.count` in `_claim`).
-- The burn, batched: a claim adds the burn to `burnBuffer`, and `burnBatch`, once an epoch, swaps at most 0.5% of the
-  pool's USDC reserve (`BURN_BATCH_BPS`), repaying its caller a fixed 250,000 gas at the base fee plus 10% from the
-  buffer (`BATCH_GAS`, `BATCH_MARGIN_BPS`). A batch that can't swap reverts and the buffer waits. The bought UNB is
-  burned, and the node runs it from its claim loop.
-- Epochs counted in blocks (`block.number / epochBlocks`, `epoch()`), with `epochBlocks` from the network file; agent-key
-  expiry a block number.
-- Every write paid by its writer: the node pays its own gas, and only the `burnBatch` caller is repaid.
-- Agents pay other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 USDC by default,
-  `MAX_FETCH_USDC` in `unbrowse-node/app/src/store.rs`) a fetch and the key's cap (`api/call.rs` `call_entry`,
-  `chain::reserve`). The node claims by itself once a claim is worth its gas (`chain::claim_due`,
-  [MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)). A new owner's node pays its own way
-  ([ONBOARDING.md §3](../ONBOARDING.md#3-paying-your-own-way)).
+**Not deployed.** Arc mainnet has no deployment (`unbrowse-node/app/networks/arc-mainnet.json`). The earlier Arc testnet
+contracts are no longer supported; a node on Arc testnet says so and sends nothing until the route-coin set is deployed
+there. No contract here mints UNB or holds an allocation: devnets use a test UNB, and on a live network the operator
+names the token at deployment.
 
-**Differs from the route-coin design**, roughly in order of how much it matters to an owner:
-
-| | The design | The code |
-|---|---|---|
-| The split | 65% the route, 30% the website, 5% the burn (R4.1) | 55% contributor, 30% website, 5% platform, 5% servers, 5% and rounding burned |
-| The route's share | pays staked, checked coins in USDC and buys the coin for the payer (`coin.fetch-pays`) | 70% to the serving entry, 30% to the route's pool of UNB stake |
-| Route coins | one coin per entry, a curve against UNB, staking with a chosen exit delay | none: no coin contract, curve or coin staking |
-| The bond | none, and no withholding (`bond.none`) | one UNB bond per listing wallet, filled by withholding half of its claims |
-| Fraud | no fraud court; nothing forfeits stake (`fraud.none`) | `FraudCourt.sol`: a proof forfeits the bond and every claim still vesting |
-| Vesting | open whether it stays | 14 epochs, in per-epoch buckets |
-| Bounties | limit orders that launch or buy a coin, released by confirmation or by use | bounty stakes released by the poster's named call |
-| Price | each entry's own price | one fee per contributor for all its entries (`setFee`), auto-repriced at most once an epoch |
-| The pool | UNB's existing public UNB/USDC pool on Arc (R9.27) | a stand-in constant-product pool with the 4% fee (`Pool.sol` `FEE_BPS`), fixed at construction (`pool` is immutable) |
-
-**Not built yet.**
-
-- Route coins: the coin per entry, its curve, snipe tax and graduation, staking with an exit delay, the fetch that buys
-  and stakes, and the new bounties ([`spec/coins/`](../../unbrowse-settlement/spec/coins/README.md) models them).
-- Capacity (R6.12): `Bond.capacity` exists as arithmetic, and nothing calls it.
-- A moved identity leaving.
-- The token's supply and allocation: no contract here mints UNB or holds an allocation. Devnet and testnet use a test
-  UNB whose deployer can mint (`UNB.sol` `faucet`); on Arc mainnet the operator names the bond token at deploy time
-  (`UNBROWSE_ARC_MAINNET_UNB`, [OPERATIONS.md §3](../OPERATIONS.md#3-deploying-a-networks-contracts)).
-- Arc mainnet is not deployed yet (`unbrowse-node/app/networks/arc-mainnet.json`, `"deployment": null`); Arc testnet's
-  contracts are recorded in `arc-testnet.json`.
-
-Related: [Three parties, one node](the-node.md) · [MONEY.md](../MONEY.md).
+**Not yet audited by an outside party.** The coin contracts have had two internal audit rounds, with every finding
+fixed or removed; an independent audit and a legal opinion gate any mainnet deployment.

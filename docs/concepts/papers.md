@@ -14,34 +14,33 @@ keeps them byte copies of the papers repository, so they change only then. The l
 | [*Paying for the Map: The UNB Economy*](../../papers/economy.md) ([PDF](../../papers/economy.pdf)) | The money: USDC fees and their split, route coins and their curve, how a fetch pays stake and then buys, staking and checks, bounties as limit orders, supply and allocation, risks. No bond. The copy here is the earlier draft, *Two Currencies for a Commons* |
 | [*Keeping the Map True: Rank, Checks and Serving*](../../papers/selection.md) ([PDF](../../papers/selection.pdf)) | Checks, counted stake, the rank `√(Q·M)` and the pick, breaks and fixes, serving and liveness. The copy here is the earlier draft, subtitled *Selection, Checks and Serving* |
 | [*Unbrowse Protocol Specification*](../../papers/protocol.md) ([PDF](../../papers/protocol.pdf)) | Every rule and number. Normative: where a paper and the protocol differ, the protocol wins. In unbrowse-papers it is now `protocol/spec/` with its numbers in `protocol/params.toml`; the copy here is the earlier single file, with requirements R1.x to R11.x and Annex A's parameters |
-| [*Mining the Machine Web*](../../papers/mining-the-machine-web.pdf) | The academic version of the design, still on the design before route coins |
+| [*Mining the Machine Web*](../../papers/mining-the-machine-web.pdf) | The academic version of the route-coin design, with the model as its evidence |
 | [*Internal APIs Drift*](../../papers/internal-apis-drift.pdf) | Keeping a shared map of first-party routes true as sites change. A draft |
 
-The concept pages cite rules by the names the current spec gives them (R4.1, `coin.split`). Rules that did not change
-keep their numbers, so most R-numbers also match the copy here. The economy's rules (the split, the bond, route coins
-and bounties) do not.
+The concept pages cite rules by the names the specification gives them (R4.1, `coin.split`). The copies in
+[`papers/`](../../papers/README.md) are the papers as they stand, and `papers/params_check.py` holds the code to every
+number in `papers/params.toml`.
 
 ## How to read them against the code
 
 The papers are the design. Apart from *Internal APIs Are All You Need*, they describe what is proposed, modelled or
 measured, and say which.
 
-The code is what runs, and it has not been rebuilt for route coins. The contracts and the node still run the earlier
-economy: a five-way fee split (55% contributor, 30% website, 5% platform, 5% serving nodes, 5% burned), an entry bond
-filled from claims, and a route pool of UNB stake. Route coins are specified and modelled in Quint
-([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)), not built. Where the design and
-the code differ, the concept pages say so, each in its closing section, "In the code today":
+The code is what runs. The contracts and the node implement the route-coin economy the papers describe: the 65 / 30 / 5
+split, a coin per entry on a permanent curve, staking with a chosen exit delay, the fetch that pays earlier stake and
+buys for the payer, limit-order bounties, and domains bound by DNSSEC. Nothing is deployed on a live network yet. Where
+the design and the code still differ, the concept pages say so, each in its closing section, "In the code today":
 
 | Concept | Where the code differs most |
 | --- | --- |
 | [How it works](how-it-works.md) | no script sandbox for page-computed values; robots rules not honoured while learning |
-| [Three parties, one node](the-node.md) | the five-way split, not 65/30/5; settlement keyed by the node's address, not the identity; one identity per node |
-| [Routes and the registry](routes-and-registry.md) | listing writes an entry on chain; an entry is one contributor's route, with no coin; credit goes to the first `listEntry`, with no `correctCredit` |
-| [Search and ranking](search-and-ranking.md) | words and price only, cheapest first; no rank by coin and stake, no exploration |
-| [Payments and UNB](payments-and-unb.md) | the earlier economy: five-way split, entry bond, route pool, fraud court, bounty stakes; no route coins; no capacity |
-| [Identity and the vault](identity-and-vault.md) | the node's key is the wallet; the wallet holds a bond, not route coins; no proof of personhood |
-| [Decentralised from launch](decentralised.md) | the contracts on chain are the earlier economy's; nothing deployed on Arc mainnet yet |
+| [Three parties, one node](the-node.md) | settlement keyed by the node's address, not the identity; one identity per node |
+| [Routes and the registry](routes-and-registry.md) | listing writes an entry on chain; credit goes to the first `listEntry`, with no `correctCredit` |
+| [Search and ranking](search-and-ranking.md) | matching by words, not meaning; one price per contributor |
+| [Payments and UNB](payments-and-unb.md) | the curve's trade fee goes to one address fixed at deployment; a fetch's buy is held when the price has moved; no capacity |
+| [Identity and the vault](identity-and-vault.md) | the node's key is the wallet; no proof of personhood |
+| [Decentralised from launch](decentralised.md) | nothing deployed on Arc mainnet yet |
 
-Requirement by requirement, the earlier spec's status against the code is in [SPEC-STATUS.md](../SPEC-STATUS.md): all
-300 numbered rules and Annex A's parameters, each marked built, partly, differs, not built or n/a, with the code it
-rests on.
+What is built, contract by contract, is in the [contracts reference](../../unbrowse-settlement/README.md) and
+[`src/coins/README.md`](../../unbrowse-settlement/src/coins/README.md); [SPEC-STATUS.md](../SPEC-STATUS.md) says where
+the rule-by-rule tables stand.
