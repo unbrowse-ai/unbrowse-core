@@ -29,6 +29,10 @@ pub struct Field {
     /// ("ASOS DESIGN satin midi slip dress").
     #[serde(skip)]
     pub whole: Option<String>,
+    /// The list the field sits in was only ever seen holding one record: it wraps the answer (`data[0].results[]`),
+    /// and the records are in a list inside it.
+    #[serde(skip)]
+    pub sole: bool,
 }
 
 /// Asks for the whole answer, in a call's `fields`.
@@ -58,7 +62,7 @@ const NAMES: [&str; 9] = ["name", "title", "symbol", "ticker", "slug", "label", 
 /// Every field of `answer`, by path, in the order the answer gives them.
 pub fn paths(answer: &Value) -> Vec<Field> {
     let mut out: Vec<Field> = Vec::new();
-    walk(answer, "", 0, &mut out);
+    walk(answer, "", 0, false, &mut out);
     out
 }
 
@@ -71,51 +75,57 @@ fn join(prefix: &str, key: &str) -> String {
 }
 
 /// An object of records keyed by their ids (`{"a1": {...}, "b2": {...}}`): five or more members, nearly all objects
-/// alike enough to share a key. Its keys are values, not field names, so a path reads every record through `{}`.
+/// alike enough to share most of the first one's keys. Its keys are values, not field names, so a path reads every record
+/// through `{}`. Parts of one thing that share only a type tag (a form's `stays`, `guests`, `dates`, each with its own
+/// fields and a `__typename`) are that thing's fields, not records: read as records, a page's search form stood as the
+/// answer's main list, ahead of the results.
 fn keyed_records(map: &Map<String, Value>) -> bool {
     let records: Vec<&Map<String, Value>> = map.values().filter_map(Value::as_object).collect();
     if records.len() < 5 || records.len() * 5 < map.len() * 4 {
         return false;
     }
     let first: std::collections::BTreeSet<&String> = records[0].keys().collect();
-    let alike = records.iter().filter(|r| r.keys().any(|k| first.contains(k))).count();
+    let alike = records.iter().filter(|r| r.keys().filter(|k| first.contains(k)).count() * 2 > first.len()).count();
     alike * 5 >= records.len() * 4
 }
 
-fn walk(v: &Value, prefix: &str, depth: usize, out: &mut Vec<Field>) {
+/// `sole` says the list `prefix` sits in holds one record here.
+fn walk(v: &Value, prefix: &str, depth: usize, sole: bool, out: &mut Vec<Field>) {
     if out.len() >= MOST_PATHS {
         return;
     }
     if depth > 12 {
-        note(out, prefix, v);
+        note(out, prefix, v, sole);
         return;
     }
     match v {
         Value::Object(map) if keyed_records(map) => {
             let each = format!("{prefix}{{}}");
             for r in map.values().take(RECORDS_READ) {
-                walk(r, &each, depth + 1, out);
+                walk(r, &each, depth + 1, false, out);
             }
         }
-        Value::Object(map) if map.is_empty() => note(out, prefix, v),
+        Value::Object(map) if map.is_empty() => note(out, prefix, v, sole),
         Value::Object(map) => {
             for (k, x) in map {
-                walk(x, &join(prefix, k), depth + 1, out);
+                walk(x, &join(prefix, k), depth + 1, sole, out);
             }
         }
         Value::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()) => {
             let each = format!("{prefix}[]");
+            // What the list holds of records: a `null` beside one object is still one record.
+            let records = items.iter().filter(|i| i.is_object() || i.is_array()).count();
             for i in items.iter().take(RECORDS_READ) {
-                walk(i, &each, depth + 1, out);
+                walk(i, &each, depth + 1, records == 1, out);
             }
         }
-        _ => note(out, prefix, v),
+        _ => note(out, prefix, v, sole),
     }
 }
 
 /// One value at `path`: a new field, or a better sighting of one already seen (a value where the first record had
 /// none).
-fn note(out: &mut Vec<Field>, path: &str, v: &Value) {
+fn note(out: &mut Vec<Field>, path: &str, v: &Value, sole: bool) {
     let path = if path.is_empty() { "." } else { path };
     let (kind, example) = kind_of(v);
     let asking = v.as_str().filter(|s| s.contains('?') && !s.contains(char::is_whitespace)).map(String::from);
@@ -126,9 +136,11 @@ fn note(out: &mut Vec<Field>, path: &str, v: &Value) {
             f.example = example;
             f.asking = asking;
             f.whole = whole;
+            f.sole &= sole;
         }
-        Some(_) => {}
-        None => out.push(Field { path: path.to_string(), kind, example, asking, whole }),
+        // Seen again in a list of several, the list is one of records.
+        Some(f) => f.sole &= sole,
+        None => out.push(Field { path: path.to_string(), kind, example, asking, whole, sole }),
     }
 }
 
@@ -271,7 +283,9 @@ fn keys(path: &str) -> Vec<&str> {
 /// beats counts as rich as it, and a name written as text names the record (2026-11-06). 3: a record's name is the one at
 /// its top, never a part's deeper in (2026-11-07). 4: a list that leads back to the page is its menu, not its records
 /// (2026-11-07). 5: a record says back the search in the whole text it holds, past the example's cut (2026-11-07).
-pub const DEFAULTS_RULE: u32 = 5;
+/// 6: parts of one thing that share only a type tag are its fields, not records, and a list of one wraps the answer
+/// (2026-11-11).
+pub const DEFAULTS_RULE: u32 = 6;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
 /// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
@@ -281,13 +295,17 @@ pub fn misses_the_records(chosen: &[String], all: &[Field]) -> bool {
     has_records && !chosen.is_empty() && chosen.iter().all(|p| records_of(p).is_empty())
 }
 
-/// The list of records with the most fields, when one has enough to be records rather than a list of settings.
+/// The list of records with the most fields, when one has enough to be records rather than a list of settings. A list
+/// only ever seen holding one record wraps the answer and is passed over for one that holds several: a page's state
+/// handed over as `clientData[0][1]` has every field of the page in that one "record", and its results in a list inside.
 fn richest_list<'f>(fields: &[&'f Field]) -> Option<&'f str> {
-    let mut by_list: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut by_list: std::collections::BTreeMap<&str, (usize, bool)> = std::collections::BTreeMap::new();
     for f in fields {
-        *by_list.entry(records_of(&f.path)).or_default() += 1;
+        let seen = by_list.entry(records_of(&f.path)).or_insert((0, true));
+        seen.0 += 1;
+        seen.1 &= f.sole;
     }
-    by_list.into_iter().filter(|(l, n)| !l.is_empty() && *n >= 3).max_by_key(|(l, n)| (*n, std::cmp::Reverse(l.len()))).map(|(l, _)| l)
+    by_list.into_iter().filter(|(l, (n, _))| !l.is_empty() && *n >= 3).max_by_key(|(l, (n, sole))| (!*sole, *n, std::cmp::Reverse(l.len()))).map(|(l, _)| l)
 }
 
 /// How deep a field sits in its record: the keys between the record and it (`items[].title` is 1, `items[].price.label.title` 3).
@@ -431,11 +449,20 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     if keep.is_empty() {
         // Nothing named: the answer's main list (the one with most fields), else the answer itself. A list of records
         // as rich as the answer's top (a search's results beside its counts) is what it answers with.
-        let mut by_list: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        // A list of one record wraps the answer (`richest_list`): a list of several inside it is the answer's.
+        let mut by_list: std::collections::BTreeMap<&str, (usize, bool)> = std::collections::BTreeMap::new();
         for f in &usable {
-            *by_list.entry(records_of(&f.path)).or_default() += 1;
+            let seen = by_list.entry(records_of(&f.path)).or_insert((0, true));
+            seen.0 += 1;
+            seen.1 &= f.sole;
         }
-        let main = by_list.iter().max_by_key(|(l, n)| (**n, !l.is_empty(), std::cmp::Reverse(l.len()))).map(|(l, _)| *l).unwrap_or("");
+        let several = |l: &str, sole: bool| !l.is_empty() && !sole;
+        let main = by_list
+            .iter()
+            .filter(|(l, (n, sole))| !by_list.iter().any(|(o, (m, other))| several(o, *other) && *m >= 3) || (several(l, *sole) && *n >= 3))
+            .max_by_key(|(l, (n, _))| (*n, !l.is_empty(), std::cmp::Reverse(l.len())))
+            .map(|(l, _)| *l)
+            .unwrap_or("");
         lists = vec![main];
         // The record's own fields before its parts' (a price box's heading), each in the answer's order.
         let mut first: Vec<&&Field> = usable.iter().filter(|f| records_of(&f.path) == main && f.kind != "long text" && f.kind != "list").collect();
@@ -903,6 +930,41 @@ mod tests {
         let names: Vec<&str> = got["result"]["data"].as_array().unwrap().iter().map(|r| r["symbol"].as_str().unwrap()).collect();
         assert_eq!(names, ["BTC", "WBTC"], "{got}");
         assert_eq!(about(&all, &["solana".into()]), all, "none named: left whole");
+    }
+
+    /// The parts of a page's search form share a type tag and nothing else: they are one thing's fields, never records,
+    /// and the results beside them are the answer's list. Read as records, the form's labels were all a search of
+    /// homes handed back ("Adults", "Date"), with not one home.
+    #[test]
+    fn parts_that_share_only_a_type_tag_are_not_records() {
+        let part = |kind: &str, label: &str| serde_json::json!({ "__typename": kind, (label): { "text": { "title": label }, "id": 1 } });
+        let answer = serde_json::json!({
+            "results": {
+                "searchInput": {
+                    "stays": part("StaysInput", "dates"), "guests": part("GuestsInput", "adults"), "experiences": part("ExperiencesInput", "when"),
+                    "wide": part("WideInput", "where"), "clear": part("ClearParams", "reset"), "trip": part("TripDates", "flexible")
+                },
+                "searchResults": (0..8).map(|i| serde_json::json!({ "title": format!("Flat in Lisbon {i}"), "subtitle": "Entire home", "rating": "4.9", "id": i })).collect::<Vec<_>>()
+            }
+        });
+        let all = paths(&answer);
+        assert!(!all.iter().any(|f| f.path.contains("{}")), "{:?}", all.iter().map(|f| &f.path).collect::<Vec<_>>());
+        let d = defaults(&all, "search homes", &["lisbon".into()]);
+        assert!(d.iter().any(|p| p == "results.searchResults[].title"), "{d:?}");
+        assert!(!d.iter().any(|p| p.contains("searchInput")), "{d:?}");
+    }
+
+    /// A list that holds one record wraps the answer: the records are the list inside it, however many more fields the
+    /// wrapping has. A page's state handed over as one element of a list made every field of the page a "record's", and
+    /// a search whose results never say the search back handed back the page's labels and none of the results.
+    #[test]
+    fn a_list_of_one_wraps_the_answer_and_is_not_its_records() {
+        let chrome: serde_json::Map<String, serde_json::Value> = (0..40).map(|i| (format!("label{i}"), serde_json::json!(format!("Label {i}")))).collect();
+        let answer = serde_json::json!({
+            "clientData": [[null, { "data": { "page": chrome, "results": (0..8).map(|i| serde_json::json!({ "title": format!("Flat by the river {i}"), "subtitle": "Entire home", "rating": "4.9", "id": i })).collect::<Vec<_>>() } }]]
+        });
+        let d = defaults(&paths(&answer), "search homes", &["bangkok".into()]);
+        assert!(d.iter().any(|p| p == "clientData[][].data.results[].title"), "{d:?}");
     }
 
     /// A search's answer whose results have no field the goal names, beside as many counts at its top, hands back the
